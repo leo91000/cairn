@@ -26,6 +26,7 @@ fn controller_staging_capacity(
         headroom_bytes,
         free_inodes,
         work_pool_free_inodes,
+        work_inode_budget: super::super::quota::project_inode_budget(pool)?,
         shares_pool,
     })
 }
@@ -97,6 +98,7 @@ impl Controller {
         }
         if observation.stamp.is_none() {
             observation.reclaimable.clear();
+            observation.retained_inodes.clear();
             observation.measuring_reclaimable = false;
             observation.can_measure_reclaimable = false;
             observation.reflink_pool = false;

@@ -46,10 +46,36 @@ pub(crate) struct ReclaimableFootprint {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkInodeBudget {
+    pub total_bytes: u64,
+    pub workload_inodes: u64,
+}
+
+impl WorkInodeBudget {
+    pub(crate) fn limit(self, bytes: u64) -> u64 {
+        let Some(limit) = (u128::from(bytes) * u128::from(self.workload_inodes))
+            .checked_div(u128::from(self.total_bytes))
+        else {
+            return 0;
+        };
+        u64::try_from(limit.max(1)).unwrap_or(u64::MAX)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RetainedInodes {
+    pub attempt_id: String,
+    pub used: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StagingCapacity {
     pub headroom_bytes: u64,
     pub free_inodes: u64,
     pub work_pool_free_inodes: u64,
+    pub work_inode_budget: WorkInodeBudget,
     pub shares_pool: bool,
 }
 
@@ -63,6 +89,8 @@ pub(crate) struct Observation {
     pub owned_bytes: HashMap<String, u64>,
     #[serde(default)]
     pub retained_bytes: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub retained_inodes: HashMap<String, RetainedInodes>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -98,6 +126,8 @@ const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
 #[serde(rename_all = "camelCase")]
 pub(super) struct PressureSample {
     pub stamp: PoolStamp,
+    #[serde(default)]
+    pub retained_inodes: HashMap<String, RetainedInodes>,
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     pub measuring_reclaimable: bool,
     pub can_measure_reclaimable: bool,
@@ -226,10 +256,10 @@ impl PressureSample {
 pub(super) fn matches_retained_generation<'a>(
     mut attempts: impl Iterator<Item = &'a super::attempts::Attempt> + Clone,
     node: &str,
-    proof: &ReclaimableFootprint,
+    measured_attempt: &str,
 ) -> bool {
     let Some(owner) = attempts.clone().find(|attempt| {
-        attempt.id == proof.attempt_id
+        attempt.id == measured_attempt
             && attempt.node_id == node
             && attempt.released
             && attempt.disk_materialized
@@ -257,7 +287,7 @@ fn reusable_bytes(
         return 0;
     };
     let mut related = attempts.iter().filter(|attempt| attempt.run_id == run);
-    if !matches_retained_generation(related.clone(), text(node, "id"), proof)
+    if !matches_retained_generation(related.clone(), text(node, "id"), &proof.attempt_id)
         || related.any(|attempt| {
             attempt.created_at >= sample.captured_at
                 || attempt
@@ -371,6 +401,7 @@ pub(super) fn save_observation(
                 "id": id,
                 "capturedAt": sample.captured_at,
                 "stamp": stamp,
+                "retainedInodes": std::mem::take(&mut sample.retained_inodes),
                 "reclaimable": std::mem::take(&mut sample.reclaimable),
                 "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
                 "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
@@ -385,6 +416,7 @@ pub(super) fn save_observation(
         db.remove(PRESSURE_SAMPLES, &id)?;
     }
     sample.reclaimable.clear();
+    sample.retained_inodes.clear();
     sample.measuring_reclaimable = false;
     sample.can_measure_reclaimable = false;
     sample.reflink_pool = false;
@@ -630,6 +662,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || !(0..=30_000).contains(&age)
         || sample.owned_bytes.len() > 4096
         || sample.retained_bytes.len() > 4096
+        || sample.retained_inodes.len() > 4096
         || sample.reclaimable.len() > 4096
         || sample.preparation_bytes.len() > 4096
         || sample.other_preparation_bytes > (1 << 60)

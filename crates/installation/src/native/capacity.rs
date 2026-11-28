@@ -1,7 +1,7 @@
 //! Native observations and manager-issued allowances; workloads cannot grant space.
 use crate::{
     error::Result,
-    nodes::disk_capacity::{GrowthRequest, MIB, Observation, ReclaimableFootprint},
+    nodes::disk_capacity::{GrowthRequest, MIB, Observation, ReclaimableFootprint, RetainedInodes},
 };
 use serde_json::{Value, json};
 use std::{
@@ -266,7 +266,7 @@ impl Capacity {
                 .collect();
             let retained = retained_credits(&state, &active, active_only)?;
             let retained_inventory_busy = retained.is_none();
-            let (retained_bytes, mut targets) = retained.unwrap_or_default();
+            let (retained_bytes, retained_inodes, mut targets) = retained.unwrap_or_default();
             let pool = super::workspace::data_root(&state);
             let filesystem = if pool.exists() { &pool } else { &state };
             let reflink_pool = active_only
@@ -342,6 +342,7 @@ impl Capacity {
                 free_bytes,
                 owned_bytes,
                 retained_bytes,
+                retained_inodes,
                 reclaimable,
                 measuring_reclaimable,
                 can_measure_reclaimable,
@@ -404,7 +405,11 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
     .await
 }
 
-type RetainedFootprints = (HashMap<String, u64>, Targets);
+type RetainedFootprints = (
+    HashMap<String, u64>,
+    HashMap<String, RetainedInodes>,
+    Targets,
+);
 
 fn retained_credits(
     state: &Path,
@@ -413,6 +418,7 @@ fn retained_credits(
 ) -> Result<Option<RetainedFootprints>> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let mut credits = HashMap::new();
+    let mut retained_inodes = HashMap::new();
     let mut reclaimable = HashMap::new();
     // Diagnostic ownership follows storage -> workspace ordering without
     // advertising foreground intent or waiting behind real storage work.
@@ -430,7 +436,7 @@ fn retained_credits(
     let entries = match std::fs::read_dir(state.join("native")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Some((credits, reclaimable)));
+            return Ok(Some((credits, retained_inodes, reclaimable)));
         }
         Err(error) => return Err(error.into()),
     };
@@ -500,7 +506,17 @@ fn retained_credits(
         }
         let owned = if direct {
             let workload = super::workspace::workload(state, &run)?;
-            let owned = super::quota::usage(&workload).unwrap_or(0).min(workspace);
+            let usage = super::quota::usage_with_inodes(&workload).ok();
+            if active_only && let Some((_, used)) = usage {
+                retained_inodes.insert(
+                    run.clone(),
+                    RetainedInodes {
+                        attempt_id: attempt.clone(),
+                        used,
+                    },
+                );
+            }
+            let owned = usage.map_or(0, |(bytes, _)| bytes.min(workspace));
             if owned > 0 {
                 let allowance = std::fs::read_to_string(directory.join("directory-limit"))
                     .ok()
@@ -517,7 +533,7 @@ fn retained_credits(
         };
         credits.insert(run, owned);
     }
-    Ok(Some((credits, reclaimable)))
+    Ok(Some((credits, retained_inodes, reclaimable)))
 }
 
 #[cfg(test)]
@@ -598,7 +614,7 @@ mod tests {
             directory.join("capacity.json"),
         )
         .unwrap();
-        let (legacy_credits, _) = retained_credits(state.path(), &HashSet::new(), false)
+        let (legacy_credits, _, _) = retained_credits(state.path(), &HashSet::new(), false)
             .unwrap()
             .unwrap();
         assert!(!legacy_credits.contains_key(&run));

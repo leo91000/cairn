@@ -1599,21 +1599,17 @@ async fn released_native_preparation_recovers_after_the_old_node_goes_offline() 
 }
 
 #[tokio::test]
-async fn reclamation_wait_before_reservation_does_not_recover_a_local_runner() {
+async fn capacity_wait_before_reservation_does_not_recover_a_local_runner() {
     let (_root, service, _chat, run, _workspace) = fixture().await;
     let mut saved = RunCheckpoint::fresh(None);
     saved.prepared = Some(Some(json!({"backend":"native","isolated":true})));
     let checkpoint =
         super::super::checkpoint::Checkpoint::new(service.store.clone(), run.clone(), saved);
     let cancel = CancellationToken::new();
-    let error = Error::coded(
-        503,
-        crate::nodes::placement::NATIVE_RECLAMATION_WAIT,
-        format!(
-            "{} can take this work while Titan reclaims capacity.",
-            crate::nodes::placement::NO_CAPACITY
-        ),
-    );
+    let error = Error::unavailable(format!(
+        "{} has room to stage this workspace.",
+        crate::nodes::placement::NO_CAPACITY
+    ));
     crate::worker::execution::record_failure_fixture(&service, &checkpoint, &cancel, &error, &[])
         .await
         .unwrap();

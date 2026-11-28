@@ -19,8 +19,8 @@ Cairn checks staging headroom and free file entries on both filesystems before e
 workspace. The oldest environments needed for ordinary admission must also
 cover the peak shared budget while the staged source and its workspace copy
 coexist. Cairn measures an already prepared source when its size can change
-that decision. When the source is still being prepared, it uses the transfer
-limits. A shortfall on a separate staging filesystem cannot be covered by
+that decision and verifies the conversation's own disk and inode allowances.
+When the source is still being prepared, it uses the transfer limits. A shortfall on a separate staging filesystem cannot be covered by
 reclaiming the work volume.
 
 Expiration removes the conversation's working environment: local run files,

@@ -271,7 +271,14 @@ impl Execution<'_> {
                 let mut admission = s.store.run(&self.id).await?;
                 admission["environmentAdmissionRevision"] = self.admission_revision.clone();
                 let placement = if workspace.prepared["backend"] == "native" {
-                    placement::reserve_prepared(s, &admission, &runner, &self.directory).await?
+                    placement::reserve_prepared(
+                        s,
+                        &admission,
+                        &runner,
+                        &self.directory,
+                        &workspace.authorization,
+                    )
+                    .await?
                 } else {
                     placement::reserve(s, &admission, &runner).await?
                 };

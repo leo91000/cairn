@@ -32,6 +32,7 @@ const SEED_OUTGREW_RESERVATION: &str = "Native seed outgrew its staging reservat
 
 #[derive(Clone, Copy)]
 pub(super) struct InitialPreparationBound {
+    pub payload_bytes: u64,
     pub staging_bytes: u64,
     pub staging_inodes: u64,
     pub work_inodes: u64,
@@ -57,6 +58,7 @@ fn preparation_bound(
     let projects = crate::service::run_projects(run).len() as u64;
     if projects == 0 {
         return InitialPreparationBound {
+            payload_bytes: payload,
             staging_bytes: seed,
             staging_inodes: entries,
             work_inodes: entries,
@@ -70,6 +72,7 @@ fn preparation_bound(
         projects * (crate::project_archives::MAX_ARCHIVE_ENTRIES as u64 + 1)
     };
     InitialPreparationBound {
+        payload_bytes: payload,
         staging_bytes: 2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB,
         staging_inodes: 2 * entries + 2 * projects,
         work_inodes: entries + archive_entries,

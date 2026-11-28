@@ -1,5 +1,8 @@
 //! Kernel project quotas for native directories, including their managed tmp and Docker data.
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    nodes::disk_capacity::WorkInodeBudget,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -188,6 +191,17 @@ fn inode_capacity(pool: &File, status: &libc::statfs) -> Result<u64> {
     }
     let geometry = xfs_geometry(pool)?;
     Ok(xfs_inode_capacity(&geometry).max(status.f_files))
+}
+
+pub(super) fn project_inode_budget(pool: &Path) -> Result<WorkInodeBudget> {
+    let pool = open(pool)?;
+    let status = filesystem(&pool)?;
+    let total_bytes = status.f_blocks.saturating_mul(status.f_bsize as u64).max(1);
+    let inodes = inode_capacity(&pool, &status)?;
+    Ok(WorkInodeBudget {
+        total_bytes,
+        workload_inodes: inodes.saturating_sub((inodes / 100).max(64)),
+    })
 }
 
 fn xfs_inode_capacity(geometry: &XfsGeometry) -> u64 {
@@ -401,18 +415,10 @@ pub(super) fn limit(root_path: &Path, bytes: u64) -> Result<()> {
         migrated => {
             // Project statfs can report its restricted geometry. Calculate new
             // allocations from the unrestricted data pool's inode capacity.
-            let pool = open(
-                root_path
-                    .parent()
-                    .ok_or_else(|| Error::bad("Missing native data pool."))?,
-            )?;
-            let status = filesystem(&pool)?;
-            let total_bytes = status.f_blocks.saturating_mul(status.f_bsize as u64).max(1);
-            let inodes = inode_capacity(&pool, &status)?;
-            let data_inodes = inodes.saturating_sub((inodes / 100).max(64));
-            let calculated = ((u128::from(bytes) * u128::from(data_inodes))
-                / u128::from(total_bytes))
-            .max(1) as u64;
+            let pool = root_path
+                .parent()
+                .ok_or_else(|| Error::bad("Missing native data pool."))?;
+            let calculated = project_inode_budget(pool)?.limit(bytes);
             let inode_limit = migrated.map_or(calculated, |limits| {
                 // A byte grant change can use the new pool's geometry, without
                 // stranding either migrated or subsequently admitted files.
@@ -447,12 +453,17 @@ pub(super) fn limit(root_path: &Path, bytes: u64) -> Result<()> {
 }
 
 pub(super) fn usage(root_path: &Path) -> Result<u64> {
+    usage_with_inodes(root_path).map(|(bytes, _)| bytes)
+}
+
+pub(super) fn usage_with_inodes(root_path: &Path) -> Result<(u64, u64)> {
     let root = open(root_path)?;
     let project = owned_project(root_path, &root)?;
     if project == 0 {
         return Err(Error::conflict("Native directory has no project quota."));
     }
-    Ok(current(&root, project)?.space)
+    let usage = current(&root, project)?;
+    Ok((usage.space, usage.inodes))
 }
 
 async fn allocator_lock(state: &Path) -> Result<crate::file_lock::Guard> {
