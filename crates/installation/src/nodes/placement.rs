@@ -553,7 +553,7 @@ async fn reserve_with_preparation(
                     db,
                     &selected.0,
                     &selected.1,
-                    text(&current, "id"),
+                    &current,
                 )?;
                 if matches!(proof, PreparationProof::Measured(_)) {
                     db.update_run_boundary(
@@ -3022,7 +3022,7 @@ mod tests {
                         ..Default::default()
                     },
                 )?;
-                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, &queued)?;
+                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, &run)?;
                 assert_eq!(db.run(&oldest)?.unwrap()["pinnedNodeId"], primary);
                 assert_eq!(
                     crate::environment_expiration::retiring_nodes(db, &oldest)?,

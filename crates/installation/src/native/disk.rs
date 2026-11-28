@@ -344,6 +344,8 @@ struct PreparationRecord {
     physical: Option<PhysicalClaim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staging: Option<StagingReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workload_attempt: Option<String>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -410,6 +412,7 @@ fn read_preparation(text: &str) -> Result<PreparationRecord> {
             bytes,
             physical: None,
             staging: None,
+            workload_attempt: None,
         });
     }
     Ok(serde_json::from_str(text)?)
@@ -450,6 +453,7 @@ impl Preparation {
                 bytes,
                 physical: None,
                 staging: None,
+                workload_attempt: None,
             },
         )
         .await
@@ -462,7 +466,26 @@ impl Preparation {
         bytes: u64,
         filesystem: &Path,
     ) -> Result<Self> {
-        Self::reserve_target(state, attempt, bytes, filesystem, None).await
+        Self::reserve_target(state, attempt, bytes, filesystem, None, None).await
+    }
+
+    /// A work copy takes space inside an already granted project's quota.
+    pub(super) async fn reserve_work_copy(
+        state: &Path,
+        attempt: &str,
+        bytes: u64,
+        filesystem: &Path,
+    ) -> Result<Self> {
+        crate::validation::uuid(attempt)?;
+        Self::reserve_target(
+            state,
+            &crate::config::id(),
+            bytes,
+            filesystem,
+            None,
+            Some(attempt.to_owned()),
+        )
+        .await
     }
 
     pub(crate) async fn reserve_staging(
@@ -482,7 +505,7 @@ impl Preparation {
             inode: file.metadata()?.ino(),
         };
         receipt.validate_location(&data.join("runs"))?;
-        Self::reserve_target(state, attempt, bytes, data, Some(receipt)).await
+        Self::reserve_target(state, attempt, bytes, data, Some(receipt), None).await
     }
 
     async fn reserve_target(
@@ -491,6 +514,7 @@ impl Preparation {
         bytes: u64,
         filesystem: &Path,
         staging: Option<StagingReceipt>,
+        workload_attempt: Option<String>,
     ) -> Result<Self> {
         let device = std::fs::metadata(filesystem)?.dev();
         Self::publish(
@@ -503,6 +527,7 @@ impl Preparation {
                     remaining: bytes,
                 }),
                 staging,
+                workload_attempt,
             },
         )
         .await
@@ -577,7 +602,7 @@ pub(super) fn preparation_claims(
     filesystem: &Path,
 ) -> Result<(std::collections::HashMap<String, u64>, u64, u64)> {
     let device = std::fs::metadata(filesystem)?.dev();
-    let mut pool = std::collections::HashMap::new();
+    let mut pool = std::collections::HashMap::<String, u64>::new();
     let mut staging = 0u64;
     let mut elsewhere = 0u64;
     for (path, record) in preparations(state)? {
@@ -586,8 +611,13 @@ pub(super) fn preparation_claims(
                 staging = staging.saturating_add(claim.remaining);
             }
             Some(claim) if claim.device == device => {
-                if let Some(attempt) = path.file_name().and_then(|name| name.to_str()) {
-                    pool.insert(attempt.to_owned(), claim.remaining);
+                let attempt = record
+                    .workload_attempt
+                    .as_deref()
+                    .or_else(|| path.file_name().and_then(|name| name.to_str()));
+                if let Some(attempt) = attempt {
+                    let bytes = pool.entry(attempt.to_owned()).or_default();
+                    *bytes = bytes.saturating_add(claim.remaining);
                 }
             }
             Some(claim) => elsewhere = elsewhere.saturating_add(claim.remaining),
@@ -950,6 +980,28 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn project_ingress_is_attributed_to_the_workload_instead_of_its_receipt_id() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let attempt = crate::config::id();
+        let unrelated = crate::config::id();
+        let _startup = Preparation::reserve_on(state, &attempt, MIB, state)
+            .await
+            .unwrap();
+        let _copy = Preparation::reserve_work_copy(state, &attempt, 5 * MIB, state)
+            .await
+            .unwrap();
+        let _independent = Preparation::reserve_on(state, &unrelated, 3 * MIB, state)
+            .await
+            .unwrap();
+        let (workload, stage, other) = preparation_claims(state, state).unwrap();
+        assert_eq!(workload.len(), 2);
+        assert_eq!(workload[&attempt], 6 * MIB);
+        assert_eq!(workload[&unrelated], 3 * MIB);
+        assert_eq!((stage, other), (0, 0));
+    }
+
+    #[tokio::test]
     async fn recovery_removes_only_the_recorded_unpublished_seed_inode() {
         let data = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
@@ -977,6 +1029,7 @@ mod tests {
                     .unwrap(),
                     inode: metadata.ino(),
                 }),
+                workload_attempt: None,
             };
             std::fs::write(
                 receipts.join(crate::config::id()),
@@ -1019,6 +1072,7 @@ mod tests {
                     remaining: 40 * MIB,
                 }),
                 staging: None,
+                workload_attempt: None,
             },
         )
         .await

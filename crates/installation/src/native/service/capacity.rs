@@ -297,15 +297,19 @@ impl Controller {
         maximum: u64,
         filesystem: &Path,
         policy: &storage::policy::Policy,
+        workload_attempt: Option<&str>,
     ) -> Result<(disk::Preparation, u64)> {
         let _pool = disk::observed_lock(&self.state, "native_storage_reserve_copy", "").await?;
         let physical = disk::physical_headroom(&self.state, filesystem, policy, None)?;
         let budget = maximum
             .min(self.disk_growth().await?)
             .min(physical.saturating_sub(disk::MIB));
-        let reservation =
+        let reservation = if let Some(attempt) = workload_attempt {
+            disk::Preparation::reserve_work_copy(&self.state, attempt, budget, filesystem).await?
+        } else {
             disk::Preparation::reserve_on(&self.state, &crate::config::id(), budget, filesystem)
-                .await?;
+                .await?
+        };
         Ok((reservation, budget))
     }
 
@@ -347,7 +351,7 @@ impl Controller {
                 let mut admission = super::super::ingress::Admission::new(&controller.data, &controller.state, &exports, &controller.state, limit, &policy)?;
                 admission.admit(5120)?;
                 private_dir(&exports).await?;
-                let (reservation, budget) = controller.reserve_copy(crate::artifacts::file::MAX_FILE, &exports, &policy).await?;
+                let (reservation, budget) = controller.reserve_copy(crate::artifacts::file::MAX_FILE, &exports, &policy, None).await?;
                 let mut admission = super::super::ingress::Admission::new(&controller.data, &controller.state, &exports, &exports, limit, &policy)?.with_reservation(&reservation, false)?;
                 let copying_stop = stop.clone();
                 let (snapshot, size) = super::super::ingress::write((reservation, admitted), async move {
@@ -412,8 +416,9 @@ impl Controller {
                         let remaining = block::free_bytes(data)?;
                         let pool = workspace::data_root(&controller.state);
                         let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
-                        let (reservation, budget) =
-                            controller.reserve_copy(remaining, &pool, &policy).await?;
+                        let (reservation, budget) = controller
+                            .reserve_copy(remaining, &pool, &policy, Some(&attempt))
+                            .await?;
                         let mut admission = super::super::ingress::Admission::new(
                             &controller.data,
                             &controller.state,

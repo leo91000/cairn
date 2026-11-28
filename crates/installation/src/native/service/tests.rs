@@ -27,11 +27,11 @@ async fn concurrent_copy_reservations_never_spend_the_same_pool_capacity() {
         ..Default::default()
     };
     let (first, first_bytes) = controller
-        .reserve_copy(requested, &controller.state, &policy)
+        .reserve_copy(requested, &controller.state, &policy, None)
         .await
         .unwrap();
     let (second, second_bytes) = controller
-        .reserve_copy(requested, &controller.state, &policy)
+        .reserve_copy(requested, &controller.state, &policy, None)
         .await
         .unwrap();
     assert_eq!(first_bytes, requested);

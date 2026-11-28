@@ -180,10 +180,9 @@ pub(crate) fn reclaim_under_pressure(
     db: &Db<'_>,
     node: &str,
     victim: &str,
-    requesting_run: &str,
+    requester: &Value,
 ) -> Result<()> {
     let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
-    let requester = crate::error::required(db.run(requesting_run)?, "Requesting run not found")?;
     let expiration = Expiration {
         preserve_pins: true,
         ..Expiration::new(Cause::Inactivity)
@@ -194,8 +193,8 @@ pub(crate) fn reclaim_under_pressure(
         &json!({
             "id": pressure_reclaim_key(node),
             "victim": victim,
-            "requestingRun": requesting_run,
-            "requestingExecution": crate::waits::execution_id(&requester),
+            "requestingRun": requester["id"],
+            "requestingExecution": crate::waits::execution_id(requester),
             "requestingRevision": requester["environmentAdmissionRevision"],
             "before": before,
         }),

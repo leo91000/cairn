@@ -343,6 +343,7 @@ fn pending_stages(
 pub(super) enum Model {
     Legacy,
     Exclusive(PreparationCharges),
+    VerifiedPressure(PreparationCharges),
     Reflink {
         preparations: PreparationCharges,
         reusable_bytes: u64,
@@ -358,6 +359,7 @@ impl Model {
         match self {
             Self::Legacy => PreparationCharges::default(),
             Self::Exclusive(bytes)
+            | Self::VerifiedPressure(bytes)
             | Self::Reflink {
                 preparations: bytes,
                 ..
@@ -380,6 +382,7 @@ impl Model {
         match self {
             Self::Legacy => Self::Legacy,
             Self::Exclusive(preparations) => Self::Exclusive(charge(preparations)),
+            Self::VerifiedPressure(preparations) => Self::VerifiedPressure(charge(preparations)),
             Self::Reflink {
                 preparations,
                 reusable_bytes,
@@ -390,15 +393,15 @@ impl Model {
         }
     }
 
-    /// The shortage still present if all charged allocations turn out to be
-    /// exclusive. Uncertainty about reflinks may block admission, but must not
-    /// be the reason to expire another environment.
+    /// Test the least pressure possible if all active promises are already
+    /// backed by measured usage. The tighter admission bound can wait, but
+    /// its uncertainty alone must not justify expiring an environment.
     pub(super) fn pressure_floor(self) -> Self {
         match self {
             Self::Exclusive(preparations) | Self::Reflink { preparations, .. } => {
-                Self::Exclusive(preparations.without_pending())
+                Self::VerifiedPressure(preparations.without_pending())
             }
-            Self::Legacy => Self::Legacy,
+            model => model,
         }
     }
 
@@ -422,12 +425,7 @@ impl PressureSample {
         )
     }
 
-    pub(super) fn model(
-        &self,
-        node: &Value,
-        attempts: &[super::attempts::Attempt],
-        sample: &Observation,
-    ) -> Model {
+    pub(super) fn model(&self, node: &Value, attempts: &[super::attempts::Attempt]) -> Model {
         let preparations = PreparationCharges {
             pool: self.pool_staging_bytes,
             other: self.other_preparation_bytes,
@@ -439,7 +437,6 @@ impl PressureSample {
             preparations,
             node,
             attempts,
-            sample,
         )
     }
 
@@ -455,7 +452,7 @@ impl PressureSample {
         sample: &Observation,
         run: &str,
     ) -> Model {
-        self.model(node, attempts, sample)
+        self.model(node, attempts)
             .with_reusable_bytes(reusable_bytes(
                 &self.reclaimable,
                 node,
@@ -523,7 +520,6 @@ fn model(
     mut charges: PreparationCharges,
     node: &Value,
     attempts: &[super::attempts::Attempt],
-    sample: &Observation,
 ) -> Model {
     let mut pending = preparation_bytes
         .values()
@@ -531,22 +527,14 @@ fn model(
         .fold(0, u64::saturating_add);
     for attempt in attempts
         .iter()
-        .filter(|a| a.node_id == node["id"] && super::is_active_attempt(a))
+        .filter(|attempt| attempt.node_id == node["id"] && super::is_active_attempt(attempt))
     {
-        let Some(&claim) = preparation_bytes.get(&attempt.id) else {
-            continue;
-        };
-        let owned = if reflink_pool {
-            0
-        } else {
-            sample.owned_bytes.get(&attempt.id).copied().unwrap_or(0)
-        };
-        let remaining = attempt
-            .resources
-            .disk_mi_b
-            .saturating_mul(MIB)
-            .saturating_sub(owned);
-        pending = pending.saturating_sub(claim.min(remaining));
+        if let Some(&claim) = preparation_bytes.get(&attempt.id) {
+            // Owned project ingress and startup copies consume the attempt's
+            // full workload allowance. Independent staging is kept separate.
+            let granted = attempt.resources.disk_mi_b.saturating_mul(MIB);
+            pending = pending.saturating_sub(claim.min(granted));
+        }
     }
     charges.pool = charges.pool.saturating_add(pending);
     if reflink_pool {
@@ -733,9 +721,7 @@ pub(super) fn accounting(
     });
     let model = pressure_sample(db, node, &sample)?
         .as_ref()
-        .map_or(Model::Legacy, |pressure| {
-            pressure.model(node, attempts, &sample)
-        });
+        .map_or(Model::Legacy, |pressure| pressure.model(node, attempts));
     let (pool_reserve, host_reserve) = reserves(node, limit_bytes(node), model.negotiated());
     Ok(json!({
         "capturedAt": sample.captured_at,
@@ -800,24 +786,30 @@ fn shortfall(
 ) -> u64 {
     let limit = limit_bytes(node);
     let (pool_reserve, host_reserve) = reserves(node, limit, model.negotiated());
-    let promised = unused(attempts, node, sample).0.saturating_add(additional);
-    // XFS project quota charges shared blocks to each reflink. A later CoW
-    // write can allocate those blocks without increasing the quota usage.
-    let preparations = model.preparations();
-    let physical = if matches!(model, Model::Reflink { .. }) {
+    let active = || {
         attempts
             .iter()
             .filter(|attempt| attempt.node_id == node["id"] && super::is_active_attempt(attempt))
             .map(|attempt| attempt.resources.disk_mi_b.saturating_mul(MIB))
-            .fold(allowance, u64::saturating_add)
-    } else {
-        promised
-    }
-    .saturating_add(preparations.pool)
-    .saturating_add(preparations.pending_pool);
-    sample
-        .used_bytes
-        .saturating_add(physical)
+            .fold(0, u64::saturating_add)
+    };
+    let (used, physical) = match model {
+        Model::Legacy => (
+            sample.used_bytes,
+            unused(attempts, node, sample).0.saturating_add(additional),
+        ),
+        // A quota counter and the aggregate pool usage are independent reads.
+        // If a workload frees and reallocates between reads, subtracting its
+        // sampled ownership can also subtract unrelated retained data.
+        Model::Exclusive(_) => (sample.used_bytes, active().saturating_add(additional)),
+        Model::Reflink { .. } => (sample.used_bytes, active().saturating_add(allowance)),
+        Model::VerifiedPressure(_) => (sample.used_bytes.max(active()), additional),
+    };
+    let preparations = model.preparations();
+    let physical = physical
+        .saturating_add(preparations.pool)
+        .saturating_add(preparations.pending_pool);
+    used.saturating_add(physical)
         .saturating_add(preparations.other)
         .saturating_add(preparations.pending_other)
         .saturating_add(pool_reserve)
@@ -958,7 +950,6 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             preparations,
             node,
             &attempts,
-            &sample,
         )
     } else {
         Model::Legacy
@@ -1113,82 +1104,27 @@ mod tests {
     }
 
     #[test]
-    fn admission_and_growth_protect_only_unused_promises() {
+    fn active_quota_samples_cannot_subtract_unrelated_retained_bytes() {
         let mut node = node();
-        let attempts = vec![
-            crate::attempt_fixture::attempt(
-                &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 32768 } }),
-            )
-            .unwrap(),
-        ];
-        // 20 used + (32 - 10) promised + 32 newcomer = 74 GiB.
-        assert!(fits(
-            &node,
-            &attempts,
-            32 * 1024 * MIB,
-            Model::Exclusive(PreparationCharges::default())
-        ));
-        assert!(!fits(
-            &node,
-            &attempts,
-            64 * 1024 * MIB,
-            Model::Exclusive(PreparationCharges::default())
-        ));
-        node["diskCapacity"]["freeBytes"] = (30 * 1024 * MIB).into();
-        assert!(!fits(&node, &attempts, 8 * 1024 * MIB, Model::Legacy));
-        assert!(!fits(
-            &node,
-            &attempts,
-            8 * 1024 * MIB,
-            Model::Reflink {
-                preparations: PreparationCharges::default(),
-                reusable_bytes: 0
-            }
-        ));
-        assert!(fits(
-            &node,
-            &attempts,
-            8 * 1024 * MIB,
-            Model::Exclusive(PreparationCharges::default())
-        ));
-        assert!(!fits(
-            &node,
-            &attempts,
-            8 * 1024 * MIB + 1,
-            Model::Exclusive(PreparationCharges::default())
-        ));
-        node["diskCapacity"]["capturedAt"] = (now() - 31_000).into();
-        assert!(!fits(
-            &node,
-            &attempts,
-            0,
-            Model::Exclusive(PreparationCharges::default())
-        ));
-    }
-
-    #[test]
-    fn reflink_quota_credit_cannot_overcommit_the_configured_physical_budget() {
-        let mut node = node();
-        node["limits"]["diskMiB"] = (60 * 1024).into();
+        let gib = 1024 * MIB;
+        node["diskCapacity"]["usedBytes"] = (40 * gib).into();
+        node["diskCapacity"]["freeBytes"] = (100 * gib).into();
+        node["diskCapacity"]["ownedBytes"] = json!({ "one": 30 * gib });
         let attempts = [crate::attempt_fixture::attempt(
-            &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 32768 } }),
+            &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 40 * 1024 } }),
         )
         .unwrap()];
-        assert!(fits(
-            &node,
-            &attempts,
-            16 * 1024 * MIB,
-            Model::Exclusive(PreparationCharges::default())
-        ));
-        assert!(!fits(
-            &node,
-            &attempts,
-            16 * 1024 * MIB,
-            Model::Reflink {
-                preparations: PreparationCharges::default(),
-                reusable_bytes: 0
-            }
-        ));
+        let model = Model::Exclusive(PreparationCharges::default());
+        assert!(!fits(&node, &attempts, 45 * gib, model));
+        assert!(
+            fits(&node, &attempts, 45 * gib, model.pressure_floor()),
+            "uncertain active ownership is not proof of pressure"
+        );
+        assert!(fits(&node, &attempts, 20 * gib, model));
+        node["diskCapacity"]["freeBytes"] = (50 * gib).into();
+        assert!(!fits(&node, &attempts, 20 * gib, model));
+        node["diskCapacity"]["capturedAt"] = (now() - 31_000).into();
+        assert!(!fits(&node, &attempts, 0, model));
     }
 
     #[test]
@@ -1197,7 +1133,6 @@ mod tests {
         let gib = 1024 * MIB;
         node["limits"]["diskMiB"] = (200 * 1024).into();
         node["diskCapacity"]["freeBytes"] = (66 * gib).into();
-        let sample = observation(&node).unwrap();
         let attempts = [crate::attempt_fixture::attempt(
             &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 32768 } }),
         )
@@ -1215,7 +1150,6 @@ mod tests {
                     PreparationCharges::default(),
                     &node,
                     &attempts,
-                    &sample
                 )
             ));
             assert!(!fits(
@@ -1228,7 +1162,6 @@ mod tests {
                     PreparationCharges::default(),
                     &node,
                     &attempts,
-                    &sample
                 )
             ));
         }
@@ -1249,8 +1182,7 @@ mod tests {
                 node["id"] = node_id.clone().into();
                 node["limits"]["diskMiB"] = (200 * 1024).into();
                 node["diskCapacity"]["freeBytes"] = (66 * gib).into();
-                let sample = observation(&node).unwrap();
-                db.put_node_fixture(&node)?;
+                db.put_node_fixture(&json!({ "id": node_id }))?;
                 db.put_attempt_fixture(&json!({
                     "id": attempt, "nodeId": node_id, "resources": {"diskMiB": 32768}
                 }))?;
@@ -1277,7 +1209,6 @@ mod tests {
                         pending_stages(db, &node_id, &stamp(at), &HashSet::new())?,
                         &node,
                         &attempts,
-                        &sample,
                     ))
                 };
                 let pending = estimate(5)?;

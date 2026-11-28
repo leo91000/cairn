@@ -109,12 +109,13 @@ retirement still prevents another expiry when its node disconnects.
 contract. Queued work takes no reservation. An active conversation's existing
 allowance is never reduced.
 The manager can request a reclamation measurement when its pending startup
-reservations are not yet visible to the controller. On reflink-enabled XFS,
-quota-charged blocks do not reduce physical promises because rewriting shared
-extents can allocate additional blocks without increasing the quota charge.
-An early expiration must be necessary even if the active allocations prove
-exclusive, and its measured prefix must also cover the conservative admission
-estimate.
+reservations are not yet visible to the controller. The quota and aggregate
+pool counters can change independently during a heartbeat. Without coherent
+attribution, admission keeps the full active allowance in its upper bound.
+Early expiry also requires a lower bound that assumes those allowances are
+already backed, so uncertain ownership can make placement wait but cannot
+cause a deletion. On reflink-enabled XFS, rewriting shared extents can allocate
+additional blocks without increasing the quota charge.
 Same-node resumes can reuse recently measured exclusive extents of the retained
 generation.
 Legacy journals stored on the controller filesystem are accounted separately
