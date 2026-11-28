@@ -1723,6 +1723,19 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
     )
     .unwrap();
 
+    // The owner opened the converted conversation before the later reply.
+    // The old conversation predates writer attestations.
+    conn.execute(
+        "INSERT INTO account_read_starts VALUES('fixture-owner',?1)",
+        [t0 - 1000],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO account_reads VALUES('fixture-owner','chat',?1,?2)",
+        params![converted_after_pruning, t0],
+    )
+    .unwrap();
+
     // Seed legacy account_reads & account_dismissals (1 active snooze, 1 permanent dismiss).
     conn.execute(
         "INSERT INTO account_reads VALUES('owner-acct','chat',?1,?2)",
@@ -2309,6 +2322,21 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     };
+    let conversations = get(&owner, "/api/chats").await;
+    let previous_conversation = conversations
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|chat| chat["id"] == converted_after_pruning)
+        .unwrap();
+    assert_eq!(previous_conversation["status"], "succeeded");
+    assert_eq!(previous_conversation["personParticipated"], false);
+    assert_eq!(previous_conversation["unread"], true);
+    assert_eq!(
+        previous_conversation["originRule"]["ruleId"],
+        active_mission_id
+    );
+
     let retained_group = service
         .store
         .read(move |db| {

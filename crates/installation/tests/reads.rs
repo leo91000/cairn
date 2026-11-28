@@ -628,6 +628,73 @@ async fn restoring_and_expiring_a_snooze_both_remind_the_account_of_an_idle_conv
 }
 
 #[tokio::test]
+async fn a_withdrawn_question_cannot_restore_an_older_snooze() {
+    let app = App::new().await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let listed = app.get(&app.owner, "/api/chats").await;
+    let previous = find(&listed, "id", chat_id);
+    let run = text(previous, "runId").to_owned();
+    let observed_at = previous["readAt"].as_i64().unwrap();
+
+    app.service
+        .store
+        .transaction({
+            let run = run.clone();
+            move |db| {
+                db.update_run_boundary_fixture(
+                    &run,
+                    &json!({ "status": "running", "finishedAt": null }),
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let until = now() + 60_000;
+    let action = json!({ "kind": "snooze", "finishedAt": observed_at, "until": until });
+    let (status, snoozed) = app.snooze(&app.owner, chat_id, action.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{snoozed}");
+    assert_eq!(snoozed["snoozedUntil"], until);
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let question_id = id();
+    let question = json!({
+        "id": question_id, "chatId": chat_id, "runId": run, "blocking": false,
+        "source": "cairn", "status": "pending", "createdAt": now(),
+        "fields": [{ "id": "response", "title": "What should I do next?", "mode": "single", "options": [] }],
+    });
+    app.service
+        .store
+        .transaction(move |db| db.save_question(&serde_json::from_value(question)?))
+        .await
+        .unwrap();
+
+    let listed = app.get(&app.owner, "/api/chats").await;
+    let pending = find(&listed, "id", chat_id);
+    assert_eq!(pending["pendingQuestions"], 1);
+    assert!(pending["snoozedUntil"].is_null());
+
+    let (status, withdrawn) = app
+        .request(
+            &app.owner,
+            "POST",
+            &format!("/api/chats/{chat_id}/questions/{question_id}/cancel"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{withdrawn}");
+    let listed = app.get(&app.owner, "/api/chats").await;
+    let withdrawn = find(&listed, "id", chat_id);
+    assert_eq!(withdrawn["pendingQuestions"], 0);
+    assert!(withdrawn["snoozedUntil"].is_null());
+
+    let (status, delayed) = app.snooze(&app.owner, chat_id, action).await;
+    assert_eq!(status, StatusCode::OK, "{delayed}");
+    assert!(delayed["snoozedUntil"].is_null());
+}
+
+#[tokio::test]
 async fn preparation_failure_surfaces_after_an_acknowledged_and_snoozed_turn() {
     let app = App::new().await;
     let chat = app.finished_chat().await;

@@ -1155,6 +1155,8 @@ fn link_converted_mission_runs(
             "ruleName": rule_name,
             "schedule": true,
             "legacyRun": {
+                // These runs were already ordinary conversations in v38.
+                "convertedBeforeUpgrade": true,
                 // The v38 converter admitted only successful mission runs.
                 "status": "succeeded",
                 "finishedAt": finished_at,

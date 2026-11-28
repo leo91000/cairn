@@ -65,15 +65,29 @@ fn activity_at(chat: &Value) -> Option<i64> {
         .or_else(|| chat["updatedAt"].as_i64())
 }
 
-fn snooze_activity_at(chat: &Value) -> Option<i64> {
-    activity_at(chat).max(chat["lastActivityAt"].as_i64())
+fn snooze_activity_at(db: &Db<'_>, chat: &Value) -> Result<Option<i64>> {
+    Ok(activity_at(chat)
+        .max(chat["lastActivityAt"].as_i64())
+        .max(db.latest_question_at(text(chat, "id"))?))
+}
+
+/// Already-converted v38 chats keep their ordinary attention behavior even
+/// when an older conversation has no attested writer entries.
+fn was_ordinary_conversation(db: &Db<'_>, chat: &str) -> Result<bool> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM hook_rule_conversations
+         WHERE chat_id=? AND json_extract(origin,'$.legacyRun.convertedBeforeUpgrade')=1)",
+        )?
+        .query_row([chat], |row| row.get(0))?)
 }
 
 /// Opening a synchronized conversation acknowledges a due reminder, including
 /// one for an idle conversation that has never run.
 pub(crate) fn detail_reminder(db: &Db<'_>, account: &str, chat: &mut Value) -> Result<()> {
     if chat["lifecycle"] == "active"
-        && let Some(activity_at) = snooze_activity_at(chat)
+        && let Some(activity_at) = snooze_activity_at(db, chat)?
         && let Some(until) = db.snoozed_until(account, text(chat, "id"), activity_at)?
         && until <= now()
     {
@@ -147,13 +161,22 @@ impl Reads {
             let finished = matches!(status, Some("succeeded" | "failed" | "interrupted"))
                 && chat["paused"] != true;
             let standalone = chat["requestedBy"].is_null();
-            let wants_attention =
-                question || blocked || (standalone && (failed || (finished && !quiet_rule)));
+            let wants_attention = question
+                || blocked
+                || (standalone
+                    && (failed
+                        || (finished && (!quiet_rule || was_ordinary_conversation(db, &id)?))));
 
             let activity_at = activity_at(chat);
-            let matching_snooze = self.snoozes.get(&id).copied().filter(|snooze| {
-                snooze_activity_at(chat).is_some_and(|observed| observed <= snooze.finished_at)
-            });
+            let matching_snooze = match self.snoozes.get(&id).copied() {
+                Some(snooze)
+                    if snooze_activity_at(db, chat)?
+                        .is_some_and(|observed| observed <= snooze.finished_at) =>
+                {
+                    Some(snooze)
+                }
+                _ => None,
+            };
             chat["snoozedUntil"] =
                 matching_snooze.map_or(Value::Null, |snooze| snooze.until.into());
 
@@ -331,7 +354,7 @@ pub(crate) async fn snooze(
                     .transpose()?
                     .flatten()
                     .and_then(|run| run["finishedAt"].as_i64());
-                let (_, question_at) = db.pending_question_summary(&chat)?;
+                let question_at = db.latest_question_at(&chat)?;
                 let failure_at =
                     crate::chats::preparation_failure(db, &conversation)?.map(|failure| failure.at);
                 let activity_at = question_at

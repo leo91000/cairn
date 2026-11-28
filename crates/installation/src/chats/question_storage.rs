@@ -148,6 +148,14 @@ impl Db<'_> {
         self.load_questions(chat)
     }
 
+    /// Snooze activity survives answer or withdrawal of a question.
+    pub(crate) fn latest_question_at(&self, chat: &str) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT max(created_at) FROM chat_questions WHERE chat_id=?")?
+            .query_row([chat], |row| row.get(0))?)
+    }
+
     /// Card metadata needs the visible pending count, without definition children.
     pub(crate) fn pending_question_summary(&self, chat: &str) -> Result<(u32, Option<i64>)> {
         Ok(self.0.prepare_cached("SELECT count(*),max(q.created_at) FROM chat_questions q WHERE q.chat_id=?1 AND q.status='pending' AND NOT EXISTS(SELECT 1 FROM question_import_metadata m WHERE m.question_id=q.id AND m.expires<=?2)")?
