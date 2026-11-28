@@ -248,7 +248,7 @@ internal fun ScheduleAgentDialog(
             ) {
                 OutlinedTextField(
                     name,
-                    { name = it.take(100) },
+                    { name = it },
                     Modifier.fillMaxWidth(),
                     label = { Text("Nom") },
                     singleLine = true,

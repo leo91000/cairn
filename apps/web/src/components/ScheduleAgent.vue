@@ -104,7 +104,7 @@ async function save() {
       <UiAlert v-if="error">
         {{ error }}
       </UiAlert>
-      <label>Name<input v-model="name" required maxlength="100"></label>
+      <label>Name<input v-model="name" required></label>
       <VirtualSelect
         v-model="agent"
         label="Agent"

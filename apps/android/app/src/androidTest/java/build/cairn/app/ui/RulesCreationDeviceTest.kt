@@ -141,7 +141,8 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                         .isNotEmpty()
                 }
                 compose.onNodeWithText("Programmer un agent").performClick()
-                compose.onNodeWithText("Nom").performTextInput("Revue du matin")
+                val name = "Revue du matin".padEnd(99, 'a') + "📚"
+                compose.onNodeWithText("Nom").performTextInput(name)
                 compose.onNodeWithText("Brief").performTextInput("Examiner les changements.")
                 compose
                     .onNodeWithText("Prévisualiser les prochaines dates")
@@ -157,6 +158,7 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                         .isNotEmpty()
                 }
                 val definition = requestBody.get().obj("definition")!!
+                assertEquals(name, definition.text("name"))
                 compose.onNodeWithText("Prochaine exécution", substring = true).assertExists()
                 assertEquals("clock", definition.obj("trigger").text("type"))
                 assertEquals("0 9 * * *", definition.obj("trigger").text("cron"))
