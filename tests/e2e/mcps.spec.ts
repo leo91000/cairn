@@ -395,6 +395,14 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
       envKeys: ['API_TOKEN'],
     })
 
+    // A failing connection comes first, with its reason and the action that fixes it.
+    await page.goto(workspacePath('/mcps'))
+    await expect(page.locator('.mcp-row').filter({ hasText: 'Local tooling' })).not.toHaveAttribute('data-health', 'connected')
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: width === 1440 ? 1000 : 844 })
+      await page.screenshot({ path: testInfo.outputPath(`dark-${width}-list-states.png`), fullPage: true, animations: 'disabled' })
+    }
+
     // The open actions menu floats above the header instead of squeezing the name.
     await page.goto(workspacePath(`/mcps/${id}`))
     const heading = page.getByRole('heading', { name: 'Design workspace', exact: true, level: 1 })
