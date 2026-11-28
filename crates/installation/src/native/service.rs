@@ -2133,6 +2133,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         mode["error"] = error.message.into();
         atomic_write(&state.join(mode::FILE), &serde_json::to_vec(&mode)?).await?;
     }
+    let capacity = Arc::default();
     let controller = Controller {
         bootstrap: bootstrap::Registry::new(
             crate::nodes::component_runtime(),
@@ -2146,12 +2147,12 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         data,
         state,
         active: Arc::default(),
-        capacity: Arc::default(),
+        capacity: Arc::clone(&capacity),
         mounted: Arc::default(),
         leases: Arc::default(),
         admission: Arc::default(),
         exclusive: Arc::default(),
-        base_warmer: Arc::default(),
+        base_warmer: Arc::new(super::bases_warmer::Warmer::new(capacity)),
         budget: Arc::new(Mutex::new(budget)),
         mode: Arc::new(Mutex::new(mode)),
         changed: Arc::default(),

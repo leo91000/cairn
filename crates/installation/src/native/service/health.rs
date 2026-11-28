@@ -69,6 +69,8 @@ impl Controller {
             observation.can_measure_reclaimable = false;
             observation.reflink_pool = false;
             observation.retained_inventory_busy = false;
+            observation.preparation_bytes.clear();
+            observation.other_preparation_bytes = 0;
         }
         let disk_growth = serde_json::to_value(observation)?;
         Ok(json!({

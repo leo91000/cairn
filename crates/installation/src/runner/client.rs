@@ -31,6 +31,11 @@ struct Controller {
     token: String,
 }
 
+fn native_preparation_refused(status: StatusCode, reason: Option<&str>) -> bool {
+    status == StatusCode::INSUFFICIENT_STORAGE
+        && reason == Some(crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM)
+}
+
 /// Normalize explicit controller capacity refusals into the manager's wait contract.
 fn startup_rejection(status: StatusCode, reason: Option<&str>) -> (String, bool) {
     let mut message = format!("Execution controller rejected startup (HTTP {status}).");
@@ -47,8 +52,7 @@ fn startup_rejection(status: StatusCode, reason: Option<&str>) -> (String, bool)
                     | "Shared node resources are under pressure."
             )
         )
-        || status == StatusCode::INSUFFICIENT_STORAGE
-            && reason == Some(crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM);
+        || native_preparation_refused(status, reason);
     if capacity {
         return (
             format!(
@@ -83,7 +87,8 @@ impl Controller {
             }
 
             let error = serde_json::from_slice::<Value>(&body).unwrap_or_default();
-            let (message, capacity_rejection) = startup_rejection(status, error["error"].as_str());
+            let reason = error["error"].as_str();
+            let (message, capacity_rejection) = startup_rejection(status, reason);
             let message = run_output::redact(&message, std::slice::from_ref(&self.token));
 
             // Only an explicit rejection proves that the native agent never started.
@@ -92,6 +97,7 @@ impl Controller {
                 "type": "runner.start_rejected",
                 "message": message,
                 "capacityRejection": capacity_rejection,
+                "nativePreparationRefusal": native_preparation_refused(status, reason),
             });
 
             let mut stdout = tokio::io::stdout();

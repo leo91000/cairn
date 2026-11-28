@@ -542,6 +542,27 @@ pub(super) fn physical_preparations(
     })
 }
 
+pub(super) fn preparation_claims(
+    state: &Path,
+    filesystem: &Path,
+) -> Result<(std::collections::HashMap<String, u64>, u64)> {
+    let device = std::fs::metadata(filesystem)?.dev();
+    let mut pool = std::collections::HashMap::new();
+    let mut elsewhere = 0u64;
+    for (path, record) in preparations(state)? {
+        match record.physical {
+            Some(claim) if claim.device == device => {
+                if let Some(attempt) = path.file_name().and_then(|name| name.to_str()) {
+                    pool.insert(attempt.to_owned(), claim.remaining);
+                }
+            }
+            Some(claim) => elsewhere = elsewhere.saturating_add(claim.remaining),
+            None => elsewhere = elsewhere.saturating_add(record.bytes),
+        }
+    }
+    Ok((pool, elsewhere))
+}
+
 /// A bounded seed may have materialized data since its last receipt update.
 /// Use only exclusive, already allocated bytes from the recorded inode.
 pub(super) fn reconciled_physical_preparations(

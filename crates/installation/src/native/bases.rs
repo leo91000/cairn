@@ -573,7 +573,7 @@ impl Bases {
         if required > disk::available(limit, used)
             || required.saturating_add(disk::physical_reserve(
                 &self.state,
-                &pool,
+                &workspace::data_root(&self.state),
                 policy,
                 capacity.f_blocks.saturating_mul(capacity.f_frsize),
             )) > host_free

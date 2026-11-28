@@ -557,6 +557,7 @@ impl Execution<'_> {
                     c.recovery_deadline_ms = None;
                     c.record_launch(launched_turn.clone());
                     c.start_rejected = Some(false);
+                    c.native_preparation_refused_at = None;
                     c.output_interrupted = None;
                     c.provider_failure_attempt = None;
                     c.antigravity_retry_execution = None;

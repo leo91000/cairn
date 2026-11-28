@@ -1348,6 +1348,10 @@ fn observe(volume: std::sync::Weak<Volume>) {
                 // Project statfs can report a virtual quota. Observe the whole
                 // pool here; the independent capacity monitor handles task limits.
                 let pool = workspace::data_root(&state);
+                if super::disk::active_allowances_only(&state) {
+                    let (_, free) = storage::policy::physical_space(&pool)?;
+                    return Ok(free <= super::disk::METADATA_RESERVE);
+                }
                 let (total, free) = storage::policy::space(&pool)?;
                 let policy = match std::fs::read(state.join("storage-policy.json")) {
                     Ok(bytes) => storage::policy::from_persisted(&bytes)?,

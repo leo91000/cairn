@@ -302,14 +302,20 @@ impl Capacity {
                     .unwrap_or(true);
             // Observe owned backing and commitments before free space. A late
             // allocation cannot increase attribution against an earlier free sample.
-            let preparation_bytes = if active_only {
-                super::disk::physical_preparations(&state, filesystem, None)?
-                    .saturating_add(super::disk::METADATA_RESERVE)
+            let (preparation_bytes, other_preparation_bytes) = if active_only {
+                super::disk::preparation_claims(&state, filesystem)?
             } else {
-                0
+                (HashMap::new(), 0)
             };
-            let (_, free_bytes) = crate::storage::policy::space(filesystem)?;
-            let free_bytes = free_bytes.saturating_sub(preparation_bytes);
+            let free_bytes = if active_only {
+                let pending = crate::storage::cache::pending_write_bytes();
+                crate::storage::policy::physical_space(filesystem)?
+                    .1
+                    .saturating_sub(pending)
+                    .saturating_sub(super::disk::METADATA_RESERVE)
+            } else {
+                crate::storage::policy::space(filesystem)?.1
+            };
             let max_retained = targets
                 .values()
                 .map(|(_, _, allowance)| *allowance)
@@ -339,6 +345,8 @@ impl Capacity {
                 can_measure_reclaimable,
                 reflink_pool,
                 retained_inventory_busy,
+                preparation_bytes,
+                other_preparation_bytes,
                 stamp: None,
                 requests,
             })
@@ -540,12 +548,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn negotiated_observation_subtracts_preparation_commitments_from_free_space() {
+    async fn negotiated_observation_reports_preparation_commitments_by_attempt() {
         let state = tempfile::tempdir().unwrap();
         let capacity = Capacity::default();
+        let attempt = crate::config::id();
         let reservation = super::super::disk::Preparation::reserve_on(
             state.path(),
-            &crate::config::id(),
+            &attempt,
             1024 * MIB,
             state.path(),
         )
@@ -556,6 +565,7 @@ mod tests {
         assert!(legacy_wire.get("stamp").is_none());
         assert!(legacy_wire.get("reclaimable").is_none());
         assert!(legacy_wire.get("measuringReclaimable").is_none());
+        assert!(legacy_wire.get("preparationBytes").is_none());
 
         super::super::disk::use_active_allowances(state.path())
             .await
@@ -563,10 +573,8 @@ mod tests {
         let negotiated = capacity.report(state.path(), 0, u64::MAX).await.unwrap();
         drop(reservation);
         let released = capacity.report(state.path(), 0, u64::MAX).await.unwrap();
-        // Statvfs observations can vary with concurrent writers on the test host.
-        // The preparation reserves 1 GiB without allocating anything on disk.
-        assert!(negotiated.free_bytes.saturating_add(512 * MIB) < legacy.free_bytes);
-        assert!(negotiated.free_bytes.saturating_add(512 * MIB) < released.free_bytes);
+        assert_eq!(negotiated.preparation_bytes[&attempt], 1024 * MIB);
+        assert!(released.preparation_bytes.is_empty());
     }
 
     #[tokio::test]

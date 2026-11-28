@@ -86,6 +86,9 @@ pub struct RunCheckpoint {
     /// Explicit controller rejection of this attempt; absent is not proof of rejection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_rejected: Option<bool>,
+    /// Canonical physical refusal before the first native environment started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_preparation_refused_at: Option<i64>,
     /// Output was truncated for this attempt; completion may be missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_interrupted: Option<bool>,

@@ -103,6 +103,14 @@ impl<'a> Request<'a> {
         let only = |field: &str| run[field].as_str().is_none_or(|only| only == id);
         // An existing environment stays where it is unless it is moving.
         let existing = self.moving || self.checkpoint["nodeId"].as_str().is_none_or(|p| p == id);
+        let retrying_stale_refusal = self.checkpoint["nativePreparationRefusedNode"] == id
+            && self.checkpoint["nativePreparationRefusedAt"]
+                .as_i64()
+                .is_some_and(|at| {
+                    now().saturating_sub(at) < FRESH_HEARTBEAT_MS
+                        && super::disk_capacity::observation(node)
+                            .is_none_or(|sample| sample.captured_at <= at)
+                });
         let local_unconfigured = node["local"] == true && !configured;
         // Development's shared process is not an available VM controller.
         let automatic_needs_controller = policy(&run["snapshot"]["agent"])["backend"] == "auto"
@@ -136,6 +144,7 @@ impl<'a> Request<'a> {
             && allowed(&self.access["nodes"], id)
             && only("pinnedNodeId")
             && existing
+            && !retrying_stale_refusal
             && node["revoked"] != true
             && node["accepting"] == true
             && ready
@@ -418,6 +427,36 @@ struct Snapshot {
     retiring: Vec<String>,
 }
 
+fn allow_retry_placement(checkpoint: &mut Value, run: &Value, attempts: &[Attempt]) {
+    if !checkpoint["nativePreparationRefusedAt"].is_number()
+        || checkpoint["startRejected"] != true
+        || checkpoint["launched"] == true
+        || checkpoint["workspaceInitialized"] == true
+        || !run["sessionId"].is_null()
+        || !run["environmentExpiredAt"].is_null()
+    {
+        return;
+    }
+    let (Some(node), Some(runner)) = (
+        checkpoint["nodeId"].as_str(),
+        checkpoint["runnerId"].as_str(),
+    ) else {
+        return;
+    };
+    // Keep the real checkpoint binding available to fencing. Selection can
+    // try another node once the positively rejected attempt is released.
+    if attempts.iter().any(|attempt| {
+        attempt.id == runner
+            && attempt.run_id == run["id"]
+            && attempt.node_id == node
+            && attempt.role == AttemptRole::Execution
+            && attempt.released
+    }) {
+        checkpoint["nativePreparationRefusedNode"] = node.to_owned().into();
+        checkpoint["nodeId"] = Value::Null;
+    }
+}
+
 impl Snapshot {
     fn load(db: &Db<'_>, run: &Value, configured: bool) -> Result<Self> {
         // Both backend decisions must see fresh ancestor edges in the same
@@ -442,19 +481,22 @@ impl Snapshot {
                 node["id"] != LOCAL_NODE_ID,
             )
         });
+        let attempts = db.attempts()?;
+        let mut checkpoint = if run["environmentState"] == "expired" {
+            json!({})
+        } else {
+            super::db_checkpoint(db, text(run, "id"))?
+        };
+        allow_retry_placement(&mut checkpoint, run, &attempts);
         Ok(Self {
             access: policy(&agent),
             priorities: agent["nodePriorities"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default(),
-            checkpoint: if run["environmentState"] == "expired" {
-                json!({})
-            } else {
-                super::db_checkpoint(db, text(run, "id"))?
-            },
+            checkpoint,
             nodes,
-            attempts: db.attempts()?,
+            attempts,
             volumes: db.list("node-volumes")?,
             retiring: crate::environment_expiration::retiring_nodes(db, text(run, "id"))?,
         })
@@ -498,32 +540,36 @@ impl Snapshot {
             {
                 continue;
             }
-            let (model, pressure) = pressure_release_state(db, node)?;
+            let (model, pressure) = pressure_release_state(db, node, &self.attempts)?;
             let Some(resources) = request.resources_for(node, model.negotiated()) else {
                 continue;
             };
             let mut reuse = true;
-            if let Some(crate::environment_expiration::ReclaimState::Waiting(before)) = pressure {
-                // Independent work can proceed if it fits both measurements
-                // without credit for a retained disk that may be disappearing.
-                reuse = false;
+            if let Some(
+                crate::environment_expiration::ReclaimState::Waiting(before)
+                | crate::environment_expiration::ReclaimState::Failed(before),
+            ) = pressure
+            {
+                // The pre-delete observation bounds how much space is available
+                // independently of this retirement. The live report below still
+                // has to be fresh. Never reuse the disk currently being removed.
+                reuse = request.run_id() != before.victim;
                 let allowance = resources
                     .disk_mi_b
                     .saturating_mul(super::disk_capacity::MIB);
-                if !serde_json::from_value::<super::disk_capacity::Observation>(before).is_ok_and(
-                    |sample| {
-                        sample.is_current()
-                            && super::disk_capacity::admission_shortfall(
-                                node,
-                                &self.attempts,
-                                &sample,
-                                request.run_id(),
-                                allowance,
-                                false,
-                                model,
-                            ) == 0
-                    },
-                ) {
+                if !serde_json::from_value::<super::disk_capacity::Observation>(before.observation)
+                    .is_ok_and(|sample| {
+                        super::disk_capacity::admission_shortfall(
+                            node,
+                            &self.attempts,
+                            &sample,
+                            request.run_id(),
+                            allowance,
+                            reuse && !request.replacing(text(node, "id")),
+                            sample.retirement_model(node, &self.attempts),
+                        ) == 0
+                    })
+                {
                     full.push(fleet.describe(request, node)?);
                     continue;
                 }
@@ -648,6 +694,7 @@ enum Reservation {
 fn pressure_release_state(
     db: &Db<'_>,
     node: &Value,
+    attempts: &[Attempt],
 ) -> Result<(
     DiskModel,
     Option<crate::environment_expiration::ReclaimState>,
@@ -664,7 +711,7 @@ fn pressure_release_state(
         &pressure.stamp,
         sample.captured_at,
     )
-    .map(|state| (pressure.model(), Some(state)))
+    .map(|state| (pressure.model(node, attempts, &sample), Some(state)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -754,13 +801,13 @@ impl Snapshot {
                     .disk_mi_b
                     .saturating_mul(super::disk_capacity::MIB),
                 true,
-                pressure.model(),
+                pressure.model(node, &self.attempts, &sample),
             );
             match pressure_reclaim_state(db, id, &pressure.stamp, sample.captured_at)? {
                 ReclaimState::Waiting(_) => {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
                 }
-                ReclaimState::Failed => continue,
+                ReclaimState::Failed(_) => continue,
                 ReclaimState::Available if needed == 0 => continue,
                 ReclaimState::Available => {}
             }
@@ -899,13 +946,19 @@ pub(super) fn waiting_disk_bytes(db: &Db<'_>, node: &Value, attempts: &[Attempt]
         let Some(resources) = request.resources_for(node, false) else {
             continue;
         };
-        return Ok(super::disk_capacity::admission_bytes(
-            node,
-            attempts,
-            request.run_id(),
-            resources.disk_mi_b.saturating_mul(1_048_576),
-            !request.replacing(text(node, "id")),
-        ));
+        let allowance = resources.disk_mi_b.saturating_mul(1_048_576);
+        return Ok(
+            super::disk_capacity::observation(node).map_or(allowance, |sample| {
+                super::disk_capacity::admission_bytes(
+                    node,
+                    attempts,
+                    &sample,
+                    request.run_id(),
+                    allowance,
+                    !request.replacing(text(node, "id")),
+                )
+            }),
+        );
     }
     Ok(0)
 }
@@ -1495,6 +1548,42 @@ mod tests {
     use super::*;
     use crate::node_fixture::DbNodeFixture;
 
+    #[test]
+    fn a_released_initial_native_preparation_refusal_does_not_pin_automatic_admission() {
+        let captured = now() - 1;
+        let mut checkpoint = json!({
+            "nodeId": "preferred", "runnerId": "attempt", "startRejected": true,
+            "nativePreparationRefusedAt": captured,
+        });
+        let run = json!({"id":"run","snapshot":{"agent":{"access":{"backend":"native"}}}});
+        let access = json!({"backend":"native","nodes":["preferred","fallback"]});
+        let mut attempt = crate::attempt_fixture::attempt(
+            &json!({"id":"attempt", "runId":"run", "nodeId":"preferred"}),
+        )
+        .unwrap();
+        allow_retry_placement(&mut checkpoint, &run, std::slice::from_ref(&attempt));
+        assert_eq!(checkpoint["nodeId"], "preferred");
+        attempt.released = true;
+        allow_retry_placement(&mut checkpoint, &run, &[attempt]);
+        assert!(checkpoint["nodeId"].is_null());
+
+        let node = |id| {
+            json!({
+                "id": id, "accepting": true, "lastSeen": now(),
+                "executionReady": true, "runtimeId": super::super::component_runtime(),
+                "capabilities": {"backend": "native"},
+                "diskCapacity": {"protocol": 1, "capturedAt": captured, "freeBytes": 1,
+                    "usedBytes": 0, "ownedBytes": {}, "requests": []},
+            })
+        };
+        let request = Request::new(&run, &access, &checkpoint);
+        let mut preferred = node("preferred");
+        assert!(!request.eligible(&preferred, true));
+        assert!(request.eligible(&node("fallback"), true));
+        preferred["diskCapacity"]["capturedAt"] = (captured + 1).into();
+        assert!(request.eligible(&preferred, true));
+    }
+
     #[tokio::test]
     async fn native_pressure_reclaims_oldest_idle_before_using_the_fallback() {
         use super::super::disk_capacity::MIB;
@@ -1597,7 +1686,7 @@ mod tests {
                 let run = json!({
                     "id": queued, "snapshot": {"agent": {"access": {"backend": "native"}}},
                 });
-                let snapshot = Snapshot {
+                let mut snapshot = Snapshot {
                     access: json!({"backend": "native", "nodes": [&primary, &fallback]}),
                     priorities: vec![json!(primary), json!(fallback)],
                     checkpoint: Value::Null,
@@ -1722,6 +1811,31 @@ mod tests {
                 small["resources"] = json!({ "diskMiB": 8192 });
                 let small = Request::new(&small, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(snapshot.select(db, &small, true)?.node["id"], primary);
+
+                // Unlink may restore space before the controller durably acknowledges
+                // the deletion. Independent work still fits and large work falls back.
+                let mut retirement = db.list("environment-retirements")?.remove(0);
+                retirement["error"] = "The node did not acknowledge retirement.".into();
+                db.put("environment-retirements", &retirement)?;
+                let mut baseline = db.list("native-capacity-reclaims")?.remove(0);
+                baseline["before"]["capturedAt"] = (stamp - 31_000).into();
+                db.put("native-capacity-reclaims", &baseline)?;
+                let mut refreshed = snapshot.nodes[0].clone();
+                let mut sample = super::super::disk_capacity::observation(&refreshed).unwrap();
+                sample.free_bytes = 40 * 1024 * MIB;
+                sample.used_bytes = 60 * 1024 * MIB;
+                sample.stamp = Some(serde_json::from_value(json!({
+                    "bootId": "fixture", "bootMs": 20,
+                }))?);
+                super::super::disk_capacity::save_observation(db, &mut refreshed, &mut sample)?;
+                snapshot.nodes[0] = refreshed;
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+                assert_eq!(snapshot.select(db, &small, true)?.node["id"], primary);
+                let mut resuming = run.clone();
+                resuming["id"] = newer.into();
+                resuming["resources"] = json!({ "diskMiB": 24576 });
+                let resuming = Request::new(&resuming, &snapshot.access, &snapshot.checkpoint);
+                assert_eq!(snapshot.select(db, &resuming, true)?.node["id"], primary);
                 Ok(())
             })
             .await

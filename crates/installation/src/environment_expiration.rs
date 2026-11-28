@@ -43,8 +43,13 @@ const PRESSURE_RECLAIMS: &str = "native-capacity-reclaims";
 
 pub(crate) enum ReclaimState {
     Available,
-    Waiting(Value),
-    Failed,
+    Waiting(BeforeRetirement),
+    Failed(BeforeRetirement),
+}
+
+pub(crate) struct BeforeRetirement {
+    pub victim: String,
+    pub observation: Value,
 }
 
 fn pressure_reclaim_key(node: &str) -> String {
@@ -61,7 +66,11 @@ pub(crate) fn pressure_reclaim_state(
     let Some(reclaim) = db.get(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))? else {
         return Ok(ReclaimState::Available);
     };
-    let waiting = || ReclaimState::Waiting(reclaim["before"].clone());
+    let before = || BeforeRetirement {
+        victim: text(&reclaim, "victim").to_owned(),
+        observation: reclaim["before"].clone(),
+    };
+    let waiting = || ReclaimState::Waiting(before());
     if let Some(at) = reclaim["releasedAt"].as_i64() {
         let release_stamp: Option<PoolStamp> =
             serde_json::from_value(reclaim["releaseStamp"].clone()).ok();
@@ -84,11 +93,11 @@ pub(crate) fn pressure_reclaim_state(
         .into_iter()
         .find(|entry| entry.nodes.iter().any(|id| id == node));
     Ok(match retirement {
-        Some(entry) if entry.error.is_some() => ReclaimState::Failed,
+        Some(entry) if entry.error.is_some() => ReclaimState::Failed(before()),
         Some(_) => waiting(),
         // Administrative removal can retire this request outside the worker.
         // Never use an unconfirmed shortfall to start a second deletion.
-        None => ReclaimState::Failed,
+        None => ReclaimState::Failed(before()),
     })
 }
 
@@ -112,14 +121,14 @@ pub(crate) fn confirm_pressure_release(
 }
 
 pub(crate) fn reclaim_under_pressure(db: &Db<'_>, node: &str, victim: &str) -> Result<()> {
-    let before = db.node_boundary(node)?.unwrap_or_default();
+    let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
     request_in(db, victim, &Expiration::new(Cause::Inactivity), false)?;
     db.put(
         PRESSURE_RECLAIMS,
         &json!({
             "id": pressure_reclaim_key(node),
             "victim": victim,
-            "before": before["diskCapacity"],
+            "before": before,
         }),
     )?;
     db.audit(

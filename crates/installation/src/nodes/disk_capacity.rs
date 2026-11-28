@@ -61,6 +61,10 @@ pub(crate) struct Observation {
     pub reflink_pool: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retained_inventory_busy: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub preparation_bytes: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub other_preparation_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<PoolStamp>,
     pub requests: Vec<GrowthRequest>,
@@ -85,33 +89,103 @@ pub(super) struct PressureSample {
     pub can_measure_reclaimable: bool,
     pub reflink_pool: bool,
     pub retained_busy_since: Option<i64>,
+    pub preparation_bytes: HashMap<String, u64>,
+    #[serde(default)]
+    pub other_preparation_bytes: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PreparationCharges {
+    pool: u64,
+    other: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Model {
     Legacy,
-    Exclusive,
-    Reflink,
+    Exclusive(PreparationCharges),
+    Reflink(PreparationCharges),
 }
 
 impl Model {
     pub(super) fn negotiated(self) -> bool {
         self != Self::Legacy
     }
+
+    fn preparations(self) -> PreparationCharges {
+        match self {
+            Self::Legacy => PreparationCharges::default(),
+            Self::Exclusive(bytes) | Self::Reflink(bytes) => bytes,
+        }
+    }
 }
 
 impl PressureSample {
-    pub(super) fn model(&self) -> Model {
-        if self.reflink_pool {
-            Model::Reflink
-        } else {
-            Model::Exclusive
-        }
+    pub(super) fn model(
+        &self,
+        node: &Value,
+        attempts: &[super::attempts::Attempt],
+        sample: &Observation,
+    ) -> Model {
+        model(
+            self.reflink_pool,
+            &self.preparation_bytes,
+            self.other_preparation_bytes,
+            node,
+            attempts,
+            sample,
+        )
     }
 
     pub(super) fn waiting_for_retained_inventory(&self) -> bool {
         self.retained_busy_since
             .is_some_and(|since| now().saturating_sub(since) < 2 * super::HEARTBEAT_INTERVAL_MS)
+    }
+}
+
+fn model(
+    reflink_pool: bool,
+    preparation_bytes: &HashMap<String, u64>,
+    other_preparation_bytes: u64,
+    node: &Value,
+    attempts: &[super::attempts::Attempt],
+    sample: &Observation,
+) -> Model {
+    let mut pending = preparation_bytes
+        .values()
+        .copied()
+        .fold(0, u64::saturating_add);
+    for attempt in attempts
+        .iter()
+        .filter(|a| a.node_id == node["id"] && super::is_active_attempt(a))
+    {
+        let Some(&claim) = preparation_bytes.get(&attempt.id) else {
+            continue;
+        };
+        let owned = if reflink_pool {
+            0
+        } else {
+            sample.owned_bytes.get(&attempt.id).copied().unwrap_or(0)
+        };
+        let remaining = attempt
+            .resources
+            .disk_mi_b
+            .saturating_mul(MIB)
+            .saturating_sub(owned);
+        pending = pending.saturating_sub(claim.min(remaining));
+    }
+    let charges = PreparationCharges {
+        pool: pending,
+        other: other_preparation_bytes,
+    };
+    if reflink_pool {
+        Model::Reflink(charges)
+    } else {
+        Model::Exclusive(charges)
     }
 }
 
@@ -174,6 +248,8 @@ pub(super) fn save_observation(
                 "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
                 "reflinkPool": std::mem::take(&mut sample.reflink_pool),
                 "retainedBusySince": retained_busy_since,
+                "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
+                "otherPreparationBytes": std::mem::take(&mut sample.other_preparation_bytes),
             }),
         )?;
     } else {
@@ -184,6 +260,8 @@ pub(super) fn save_observation(
     sample.can_measure_reclaimable = false;
     sample.reflink_pool = false;
     sample.retained_inventory_busy = false;
+    sample.preparation_bytes.clear();
+    sample.other_preparation_bytes = 0;
     node["diskCapacity"] = serde_json::to_value(sample)?;
     Ok(())
 }
@@ -193,7 +271,40 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
     value.is_current().then_some(value)
 }
 
+/// Preserve the original pool usage and preparation commitments until the
+/// retirement can be independently confirmed.
+pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Observation>> {
+    let Some(node) = db.node_boundary(id)? else {
+        return Ok(None);
+    };
+    let Some(mut sample) = observation(&node) else {
+        return Ok(None);
+    };
+    let Some(pressure) = pressure_sample(db, &node, &sample)? else {
+        return Ok(None);
+    };
+    sample.reflink_pool = pressure.reflink_pool;
+    sample.preparation_bytes = pressure.preparation_bytes;
+    sample.other_preparation_bytes = pressure.other_preparation_bytes;
+    Ok(Some(sample))
+}
+
 impl Observation {
+    pub(super) fn retirement_model(
+        &self,
+        node: &Value,
+        attempts: &[super::attempts::Attempt],
+    ) -> Model {
+        model(
+            self.reflink_pool,
+            &self.preparation_bytes,
+            self.other_preparation_bytes,
+            node,
+            attempts,
+            self,
+        )
+    }
+
     pub(super) fn is_current(&self) -> bool {
         self.protocol == 1
             && now()
@@ -244,13 +355,15 @@ pub(super) fn accounting(
     });
     let model = pressure_sample(db, node, &sample)?
         .as_ref()
-        .map_or(Model::Legacy, PressureSample::model);
+        .map_or(Model::Legacy, |pressure| {
+            pressure.model(node, attempts, &sample)
+        });
     let (pool_reserve, host_reserve) = reserves(node, limit_bytes(node), model.negotiated());
     Ok(json!({
         "capturedAt": sample.captured_at,
         "localBytes": sample.used_bytes,
         "unusedGrantedBytes": unused(attempts, node, &sample).0,
-        "hostFreeBytes": sample.free_bytes,
+        "hostFreeBytes": sample.free_bytes.saturating_sub(model.preparations().pool),
         "hostReserveBytes": host_reserve,
         "poolReserveBytes": pool_reserve,
         "unconsolidatedBytes": unconsolidated
@@ -312,7 +425,7 @@ fn shortfall(
     let promised = unused(attempts, node, sample).0.saturating_add(additional);
     // XFS project quota charges shared blocks to each reflink. A later CoW
     // write can allocate those blocks without increasing the quota usage.
-    let physical = if model == Model::Reflink {
+    let physical = if matches!(model, Model::Reflink(_)) {
         attempts
             .iter()
             .filter(|attempt| attempt.node_id == node["id"] && super::is_active_attempt(attempt))
@@ -320,10 +433,12 @@ fn shortfall(
             .fold(allowance, u64::saturating_add)
     } else {
         promised
-    };
+    }
+    .saturating_add(model.preparations().pool);
     sample
         .used_bytes
         .saturating_add(physical)
+        .saturating_add(model.preparations().other)
         .saturating_add(pool_reserve)
         .saturating_sub(limit)
         .max(
@@ -357,27 +472,26 @@ pub(super) fn admission_shortfall(
     reuse: bool,
     model: Model,
 ) -> u64 {
-    let additional = admission_bytes(node, attempts, run, allowance, reuse);
+    let additional = admission_bytes(node, attempts, sample, run, allowance, reuse);
     shortfall(node, attempts, sample, additional, allowance, model)
 }
 
 pub(super) fn admission_bytes(
     node: &Value,
     attempts: &[super::attempts::Attempt],
+    sample: &Observation,
     run: &str,
     allowance: u64,
     reuse: bool,
 ) -> u64 {
     let credit = if reuse {
-        observation(node).map_or(0, |sample| {
-            sample
-                .retained_bytes
-                .get(run)
-                .copied()
-                .unwrap_or(0)
-                .min(unused(attempts, node, &sample).1)
-                .min(allowance)
-        })
+        sample
+            .retained_bytes
+            .get(run)
+            .copied()
+            .unwrap_or(0)
+            .min(unused(attempts, node, sample).1)
+            .min(allowance)
     } else {
         0
     };
@@ -399,6 +513,14 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || sample.owned_bytes.len() > 4096
         || sample.retained_bytes.len() > 4096
         || sample.reclaimable.len() > 4096
+        || sample.preparation_bytes.len() > 4096
+        || sample.other_preparation_bytes > (1 << 60)
+        || sample
+            .preparation_bytes
+            .values()
+            .copied()
+            .fold(0, u64::saturating_add)
+            > (1 << 60)
         || sample.requests.len() > 4096
         || sample.used_bytes > (1 << 60)
         || sample.free_bytes > (1 << 60)
@@ -422,17 +544,22 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
     {
         db.remove(PRESSURE_MEASUREMENTS, &measurement)?;
     }
+    let mut attempts = db.attempts()?;
     let model = if sample.stamp.is_none() {
         Model::Legacy
-    } else if sample.reflink_pool {
-        Model::Reflink
     } else {
-        Model::Exclusive
+        model(
+            sample.reflink_pool,
+            &sample.preparation_bytes,
+            sample.other_preparation_bytes,
+            node,
+            &attempts,
+            &sample,
+        )
     };
     let task_limit_mib = crate::task_storage::limit_mib(db)?;
     node["diskGrowthProtocol"] = 1.into();
     save_observation(db, node, &mut sample)?;
-    let mut attempts = db.attempts()?;
     let waiting = if !model.negotiated() && !requests.is_empty() {
         super::placement::waiting_disk_bytes(db, node, &attempts)?
     } else {
@@ -550,20 +677,45 @@ mod tests {
             .unwrap(),
         ];
         // 20 used + (32 - 10) promised + 32 newcomer = 74 GiB.
-        assert!(fits(&node, &attempts, 32 * 1024 * MIB, Model::Exclusive));
-        assert!(!fits(&node, &attempts, 64 * 1024 * MIB, Model::Exclusive));
+        assert!(fits(
+            &node,
+            &attempts,
+            32 * 1024 * MIB,
+            Model::Exclusive(PreparationCharges::default())
+        ));
+        assert!(!fits(
+            &node,
+            &attempts,
+            64 * 1024 * MIB,
+            Model::Exclusive(PreparationCharges::default())
+        ));
         node["diskCapacity"]["freeBytes"] = (30 * 1024 * MIB).into();
         assert!(!fits(&node, &attempts, 8 * 1024 * MIB, Model::Legacy));
-        assert!(!fits(&node, &attempts, 8 * 1024 * MIB, Model::Reflink));
-        assert!(fits(&node, &attempts, 8 * 1024 * MIB, Model::Exclusive));
+        assert!(!fits(
+            &node,
+            &attempts,
+            8 * 1024 * MIB,
+            Model::Reflink(PreparationCharges::default())
+        ));
+        assert!(fits(
+            &node,
+            &attempts,
+            8 * 1024 * MIB,
+            Model::Exclusive(PreparationCharges::default())
+        ));
         assert!(!fits(
             &node,
             &attempts,
             8 * 1024 * MIB + 1,
-            Model::Exclusive
+            Model::Exclusive(PreparationCharges::default())
         ));
         node["diskCapacity"]["capturedAt"] = (now() - 31_000).into();
-        assert!(!fits(&node, &attempts, 0, Model::Exclusive));
+        assert!(!fits(
+            &node,
+            &attempts,
+            0,
+            Model::Exclusive(PreparationCharges::default())
+        ));
     }
 
     #[test]
@@ -574,8 +726,61 @@ mod tests {
             &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 32768 } }),
         )
         .unwrap()];
-        assert!(fits(&node, &attempts, 16 * 1024 * MIB, Model::Exclusive));
-        assert!(!fits(&node, &attempts, 16 * 1024 * MIB, Model::Reflink));
+        assert!(fits(
+            &node,
+            &attempts,
+            16 * 1024 * MIB,
+            Model::Exclusive(PreparationCharges::default())
+        ));
+        assert!(!fits(
+            &node,
+            &attempts,
+            16 * 1024 * MIB,
+            Model::Reflink(PreparationCharges::default())
+        ));
+    }
+
+    #[test]
+    fn preparation_already_in_an_active_allowance_only_counts_once() {
+        let mut node = node();
+        let gib = 1024 * MIB;
+        node["limits"]["diskMiB"] = (200 * 1024).into();
+        node["diskCapacity"]["freeBytes"] = (66 * gib).into();
+        let sample = observation(&node).unwrap();
+        let attempts = [crate::attempt_fixture::attempt(
+            &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 32768 } }),
+        )
+        .unwrap()];
+        for reflink in [false, true] {
+            let covered = HashMap::from([("one".to_owned(), 10 * gib)]);
+            let independent = HashMap::from([("staging".to_owned(), 15 * gib)]);
+            assert!(fits(
+                &node,
+                &attempts,
+                32 * gib,
+                model(reflink, &covered, 0, &node, &attempts, &sample)
+            ));
+            assert!(!fits(
+                &node,
+                &attempts,
+                32 * gib,
+                model(reflink, &independent, 0, &node, &attempts, &sample)
+            ));
+        }
+    }
+
+    #[test]
+    fn staging_on_another_filesystem_only_consumes_the_shared_budget() {
+        let mut node = node();
+        let gib = 1024 * MIB;
+        node["diskCapacity"]["freeBytes"] = (32 * gib).into();
+        let budget = Model::Exclusive(PreparationCharges {
+            pool: 0,
+            other: 50 * gib,
+        });
+        assert!(!fits(&node, &[], 32 * gib, budget));
+        node["limits"]["diskMiB"] = (110 * 1024).into();
+        assert!(fits(&node, &[], 32 * gib, budget));
     }
 
     #[test]
@@ -585,14 +790,19 @@ mod tests {
         node["diskCapacity"]["usedBytes"] = (256 * MIB).into();
         node["diskCapacity"]["freeBytes"] = (32_512 * MIB).into();
         node["diskCapacity"]["retainedBytes"] = json!({ "resuming": 256 * MIB });
-        assert!(!fits(&node, &[], 32_768 * MIB, Model::Exclusive));
+        assert!(!fits(
+            &node,
+            &[],
+            32_768 * MIB,
+            Model::Exclusive(PreparationCharges::default())
+        ));
         assert!(admission_fits(
             &node,
             &[],
             "resuming",
             32_768 * MIB,
             true,
-            Model::Exclusive
+            Model::Exclusive(PreparationCharges::default())
         ));
         assert!(!admission_fits(
             &node,
@@ -600,7 +810,7 @@ mod tests {
             "resuming",
             32_768 * MIB,
             true,
-            Model::Reflink
+            Model::Reflink(PreparationCharges::default())
         ));
         assert!(!admission_fits(
             &node,
@@ -608,7 +818,7 @@ mod tests {
             "different-run",
             32_768 * MIB,
             true,
-            Model::Exclusive
+            Model::Exclusive(PreparationCharges::default())
         ));
         assert!(!admission_fits(
             &node,
@@ -616,7 +826,7 @@ mod tests {
             "resuming",
             32_768 * MIB,
             false,
-            Model::Exclusive
+            Model::Exclusive(PreparationCharges::default())
         ));
         let attempts = [crate::attempt_fixture::attempt(
             &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 256 } }),
@@ -629,7 +839,7 @@ mod tests {
             "resuming",
             32_768 * MIB,
             true,
-            Model::Exclusive
+            Model::Exclusive(PreparationCharges::default())
         ));
     }
 
@@ -643,7 +853,12 @@ mod tests {
                 node["diskGrowthProtocol"] = 1.into();
                 assert!(report(db, &mut node, &Value::Null)?.is_null());
                 assert_eq!(node["diskGrowthProtocol"], 1);
-                assert!(!fits(&node, &[], MIB, Model::Exclusive));
+                assert!(!fits(
+                    &node,
+                    &[],
+                    MIB,
+                    Model::Exclusive(PreparationCharges::default())
+                ));
                 Ok(())
             })
             .await
@@ -665,8 +880,18 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(!fits(&node, &attempts, 32 * 1024 * MIB, Model::Exclusive));
+        assert!(!fits(
+            &node,
+            &attempts,
+            32 * 1024 * MIB,
+            Model::Exclusive(PreparationCharges::default())
+        ));
         attempts[0].released = true;
-        assert!(fits(&node, &attempts, 32 * 1024 * MIB, Model::Exclusive));
+        assert!(fits(
+            &node,
+            &attempts,
+            32 * 1024 * MIB,
+            Model::Exclusive(PreparationCharges::default())
+        ));
     }
 }
