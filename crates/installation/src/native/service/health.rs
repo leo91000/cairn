@@ -65,6 +65,19 @@ impl Controller {
         let stamp = disk::active_allowances_only(&self.state)
             .then(crate::nodes::disk_capacity::PoolStamp::capture)
             .flatten();
+        // This phase is sampled before work-pool inode counts. A startup
+        // can only spend its reserved work inodes before marking started.
+        let prepared_work_attempts = if stamp.is_some() {
+            self.active
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, attempt)| attempt.started)
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         let (state, control) = (self.state.clone(), self.data.clone());
         let (capabilities, data_pool, staging) =
             tokio::task::spawn_blocking(move || -> Result<_> {
@@ -96,6 +109,7 @@ impl Controller {
             .await?;
         observation.captured_at = started_at;
         observation.stamp = stamp;
+        observation.prepared_work_attempts = prepared_work_attempts;
         if observation.stamp.is_some() {
             observation.staging = staging;
         }

@@ -32,14 +32,16 @@ struct Controller {
 }
 
 fn native_preparation_refused(status: StatusCode, reason: Option<&str>) -> bool {
-    status == StatusCode::INSUFFICIENT_STORAGE
-        && matches!(
-            reason,
-            Some(
-                crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM
-                    | crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
+    (status == StatusCode::SERVICE_UNAVAILABLE
+        && reason == Some(crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED))
+        || status == StatusCode::INSUFFICIENT_STORAGE
+            && matches!(
+                reason,
+                Some(
+                    crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM
+                        | crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
+                )
             )
-        )
 }
 
 /// Normalize explicit controller capacity refusals into the manager's wait contract.
@@ -52,11 +54,7 @@ fn startup_rejection(status: StatusCode, reason: Option<&str>) -> (String, bool)
     let capacity = status == StatusCode::SERVICE_UNAVAILABLE
         && matches!(
             reason,
-            Some(
-                "All VM slots are occupied."
-                    | "The native execution slot is occupied."
-                    | "Shared node resources are under pressure."
-            )
+            Some("All VM slots are occupied." | "Shared node resources are under pressure.")
         )
         || native_preparation_refused(status, reason);
     if capacity {
@@ -971,6 +969,14 @@ mod tests {
             assert!(message.starts_with(crate::nodes::placement::NO_CAPACITY));
             assert!(capacity);
         }
+        assert!(native_preparation_refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED),
+        ));
+        assert!(!native_preparation_refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("All VM slots are occupied."),
+        ));
         let (_, capacity) = startup_rejection(
             StatusCode::SERVICE_UNAVAILABLE,
             Some("VM controller unavailable"),

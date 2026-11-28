@@ -830,7 +830,7 @@ impl Snapshot {
                 })
                 .transpose()?;
             if let Some(ReclaimState::Waiting(before)) = &release
-                && before.requesting_run == request.run_id()
+                && before.belongs_to(request.run)
             {
                 full.push(fleet.describe(request, node)?);
                 continue;
@@ -872,7 +872,9 @@ impl Snapshot {
                                         sample,
                                         request.run_id(),
                                         allowance,
-                                        reuse && !request.replacing(text(node, "id")),
+                                        reuse
+                                            && staging.verified_quota
+                                            && !request.replacing(text(node, "id")),
                                         staging.charge(model),
                                     ) == 0
                             });
@@ -883,6 +885,7 @@ impl Snapshot {
                         candidate.staging_charge = Some(super::disk_capacity::StagingCharge {
                             bytes: staging.bytes,
                             inodes: preparation.staging_inodes,
+                            work_inodes: staging.work_inodes,
                             shares_pool: staging.storage.shares_pool,
                         });
                     }
@@ -1037,6 +1040,8 @@ struct PreparationCapacity {
     storage: super::disk_capacity::StagingCapacity,
     bytes: u64,
     pending: u64,
+    work_inodes: u64,
+    verified_quota: bool,
     fits: bool,
 }
 
@@ -1099,33 +1104,53 @@ impl Snapshot {
                 attempt.run_id == request.run_id() && attempt.created_at >= environment_since
             })
         };
-        let existing_usage = if own()
-            .any(|attempt| attempt.node_id == id && attempt.disk_materialized)
-        {
-            pressure
-                .retained_quota
-                .get(request.run_id())
-                .filter(|usage| {
-                    super::disk_capacity::matches_retained_generation(own(), id, &usage.attempt_id)
-                })
-                .map(|usage| (usage.bytes, usage.inodes, usage.initialized))
+        let has_retained = own().any(|attempt| attempt.node_id == id && attempt.disk_materialized);
+        let retained = pressure
+            .retained_quota
+            .get(request.run_id())
+            .filter(|usage| {
+                has_retained
+                    && super::disk_capacity::matches_retained_generation(
+                        own(),
+                        id,
+                        &usage.attempt_id,
+                    )
+            });
+        let verified_quota = !has_retained || retained.is_some();
+        let retained_bytes = retained.map_or(0, |usage| usage.bytes);
+        let retained_inodes = retained.map_or(0, |usage| usage.inodes);
+        let inode_limit = capacity.work_quota.inode_limit(allowance);
+        let inode_limit = retained
+            .and_then(|usage| usage.migrated_inode_limit)
+            .map_or(inode_limit, |limit| {
+                limit.for_grant(allowance, retained_inodes, inode_limit)
+            });
+        // An older journal can acquire its first project quota only inside
+        // controller startup. Keep the whole allowance for ordinary admission,
+        // and wait for verified quota evidence before expiring a neighbor.
+        let resume = !verified_quota || retained.is_some_and(|usage| usage.initialized);
+        let work = preparation.workload(resume);
+        let work_inodes = if verified_quota {
+            work.inodes
         } else {
-            Some((0, 0, false))
+            inode_limit
         };
-        let (retained_bytes, retained_inodes, initialized) = existing_usage?;
-        let work = preparation.workload(initialized);
         let extra_per_entry = super::files::entry_allocation(capacity.allocation_unit)
             .saturating_sub(super::files::ENTRY_ALLOCATION);
         let bytes = preparation
             .staging_bytes
             .saturating_add(preparation.staging_inodes.saturating_mul(extra_per_entry));
-        let (pending, pending_inodes) = pressure.pending_staging();
+        let (pending, pending_inodes, pending_work_inodes) = pressure.pending_staging();
         let free_inodes = capacity.free_inodes.saturating_sub(pending_inodes);
         let inodes_fit = if capacity.shares_pool {
-            free_inodes >= preparation.staging_inodes.saturating_add(work.inodes)
+            free_inodes.saturating_sub(pending_work_inodes)
+                >= preparation.staging_inodes.saturating_add(work_inodes)
         } else {
             free_inodes >= preparation.staging_inodes
-                && capacity.work_pool_free_inodes >= work.inodes
+                && capacity
+                    .work_pool_free_inodes
+                    .saturating_sub(pending_work_inodes)
+                    >= work_inodes
         };
         let per_entry = super::files::entry_allocation(capacity.work_quota.allocation_unit);
         let new_bytes = work
@@ -1133,12 +1158,13 @@ impl Snapshot {
             .saturating_add(work.inodes.saturating_mul(per_entry))
             .saturating_add(crate::native::disk::MIB);
         let quota_fits = retained_bytes.saturating_add(new_bytes) <= allowance
-            && retained_inodes.saturating_add(work.inodes)
-                <= capacity.work_quota.inode_limit(allowance);
+            && retained_inodes.saturating_add(work.inodes) <= inode_limit;
         Some(PreparationCapacity {
             storage: capacity,
             bytes,
             pending,
+            work_inodes,
+            verified_quota,
             fits: inodes_fit && quota_fits,
         })
     }
@@ -1159,7 +1185,7 @@ impl Snapshot {
         // An unconfirmed retirement still belongs to this request when its
         // node drops out of the eligible fleet. A ready destination can be
         // used if that first node is no longer able to run the request.
-        for id in crate::environment_expiration::requesting_reclaims(db, request.run_id())? {
+        for id in crate::environment_expiration::requesting_reclaims(db, request.run)? {
             let node = self.nodes.iter().find(|node| node["id"] == id);
             let sample = node.and_then(super::disk_capacity::observation);
             let pressure = node
@@ -1302,7 +1328,7 @@ impl Snapshot {
             match pressure_reclaim_state(db, id, Some(&pressure.stamp), sample.captured_at)? {
                 ReclaimState::Waiting(before) => {
                     let wait = || Pressure::Waiting(text(node, "name").to_owned());
-                    if before.requesting_run == request.run_id() {
+                    if before.belongs_to(request.run) {
                         return Ok(Some(wait()));
                     }
                     if ready.is_none() {
@@ -1340,6 +1366,9 @@ impl Snapshot {
             let Some(staging) = staging.filter(|_| can_expire) else {
                 continue;
             };
+            if !staging.verified_quota {
+                continue;
+            }
             if !staging_fits
                 && !(inspect_source
                     && staging.storage.free_inodes > 0
@@ -1951,6 +1980,7 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     }
     db.save_attempt(&record)?;
     super::disk_capacity::release_stage(db, attempt)?;
+    let returned_provisional = rejected.is_some();
     if let Some(checkpoint) = rejected {
         restore_rejected_automatic_backend(db, &record, checkpoint)?;
     }
@@ -1958,6 +1988,14 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     let Some(mut volume) = db.get("node-volumes", &volume_id)? else {
         return Ok(());
     };
+    if returned_provisional && volume["materializedBy"] == record.id {
+        // Keep staged-file cleanup scope without counting a working volume
+        // that this controller positively refused to create.
+        volume["materialized"] = false.into();
+        volume["materializedBy"] = Value::Null;
+        volume["activeDiskMiB"] = Value::Null;
+        volume["stagingCleanup"] = true.into();
+    }
     if !record.disk_materialized {
         volume["diskMiB"] = volume["diskMiB"]
             .as_u64()
@@ -1966,6 +2004,7 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
             .into();
     }
     let unused = volume["materialized"] != true
+        && volume["stagingCleanup"] != true
         && !db.attempts()?.iter().any(|a| {
             a.run_id == record.run_id && a.node_id == record.node_id && is_active_attempt(a)
         });
@@ -2057,7 +2096,11 @@ pub(crate) async fn materialize_authorized(
             let mut volume = db
                 .get("node-volumes", &id)?
                 .ok_or_else(|| Error::conflict("Missing disk allocation."))?;
+            if volume["materialized"] != true {
+                volume["materializedBy"] = record.id.clone().into();
+            }
             volume["materialized"] = true.into();
+            volume["stagingCleanup"] = Value::Null;
             volume["activeDiskMiB"] = record.resources.disk_mi_b.into();
             db.put("node-volumes", &volume)?;
             Ok(())
@@ -2266,6 +2309,7 @@ mod tests {
             let volume_id = format!("{run_id}:{native}");
             let mut volume = db.get("node-volumes", &volume_id)?.unwrap();
             volume["materialized"] = true.into();
+            volume["materializedBy"] = attempt_id.clone().into();
             db.put("node-volumes", &volume)?;
             db.update_run_placement(&run_id, super::super::run_placement::PlacementChanges {
                 node_id: Some(Some(native.clone())), ..Default::default()
@@ -2278,7 +2322,8 @@ mod tests {
             assert!(!db.attempt(&attempt_id)?.unwrap().disk_materialized);
             let volume = db.get("node-volumes", &volume_id)?.unwrap();
             assert_eq!(volume["diskMiB"], 0);
-            assert_eq!(volume["materialized"], true);
+            assert_eq!(volume["materialized"], false);
+            assert_eq!(volume["stagingCleanup"], true);
             let run = db.run(&run_id)?.unwrap();
             assert_eq!(run["snapshot"]["agent"]["access"]["backend"], "auto");
             let attempts = db.attempts()?;
@@ -2641,6 +2686,43 @@ mod tests {
                     })
                 );
 
+                // Retained journals get their first direct quota during
+                // controller startup. They can resume with a full allowance,
+                // but unverified work geometry cannot authorize an expiry.
+                let mut legacy_run = run.clone();
+                legacy_run["id"] = oldest.clone().into();
+                legacy_run["resources"]["diskMiB"] = (8 * 1024).into();
+                let legacy_checkpoint = json!({ "nodeId": primary });
+                let mut legacy = Request::new(&legacy_run, &snapshot.access, &legacy_checkpoint);
+                legacy.preparation = measured_request.preparation;
+                let mut legacy_sample = measured.clone();
+                legacy_sample.stamp = Some(pressure_sample.stamp.clone());
+                legacy_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
+                    work_pool_free_inodes: staging.work_quota.workload_inodes, ..staging
+                });
+                legacy_sample.reclaimable = pressure_sample.reclaimable.clone();
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut legacy_sample)?;
+                let legacy_capacity = super::super::disk_capacity::pressure_sample(
+                    db, &snapshot.nodes[0], &measured,
+                )?.unwrap();
+                let PreparationProof::Measured(seed_bound) = legacy.preparation else {
+                    unreachable!();
+                };
+                let legacy_plan = snapshot.preparation_capacity(
+                    &legacy, &snapshot.nodes[0], &legacy_capacity, 8 * 1024 * MIB, seed_bound,
+                ).unwrap();
+                assert!(legacy_plan.fits);
+                assert!(!legacy_plan.verified_quota);
+                assert_eq!(
+                    legacy_plan.work_inodes,
+                    staging.work_quota.inode_limit(8 * 1024 * MIB)
+                );
+                assert_eq!(snapshot.select(db, &legacy, true)?.node["id"], primary);
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(staging);
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+
                 snapshot.nodes[0]["limits"]["diskMiB"] = generous_budget.clone();
                 measured_request.preparation = PreparationProof::InspectSource;
                 assert_eq!(
@@ -2982,6 +3064,10 @@ mod tests {
                     "a ready fallback can run if the owner node becomes unavailable",
                 );
                 snapshot.nodes[0]["accepting"] = true.into();
+                let mut next_turn = run.clone();
+                next_turn["chatExecution"] = json!({ "messageId": id() });
+                let next_turn = Request::new(&next_turn, &snapshot.access, &snapshot.checkpoint);
+                assert!(snapshot.pressure(db, &next_turn, true, Some(&ready), &HashSet::new())?.is_none());
                 let mut unrelated = run.clone();
                 unrelated["id"] = id().into();
                 let unrelated = Request::new(&unrelated, &snapshot.access, &snapshot.checkpoint);

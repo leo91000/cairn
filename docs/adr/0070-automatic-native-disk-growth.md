@@ -125,7 +125,10 @@ that grant once. An attempt's temporary seed bytes and inodes are reserved
 alongside its workload allowance. The reservation remains through transfer
 until an authenticated acknowledgement and a later controller sample, or until
 the attempt is fenced. Opportunistic archive prefetch also waits for owned
-workloads. Unrelated staging still reduces physical headroom.
+workloads. Work-copy inodes remain reserved until a controller sample observes
+that attempt after setup. Legacy journals can enter the existing conversion path
+with a full allowance. An unverified retained quota cannot justify expiry of
+another environment. Unrelated staging still reduces physical headroom.
 
 Node inventory exposes fresh disk accounting through the existing UI and agent
 interfaces: local usage, unused grants, host free space and reserves, a conservative

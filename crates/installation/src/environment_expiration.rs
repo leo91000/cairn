@@ -49,8 +49,20 @@ pub(crate) enum ReclaimState {
 
 pub(crate) struct BeforeRetirement {
     pub victim: String,
-    pub requesting_run: String,
+    requester: Value,
     pub same_observation: bool,
+}
+
+impl BeforeRetirement {
+    pub(crate) fn belongs_to(&self, run: &Value) -> bool {
+        pressure_requested_by(&self.requester, run)
+    }
+}
+
+fn pressure_requested_by(record: &Value, run: &Value) -> bool {
+    record["requestingRun"] == run["id"]
+        && record["requestingExecution"] == *crate::waits::execution_id(run)
+        && record["requestingRevision"] == run["environmentAdmissionRevision"]
 }
 
 fn pressure_reclaim_key(node: &str) -> String {
@@ -59,11 +71,11 @@ fn pressure_reclaim_key(node: &str) -> String {
 
 /// A request must give its existing retirement time to settle before
 /// considering victims on another node.
-pub(crate) fn requesting_reclaims(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
+pub(crate) fn requesting_reclaims(db: &Db<'_>, run: &Value) -> Result<Vec<String>> {
     Ok(db
         .list(PRESSURE_RECLAIMS)?
         .into_iter()
-        .filter(|record| record["requestingRun"] == run)
+        .filter(|record| pressure_requested_by(record, run))
         .filter_map(|record| {
             text(&record, "id")
                 .strip_prefix(PRESSURE_RECLAIMS)?
@@ -119,7 +131,7 @@ pub(crate) fn pressure_reclaim_state(
             serde_json::from_value(reclaim["before"]["stamp"].clone()).ok();
         BeforeRetirement {
             victim: text(&reclaim, "victim").to_owned(),
-            requesting_run: text(&reclaim, "requestingRun").to_owned(),
+            requester: reclaim.clone(),
             same_observation: stamp.is_some()
                 && saved_stamp.as_ref() == stamp
                 && reclaim["before"]["capturedAt"] == captured_at,
@@ -171,6 +183,7 @@ pub(crate) fn reclaim_under_pressure(
     requesting_run: &str,
 ) -> Result<()> {
     let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
+    let requester = crate::error::required(db.run(requesting_run)?, "Requesting run not found")?;
     let expiration = Expiration {
         preserve_pins: true,
         ..Expiration::new(Cause::Inactivity)
@@ -182,6 +195,8 @@ pub(crate) fn reclaim_under_pressure(
             "id": pressure_reclaim_key(node),
             "victim": victim,
             "requestingRun": requesting_run,
+            "requestingExecution": crate::waits::execution_id(&requester),
+            "requestingRevision": requester["environmentAdmissionRevision"],
             "before": before,
         }),
     )?;
@@ -629,7 +644,10 @@ fn detach_environment_in(
     let mut nodes = db
         .list("node-volumes")?
         .into_iter()
-        .filter(|volume| volume["runId"] == run_id && volume["materialized"] == true)
+        .filter(|volume| {
+            volume["runId"] == run_id
+                && (volume["materialized"] == true || volume["stagingCleanup"] == true)
+        })
         .map(|volume| text(&volume, "nodeId").to_owned())
         .collect::<Vec<_>>();
     for node in [

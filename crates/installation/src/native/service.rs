@@ -667,7 +667,9 @@ impl Controller {
         if self.active.lock().await.len() as u64
             >= self.budget.lock().await["slots"].as_u64().unwrap_or(0)
         {
-            return Err(Error::unavailable("The native execution slot is occupied."));
+            return Err(Error::unavailable(
+                crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
+            ));
         }
         let trace = observation.trace();
         trace.phase(Phase::Plan);

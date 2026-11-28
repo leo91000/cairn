@@ -351,6 +351,7 @@ impl Capacity {
                 preparation_bytes,
                 pool_staging_bytes,
                 other_preparation_bytes,
+                prepared_work_attempts: HashSet::new(),
                 staging: None,
                 stamp: None,
                 requests,
@@ -507,8 +508,8 @@ fn retained_credits(
         }
         let owned = if direct {
             let workload = super::workspace::workload(state, &run)?;
-            let usage = super::quota::usage_with_inodes(&workload).ok();
-            if active_only && let Some((bytes, inodes)) = usage {
+            let usage = super::quota::retained_usage(&workload).ok();
+            if active_only && let Some((bytes, inodes, migrated_inode_limit)) = usage {
                 retained_quota.insert(
                     run.clone(),
                     RetainedQuota {
@@ -516,10 +517,11 @@ fn retained_credits(
                         bytes,
                         inodes,
                         initialized: root.join("initialized").is_file(),
+                        migrated_inode_limit,
                     },
                 );
             }
-            let owned = usage.map_or(0, |(bytes, _)| bytes.min(workspace));
+            let owned = usage.map_or(0, |(bytes, _, _)| bytes.min(workspace));
             if owned > 0 {
                 let allowance = std::fs::read_to_string(directory.join("directory-limit"))
                     .ok()

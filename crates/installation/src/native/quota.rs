@@ -410,7 +410,7 @@ pub(super) fn limit(root_path: &Path, bytes: u64) -> Result<()> {
     let (block_soft, inode_hard, inode_soft) = match owner.migrated_limits {
         Some(limits) if limits.block_hard == blocks => (
             limits.block_soft,
-            limits.inode_hard.max(current.inodes),
+            limits.inode_limit().for_grant(bytes, current.inodes, 0),
             limits.inode_soft,
         ),
         migrated => {
@@ -423,7 +423,9 @@ pub(super) fn limit(root_path: &Path, bytes: u64) -> Result<()> {
             let inode_limit = migrated.map_or(calculated, |limits| {
                 // A byte grant change can use the new pool's geometry, without
                 // stranding either migrated or subsequently admitted files.
-                calculated.max(limits.inode_hard).max(current.inodes)
+                limits
+                    .inode_limit()
+                    .for_grant(bytes, current.inodes, calculated)
             });
             if current.inodes > inode_limit {
                 return Err(Error::conflict(
@@ -465,6 +467,26 @@ pub(super) fn usage_with_inodes(root_path: &Path) -> Result<(u64, u64)> {
     }
     let usage = current(&root, project)?;
     Ok((usage.space, usage.inodes))
+}
+
+pub(super) fn retained_usage(
+    root_path: &Path,
+) -> Result<(
+    u64,
+    u64,
+    Option<crate::nodes::disk_capacity::MigratedInodeLimit>,
+)> {
+    let root = open(root_path)?;
+    let owner = quota_owner(root_path, &root)?;
+    if owner.project == 0 {
+        return Err(Error::conflict("Native directory has no project quota."));
+    }
+    let usage = current(&root, owner.project)?;
+    Ok((
+        usage.space,
+        usage.inodes,
+        owner.migrated_limits.map(MigratedLimits::inode_limit),
+    ))
 }
 
 async fn allocator_lock(state: &Path) -> Result<crate::file_lock::Guard> {
@@ -579,6 +601,15 @@ struct MigratedLimits {
     block_soft: u64,
     inode_hard: u64,
     inode_soft: u64,
+}
+
+impl MigratedLimits {
+    fn inode_limit(self) -> crate::nodes::disk_capacity::MigratedInodeLimit {
+        crate::nodes::disk_capacity::MigratedInodeLimit {
+            block_hard: self.block_hard,
+            inode_hard: self.inode_hard,
+        }
+    }
 }
 
 impl Ownership {

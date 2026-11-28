@@ -2,10 +2,11 @@
 use crate::{config::now, error::Result, store::Db, validation::text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const MIB: u64 = 1_048_576;
 pub(crate) const STEP_MIB: u64 = 8192;
+pub(crate) const NATIVE_SLOT_OCCUPIED: &str = "The native execution slot is occupied.";
 pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks preparation headroom.";
 
 pub(crate) const NATIVE_PREPARATION_SHARED_BUDGET: &str =
@@ -63,6 +64,26 @@ impl WorkQuotaGeometry {
     }
 }
 
+/// A migrated directory can keep a quota whose inode geometry differs from its
+/// current pool. Apply the same limits during admission and controller setup.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MigratedInodeLimit {
+    pub block_hard: u64,
+    pub inode_hard: u64,
+}
+
+impl MigratedInodeLimit {
+    pub(crate) fn for_grant(self, bytes: u64, current_inodes: u64, calculated: u64) -> u64 {
+        let saved = self.inode_hard.max(current_inodes);
+        if bytes / 1024 == self.block_hard {
+            saved
+        } else {
+            saved.max(calculated)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RetainedQuota {
@@ -71,6 +92,8 @@ pub(crate) struct RetainedQuota {
     pub inodes: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub initialized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrated_inode_limit: Option<MigratedInodeLimit>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -112,6 +135,8 @@ pub(crate) struct Observation {
     pub pool_staging_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub other_preparation_bytes: u64,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub prepared_work_attempts: HashSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging: Option<StagingCapacity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +158,7 @@ const NATIVE_REPORT_FIELDS: &[&str] = &[
     "preparationBytes",
     "poolStagingBytes",
     "otherPreparationBytes",
+    "preparedWorkAttempts",
     "staging",
 ];
 
@@ -193,6 +219,8 @@ pub(super) struct PressureSample {
     pub pool_staging_bytes: u64,
     #[serde(default)]
     pub other_preparation_bytes: u64,
+    #[serde(default)]
+    pub prepared_work_attempts: HashSet<String>,
     pub staging: Option<StagingCapacity>,
     #[serde(skip)]
     pending_staging: PreparationCharges,
@@ -209,6 +237,7 @@ pub(super) struct PreparationCharges {
     pending_pool: u64,
     pending_other: u64,
     pending_inodes: u64,
+    pending_work_inodes: u64,
 }
 
 impl PreparationCharges {
@@ -221,6 +250,7 @@ impl PreparationCharges {
             pending_pool: 0,
             pending_other: 0,
             pending_inodes: 0,
+            pending_work_inodes: 0,
             ..self
         }
     }
@@ -230,6 +260,7 @@ impl PreparationCharges {
 pub(super) struct StagingCharge {
     pub bytes: u64,
     pub inodes: u64,
+    pub work_inodes: u64,
     pub shares_pool: bool,
 }
 
@@ -252,6 +283,7 @@ pub(super) fn reserve_stage(
             "nodeId": node,
             "bytes": charge.bytes,
             "inodes": charge.inodes,
+            "workInodes": charge.work_inodes,
             "sharesPool": charge.shares_pool,
         }),
     )?;
@@ -271,7 +303,12 @@ pub(super) fn release_stage(db: &Db<'_>, attempt: &str) -> Result<()> {
     db.remove(STAGE_RESERVATIONS, &stage_key(attempt))
 }
 
-fn pending_stages(db: &Db<'_>, node: &str, stamp: &PoolStamp) -> Result<PreparationCharges> {
+fn pending_stages(
+    db: &Db<'_>,
+    node: &str,
+    stamp: &PoolStamp,
+    prepared_work: &HashSet<String>,
+) -> Result<PreparationCharges> {
     let reservations = db.json_rows(
         "SELECT records.data FROM records JOIN attempts ON attempts.id=json_extract(records.data,'$.attemptId')
          WHERE records.kind=? AND json_extract(records.data,'$.nodeId')=? AND attempts.released=0",
@@ -279,6 +316,10 @@ fn pending_stages(db: &Db<'_>, node: &str, stamp: &PoolStamp) -> Result<Preparat
     )?;
     let mut charge = PreparationCharges::default();
     for stage in reservations {
+        if !prepared_work.contains(text(&stage, "attemptId")) {
+            let inodes = stage["workInodes"].as_u64().unwrap_or(0);
+            charge.pending_work_inodes = charge.pending_work_inodes.saturating_add(inodes);
+        }
         let complete = serde_json::from_value::<PoolStamp>(stage["completedAt"].clone())
             .ok()
             .is_some_and(|at| stamp.after(&at) == Some(true));
@@ -373,10 +414,11 @@ impl Model {
 }
 
 impl PressureSample {
-    pub(super) fn pending_staging(&self) -> (u64, u64) {
+    pub(super) fn pending_staging(&self) -> (u64, u64, u64) {
         (
             self.pending_staging.pending_bytes(),
             self.pending_staging.pending_inodes,
+            self.pending_staging.pending_work_inodes,
         )
     }
 
@@ -552,7 +594,12 @@ pub(super) fn pressure_sample(
     let Ok(mut pressure) = serde_json::from_value::<PressureSample>(value) else {
         return Ok(None);
     };
-    pressure.pending_staging = pending_stages(db, text(node, "id"), &pressure.stamp)?;
+    pressure.pending_staging = pending_stages(
+        db,
+        text(node, "id"),
+        &pressure.stamp,
+        &pressure.prepared_work_attempts,
+    )?;
     Ok(Some(pressure))
 }
 
@@ -591,6 +638,7 @@ pub(super) fn save_observation(
                 "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
                 "poolStagingBytes": std::mem::take(&mut sample.pool_staging_bytes),
                 "otherPreparationBytes": std::mem::take(&mut sample.other_preparation_bytes),
+                "preparedWorkAttempts": std::mem::take(&mut sample.prepared_work_attempts),
                 "staging": sample.staging.take(),
             }),
         )?;
@@ -606,6 +654,7 @@ pub(super) fn save_observation(
     sample.preparation_bytes.clear();
     sample.pool_staging_bytes = 0;
     sample.other_preparation_bytes = 0;
+    sample.prepared_work_attempts.clear();
     sample.staging = None;
     node["diskCapacity"] = serde_json::to_value(sample)?;
     Ok(())
@@ -847,6 +896,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
     if sample.protocol != 1
         || !(0..=30_000).contains(&age)
         || sample.owned_bytes.len() > 4096
+        || sample.prepared_work_attempts.len() > 4096
         || sample.retained_bytes.len() > 4096
         || sample.retained_quota.len() > 4096
         || sample.reclaimable.len() > 4096
@@ -900,7 +950,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         let preparations = PreparationCharges {
             pool: sample.pool_staging_bytes,
             other: sample.other_preparation_bytes,
-            ..pending_stages(db, text(node, "id"), stamp)?
+            ..pending_stages(db, text(node, "id"), stamp, &sample.prepared_work_attempts)?
         };
         model(
             sample.reflink_pool,
@@ -1186,20 +1236,23 @@ mod tests {
 
     #[tokio::test]
     async fn an_active_native_stage_is_charged_until_a_post_publication_sample() {
-        use crate::attempt_fixture::DbAttemptFixture;
+        use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                let attempt = "preparing";
+                let attempt = crate::config::id();
+                let node_id = crate::config::id();
                 let gib = 1024 * MIB;
                 let mut node = node();
+                node["id"] = node_id.clone().into();
                 node["limits"]["diskMiB"] = (200 * 1024).into();
                 node["diskCapacity"]["freeBytes"] = (66 * gib).into();
                 let sample = observation(&node).unwrap();
+                db.put_node_fixture(&node)?;
                 db.put_attempt_fixture(&json!({
-                    "id": attempt, "nodeId": "node", "resources": {"diskMiB": 32768}
+                    "id": attempt, "nodeId": node_id, "resources": {"diskMiB": 32768}
                 }))?;
                 let attempts = db.attempts()?;
                 let stamp = |boot_ms| PoolStamp {
@@ -1208,11 +1261,12 @@ mod tests {
                 };
                 reserve_stage(
                     db,
-                    attempt,
-                    "node",
+                    &attempt,
+                    &node_id,
                     StagingCharge {
                         bytes: 8 * gib,
                         inodes: 1024,
+                        work_inodes: 4096,
                         shares_pool: true,
                     },
                 )?;
@@ -1220,26 +1274,54 @@ mod tests {
                     Ok(model(
                         false,
                         &HashMap::new(),
-                        pending_stages(db, "node", &stamp(at))?,
+                        pending_stages(db, &node_id, &stamp(at), &HashSet::new())?,
                         &node,
                         &attempts,
                         &sample,
                     ))
                 };
                 let pending = estimate(5)?;
-                assert_eq!(pending_stages(db, "node", &stamp(5))?.pending_inodes, 1024);
+                assert_eq!(
+                    pending_stages(db, &node_id, &stamp(5), &HashSet::new())?.pending_inodes,
+                    1024
+                );
                 assert!(!fits(&node, &attempts, 32 * gib, pending));
                 assert!(fits(&node, &attempts, 32 * gib, pending.pressure_floor()));
-                confirm_stage(db, attempt, &stamp(6))?;
+                confirm_stage(db, &attempt, &stamp(6))?;
                 assert!(!fits(&node, &attempts, 32 * gib, estimate(6)?));
                 assert!(fits(&node, &attempts, 32 * gib, estimate(7)?));
-                assert_eq!(pending_stages(db, "node", &stamp(7))?.pending_inodes, 0);
-                release_stage(db, attempt)?;
+                assert_eq!(
+                    pending_stages(db, &node_id, &stamp(7), &HashSet::new())?.pending_inodes,
+                    0
+                );
+                let complete_stage = pending_stages(db, &node_id, &stamp(7), &HashSet::new())?;
+                assert_eq!(complete_stage.pending_work_inodes, 4096);
+                let complete =
+                    pending_stages(db, &node_id, &stamp(7), &HashSet::from([attempt.clone()]))?;
+                assert_eq!(complete.pending_work_inodes, 0);
+                release_stage(db, &attempt)?;
                 assert!(fits(&node, &attempts, 32 * gib, estimate(5)?));
                 Ok(())
             })
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn migrated_work_quota_uses_the_saved_hard_limit_for_an_unchanged_grant() {
+        let existing = 30 * 1024;
+        let limits = MigratedInodeLimit {
+            block_hard: 32 * 1024 * 1024,
+            inode_hard: 32 * 1024,
+        };
+        assert_eq!(
+            limits.for_grant(32 * 1024 * MIB, existing, 140 * 1024),
+            32 * 1024
+        );
+        assert_eq!(
+            limits.for_grant(36 * 1024 * MIB, existing, 150 * 1024),
+            150 * 1024
+        );
     }
 
     #[test]

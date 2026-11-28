@@ -381,8 +381,10 @@ pub(super) async fn record(
             &run_output::redact(text(&event, "message"), secrets),
             ERROR_LIMIT,
         );
-        let native_preparation_refused =
-            first_rejected && capacity_rejected && event["nativePreparationRefusal"] == true;
+        let native_preparation_refused = first_rejected
+            && capacity_rejected
+            && crate::native::policy::native(&run["snapshot"]["agent"])
+            && event["nativePreparationRefusal"] == true;
         let id = id.to_owned();
         checkpoint
             .update_and_publish(
