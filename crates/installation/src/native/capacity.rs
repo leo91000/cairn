@@ -1,7 +1,7 @@
 //! Native observations and manager-issued allowances; workloads cannot grant space.
 use crate::{
     error::Result,
-    nodes::disk_capacity::{GrowthRequest, MIB, Observation, ReclaimableFootprint, RetainedInodes},
+    nodes::disk_capacity::{GrowthRequest, MIB, Observation, ReclaimableFootprint, RetainedQuota},
 };
 use serde_json::{Value, json};
 use std::{
@@ -266,7 +266,7 @@ impl Capacity {
                 .collect();
             let retained = retained_credits(&state, &active, active_only)?;
             let retained_inventory_busy = retained.is_none();
-            let (retained_bytes, retained_inodes, mut targets) = retained.unwrap_or_default();
+            let (retained_bytes, retained_quota, mut targets) = retained.unwrap_or_default();
             let pool = super::workspace::data_root(&state);
             let filesystem = if pool.exists() { &pool } else { &state };
             let reflink_pool = active_only
@@ -342,7 +342,7 @@ impl Capacity {
                 free_bytes,
                 owned_bytes,
                 retained_bytes,
-                retained_inodes,
+                retained_quota,
                 reclaimable,
                 measuring_reclaimable,
                 can_measure_reclaimable,
@@ -407,7 +407,7 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
 
 type RetainedFootprints = (
     HashMap<String, u64>,
-    HashMap<String, RetainedInodes>,
+    HashMap<String, RetainedQuota>,
     Targets,
 );
 
@@ -418,7 +418,7 @@ fn retained_credits(
 ) -> Result<Option<RetainedFootprints>> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let mut credits = HashMap::new();
-    let mut retained_inodes = HashMap::new();
+    let mut retained_quota = HashMap::new();
     let mut reclaimable = HashMap::new();
     // Diagnostic ownership follows storage -> workspace ordering without
     // advertising foreground intent or waiting behind real storage work.
@@ -436,7 +436,7 @@ fn retained_credits(
     let entries = match std::fs::read_dir(state.join("native")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Some((credits, retained_inodes, reclaimable)));
+            return Ok(Some((credits, retained_quota, reclaimable)));
         }
         Err(error) => return Err(error.into()),
     };
@@ -507,12 +507,13 @@ fn retained_credits(
         let owned = if direct {
             let workload = super::workspace::workload(state, &run)?;
             let usage = super::quota::usage_with_inodes(&workload).ok();
-            if active_only && let Some((_, used)) = usage {
-                retained_inodes.insert(
+            if active_only && let Some((bytes, inodes)) = usage {
+                retained_quota.insert(
                     run.clone(),
-                    RetainedInodes {
+                    RetainedQuota {
                         attempt_id: attempt.clone(),
-                        used,
+                        bytes,
+                        inodes,
                     },
                 );
             }
@@ -533,7 +534,7 @@ fn retained_credits(
         };
         credits.insert(run, owned);
     }
-    Ok(Some((credits, retained_inodes, reclaimable)))
+    Ok(Some((credits, retained_quota, reclaimable)))
 }
 
 #[cfg(test)]

@@ -15,8 +15,30 @@ use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt};
 
 const CHUNK: usize = 65536;
 pub(super) const MAX_ENTRIES: u64 = 1_000_000;
-pub(super) const ENTRY_ALLOCATION: u64 = 5120;
+const DEFAULT_ENTRY_BLOCK: u64 = 4096;
+const ENTRY_METADATA_BYTES: u64 = 1024;
+pub(super) const ENTRY_ALLOCATION: u64 = DEFAULT_ENTRY_BLOCK + ENTRY_METADATA_BYTES;
 pub(super) const AVAILABLE_BUDGET_EXHAUSTED: &str = "workspace_available_budget_exhausted";
+
+pub(super) fn entry_allocation(block_size: u64) -> u64 {
+    block_size
+        .max(DEFAULT_ENTRY_BLOCK)
+        .saturating_add(ENTRY_METADATA_BYTES)
+}
+
+fn seed_path(relative: &Path) -> Result<Option<&str>> {
+    let path = relative
+        .to_str()
+        .ok_or_else(|| Error::bad("Workspace path is not UTF-8."))?;
+    Ok((!path.ends_with(".codex/auth.json")).then_some(path))
+}
+
+fn seed_link(target: PathBuf) -> Result<String> {
+    target
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::bad("Workspace link target is not UTF-8."))
+}
 
 /// An upper bound on the logical bytes and entry creation debits for a seed.
 /// A mutable source can grow afterwards, so the receiver enforces its own cap.
@@ -29,7 +51,9 @@ pub(super) fn staging_inventory(
     let mut entries = 0u64;
     while let Some(path) = pending.pop() {
         let relative = path.strip_prefix(root).map_err(Error::internal)?;
-        if !relative.as_os_str().is_empty() && !include(relative) {
+        if !relative.as_os_str().is_empty()
+            && (!include(relative) || seed_path(relative)?.is_none())
+        {
             continue;
         }
         entries += 1;
@@ -44,6 +68,8 @@ pub(super) fn staging_inventory(
             }
         } else if metadata.is_file() {
             bytes = bytes.saturating_add(metadata.len());
+        } else if metadata.is_symlink() {
+            seed_link(std::fs::read_link(path)?)?;
         }
     }
     Ok((bytes, entries))
@@ -53,7 +79,7 @@ pub(super) fn staging_inventory(
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Entry<'a> {
-    Link { path: &'a str, target: PathBuf },
+    Link { path: &'a str, target: String },
     Directory { path: &'a str, mode: u32 },
     File { path: &'a str, size: u64, mode: u32 },
 }
@@ -84,17 +110,14 @@ pub async fn send_filtered(
             if !include(relative) {
                 continue;
             }
-            let relative = relative
-                .to_str()
-                .ok_or_else(|| Error::bad("Workspace path is not UTF-8."))?;
-            if relative.ends_with(".codex/auth.json") {
+            let Some(relative) = seed_path(relative)? else {
                 continue;
-            }
+            };
             let metadata = tokio::fs::symlink_metadata(&path).await?;
             let kind = metadata.file_type();
             let mode = metadata.permissions().mode() & 0o777;
             if kind.is_symlink() {
-                let target = tokio::fs::read_link(&path).await?;
+                let target = seed_link(tokio::fs::read_link(&path).await?)?;
                 let link = Entry::Link {
                     path: relative,
                     target,
@@ -392,6 +415,22 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             self.poll_flush(cx)
         }
+    }
+
+    #[tokio::test]
+    async fn staging_inventory_rejects_the_same_invalid_utf8_as_the_wire_sender() {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+        let file = root.path().join(&invalid);
+        std::fs::write(&file, b"seed").unwrap();
+        assert!(staging_inventory(root.path(), |_| true).is_err());
+        assert!(send(root.path(), &mut Vec::new()).await.is_err());
+        std::fs::remove_file(file).unwrap();
+        symlink(invalid, root.path().join("link")).unwrap();
+        assert!(staging_inventory(root.path(), |_| true).is_err());
+        assert!(send(root.path(), &mut Vec::new()).await.is_err());
     }
 
     #[tokio::test]

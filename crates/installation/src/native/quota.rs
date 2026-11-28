@@ -1,7 +1,7 @@
 //! Kernel project quotas for native directories, including their managed tmp and Docker data.
 use crate::{
     error::{Error, Result},
-    nodes::disk_capacity::WorkInodeBudget,
+    nodes::disk_capacity::WorkQuotaGeometry,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -193,14 +193,15 @@ fn inode_capacity(pool: &File, status: &libc::statfs) -> Result<u64> {
     Ok(xfs_inode_capacity(&geometry).max(status.f_files))
 }
 
-pub(super) fn project_inode_budget(pool: &Path) -> Result<WorkInodeBudget> {
+pub(super) fn project_quota_geometry(pool: &Path) -> Result<WorkQuotaGeometry> {
     let pool = open(pool)?;
     let status = filesystem(&pool)?;
     let total_bytes = status.f_blocks.saturating_mul(status.f_bsize as u64).max(1);
     let inodes = inode_capacity(&pool, &status)?;
-    Ok(WorkInodeBudget {
+    Ok(WorkQuotaGeometry {
         total_bytes,
         workload_inodes: inodes.saturating_sub((inodes / 100).max(64)),
+        allocation_unit: status.f_bsize as u64,
     })
 }
 
@@ -418,7 +419,7 @@ pub(super) fn limit(root_path: &Path, bytes: u64) -> Result<()> {
             let pool = root_path
                 .parent()
                 .ok_or_else(|| Error::bad("Missing native data pool."))?;
-            let calculated = project_inode_budget(pool)?.limit(bytes);
+            let calculated = project_quota_geometry(pool)?.inode_limit(bytes);
             let inode_limit = migrated.map_or(calculated, |limits| {
                 // A byte grant change can use the new pool's geometry, without
                 // stranding either migrated or subsequently admitted files.

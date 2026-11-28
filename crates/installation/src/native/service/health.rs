@@ -14,7 +14,8 @@ fn controller_staging_capacity(
     pool: &Path,
 ) -> Result<StagingCapacity> {
     let shares_pool = std::fs::metadata(control)?.dev() == std::fs::metadata(pool)?.dev();
-    let free_inodes = crate::nodes::connector::filesystem(control)?.f_favail;
+    let control_stats = crate::nodes::connector::filesystem(control)?;
+    let free_inodes = control_stats.f_favail;
     let work_pool_free_inodes = if shares_pool {
         free_inodes
     } else {
@@ -24,9 +25,10 @@ fn controller_staging_capacity(
         disk::physical_headroom(state, control, &storage::policy::Policy::default(), None)?;
     Ok(StagingCapacity {
         headroom_bytes,
+        allocation_unit: control_stats.f_frsize,
         free_inodes,
         work_pool_free_inodes,
-        work_inode_budget: super::super::quota::project_inode_budget(pool)?,
+        work_quota: super::super::quota::project_quota_geometry(pool)?,
         shares_pool,
     })
 }
@@ -98,7 +100,7 @@ impl Controller {
         }
         if observation.stamp.is_none() {
             observation.reclaimable.clear();
-            observation.retained_inodes.clear();
+            observation.retained_quota.clear();
             observation.measuring_reclaimable = false;
             observation.can_measure_reclaimable = false;
             observation.reflink_pool = false;

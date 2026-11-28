@@ -46,13 +46,14 @@ pub(crate) struct ReclaimableFootprint {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct WorkInodeBudget {
+pub(crate) struct WorkQuotaGeometry {
     pub total_bytes: u64,
     pub workload_inodes: u64,
+    pub allocation_unit: u64,
 }
 
-impl WorkInodeBudget {
-    pub(crate) fn limit(self, bytes: u64) -> u64 {
+impl WorkQuotaGeometry {
+    pub(crate) fn inode_limit(self, bytes: u64) -> u64 {
         let Some(limit) = (u128::from(bytes) * u128::from(self.workload_inodes))
             .checked_div(u128::from(self.total_bytes))
         else {
@@ -64,18 +65,20 @@ impl WorkInodeBudget {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct RetainedInodes {
+pub(crate) struct RetainedQuota {
     pub attempt_id: String,
-    pub used: u64,
+    pub bytes: u64,
+    pub inodes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StagingCapacity {
     pub headroom_bytes: u64,
+    pub allocation_unit: u64,
     pub free_inodes: u64,
     pub work_pool_free_inodes: u64,
-    pub work_inode_budget: WorkInodeBudget,
+    pub work_quota: WorkQuotaGeometry,
     pub shares_pool: bool,
 }
 
@@ -90,7 +93,7 @@ pub(crate) struct Observation {
     #[serde(default)]
     pub retained_bytes: HashMap<String, u64>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub retained_inodes: HashMap<String, RetainedInodes>,
+    pub retained_quota: HashMap<String, RetainedQuota>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -127,7 +130,7 @@ const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
 pub(super) struct PressureSample {
     pub stamp: PoolStamp,
     #[serde(default)]
-    pub retained_inodes: HashMap<String, RetainedInodes>,
+    pub retained_quota: HashMap<String, RetainedQuota>,
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     pub measuring_reclaimable: bool,
     pub can_measure_reclaimable: bool,
@@ -401,7 +404,7 @@ pub(super) fn save_observation(
                 "id": id,
                 "capturedAt": sample.captured_at,
                 "stamp": stamp,
-                "retainedInodes": std::mem::take(&mut sample.retained_inodes),
+                "retainedQuota": std::mem::take(&mut sample.retained_quota),
                 "reclaimable": std::mem::take(&mut sample.reclaimable),
                 "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
                 "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
@@ -416,7 +419,7 @@ pub(super) fn save_observation(
         db.remove(PRESSURE_SAMPLES, &id)?;
     }
     sample.reclaimable.clear();
-    sample.retained_inodes.clear();
+    sample.retained_quota.clear();
     sample.measuring_reclaimable = false;
     sample.can_measure_reclaimable = false;
     sample.reflink_pool = false;
@@ -662,7 +665,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || !(0..=30_000).contains(&age)
         || sample.owned_bytes.len() > 4096
         || sample.retained_bytes.len() > 4096
-        || sample.retained_inodes.len() > 4096
+        || sample.retained_quota.len() > 4096
         || sample.reclaimable.len() > 4096
         || sample.preparation_bytes.len() > 4096
         || sample.other_preparation_bytes > (1 << 60)

@@ -1050,10 +1050,10 @@ impl Snapshot {
                     attempt.run_id == request.run_id() && attempt.created_at >= environment_since
                 })
             };
-            let existing_inodes =
+            let existing_usage =
                 if own().any(|attempt| attempt.node_id == id && attempt.disk_materialized) {
                     pressure
-                        .retained_inodes
+                        .retained_quota
                         .get(request.run_id())
                         .filter(|usage| {
                             super::disk_capacity::matches_retained_generation(
@@ -1062,17 +1062,31 @@ impl Snapshot {
                                 &usage.attempt_id,
                             )
                         })
-                        .map(|usage| usage.used)
+                        .map(|usage| (usage.bytes, usage.inodes))
                 } else {
-                    Some(0)
+                    Some((0, 0))
                 };
+            let staging_bytes = pressure
+                .staging
+                .map_or(preparation.staging_bytes, |capacity| {
+                    let extra_per_entry = super::files::entry_allocation(capacity.allocation_unit)
+                        .saturating_sub(super::files::ENTRY_ALLOCATION);
+                    preparation
+                        .staging_bytes
+                        .saturating_add(preparation.staging_inodes.saturating_mul(extra_per_entry))
+                });
             let staging = pressure.staging.filter(|capacity| {
-                if preparation.payload_bytes > allowance
-                    || existing_inodes.is_none_or(|existing| {
-                        existing.saturating_add(preparation.work_inodes)
-                            > capacity.work_inode_budget.limit(allowance)
-                    })
-                {
+                if existing_usage.is_none_or(|(bytes, inodes)| {
+                    let per_entry =
+                        super::files::entry_allocation(capacity.work_quota.allocation_unit);
+                    let new_bytes = preparation
+                        .payload_bytes
+                        .saturating_add(preparation.work_inodes.saturating_mul(per_entry))
+                        .saturating_add(crate::native::disk::MIB);
+                    bytes.saturating_add(new_bytes) > allowance
+                        || inodes.saturating_add(preparation.work_inodes)
+                            > capacity.work_quota.inode_limit(allowance)
+                }) {
                     return false;
                 }
                 if capacity.shares_pool {
@@ -1083,7 +1097,7 @@ impl Snapshot {
                 }
                 capacity.free_inodes >= preparation.staging_inodes
                     && capacity.work_pool_free_inodes >= preparation.work_inodes
-                    && capacity.headroom_bytes >= preparation.staging_bytes
+                    && capacity.headroom_bytes >= staging_bytes
             });
             let model = pressure.admission_model(node, &self.attempts, &sample, request.run_id());
             let shortfall = |model| {
@@ -1145,13 +1159,10 @@ impl Snapshot {
             {
                 continue;
             }
-            let staging_shortfall = preparation
-                .staging_bytes
-                .saturating_sub(capacity.headroom_bytes);
-            let peak_needed = shortfall(
-                model.with_initial_staging(preparation.staging_bytes, capacity.shares_pool),
-            )
-            .max(staging_shortfall);
+            let staging_shortfall = staging_bytes.saturating_sub(capacity.headroom_bytes);
+            let peak_needed =
+                shortfall(model.with_initial_staging(staging_bytes, capacity.shares_pool))
+                    .max(staging_shortfall);
 
             let mut victims = Vec::new();
             let mut measured = 0u64;
@@ -2239,18 +2250,20 @@ mod tests {
                 };
                 let retained = json!({
                     (&oldest): 12 * 1024 * MIB,
-                    (&newer): 16 * 1024 * MIB,
-                    (&busy): 50 * 1024 * MIB,
+                    (&newer): 20 * 1024 * MIB,
+                    (&busy): 56 * 1024 * MIB,
                 });
                 let mut preferred = node(&primary, 12 * 1024, retained);
                 let preparation = super::super::workspace::initial_preparation_bound(&Value::Null);
                 let staging = super::super::disk_capacity::StagingCapacity {
                     headroom_bytes: preparation.staging_bytes,
+                    allocation_unit: 4096,
                     free_inodes: preparation.staging_inodes,
                     work_pool_free_inodes: preparation.work_inodes,
-                    work_inode_budget: super::super::disk_capacity::WorkInodeBudget {
+                    work_quota: super::super::disk_capacity::WorkQuotaGeometry {
                         total_bytes: 180 * 1024 * MIB,
                         workload_inodes: 180 * 1024 * 1024,
+                        allocation_unit: 4096,
                     },
                     shares_pool: false,
                 };
@@ -2259,8 +2272,8 @@ mod tests {
                 sample["stamp"] = json!({ "bootId": "fixture", "bootMs": 10 });
                 sample["reclaimable"] = json!({
                     (&oldest): { "bytes": 12 * 1024 * MIB, "attemptId": old_attempt },
-                    (&newer): { "bytes": 16 * 1024 * MIB, "attemptId": new_attempt },
-                    (&busy): { "bytes": 50 * 1024 * MIB, "attemptId": busy_attempt },
+                    (&newer): { "bytes": 20 * 1024 * MIB, "attemptId": new_attempt },
+                    (&busy): { "bytes": 56 * 1024 * MIB, "attemptId": busy_attempt },
                 });
                 super::super::disk_capacity::save_observation(
                     db,
@@ -2316,7 +2329,7 @@ mod tests {
                     "createdAt": stamp - 10, "releasedAt": stamp - 5,
                 }))?;
                 let run = json!({
-                    "id": queued, "snapshot": {"agent": {"access": {"backend": "native"}}},
+                    "id": queued, "resources": {"diskMiB":40 * 1024}, "snapshot": {"agent": {"access": {"backend": "native"}}},
                 });
                 let mut snapshot = Snapshot {
                     access: json!({"backend": "native", "nodes": [&primary, &fallback, &higher_priority]}),
@@ -2361,9 +2374,10 @@ mod tests {
                     super::super::disk_capacity::StagingCapacity { free_inodes: 0, ..staging },
                     super::super::disk_capacity::StagingCapacity { work_pool_free_inodes: 0, ..staging },
                     super::super::disk_capacity::StagingCapacity {
-                        work_inode_budget: super::super::disk_capacity::WorkInodeBudget {
+                        work_quota: super::super::disk_capacity::WorkQuotaGeometry {
                             total_bytes: 180 * 1024 * MIB,
                             workload_inodes: 180 * 1024,
+                            allocation_unit: 4096,
                         },
                         ..staging
                     },
@@ -2430,6 +2444,14 @@ mod tests {
                 assert!(
                     snapshot.pressure(db, &small, true, Some(&ready), &HashSet::new())?.is_none(),
                     "a shared fit must not override the task allowance",
+                );
+                seed.set_len(16 * 1024 * MIB - 1)?;
+                small.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &small_allowance)?,
+                );
+                assert!(
+                    snapshot.pressure(db, &small, true, Some(&ready), &HashSet::new())?.is_none(),
+                    "allocation rounding and metadata must also fit the task's byte quota",
                 );
                 seed.set_len(33 * 1024 * MIB)?;
                 assert!(super::super::workspace::prepared_seed_bound(source.path(), &run).is_err());
