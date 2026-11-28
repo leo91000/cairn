@@ -303,8 +303,9 @@ async fn fence_attempt_authorized(
         .and_then(|node| node.as_deref())
         .map(str::to_owned);
     authorize.recheck().await?;
-    if crate::nodes::placement::released_rejected_native_preparation(s, run_id, checkpoint.as_ref())
+    if crate::nodes::placement::rejected_native_preparation_state(s, run_id, checkpoint.as_ref())
         .await?
+        == Some(crate::nodes::placement::RejectedNativePreparation::Released)
     {
         return Ok(FenceDisposition::Fenced);
     }

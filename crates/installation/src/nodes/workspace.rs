@@ -733,7 +733,7 @@ pub(super) async fn seed_with_stop(
                 &mut reader,
                 temp.path(),
                 budget,
-                if reserved { budget } else { SEED_BUDGET_BYTES },
+                SEED_BUDGET_BYTES,
                 |needed| {
                     let (data, keep) = (data.clone(), keep.clone());
                     async move {
@@ -778,7 +778,8 @@ pub(super) async fn seed_with_stop(
         ));
     }
     if let Err(error) = received {
-        if error.message == SEED_OUTGREW_RESERVATION && reserved {
+        let exhausted = error.code.as_deref() == Some(super::files::AVAILABLE_BUDGET_EXHAUSTED);
+        if reserved && (exhausted || error.message == SEED_OUTGREW_RESERVATION) {
             timing.next("reservation_retry");
             drop(temp);
             drop(reservation);
@@ -795,6 +796,9 @@ pub(super) async fn seed_with_stop(
                 publication,
             ))
             .await;
+        }
+        if native_initial && exhausted {
+            return Err(crate::native::ingress::capacity_refusal());
         }
         return Err(error);
     }

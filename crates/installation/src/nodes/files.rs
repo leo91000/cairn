@@ -16,6 +16,7 @@ use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt};
 const CHUNK: usize = 65536;
 const MAX_ENTRIES: u64 = 1_000_000;
 pub(super) const ENTRY_ALLOCATION: u64 = 5120;
+pub(super) const AVAILABLE_BUDGET_EXHAUSTED: &str = "workspace_available_budget_exhausted";
 
 /// An upper bound on the logical bytes and entry creation debits for a seed.
 /// A mutable source can grow afterwards, so the receiver enforces its own cap.
@@ -267,7 +268,11 @@ where
                         .min(maximum.saturating_sub(budget));
                     budget = budget.saturating_add(reclaimed);
                     if used > budget {
-                        return Err(Error::bad("Workspace exceeds node disk budget."));
+                        return Err(Error::coded(
+                            400,
+                            AVAILABLE_BUDGET_EXHAUSTED,
+                            "Workspace exceeds node disk budget.",
+                        ));
                     }
                 }
                 receive_file(reader, &target, size, mode, durability, admit).await?;
@@ -383,6 +388,35 @@ mod tests {
 
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_budget_distinguishes_a_valid_seed_from_the_hard_transfer_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut stream = Vec::new();
+        wire::write(
+            &mut stream,
+            &json!({"path":"payload","kind":"file","size":8}),
+        )
+        .await
+        .unwrap();
+        for (maximum, code) in [(16, Some(AVAILABLE_BUDGET_EXHAUSTED)), (7, None)] {
+            let mut reader = stream.as_slice();
+            let error = receive_admitted(
+                &mut reader,
+                root.path(),
+                4,
+                maximum,
+                |_| std::future::ready(Ok(0)),
+                Durability::StagedTree,
+                &mut |_| Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, 400);
+            assert_eq!(error.code.as_deref(), code);
+            assert!(!root.path().join("payload").exists());
         }
     }
 

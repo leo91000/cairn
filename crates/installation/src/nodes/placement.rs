@@ -462,7 +462,11 @@ struct Snapshot {
     retiring: Vec<String>,
 }
 
-fn allow_retry_placement(checkpoint: &mut Value, run: &Value, attempts: &[Attempt]) {
+fn retryable_native_preparation<'a>(
+    checkpoint: &Value,
+    run: &Value,
+    attempts: &'a [Attempt],
+) -> Option<&'a Attempt> {
     if !checkpoint["nativePreparationRefusedAt"].is_number()
         || checkpoint["startRejected"] != true
         || checkpoint["launched"] == true
@@ -470,17 +474,12 @@ fn allow_retry_placement(checkpoint: &mut Value, run: &Value, attempts: &[Attemp
         || checkpoint["fixedDestinationAdmission"] == true
         || !run["sessionId"].is_null()
     {
-        return;
+        return None;
     }
-    let (Some(node), Some(runner)) = (
-        checkpoint["nodeId"].as_str(),
-        checkpoint["runnerId"].as_str(),
-    ) else {
-        return;
-    };
-    // Keep the real checkpoint binding available to fencing. A refused
-    // replacement cannot orphan an earlier potentially materialized attempt
-    // from the same environment, even if no provider session survived.
+    let node = checkpoint["nodeId"].as_str()?;
+    let runner = checkpoint["runnerId"].as_str()?;
+    // A refused replacement cannot orphan an earlier potentially materialized
+    // attempt from the same environment, even without a provider session.
     let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
     if attempts.iter().any(|attempt| {
         attempt.run_id == run["id"]
@@ -488,33 +487,46 @@ fn allow_retry_placement(checkpoint: &mut Value, run: &Value, attempts: &[Attemp
             && (is_active_attempt(attempt)
                 || attempt.disk_materialized && attempt.created_at >= environment_since)
     }) {
-        return;
+        return None;
     }
-    if attempts.iter().any(|attempt| {
+    attempts.iter().find(|attempt| {
         attempt.id == runner
             && attempt.run_id == run["id"]
             && attempt.node_id == node
             && attempt.role == AttemptRole::Execution
-            && attempt.released
-            && !attempt.disk_materialized
-    }) {
-        checkpoint["nativePreparationRefusedNode"] = node.to_owned().into();
+            && (!attempt.released || !attempt.disk_materialized)
+    })
+}
+
+fn allow_retry_placement(checkpoint: &mut Value, run: &Value, attempts: &[Attempt]) {
+    // Keep the real checkpoint binding available to fencing. A different node
+    // can be selected only after the rejected attempt was durably released.
+    if let Some(attempt) = retryable_native_preparation(checkpoint, run, attempts)
+        && attempt.released
+    {
+        checkpoint["nativePreparationRefusedNode"] = attempt.node_id.clone().into();
         checkpoint["nodeId"] = Value::Null;
     }
 }
 
-/// Recovery may bypass the former node only after a positively rejected
-/// startup has already been fenced and durably released.
-pub(crate) async fn released_rejected_native_preparation(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RejectedNativePreparation {
+    NeedsFence,
+    Released,
+}
+
+/// The former node need not become ready before fencing a rejected startup.
+pub(crate) async fn rejected_native_preparation_state(
     s: &Service,
     run: &str,
     expected: Option<&crate::worker::checkpoint::RunCheckpoint>,
-) -> Result<bool> {
+) -> Result<Option<RejectedNativePreparation>> {
     use crate::worker::checkpoint::RunCheckpoint;
+
     let Some(expected) = expected
         .filter(|saved| saved.native_preparation_refused_at.is_some() && saved.process().is_none())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let expected = expected.clone();
     let run = run.to_owned();
@@ -527,12 +539,20 @@ pub(crate) async fn released_rejected_native_preparation(
                 ));
             }
             let Some(run) = db.run(&run)? else {
-                return Ok(false);
+                return Ok(None);
             };
             let id = text(&run, "id");
-            let mut checkpoint = super::db_checkpoint(db, id)?;
-            allow_retry_placement(&mut checkpoint, &run, &db.run_attempts(id)?);
-            Ok(checkpoint["nativePreparationRefusedNode"].is_string())
+            let checkpoint = super::db_checkpoint(db, id)?;
+            let attempts = db.run_attempts(id)?;
+            Ok(
+                retryable_native_preparation(&checkpoint, &run, &attempts).map(|attempt| {
+                    if attempt.released {
+                        RejectedNativePreparation::Released
+                    } else {
+                        RejectedNativePreparation::NeedsFence
+                    }
+                }),
+            )
         })
         .await
 }
@@ -1115,6 +1135,14 @@ fn check_in(
             &run["environmentAdmissionRevision"],
         )?;
     }
+    // A live placement edit can change the preferred or pinned node without
+    // replacing the workspace. Re-read it before choosing an expiry victim.
+    let persisted = current.as_ref().filter(|current| {
+        run["placementTransition"] != true
+            && !super::run_agent(current).is_empty()
+            && super::run_agent(current) == super::run_agent(run)
+    });
+    let run = persisted.unwrap_or(run);
     let automatic = without_stale_target(db, run)?;
     let run = automatic.as_ref().unwrap_or(run);
     let snapshot = Snapshot::load(db, run, configured)?;
@@ -1123,12 +1151,11 @@ fn check_in(
         return Ok((Ok(()), None));
     }
     let selection = snapshot.select(db, &request, configured);
-    let pressure = if current.as_ref().is_some_and(|current| {
+    let pressure = if persisted.is_some_and(|current| {
         matches!(
             RunStatus::of(current),
             Some(RunStatus::Queued | RunStatus::Running)
         ) && current["cancelRequestedAt"].is_null()
-            && super::run_agent(current) == super::run_agent(run)
             && !snapshot
                 .attempts
                 .iter()
@@ -1877,6 +1904,54 @@ mod tests {
         );
         preferred["diskCapacity"]["capturedAt"] = (captured + 1).into();
         assert!(request.eligible(&preferred, true));
+    }
+
+    #[tokio::test]
+    async fn placement_check_uses_a_pin_set_after_the_worker_read_its_request() {
+        use crate::config::id;
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let primary = id();
+                let pinned = id();
+                let agent = crate::agent_fixture::profile(json!({
+                    "id": id(), "access": {"backend": "firecracker", "nodes": [&primary, &pinned]},
+                }))?;
+                db.save_agent(&agent)?;
+                for (node, accepting) in [(&primary, true), (&pinned, false)] {
+                    db.put_node_fixture(&json!({
+                        "id": node, "name": node, "accepting": accepting, "lastSeen": now(),
+                        "executionReady": true, "runtimeId": super::super::component_runtime(),
+                        "capabilities": {"kvm": true, "diskMiB": 65536},
+                        "limits": {"cpu": 1, "memoryMiB": 512, "diskMiB": 32768},
+                        "slots": 1,
+                    }))?;
+                }
+                let run = id();
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": id(), "createdAt": now(), "status": "queued",
+                        "snapshot": {"agent": agent}, "preferredNodeId": primary,
+                    }),
+                    None,
+                )?;
+                let cached = db.run(&run)?.unwrap();
+                assert!(check_in(db, &cached, true, &HashSet::new())?.0.is_ok());
+                configure_in(db, &run, Some(json!({"pinnedNodeId": pinned})))?;
+                let current = db.run(&run)?.unwrap();
+                assert_eq!(
+                    cached["environmentAdmissionRevision"],
+                    current["environmentAdmissionRevision"]
+                );
+                assert_eq!(current["pinnedNodeId"], pinned);
+                let (result, pressure) = check_in(db, &cached, true, &HashSet::new())?;
+                assert!(is_no_capacity(&result.unwrap_err()));
+                assert!(pressure.is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

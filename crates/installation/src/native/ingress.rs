@@ -13,6 +13,14 @@ use std::{
 
 pub(crate) const CAPACITY_REFUSAL: &str = "native_ingress_capacity";
 
+pub(crate) fn capacity_refusal() -> Error {
+    Error::coded(
+        507,
+        CAPACITY_REFUSAL,
+        "Native ingress exceeds the available physical space or shared allocated budget.",
+    )
+}
+
 /// An isolated runtime makes its blocking filesystem workers inherit the same
 /// quota boundary. Never drop capabilities on a reusable controller thread.
 /// The future must own its storage/access guards; dropping the receiver cannot
@@ -360,11 +368,7 @@ impl Admission {
                 })?
                 .is_some_and(|headroom| required <= headroom);
         if !enough_physical || projected.saturating_add(pending) > limit.saturating_sub(disk::MIB) {
-            return Err(Error::coded(
-                507,
-                CAPACITY_REFUSAL,
-                "Native ingress exceeds the available physical space or shared allocated budget.",
-            ));
+            return Err(capacity_refusal());
         }
         self.submitted = self.submitted.saturating_add(allocation);
         Ok(())

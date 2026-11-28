@@ -500,12 +500,13 @@ pub(crate) async fn node_ready_for_attempt(
         ));
     }
     if !run["cancelRequestedAt"].is_null()
-        || super::placement::released_rejected_native_preparation(
+        || super::placement::rejected_native_preparation_state(
             s,
             run_id,
             current_checkpoint.as_ref(),
         )
         .await?
+        .is_some()
     {
         return Ok(true);
     }

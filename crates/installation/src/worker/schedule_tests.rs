@@ -1540,6 +1540,7 @@ async fn released_native_preparation_recovers_after_the_old_node_goes_offline() 
     saved.native_preparation_refused_at = Some(now());
     saved.store(&service.store, &run).await.unwrap();
     let run_id = run.clone();
+    let testing_attempt = attempt.clone();
     service
         .store
         .transaction(move |db| {
@@ -1547,8 +1548,8 @@ async fn released_native_preparation_recovers_after_the_old_node_goes_offline() 
                 "id": node, "executionReady": false, "capabilities": {"backend":"native"},
             }))?;
             db.put_attempt_fixture(&json!({
-                "id": attempt, "runId": run_id, "nodeId": node, "released": true,
-                "releasedAt": now(), "diskMaterialized": false,
+                "id": testing_attempt, "runId": run_id, "nodeId": node, "released": false,
+                "diskMaterialized": true,
             }))?;
             db.change_run(
                 &run_id,
@@ -1561,6 +1562,35 @@ async fn released_native_preparation_recovers_after_the_old_node_goes_offline() 
         })
         .await
         .unwrap();
+    // Recovery must get as far as fencing when the node drops out before
+    // the first DELETE, but readiness alone does not grant a new attempt.
+    let queued_run = service.store.run(&run).await.unwrap();
+    assert!(
+        crate::nodes::moves::node_ready_for_attempt(&service, &queued_run, Some(&saved))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !service
+            .store
+            .attempt(&attempt)
+            .await
+            .unwrap()
+            .unwrap()
+            .released
+    );
+    crate::nodes::placement::release(&service, &attempt)
+        .await
+        .unwrap();
+    assert!(
+        !service
+            .store
+            .attempt(&attempt)
+            .await
+            .unwrap()
+            .unwrap()
+            .disk_materialized
+    );
     service.worker.tick(&service).await.unwrap();
     let state = service.store.run_state(&run).await.unwrap();
     assert_eq!(state.status, RunStatus::Queued);
