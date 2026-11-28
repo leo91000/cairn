@@ -510,11 +510,25 @@ fn blocks(
     definition: &HookRuleDefinition,
 ) -> Result<Vec<HookRuleBlock>> {
     let mut blocks = Vec::new();
+    // Both apps use the first block as the rule's status. Ended membership
+    // is permanent, even when the legacy mission also arrived disabled.
+    if let Some(at) = row.membership_ended_at {
+        blocks.push(HookRuleBlock {
+            kind: HookRuleBlockKind::MembershipEnded,
+            since: Some(at),
+            reason: "Its creator left the installation. Duplicate it to use it again.".into(),
+        });
+    }
     if let Some(at) = row.disabled_at {
         blocks.push(HookRuleBlock {
             kind: HookRuleBlockKind::Disabled,
             since: Some(at),
-            reason: "Disabled. Its creator can enable it.".into(),
+            reason: if row.membership_ended_at.is_some() {
+                "Disabled."
+            } else {
+                "Disabled. Its creator can enable it."
+            }
+            .into(),
         });
     }
     if let Some(at) = row.emergency_paused_at {
@@ -538,13 +552,6 @@ fn blocks(
             kind: HookRuleBlockKind::RightsLost,
             since: None,
             reason,
-        });
-    }
-    if let Some(at) = row.membership_ended_at {
-        blocks.push(HookRuleBlock {
-            kind: HookRuleBlockKind::MembershipEnded,
-            since: Some(at),
-            reason: "Its creator left the installation. Duplicate it to use it again.".into(),
         });
     }
     Ok(blocks)

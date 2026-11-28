@@ -184,14 +184,20 @@ impl Controller {
                     .timeout(Duration::from_secs(30))
                     .send()
                     .await
-                    .map_err(Error::internal)?;
+                    .map_err(|_| {
+                        Error::unavailable("Provider turn start response was unavailable.")
+                    })?;
                 match response.status() {
                     StatusCode::SERVICE_UNAVAILABLE | StatusCode::ACCEPTED => {
                         // Observe the same attempt while its environment prepares.
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     status if status.is_success() => {
-                        let started: Value = response.json().await.map_err(Error::internal)?;
+                        let body = response.bytes().await.map_err(|_| {
+                            Error::unavailable("Provider turn start response body was interrupted.")
+                        })?;
+                        let started: Value =
+                            serde_json::from_slice(&body).map_err(Error::internal)?;
                         return started["offset"]
                             .as_u64()
                             .ok_or_else(|| Error::bad("Invalid turn start cursor."));
@@ -1142,6 +1148,103 @@ mod physical_result_tests {
             assert!(result.native_cleanup.is_none());
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn provider_turn_start_transport_timeout_is_a_controller_interruption() {
+        use axum::{Router, routing::get, routing::post};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let request_received = Arc::new(Notify::new());
+        let pending_start = request_received.clone();
+        let app = Router::new()
+            .route("/runs/{attempt}", post(|| async { StatusCode::OK }))
+            .route(
+                "/runs/{attempt}/turn/{turn}/start",
+                get(move || async move {
+                    pending_start.notify_one();
+                    std::future::pending::<StatusCode>().await
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}/runs/{}", crate::config::id()),
+            token: "fixture".into(),
+        };
+        let turn = crate::config::id();
+        let run = controller.run_turn(&turn);
+        tokio::pin!(run);
+        tokio::select! {
+            () = request_received.notified() => {}
+            result = &mut run => panic!("turn-start request did not reach the controller: {result:?}"),
+        }
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let error = run.await.unwrap_err();
+        server.abort();
+
+        assert!(error.is_unavailable(), "{error:?}");
+        assert_eq!(
+            error.message,
+            "Provider turn start response was unavailable."
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_turn_start_truncated_response_is_a_controller_interruption() {
+        use tokio::io::AsyncBufReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for (method, response) in [
+                (
+                    "POST ",
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+                (
+                    "GET ",
+                    "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"offset\":",
+                ),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(method), "{line:?}");
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}/runs/{}", crate::config::id()),
+            token: "fixture".into(),
+        };
+
+        let error = controller.run_turn(&crate::config::id()).await.unwrap_err();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(error.is_unavailable(), "{error:?}");
+        assert_eq!(
+            error.message,
+            "Provider turn start response body was interrupted."
+        );
     }
 
     #[tokio::test]

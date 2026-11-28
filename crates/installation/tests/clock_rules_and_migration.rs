@@ -1081,7 +1081,7 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
     conn.execute(
         "INSERT INTO missions(id,agent_id,name,prompt,cron,timezone,enabled,archived,author_id,author_access_id,author_removed,revision,created_at,updated_at, \
          worktree,skills_inherited,native_principals,native_authority_nodes,native_provenance_unknown) \
-         VALUES(?1,?2,'Former member mission','Do work','0 11 * * *','UTC',1,0,'former-member','acc-2',1,'r1',?3,?3,1,1,'[]','[]',0)",
+         VALUES(?1,?2,'Former member mission','Do work','0 11 * * *','UTC',0,0,'former-member','acc-2',1,'r1',?3,?3,1,1,'[]','[]',0)",
         params![removed_mission_id, MAIN_AGENT_ID, t0],
     )
     .unwrap();
@@ -2887,6 +2887,20 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
     let legacy_rule_url = format!("/api/hook-rules/migrated/{removed_mission_id}");
     let legacy_rule = get(&owner, &legacy_rule_url).await;
     assert_eq!(legacy_rule["id"], removed_mission_id);
+    assert_eq!(legacy_rule["blocks"][0]["kind"], "membershipEnded");
+    assert_eq!(legacy_rule["blocks"][1]["kind"], "disabled");
+    assert_eq!(legacy_rule["blocks"][1]["reason"], "Disabled.");
+    assert_eq!(legacy_rule["allowed"]["enable"], false);
+    assert_eq!(legacy_rule["allowed"]["duplicate"], true);
+
+    let listed = get(&owner, "/api/hook-rules").await;
+    let listed_rule = listed["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["id"] == removed_mission_id)
+        .unwrap();
+    assert_eq!(listed_rule["blocks"][0]["kind"], "membershipEnded");
     let request = owner
         .authorize(common::request(
             "DELETE",
