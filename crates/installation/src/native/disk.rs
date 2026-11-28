@@ -42,7 +42,7 @@ async fn staging_lock_path(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(locks.join(run))
 }
 
-const METADATA_RESERVE: u64 = MIB;
+pub(super) const METADATA_RESERVE: u64 = MIB;
 
 pub(crate) fn available(limit: u64, used: u64) -> u64 {
     limit.saturating_sub(used).saturating_sub(METADATA_RESERVE)
@@ -77,9 +77,42 @@ pub(super) fn physical_headroom(
     let peers = physical_preparations(state, filesystem, own_reservation)?;
     let (total, free) = crate::storage::policy::physical_space(filesystem)?;
     Ok(free
-        .saturating_sub(policy.reserve(total))
+        .saturating_sub(physical_reserve(state, filesystem, &policy, total))
         .saturating_sub(crate::storage::cache::pending_write_bytes())
         .saturating_sub(peers))
+}
+
+const ACTIVE_ALLOWANCES: &str = "native-active-allowances-only";
+
+pub(super) async fn use_active_allowances(state: &Path) -> Result<()> {
+    let runtime = crate::nodes::component_runtime();
+    let marker = state.join(ACTIVE_ALLOWANCES);
+    if !tokio::fs::read_to_string(&marker)
+        .await
+        .is_ok_and(|saved| saved == runtime)
+    {
+        super::atomic_write(&marker, runtime.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+/// Controller staging on the host still uses its configured operating reserve.
+pub(super) fn physical_reserve(
+    state: &Path,
+    filesystem: &Path,
+    policy: &crate::storage::policy::Policy,
+    total: u64,
+) -> u64 {
+    if filesystem == super::workspace::data_root(state) && active_allowances_only(state) {
+        0
+    } else {
+        policy.reserve(total)
+    }
+}
+
+pub(super) fn active_allowances_only(state: &Path) -> bool {
+    std::fs::read_to_string(state.join(ACTIVE_ALLOWANCES))
+        .is_ok_and(|saved| saved == crate::nodes::component_runtime())
 }
 
 pub(crate) async fn bytes_if_present(path: &Path) -> Result<u64> {

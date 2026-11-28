@@ -190,7 +190,7 @@ impl Controller {
                 .map_err(|_| Error::unavailable("Native data pool capacity observation is stale."))?
                 .map_err(Error::internal)?
         };
-        let physical_need = incoming.saturating_add(disk::MIB);
+        let physical_need = incoming.saturating_add(disk::METADATA_RESERVE);
         let mut physical = headroom().await?;
         if (incoming > growth || physical_need > physical)
             && super::super::spares::discard_unclaimed(&self.state, spare_key.as_deref()).await?
@@ -214,7 +214,7 @@ impl Controller {
             if physical < physical_need {
                 return Err(Error::new(
                     507,
-                    "Native data pool lacks preparation headroom.",
+                    crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM,
                 ));
             }
             used = disk::used(&self.data, &self.state).await?;

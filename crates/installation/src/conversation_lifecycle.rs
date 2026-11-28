@@ -452,6 +452,54 @@ fn mark_purging(db: &Db<'_>, id: &str) -> Result<Option<Conversation>> {
     Ok(Some(db.save_conversation(&current)?))
 }
 
+fn environment_idle(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+    cutoff: Option<i64>,
+) -> Result<bool> {
+    let run_id = chat.run_id.as_deref().unwrap_or("");
+    let run_busy = run.is_some_and(|run| {
+        run_is_active(Some(run))
+            || run["recoveryPending"] == true
+            || run["finishedAt"]
+                .as_i64()
+                .zip(cutoff)
+                .is_some_and(|(finished, cutoff)| finished > cutoff)
+    });
+    let pending = chat.wakeup.is_some()
+        || db
+            .conversation_messages(&chat.id)?
+            .iter()
+            .any(message_is_pending)
+        || db.questions(&chat.id)?.iter().any(Question::is_open)
+        || crate::environment_expiration::pending(db, run_id)?;
+    Ok(!run_busy && !pending && !crate::chats::coding_agent::pending_for_run(db, run_id)?)
+}
+
+/// Returns the last activity only for an inactive, still-local conversation.
+pub(crate) fn pressure_victim(
+    db: &Db<'_>,
+    run_id: &str,
+    node: &str,
+    sampled_at: i64,
+) -> Result<Option<i64>> {
+    let Some(chat) = db.conversation_for_run(run_id)? else {
+        return Ok(None);
+    };
+    let cutoff = Some(sampled_at);
+    if !inactive_due(&chat, cutoff) {
+        return Ok(None);
+    }
+    let Some(run) = db.run(run_id)? else {
+        return Ok(None);
+    };
+    if run["nodeId"] != node || !environment_idle(db, &chat, Some(&run), cutoff)? {
+        return Ok(None);
+    }
+    Ok(chat.last_activity_at.max(run["finishedAt"].as_i64()))
+}
+
 /// Expires an inactive environment in this transaction. Its physical retirement
 /// continues in the background without blocking the next message.
 fn expire_inactive(db: &Db<'_>, id: &str) -> Result<bool> {
@@ -464,19 +512,7 @@ fn expire_inactive(db: &Db<'_>, id: &str) -> Result<bool> {
     }
     let run_id = chat.run_id.as_deref().unwrap_or("");
     let run = db.run(run_id)?;
-    let run_busy = run.as_ref().is_some_and(|run| {
-        run_is_active(Some(run))
-            || run["recoveryPending"] == true
-            || run["finishedAt"]
-                .as_i64()
-                .zip(cutoff)
-                .is_some_and(|(finished, cutoff)| finished > cutoff)
-    });
-    let pending = chat.wakeup.is_some()
-        || db.conversation_messages(id)?.iter().any(message_is_pending)
-        || db.questions(id)?.iter().any(Question::is_open)
-        || crate::environment_expiration::pending(db, run_id)?;
-    if run_busy || pending || crate::chats::coding_agent::pending_for_run(db, run_id)? {
+    if !environment_idle(db, &chat, run.as_ref(), cutoff)? {
         return Ok(false);
     }
     if run.is_none() {

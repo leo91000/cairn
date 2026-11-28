@@ -190,14 +190,20 @@ les transferts directs, les blocs partagés et leur collecte, l’éviction du c
 propre, la restauration sur une autre node, ainsi que leurs tests et leur
 documentation.
 
-La durabilité d’un environnement se limite désormais au disque de sa node. Une
-sauvegarde de la machine reste à la charge de son exploitant. Aucun environnement
-n’est évincé : seules la consolidation de son journal, l’expiration de
-l’environnement et la suppression de la conversation libèrent de l’espace. Si
-l’expiration automatique est désactivée, rien ne libère l’espace d’une node pleine
-sans action explicite. Le budget partagé de la node et sa réserve disque courante
-complète s’appliquent au volume physique total, copie interne de consolidation
-comprise ; une admission sans espace attend.
+La durabilité d’un environnement se limite désormais au disque de sa node.
+Une sauvegarde de la machine reste à la charge de son exploitant. Sur une node
+native avec négociation de croissance, l’admission compte la capacité physique
+et les promesses restantes des exécutions en cours. Elle ne retranche pas de
+réserve fixe du volume de travail.
+
+Quand le volume d’une node prioritaire manque de place, le manager peut faire
+expirer un environnement inactif avant le délai normal. Il choisit le plus
+ancien sur cette node si les environnements éligibles peuvent couvrir le
+manque. Il attend la suppression physique et une nouvelle mesure avant
+d’expirer le suivant ou d’admettre la tâche. Une conversation en cours, avec
+une reprise, une question ou un message en attente reste protégée. L’expiration
+garde l’historique et les artefacts et efface les fichiers de travail. Une
+politique d’expiration désactivée désactive aussi cette expiration sous pression.
 
 Le plafond de stockage par tâche facture le socle actif, les journaux conservés
 et le `/tmp` géré. Seule la copie interne transitoire de consolidation en est

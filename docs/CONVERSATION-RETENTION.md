@@ -8,6 +8,14 @@ server-side. The default remains **7 days**; whole numbers from 0 to 36500 are
 accepted. **0 disables future automatic expiration**. Both apps confirm the
 irreversible loss of working files before saving.
 
+If a new task cannot fit on its preferred eligible native node, Cairn can
+expire inactive environments there before the configured delay. Only measured
+exclusive physical allocation counts towards the disk shortfall. Cairn selects
+the oldest eligible environment, waits for the node's deletion receipt and a
+subsequent capacity measurement, then checks placement again. The usual
+protections for active and pending work still apply. Setting the delay to 0
+also disables early expiration under disk pressure.
+
 Expiration removes the conversation's working environment: local run files,
 managed worktrees (including unpushed changes), tools stored in the environment, native provider
 session, node disks and local base blocks. It retains the conversation,

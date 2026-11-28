@@ -67,6 +67,9 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
     let value = match (method.as_str(), parts.as_slice()) {
         ("POST", ["disk-growth"]) => {
             let value = input(request, 1_000_000).await?;
+            if value["protocol"] == 1 && value["nativePoolActiveAllowancesOnly"] == true {
+                disk::use_active_allowances(&controller.state).await?;
+            }
             controller
                 .capacity
                 .lock()
@@ -331,10 +334,12 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 && retirement.completed().await?
             {
                 erase_native_attempts(&controller, run, retirement.attempts(), true).await?;
-                return Ok(
-                    Json(json!({ "deleted": true, "retirementId": retirement.id() }))
-                        .into_response(),
-                );
+                return Ok(Json(json!({
+                    "deleted": true,
+                    "retirementId": retirement.id(),
+                    "poolStamp": crate::nodes::disk_capacity::PoolStamp::capture(),
+                }))
+                .into_response());
             }
             let root = workspace::directory(&controller.state, run)?;
             private_dir(&root).await?;
@@ -419,6 +424,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 "pruned": *action == "prune",
                 "retiredGrants": retired_grants,
                 "retirementId": retirement.as_ref().map(crate::storage::retirement::Retirement::id),
+                "poolStamp": (*action == "delete").then(crate::nodes::disk_capacity::PoolStamp::capture).flatten(),
             })
         }
         ("POST", ["runs", id, "artifact"]) => {

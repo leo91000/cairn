@@ -6,6 +6,7 @@
 use crate::{
     config::{id, now},
     error::{Error, Result},
+    nodes::disk_capacity::PoolStamp,
     recovery::ProcessIdentity,
     run_status::RunStatus,
     service::Service,
@@ -38,6 +39,97 @@ const PENDING: &str = "environment-expirations";
 /// Detached environments whose physical cleanup has not finished.
 const RETIREMENTS: &str = "environment-retirements";
 const RETRY_MS: i64 = 60_000;
+const PRESSURE_RECLAIMS: &str = "native-capacity-reclaims";
+
+pub(crate) enum ReclaimState {
+    Available,
+    Waiting(Value),
+    Failed,
+}
+
+fn pressure_reclaim_key(node: &str) -> String {
+    format!("{PRESSURE_RECLAIMS}:{node}")
+}
+
+/// Wait for physical retirement and then for a post-delete capacity sample.
+pub(crate) fn pressure_reclaim_state(
+    db: &Db<'_>,
+    node: &str,
+    stamp: &PoolStamp,
+    captured_at: i64,
+) -> Result<ReclaimState> {
+    let Some(reclaim) = db.get(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))? else {
+        return Ok(ReclaimState::Available);
+    };
+    let waiting = || ReclaimState::Waiting(reclaim["before"].clone());
+    if let Some(at) = reclaim["releasedAt"].as_i64() {
+        let release_stamp: Option<PoolStamp> =
+            serde_json::from_value(reclaim["releaseStamp"].clone()).ok();
+        return Ok(
+            match release_stamp
+                .as_ref()
+                .and_then(|previous| stamp.after(previous))
+            {
+                Some(true) => ReclaimState::Available,
+                Some(false) => waiting(),
+                // After a controller reboot or an unstamped acknowledgement,
+                // wait through a full observation validity window.
+                None if captured_at > at.saturating_add(30_000) => ReclaimState::Available,
+                None => waiting(),
+            },
+        );
+    }
+    let victim = text(&reclaim, "victim");
+    let retirement = retirements(db, victim)?
+        .into_iter()
+        .find(|entry| entry.nodes.iter().any(|id| id == node));
+    Ok(match retirement {
+        Some(entry) if entry.error.is_some() => ReclaimState::Failed,
+        Some(_) => waiting(),
+        // Administrative removal can retire this request outside the worker.
+        // Never use an unconfirmed shortfall to start a second deletion.
+        None => ReclaimState::Failed,
+    })
+}
+
+/// Both the retirement worker and explicit purge acknowledge the same node
+/// capacity barrier when the controller confirms a physical deletion.
+pub(crate) fn confirm_pressure_release(
+    db: &Db<'_>,
+    run: &str,
+    node: &str,
+    stamp: Option<&PoolStamp>,
+) -> Result<()> {
+    if let Some(mut reclaim) = db.get(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))?
+        && reclaim["victim"] == run
+        && reclaim["releasedAt"].is_null()
+    {
+        reclaim["releasedAt"] = now().into();
+        reclaim["releaseStamp"] = serde_json::to_value(stamp)?;
+        db.put(PRESSURE_RECLAIMS, &reclaim)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reclaim_under_pressure(db: &Db<'_>, node: &str, victim: &str) -> Result<()> {
+    let before = db.node_boundary(node)?.unwrap_or_default();
+    request_in(db, victim, &Expiration::new(Cause::Inactivity), false)?;
+    db.put(
+        PRESSURE_RECLAIMS,
+        &json!({
+            "id": pressure_reclaim_key(node),
+            "victim": victim,
+            "before": before["diskCapacity"],
+        }),
+    )?;
+    db.audit(
+        "chat.environment.capacity_reclaimed",
+        &json!({
+            "runId": victim,
+            "nodeId": node,
+        }),
+    )
+}
 
 /// The distinct confirmation of every operation that discards working files.
 pub(crate) fn require_discard(confirmed: bool, warning: &str) -> Result<()> {
@@ -1118,6 +1210,60 @@ fn save_progress(
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn pressure_waits_for_a_pool_sample_started_after_physical_retirement() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let stamp = |boot_ms| {
+                    serde_json::from_value::<PoolStamp>(
+                        json!({"bootId": "controller-boot", "bootMs": boot_ms}),
+                    )
+                    .unwrap()
+                };
+                let at = now();
+                db.put(
+                    PRESSURE_RECLAIMS,
+                    &json!({
+                        "id": pressure_reclaim_key("node"), "victim": "retired",
+                        "releasedAt": at, "releaseStamp": stamp(10),
+                    }),
+                )?;
+                // A sample received late is still pre-delete if its collection started before the receipt.
+                assert!(matches!(
+                    pressure_reclaim_state(db, "node", &stamp(9), at + 20_000)?,
+                    ReclaimState::Waiting(_)
+                ));
+                assert!(matches!(
+                    pressure_reclaim_state(db, "node", &stamp(11), at - 20_000)?,
+                    ReclaimState::Available
+                ));
+                db.put(
+                    PRESSURE_RECLAIMS,
+                    &json!({
+                        "id": pressure_reclaim_key("node"), "victim": "next",
+                    }),
+                )?;
+                confirm_pressure_release(db, "next", "node", None)?;
+                let release = db
+                    .get(PRESSURE_RECLAIMS, &pressure_reclaim_key("node"))?
+                    .unwrap();
+                let released_at = release["releasedAt"].as_i64().unwrap();
+                assert!(matches!(
+                    pressure_reclaim_state(db, "node", &stamp(12), released_at + 30_000)?,
+                    ReclaimState::Waiting(_)
+                ));
+                assert!(matches!(
+                    pressure_reclaim_state(db, "node", &stamp(13), released_at + 30_001)?,
+                    ReclaimState::Available
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn environment_detachment_settles_the_old_native_cleanup_before_replacing_its_checkpoint()

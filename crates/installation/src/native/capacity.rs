@@ -1,12 +1,14 @@
 //! Native observations and manager-issued allowances; workloads cannot grant space.
 use crate::{
     error::Result,
-    nodes::disk_capacity::{GrowthRequest, MIB, Observation},
+    nodes::disk_capacity::{GrowthRequest, MIB, Observation, ReclaimableFootprint},
 };
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -25,6 +27,8 @@ pub(super) struct Capacity {
     pub negotiated: bool,
     pub attempts: HashMap<String, Allowance>,
     max_task_bytes: u64,
+    measure_reclaimable: bool,
+    reclamation: Arc<Mutex<ReclamationScan>>,
 }
 
 impl Default for Capacity {
@@ -32,8 +36,67 @@ impl Default for Capacity {
         Self {
             negotiated: false,
             attempts: HashMap::new(),
+            reclamation: Arc::default(),
             max_task_bytes: u64::from(cairn_contracts::DEFAULT_TASK_DISK_GIB) * 1024 * MIB,
+            measure_reclaimable: false,
         }
+    }
+}
+
+#[derive(Default)]
+struct ReclamationScan {
+    measuring: bool,
+    measured_at: Option<Instant>,
+    footprints: HashMap<String, ReclaimableFootprint>,
+}
+
+type Targets = HashMap<String, (String, PathBuf, u64)>;
+
+impl ReclamationScan {
+    fn sample(
+        state: &Arc<Mutex<Self>>,
+        targets: Targets,
+    ) -> (HashMap<String, ReclaimableFootprint>, bool) {
+        let Ok(mut scan) = state.lock() else {
+            return (HashMap::new(), false);
+        };
+        let mut current: HashMap<_, _> = targets
+            .iter()
+            .filter_map(|(run, (attempt, _, _))| {
+                scan.footprints
+                    .get(run)
+                    .filter(|proof| proof.attempt_id == *attempt)
+                    .map(|proof| (run.clone(), proof.clone()))
+            })
+            .collect();
+        let stale = scan
+            .measured_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+        if stale {
+            current.clear();
+        }
+        if !scan.measuring && !targets.is_empty() && (stale || current.len() < targets.len()) {
+            scan.measuring = true;
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || {
+                // Do not hold the controller storage gate across tree traversal.
+                // The next health report attests that each generation is still
+                // retained before publishing its result.
+                let footprints = targets
+                    .into_iter()
+                    .map(|(run, (attempt_id, path, _))| {
+                        let bytes = super::workspace::reclaimable_bytes(&path).unwrap_or(0);
+                        (run, ReclaimableFootprint { bytes, attempt_id })
+                    })
+                    .collect();
+                if let Ok(mut scan) = state.lock() {
+                    scan.footprints = footprints;
+                    scan.measured_at = Some(Instant::now());
+                    scan.measuring = false;
+                }
+            });
+        }
+        (current, scan.measuring)
     }
 }
 
@@ -58,6 +121,7 @@ impl Capacity {
             return;
         }
         self.negotiated = true;
+        self.measure_reclaimable = reply["measureReclaimable"] == true;
         if let Some(mib) = reply["maxTaskDiskMiB"].as_u64()
             && (u64::from(cairn_contracts::MIN_TASK_DISK_GIB) * 1024
                 ..=u64::from(cairn_contracts::MAX_TASK_DISK_GIB) * 1024)
@@ -160,7 +224,7 @@ impl Capacity {
                         "Cairn granted additional shared capacity and is expanding the filesystem.".into()
                     }
                     "shared-capacity" => {
-                        "Additional capacity is unavailable while the node protects other conversations and its free-space reserve.".into()
+                        "Additional capacity is unavailable while the node protects currently granted disk allowances.".into()
                     }
                     _ => "Cairn is checking shared capacity for automatic growth.".into(),
                 }
@@ -180,14 +244,26 @@ impl Capacity {
         Some((attempt.bytes, notice))
     }
 
-    pub async fn report(&self, state: &Path, used_bytes: u64) -> Result<Observation> {
+    pub async fn report(
+        &self,
+        state: &Path,
+        used_bytes: u64,
+        budget_bytes: u64,
+    ) -> Result<Observation> {
         let (state, attempts) = (state.to_owned(), self.attempts.clone());
+        let reclamation = self.reclamation.clone();
+        let max_task_bytes = self.max_task_bytes;
+        let measure_reclaimable = self.measure_reclaimable;
+        let active_allowances = attempts
+            .values()
+            .map(|attempt| attempt.bytes)
+            .fold(0u64, u64::saturating_add);
         tokio::task::spawn_blocking(move || {
             let active = attempts
                 .values()
                 .map(|attempt| attempt.run.clone())
                 .collect();
-            let retained_bytes = retained_credits(&state, &active)?;
+            let (retained_bytes, mut targets) = retained_credits(&state, &active)?;
             let mut owned_bytes = HashMap::new();
             let mut requests = Vec::new();
             for (id, attempt) in attempts {
@@ -214,12 +290,41 @@ impl Capacity {
                     });
                 }
             }
-            let data_root = super::workspace::data_root(&state);
-            let (_, free_bytes) = crate::storage::policy::space(if data_root.exists() {
-                &data_root
+            let pool = super::workspace::data_root(&state);
+            let filesystem = if pool.exists() { &pool } else { &state };
+            let active_only = super::disk::active_allowances_only(&state);
+            let reflink_pool = active_only
+                && std::fs::File::open(filesystem)
+                    .ok()
+                    .and_then(|file| super::quota::reflink(&file).ok())
+                    .unwrap_or(true);
+            // Observe owned backing and commitments before free space. A late
+            // allocation cannot increase attribution against an earlier free sample.
+            let preparation_bytes = if active_only {
+                super::disk::physical_preparations(&state, filesystem, None)?
+                    .saturating_add(super::disk::METADATA_RESERVE)
             } else {
-                &state
-            })?;
+                0
+            };
+            let (_, free_bytes) = crate::storage::policy::space(filesystem)?;
+            let free_bytes = free_bytes.saturating_sub(preparation_bytes);
+            let max_retained = targets
+                .values()
+                .map(|(_, _, allowance)| *allowance)
+                .max()
+                .unwrap_or(0);
+            let scan_now = active_only
+                && (measure_reclaimable
+                    || free_bytes.min(budget_bytes.saturating_sub(used_bytes))
+                        < max_task_bytes
+                            .max(max_retained)
+                            .saturating_add(active_allowances));
+            let can_measure_reclaimable = active_only && !scan_now && !targets.is_empty();
+            if !scan_now {
+                targets.clear();
+            }
+            let (reclaimable, measuring_reclaimable) =
+                ReclamationScan::sample(&reclamation, targets);
             Ok(Observation {
                 protocol: 1,
                 captured_at: crate::config::now(),
@@ -227,6 +332,11 @@ impl Capacity {
                 free_bytes,
                 owned_bytes,
                 retained_bytes,
+                reclaimable,
+                measuring_reclaimable,
+                can_measure_reclaimable,
+                reflink_pool,
+                stamp: None,
                 requests,
             })
         })
@@ -251,9 +361,12 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
     .await
 }
 
-fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<HashMap<String, u64>> {
+type RetainedFootprints = (HashMap<String, u64>, Targets);
+
+fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<RetainedFootprints> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let mut credits = HashMap::new();
+    let mut reclaimable = HashMap::new();
     // Diagnostic ownership follows storage -> workspace ordering without
     // advertising foreground intent or waiting behind real storage work.
     // A busy sample grants no retained credit and still refreshes health.
@@ -264,12 +377,14 @@ fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<HashMap<St
         "Native retained capacity observation is busy.",
     ) {
         Ok(storage) => storage,
-        Err(error) if error.status == 409 => return Ok(credits),
+        Err(error) if error.status == 409 => return Ok((credits, reclaimable)),
         Err(error) => return Err(error),
     };
     let entries = match std::fs::read_dir(state.join("native")) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(credits),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((credits, reclaimable));
+        }
         Err(error) => return Err(error.into()),
     };
     for entry in entries {
@@ -334,9 +449,16 @@ fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<HashMap<St
             continue;
         }
         let owned = if direct {
-            super::quota::usage(&super::workspace::workload(state, &run)?)
-                .unwrap_or(0)
-                .min(workspace)
+            let workload = super::workspace::workload(state, &run)?;
+            let owned = super::quota::usage(&workload).unwrap_or(0).min(workspace);
+            if owned > 0 {
+                let allowance = std::fs::read_to_string(directory.join("directory-limit"))
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
+                reclaimable.insert(run.clone(), (attempt, workload, allowance));
+            }
+            owned
         } else {
             crate::storage::LazyDisk::cached_backing_bytes(&directory)
                 .unwrap_or(0)
@@ -345,7 +467,7 @@ fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<HashMap<St
         };
         credits.insert(run, owned);
     }
-    Ok(credits)
+    Ok((credits, reclaimable))
 }
 
 #[cfg(test)]
@@ -378,7 +500,7 @@ mod tests {
             .await
             .unwrap();
         let sample = Capacity::default()
-            .report(state.path(), 4 * MIB)
+            .report(state.path(), 4 * MIB, u64::MAX)
             .await
             .unwrap();
         assert!(sample.retained_bytes[&run] > 0);
@@ -389,7 +511,7 @@ mod tests {
         .unwrap();
         let busy_sample = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            Capacity::default().report(state.path(), 4 * MIB),
+            Capacity::default().report(state.path(), 4 * MIB, u64::MAX),
         )
         .await
         .expect("busy storage must not delay fresh telemetry")
@@ -406,8 +528,41 @@ mod tests {
             directory.join("capacity.json"),
         )
         .unwrap();
-        let sample = Capacity::default().report(state.path(), MIB).await.unwrap();
+        let sample = Capacity::default()
+            .report(state.path(), MIB, u64::MAX)
+            .await
+            .unwrap();
         assert!(!sample.retained_bytes.contains_key(&run));
+    }
+
+    #[tokio::test]
+    async fn negotiated_observation_subtracts_preparation_commitments_from_free_space() {
+        let state = tempfile::tempdir().unwrap();
+        let capacity = Capacity::default();
+        let reservation = super::super::disk::Preparation::reserve_on(
+            state.path(),
+            &crate::config::id(),
+            1024 * MIB,
+            state.path(),
+        )
+        .await
+        .unwrap();
+        let legacy = capacity.report(state.path(), 0, u64::MAX).await.unwrap();
+        let legacy_wire = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_wire.get("stamp").is_none());
+        assert!(legacy_wire.get("reclaimable").is_none());
+        assert!(legacy_wire.get("measuringReclaimable").is_none());
+
+        super::super::disk::use_active_allowances(state.path())
+            .await
+            .unwrap();
+        let negotiated = capacity.report(state.path(), 0, u64::MAX).await.unwrap();
+        drop(reservation);
+        let released = capacity.report(state.path(), 0, u64::MAX).await.unwrap();
+        // Statvfs observations can vary with concurrent writers on the test host.
+        // The preparation reserves 1 GiB without allocating anything on disk.
+        assert!(negotiated.free_bytes.saturating_add(512 * MIB) < legacy.free_bytes);
+        assert!(negotiated.free_bytes.saturating_add(512 * MIB) < released.free_bytes);
     }
 
     #[tokio::test]
@@ -442,11 +597,17 @@ mod tests {
         capacity
             .observe(&attempt, 20 * MIB, 16 * MIB, 64 * MIB)
             .unwrap();
-        let sample = capacity.report(state.path(), 40 * MIB).await.unwrap();
+        let sample = capacity
+            .report(state.path(), 40 * MIB, u64::MAX)
+            .await
+            .unwrap();
         assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
         std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
         std::fs::write(directory.join("cache").join("obsolete-hash"), &payload).unwrap();
-        let sample = capacity.report(state.path(), 48 * MIB).await.unwrap();
+        let sample = capacity
+            .report(state.path(), 48 * MIB, u64::MAX)
+            .await
+            .unwrap();
         assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
         std::fs::hard_link(
             directory.join("cache").join(&hash),
@@ -455,7 +616,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             capacity
-                .report(state.path(), 48 * MIB)
+                .report(state.path(), 48 * MIB, u64::MAX)
                 .await
                 .unwrap()
                 .owned_bytes[&attempt],

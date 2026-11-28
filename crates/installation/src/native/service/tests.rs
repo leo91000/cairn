@@ -372,7 +372,7 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
 }
 
 #[tokio::test]
-async fn physical_reserve_pressure_reclaims_unpinned_bases_with_logical_budget_to_spare() {
+async fn physical_shortfall_reclaims_only_unpinned_bases() {
     let (_fixture, controller) = fixture().await;
     let state = &controller.state;
     let pool = workspace::data_root(state).join(super::super::bases::POOL_DIRECTORY);
@@ -395,7 +395,7 @@ async fn physical_reserve_pressure_reclaims_unpinned_bases_with_logical_budget_t
     let project = controller.data.join("runs").join(&run).join("workspace");
     private_dir(&project).await.unwrap();
     std::fs::write(project.join("seed"), b"new work").unwrap();
-    let plan = json!({
+    let mut plan = json!({
         "runId": run,
         "projectRoot": project,
         "resources": { "diskMiB": 128 },
@@ -403,6 +403,24 @@ async fn physical_reserve_pressure_reclaims_unpinned_bases_with_logical_budget_t
         "storage": { "policy": { "reserveMiB": 16 * 1024 * 1024 } },
     });
     assert!(controller.disk_growth().await.unwrap() > disk::MIB);
+    // A negotiated pool does not count a configured percentage reserve.
+    disk::use_active_allowances(state).await.unwrap();
+    controller.check_preparation_space(&plan).await.unwrap();
+    assert!(pool.join(&evictable).is_dir());
+    let (_, free) = storage::policy::physical_space(&workspace::data_root(state)).unwrap();
+    let seed = free + 64 * disk::MIB;
+    // A sparse source models logical bytes allocated by preparation without
+    // filling the machine where this fixture runs.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(project.join("seed"))
+        .unwrap()
+        .set_len(seed)
+        .unwrap();
+    let limit = seed.div_ceil(disk::MIB) + 128;
+    plan["resources"]["diskMiB"] = limit.into();
+    controller.budget.lock().await["limits"]["diskMiB"] = limit.into();
+    assert!(controller.disk_growth().await.unwrap() > seed);
     let error = controller.check_preparation_space(&plan).await.unwrap_err();
     assert_eq!(error.status, 507);
     assert!(!pool.join(evictable).exists());

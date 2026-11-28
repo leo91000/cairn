@@ -177,6 +177,20 @@ async fn disk_on(
     let deleted = action == "delete";
     if deleted {
         forget_deleted_disk(s, run, node).await?;
+        if value["deleted"] == true {
+            let stamp = serde_json::from_value(value["poolStamp"].clone()).ok();
+            let (run, node) = (run.to_owned(), node.to_owned());
+            s.store
+                .write(move |db| {
+                    crate::environment_expiration::confirm_pressure_release(
+                        db,
+                        &run,
+                        &node,
+                        stamp.as_ref(),
+                    )
+                })
+                .await?;
+        }
     } else if action == "prune" {
         let retired = value["retiredGrants"]
             .as_array()

@@ -6,6 +6,40 @@ use std::collections::HashMap;
 
 pub(crate) const MIB: u64 = 1_048_576;
 pub(crate) const STEP_MIB: u64 = 8192;
+pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks preparation headroom.";
+
+/// Both a sample start and a disk retirement acknowledgement are stamped by
+/// the same controller clock, before any sampling and after physical deletion.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PoolStamp {
+    boot_id: String,
+    boot_ms: u64,
+}
+
+impl PoolStamp {
+    pub(crate) fn capture() -> Option<Self> {
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let boot_id = boot_id.trim();
+        crate::validation::uuid(boot_id).ok()?;
+        let boot_ms = crate::nodes::boot_ms();
+        (boot_ms != u64::MAX).then(|| Self {
+            boot_id: boot_id.to_owned(),
+            boot_ms,
+        })
+    }
+
+    pub(crate) fn after(&self, previous: &Self) -> Option<bool> {
+        (self.boot_id == previous.boot_id).then_some(self.boot_ms > previous.boot_ms)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReclaimableFootprint {
+    pub bytes: u64,
+    pub attempt_id: String,
+}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -17,6 +51,16 @@ pub(crate) struct Observation {
     pub owned_bytes: HashMap<String, u64>,
     #[serde(default)]
     pub retained_bytes: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub reclaimable: HashMap<String, ReclaimableFootprint>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measuring_reclaimable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_measure_reclaimable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reflink_pool: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<PoolStamp>,
     pub requests: Vec<GrowthRequest>,
 }
 
@@ -27,14 +71,138 @@ pub(crate) struct GrowthRequest {
     pub current_mi_b: u64,
 }
 
-pub(crate) fn pool_reserve(limit: u64) -> u64 {
+const PRESSURE_SAMPLES: &str = "native-capacity-samples";
+const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PressureSample {
+    pub stamp: PoolStamp,
+    pub reclaimable: HashMap<String, ReclaimableFootprint>,
+    pub measuring_reclaimable: bool,
+    pub can_measure_reclaimable: bool,
+    pub reflink_pool: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Model {
+    Legacy,
+    Exclusive,
+    Reflink,
+}
+
+impl Model {
+    pub(super) fn negotiated(self) -> bool {
+        self != Self::Legacy
+    }
+}
+
+impl PressureSample {
+    pub(super) fn model(&self) -> Model {
+        if self.reflink_pool {
+            Model::Reflink
+        } else {
+            Model::Exclusive
+        }
+    }
+}
+
+fn measurement_pending(db: &Db<'_>, node: &str) -> Result<bool> {
+    let key = format!("{PRESSURE_MEASUREMENTS}:{node}");
+    Ok(db
+        .get(PRESSURE_MEASUREMENTS, &key)?
+        .is_some_and(|record| record["until"].as_i64().unwrap_or(0) > now()))
+}
+
+pub(super) fn request_measurement(db: &Db<'_>, node: &str) -> Result<()> {
+    if !measurement_pending(db, node)? {
+        db.put(
+            PRESSURE_MEASUREMENTS,
+            &json!({
+                "id": format!("{PRESSURE_MEASUREMENTS}:{node}"),
+                "until": now() + 60_000,
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn pressure_sample(
+    db: &Db<'_>,
+    node: &Value,
+    observation: &Observation,
+) -> Result<Option<PressureSample>> {
+    let key = format!("{PRESSURE_SAMPLES}:{}", text(node, "id"));
+    let Some(value) = db.get(PRESSURE_SAMPLES, &key)? else {
+        return Ok(None);
+    };
+    if value["capturedAt"] != observation.captured_at {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(value).ok())
+}
+
+pub(super) fn save_observation(
+    db: &Db<'_>,
+    node: &mut Value,
+    sample: &mut Observation,
+) -> Result<()> {
+    let id = format!("{PRESSURE_SAMPLES}:{}", text(node, "id"));
+    if let Some(stamp) = sample.stamp.take() {
+        db.put(
+            PRESSURE_SAMPLES,
+            &json!({
+                "id": id,
+                "capturedAt": sample.captured_at,
+                "stamp": stamp,
+                "reclaimable": std::mem::take(&mut sample.reclaimable),
+                "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
+                "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
+                "reflinkPool": std::mem::take(&mut sample.reflink_pool),
+            }),
+        )?;
+    } else {
+        db.remove(PRESSURE_SAMPLES, &id)?;
+    }
+    sample.reclaimable.clear();
+    sample.measuring_reclaimable = false;
+    sample.can_measure_reclaimable = false;
+    sample.reflink_pool = false;
+    node["diskCapacity"] = serde_json::to_value(sample)?;
+    Ok(())
+}
+
+pub(super) fn observation(node: &Value) -> Option<Observation> {
+    let value: Observation = serde_json::from_value(node["diskCapacity"].clone()).ok()?;
+    value.is_current().then_some(value)
+}
+
+impl Observation {
+    pub(super) fn is_current(&self) -> bool {
+        self.protocol == 1
+            && now()
+                .checked_sub(self.captured_at)
+                .is_some_and(|age| (0..=30_000).contains(&age))
+    }
+}
+
+pub(super) fn legacy_pool_reserve(limit: u64) -> u64 {
     (limit / 20).clamp(MIB, 10 * 1024 * MIB)
 }
 
-fn observation(node: &Value) -> Option<Observation> {
-    let value: Observation = serde_json::from_value(node["diskCapacity"].clone()).ok()?;
-    let age = now().checked_sub(value.captured_at)?;
-    (value.protocol == 1 && (0..=30_000).contains(&age)).then_some(value)
+fn reserves(node: &Value, limit: u64, active_only: bool) -> (u64, u64) {
+    if active_only {
+        return (0, 0);
+    }
+    let host = crate::storage::policy::for_node(&node["storage"])
+        .unwrap_or_default()
+        .reserve(
+            node["capabilities"]["diskTotalMiB"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_mul(MIB),
+        );
+    (legacy_pool_reserve(limit), host)
 }
 
 /// Current physical capacity and separately reported unconsolidated append history.
@@ -58,23 +226,17 @@ pub(super) fn accounting(
     let unconsolidated = dirty_bytes.iter().fold(0u64, |total, bytes| {
         total.saturating_add(bytes.as_u64().unwrap_or(0))
     });
-    let limit = node["limits"]["diskMiB"]
-        .as_u64()
-        .unwrap_or(0)
-        .saturating_mul(MIB);
-    let reserve = crate::storage::policy::for_node(&node["storage"])?.reserve(
-        node["capabilities"]["diskTotalMiB"]
-            .as_u64()
-            .unwrap_or(0)
-            .saturating_mul(MIB),
-    );
+    let model = pressure_sample(db, node, &sample)?
+        .as_ref()
+        .map_or(Model::Legacy, PressureSample::model);
+    let (pool_reserve, host_reserve) = reserves(node, limit_bytes(node), model.negotiated());
     Ok(json!({
         "capturedAt": sample.captured_at,
         "localBytes": sample.used_bytes,
         "unusedGrantedBytes": unused(attempts, node, &sample).0,
         "hostFreeBytes": sample.free_bytes,
-        "hostReserveBytes": reserve,
-        "poolReserveBytes": pool_reserve(limit),
+        "hostReserveBytes": host_reserve,
+        "poolReserveBytes": pool_reserve,
         "unconsolidatedBytes": unconsolidated
     }))
 }
@@ -103,45 +265,84 @@ fn unused(attempts: &[super::attempts::Attempt], node: &Value, sample: &Observat
     (promised, credit_left)
 }
 
-pub(crate) fn fits(node: &Value, attempts: &[super::attempts::Attempt], additional: u64) -> bool {
-    let Some(sample) = observation(node) else {
-        return false;
-    };
-    let limit = node["limits"]["diskMiB"]
+fn fits(
+    node: &Value,
+    attempts: &[super::attempts::Attempt],
+    additional: u64,
+    model: Model,
+) -> bool {
+    observation(node).is_some_and(|sample| {
+        shortfall(node, attempts, &sample, additional, additional, model) == 0
+    })
+}
+
+fn limit_bytes(node: &Value) -> u64 {
+    node["limits"]["diskMiB"]
         .as_u64()
         .unwrap_or(0)
-        .saturating_mul(MIB);
-    let promised = unused(attempts, node, &sample).0.saturating_add(additional);
-    let host_reserve = crate::storage::policy::for_node(&node["storage"])
-        .unwrap_or_default()
-        .reserve(
-            node["capabilities"]["diskTotalMiB"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_mul(MIB),
-        );
+        .saturating_mul(MIB)
+}
+
+fn shortfall(
+    node: &Value,
+    attempts: &[super::attempts::Attempt],
+    sample: &Observation,
+    additional: u64,
+    allowance: u64,
+    model: Model,
+) -> u64 {
+    let limit = limit_bytes(node);
+    let (pool_reserve, host_reserve) = reserves(node, limit, model.negotiated());
+    let promised = unused(attempts, node, sample).0.saturating_add(additional);
+    // XFS project quota charges shared blocks to each reflink. A later CoW
+    // write can allocate those blocks without increasing the quota usage.
+    let physical = if model == Model::Reflink {
+        attempts
+            .iter()
+            .filter(|attempt| attempt.node_id == node["id"] && super::is_active_attempt(attempt))
+            .map(|attempt| attempt.resources.disk_mi_b.saturating_mul(MIB))
+            .fold(allowance, u64::saturating_add)
+    } else {
+        promised
+    };
     sample
         .used_bytes
         .saturating_add(promised)
-        .saturating_add(pool_reserve(limit))
-        <= limit
-        && promised.saturating_add(host_reserve) <= sample.free_bytes
+        .saturating_add(pool_reserve)
+        .saturating_sub(limit)
+        .max(
+            physical
+                .saturating_add(host_reserve)
+                .saturating_sub(sample.free_bytes),
+        )
 }
 
 /// A stopped conversation can reuse its exclusively owned, currently measured
 /// backing. Credit shares the same total-usage cap as active promises.
-pub(crate) fn admission_fits(
+pub(super) fn admission_fits(
     node: &Value,
     attempts: &[super::attempts::Attempt],
     run: &str,
     allowance: u64,
     reuse: bool,
+    model: Model,
 ) -> bool {
-    fits(
-        node,
-        attempts,
-        admission_bytes(node, attempts, run, allowance, reuse),
-    )
+    observation(node).is_some_and(|sample| {
+        admission_shortfall(node, attempts, &sample, run, allowance, reuse, model) == 0
+    })
+}
+
+pub(super) fn admission_shortfall(
+    node: &Value,
+    attempts: &[super::attempts::Attempt],
+    sample: &Observation,
+    run: &str,
+    allowance: u64,
+    reuse: bool,
+    model: Model,
+) -> u64 {
+    let additional = admission_bytes(node, attempts, run, allowance, reuse);
+    shortfall(node, attempts, sample, additional, allowance, model)
 }
 
 pub(super) fn admission_bytes(
@@ -181,6 +382,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || !(0..=30_000).contains(&age)
         || sample.owned_bytes.len() > 4096
         || sample.retained_bytes.len() > 4096
+        || sample.reclaimable.len() > 4096
         || sample.requests.len() > 4096
         || sample.used_bytes > (1 << 60)
         || sample.free_bytes > (1 << 60)
@@ -196,11 +398,22 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         return Ok(Value::Null);
     }
     let requests = std::mem::take(&mut sample.requests);
+    let model = if sample.stamp.is_none() {
+        Model::Legacy
+    } else if sample.reflink_pool {
+        Model::Reflink
+    } else {
+        Model::Exclusive
+    };
     let task_limit_mib = crate::task_storage::limit_mib(db)?;
     node["diskGrowthProtocol"] = 1.into();
-    node["diskCapacity"] = serde_json::to_value(&sample)?;
+    save_observation(db, node, &mut sample)?;
     let mut attempts = db.attempts()?;
-    let waiting = super::placement::waiting_disk_bytes(db, node, &attempts)?;
+    let waiting = if !model.negotiated() && !requests.is_empty() {
+        super::placement::waiting_disk_bytes(db, node, &attempts)?
+    } else {
+        0
+    };
     let mut grants = Vec::new();
     for request in requests {
         let Some(index) = attempts.iter().position(|a| a.id == request.attempt_id) else {
@@ -238,6 +451,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
                 node,
                 &attempts,
                 (increment_mib * MIB).saturating_add(waiting),
+                model,
             )
         {
             let next = next.unwrap();
@@ -262,7 +476,13 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             },
         }));
     }
-    Ok(json!({ "protocol": 1, "maxTaskDiskMiB": task_limit_mib, "grants": grants }))
+    Ok(json!({
+        "protocol": 1,
+        "nativePoolActiveAllowancesOnly": true,
+        "measureReclaimable": measurement_pending(db, text(node, "id"))?,
+        "maxTaskDiskMiB": task_limit_mib,
+        "grants": grants,
+    }))
 }
 
 fn persist_grant(
@@ -297,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn admission_and_growth_protect_unused_promises_and_host_reserve() {
+    fn admission_and_growth_protect_only_unused_promises() {
         let mut node = node();
         let attempts = vec![
             crate::attempt_fixture::attempt(
@@ -305,13 +525,21 @@ mod tests {
             )
             .unwrap(),
         ];
-        // 20 used + (32 - 10) promised + 32 newcomer + 5 pool reserve = 79 GiB.
-        assert!(fits(&node, &attempts, 32 * 1024 * MIB));
-        assert!(!fits(&node, &attempts, 64 * 1024 * MIB));
+        // 20 used + (32 - 10) promised + 32 newcomer = 74 GiB.
+        assert!(fits(&node, &attempts, 32 * 1024 * MIB, Model::Exclusive));
+        assert!(!fits(&node, &attempts, 64 * 1024 * MIB, Model::Exclusive));
         node["diskCapacity"]["freeBytes"] = (30 * 1024 * MIB).into();
-        assert!(!fits(&node, &attempts, 8 * 1024 * MIB));
+        assert!(!fits(&node, &attempts, 8 * 1024 * MIB, Model::Legacy));
+        assert!(!fits(&node, &attempts, 8 * 1024 * MIB, Model::Reflink));
+        assert!(fits(&node, &attempts, 8 * 1024 * MIB, Model::Exclusive));
+        assert!(!fits(
+            &node,
+            &attempts,
+            8 * 1024 * MIB + 1,
+            Model::Exclusive
+        ));
         node["diskCapacity"]["capturedAt"] = (now() - 31_000).into();
-        assert!(!fits(&node, &attempts, 0));
+        assert!(!fits(&node, &attempts, 0, Model::Exclusive));
     }
 
     #[test]
@@ -319,17 +547,41 @@ mod tests {
         let mut node = node();
         node["limits"]["diskMiB"] = 32768.into();
         node["diskCapacity"]["usedBytes"] = (256 * MIB).into();
+        node["diskCapacity"]["freeBytes"] = (32_512 * MIB).into();
         node["diskCapacity"]["retainedBytes"] = json!({ "resuming": 256 * MIB });
-        assert!(!fits(&node, &[], 31_000 * MIB));
-        assert!(admission_fits(&node, &[], "resuming", 31_000 * MIB, true));
+        assert!(!fits(&node, &[], 32_768 * MIB, Model::Exclusive));
+        assert!(admission_fits(
+            &node,
+            &[],
+            "resuming",
+            32_768 * MIB,
+            true,
+            Model::Exclusive
+        ));
+        assert!(!admission_fits(
+            &node,
+            &[],
+            "resuming",
+            32_768 * MIB,
+            true,
+            Model::Reflink
+        ));
         assert!(!admission_fits(
             &node,
             &[],
             "different-run",
-            31_000 * MIB,
-            true
+            32_768 * MIB,
+            true,
+            Model::Exclusive
         ));
-        assert!(!admission_fits(&node, &[], "resuming", 31_000 * MIB, false));
+        assert!(!admission_fits(
+            &node,
+            &[],
+            "resuming",
+            32_768 * MIB,
+            false,
+            Model::Exclusive
+        ));
         let attempts = [crate::attempt_fixture::attempt(
             &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 256 } }),
         )
@@ -339,8 +591,9 @@ mod tests {
             &node,
             &attempts,
             "resuming",
-            31_000 * MIB,
-            true
+            32_768 * MIB,
+            true,
+            Model::Exclusive
         ));
     }
 
@@ -354,7 +607,7 @@ mod tests {
                 node["diskGrowthProtocol"] = 1.into();
                 assert!(report(db, &mut node, &Value::Null)?.is_null());
                 assert_eq!(node["diskGrowthProtocol"], 1);
-                assert!(!fits(&node, &[], MIB));
+                assert!(!fits(&node, &[], MIB, Model::Exclusive));
                 Ok(())
             })
             .await
@@ -376,8 +629,8 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(!fits(&node, &attempts, 32 * 1024 * MIB));
+        assert!(!fits(&node, &attempts, 32 * 1024 * MIB, Model::Exclusive));
         attempts[0].released = true;
-        assert!(fits(&node, &attempts, 32 * 1024 * MIB));
+        assert!(fits(&node, &attempts, 32 * 1024 * MIB, Model::Exclusive));
     }
 }

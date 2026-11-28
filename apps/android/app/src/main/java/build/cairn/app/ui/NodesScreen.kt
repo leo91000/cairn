@@ -1130,7 +1130,7 @@ private fun NodeStorageEditor(
                 keyboardOptions = InputKeyboards.Number,
             )
             Text(
-                "La plus grande réserve s’applique. Les fichiers de travail restent sur cette node.",
+                "La plus grande réserve s’applique aux transferts du contrôleur et aux nodes sans agrandissement natif négocié. Un volume de travail natif négocié réserve de la place pour les exécutions actives et peut libérer les environnements inactifs.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }

@@ -31,8 +31,7 @@ struct Controller {
     token: String,
 }
 
-/// Current controllers report occupied native slots as plain 503 errors.
-/// Normalize known capacity refusals into the manager's wait contract.
+/// Normalize explicit controller capacity refusals into the manager's wait contract.
 fn startup_rejection(status: StatusCode, reason: Option<&str>) -> (String, bool) {
     let mut message = format!("Execution controller rejected startup (HTTP {status}).");
     if let Some(reason) = reason {
@@ -47,7 +46,9 @@ fn startup_rejection(status: StatusCode, reason: Option<&str>) -> (String, bool)
                     | "The native execution slot is occupied."
                     | "Shared node resources are under pressure."
             )
-        );
+        )
+        || status == StatusCode::INSUFFICIENT_STORAGE
+            && reason == Some(crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM);
     if capacity {
         return (
             format!(
@@ -963,6 +964,13 @@ mod tests {
             Some("VM controller unavailable"),
         );
         assert!(!capacity);
+        let (message, capacity) = startup_rejection(
+            StatusCode::INSUFFICIENT_STORAGE,
+            Some(crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM),
+        );
+        assert!(message.starts_with(crate::nodes::placement::NO_CAPACITY));
+        assert!(capacity);
+        assert!(!startup_rejection(StatusCode::INSUFFICIENT_STORAGE, None).1);
     }
 }
 

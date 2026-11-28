@@ -250,6 +250,7 @@ enum Measurement {
     Logical,
     Allocated,
     ExclusiveCredit,
+    Reclaimable,
 }
 
 pub(crate) fn measure(root: &Path, physical: bool) -> Result<u64> {
@@ -281,6 +282,80 @@ pub(super) fn credit_bytes(root: &Path) -> Result<u64> {
     measure_with_seen(root, Measurement::ExclusiveCredit, Some(&mut seen))
 }
 
+/// Conservative physical bytes exclusively held by this workload on its pool.
+pub(super) fn reclaimable_bytes(root: &Path) -> Result<u64> {
+    let mut seen = std::collections::HashSet::new();
+    measure_with_seen(root, Measurement::Reclaimable, Some(&mut seen))
+}
+
+fn exclusive_extents(file: &std::fs::File) -> u64 {
+    use std::os::fd::AsRawFd;
+
+    const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
+    const EXTENTS: usize = 32;
+    const LAST: u32 = 0x01;
+    const UNWRITTEN: u32 = 0x800;
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    struct Extent {
+        logical: u64,
+        physical: u64,
+        len: u64,
+        reserved64: [u64; 2],
+        flags: u32,
+        reserved: [u32; 3],
+    }
+    #[repr(C)]
+    struct Map {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped: u32,
+        count: u32,
+        reserved: u32,
+        extents: [Extent; EXTENTS],
+    }
+
+    // Open the pinned regular inode, never the mutable path supplied by the agent.
+    let Ok(data) = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd())) else {
+        return 0;
+    };
+    let mut start = 0;
+    let mut total = 0u64;
+    loop {
+        let mut map = Map {
+            start,
+            length: u64::MAX - start,
+            flags: 0,
+            mapped: 0,
+            count: EXTENTS as u32,
+            reserved: 0,
+            extents: [Extent::default(); EXTENTS],
+        };
+        if unsafe { libc::ioctl(data.as_raw_fd(), FS_IOC_FIEMAP, &mut map) } != 0 {
+            return 0;
+        }
+        let Some(extents) = map.extents.get(..map.mapped as usize) else {
+            return 0;
+        };
+        let Some(last) = extents.last() else {
+            break;
+        };
+        for extent in extents {
+            // Unknown, shared, inline and delayed extents do not attest freed space.
+            if extent.flags & !(LAST | UNWRITTEN) == 0 && extent.physical != 0 {
+                total = total.saturating_add(extent.len);
+            }
+        }
+        let end = last.logical.saturating_add(last.len);
+        if last.flags & LAST != 0 || end <= start || end == u64::MAX {
+            break;
+        }
+        start = end;
+    }
+    total
+}
+
 fn measure_with_seen(
     root: &Path,
     basis: Measurement,
@@ -310,6 +385,7 @@ fn measure_with_seen(
         }
         Err(error) => return Err(error.into()),
     };
+    let device = directory.metadata()?.dev();
     let entries = std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?;
     let mut stack = vec![(directory, entries)];
     let mut total = 0u64;
@@ -342,11 +418,16 @@ fn measure_with_seen(
         }
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
         let metadata = file.metadata()?;
+        if matches!(basis, Measurement::Reclaimable) && metadata.dev() != device {
+            continue;
+        }
         if metadata.is_dir() {
-            if matches!(basis, Measurement::ExclusiveCredit)
-                && seen
-                    .as_mut()
-                    .is_some_and(|seen| !seen.insert((metadata.dev(), metadata.ino())))
+            if matches!(
+                basis,
+                Measurement::ExclusiveCredit | Measurement::Reclaimable
+            ) && seen
+                .as_mut()
+                .is_some_and(|seen| !seen.insert((metadata.dev(), metadata.ino())))
             {
                 continue;
             }
@@ -366,7 +447,10 @@ fn measure_with_seen(
                 Measurement::ExclusiveCredit if metadata.nlink() == 1 => {
                     metadata.len().min(allocated)
                 }
-                Measurement::ExclusiveCredit => 0,
+                Measurement::Reclaimable if metadata.nlink() == 1 && allocated > 0 => {
+                    exclusive_extents(&file).min(allocated)
+                }
+                Measurement::ExclusiveCredit | Measurement::Reclaimable => 0,
             };
             total = total.saturating_add(size);
         }
@@ -388,6 +472,29 @@ pub(crate) fn filesystem(path: &Path) -> Result<libc::statvfs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaimable_space_excludes_hard_links_and_reflink_shared_extents() {
+        use std::os::fd::AsRawFd;
+
+        let data = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = data.path().join("retained");
+        let shared = data.path().join("shared");
+        std::fs::write(&path, vec![42u8; 32 * 1024]).unwrap();
+        let original = std::fs::File::open(&path).unwrap();
+        original.sync_all().unwrap();
+        let owned = reclaimable_bytes(data.path()).unwrap();
+        assert!(owned > 0);
+        std::fs::hard_link(&path, &shared).unwrap();
+        assert_eq!(reclaimable_bytes(data.path()).unwrap(), 0);
+        std::fs::remove_file(&shared).unwrap();
+
+        let clone = std::fs::File::create(&shared).unwrap();
+        if unsafe { libc::ioctl(clone.as_raw_fd(), libc::FICLONE, original.as_raw_fd()) } == 0 {
+            clone.sync_all().unwrap();
+            assert_eq!(reclaimable_bytes(data.path()).unwrap(), 0);
+        }
+    }
 
     #[test]
     fn cleanup_refuses_submounts_without_confusing_sibling_paths() {

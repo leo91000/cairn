@@ -1269,7 +1269,7 @@ async fn native_disk_growth_stops_at_the_task_limit_and_preserves_older_allowanc
 }
 
 #[tokio::test]
-async fn storage_pressure_reserves_waiting_admission_before_another_growth_increment() {
+async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
     let f = Fixture::new().await;
     let gib = 1024 * 1024 * 1024u64;
     let mut node = f.node.clone();
@@ -1313,22 +1313,13 @@ async fn storage_pressure_reserves_waiting_admission_before_another_growth_incre
     waiting["isolated"] = true.into();
     common::add_run(&f.service.store, &waiting).await;
 
-    for (current, expected, retrying) in [
+    for (current, expected, acknowledged) in [
         (32768, 40960, false),
         (40960, 40960, false),
         (40960, 49152, true),
+        (49152, 57344, true),
     ] {
-        if retrying {
-            common::set_checkpoint(
-                &f.service.store,
-                text(&waiting, "id"),
-                json!({
-                    "nodeId": node["id"], "capacityRetryAt": now() + 30_000
-                }),
-            )
-            .await;
-        }
-        let body = json!({
+        let mut body = json!({
             "backend": "native", "nodeProtocol": 2, "executionReady": true,
             "dataRoot": "/fixture", "runtimeId": "development",
             "capabilities": node["capabilities"], "pool": { "capacity": 4 },
@@ -1341,6 +1332,9 @@ async fn storage_pressure_reserves_waiting_admission_before_another_growth_incre
                 "requests": [{ "attemptId": attempt, "currentMiB": current }]
             }
         });
+        if acknowledged {
+            body["diskGrowth"]["stamp"] = json!({"bootId": id(), "bootMs": 1});
+        }
         let request = Request::builder()
             .method("POST")
             .uri("/internal/nodes/heartbeat")
@@ -1352,13 +1346,11 @@ async fn storage_pressure_reserves_waiting_admission_before_another_growth_incre
         let response = common::send(&f.router, request).await;
         assert_eq!(response.status(), StatusCode::OK);
         let reply = read_json(response).await;
+        assert_eq!(reply["diskGrowth"]["nativePoolActiveAllowancesOnly"], true);
         assert_eq!(
             reply["diskGrowth"]["grants"][0]["allowanceMiB"], expected,
-            "Growth must leave room for the queued conversation: {reply}"
+            "Queued reservations follow the acknowledged capacity model: {reply}"
         );
-        if current == 40960 && !retrying {
-            assert!(placement::check(&f.service, &waiting).await.is_ok());
-        }
     }
 }
 
