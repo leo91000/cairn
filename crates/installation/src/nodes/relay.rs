@@ -289,7 +289,19 @@ async fn forward(
         )
         .await;
         let reply = match prepared {
-            Ok(Ok(())) => End::with_status(id, 200),
+            Ok(Ok(())) => {
+                let data = executor
+                    .native()
+                    .then(super::disk_capacity::PoolStamp::capture)
+                    .flatten()
+                    .map(|stamp| serde_json::to_vec(&stamp))
+                    .transpose()?
+                    .map(|stamp| STANDARD.encode(stamp));
+                End {
+                    data,
+                    ..End::with_status(id, 200)
+                }
+            }
             Ok(Err(error)) => {
                 tracing::warn!(attempt, status = error.status, error = %error, "Node workspace preparation failed");
                 let proof = crate::native::ingress::CAPACITY_REFUSAL;

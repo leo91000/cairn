@@ -346,6 +346,9 @@ async fn prefetch_into(
         } else {
             None
         };
+        if crate::native::enabled() && !crate::native::disk::archive_prefetch_allowed(&state)? {
+            return Ok(());
+        }
         let Some(_guard) = lock().try_lock().ok() else {
             return Ok(());
         };

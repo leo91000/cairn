@@ -109,6 +109,8 @@ pub(crate) struct Observation {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub preparation_bytes: HashMap<String, u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
+    pub pool_staging_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub other_preparation_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging: Option<StagingCapacity>,
@@ -129,6 +131,7 @@ const NATIVE_REPORT_FIELDS: &[&str] = &[
     "reflinkPool",
     "retainedInventoryBusy",
     "preparationBytes",
+    "poolStagingBytes",
     "otherPreparationBytes",
     "staging",
 ];
@@ -172,6 +175,7 @@ pub(crate) struct GrowthRequest {
 
 const PRESSURE_SAMPLES: &str = "native-capacity-samples";
 const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
+const STAGE_RESERVATIONS: &str = "native-stage-reservations";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -186,8 +190,12 @@ pub(super) struct PressureSample {
     pub retained_busy_since: Option<i64>,
     pub preparation_bytes: HashMap<String, u64>,
     #[serde(default)]
+    pub pool_staging_bytes: u64,
+    #[serde(default)]
     pub other_preparation_bytes: u64,
     pub staging: Option<StagingCapacity>,
+    #[serde(skip)]
+    pending_staging: PreparationCharges,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -198,6 +206,96 @@ fn is_zero(value: &u64) -> bool {
 pub(super) struct PreparationCharges {
     pool: u64,
     other: u64,
+    pending_pool: u64,
+    pending_other: u64,
+    pending_inodes: u64,
+}
+
+impl PreparationCharges {
+    fn pending_bytes(self) -> u64 {
+        self.pending_pool.saturating_add(self.pending_other)
+    }
+
+    fn without_pending(self) -> Self {
+        Self {
+            pending_pool: 0,
+            pending_other: 0,
+            pending_inodes: 0,
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StagingCharge {
+    pub bytes: u64,
+    pub inodes: u64,
+    pub shares_pool: bool,
+}
+
+fn stage_key(attempt: &str) -> String {
+    format!("{STAGE_RESERVATIONS}:{attempt}")
+}
+
+/// A stage is promised in the same transaction as the workload allowance.
+pub(super) fn reserve_stage(
+    db: &Db<'_>,
+    attempt: &str,
+    node: &str,
+    charge: StagingCharge,
+) -> Result<()> {
+    db.put(
+        STAGE_RESERVATIONS,
+        &json!({
+            "id": stage_key(attempt),
+            "attemptId": attempt,
+            "nodeId": node,
+            "bytes": charge.bytes,
+            "inodes": charge.inodes,
+            "sharesPool": charge.shares_pool,
+        }),
+    )?;
+    Ok(())
+}
+
+/// The authenticated relay stamps completion after publishing the seed.
+pub(crate) fn confirm_stage(db: &Db<'_>, attempt: &str, stamp: &PoolStamp) -> Result<()> {
+    if let Some(mut record) = db.get(STAGE_RESERVATIONS, &stage_key(attempt))? {
+        record["completedAt"] = serde_json::to_value(stamp)?;
+        db.put(STAGE_RESERVATIONS, &record)?;
+    }
+    Ok(())
+}
+
+pub(super) fn release_stage(db: &Db<'_>, attempt: &str) -> Result<()> {
+    db.remove(STAGE_RESERVATIONS, &stage_key(attempt))
+}
+
+fn pending_stages(db: &Db<'_>, node: &str, stamp: &PoolStamp) -> Result<PreparationCharges> {
+    let reservations = db.json_rows(
+        "SELECT records.data FROM records JOIN attempts ON attempts.id=json_extract(records.data,'$.attemptId')
+         WHERE records.kind=? AND json_extract(records.data,'$.nodeId')=? AND attempts.released=0",
+        [STAGE_RESERVATIONS, node],
+    )?;
+    let mut charge = PreparationCharges::default();
+    for stage in reservations {
+        let complete = serde_json::from_value::<PoolStamp>(stage["completedAt"].clone())
+            .ok()
+            .is_some_and(|at| stamp.after(&at) == Some(true));
+        if complete {
+            continue;
+        }
+        let target = if stage["sharesPool"] == true {
+            &mut charge.pending_pool
+        } else {
+            &mut charge.pending_other
+        };
+        *target = target.saturating_add(stage["bytes"].as_u64().unwrap_or(0));
+        charge.pending_inodes = charge
+            .pending_inodes
+            .saturating_add(stage["inodes"].as_u64().unwrap_or(0));
+    }
+    Ok(charge)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -256,8 +354,10 @@ impl Model {
     /// be the reason to expire another environment.
     pub(super) fn pressure_floor(self) -> Self {
         match self {
-            Self::Reflink { preparations, .. } => Self::Exclusive(preparations),
-            model => model,
+            Self::Exclusive(preparations) | Self::Reflink { preparations, .. } => {
+                Self::Exclusive(preparations.without_pending())
+            }
+            Self::Legacy => Self::Legacy,
         }
     }
 
@@ -273,16 +373,28 @@ impl Model {
 }
 
 impl PressureSample {
+    pub(super) fn pending_staging(&self) -> (u64, u64) {
+        (
+            self.pending_staging.pending_bytes(),
+            self.pending_staging.pending_inodes,
+        )
+    }
+
     pub(super) fn model(
         &self,
         node: &Value,
         attempts: &[super::attempts::Attempt],
         sample: &Observation,
     ) -> Model {
+        let preparations = PreparationCharges {
+            pool: self.pool_staging_bytes,
+            other: self.other_preparation_bytes,
+            ..self.pending_staging
+        };
         model(
             self.reflink_pool,
             &self.preparation_bytes,
-            self.other_preparation_bytes,
+            preparations,
             node,
             attempts,
             sample,
@@ -366,7 +478,7 @@ fn reusable_bytes(
 fn model(
     reflink_pool: bool,
     preparation_bytes: &HashMap<String, u64>,
-    other_preparation_bytes: u64,
+    mut charges: PreparationCharges,
     node: &Value,
     attempts: &[super::attempts::Attempt],
     sample: &Observation,
@@ -394,10 +506,7 @@ fn model(
             .saturating_sub(owned);
         pending = pending.saturating_sub(claim.min(remaining));
     }
-    let charges = PreparationCharges {
-        pool: pending,
-        other: other_preparation_bytes,
-    };
+    charges.pool = charges.pool.saturating_add(pending);
     if reflink_pool {
         Model::Reflink {
             preparations: charges,
@@ -440,7 +549,11 @@ pub(super) fn pressure_sample(
     if value["capturedAt"] != observation.captured_at {
         return Ok(None);
     }
-    Ok(serde_json::from_value(value).ok())
+    let Ok(mut pressure) = serde_json::from_value::<PressureSample>(value) else {
+        return Ok(None);
+    };
+    pressure.pending_staging = pending_stages(db, text(node, "id"), &pressure.stamp)?;
+    Ok(Some(pressure))
 }
 
 pub(super) fn save_observation(
@@ -448,7 +561,14 @@ pub(super) fn save_observation(
     node: &mut Value,
     sample: &mut Observation,
 ) -> Result<()> {
-    let id = format!("{PRESSURE_SAMPLES}:{}", text(node, "id"));
+    let node_id = text(node, "id");
+    crate::environment_expiration::observe_pressure_release(
+        db,
+        node_id,
+        sample.stamp.as_ref(),
+        sample.captured_at,
+    )?;
+    let id = format!("{PRESSURE_SAMPLES}:{node_id}");
     if let Some(stamp) = sample.stamp.take() {
         let retained_busy_since = if sample.retained_inventory_busy {
             let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
@@ -469,6 +589,7 @@ pub(super) fn save_observation(
                 "reflinkPool": std::mem::take(&mut sample.reflink_pool),
                 "retainedBusySince": retained_busy_since,
                 "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
+                "poolStagingBytes": std::mem::take(&mut sample.pool_staging_bytes),
                 "otherPreparationBytes": std::mem::take(&mut sample.other_preparation_bytes),
                 "staging": sample.staging.take(),
             }),
@@ -483,6 +604,7 @@ pub(super) fn save_observation(
     sample.reflink_pool = false;
     sample.retained_inventory_busy = false;
     sample.preparation_bytes.clear();
+    sample.pool_staging_bytes = 0;
     sample.other_preparation_bytes = 0;
     sample.staging = None;
     node["diskCapacity"] = serde_json::to_value(sample)?;
@@ -570,7 +692,7 @@ pub(super) fn accounting(
         "capturedAt": sample.captured_at,
         "localBytes": sample.used_bytes,
         "unusedGrantedBytes": unused(attempts, node, &sample).0,
-        "hostFreeBytes": sample.free_bytes.saturating_sub(model.preparations().pool),
+        "hostFreeBytes": sample.free_bytes.saturating_sub(model.preparations().pool.saturating_add(model.preparations().pending_pool)),
         "hostReserveBytes": host_reserve,
         "poolReserveBytes": pool_reserve,
         "unconsolidatedBytes": unconsolidated
@@ -632,6 +754,7 @@ fn shortfall(
     let promised = unused(attempts, node, sample).0.saturating_add(additional);
     // XFS project quota charges shared blocks to each reflink. A later CoW
     // write can allocate those blocks without increasing the quota usage.
+    let preparations = model.preparations();
     let physical = if matches!(model, Model::Reflink { .. }) {
         attempts
             .iter()
@@ -641,11 +764,13 @@ fn shortfall(
     } else {
         promised
     }
-    .saturating_add(model.preparations().pool);
+    .saturating_add(preparations.pool)
+    .saturating_add(preparations.pending_pool);
     sample
         .used_bytes
         .saturating_add(physical)
-        .saturating_add(model.preparations().other)
+        .saturating_add(preparations.other)
+        .saturating_add(preparations.pending_other)
         .saturating_add(pool_reserve)
         .saturating_sub(limit)
         .max(
@@ -771,17 +896,22 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         db.remove(PRESSURE_MEASUREMENTS, &measurement)?;
     }
     let mut attempts = db.attempts()?;
-    let model = if sample.stamp.is_none() {
-        Model::Legacy
-    } else {
+    let model = if let Some(stamp) = &sample.stamp {
+        let preparations = PreparationCharges {
+            pool: sample.pool_staging_bytes,
+            other: sample.other_preparation_bytes,
+            ..pending_stages(db, text(node, "id"), stamp)?
+        };
         model(
             sample.reflink_pool,
             &sample.preparation_bytes,
-            sample.other_preparation_bytes,
+            preparations,
             node,
             &attempts,
             &sample,
         )
+    } else {
+        Model::Legacy
     };
     let task_limit_mib = crate::task_storage::limit_mib(db)?;
     node["diskGrowthProtocol"] = 1.into();
@@ -1029,15 +1159,87 @@ mod tests {
                 &node,
                 &attempts,
                 32 * gib,
-                model(reflink, &covered, 0, &node, &attempts, &sample)
+                model(
+                    reflink,
+                    &covered,
+                    PreparationCharges::default(),
+                    &node,
+                    &attempts,
+                    &sample
+                )
             ));
             assert!(!fits(
                 &node,
                 &attempts,
                 32 * gib,
-                model(reflink, &independent, 0, &node, &attempts, &sample)
+                model(
+                    reflink,
+                    &independent,
+                    PreparationCharges::default(),
+                    &node,
+                    &attempts,
+                    &sample
+                )
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn an_active_native_stage_is_charged_until_a_post_publication_sample() {
+        use crate::attempt_fixture::DbAttemptFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let attempt = "preparing";
+                let gib = 1024 * MIB;
+                let mut node = node();
+                node["limits"]["diskMiB"] = (200 * 1024).into();
+                node["diskCapacity"]["freeBytes"] = (66 * gib).into();
+                let sample = observation(&node).unwrap();
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "nodeId": "node", "resources": {"diskMiB": 32768}
+                }))?;
+                let attempts = db.attempts()?;
+                let stamp = |boot_ms| PoolStamp {
+                    boot_id: "boot".into(),
+                    boot_ms,
+                };
+                reserve_stage(
+                    db,
+                    attempt,
+                    "node",
+                    StagingCharge {
+                        bytes: 8 * gib,
+                        inodes: 1024,
+                        shares_pool: true,
+                    },
+                )?;
+                let estimate = |at| -> Result<_> {
+                    Ok(model(
+                        false,
+                        &HashMap::new(),
+                        pending_stages(db, "node", &stamp(at))?,
+                        &node,
+                        &attempts,
+                        &sample,
+                    ))
+                };
+                let pending = estimate(5)?;
+                assert_eq!(pending_stages(db, "node", &stamp(5))?.pending_inodes, 1024);
+                assert!(!fits(&node, &attempts, 32 * gib, pending));
+                assert!(fits(&node, &attempts, 32 * gib, pending.pressure_floor()));
+                confirm_stage(db, attempt, &stamp(6))?;
+                assert!(!fits(&node, &attempts, 32 * gib, estimate(6)?));
+                assert!(fits(&node, &attempts, 32 * gib, estimate(7)?));
+                assert_eq!(pending_stages(db, "node", &stamp(7))?.pending_inodes, 0);
+                release_stage(db, attempt)?;
+                assert!(fits(&node, &attempts, 32 * gib, estimate(5)?));
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]
@@ -1046,8 +1248,8 @@ mod tests {
         let gib = 1024 * MIB;
         node["diskCapacity"]["freeBytes"] = (32 * gib).into();
         let budget = Model::Exclusive(PreparationCharges {
-            pool: 0,
             other: 50 * gib,
+            ..Default::default()
         });
         assert!(!fits(&node, &[], 32 * gib, budget));
         node["limits"]["diskMiB"] = (110 * 1024).into();

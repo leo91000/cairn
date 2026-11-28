@@ -103,7 +103,8 @@ choosing a backend or rebuilding an expired environment. It uses the measured se
 to check the task quota and the temporary preparation peak before claiming a
 victim. The manager waits for the node's deletion receipt and a later capacity
 measurement before continuing. It rechecks the current seed and measured peak
-before claiming another victim or placing the waiting work.
+before claiming another victim or placing the waiting work. An outstanding
+retirement still prevents another expiry when its node disconnects.
 [ADR-0083](0083-local-conversation-disks-without-s3.md) defines the expiration
 contract. Queued work takes no reservation. An active conversation's existing
 allowance is never reduced.
@@ -120,7 +121,11 @@ Legacy journals stored on the controller filesystem are accounted separately
 until they have been copied into the work pool.
 Background template and spare preparation waits for active grants to finish on
 negotiated pools. A startup copy already covered by an active grant consumes
-that grant once. Unrelated staging still reduces physical headroom.
+that grant once. An attempt's temporary seed bytes and inodes are reserved
+alongside its workload allowance. The reservation remains through transfer
+until an authenticated acknowledgement and a later controller sample, or until
+the attempt is fenced. Opportunistic archive prefetch also waits for owned
+workloads. Unrelated staging still reduces physical headroom.
 
 Node inventory exposes fresh disk accounting through the existing UI and agent
 interfaces: local usage, unused grants, host free space and reserves, a conservative

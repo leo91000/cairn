@@ -41,6 +41,9 @@ async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_back
 
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
+    let codex_home = service.config.home.join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
     let id = text(&run, "id").to_owned();
     let mut agent = service
         .agent_snapshot(crate::config::MAIN_AGENT_ID)

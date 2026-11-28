@@ -567,9 +567,20 @@ impl Execution<'_> {
                 ),
             ));
         }
+        let stamp = response
+            .json::<nodes::disk_capacity::PoolStamp>()
+            .await
+            .ok();
         let message = format!("Executing on node {node_id}");
+        let run = self.id.clone();
+        let runner = runner.to_owned();
         s.store
-            .event(&self.id, &EventKind::Status, &message, None)
+            .transaction(move |db| {
+                if let Some(stamp) = stamp {
+                    nodes::disk_capacity::confirm_stage(db, &runner, &stamp)?;
+                }
+                db.event(&run, &EventKind::Status, &message, None)
+            })
             .await
     }
 

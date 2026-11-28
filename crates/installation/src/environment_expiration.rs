@@ -57,6 +57,53 @@ fn pressure_reclaim_key(node: &str) -> String {
     format!("{PRESSURE_RECLAIMS}:{node}")
 }
 
+/// A request must give its existing retirement time to settle before
+/// considering victims on another node.
+pub(crate) fn requesting_reclaims(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
+    Ok(db
+        .list(PRESSURE_RECLAIMS)?
+        .into_iter()
+        .filter(|record| record["requestingRun"] == run)
+        .filter_map(|record| {
+            text(&record, "id")
+                .strip_prefix(PRESSURE_RECLAIMS)?
+                .strip_prefix(':')
+                .map(str::to_owned)
+        })
+        .collect())
+}
+
+fn observed_after_release(record: &Value, stamp: Option<&PoolStamp>, captured_at: i64) -> bool {
+    let Some(at) = record["releasedAt"].as_i64() else {
+        return false;
+    };
+    let release_stamp: Option<PoolStamp> =
+        serde_json::from_value(record["releaseStamp"].clone()).ok();
+    stamp
+        .zip(release_stamp.as_ref())
+        .and_then(|(stamp, previous)| stamp.after(previous))
+        // After a reboot or an unstamped acknowledgement, allow every
+        // observation that could predate the delete to age out first.
+        .unwrap_or_else(|| captured_at > at.saturating_add(30_000))
+}
+
+/// Remember a positive observation once, even if the node later disconnects.
+pub(crate) fn observe_pressure_release(
+    db: &Db<'_>,
+    node: &str,
+    stamp: Option<&PoolStamp>,
+    captured_at: i64,
+) -> Result<()> {
+    let Some(mut record) = db.get(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))? else {
+        return Ok(());
+    };
+    if record["observedRelease"] != true && observed_after_release(&record, stamp, captured_at) {
+        record["observedRelease"] = true.into();
+        db.put(PRESSURE_RECLAIMS, &record)?;
+    }
+    Ok(())
+}
+
 /// Wait for physical retirement and then for a post-delete capacity sample.
 pub(crate) fn pressure_reclaim_state(
     db: &Db<'_>,
@@ -79,22 +126,11 @@ pub(crate) fn pressure_reclaim_state(
         }
     };
     let waiting = || ReclaimState::Waiting(before());
-    if let Some(at) = reclaim["releasedAt"].as_i64() {
-        let release_stamp: Option<PoolStamp> =
-            serde_json::from_value(reclaim["releaseStamp"].clone()).ok();
-        return Ok(
-            match stamp
-                .zip(release_stamp.as_ref())
-                .and_then(|(stamp, previous)| stamp.after(previous))
-            {
-                Some(true) => ReclaimState::Available,
-                Some(false) => waiting(),
-                // After a controller reboot or an unstamped acknowledgement,
-                // wait through a full observation validity window.
-                None if captured_at > at.saturating_add(30_000) => ReclaimState::Available,
-                None => waiting(),
-            },
-        );
+    if reclaim["observedRelease"] == true || observed_after_release(&reclaim, stamp, captured_at) {
+        return Ok(ReclaimState::Available);
+    }
+    if reclaim["releasedAt"].is_number() {
+        return Ok(waiting());
     }
     let victim = text(&reclaim, "victim");
     let retirement = retirements(db, victim)?

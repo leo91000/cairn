@@ -107,6 +107,7 @@ impl Controller {
             observation.reflink_pool = false;
             observation.retained_inventory_busy = false;
             observation.preparation_bytes.clear();
+            observation.pool_staging_bytes = 0;
             observation.other_preparation_bytes = 0;
         }
         let (disk_growth, native_disk_capacity) =

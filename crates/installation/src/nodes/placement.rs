@@ -340,6 +340,8 @@ struct Candidate {
     headroom: f64,
     node: Value,
     resources: Resources,
+    staging_required: bool,
+    staging_charge: Option<super::disk_capacity::StagingCharge>,
 }
 
 impl Candidate {
@@ -407,24 +409,15 @@ async fn inspect_preparation(
     source: &std::path::Path,
     project: &std::path::Path,
     run: &Value,
-) -> Result<PreparationProof> {
+) -> Result<super::workspace::InitialPreparationBound> {
     let source = source.to_owned();
     let project = project.to_owned();
     let run = run.clone();
     tokio::task::spawn_blocking(move || {
-        match super::workspace::prepared_seed_bound(&source, &project, &run) {
-            Ok(bound) => PreparationProof::Measured(bound),
-            Err(error) => {
-                tracing::debug!(
-                    status = error.status,
-                    "Prepared native seed could not be bounded for workspace expiry"
-                );
-                PreparationProof::Unavailable
-            }
-        }
+        super::workspace::prepared_seed_bound(&source, &project, &run)
     })
     .await
-    .map_err(Error::internal)
+    .map_err(Error::internal)?
 }
 
 async fn reserve_with_preparation(
@@ -460,6 +453,7 @@ async fn reserve_with_preparation(
     let attempt = attempt.to_owned();
     let configured = !s.config.runner_url.is_empty();
     let mut excluded = HashSet::new();
+    let mut invalid_seed = None;
     loop {
         let request = run.clone();
         let attempt_id = attempt.clone();
@@ -481,12 +475,22 @@ async fn reserve_with_preparation(
             })
             .await?;
         let pressure = match outcome {
-            Reservation::Ready(result) => return result.map(Some),
+            Reservation::Ready(result) => {
+                return result
+                    .map(Some)
+                    .map_err(|error| invalid_seed.unwrap_or(error));
+            }
             Reservation::Pressure(Pressure::InspectPreparation) => {
                 let Some((directory, project)) = prepared_paths else {
                     return Ok(None);
                 };
-                proof = inspect_preparation(directory, project, &run).await?;
+                match inspect_preparation(directory, project, &run).await {
+                    Ok(bound) => proof = PreparationProof::Measured(bound),
+                    Err(error) => {
+                        invalid_seed = Some(error);
+                        proof = PreparationProof::Unavailable;
+                    }
+                }
                 continue;
             }
             Reservation::Pressure(pressure) => pressure,
@@ -503,7 +507,13 @@ async fn reserve_with_preparation(
         // bounds just before the transaction that can expire another run.
         if let (PreparationProof::Measured(_), Some((directory, project))) = (proof, prepared_paths)
         {
-            proof = inspect_preparation(directory, project, &run).await?;
+            match inspect_preparation(directory, project, &run).await {
+                Ok(bound) => proof = PreparationProof::Measured(bound),
+                Err(error) => {
+                    invalid_seed = Some(error);
+                    proof = PreparationProof::Unavailable;
+                }
+            }
         }
         if let Some(authorization) = prepared_auth {
             authorization.recheck().await?;
@@ -753,6 +763,8 @@ impl Snapshot {
             headroom,
             node: node.clone(),
             resources,
+            staging_required: false,
+            staging_charge: None,
         }
     }
 
@@ -836,33 +848,51 @@ impl Snapshot {
                 full.push(fleet.describe(request, node)?);
                 continue;
             };
-            if let (PreparationProof::Measured(preparation), Some((pressure, sample))) =
-                (request.preparation, current)
+            let mut candidate = self.candidate(request, node, resources, headroom);
+            if let Some((pressure, sample)) =
+                current.filter(|(pressure, _)| pressure.staging.is_some())
+                && !request.moving
+                && crate::native::policy::node_native(node)
             {
-                let allowance = resources
+                candidate.staging_required = true;
+                let allowance = candidate
+                    .resources
                     .disk_mi_b
                     .saturating_mul(super::disk_capacity::MIB);
-                let peak_fits = self
-                    .preparation_capacity(request, node, pressure, allowance, preparation)
-                    .is_some_and(|staging| {
-                        staging.fits
-                            && staging.shortfall() == 0
-                            && super::disk_capacity::admission_shortfall(
-                                node,
-                                &self.attempts,
-                                sample,
-                                request.run_id(),
-                                allowance,
-                                reuse && !request.replacing(text(node, "id")),
-                                staging.charge(model),
-                            ) == 0
-                    });
-                if !peak_fits {
-                    full.push(fleet.describe(request, node)?);
-                    continue;
+                match request.preparation {
+                    PreparationProof::Measured(preparation) => {
+                        let staging = self
+                            .preparation_capacity(request, node, pressure, allowance, preparation)
+                            .filter(|staging| {
+                                staging.fits
+                                    && staging.shortfall() == 0
+                                    && super::disk_capacity::admission_shortfall(
+                                        node,
+                                        &self.attempts,
+                                        sample,
+                                        request.run_id(),
+                                        allowance,
+                                        reuse && !request.replacing(text(node, "id")),
+                                        staging.charge(model),
+                                    ) == 0
+                            });
+                        let Some(staging) = staging else {
+                            full.push(fleet.describe(request, node)?);
+                            continue;
+                        };
+                        candidate.staging_charge = Some(super::disk_capacity::StagingCharge {
+                            bytes: staging.bytes,
+                            inodes: preparation.staging_inodes,
+                            shares_pool: staging.storage.shares_pool,
+                        });
+                    }
+                    PreparationProof::Unavailable => {
+                        full.push(fleet.describe(request, node)?);
+                        continue;
+                    }
+                    _ => {}
                 }
             }
-            let candidate = self.candidate(request, node, resources, headroom);
             if request.refused_at(node).is_some() {
                 // An authenticated refusal outranks a new estimate of fit.
                 // Keep this node retryable if no alternative can admit.
@@ -1006,11 +1036,17 @@ enum Reservation {
 struct PreparationCapacity {
     storage: super::disk_capacity::StagingCapacity,
     bytes: u64,
+    pending: u64,
     fits: bool,
 }
 
 impl PreparationCapacity {
     fn shortfall(&self) -> u64 {
+        self.bytes
+            .saturating_sub(self.storage.headroom_bytes.saturating_sub(self.pending))
+    }
+
+    fn observed_shortfall(&self) -> u64 {
         self.bytes.saturating_sub(self.storage.headroom_bytes)
     }
 
@@ -1083,12 +1119,13 @@ impl Snapshot {
         let bytes = preparation
             .staging_bytes
             .saturating_add(preparation.staging_inodes.saturating_mul(extra_per_entry));
+        let (pending, pending_inodes) = pressure.pending_staging();
+        let free_inodes = capacity.free_inodes.saturating_sub(pending_inodes);
         let inodes_fit = if capacity.shares_pool {
-            capacity.free_inodes >= preparation.staging_inodes.saturating_add(work.inodes)
+            free_inodes >= preparation.staging_inodes.saturating_add(work.inodes)
         } else {
-            capacity.free_inodes >= preparation.staging_inodes
+            free_inodes >= preparation.staging_inodes
                 && capacity.work_pool_free_inodes >= work.inodes
-                && capacity.headroom_bytes >= bytes
         };
         let per_entry = super::files::entry_allocation(capacity.work_quota.allocation_unit);
         let new_bytes = work
@@ -1101,6 +1138,7 @@ impl Snapshot {
         Some(PreparationCapacity {
             storage: capacity,
             bytes,
+            pending,
             fits: inodes_fit && quota_fits,
         })
     }
@@ -1116,6 +1154,44 @@ impl Snapshot {
         use crate::environment_expiration::{ReclaimState, pressure_reclaim_state};
 
         if request.moving {
+            return Ok(None);
+        }
+        // An unconfirmed retirement still belongs to this request when its
+        // node drops out of the eligible fleet. A ready destination can be
+        // used if that first node is no longer able to run the request.
+        for id in crate::environment_expiration::requesting_reclaims(db, request.run_id())? {
+            let node = self.nodes.iter().find(|node| node["id"] == id);
+            let sample = node.and_then(super::disk_capacity::observation);
+            let pressure = node
+                .zip(sample.as_ref())
+                .map(|(node, sample)| super::disk_capacity::pressure_sample(db, node, sample))
+                .transpose()?
+                .flatten();
+            let state = pressure_reclaim_state(
+                db,
+                &id,
+                pressure.as_ref().map(|p| &p.stamp),
+                sample.as_ref().map_or(0, |sample| sample.captured_at),
+            )?;
+            if matches!(state, ReclaimState::Available) {
+                continue;
+            }
+            let still_preferred = node.is_some_and(|node| {
+                matches!(state, ReclaimState::Waiting(_))
+                    && request.eligible(node, configured)
+                    && pressure.is_some()
+                    && ready.is_some_and(|ready| {
+                        ready.preference()
+                            < (
+                                node["id"] == request.run["preferredNodeId"],
+                                Reverse(self.priority(node)),
+                            )
+                    })
+            });
+            if ready.is_none() || still_preferred {
+                let name = node.map_or(id.as_str(), |node| text(node, "name"));
+                return Ok(Some(Pressure::Waiting(name.to_owned())));
+            }
             return Ok(None);
         }
         let can_expire = db.conversation_retention()?.inactivity_days != 0
@@ -1271,10 +1347,13 @@ impl Snapshot {
             {
                 continue;
             }
+            if !staging.storage.shares_pool && !inspect_source && staging.shortfall() > 0 {
+                continue;
+            }
             let peak_needed = shortfall(staging.charge(model)).max(staging.shortfall());
             let floor = model.pressure_floor();
             let proven_shortfall = if measured_source || inspect_source {
-                shortfall(staging.charge(floor)).max(staging.shortfall())
+                shortfall(staging.charge(floor)).max(staging.observed_shortfall())
             } else {
                 shortfall(floor)
             };
@@ -1502,7 +1581,8 @@ fn check_in(
             .pressure(db, &request, configured, selection.as_ref().ok(), excluded)?
             .or_else(|| {
                 (matches!(request.preparation, PreparationProof::InspectSource)
-                    && request.needs_remeasured_preparation())
+                    && (request.needs_remeasured_preparation()
+                        || selection.as_ref().is_ok_and(|node| node.staging_required)))
                 .then_some(Pressure::InspectPreparation)
             })
     } else {
@@ -1670,6 +1750,9 @@ fn admit(
     };
     db.save_attempt(&record)?;
     db.put("node-volumes", &volume)?;
+    if let Some(charge) = best.staging_charge {
+        super::disk_capacity::reserve_stage(db, attempt, id, charge)?;
+    }
     if request.needs_remeasured_preparation() {
         db.update_run_boundary(request.run_id(), &json!({ (PRESSURE_PREPARATION): null }))?;
     }
@@ -1867,6 +1950,7 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
         record.disk_materialized = false;
     }
     db.save_attempt(&record)?;
+    super::disk_capacity::release_stage(db, attempt)?;
     if let Some(checkpoint) = rejected {
         restore_rejected_automatic_backend(db, &record, checkpoint)?;
     }
@@ -2171,6 +2255,8 @@ mod tests {
             let bound = admit(db, &request, &Candidate {
                 preferred: false, priority: 0, headroom: 1.0, node: primary.clone(),
                 resources: request.resources_for(&primary, false).unwrap(),
+                staging_required: false,
+                staging_charge: None,
             }, &[], &attempt_id)?;
             assert_eq!(bound["automaticBackend"], true);
             assert_eq!(db.run(&run_id)?.unwrap()["snapshot"]["agent"]["access"]["backend"], "native");
@@ -2885,6 +2971,17 @@ mod tests {
                     Some(Pressure::Waiting(primary.clone())),
                     "the initiating request always waits for its outstanding deletion",
                 );
+                snapshot.nodes[0]["accepting"] = false.into();
+                assert_eq!(
+                    snapshot.pressure(db, &unresolved, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "another node cannot expire a second victim while this one's receipt is pending",
+                );
+                assert!(
+                    snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?.is_none(),
+                    "a ready fallback can run if the owner node becomes unavailable",
+                );
+                snapshot.nodes[0]["accepting"] = true.into();
                 let mut unrelated = run.clone();
                 unrelated["id"] = id().into();
                 let unrelated = Request::new(&unrelated, &snapshot.access, &snapshot.checkpoint);
