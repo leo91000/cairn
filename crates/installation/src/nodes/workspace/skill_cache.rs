@@ -13,7 +13,7 @@ pub(super) const HIT: &str = "x-cairn-seed-skills-hit";
 pub(super) const NEGOTIATE: &str = "nativeSkillCache";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const CACHE_WRITE_MARGIN: u64 = 16 * 1024 * 1024;
-const MAX_ENTRIES: usize = 1024;
+pub(super) const MAX_ENTRIES: usize = 1024;
 const MAX_CACHE_ENTRIES: usize = 8;
 
 pub(super) fn directory() -> PathBuf {

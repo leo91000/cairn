@@ -32,21 +32,21 @@ const SEED_OUTGREW_RESERVATION: &str = "Native seed outgrew its staging reservat
 
 /// Admission can precede the frozen seed offer. Use the transfer bounds when
 /// deciding whether to discard a workspace on a different filesystem.
-pub(super) fn initial_staging_bound(run: &Value) -> u64 {
+pub(super) fn initial_staging_bound(run: &Value) -> (u64, u64) {
     let seed = SEED_BUDGET_BYTES
         + (super::files::MAX_ENTRIES + 3) * super::files::ENTRY_ALLOCATION
         + skill_cache::CACHE_WRITE_MARGIN
         + 2 * crate::native::disk::MIB;
+    let entries = super::files::MAX_ENTRIES + skill_cache::MAX_ENTRIES as u64 + 8;
     let projects = crate::service::run_projects(run);
-    if projects.is_empty()
-        || projects
-            .iter()
-            .any(|project| project["sourceMode"] == "local")
-    {
-        return seed;
+    if projects.is_empty() {
+        return (seed, entries);
     }
     // A full replacement can coexist with a partial seed and its archive cache.
-    2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB
+    (
+        2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB,
+        2 * entries + 2 * projects.len() as u64,
+    )
 }
 
 /// The provider's configuration directory inside the conversation home, where its

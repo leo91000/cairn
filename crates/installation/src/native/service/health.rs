@@ -1,19 +1,27 @@
 //! Expensive diagnostics never own the controller liveness path.
 use super::*;
+use crate::nodes::disk_capacity::StagingCapacity;
 use std::{os::unix::fs::MetadataExt, time::Instant};
 
 const SAMPLE_PERIOD: Duration = Duration::from_secs(3);
 const MAX_SAMPLE_AGE: Duration = Duration::from_secs(15);
 
-const STAGING_PRESSURE: &str = "free space on the controller staging filesystem";
+const STAGING_PRESSURE: &str = "controller staging filesystem capacity";
 
-fn separate_staging_headroom(state: &Path, control: &Path, pool: &Path) -> Result<Option<u64>> {
-    if std::fs::metadata(control)?.dev() == std::fs::metadata(pool)?.dev() {
-        // Reclaiming a workspace can also improve staging on a shared device.
-        return Ok(None);
-    }
-    let free = disk::physical_headroom(state, control, &storage::policy::Policy::default(), None)?;
-    Ok(Some(free))
+fn controller_staging_capacity(
+    state: &Path,
+    control: &Path,
+    pool: &Path,
+) -> Result<StagingCapacity> {
+    let shares_pool = std::fs::metadata(control)?.dev() == std::fs::metadata(pool)?.dev();
+    let free_inodes = crate::nodes::connector::filesystem(control)?.f_favail;
+    let headroom_bytes =
+        disk::physical_headroom(state, control, &storage::policy::Policy::default(), None)?;
+    Ok(StagingCapacity {
+        headroom_bytes,
+        free_inodes,
+        shares_pool,
+    })
 }
 
 #[derive(Clone, Default)]
@@ -44,19 +52,19 @@ impl Controller {
 
     async fn sample_health_once(&self) -> Result<Value> {
         let (state, control) = (self.state.clone(), self.data.clone());
-        let (capabilities, data_pool, staging_headroom) =
+        let (capabilities, data_pool, staging) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let capabilities = crate::nodes::connector::capabilities(&state)?;
                 systemd::tools(&crate::nodes::component_runtime())?;
                 // Filesystem, reflink support and quota enforcement of the pool;
                 // an unavailable pool is reported by the storage checks instead.
                 let data_pool = super::super::quota::describe(&state).ok();
-                let staging_headroom = if disk::active_allowances_only(&state) {
-                    separate_staging_headroom(&state, &control, &workspace::data_root(&state))?
-                } else {
-                    None
-                };
-                Ok((capabilities, data_pool, staging_headroom))
+                let staging = disk::active_allowances_only(&state)
+                    .then(|| {
+                        controller_staging_capacity(&state, &control, &workspace::data_root(&state))
+                    })
+                    .transpose()?;
+                Ok((capabilities, data_pool, staging))
             })
             .await
             .map_err(Error::internal)??;
@@ -79,7 +87,7 @@ impl Controller {
         observation.captured_at = started_at;
         observation.stamp = stamp;
         if observation.stamp.is_some() {
-            observation.staging_headroom_bytes = staging_headroom;
+            observation.staging = staging;
         }
         if observation.stamp.is_none() {
             observation.reclaimable.clear();
@@ -104,9 +112,10 @@ impl Controller {
             "exclusiveReservations": true,
             "budget": budget,
             "usage": usage,
-            "pressure": staging_headroom
-                .is_some_and(|free| free <= disk::METADATA_RESERVE)
-                .then_some(STAGING_PRESSURE),
+            "pressure": staging.is_some_and(|capacity| {
+                !capacity.shares_pool
+                    && (capacity.headroom_bytes <= disk::METADATA_RESERVE || capacity.free_inodes == 0)
+            }).then_some(STAGING_PRESSURE),
             "diskGrowth": disk_growth,
             "storagePolicy": self.storage_policy.current().await,
             "dataPool": data_pool
@@ -157,13 +166,17 @@ mod tests {
             std::fs::metadata(control).unwrap().dev(),
             std::fs::metadata(other).unwrap().dev()
         );
+        let separate = controller_staging_capacity(control, control, other).unwrap();
+        let shared = controller_staging_capacity(control, control, control).unwrap();
+        assert_eq!(separate.headroom_bytes, 0);
+        assert!(separate.free_inodes > 0);
+        assert!(!separate.shares_pool);
         assert_eq!(
-            separate_staging_headroom(control, control, other).unwrap(),
-            Some(0)
-        );
-        assert_eq!(
-            separate_staging_headroom(control, control, control).unwrap(),
-            None
+            shared,
+            StagingCapacity {
+                shares_pool: true,
+                ..separate
+            }
         );
     }
 

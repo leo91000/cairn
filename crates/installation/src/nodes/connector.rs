@@ -155,7 +155,7 @@ fn cpu_count() -> Result<usize> {
     }
 }
 
-fn filesystem(path: &Path) -> Result<libc::statvfs> {
+pub(crate) fn filesystem(path: &Path) -> Result<libc::statvfs> {
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| Error::bad("Invalid node directory."))?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();

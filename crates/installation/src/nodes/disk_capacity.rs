@@ -44,6 +44,14 @@ pub(crate) struct ReclaimableFootprint {
     pub attempt_id: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct StagingCapacity {
+    pub headroom_bytes: u64,
+    pub free_inodes: u64,
+    pub shares_pool: bool,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Observation {
@@ -69,7 +77,7 @@ pub(crate) struct Observation {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub other_preparation_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub staging_headroom_bytes: Option<u64>,
+    pub staging: Option<StagingCapacity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<PoolStamp>,
     pub requests: Vec<GrowthRequest>,
@@ -97,7 +105,7 @@ pub(super) struct PressureSample {
     pub preparation_bytes: HashMap<String, u64>,
     #[serde(default)]
     pub other_preparation_bytes: u64,
-    pub staging_headroom_bytes: Option<u64>,
+    pub staging: Option<StagingCapacity>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -133,6 +141,31 @@ impl Model {
                 preparations: bytes,
                 ..
             } => bytes,
+        }
+    }
+
+    /// Estimate staging overlap for the expiry decision. This never issues an
+    /// allowance or changes ordinary reservations.
+    pub(super) fn with_initial_staging(self, bytes: u64, shares_pool: bool) -> Self {
+        let charge = |mut preparations: PreparationCharges| {
+            let target = if shares_pool {
+                &mut preparations.pool
+            } else {
+                &mut preparations.other
+            };
+            *target = target.saturating_add(bytes);
+            preparations
+        };
+        match self {
+            Self::Legacy => Self::Legacy,
+            Self::Exclusive(preparations) => Self::Exclusive(charge(preparations)),
+            Self::Reflink {
+                preparations,
+                reusable_bytes,
+            } => Self::Reflink {
+                preparations: charge(preparations),
+                reusable_bytes,
+            },
         }
     }
 
@@ -344,7 +377,7 @@ pub(super) fn save_observation(
                 "retainedBusySince": retained_busy_since,
                 "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
                 "otherPreparationBytes": std::mem::take(&mut sample.other_preparation_bytes),
-                "stagingHeadroomBytes": sample.staging_headroom_bytes.take(),
+                "staging": sample.staging.take(),
             }),
         )?;
     } else {
@@ -357,7 +390,7 @@ pub(super) fn save_observation(
     sample.retained_inventory_busy = false;
     sample.preparation_bytes.clear();
     sample.other_preparation_bytes = 0;
-    sample.staging_headroom_bytes = None;
+    sample.staging = None;
     node["diskCapacity"] = serde_json::to_value(sample)?;
     Ok(())
 }
