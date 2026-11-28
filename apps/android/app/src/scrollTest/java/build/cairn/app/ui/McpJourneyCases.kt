@@ -1,160 +1,744 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.contracts.BeginMcpOutput
+import build.cairn.contracts.ListMcpsOutput
+import build.cairn.contracts.McpConnectionStatus
+import build.cairn.contracts.McpInput
+import build.cairn.contracts.McpMutationOutput
+import build.cairn.contracts.McpToolAnnotations
+import build.cairn.contracts.McpTools
+import build.cairn.contracts.ProbeMcpInput
+import build.cairn.contracts.ProbeMcpOutput
+import build.cairn.contracts.UpdateMcpInput
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
-import org.junit.*
 import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
 
+/** MCP journeys (list, connection page, add sheet), run under Robolectric and on a device. */
 abstract class McpJourneyCases {
     @get:Rule val compose = createComposeRule()
+    private lateinit var fixtureUi: FixtureUi
 
-    @Test
-    fun editingStdioPreservesMultilineArgumentsBlankArgumentsAndSecrets() {
-        MockWebServer().use { server ->
-            val initial =
-                Mcp(
-                    id = "00000000-0000-4000-8000-000000000001",
-                    checkedAt = null,
-                    name = "Mon outil",
-                    transport = "stdio",
-                    command = "node",
-                    args = listOf("-e", "const value = 1;\nconsole.log(value);", ""),
-                    envKeys = listOf("TOKEN"),
-                    enabledTools = listOf("read"),
-                )
-            val saved = CopyOnWriteArrayList<String>()
-            server.dispatcher =
-                object : Dispatcher() {
-                    override fun dispatch(request: RecordedRequest): MockResponse {
-                        val result =
-                            when (request.path) {
-                                "/api/installations" -> beaconInstallationsFixture()
-                                "/api/account/session" -> beaconAccountFixture("fixture-csrf")
-                                "/api/installations/fixture/api/agents" ->
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.ListAgentsOutput(
-                                            listOf(
-                                                Agent(
-                                                    exclusiveNodes = emptyList(),
-                                                    plugins = emptyList(),
-                                                    revision = "",
-                                                    createdAt = 0,
-                                                    access =
-                                                        AccessPolicy(
-                                                            mcpTools =
-                                                                build.cairn.contracts.McpTools(
-                                                                    emptyMap()
-                                                                ),
-                                                            projects = null,
-                                                            skills = null,
-                                                            mcps = null,
-                                                        ),
-                                                    id = MAIN_AGENT_ID,
-                                                    name = "Cairn",
-                                                )
-                                            )
-                                        )
-                                    )
-                                "/api/installations/fixture/api/mcps" ->
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.ListMcpsOutput(listOf(initial))
-                                    )
-                                "/api/installations/fixture/api/mcps/${initial.id}" -> {
-                                    if (request.getHeader("X-CSRF-Token") != "fixture-csrf")
-                                        return MockResponse().setResponseCode(403)
-                                    saved += request.body.readUtf8()
-                                    wireJson.encodeToString(initial)
-                                }
-                                "/api/installations/fixture/api/overview",
-                                "/api/installations/fixture/api/codex/models" -> "{}"
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else "[]"
-                            }
-                        return MockResponse().setBody(result)
-                    }
+    private val writer = "00000000-0000-4000-8000-0000000000a1"
+    private val researcher = "00000000-0000-4000-8000-0000000000a2"
+
+    private fun tool(name: String, annotations: McpToolAnnotations? = null) =
+        McpTool(
+            name = name,
+            title = null,
+            description = "Outil $name",
+            inputSchema = null,
+            annotations = annotations,
+        )
+
+    private val linear =
+        Mcp(
+            id = "00000000-0000-4000-8000-00000000b001",
+            name = "Linear",
+            url = "https://mcp.linear.app/mcp",
+            auth = "oauth",
+            state = "untested",
+            enabled = true,
+            checkedAt = null,
+            enabledTools = null,
+            revision = 1,
+        )
+    private val docs =
+        Mcp(
+            id = "00000000-0000-4000-8000-00000000b002",
+            name = "Docs internes",
+            url = "https://docs.example.com/mcp",
+            auth = "bearer",
+            hasToken = true,
+            state = "error",
+            error = "401 Unauthorized",
+            enabled = true,
+            checkedAt = System.currentTimeMillis() - 3 * 3_600_000,
+            enabledTools = null,
+            revision = 2,
+        )
+    private val notes =
+        Mcp(
+            id = "00000000-0000-4000-8000-00000000b003",
+            name = "Notes",
+            transport = "stdio",
+            command = "npx",
+            args = listOf("-y", "notes-mcp"),
+            state = "untested",
+            enabled = true,
+            checkedAt = null,
+            enabledTools = null,
+            revision = 3,
+        )
+    private val files =
+        Mcp(
+            id = "00000000-0000-4000-8000-00000000b004",
+            name = "Fichiers",
+            url = "https://files.example.com/mcp",
+            state = "connected",
+            enabled = true,
+            checkedAt = System.currentTimeMillis() - 60_000,
+            enabledTools = null,
+            revision = 4,
+            tools =
+                listOf(
+                    tool("read_file", McpToolAnnotations(readOnlyHint = true)),
+                    tool(
+                        "write_file",
+                        McpToolAnnotations(readOnlyHint = false, destructiveHint = false),
+                    ),
+                    tool("delete_file", McpToolAnnotations(readOnlyHint = false)),
+                ),
+        )
+    private val archive =
+        Mcp(
+            id = "00000000-0000-4000-8000-00000000b005",
+            name = "Archives",
+            url = "https://archive.example.com/mcp",
+            state = "connected",
+            enabled = false,
+            checkedAt = null,
+            enabledTools = null,
+            revision = 5,
+        )
+
+    private fun agent(
+        id: String,
+        name: String,
+        mcps: List<String>?,
+        tools: Map<String, List<String>> = emptyMap(),
+    ) =
+        Agent(
+            id = id,
+            name = name,
+            createdAt = 0,
+            exclusiveNodes = emptyList(),
+            plugins = emptyList(),
+            revision = "r1",
+            access =
+                AccessPolicy(
+                    mcpTools = McpTools(tools),
+                    mcps = mcps,
+                    projects = null,
+                    skills = null,
+                ),
+        )
+
+    private val agents =
+        listOf(
+            agent(MAIN_AGENT_ID, "Cairn", null),
+            agent(
+                writer,
+                "Rédactrice",
+                listOf("00000000-0000-4000-8000-00000000b004"),
+                mapOf("00000000-0000-4000-8000-00000000b004" to listOf("read_file", "delete_file")),
+            ),
+            agent(researcher, "Chercheur", null),
+        )
+
+    /** The fixture's connections and every write the screens send, as "METHOD path body". */
+    private class Fixture(initial: List<Mcp>) {
+        val mcps = CopyOnWriteArrayList(initial)
+        val writes = CopyOnWriteArrayList<Pair<String, String>>()
+        val probes = mutableMapOf<String, ProbeMcpOutput>()
+        val requests = CopyOnWriteArrayList<String>()
+
+        fun bodies(path: String) =
+            writes
+                .filter { it.first == path }
+                .map { wireJson.parseToJsonElement(it.second).jsonObject }
+    }
+
+    private fun dispatcher(fixture: Fixture) =
+        object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                try {
+                    fixture.requests += "${request.method} ${request.path}"
+                    answer(request)
+                } catch (e: Throwable) {
+                    fixture.requests += "FAILED ${request.path}: $e"
+                    throw e
                 }
-            server.start()
-            val store = androidx.lifecycle.ViewModelStore()
-            val vm =
-                CairnViewModel(
-                    ApplicationProvider.getApplicationContext<Application>(),
-                    object : SessionVault {
-                        private val cookies = mutableMapOf<String, String>()
 
-                        override fun read(origin: String) = cookies[origin]
-
-                        override fun write(origin: String, cookie: String?) {
-                            if (cookie == null) cookies.remove(origin) else cookies[origin] = cookie
+            fun answer(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                val body = request.body.readUtf8()
+                if (request.method != "GET") {
+                    if (request.getHeader("X-CSRF-Token") != "fixture-csrf")
+                        return MockResponse().setResponseCode(403)
+                    fixture.writes +=
+                        "${request.method} ${path.substringAfter("/api/installations/fixture/api")}" to
+                            body.ifBlank { "{}" }
+                }
+                val mcpPath = path.substringAfter("/api/installations/fixture/api/mcps", "")
+                val result =
+                    when {
+                        path == "/api/installations" -> beaconInstallationsFixture()
+                        path == "/api/account/session" -> beaconAccountFixture("fixture-csrf")
+                        path == "/api/installations/fixture/api/agents" ->
+                            wireJson.encodeToString(build.cairn.contracts.ListAgentsOutput(agents))
+                        path == "/api/installations/fixture/api/mcps" && request.method == "GET" ->
+                            wireJson.encodeToString(ListMcpsOutput(fixture.mcps.toList()))
+                        path == "/api/installations/fixture/api/mcps" -> {
+                            val input = wireJson.decodeFromString(McpInput.serializer(), body)
+                            val created =
+                                Mcp(
+                                    id =
+                                        "00000000-0000-4000-8000-0000000c%04d"
+                                            .format(fixture.mcps.size),
+                                    name = input.name,
+                                    transport = input.transport,
+                                    url = input.url,
+                                    command = input.command,
+                                    args = input.args,
+                                    auth = input.auth,
+                                    envKeys = input.env?.keys?.toList().orEmpty(),
+                                    allowPrivateNetwork = input.allowPrivateNetwork,
+                                    hasToken = input.token != null,
+                                    enabled = true,
+                                    checkedAt = null,
+                                    enabledTools = null,
+                                    revision = 1,
+                                )
+                            fixture.mcps += created
+                            wireJson.encodeToString(created)
                         }
-                    },
-                    beaconOrigin = "",
-                )
-            store.put("fixture", vm)
-            var mounted by mutableStateOf(true)
-            compose.setContent {
-                if (!mounted) return@setContent
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
-                CairnTheme { if (state.agents.isNotEmpty()) McpEditor(vm, state, initial) {} }
-            }
-            try {
-                compose.waitUntil(10000) {
-                    compose.onAllNodesWithText("Nom").fetchSemanticsNodes().isNotEmpty()
-                }
-                compose.onNodeWithText("Nom").performTextReplacement("Outil renommé")
-                compose.onNodeWithText("Enregistrer").performClick()
-                compose.waitUntil(10000) { saved.isNotEmpty() }
-                val command = wireJson.parseToJsonElement(saved.single()).jsonObject
-                assertEquals(0L, command["revision"]?.jsonPrimitive?.long)
-                val payload = command["connection"]!!.jsonObject
-                assertEquals("Outil renommé", payload["name"]?.jsonPrimitive?.content)
-                assertEquals(wireJson.encodeToJsonElement(initial.args), payload["args"])
-                assertEquals(
-                    wireJson.encodeToJsonElement(initial.enabledTools),
-                    payload["enabledTools"],
-                )
-                assertEquals(JsonObject(emptyMap()), payload["env"])
-                assertEquals(JsonArray(emptyList()), payload["removeEnv"])
-                assertFalse(payload.containsKey("token"))
-                assertFalse(payload.containsKey("clientSecret"))
-            } finally {
-                compose.runOnIdle { mounted = false }
-                compose.waitForIdle()
-                store.clear()
+                        mcpPath == "/probe" -> {
+                            val input = wireJson.decodeFromString(ProbeMcpInput.serializer(), body)
+                            wireJson.encodeToString(
+                                fixture.probes[input.url]
+                                    ?: ProbeMcpOutput(
+                                        auth = "none",
+                                        error = "Aucune réponse",
+                                        name = "",
+                                        privateNetwork = false,
+                                        reachable = false,
+                                        toolCount = null,
+                                    )
+                            )
+                        }
+                        mcpPath.isNotEmpty() -> {
+                            val id = mcpPath.removePrefix("/").substringBefore('/')
+                            val action = mcpPath.removePrefix("/$id").removePrefix("/")
+                            val index = fixture.mcps.indexOfFirst { it.id == id }
+                            if (index < 0) return MockResponse().setResponseCode(404)
+                            val current = fixture.mcps[index]
+                            when {
+                                action == "test" -> {
+                                    val tested =
+                                        current.copy(
+                                            state = "connected",
+                                            checkedAt = System.currentTimeMillis(),
+                                            tools = listOf(tool("ping")),
+                                        )
+                                    fixture.mcps[index] = tested
+                                    wireJson.encodeToString(tested)
+                                }
+                                action == "connect" ->
+                                    wireJson.encodeToString(
+                                        BeginMcpOutput("https://provider.example/authorize")
+                                    )
+                                action == "callback" -> {
+                                    fixture.mcps[index] = current.copy(state = "connected")
+                                    wireJson.encodeToString(McpConnectionStatus(false, "connected"))
+                                }
+                                action == "disconnect" || action == "cancel" ->
+                                    wireJson.encodeToString(McpMutationOutput(true))
+                                request.method == "DELETE" -> {
+                                    fixture.mcps.removeAt(index)
+                                    wireJson.encodeToString(McpMutationOutput(true))
+                                }
+                                request.method == "PUT" -> {
+                                    val update =
+                                        wireJson.decodeFromString(UpdateMcpInput.serializer(), body)
+                                    val saved =
+                                        current.copy(
+                                            name = update.connection.name,
+                                            args = update.connection.args,
+                                            enabled = update.connection.enabled,
+                                            enabledTools = update.connection.enabledTools,
+                                            revision = current.revision + 1,
+                                        )
+                                    fixture.mcps[index] = saved
+                                    wireJson.encodeToString(saved)
+                                }
+                                else -> "{}"
+                            }
+                        }
+                        path == "/api/installations/fixture/api/overview" ||
+                            path == "/api/installations/fixture/api/codex/models" -> "{}"
+                        else -> {
+                            val encoded = request.requestUrl?.encodedPath.orEmpty()
+                            when {
+                                encoded.endsWith("/api/projects") -> """{"projects":[]}"""
+                                encoded.endsWith("/api/agents") -> """{"agents":[]}"""
+                                encoded.endsWith("/api/tasks") -> """{"tasks":[]}"""
+                                else -> "[]"
+                            }
+                        }
+                    }
+                return MockResponse().setBody(result)
             }
         }
+
+    /**
+     * Hosts the list and the connection page as the app's navigation does; [opened] logs routes.
+     */
+    @Composable
+    private fun McpHost(
+        vm: CairnViewModel,
+        state: Workspace,
+        start: String,
+        opened: MutableList<String>,
+    ) {
+        var route by remember { mutableStateOf(start) }
+        val go: (String) -> Unit = {
+            opened += it
+            if (it.startsWith("mcps")) route = it
+        }
+        if (route == "mcps") McpsScreen(vm, state, go)
+        else {
+            val uri = "cairn://app/$route".toUri()
+            McpScreen(
+                vm,
+                state,
+                uri.pathSegments[1],
+                initialSection = uri.getQueryParameter("section").orEmpty(),
+                signingIn = uri.getQueryParameter("oauth").orEmpty().isNotEmpty(),
+                back = { route = "mcps" },
+                navigate = go,
+            )
+        }
+    }
+
+    private fun journey(
+        start: String,
+        mcps: List<Mcp> = listOf(linear, docs, notes, files, archive),
+        prepare: Fixture.() -> Unit = {},
+        body: (Fixture, MutableList<String>) -> Unit,
+    ) {
+        MockWebServer().use { server ->
+            FixtureUi(compose).use { ui ->
+                fixtureUi = ui
+                val fixture = Fixture(mcps).apply(prepare)
+                server.dispatcher = dispatcher(fixture)
+                server.start()
+                val vm =
+                    CairnViewModel(
+                        ApplicationProvider.getApplicationContext<Application>(),
+                        McpVault(),
+                        beaconOrigin = "",
+                    )
+                model = vm
+                val opened = CopyOnWriteArrayList<String>()
+                fixtureUi.setContent(vm) {
+                    val state by vm.state.collectAsStateWithLifecycle()
+                    var loaded by remember { mutableStateOf(false) }
+                    if (state.agents.isNotEmpty()) loaded = true
+                    LaunchedEffect(Unit) {
+                        vm.state.first { it.ready }
+                        vm.connect(server.url("/").toString())
+                    }
+                    CairnTheme {
+                        Surface(Modifier.fillMaxSize()) {
+                            Box(Modifier.systemBarsPadding()) {
+                                if (loaded) McpHost(vm, state, start, opened)
+                            }
+                        }
+                    }
+                }
+                body(fixture, opened)
+            }
+        }
+    }
+
+    private fun waitForText(text: String, substring: Boolean = false) =
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithText(text, substring).fetchSemanticsNodes().isNotEmpty()
+        }
+
+    private fun waitForTag(tag: String) =
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+        }
+
+    private lateinit var model: CairnViewModel
+
+    private fun waitForWrite(fixture: Fixture, write: String) =
+        try {
+            compose.waitUntil(15000) {
+                // Reading the tree lets the main looper resume the screens' requests.
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                fixture.writes.any { it.first == write }
+            }
+        } catch (e: Throwable) {
+            compose.onAllNodes(isRoot()).printToLog("MCPDEBUG")
+            throw AssertionError(
+                "No $write in ${fixture.writes.map { it.first }}; requests=${fixture.requests}; error=${model.state.value.error} busy=${model.state.value.busy}",
+                e,
+            )
+        }
+
+    private fun click(text: String) = compose.onNodeWithText(text).performScrollTo().performClick()
+
+    @Test
+    fun theListPutsConnectionsThatNeedSomeoneFirstWithTheirFix() =
+        journey("mcps") { fixture, opened ->
+            waitForTag("mcps-Attention")
+            val section =
+                SemanticsMatcher("an MCP list section") {
+                    it.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("mcps-") == true
+                }
+            assertEquals(
+                listOf("mcps-Attention", "mcps-Connected", "mcps-Off"),
+                compose.onAllNodes(section).fetchSemanticsNodes().map {
+                    it.config[SemanticsProperties.TestTag]
+                },
+            )
+            assertEquals(
+                listOf(
+                    "mcp-00000000-0000-4000-8000-00000000b001",
+                    "mcp-00000000-0000-4000-8000-00000000b002",
+                    "mcp-00000000-0000-4000-8000-00000000b003",
+                ),
+                compose
+                    .onAllNodes(hasAnyAncestor(hasTestTag("mcps-Attention")) and hasClickAction())
+                    .fetchSemanticsNodes()
+                    .mapNotNull { it.config.getOrNull(SemanticsProperties.TestTag) },
+            )
+
+            compose
+                .onNodeWithText(
+                    "Connectez-vous à Linear pour que les agents découvrent et appellent ses outils."
+                )
+                .assertExists()
+            compose.onNodeWithText("401 Unauthorized · il y a 3 h").assertExists()
+            compose.onNodeWithText("Testez la connexion pour découvrir ses outils.").assertExists()
+            compose.onNodeWithText("Remplacer le jeton").assertExists()
+            compose.onNodeWithText("3/3 outils").assertExists()
+            // The main agent, the agent granted every connection and the one granted Fichiers.
+            compose.onNodeWithText("3 agents").assertExists()
+            compose.onNodeWithText("Masqué aux agents").assertExists()
+
+            compose.onNodeWithText("Désactivés", substring = true).performClick()
+            compose.onNodeWithTag("mcps-Attention").assertDoesNotExist()
+            compose.onNodeWithTag("mcp-00000000-0000-4000-8000-00000000b005").assertExists()
+            compose.onAllNodesWithText("Tous", substring = true).onFirst().performClick()
+
+            compose
+                .onNode(
+                    hasText("Tester") and
+                        hasAnyAncestor(hasTestTag("mcp-00000000-0000-4000-8000-00000000b003"))
+                )
+                .performClick()
+            waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-00000000b003/test")
+            // Tested, it joins the ready connections.
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(
+                        hasTestTag("mcp-00000000-0000-4000-8000-00000000b003") and
+                            hasAnyAncestor(hasTestTag("mcps-Connected"))
+                    )
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+
+            click("Remplacer le jeton")
+            assertEquals(
+                "mcps/00000000-0000-4000-8000-00000000b002?section=SignIn&oauth=",
+                opened.last(),
+            )
+            waitForText("Nouveau jeton (vide = conserver)")
+        }
+
+    @Test
+    fun signingInFromTheListWaitsForTheBrowserAndSaysHowItEnded() =
+        journey("mcps") { fixture, _ ->
+            waitForTag("mcps-Attention")
+            compose.onNodeWithText("Se connecter").performClick()
+            waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-00000000b001/connect")
+            assertEquals(
+                JsonPrimitive(true),
+                fixture
+                    .bodies("POST /mcps/00000000-0000-4000-8000-00000000b001/connect")
+                    .single()["native"],
+            )
+            waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-00000000b001/callback")
+            waitForText("MCP connecté.")
+        }
+
+    @Test
+    fun aUrlIsProbedSignedInWithTheDetectedOAuthAndOpened() =
+        journey(
+            "mcps",
+            prepare = {
+                probes["https://mcp.linear.app/mcp"] =
+                    ProbeMcpOutput(
+                        auth = "oauth",
+                        error = "",
+                        name = "Linear Workspace",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = 12,
+                    )
+            },
+            mcps = listOf(files),
+        ) { fixture, opened ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+
+            // A private address asks for trust before anything is added.
+            compose.onNodeWithTag("mcp-paste").performTextInput("http://192.168.1.40:3333/mcp")
+            waitForText("Autoriser le réseau privé")
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            compose.onNodeWithTag("mcp-paste").performTextClearance()
+
+            compose.onNodeWithTag("mcp-paste").performTextInput("https://mcp.linear.app/mcp")
+            waitForText(
+                "Serveur distant · mcp.linear.app a répondu · demande une connexion OAuth · 12 outils"
+            )
+            compose.onNodeWithText("Détecté", substring = true).assertExists()
+            compose.onNodeWithText("Autoriser le réseau privé").assertDoesNotExist()
+            compose.onNodeWithText("Linear Workspace").assertExists()
+            compose.onNodeWithText("Ajouter et se connecter").performClick()
+
+            waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-0000000c0001/connect")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals("Linear Workspace", created["name"]?.jsonPrimitive?.content)
+            assertEquals("oauth", created["auth"]?.jsonPrimitive?.content)
+            assertEquals("https://mcp.linear.app/mcp", created["url"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(false), created["allowPrivateNetwork"])
+            assertFalse(created.containsKey("token"))
+            assertFalse(
+                fixture.writes.any {
+                    it.first == "POST /mcps/00000000-0000-4000-8000-0000000c0001/test"
+                }
+            )
+            waitForTag("mcp-page")
+            assertEquals(
+                "mcps/00000000-0000-4000-8000-0000000c0001?section=&oauth=1",
+                opened.last(),
+            )
+            waitForText("MCP connecté.")
+        }
+
+    @Test
+    fun aCommandIsAddedWithItsEnvironmentTestedAndOpened() =
+        journey("mcps", mcps = listOf(files)) { fixture, opened ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput(
+                    "GITHUB_TOKEN=<token> LOG=info docker run -i --rm ghcr.io/github/github-mcp-server:v1"
+                )
+            waitForText("Commande · s’exécute dans la VM de l’agent")
+            compose.onNodeWithText("Github").assertExists()
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            compose
+                .onNodeWithText("Valeur de GITHUB_TOKEN · stockée chiffrée")
+                .performScrollTo()
+                .performTextInput("ghp_secret")
+            compose.onNodeWithText("Ajouter et tester").assertIsEnabled().performClick()
+
+            waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-0000000c0001/test")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals("stdio", created["transport"]?.jsonPrimitive?.content)
+            assertEquals("docker", created["command"]?.jsonPrimitive?.content)
+            assertEquals(
+                listOf("run", "-i", "--rm", "ghcr.io/github/github-mcp-server:v1"),
+                created["args"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
+            assertEquals(
+                buildJsonObject {
+                    put("GITHUB_TOKEN", "ghp_secret")
+                    put("LOG", "info")
+                },
+                created["env"],
+            )
+            assertEquals("none", created["auth"]?.jsonPrimitive?.content)
+            waitForTag("mcp-page")
+            assertEquals("mcps/00000000-0000-4000-8000-0000000c0001?section=&oauth=", opened.last())
+            waitForTag("mcp-page")
+            waitForText("Github")
+        }
+
+    @Test
+    fun aConfigurationImportsTheChosenServersOnceEverySecretIsFilled() =
+        journey(
+            "mcps",
+            mcps = listOf(linear),
+            prepare = {
+                probes["https://mcp.sentry.dev/mcp"] =
+                    ProbeMcpOutput(
+                        auth = "oauth",
+                        error = "",
+                        name = "Sentry",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = null,
+                    )
+            },
+        ) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b001")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            val pasted =
+                """{"mcpServers":{""" +
+                    """"playwright":{"command":"npx","args":["-y","@playwright/mcp@latest"]},""" +
+                    """"github":{"command":"docker","args":["run","-i","ghcr.io/github/github-mcp-server"],"env":{"GITHUB_PERSONAL_ACCESS_TOKEN":"<YOUR_TOKEN>"}},""" +
+                    """"sentry":{"url":"https://mcp.sentry.dev/mcp"},""" +
+                    """"linear":{"url":"https://mcp.linear.app/mcp"}}}"""
+            compose.onNodeWithTag("mcp-paste").performTextInput(pasted)
+            waitForText("Configuration client · 4 serveurs trouvés")
+            compose.onNodeWithText("Déjà ajouté").assertExists()
+            waitForText("Connexion après")
+            compose.onNodeWithText("Ajouter 3 MCP").assertIsNotEnabled()
+            compose.onNodeWithText("Renseignez 1 valeur pour continuer.").assertExists()
+            compose
+                .onNodeWithText("GITHUB_PERSONAL_ACCESS_TOKEN pour Github")
+                .performScrollTo()
+                .performTextInput("ghp_secret")
+            compose.onNodeWithText("Ajouter 3 MCP").assertIsEnabled().performClick()
+
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
+            }
+            val created =
+                fixture.bodies("POST /mcps").associateBy { it["name"]!!.jsonPrimitive.content }
+            assertEquals(setOf("Playwright", "Github", "Sentry"), created.keys)
+            assertEquals("oauth", created["Sentry"]!!["auth"]?.jsonPrimitive?.content)
+            assertEquals(
+                buildJsonObject { put("GITHUB_PERSONAL_ACCESS_TOKEN", "ghp_secret") },
+                created["Github"]!!["env"],
+            )
+            val tested = fixture.writes.map { it.first }.filter { it.endsWith("/test") }
+            assertEquals(2, tested.size)
+        }
+
+    @Test
+    fun toolsFollowAnExplicitPolicyAndAreSavedWithTheRevision() =
+        journey("mcps/00000000-0000-4000-8000-00000000b004?section=&oauth=") { fixture, _ ->
+            waitForTag("mcp-page")
+            compose.onNodeWithTag("mcp-tile-tools").performClick()
+            waitForText("Tous les outils, y compris les nouveaux")
+            compose
+                .onNode(hasTestTag("mcp-tool-read_file") and hasText("Lecture seule"))
+                .assertExists()
+            compose.onNode(hasTestTag("mcp-tool-write_file") and hasText("Écrit")).assertExists()
+            compose
+                .onNode(hasTestTag("mcp-tool-delete_file") and hasText("Destructif"))
+                .assertExists()
+
+            click("Seulement ceux que je choisis")
+            compose.onNodeWithTag("mcp-save-bar").assertExists()
+            compose.onNodeWithTag("mcp-tool-delete_file").performScrollTo().performClick()
+            compose.onNodeWithText("● 1 modification non enregistrée").assertExists()
+            compose.onNodeWithText("Enregistrer").performClick()
+
+            waitForWrite(fixture, "PUT /mcps/00000000-0000-4000-8000-00000000b004")
+            val command = fixture.bodies("PUT /mcps/00000000-0000-4000-8000-00000000b004").single()
+            assertEquals(4L, command["revision"]?.jsonPrimitive?.long)
+            val payload = command["connection"]!!.jsonObject
+            assertEquals(
+                listOf("read_file", "write_file"),
+                payload["enabledTools"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
+            assertFalse(payload.containsKey("env"))
+            assertFalse(payload.containsKey("token"))
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
+            }
+        }
+
+    @Test
+    fun theAgentsSectionListsWhoReachesTheConnectionAndLinksToTheirAccess() =
+        journey("mcps/00000000-0000-4000-8000-00000000b004?section=Agents&oauth=") { _, opened ->
+            waitForTag("mcp-agent-$writer")
+            compose.onNodeWithText("Toujours").assertExists()
+            compose
+                .onNodeWithText("Toutes les connexions et tous les outils activés")
+                .assertExists()
+            compose.onNodeWithText("2 sur 3 outils").assertExists()
+            compose.onNodeWithText("Les 3 outils activés").assertExists()
+            compose.onNodeWithContentDescription("Modifier l’accès de Rédactrice").performClick()
+            assertEquals("agents/$writer?section=Mcp", opened.last())
+        }
+
+    @Test
+    fun credentialsAreRemovedFromTheMenuAfterConfirmation() =
+        journey("mcps/00000000-0000-4000-8000-00000000b002?section=&oauth=") { fixture, _ ->
+            waitForTag("mcp-page")
+            compose.onNodeWithTag("mcp-state").assertExists()
+            compose.onNodeWithContentDescription("Plus d’actions").performClick()
+            compose.onNodeWithText("Retirer les identifiants").performClick()
+            waitForText("Retirer les identifiants ?")
+            compose.onNodeWithText("Confirmer").performClick()
+            waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-00000000b002/disconnect")
+        }
+
+    @Test
+    fun editingACommandPreservesMultilineAndBlankArgumentsAndSecrets() {
+        val tool =
+            Mcp(
+                id = "00000000-0000-4000-8000-00000000b006",
+                checkedAt = null,
+                name = "Mon outil",
+                transport = "stdio",
+                command = "node",
+                args = listOf("-e", "const value = 1;\nconsole.log(value);", ""),
+                envKeys = listOf("TOKEN"),
+                enabled = true,
+                state = "connected",
+                enabledTools = listOf("read"),
+            )
+        journey(
+            "mcps/00000000-0000-4000-8000-00000000b006?section=Server&oauth=",
+            mcps = listOf(tool),
+        ) { fixture, _ ->
+            waitForText("Nom")
+            compose.onNodeWithText("Nom").performTextReplacement("Outil renommé")
+            compose.onNodeWithText("Enregistrer").performClick()
+            waitForWrite(fixture, "PUT /mcps/00000000-0000-4000-8000-00000000b006")
+            val command = fixture.bodies("PUT /mcps/00000000-0000-4000-8000-00000000b006").single()
+            assertEquals(0L, command["revision"]?.jsonPrimitive?.long)
+            val payload = command["connection"]!!.jsonObject
+            assertEquals("Outil renommé", payload["name"]?.jsonPrimitive?.content)
+            assertEquals(wireJson.encodeToJsonElement(tool.args), payload["args"])
+            assertEquals(wireJson.encodeToJsonElement(tool.enabledTools), payload["enabledTools"])
+            assertFalse(payload.containsKey("env"))
+            assertEquals(JsonArray(emptyList()), payload["removeEnv"])
+            assertFalse(payload.containsKey("token"))
+            assertFalse(payload.containsKey("clientSecret"))
+        }
+    }
+}
+
+private class McpVault : SessionVault {
+    private val values = mutableMapOf<String, String>()
+
+    override fun read(origin: String) = values[origin]
+
+    override fun write(origin: String, cookie: String?) {
+        if (cookie == null) values.remove(origin) else values[origin] = cookie
     }
 }

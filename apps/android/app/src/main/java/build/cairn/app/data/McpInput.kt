@@ -1,0 +1,348 @@
+package build.cairn.app.data
+
+import java.net.URI
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+// What people paste to add an MCP: a server URL, a command line, or a client configuration
+// (Claude, Cursor, VS Code…) listing several servers. The web parses the same way (mcp-input.ts).
+
+@Serializable
+data class McpVariable(
+    val key: String,
+    val value: String,
+    /** The configuration held a placeholder or nothing: the person must fill it in. */
+    val missing: Boolean,
+)
+
+@Serializable
+data class McpDraft(
+    /** The server's key in a pasted configuration; empty for a URL or a command. */
+    val key: String = "",
+    val name: String = "",
+    val transport: String = "http",
+    val url: String = "",
+    val command: String = "",
+    val args: List<String> = emptyList(),
+    val env: List<McpVariable> = emptyList(),
+    /** A bearer token read from an `Authorization` header. */
+    val token: String = "",
+    val tokenMissing: Boolean = false,
+)
+
+sealed interface McpPaste {
+    data object Empty : McpPaste
+
+    data class Url(val draft: McpDraft) : McpPaste
+
+    data class Command(val draft: McpDraft) : McpPaste
+
+    data class Config(val drafts: List<McpDraft>, val skipped: List<String>) : McpPaste
+
+    data class Invalid(val message: String) : McpPaste
+}
+
+private val RUNNERS =
+    setOf(
+        "npx",
+        "pnpm",
+        "pnpx",
+        "dlx",
+        "exec",
+        "bunx",
+        "bun",
+        "uvx",
+        "uv",
+        "run",
+        "tool",
+        "pipx",
+        "deno",
+        "node",
+        "python",
+        "python3",
+        "docker",
+        "podman",
+        "npm",
+        "yarn",
+        "x",
+        "jsr",
+    )
+private val GENERIC_HOST_LABELS = setOf("mcp", "api", "www", "server", "servers", "gateway", "app")
+private val SECOND_LEVEL = setOf("co", "com", "org", "net", "gov", "ac", "edu")
+
+private val ANGLE_PLACEHOLDER = Regex("^<[^>]*>$")
+private val TEMPLATE_PLACEHOLDER = Regex("\\$\\{[^}]*\\}")
+private val YOUR_PLACEHOLDER = Regex("^your[-_ ]", RegexOption.IGNORE_CASE)
+private val HERE_PLACEHOLDER = Regex("[-_ ]here$", RegexOption.IGNORE_CASE)
+private val X_PLACEHOLDER = Regex("^x{4,}$", RegexOption.IGNORE_CASE)
+private val ENV_ASSIGNMENT = Regex("^[A-Z_]\\w*=")
+private val ENV_ASSIGNMENT_ANY_CASE = Regex("^[A-Z_]\\w*=", RegexOption.IGNORE_CASE)
+
+/** Placeholders that documentation leaves for the reader to replace. */
+fun isPlaceholder(value: String): Boolean {
+    val text = value.trim()
+    return text.isEmpty() ||
+        ANGLE_PLACEHOLDER.containsMatchIn(text) ||
+        TEMPLATE_PLACEHOLDER.containsMatchIn(text) ||
+        YOUR_PLACEHOLDER.containsMatchIn(text) ||
+        HERE_PLACEHOLDER.containsMatchIn(text) ||
+        X_PLACEHOLDER.containsMatchIn(text)
+}
+
+private fun words(text: String): String =
+    text
+        .split(Regex("[-_.\\s]+"))
+        .filter { it.isNotEmpty() }
+        .joinToString(" ") { it.substring(0, 1).uppercase() + it.substring(1) }
+
+/** The host of a URL as browsers name it, without IPv6 brackets; null when it cannot be read. */
+private fun hostOf(url: String): String? =
+    url.toHttpUrlOrNull()?.host
+        ?: runCatching { URI(url).host?.removePrefix("[")?.removeSuffix("]")?.lowercase() }
+            .getOrNull()
+
+private fun hostName(url: String): String {
+    val host = hostOf(url) ?: return ""
+
+    if (host == "localhost" || Regex("^[\\d.]+$").matches(host) || host.contains(':'))
+        return "MCP on $host"
+
+    val labels = host.split('.').toMutableList()
+    if (labels.size > 1) labels.removeAt(labels.lastIndex)
+    if (labels.size > 1 && labels.last() in SECOND_LEVEL) labels.removeAt(labels.lastIndex)
+    val meaningful = labels.filter { it !in GENERIC_HOST_LABELS }
+    return words(meaningful.lastOrNull() ?: labels.lastOrNull() ?: host)
+}
+
+private fun packageName(command: String, args: List<String>): String {
+    val tokens = (listOf(command) + args).filter { it.isNotEmpty() && !it.startsWith("-") }
+    val candidate =
+        tokens.find { it.lowercase() !in RUNNERS && !ENV_ASSIGNMENT.containsMatchIn(it) }
+            ?: return words(command.split('/').last())
+
+    val withoutVersion =
+        candidate.replaceFirst(Regex("(?!^)@[^/@]*$"), "").replaceFirst(Regex(":[^/:]+$"), "")
+    val segments = withoutVersion.removePrefix("@").split('/').filter { it.isNotEmpty() }
+    for (segment in segments.asReversed()) {
+        val stripped =
+            segment
+                .replaceFirst(Regex("\\.(m?js|ts|py)$"), "")
+                .replaceFirst(Regex("^(mcp-server-|server-|mcp-)"), "")
+                .replaceFirst(Regex("(-mcp-server|-mcp|-server)$"), "")
+        if (stripped.isNotEmpty() && stripped != "mcp" && stripped != "server")
+            return words(stripped)
+    }
+
+    return words(segments.firstOrNull() ?: candidate)
+}
+
+/** A name to start from: the configuration key, the package or the host. */
+fun suggestedName(server: McpDraft): String {
+    if (server.key.isNotEmpty()) return words(server.key)
+    return if (server.transport == "http") hostName(server.url)
+    else packageName(server.command, server.args)
+}
+
+/** Splits a command line like a POSIX shell: quotes group words, backslashes escape. */
+fun splitCommand(line: String): List<String> {
+    val parts = mutableListOf<String>()
+    val current = StringBuilder()
+    var started = false
+    var quote: Char? = null
+    var index = 0
+    while (index < line.length) {
+        val char = line[index]
+        if (quote != null) {
+            if (char == quote) quote = null
+            else if (char == '\\' && quote == '"' && index + 1 < line.length)
+                current.append(line[++index])
+            else current.append(char)
+        } else if (char == '"' || char == '\'') {
+            quote = char
+            started = true
+        } else if (char == '\\' && index + 1 < line.length) {
+            current.append(line[++index])
+            started = true
+        } else if (char.isWhitespace()) {
+            if (started) parts += current.toString()
+            current.clear()
+            started = false
+        } else {
+            current.append(char)
+            started = true
+        }
+        index++
+    }
+
+    if (started) parts += current.toString()
+    return parts
+}
+
+private fun variable(key: String, text: String): McpVariable {
+    val missing = isPlaceholder(text)
+    return McpVariable(key, if (missing) "" else text, missing)
+}
+
+private fun commandDraft(line: String): McpDraft {
+    val parts = splitCommand(line).toMutableList()
+    val env = mutableListOf<McpVariable>()
+    while (parts.size > 1 && ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(parts[0])) {
+        val assignment = parts.removeAt(0)
+        env += variable(assignment.substringBefore('='), assignment.substringAfter('='))
+    }
+
+    val server =
+        McpDraft(
+            transport = "stdio",
+            command = parts.firstOrNull().orEmpty(),
+            args = parts.drop(1),
+            env = env,
+        )
+    return server.copy(name = suggestedName(server))
+}
+
+private val JsonElement?.string: String?
+    get() = (this as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+private fun bearer(headers: JsonElement?): String? {
+    if (headers !is JsonObject) return null
+    val entry = headers.entries.find { it.key.lowercase() == "authorization" }
+    val value = entry?.value.string?.trim() ?: return null
+    return value.replaceFirst(Regex("^bearer\\s+", RegexOption.IGNORE_CASE), "")
+}
+
+private fun JsonObject.describesServer() = "command" in this || "url" in this || "serverUrl" in this
+
+private fun serverMap(root: JsonObject): Map<String, JsonElement>? {
+    for (key in listOf("mcpServers", "servers", "mcp_servers", "context_servers")) {
+        val value = root[key]
+        if (value is JsonObject) return value
+    }
+
+    val nested = root["mcp"]
+    if (nested is JsonObject) return serverMap(nested)
+    if (root.describesServer()) return mapOf("" to root)
+    val values = root.values
+    val servers = values.isNotEmpty() && values.all { it is JsonObject && it.describesServer() }
+    return if (servers) root else null
+}
+
+/** How JavaScript's `String()` writes a configuration value that is not text. */
+private fun text(value: JsonElement): String =
+    when (value) {
+        is JsonNull -> ""
+        is JsonPrimitive -> value.contentOrNull.orEmpty()
+        is JsonObject -> "[object Object]"
+        is JsonArray -> value.joinToString(",") { text(it) }
+    }
+
+private fun configDraft(key: String, value: JsonElement): McpDraft? {
+    if (value !is JsonObject) return null
+    val url =
+        listOf(value["url"], value["serverUrl"], value["httpUrl"]).firstNotNullOfOrNull {
+            it.string
+        }
+    val command = value["command"].string
+    val server =
+        if (!url.isNullOrEmpty()) {
+            val token = bearer(value["headers"])
+            McpDraft(
+                key = key,
+                url = url.trim(),
+                token = if (token != null && !isPlaceholder(token)) token else "",
+                tokenMissing = token != null && isPlaceholder(token),
+            )
+        } else if (command != null && command.isNotBlank()) {
+            val args = (value["args"] as? JsonArray)?.mapNotNull { it.string }.orEmpty()
+            val environment = (value["env"] as? JsonObject)?.entries.orEmpty()
+            McpDraft(
+                key = key,
+                transport = "stdio",
+                command = command.trim(),
+                args = args,
+                env = environment.map { (name, text) -> variable(name, text(text)) },
+            )
+        } else {
+            return null
+        }
+
+    return server.copy(name = suggestedName(server))
+}
+
+fun parseMcpInput(text: String): McpPaste {
+    val input = text.trim()
+    if (input.isEmpty()) return McpPaste.Empty
+
+    if (input.startsWith("{")) {
+        val root =
+            try {
+                wireJson.parseToJsonElement(input)
+            } catch (_: Exception) {
+                return McpPaste.Invalid(
+                    "Ce JSON est illisible. Vérifiez qu’il ne manque pas une virgule ou une accolade."
+                )
+            }
+
+        val servers =
+            (root as? JsonObject)?.let(::serverMap)
+                ?: return McpPaste.Invalid(
+                    "Aucun serveur MCP trouvé. Collez un bloc mcpServers, une URL ou une commande."
+                )
+        val drafts = mutableListOf<McpDraft>()
+        val skipped = mutableListOf<String>()
+        for ((key, value) in servers) {
+            val parsed = configDraft(key, value)
+            if (parsed != null) drafts += parsed else skipped += key
+        }
+
+        if (drafts.isEmpty())
+            return McpPaste.Invalid("Aucun de ces serveurs n’a d’URL ni de commande.")
+        return McpPaste.Config(drafts, skipped)
+    }
+
+    if (Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(input)) {
+        // Kept as typed: a bare origin and its `/` are different OAuth resources.
+        if (input.toHttpUrlOrNull() == null) return McpPaste.Invalid("Cette URL n’est pas valide.")
+        val server = McpDraft(url = input)
+        return McpPaste.Url(server.copy(name = suggestedName(server)))
+    }
+
+    if (Regex("^[a-z][\\w+.-]*://", RegexOption.IGNORE_CASE).containsMatchIn(input))
+        return McpPaste.Invalid("Utilisez une URL http:// ou https://.")
+
+    return McpPaste.Command(commandDraft(input))
+}
+
+/**
+ * The address is a local or private network one, by name: the server confirms after resolving it.
+ */
+fun looksPrivate(url: String): Boolean {
+    val parsed = url.toHttpUrlOrNull() ?: return false
+
+    val host = parsed.host.removePrefix("[").removeSuffix("]")
+    if (
+        parsed.scheme == "http" ||
+            host == "localhost" ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            host == "::1"
+    )
+        return true
+    val octets = host.split('.').map { it.toIntOrNull() }
+    if (octets.size != 4 || octets.any { it == null })
+        return Regex("^f[cd]", RegexOption.IGNORE_CASE).containsMatchIn(host)
+    val a = octets[0]!!
+    val b = octets[1]!!
+    return a == 10 ||
+        a == 127 ||
+        (a == 172 && b in 16..31) ||
+        (a == 192 && b == 168) ||
+        (a == 169 && b == 254) ||
+        (a == 100 && b in 64..127)
+}

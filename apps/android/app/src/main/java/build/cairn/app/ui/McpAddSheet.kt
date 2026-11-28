@@ -1,0 +1,784 @@
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+
+package build.cairn.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import build.cairn.app.data.*
+import build.cairn.contracts.McpEnvironment
+import build.cairn.contracts.McpIdInput
+import build.cairn.contracts.McpInput
+import build.cairn.contracts.ProbeMcpInput
+import build.cairn.contracts.ProbeMcpOutput
+import build.cairn.contracts.createMcp
+import build.cairn.contracts.probeMcp
+import build.cairn.contracts.testMcp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+private const val EXAMPLE_URL = "https://mcp.linear.app/mcp"
+private const val EXAMPLE_COMMAND = "npx -y @playwright/mcp@latest"
+
+private fun McpDraft.input(
+    auth: String = "none",
+    allowPrivateNetwork: Boolean = transport == "http" && looksPrivate(url),
+    token: String? = null,
+    clientId: String = "",
+    scopes: String = "",
+    clientSecret: String? = null,
+): McpInput {
+    val variables = env.filter { it.key.isNotBlank() }
+    return McpInput(
+        name = name.trim().take(100),
+        transport = transport,
+        url = url,
+        command = command,
+        args = args,
+        auth = auth,
+        clientId = clientId,
+        scopes = scopes,
+        allowPrivateNetwork = allowPrivateNetwork,
+        enabled = true,
+        enabledTools = null,
+        removeEnv = emptyList(),
+        env =
+            variables
+                .takeIf { it.isNotEmpty() }
+                ?.let { list -> McpEnvironment(list.associate { it.key.trim() to it.value }) },
+        token = token,
+        clientSecret = clientSecret,
+    )
+}
+
+private fun McpDraft.endpoint() =
+    if (transport == "http") url else (listOf(command) + args).joinToString(" ")
+
+private fun McpDraft.missing() =
+    env.count { it.missing && it.value.isEmpty() } + if (tokenMissing && token.isEmpty()) 1 else 0
+
+/**
+ * Adding an MCP starts from one field that accepts a URL, a command line or an mcpServers
+ * configuration. A URL is probed before saving: its name, its sign-in and whether it needs private
+ * network access, which the sheet only asks for then. One button adds and signs in or tests.
+ */
+@Composable
+internal fun McpAddSheet(
+    vm: CairnViewModel,
+    state: Workspace,
+    close: () -> Unit,
+    opened: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var text by rememberSaveable { mutableStateOf("") }
+    val parsed = remember(text) { parseMcpInput(text) }
+    val single = (parsed as? McpPaste.Url)?.draft ?: (parsed as? McpPaste.Command)?.draft
+
+    var name by remember { mutableStateOf("") }
+    var nameEdited by remember { mutableStateOf(false) }
+    var auth by remember { mutableStateOf("none") }
+    var authChosen by remember { mutableStateOf(false) }
+    var token by remember { mutableStateOf("") }
+    var clientId by remember { mutableStateOf("") }
+    var clientSecret by remember { mutableStateOf("") }
+    var scopes by remember { mutableStateOf("") }
+    var oauthDetails by remember { mutableStateOf(false) }
+    var allowPrivate by remember { mutableStateOf(false) }
+    var env by remember { mutableStateOf(emptyList<McpVariable>()) }
+
+    var probe by remember { mutableStateOf<ProbeMcpOutput?>(null) }
+    var probing by remember { mutableStateOf(false) }
+
+    // A pasted configuration: each server keeps its own values and detected sign-in; a key mapped
+    // to null is still being checked.
+    var drafts by remember { mutableStateOf(emptyList<McpDraft>()) }
+    var chosen by remember { mutableStateOf(emptySet<String>()) }
+    var detected by remember { mutableStateOf(emptyMap<String, ProbeMcpOutput?>()) }
+
+    var progress by remember { mutableStateOf("") }
+
+    fun existing(server: McpDraft): Mcp? =
+        state.mcps.find {
+            if (server.transport == "http") it.transport == "http" && it.url == server.url
+            else it.transport == "stdio" && it.command == server.command && it.args == server.args
+        }
+
+    LaunchedEffect(single) {
+        val server = single ?: return@LaunchedEffect
+        if (!nameEdited) name = server.name
+        if (server.transport == "stdio") env = server.env
+        if (!authChosen) auth = "none"
+        allowPrivate = server.transport == "http" && looksPrivate(server.url) && allowPrivate
+    }
+
+    val probed = single?.takeIf { it.transport == "http" }?.url
+    LaunchedEffect(probed, allowPrivate) {
+        probe = null
+        probing = probed != null
+        if (probed == null) return@LaunchedEffect
+        try {
+            delay(450)
+            val result =
+                vm.api.probeMcp(ProbeMcpInput(url = probed, allowPrivateNetwork = allowPrivate))
+            probe = result
+            if (result.reachable && !authChosen) auth = result.auth
+            if (result.name.isNotBlank() && !nameEdited) name = result.name.take(100)
+        } catch (e: Exception) {
+            // Detection is a convenience: the person can still choose and save.
+            if (e is CancellationException) throw e
+        }
+        probing = false
+    }
+
+    val configured = (parsed as? McpPaste.Config)?.drafts
+    LaunchedEffect(configured) {
+        val list = configured ?: return@LaunchedEffect
+        drafts = list
+        chosen = list.filter { existing(it) == null }.map { it.key }.toSet()
+        detected = emptyMap()
+        for (server in
+            list.filter { it.transport == "http" && it.token.isEmpty() && !it.tokenMissing }) {
+            detected = detected + (server.key to null)
+            launch {
+                try {
+                    val result =
+                        vm.api.probeMcp(
+                            ProbeMcpInput(
+                                url = server.url,
+                                allowPrivateNetwork = looksPrivate(server.url),
+                            )
+                        )
+                    detected = detected + (server.key to result)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    detected = detected - server.key
+                }
+            }
+        }
+    }
+
+    val host =
+        single
+            ?.url
+            ?.toHttpUrlOrNull()
+            ?.let { url ->
+                if (url.port == okhttp3.HttpUrl.defaultPort(url.scheme)) url.host
+                else "${url.host}:${url.port}"
+            }
+            .orEmpty()
+    val privateAddress =
+        single?.transport == "http" && (looksPrivate(single.url) || probe?.privateNetwork == true)
+    val selected = drafts.filter { it.key in chosen }
+    val missingSingle = env.count { it.key.isNotBlank() && it.value.isEmpty() }
+    val missingConfig = selected.sumOf { it.missing() }
+    val blocked =
+        when (parsed) {
+            is McpPaste.Config -> selected.isEmpty() || missingConfig > 0
+            is McpPaste.Url ->
+                name.isBlank() ||
+                    (auth == "bearer" && token.isEmpty()) ||
+                    (privateAddress && !allowPrivate)
+            is McpPaste.Command -> name.isBlank() || missingSingle > 0
+            else -> true
+        }
+    val signsIn = parsed is McpPaste.Url && auth == "oauth"
+    val submitLabel =
+        when {
+            parsed is McpPaste.Config ->
+                if (selected.size > 1) "Ajouter ${selected.size} MCP" else "Ajouter le MCP"
+            signsIn -> "Ajouter et se connecter"
+            else -> "Ajouter et tester"
+        }
+    val hint =
+        when {
+            parsed is McpPaste.Config ->
+                if (missingConfig > 0)
+                    "Renseignez ${plural(missingConfig, "valeur")} pour continuer."
+                else "Chaque serveur est testé juste après son ajout."
+            signsIn ->
+                "${name.ifBlank { "Le fournisseur" }} s’ouvre pour approuver l’accès, puis vous revenez ici."
+            single != null -> "Cairn teste la connexion juste après l’ajout."
+            else -> "Les agents n’ont aucun accès tant que vous ne l’accordez pas sur leur page."
+        }
+    val callbackUrl = state.mcps.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } }
+
+    suspend fun CairnViewModel.addSingle() {
+        val server = single!!.copy(name = name, env = env)
+        val http = server.transport == "http"
+        progress = "Ajout…"
+        val created =
+            api.createMcp(
+                if (!http) server.input()
+                else
+                    server.input(
+                        auth = auth,
+                        allowPrivateNetwork = allowPrivate,
+                        token = token.takeIf { auth == "bearer" },
+                        clientId = if (auth == "oauth") clientId.trim() else "",
+                        scopes = if (auth == "oauth") scopes.trim() else "",
+                        clientSecret = clientSecret.takeIf { auth == "oauth" && it.isNotEmpty() },
+                    )
+            )
+        refresh()
+        if (http && auth == "oauth") {
+            progress = "Ouverture de la connexion…"
+            beginSignIn(context, created.id)
+            opened(mcpRoute(created.id, signingIn = true))
+            return
+        }
+
+        progress = "Test…"
+        try {
+            testConnection(created.id)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            report(e)
+        }
+        opened(mcpRoute(created.id))
+    }
+
+    suspend fun CairnViewModel.addConfig() {
+        val added = mutableListOf<String>()
+        for (server in selected) {
+            val found = detected[server.key]?.takeIf { it.reachable }?.auth
+            val kind = if (server.token.isNotEmpty()) "bearer" else found ?: "none"
+            progress = "Ajout de ${server.name}…"
+            val created =
+                api.createMcp(
+                    server.input(auth = kind, token = server.token.takeIf { kind == "bearer" })
+                )
+            added += created.id
+            if (kind != "oauth") {
+                progress = "Test de ${server.name}…"
+                try {
+                    api.testMcp(McpIdInput(created.id))
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                }
+            }
+        }
+
+        refresh()
+        notify(plural(added.size, "MCP ajouté", "MCP ajoutés"))
+        close()
+    }
+
+    fun submit() {
+        if (blocked || state.busy) return
+        vm.clearMessage()
+        vm.perform {
+            try {
+                if (parsed is McpPaste.Config) addConfig() else addSingle()
+            } finally {
+                progress = ""
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!state.busy) close() },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.background,
+    ) {
+        Column(Modifier.fillMaxWidth().testTag("mcp-add-sheet")) {
+            Column(
+                Modifier.weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text("Ajouter un MCP", style = MaterialTheme.typography.titleLarge)
+                state.error?.let { InlineError(it) }
+                OutlinedTextField(
+                    text,
+                    { text = it },
+                    Modifier.fillMaxWidth().testTag("mcp-paste"),
+                    label = { Text("URL, commande ou configuration JSON") },
+                    placeholder = { Text("https://mcp.example.com/mcp") },
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace),
+                    keyboardOptions = InputKeyboards.Literal,
+                    minLines = 1,
+                    maxLines = 10,
+                )
+                when (parsed) {
+                    McpPaste.Empty -> PasteHints { text = it }
+                    is McpPaste.Invalid ->
+                        Text(
+                            parsed.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = signal.warning,
+                        )
+                    is McpPaste.Config ->
+                        Detection(
+                            "Configuration client",
+                            buildString {
+                                append(
+                                    plural(parsed.drafts.size, "serveur trouvé", "serveurs trouvés")
+                                )
+                                if (parsed.skipped.isNotEmpty())
+                                    append(", ${parsed.skipped.size} sans URL ni commande")
+                            },
+                            MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    else -> {
+                        val result = probe
+                        when {
+                            single?.transport == "stdio" ->
+                                Detection(
+                                    "Commande",
+                                    "s’exécute dans la VM de l’agent",
+                                    MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            probing ->
+                                Detection(
+                                    "Serveur distant",
+                                    "vérification de $host…",
+                                    MaterialTheme.colorScheme.onSurfaceVariant,
+                                    checking = true,
+                                )
+                            result == null ->
+                                Detection(
+                                    "Serveur distant",
+                                    host,
+                                    MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            !result.reachable ->
+                                Detection(
+                                    "Serveur distant",
+                                    result.error.ifBlank { "$host n’a pas répondu" },
+                                    signal.warning,
+                                )
+                            else -> {
+                                val asks =
+                                    when (result.auth) {
+                                        "oauth" -> "demande une connexion OAuth"
+                                        "bearer" -> "demande un jeton"
+                                        else -> "sans connexion"
+                                    }
+                                val tools =
+                                    result.toolCount?.let { " · ${plural(it, "outil")}" }.orEmpty()
+                                Detection(
+                                    "Serveur distant",
+                                    "$host a répondu · $asks$tools",
+                                    signal.success,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (single != null) {
+                    if (privateAddress)
+                        Column(
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(signal.warningSoft)
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                "Cette adresse est sur votre réseau privé ou utilise HTTP. Cairn bloque ces adresses sauf si vous faites confiance à ce serveur.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = signal.warning,
+                            )
+                            SwitchRow("Autoriser le réseau privé", "", allowPrivate) {
+                                allowPrivate = it
+                            }
+                        }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        McpMark(name.ifBlank { "?" }, name, 28.dp)
+                        Spacer(Modifier.width(10.dp))
+                        OutlinedTextField(
+                            name,
+                            {
+                                name = it.take(100)
+                                nameEdited = true
+                            },
+                            Modifier.weight(1f),
+                            label = { Text("Nom") },
+                            supportingText =
+                                if (probe?.name?.isNotBlank() == true && !nameEdited) {
+                                    { Text("Fourni par le serveur · vous pouvez le renommer") }
+                                } else null,
+                            singleLine = true,
+                            keyboardOptions = InputKeyboards.Sentences,
+                        )
+                    }
+                    if (single.transport == "http") {
+                        Text(
+                            "Comment Cairn se connecte",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Column(
+                            Modifier.semantics { contentDescription = "Comment Cairn se connecte" }
+                        ) {
+                            listOf(
+                                    Triple(
+                                        "oauth",
+                                        "OAuth",
+                                        "Approuvez l’accès sur ${name.ifBlank { "le fournisseur" }}. Les jetons se renouvellent seuls.",
+                                    ),
+                                    Triple(
+                                        "bearer",
+                                        "Jeton d’API",
+                                        "Collez un jeton fourni par le serveur.",
+                                    ),
+                                    Triple(
+                                        "none",
+                                        "Aucune",
+                                        "Serveurs publics ou du réseau privé.",
+                                    ),
+                                )
+                                .forEach { (value, title, detail) ->
+                                    AuthChoice(
+                                        title,
+                                        detail,
+                                        auth == value,
+                                        detected = probe?.reachable == true && probe?.auth == value,
+                                    ) {
+                                        auth = value
+                                        authChosen = true
+                                    }
+                                }
+                        }
+                        if (auth == "bearer") SecretField("Jeton d’API", token) { token = it }
+                        if (auth == "oauth") {
+                            TextButton(onClick = { oauthDetails = !oauthDetails }) {
+                                Text(
+                                    "Client OAuth et scopes · automatique ${if (oauthDetails) "▴" else "▾"}"
+                                )
+                            }
+                            if (oauthDetails) {
+                                Field(
+                                    "Identifiant du client (facultatif)",
+                                    clientId,
+                                    { clientId = it },
+                                    keyboardOptions = InputKeyboards.Literal,
+                                )
+                                SecretField("Secret du client (facultatif)", clientSecret) {
+                                    clientSecret = it
+                                }
+                                Field(
+                                    "Scopes (facultatifs, séparés par des espaces)",
+                                    scopes,
+                                    { scopes = it },
+                                    keyboardOptions = InputKeyboards.Literal,
+                                )
+                                callbackUrl?.let {
+                                    Text(
+                                        "Adresse de retour",
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
+                                    Code(it)
+                                    CopyButton("Copier l’adresse de retour", it)
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            "Variables d’environnement",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        env.forEachIndexed { index, row ->
+                            Field(
+                                "Nom de la variable ${index + 1}",
+                                row.key,
+                                { value ->
+                                    env =
+                                        env.toMutableList().also {
+                                            it[index] = row.copy(key = value)
+                                        }
+                                },
+                                keyboardOptions = InputKeyboards.Literal,
+                            )
+                            SecretField(
+                                if (row.missing)
+                                    "Valeur de ${row.key.ifBlank { "la variable" }} · stockée chiffrée"
+                                else "Valeur de ${row.key.ifBlank { "la variable" }}",
+                                row.value,
+                            ) { value ->
+                                env =
+                                    env.toMutableList().also { it[index] = row.copy(value = value) }
+                            }
+                            TextButton(
+                                onClick = { env = env.filterIndexed { i, _ -> i != index } }
+                            ) {
+                                Text("Retirer ${row.key.ifBlank { "la variable ${index + 1}" }}")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { env = env + McpVariable("", "", false) },
+                            enabled = env.size < 100,
+                        ) {
+                            Text("Ajouter une variable")
+                        }
+                    }
+                } else if (parsed is McpPaste.Config) {
+                    SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
+                        drafts.forEachIndexed { index, server ->
+                            if (index > 0)
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            ImportRow(
+                                server,
+                                already = existing(server) != null,
+                                checked = server.key in chosen,
+                                detection = detected[server.key],
+                                checking =
+                                    detected.containsKey(server.key) &&
+                                        detected[server.key] == null,
+                                toggle = { on ->
+                                    chosen = if (on) chosen + server.key else chosen - server.key
+                                },
+                            ) { change ->
+                                drafts = drafts.toMutableList().also { it[index] = change(server) }
+                            }
+                        }
+                    }
+                    Text(
+                        "Les secrets restent chiffrés sur cette installation. Les valeurs d’exemple comme <YOUR_TOKEN> ne sont jamais enregistrées : renseignez-les ici.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Column(
+                Modifier.fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+            ) {
+                if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(
+                    progress.ifBlank { hint },
+                    Modifier.padding(vertical = 6.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = close, enabled = !state.busy) { Text("Annuler") }
+                    Button(onClick = ::submit, enabled = !blocked && !state.busy) {
+                        Text(submitLabel)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PasteHints(use: (String) -> Unit) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Essayez", style = MaterialTheme.typography.bodySmall)
+        listOf(EXAMPLE_URL, EXAMPLE_COMMAND).forEach { example ->
+            SuggestionChip(
+                onClick = { use(example) },
+                label = {
+                    Text(
+                        example,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                },
+            )
+        }
+        Text(
+            "ou collez un bloc mcpServers de Claude, Cursor ou VS Code.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun Detection(
+    title: String,
+    detail: String,
+    tone: androidx.compose.ui.graphics.Color,
+    checking: Boolean = false,
+) {
+    Row(
+        Modifier.fillMaxWidth().testTag("mcp-detection").semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(30.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.secondaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (checking) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+            else
+                Icon(
+                    if (title == "Commande") CairnIcons.Terminal else CairnIcons.Plug,
+                    null,
+                    Modifier.size(15.dp),
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            "$title · $detail",
+            style = MaterialTheme.typography.bodySmall,
+            color = tone,
+        )
+    }
+}
+
+@Composable
+internal fun AuthChoice(
+    title: String,
+    detail: String,
+    selected: Boolean,
+    detected: Boolean = false,
+    select: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .selectable(selected, role = Role.RadioButton, onClick = select)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected, null)
+        Column(Modifier.weight(1f).padding(start = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                if (detected) {
+                    Spacer(Modifier.width(8.dp))
+                    Pill("Détecté", signal.success.copy(alpha = 0.14f), signal.success)
+                }
+            }
+            Note(detail)
+        }
+    }
+}
+
+@Composable
+private fun ImportRow(
+    server: McpDraft,
+    already: Boolean,
+    checked: Boolean,
+    detection: ProbeMcpOutput?,
+    checking: Boolean,
+    toggle: (Boolean) -> Unit,
+    edit: ((McpDraft) -> McpDraft) -> Unit,
+) {
+    Column(
+        Modifier.fillMaxWidth()
+            .testTag("mcp-import-${server.key}")
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth()
+                .alpha(if (already) 0.55f else 1f)
+                .toggleable(
+                    checked,
+                    enabled = !already,
+                    role = Role.Checkbox,
+                    onValueChange = toggle,
+                )
+                .semantics { contentDescription = "Ajouter ${server.name}" },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(checked, null, enabled = !already)
+            McpMark(server.name.ifBlank { "?" }, server.name, 30.dp)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    server.name.ifBlank { server.key },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    server.endpoint(),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            val missing = server.missing()
+            when {
+                already ->
+                    Pill(
+                        "Déjà ajouté",
+                        MaterialTheme.colorScheme.surfaceVariant,
+                        MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                missing > 0 -> Pill("$missing à remplir", signal.warningSoft, signal.warning)
+                checking ->
+                    Text(
+                        "Vérification…",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                detection?.auth == "oauth" ->
+                    Pill(
+                        "Connexion après",
+                        MaterialTheme.colorScheme.secondaryContainer,
+                        MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                else -> Pill("Prêt", signal.success.copy(alpha = 0.14f), signal.success)
+            }
+        }
+        if (!already && checked) {
+            Field(
+                "Nom de ${server.key.ifBlank { "ce serveur" }}",
+                server.name,
+                { value -> edit { it.copy(name = value.take(100)) } },
+            )
+            server.env.forEachIndexed { index, variable ->
+                if (variable.missing)
+                    SecretField("${variable.key} pour ${server.name}", variable.value) { value ->
+                        edit { draft ->
+                            draft.copy(
+                                env =
+                                    draft.env.toMutableList().also {
+                                        it[index] = variable.copy(value = value)
+                                    }
+                            )
+                        }
+                    }
+            }
+            if (server.tokenMissing)
+                SecretField("Jeton pour ${server.name}", server.token) { value ->
+                    edit { it.copy(token = value) }
+                }
+        }
+    }
+}

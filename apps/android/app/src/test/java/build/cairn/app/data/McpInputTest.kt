@@ -1,0 +1,188 @@
+package build.cairn.app.data
+
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Mirrors apps/web/tests/mcp-input.test.ts case for case. */
+class McpInputTest {
+    private fun url(text: String) = (parseMcpInput(text) as McpPaste.Url).draft
+
+    private fun command(text: String) = (parseMcpInput(text) as McpPaste.Command).draft
+
+    private fun config(text: String) = parseMcpInput(text) as McpPaste.Config
+
+    @Test
+    fun readsAServerUrlAndNamesItAfterItsHost() {
+        val linear = url("  https://mcp.linear.app/mcp ")
+        assertEquals("http", linear.transport)
+        assertEquals("https://mcp.linear.app/mcp", linear.url)
+        assertEquals("Linear", linear.name)
+        assertEquals(
+            "Eliah Institut Preview",
+            url("https://api.eliah-institut-preview.fr/mcp").name,
+        )
+        val example = url("https://tools.example.co.uk")
+        assertEquals("https://tools.example.co.uk", example.url)
+        assertEquals("Example", example.name)
+        assertEquals("MCP on 192.168.1.40", url("http://192.168.1.40:3333/mcp").name)
+    }
+
+    @Test
+    fun readsACommandLineWithItsEnvironmentAndPackageName() {
+        val playwright = command("npx -y @playwright/mcp@latest")
+        assertEquals("stdio", playwright.transport)
+        assertEquals("npx", playwright.command)
+        assertEquals(listOf("-y", "@playwright/mcp@latest"), playwright.args)
+        assertEquals("Playwright", playwright.name)
+        assertEquals(emptyList<McpVariable>(), playwright.env)
+
+        val github =
+            command("GITHUB_TOKEN=<token> docker run -i --rm ghcr.io/github/github-mcp-server:v1")
+        assertEquals("docker", github.command)
+        assertEquals(
+            listOf("run", "-i", "--rm", "ghcr.io/github/github-mcp-server:v1"),
+            github.args,
+        )
+        assertEquals(listOf(McpVariable("GITHUB_TOKEN", "", true)), github.env)
+        assertEquals("Github", github.name)
+
+        val files = command("npx -y @modelcontextprotocol/server-filesystem \"/home/me/My Notes\"")
+        assertEquals(
+            listOf("-y", "@modelcontextprotocol/server-filesystem", "/home/me/My Notes"),
+            files.args,
+        )
+        assertEquals("Filesystem", files.name)
+    }
+
+    @Test
+    fun importsEveryServerOfAClientConfigurationAndAsksForPlaceholders() {
+        val pasted = buildJsonObject {
+            putJsonObject("mcpServers") {
+                putJsonObject("playwright") {
+                    put("command", "npx")
+                    putJsonArray("args") {
+                        add(JsonPrimitive("-y"))
+                        add(JsonPrimitive("@playwright/mcp@latest"))
+                    }
+                }
+                putJsonObject("github") {
+                    put("command", "docker")
+                    putJsonArray("args") {
+                        add(JsonPrimitive("run"))
+                        add(JsonPrimitive("-i"))
+                        add(JsonPrimitive("ghcr.io/github/github-mcp-server"))
+                    }
+                    putJsonObject("env") {
+                        put("GITHUB_PERSONAL_ACCESS_TOKEN", "<YOUR_TOKEN>")
+                        put("LOG", "info")
+                    }
+                }
+                putJsonObject("sentry") {
+                    put("url", "https://mcp.sentry.dev/mcp")
+                    putJsonObject("headers") { put("Authorization", "Bearer \${SENTRY_TOKEN}") }
+                }
+                putJsonObject("internal-docs") {
+                    put("type", "http")
+                    put("url", "https://docs.example.com/mcp")
+                    putJsonObject("headers") { put("authorization", "Bearer real-token") }
+                }
+                putJsonObject("broken") { put("description", "no endpoint") }
+            }
+        }
+            .toString()
+        val parsed = config(pasted)
+        assertEquals(listOf("broken"), parsed.skipped)
+        assertEquals(
+            listOf(
+                Triple("playwright", "Playwright", "stdio"),
+                Triple("github", "Github", "stdio"),
+                Triple("sentry", "Sentry", "http"),
+                Triple("internal-docs", "Internal Docs", "http"),
+            ),
+            parsed.drafts.map { Triple(it.key, it.name, it.transport) },
+        )
+        assertEquals(
+            listOf(
+                McpVariable("GITHUB_PERSONAL_ACCESS_TOKEN", "", true),
+                McpVariable("LOG", "info", false),
+            ),
+            parsed.drafts[1].env,
+        )
+        assertEquals("", parsed.drafts[2].token)
+        assertTrue(parsed.drafts[2].tokenMissing)
+        assertEquals("real-token", parsed.drafts[3].token)
+        assertFalse(parsed.drafts[3].tokenMissing)
+    }
+
+    @Test
+    fun acceptsVsCodeNestedAndSingleServerShapes() {
+        val vscode = config("""{"servers":{"a":{"url":"https://a.example.com/mcp"}}}""")
+        assertEquals(listOf("a"), vscode.drafts.map { it.key })
+        val nested =
+            config("""{"mcp":{"servers":{"b":{"command":"uvx","args":["mcp-server-time"]}}}}""")
+        assertEquals(listOf("b" to "B"), nested.drafts.map { it.key to it.name })
+        val single = config("""{"command":"uvx","args":["mcp-server-time"]}""")
+        assertEquals(listOf("" to "Time"), single.drafts.map { it.key to it.name })
+    }
+
+    @Test
+    fun explainsWhatCannotBeRead() {
+        assertEquals(McpPaste.Empty, parseMcpInput(""))
+        assertTrue(parseMcpInput("""{"mcpServers": {""") is McpPaste.Invalid)
+        assertTrue(parseMcpInput("""{"theme":"dark"}""") is McpPaste.Invalid)
+        assertEquals(
+            McpPaste.Invalid("Utilisez une URL http:// ou https://."),
+            parseMcpInput("ftp://files.example.com"),
+        )
+    }
+
+    @Test
+    fun splitsCommandLinesLikeAShell() {
+        assertEquals(
+            listOf("node", "server one.js", "--flag=a b", "c d", ""),
+            splitCommand("node \"server one.js\" --flag='a b' c\\ d \"\""),
+        )
+    }
+
+    @Test
+    fun recognisesDocumentationPlaceholders() {
+        for (value in
+            listOf(
+                "",
+                "<YOUR_TOKEN>",
+                "\${env:TOKEN}",
+                "your-api-key",
+                "paste_here",
+                "xxxxxxxx",
+            )) assertTrue(value, isPlaceholder(value))
+        for (value in listOf("ghp_abc123", "info", "https://example.com")) assertFalse(
+            value,
+            isPlaceholder(value),
+        )
+    }
+
+    @Test
+    fun flagsLocalAndPrivateAddressesBeforeTheServerResolvesThem() {
+        for (url in
+            listOf(
+                "http://example.com/mcp",
+                "https://localhost:8080",
+                "https://nas.local/mcp",
+                "https://10.0.0.4",
+                "https://172.20.1.1",
+                "https://[::1]:3000",
+            )) assertTrue(url, looksPrivate(url))
+        for (url in
+            listOf("https://mcp.linear.app/mcp", "https://8.8.8.8", "not a url")) assertFalse(
+            url,
+            looksPrivate(url),
+        )
+    }
+}

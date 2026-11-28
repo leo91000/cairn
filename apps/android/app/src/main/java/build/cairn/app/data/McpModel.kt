@@ -1,0 +1,267 @@
+package build.cairn.app.data
+
+import build.cairn.contracts.McpEnvironment
+import build.cairn.contracts.McpReplacementInput
+import java.text.Collator
+import java.util.Locale
+import kotlinx.serialization.Serializable
+
+// How the MCP screens read a connection: its state, its tools and the agents that may call it.
+// The web follows the same rules (mcp-tools.ts).
+
+/** What a tool says it does, from the server's annotations. */
+enum class ToolEffect(val label: String) {
+    READ("Lecture seule"),
+    WRITE("Écrit"),
+    DESTRUCTIVE("Destructif"),
+}
+
+/** The tool's effect, or null when its annotations say nothing about it. */
+fun toolEffect(tool: McpTool): ToolEffect? {
+    val hints = tool.annotations
+    if (hints == null || (hints.readOnlyHint == null && hints.destructiveHint == null)) return null
+    if (hints.readOnlyHint == true) return ToolEffect.READ
+    // MCP: a tool that is not read-only is destructive unless it says otherwise.
+    return if (hints.destructiveHint == false) ToolEffect.WRITE else ToolEffect.DESTRUCTIVE
+}
+
+data class ToolGroup(val key: String, val label: String, val tools: List<McpTool>)
+
+/** The label of the group that holds a whole catalogue, or the tools left out of every family. */
+const val ALL_TOOLS_GROUP = "Outils"
+const val OTHER_TOOLS_GROUP = "Autres"
+
+private fun toolWords(name: String) =
+    name.split(Regex("[_\\-.\\s/]+")).filter { it.isNotEmpty() }.map { it.lowercase() }
+
+private fun groupLabel(key: String) =
+    if (key.isEmpty()) OTHER_TOOLS_GROUP else key.substring(0, 1).uppercase() + key.substring(1)
+
+/**
+ * Groups a catalogue by the word after the prefix every tool shares (`acme_blog_get` and
+ * `acme_blog_delete` make « Blog »). Small catalogues and single tools stay together.
+ */
+fun groupTools(tools: List<McpTool>): List<ToolGroup> {
+    if (tools.size < 8) return listOf(ToolGroup("", ALL_TOOLS_GROUP, tools))
+
+    val split = tools.map { toolWords(it.name) }
+    var shared = 0
+    while (
+        split.all { parts -> parts.size > shared + 1 && parts[shared] == split[0][shared] }
+    ) shared++
+
+    val groups = linkedMapOf<String, MutableList<McpTool>>()
+    tools.forEachIndexed { index, tool ->
+        val key = split[index].getOrNull(shared).orEmpty()
+        groups.getOrPut(key) { mutableListOf() } += tool
+    }
+    val other = mutableListOf<McpTool>()
+    val result = mutableListOf<ToolGroup>()
+    for ((key, members) in groups) {
+        if (members.size < 2) other += members
+        else result += ToolGroup(key, groupLabel(key), members)
+    }
+
+    if (result.size < 2) return listOf(ToolGroup("", ALL_TOOLS_GROUP, tools))
+    val collator = Collator.getInstance(Locale.ROOT)
+    result.sortWith { a, b -> collator.compare(a.label, b.label) }
+    if (other.isNotEmpty()) result += ToolGroup("", OTHER_TOOLS_GROUP, other)
+    return result
+}
+
+/** Whether agents may call this tool, given the connection's selection. */
+fun toolEnabled(enabledTools: List<String>?, name: String) =
+    enabledTools == null || name in enabledTools
+
+fun enabledToolCount(enabledTools: List<String>?, tools: List<McpTool>) = tools.count {
+    toolEnabled(enabledTools, it.name)
+}
+
+fun Mcp.enabledToolCount() = enabledToolCount(enabledTools, tools)
+
+data class AgentAccess(
+    val agent: Agent,
+    /** Tools this agent may call; null for every tool the connection enables. */
+    val tools: List<String>?,
+    /** The main agent always reaches every connection. */
+    val fixed: Boolean,
+)
+
+fun agentsWithAccess(agents: List<Agent>, connection: Mcp): List<AgentAccess> {
+    if (!connection.enabled) return emptyList()
+    return agents.mapNotNull { agent ->
+        val fixed = agent.id == MAIN_AGENT_ID
+        val granted = agent.access.mcps
+        if (!fixed && granted != null && connection.id !in granted) return@mapNotNull null
+        val selection = if (fixed) null else agent.access.mcpTools[connection.id]
+        val tools = selection?.filter { toolEnabled(connection.enabledTools, it) }
+        AgentAccess(agent, tools, fixed)
+    }
+}
+
+enum class McpHealth(val label: String) {
+    ERROR("Erreur de connexion"),
+    SIGN_IN("Connexion requise"),
+    UNTESTED("Non testé"),
+    CONNECTED("Connecté"),
+    OFF("Désactivé"),
+}
+
+fun connectionHealth(connection: Mcp): McpHealth =
+    when {
+        !connection.enabled -> McpHealth.OFF
+        connection.state == "error" -> McpHealth.ERROR
+        connection.state == "needs-auth" ||
+            (connection.state == "untested" && connection.auth == "oauth") -> McpHealth.SIGN_IN
+        connection.state == "connected" -> McpHealth.CONNECTED
+        else -> McpHealth.UNTESTED
+    }
+
+/** Connections that cannot serve agents until someone acts. */
+fun needsAttention(connection: Mcp) =
+    connectionHealth(connection) in setOf(McpHealth.ERROR, McpHealth.SIGN_IN, McpHealth.UNTESTED)
+
+/** Host and path, or the command line, as the list shows them. */
+fun endpointLabel(connection: Mcp): String =
+    if (connection.transport == "stdio")
+        (listOf(connection.command) + connection.args).joinToString(" ")
+    else connection.url.removePrefix("https://")
+
+/** « Vérifié il y a 3 h », « Vérifié à l’instant ». */
+fun checkedLabel(at: Long, now: Long = System.currentTimeMillis()): String {
+    val stamp = relativeStamp(at, now)
+    return if (stamp.startsWith("il y a") || stamp == "à l’instant") "Vérifié $stamp"
+    else "Vérifié le $stamp"
+}
+
+val MCP_AUTH_LABELS = mapOf("oauth" to "OAuth", "bearer" to "Jeton d’API", "none" to "Aucune")
+
+/** The sections of a connection page, in the order the overview lists them. */
+enum class McpSection(val title: String) {
+    Server("Serveur"),
+    SignIn("Connexion"),
+    Tools("Outils"),
+    Agents("Agents"),
+    Network("Réseau"),
+}
+
+/** What a draft changes on its connection; availability is the header's switch. */
+enum class McpChange(val section: McpSection?) {
+    Server(McpSection.Server),
+    SignIn(McpSection.SignIn),
+    Tools(McpSection.Tools),
+    Network(McpSection.Network),
+    Availability(null),
+}
+
+@Serializable
+data class McpEnvRow(val key: String, val value: String = "", val saved: Boolean = false)
+
+/** A connection page's edits, saved together with the connection's revision. */
+@Serializable
+data class McpPageDraft(
+    val name: String,
+    val transport: String,
+    val url: String,
+    val command: String,
+    val args: List<String>,
+    val auth: String,
+    val clientId: String,
+    val scopes: String,
+    val allowPrivateNetwork: Boolean,
+    val enabled: Boolean,
+    val enabledTools: List<String>?,
+    val token: String = "",
+    val clientSecret: String = "",
+    val env: List<McpEnvRow> = emptyList(),
+) {
+    companion object {
+        fun of(connection: Mcp) =
+            McpPageDraft(
+                name = connection.name,
+                transport = connection.transport,
+                url = connection.url,
+                command = connection.command,
+                args = connection.args,
+                auth = connection.auth,
+                clientId = connection.clientId,
+                scopes = connection.scopes,
+                allowPrivateNetwork = connection.allowPrivateNetwork,
+                enabled = connection.enabled,
+                enabledTools = connection.enabledTools,
+                env = connection.envKeys.map { McpEnvRow(it, saved = true) },
+            )
+    }
+}
+
+fun McpPageDraft.changes(saved: Mcp): List<McpChange> {
+    val envChanged =
+        env.any { !it.saved || it.value.isNotEmpty() } ||
+            saved.envKeys.any { key -> env.none { it.saved && it.key == key } }
+    return buildList {
+        if (
+            name != saved.name ||
+                transport != saved.transport ||
+                url != saved.url ||
+                command != saved.command ||
+                args != saved.args ||
+                envChanged
+        )
+            add(McpChange.Server)
+        if (
+            auth != saved.auth ||
+                clientId != saved.clientId ||
+                scopes != saved.scopes ||
+                token.isNotEmpty() ||
+                clientSecret.isNotEmpty()
+        )
+            add(McpChange.SignIn)
+        if (enabledTools != saved.enabledTools) add(McpChange.Tools)
+        if (allowPrivateNetwork != saved.allowPrivateNetwork) add(McpChange.Network)
+        if (enabled != saved.enabled) add(McpChange.Availability)
+    }
+}
+
+private val ENV_NAME = Regex("[A-Za-z_]\\w*")
+
+/** The replacement sent with the connection's revision; refuses names agents could not read. */
+fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
+    val rows = env.filter { it.key.isNotBlank() }
+    require(rows.map { it.key.trim() }.toSet().size == rows.size) {
+        "Les noms des variables doivent être uniques."
+    }
+    require(rows.all { ENV_NAME.matches(it.key.trim()) }) {
+        "Un nom de variable contient des caractères invalides."
+    }
+    val values =
+        rows.filter { !it.saved || it.value.isNotEmpty() }.associate { it.key.trim() to it.value }
+    return McpReplacementInput(
+        name = name.trim(),
+        transport = transport,
+        url = url.trim(),
+        command = command.trim(),
+        args = args,
+        auth = if (transport == "stdio") "none" else auth,
+        clientId = clientId.trim(),
+        scopes = scopes.trim(),
+        allowPrivateNetwork = allowPrivateNetwork,
+        enabled = enabled,
+        enabledTools = enabledTools,
+        removeEnv = saved.envKeys.filter { key -> rows.none { it.saved && it.key == key } },
+        env = values.takeIf { it.isNotEmpty() }?.let(::McpEnvironment),
+        token = token.ifEmpty { null },
+        clientSecret = clientSecret.ifEmpty { null },
+    )
+}
+
+/** « Tous les outils, y compris les nouveaux » or an explicit list starting from every tool. */
+fun McpPageDraft.withPolicy(all: Boolean, tools: List<McpTool>) =
+    copy(enabledTools = if (all) null else tools.map { it.name })
+
+/** Turns [names] on or off; an open policy becomes the explicit list of what stays on. */
+fun McpPageDraft.withTools(names: List<String>, on: Boolean, tools: List<McpTool>): McpPageDraft {
+    val current = enabledTools ?: tools.map { it.name }
+    return copy(
+        enabledTools = if (on) (current + names).distinct() else current.filter { it !in names }
+    )
+}

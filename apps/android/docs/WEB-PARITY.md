@@ -45,6 +45,45 @@ backend is selected.
 Stop pauses the conversation and retains messages written after the turn ended.
 Public MCP and `cairn_installation` use the same stop and cancellation actions.
 
+## MCP list, connection page and paste-anything add (2026-11-28)
+
+Web (`Mcps.vue`, `McpPage.vue`, `McpAddDialog.vue`) and Android (`McpsScreen.kt`,
+`McpPage.kt`, `McpAddSheet.kt`) share the MCP redesign. The list puts connections that need
+someone first (« À traiter ») with the reason and the action that fixes it (sign in, replace the
+token, retry or test), then the ready ones with their enabled tools, the agents that reach them,
+their health and last check, then those turned off; a search and All / Needs you / Connected /
+Off filters narrow it. Each connection opens on its own page: header with health, last check,
+Test, availability switch and a menu (sign in again, remove credentials, delete), an overview
+(status banner and its action, enabled tools and agents tiles, endpoint with copy, sign-in and
+agents summaries) and the Server, Sign-in, Tools, Agents and Network sections. Tools carry an
+explicit policy (every tool including new ones, or only those picked), a search, enabled/off and
+effect filters, effect badges from MCP annotations and family groups with group toggles. Agents
+lists who reaches the connection and how many tools, with a link to each agent's MCP section;
+the main agent is shown as always having access. Edits stay in one draft saved with the
+connection's revision from an unsaved-changes bar, with the same validation. Adding starts from
+one field that accepts a URL, a command line or an `mcpServers` / `servers` / `mcp.servers`
+configuration: URLs are probed with `POST /mcps/probe` to prefill the name and pre-select the
+detected sign-in, the private-network switch appears only for private addresses and blocks
+adding until allowed, commands get their environment rows, and configurations become a
+checklist that disables servers already added and asks for missing secrets. One button adds and
+signs in, adds and tests (then opens the page), or adds every chosen server. The paste parser
+(`McpInput.kt`) and connection rules (`McpModel.kt`) mirror `mcp-input.ts` and `mcp-tools.ts`
+and are tested case for case, including the suggested names.
+
+Platform differences: Android labels are French (« À traiter », « Prêts », « Désactivés »,
+« Lecture seule » / « Écrit » / « Destructif »; the whole-catalogue and leftover tool groups are
+« Outils » and « Autres »), while suggested connection names stay identical to the web's. Adding
+uses a modal bottom sheet instead of a dialog, and the page uses pushed section screens with a
+system back that first returns to the overview, like the agent page. OAuth sign-in opens a
+Custom Tab and the list or connection page polls the native sign-in until it ends instead of
+redirecting the whole page; after « Ajouter et se connecter » Android opens the new connection's
+page already waiting for that sign-in. Command arguments are edited one field per argument, so
+arguments containing line breaks are kept as they are, where the web edits one argument per
+line. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through
+an optional `section` route argument. Public MCP and `cairn_installation` operations and
+authorization are unchanged: `probe_mcp` and the tool annotations were added with the backend
+change.
+
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
 
 Web and Android share the Signal Pur presentation for account sign-in and MCP OAuth

@@ -158,14 +158,19 @@ function fromConnection(item: McpView): Draft {
   }
 }
 
+// The saved version the draft started from: edits compare with it and save against its
+// revision, so a change made elsewhere meanwhile is a conflict, not a silent overwrite.
+const base = ref<McpView>()
+
 function reset() {
+  base.value = connection.value
   if (connection.value)
     draft.value = fromConnection(connection.value)
 }
 
 const args = computed(() => draft.value.argsText ? draft.value.argsText.split('\n') : [])
 const changed = computed(() => {
-  const saved = connection.value
+  const saved = base.value
   if (!saved)
     return []
   const value = draft.value
@@ -185,9 +190,9 @@ const changed = computed(() => {
 })
 const dirty = computed(() => changed.value.length > 0)
 
-watch(connection, (item, previous) => {
-  // A refresh after saving or testing adopts the new revision unless the person is editing.
-  if (item && (!previous || previous.id !== item.id || !dirty.value))
+watch(connection, (item) => {
+  // A refresh adopts the new version unless the person is editing the one they opened.
+  if (item && (base.value?.id !== item.id || !dirty.value))
     reset()
 }, { immediate: true })
 
@@ -268,7 +273,7 @@ function groupState(names: string[]) {
 // Saving
 function payload(): McpReplacementInput {
   const value = draft.value
-  const saved = connection.value!
+  const saved = base.value!
   const rows = value.env.filter(row => row.key.trim())
   if (new Set(rows.map(row => row.key.trim())).size !== rows.length)
     throw new Error('Environment variable names must be unique.')
@@ -293,7 +298,7 @@ function payload(): McpReplacementInput {
 }
 
 async function save() {
-  const saved = connection.value
+  const saved = base.value
   if (!saved || !dirty.value)
     return
   busy.value = 'save'

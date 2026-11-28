@@ -1,0 +1,235 @@
+package build.cairn.app.data
+
+import build.cairn.contracts.McpEnvironment
+import build.cairn.contracts.McpToolAnnotations
+import build.cairn.contracts.McpTools
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Mirrors apps/web/tests/mcp-tools.test.ts case for case, plus the connection page's draft. */
+class McpModelTest {
+    private fun tool(name: String, annotations: McpToolAnnotations? = null) =
+        McpTool(
+            name = name,
+            title = null,
+            description = null,
+            inputSchema = null,
+            annotations = annotations,
+        )
+
+    private fun connection(
+        id: String = "docs",
+        enabled: Boolean = true,
+        state: String = "untested",
+        auth: String = "none",
+        enabledTools: List<String>? = null,
+        tools: List<McpTool> = emptyList(),
+        transport: String = "http",
+        url: String = "",
+        command: String = "",
+        args: List<String> = emptyList(),
+        envKeys: List<String> = emptyList(),
+    ) =
+        Mcp(
+            id = id,
+            name = id,
+            enabled = enabled,
+            state = state,
+            auth = auth,
+            enabledTools = enabledTools,
+            tools = tools,
+            checkedAt = null,
+            transport = transport,
+            url = url,
+            command = command,
+            args = args,
+            envKeys = envKeys,
+        )
+
+    @Test
+    fun readsToolEffectsFromMcpAnnotations() {
+        assertNull(toolEffect(tool("a")))
+        assertNull(toolEffect(tool("a", McpToolAnnotations(openWorldHint = true))))
+        assertEquals(
+            ToolEffect.READ,
+            toolEffect(tool("a", McpToolAnnotations(readOnlyHint = true))),
+        )
+        assertEquals(
+            ToolEffect.DESTRUCTIVE,
+            toolEffect(tool("a", McpToolAnnotations(readOnlyHint = false))),
+        )
+        assertEquals(
+            ToolEffect.WRITE,
+            toolEffect(
+                tool("a", McpToolAnnotations(readOnlyHint = false, destructiveHint = false))
+            ),
+        )
+    }
+
+    @Test
+    fun groupsALargeCatalogueByTheWordAfterTheSharedPrefix() {
+        val names =
+            listOf(
+                "acme_blog_get_posts",
+                "acme_blog_delete_post",
+                "acme_events_list",
+                "acme_events_register",
+                "acme_events_cancel",
+                "acme_files_list",
+                "acme_files_move",
+                "acme_faq",
+            )
+        assertEquals(
+            listOf("Blog" to 2, "Events" to 3, "Files" to 2, OTHER_TOOLS_GROUP to 1),
+            groupTools(names.map { tool(it) }).map { it.label to it.tools.size },
+        )
+        assertEquals(
+            listOf(ToolGroup("", ALL_TOOLS_GROUP, names.take(3).map { tool(it) })),
+            groupTools(names.take(3).map { tool(it) }),
+        )
+    }
+
+    private fun agent(
+        id: String,
+        mcps: List<String>?,
+        mcpTools: Map<String, List<String>> = emptyMap(),
+    ) =
+        Agent(
+            id = id,
+            name = id,
+            createdAt = 0,
+            exclusiveNodes = emptyList(),
+            plugins = emptyList(),
+            revision = "r1",
+            access =
+                AccessPolicy(
+                    mcpTools = McpTools(mcpTools),
+                    mcps = mcps,
+                    projects = null,
+                    skills = null,
+                ),
+        )
+
+    @Test
+    fun listsTheAgentsAConnectionServesAndTheToolsEachMayCall() {
+        val docs =
+            connection(
+                enabledTools = listOf("read", "write"),
+                tools = listOf("read", "write", "delete").map { tool(it) },
+            )
+        val everything = "00000000-0000-4000-8000-0000000000e1"
+        val reader = "00000000-0000-4000-8000-0000000000e2"
+        val elsewhere = "00000000-0000-4000-8000-0000000000e3"
+        val agents =
+            listOf(
+                agent(MAIN_AGENT_ID, emptyList()),
+                agent(everything, null),
+                agent(reader, listOf("docs"), mapOf("docs" to listOf("read", "delete"))),
+                agent(elsewhere, listOf("other")),
+            )
+        assertEquals(
+            listOf(
+                Triple(MAIN_AGENT_ID, null, true),
+                Triple(everything, null, false),
+                Triple(reader, listOf("read"), false),
+            ),
+            agentsWithAccess(agents, docs).map { Triple(it.agent.id, it.tools, it.fixed) },
+        )
+        assertEquals(emptyList<AgentAccess>(), agentsWithAccess(agents, docs.copy(enabled = false)))
+        assertEquals(2, docs.enabledToolCount())
+    }
+
+    @Test
+    fun namesConnectionHealthAndEndpointsTheWayTheListShowsThem() {
+        assertEquals(
+            McpHealth.OFF,
+            connectionHealth(connection(enabled = false, state = "error", auth = "none")),
+        )
+        assertEquals(
+            McpHealth.SIGN_IN,
+            connectionHealth(connection(state = "untested", auth = "oauth")),
+        )
+        assertEquals(
+            McpHealth.UNTESTED,
+            connectionHealth(connection(state = "untested", auth = "bearer")),
+        )
+        assertEquals(
+            McpHealth.CONNECTED,
+            connectionHealth(connection(state = "connected", auth = "oauth")),
+        )
+        assertEquals(
+            "mcp.linear.app/mcp",
+            endpointLabel(connection(transport = "http", url = "https://mcp.linear.app/mcp")),
+        )
+        assertEquals(
+            "npx -y pkg",
+            endpointLabel(
+                connection(transport = "stdio", command = "npx", args = listOf("-y", "pkg"))
+            ),
+        )
+        assertTrue(needsAttention(connection(state = "error")))
+        assertFalse(needsAttention(connection(state = "connected")))
+        assertFalse(needsAttention(connection(enabled = false, state = "error")))
+    }
+
+    @Test
+    fun saysWhenAConnectionWasLastChecked() {
+        val now = 1_800_000_000_000
+        assertEquals("Vérifié à l’instant", checkedLabel(now - 5_000, now))
+        assertEquals("Vérifié il y a 3 h", checkedLabel(now - 3 * 3_600_000, now))
+    }
+
+    @Test
+    fun aDraftNamesItsChangesAndSendsOnlyWhatItReplaces() {
+        val saved =
+            connection(
+                transport = "stdio",
+                command = "node",
+                args = listOf("-e", "const value = 1;\nconsole.log(value);", ""),
+                envKeys = listOf("TOKEN", "OLD"),
+                enabledTools = listOf("read"),
+                tools = listOf("read", "write").map { tool(it) },
+            )
+        val draft = McpPageDraft.of(saved)
+        assertEquals(emptyList<McpChange>(), draft.changes(saved))
+
+        val edited =
+            draft
+                .copy(
+                    name = " Docs ",
+                    env =
+                        listOf(
+                            McpEnvRow("TOKEN", saved = true),
+                            McpEnvRow("NEW", "value"),
+                        ),
+                )
+                .withTools(listOf("write"), true, saved.tools)
+        assertEquals(listOf(McpChange.Server, McpChange.Tools), edited.changes(saved))
+        val payload = edited.payload(saved)
+        assertEquals("Docs", payload.name)
+        assertEquals(saved.args, payload.args)
+        assertEquals("none", payload.auth)
+        assertEquals(listOf("read", "write"), payload.enabledTools)
+        assertEquals(listOf("OLD"), payload.removeEnv)
+        assertEquals(McpEnvironment(mapOf("NEW" to "value")), payload.env)
+        assertNull(payload.token)
+        assertNull(payload.clientSecret)
+
+        assertNull(draft.withPolicy(true, saved.tools).enabledTools)
+        assertEquals(listOf("read", "write"), draft.withPolicy(false, saved.tools).enabledTools)
+        assertEquals(
+            listOf("write"),
+            draft
+                .withPolicy(true, saved.tools)
+                .withTools(listOf("read"), false, saved.tools)
+                .enabledTools,
+        )
+
+        val duplicate = draft.copy(env = listOf(McpEnvRow("A", "1"), McpEnvRow(" A", "2")))
+        val refusal = runCatching { duplicate.payload(saved) }.exceptionOrNull()
+        assertEquals("Les noms des variables doivent être uniques.", refusal?.message)
+    }
+}
