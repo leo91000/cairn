@@ -430,5 +430,6 @@ test('imports the servers of a pasted client configuration', async ({ page, work
   await expect(dialog).toBeHidden()
   const added = (await workspace.api('/api/mcps')).map((item: { name: string, envKeys: string[] }) => [item.name, item.envKeys])
   expect(added).toEqual(expect.arrayContaining([['Notes', []], ['Secret Notes', ['NOTES_TOKEN']]]))
-  await expect(page.locator('.mcp-row')).toHaveCount(2)
+  for (const name of ['Notes', 'Secret Notes'])
+    await expect(page.locator('.mcp-row').filter({ has: page.getByRole('link', { name, exact: true }) })).toBeVisible()
 })
