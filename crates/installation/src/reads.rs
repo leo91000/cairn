@@ -145,9 +145,10 @@ impl Reads {
             let blocked = status == Some("succeeded") && chat["outcome"]["status"] == "blocked";
             let quiet_rule = !chat["originRule"].is_null() && chat["personParticipated"] != true;
             let finished = matches!(status, Some("succeeded" | "failed" | "interrupted"))
-                && chat["requestedBy"].is_null()
                 && chat["paused"] != true;
-            let wants_attention = question || failed || blocked || (finished && !quiet_rule);
+            let standalone = chat["requestedBy"].is_null();
+            let wants_attention =
+                question || blocked || (standalone && (failed || (finished && !quiet_rule)));
 
             let activity_at = activity_at(chat);
             let matching_snooze = self.snoozes.get(&id).copied().filter(|snooze| {

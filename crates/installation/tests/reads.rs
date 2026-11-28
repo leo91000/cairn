@@ -1089,7 +1089,7 @@ async fn reading_a_pending_question_does_not_answer_it_and_new_questions_notify_
 }
 
 #[tokio::test]
-async fn completed_delegated_conversations_do_not_create_unread_notifications() {
+async fn delegated_replies_and_failures_stay_quiet_until_they_report_a_block() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;
     let parent = app.finished_chat().await;
@@ -1104,6 +1104,7 @@ async fn completed_delegated_conversations_do_not_create_unread_notifications() 
         .conversation_boundary(text(&child, "id"))
         .await
         .unwrap();
+    let child_run = text(&stored, "runId").to_owned();
     stored["requestedBy"] =
         json!({ "chatId": parent["id"], "runId": parent["runId"], "requestId": null });
     app.service
@@ -1117,4 +1118,44 @@ async fn completed_delegated_conversations_do_not_create_unread_notifications() 
     assert_eq!(item["unread"], false);
     assert_eq!(item["requester"]["chatId"], parent["id"]);
     assert!(item["preview"].is_null());
+
+    for status in [RunStatus::Failed, RunStatus::Interrupted] {
+        let run = child_run.clone();
+        app.service
+            .store
+            .transaction(move |db| {
+                db.update_run_boundary_fixture(
+                    &run,
+                    &json!({ "status": status, "error": "A delegated turn failed." }),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let listed = app.get(&app.owner, "/api/chats").await;
+        let item = find(&listed, "id", text(&child, "id"));
+        assert_eq!(item["status"], status.as_str());
+        assert_eq!(item["unread"], false, "{item}");
+        assert!(item["preview"].is_null());
+    }
+
+    app.service
+        .store
+        .transaction(move |db| {
+            db.update_run_boundary_fixture(
+                &child_run,
+                &json!({
+                    "status": "succeeded",
+                    "error": null,
+                    "outcome": { "status": "blocked", "reason": "Waiting for a person." },
+                }),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let listed = app.get(&app.owner, "/api/chats").await;
+    let item = find(&listed, "id", text(&child, "id"));
+    assert_eq!(item["outcome"]["status"], "blocked");
+    assert_eq!(item["unread"], true, "{item}");
 }

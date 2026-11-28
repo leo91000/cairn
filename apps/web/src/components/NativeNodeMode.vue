@@ -12,6 +12,10 @@ import UiButton from './UiButton.vue'
 const props = defineProps<{ node: ExecutionNode }>()
 const emit = defineEmits<{ changed: [] }>()
 const preview = ref<NativeModePreview | null>(null)
+const affectedRules = computed(() => {
+  const entries = preview.value?.preview.tasks ?? []
+  return [...new Map(entries.map(entry => [entry.id, entry])).values()]
+})
 const busy = ref(false)
 const error = ref('')
 const target = computed(() => props.node.nativeModeProposal?.mode ?? (['pending', 'failed'].includes(props.node.nativeModeStatus ?? '') ? props.node.nativeModeRequest?.mode ?? 'protected' : props.node.nativeModeRequest?.mode === 'administrator' ? 'protected' : 'administrator'))
@@ -115,8 +119,8 @@ async function confirm() {
         </div>
         <div>
           <strong>Rules that can start conversations</strong><ul>
-            <li v-for="task in preview.preview.tasks" :key="task.id">
-              {{ task.name }}
+            <li v-for="rule in affectedRules" :key="rule.id">
+              {{ rule.name }}
             </li>
           </ul>
         </div>

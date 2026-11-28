@@ -115,7 +115,7 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
                 "Règles qui peuvent démarrer des conversations",
                 style = MaterialTheme.typography.titleSmall,
             )
-            impact.preview.tasks.forEach { Text(it.name) }
+            impact.preview.tasks.distinctBy { it.id }.forEach { Text(it.name) }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button(
                 onClick = {

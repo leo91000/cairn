@@ -44,7 +44,7 @@ pub(crate) const ARTIFACT_OPERATIONS: &[ArtifactOperation] = &[
     ArtifactOperation {
         name: "list_run_artifacts",
         scope: "read",
-        description: "List published file versions of a run,. Paginated; files remain private unless explicitly shared.",
+        description: "List published file versions of a run. Paginated; files remain private unless explicitly shared.",
     },
     ArtifactOperation {
         name: "read_run_artifact",

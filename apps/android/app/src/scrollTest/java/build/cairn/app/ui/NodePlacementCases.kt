@@ -8,6 +8,7 @@ import android.view.inputmethod.InputMethodManager
 import android.view.inspector.WindowInspector
 import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
@@ -149,7 +150,7 @@ abstract class NodePlacementCases {
                                         failed.set(true)
                                         "{}"
                                     } else
-                                        """{"previewId":"review","preview":{"mode":"administrator","trustedAccounts":["trusted"],"agents":[{"id":"builder","name":"Builder"}],"conversations":[{"id":"one","name":"Première conversation","status":"running","taskId":"fixture-task"},{"id":"two","name":"Deuxième conversation","status":"running","taskId":"fixture-task"}],"tasks":[{"id":"night","name":"Tâche nocturne"}]}}"""
+                                        """{"previewId":"review","preview":{"mode":"administrator","trustedAccounts":["trusted"],"agents":[{"id":"builder","name":"Builder"},{"id":"verifier","name":"Verifier"}],"conversations":[{"id":"one","name":"Première conversation","status":"running","taskId":"fixture-task"},{"id":"two","name":"Deuxième conversation","status":"running","taskId":"fixture-task"}],"tasks":[{"id":"night","name":"Programmation nocturne","agentId":"builder"},{"id":"night","name":"Programmation nocturne","agentId":"verifier"}]}}"""
                                 }
                                 "/api/installations/fixture/api/nodes" -> {
                                     val status = if (failed.get()) "failed" else "applied"
@@ -247,7 +248,8 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Deuxième conversation · running").assertExists()
-            compose.onNodeWithText("Tâche nocturne").performScrollTo().assertExists()
+            compose.onNodeWithText("Programmation nocturne").performScrollTo().assertExists()
+            compose.onAllNodesWithText("Programmation nocturne").assertCountEquals(1)
             compose.runOnIdle { assertEquals(1, writes.size) }
             capture("native-administrator-review")
             compose
