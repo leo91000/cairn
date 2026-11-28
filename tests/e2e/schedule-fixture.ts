@@ -31,7 +31,7 @@ export function scheduleDefinition(name: string, agentId: string, prompt: string
 
 export async function runSchedule(workspace: Workspace, rule: HookRule) {
   const before = new Set(workspace.service.store.list('chats').map(chat => chat.id))
-  await workspace.api(`/api/hook-rules/${rule.id}/run`, 'POST')
+  await workspace.api(`/api/hook-rules/${rule.id}/run`, 'POST', { ruleId: rule.id })
   const created = async () => (await workspace.api('/api/chats')).find((chat: any) => chat.originRule?.ruleId === rule.id && !before.has(chat.id))
   await expect.poll(created, { timeout: 20000 }).toBeTruthy()
   return created()

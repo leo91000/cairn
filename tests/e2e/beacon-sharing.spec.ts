@@ -416,6 +416,7 @@ test('owner shares an installation and member works without management controls'
     const conversationUrl = member.url()
     const runResponse = await member.request.post(`${apiRoot}/hook-rules/${task.id}/run`, {
       headers: { 'origin': url, 'x-csrf-token': memberSession.csrf },
+      data: { ruleId: task.id },
     })
     expect(runResponse.status()).toBe(200)
     const launched = async () => (await (await member.request.get(`${apiRoot}/chats`)).json())

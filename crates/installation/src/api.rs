@@ -353,15 +353,15 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             ("set_hook_rule_emergency_pause", same("ruleId", id)?)
         }
         ("POST", ["hook-rules", id, "budget"]) => ("lift_hook_rule_budget", same("ruleId", id)?),
-        ("POST", ["hook-rules", id, "run"]) => ("run_hook_rule", json!({ "ruleId": id })),
+        ("POST", ["hook-rules", id, "run"]) => ("run_hook_rule", same("ruleId", id)?),
         ("POST", ["hook-rules", id, "duplicate"]) => ("duplicate_hook_rule", same("ruleId", id)?),
         ("DELETE", ["hook-rules", id]) => ("delete_hook_rule", json!({ "ruleId": id })),
         _ => return Ok(None),
     };
     // Preserve the existing filter normalization for older rule routes.
-    // Clock preview passes explicit nulls to the shared decoder, as MCP does.
+    // The Clock endpoints pass the supplied body through the same decoder as MCP.
     let body = match body {
-        Value::Object(mut fields) if name != "preview_schedule" => {
+        Value::Object(mut fields) if !matches!(name, "preview_schedule" | "run_hook_rule") => {
             fields.retain(|_, value| !value.is_null());
             Value::Object(fields)
         }

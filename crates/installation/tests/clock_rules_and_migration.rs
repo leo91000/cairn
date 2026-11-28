@@ -388,6 +388,60 @@ async fn clock_rules_prevent_removing_their_selected_project() {
 }
 
 #[tokio::test]
+async fn run_now_requires_the_shared_body_before_starting_a_schedule() {
+    let app = App::new().await;
+    let mut rules = Vec::new();
+    for name in ["First rule", "Second rule"] {
+        let definition = schedule_rule_definition(
+            name,
+            &json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" }),
+        );
+        let (status, rule) = app
+            .request(
+                &app.owner,
+                "POST",
+                "/api/hook-rules",
+                json!({ "definition": definition }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{rule}");
+        rules.push(text(&rule, "id").to_owned());
+    }
+
+    let path = format!("/api/hook-rules/{}/run", rules[0]);
+    for malformed in [
+        Value::Null,
+        json!({}),
+        json!({ "ruleId": rules[1] }),
+        json!({ "ruleId": rules[0], "extra": true }),
+        json!({ "ruleId": rules[0], "extra": null }),
+    ] {
+        let (status, refusal) = app.request(&app.owner, "POST", &path, malformed).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    }
+    let admitted = async || {
+        app.service
+            .store
+            .read(|db| {
+                Ok(db.0.query_row(
+                    "SELECT count(*) FROM audit WHERE action='hook_rule.run_now'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+
+    assert_eq!(admitted().await, 0);
+    let (status, result) = app
+        .request(&app.owner, "POST", &path, json!({ "ruleId": rules[0] }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(admitted().await, 1);
+}
+
+#[tokio::test]
 async fn run_now_checks_the_current_membership_before_admission() {
     let app = App::new().await;
     let member = "fixture-member";
@@ -408,18 +462,24 @@ async fn run_now_checks_the_current_membership_before_admission() {
     let rule_id = text(&rule, "id").to_owned();
     let path = format!("/api/hook-rules/{rule_id}/run");
 
-    let (status, admitted) = app.request(&app.member, "POST", &path, Value::Null).await;
+    let (status, admitted) = app
+        .request(&app.member, "POST", &path, json!({ "ruleId": rule_id }))
+        .await;
     assert_eq!(status, StatusCode::OK, "{admitted}");
 
     common::relay_fixture::authority_unavailable(&app.service, true).await;
-    let (status, refused) = app.request(&app.member, "POST", &path, Value::Null).await;
+    let (status, refused) = app
+        .request(&app.member, "POST", &path, json!({ "ruleId": rule_id }))
+        .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
     common::relay_fixture::authority_unavailable(&app.service, false).await;
 
     // Beacon accepted a new invitation without notifying the installation. The
     // earlier request's membership confirmation is still fresh in its cache.
     common::relay_fixture::add_member(&app.service, member, "new-membership").await;
-    let (status, refused) = app.request(&app.member, "POST", &path, Value::Null).await;
+    let (status, refused) = app
+        .request(&app.member, "POST", &path, json!({ "ruleId": rule_id }))
+        .await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert!(
         text(&refused, "error").contains("creator left"),
@@ -477,7 +537,7 @@ async fn run_now_records_a_capacity_refusal() {
             &app.owner,
             "POST",
             &format!("/api/hook-rules/{rule_id}/run"),
-            Value::Null,
+            json!({ "ruleId": rule_id }),
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
@@ -608,7 +668,7 @@ async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
             &app.member,
             "POST",
             &format!("/api/hook-rules/{rule_id}/run"),
-            Value::Null,
+            json!({ "ruleId": rule_id }),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -619,7 +679,7 @@ async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
                 &app.owner,
                 "POST",
                 &format!("/api/hook-rules/{rule_id}/run"),
-                Value::Null,
+                json!({ "ruleId": rule_id }),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{triggering}");

@@ -396,7 +396,14 @@ async fn scheduled_native_conversations_recheck_the_rule_creators_node_access() 
     assert_eq!(status, StatusCode::OK, "{rule}");
     assert_eq!(rule["nativeAuthority"], true, "{rule}");
     let run_now = format!("/api/hook-rules/{}/run", text(&rule, "id"));
-    let (status, queued) = f.call(&f.trusted, "POST", &run_now, Value::Null).await;
+    let (status, queued) = f
+        .call(
+            &f.trusted,
+            "POST",
+            &run_now,
+            json!({ "ruleId": rule["id"] }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{queued}");
     cairn_installation::rules::engine::tick(&f.service)
         .await
@@ -413,7 +420,14 @@ async fn scheduled_native_conversations_recheck_the_rule_creators_node_access() 
     node["nativeAccounts"] = json!([]);
     f.service.store.put_node_fixture(node).await.unwrap();
     assert!(placement::check(&f.service, &run).await.is_err());
-    let (status, queued) = f.call(&f.trusted, "POST", &run_now, Value::Null).await;
+    let (status, queued) = f
+        .call(
+            &f.trusted,
+            "POST",
+            &run_now,
+            json!({ "ruleId": rule["id"] }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{queued}");
     cairn_installation::rules::engine::tick(&f.service)
         .await
