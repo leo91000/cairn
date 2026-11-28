@@ -68,7 +68,8 @@ duplication et un éditeur sans code. Seul un déclencheur horaire manquait.
 - **Chevauchement** : un nouveau prédicat de Cairn, « une conversation démarrée par
   cette règle travaille », est vrai tant qu’un tour est en file, en cours ou en
   attente d’un réveil. Une question sans réponse ne compte pas, pour qu’un oubli ne
-  bloque pas la programmation indéfiniment. L’éditeur rapide l’utilise pour sauter le
+  bloque pas la programmation indéfiniment. Une compaction de contexte seule
+  laisse le créneau disponible. L’éditeur rapide l’utilise pour sauter le
   déclenchement et vérifie la condition dans la transaction qui admet ce lancement.
   L’éditeur complet permet d’enlever la condition.
 - **Éditeur rapide** : « Programmer un agent » demande l’agent, le projet, le brief,

@@ -283,21 +283,24 @@ fn origin_depth(db: &Db<'_>, origin: &Origin) -> Result<u32> {
 }
 
 /// True while any active conversation started by `rule_id` has a turn queued,
-/// running or waiting for a wakeup or a new environment. Unanswered questions alone
-/// do not count (ADR-0094).
+/// running or waiting for a wakeup or a new environment. Unanswered questions
+/// and context compaction alone do not count (ADR-0094).
 pub(crate) fn rule_has_working_conversation(db: &Db<'_>, rule_id: &str) -> Result<bool> {
     Ok(db.0.query_row(
         "SELECT EXISTS( \
             SELECT 1 FROM hook_rule_conversations h \
             JOIN conversations c ON c.id = h.chat_id \
             WHERE h.rule_id = ?1 AND c.lifecycle = 'active' AND ( \
-                EXISTS(SELECT 1 FROM runs r WHERE r.id = c.run_id AND r.status IN ('queued','running','waiting')) \
+                EXISTS(SELECT 1 FROM runs r WHERE r.id = c.run_id \
+                   AND r.status IN ('queued','running','waiting') \
+                   AND json_extract(r.boundary,'$.chatExecution.operation') IS NOT 'compact') \
                 OR EXISTS(SELECT 1 FROM chat_messages m WHERE m.chat_id = c.id \
                    AND m.status IN ('queued','sending')) \
                 OR EXISTS(SELECT 1 FROM durable_wakeups w WHERE w.chat_id = c.id) \
                 OR EXISTS(SELECT 1 FROM records p WHERE p.id=c.run_id AND p.kind='environment-expirations' \
                    AND json_extract(p.data,'$.continueTurn')=1 \
-                   AND coalesce(json_extract(p.data,'$.cancelled'),0)=0) \
+                   AND coalesce(json_extract(p.data,'$.cancelled'),0)=0 \
+                   AND json_extract(p.data,'$.environment.chatExecution.operation') IS NOT 'compact') \
             ) \
         )",
         [rule_id],
@@ -1025,7 +1028,7 @@ mod tests {
     use crate::run_fixture::DbRunFixture;
 
     #[tokio::test]
-    async fn overlap_counts_a_turn_that_will_resume_after_environment_retirement() {
+    async fn overlap_counts_real_turns_and_retirements_but_not_standalone_compaction() {
         let root = tempfile::tempdir().unwrap();
         let service = Service::new(crate::common::config(root.path()))
             .await
@@ -1055,6 +1058,24 @@ mod tests {
             retirement["cancelled"] = true.into();
             db.put(crate::environment_expiration::PENDING, &retirement)?;
             assert!(!rule_has_working_conversation(db, &rule)?);
+
+            retirement["cancelled"] = false.into();
+            retirement["environment"] = json!({ "chatExecution": { "operation": "compact" } });
+            db.put(crate::environment_expiration::PENDING, &retirement)?;
+            assert!(!rule_has_working_conversation(db, &rule)?);
+
+            db.change_run(&run, crate::runs::RunChanges {
+                status: Some(crate::run_status::RunStatus::Running),
+                boundary: Some(json!({ "chatExecution": { "operation": "compact" } })),
+                ..Default::default()
+            })?;
+            assert!(!rule_has_working_conversation(db, &rule)?);
+
+            db.save_message(&serde_json::from_value(json!({
+                "id": id(), "chatId": chat, "text": "Follow up after maintenance.",
+                "createdAt": now(), "status": "queued", "mode": "queue",
+            }))?)?;
+            assert!(rule_has_working_conversation(db, &rule)?);
             Ok(())
         }).await.unwrap();
         service.shutdown.cancel();
