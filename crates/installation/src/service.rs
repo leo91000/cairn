@@ -740,6 +740,12 @@ pub fn run_projects(run: &Value) -> Vec<Value> {
 pub fn next_occurrences(pattern: &str, zone: &str, time: i64, count: usize) -> Result<Vec<i64>> {
     use chrono::{Offset, TimeZone};
     use std::str::FromStr;
+
+    if pattern.chars().take(101).count() > 100 || zone.chars().take(101).count() > 100 {
+        return Err(Error::bad(
+            "Cron expressions and IANA timezones must be at most 100 characters.",
+        ));
+    }
     if pattern.split_whitespace().count() != 5 {
         return Err(Error::bad(
             "Enter a valid five-field cron expression and IANA timezone.",

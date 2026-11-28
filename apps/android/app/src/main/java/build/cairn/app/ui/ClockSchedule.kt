@@ -169,7 +169,8 @@ internal fun ClockScheduleFields(
         OutlinedButton(
             enabled = !previewing && cron.isNotBlank() && timezone.isNotBlank(),
             onClick = {
-                val input = SchedulePreviewInput(cron = cron.trim(), timezone = timezone.trim())
+                val input =
+                    SchedulePreviewInput(cron = cron.trim(), timezone = timezone.trim(), count = 5)
                 scope.launch {
                     previewing = true
                     previewError = ""

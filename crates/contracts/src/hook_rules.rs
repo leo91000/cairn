@@ -1036,7 +1036,7 @@ pub struct InstallHookRuleTemplateOutput {
 }
 
 fn default_preview_count() -> u8 {
-    5
+    3
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

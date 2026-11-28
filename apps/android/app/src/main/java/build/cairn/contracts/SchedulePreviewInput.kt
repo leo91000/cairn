@@ -6,7 +6,7 @@ import kotlinx.serialization.Serializable
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class SchedulePreviewInput(
-    val count: Int = 5,
+    val count: Int = 3,
     val cron: String,
     val timezone: String = "Europe/Paris",
 ) {

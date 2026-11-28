@@ -124,6 +124,65 @@ fn schedule_rule_definition(name: &str, trigger: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn clock_preview_and_rule_creation_enforce_schedule_input_limits() {
+    let app = App::new().await;
+    let preview = "/api/hook-rules/schedule/preview";
+    let long_cron = format!("{}0 * * * *", "0,".repeat(50));
+    for input in [
+        json!({ "cron": long_cron, "timezone": "UTC", "count": 3 }),
+        json!({ "cron": "0 9 * * *", "timezone": "UTC", "count": 0 }),
+        json!({ "cron": "0 9 * * *", "timezone": "UTC", "count": 21 }),
+    ] {
+        let (status, result) = app.request(&app.owner, "POST", preview, input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    }
+    let (status, result) = app
+        .request(
+            &app.owner,
+            "POST",
+            preview,
+            json!({ "cron": "0 9 * * *", "timezone": "UTC", "count": 20 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["occurrences"].as_array().unwrap().len(), 20);
+    let (status, result) = app
+        .request(
+            &app.owner,
+            "POST",
+            preview,
+            json!({ "cron": "0 9 * * *", "timezone": "UTC" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["occurrences"].as_array().unwrap().len(), 3);
+
+    let trigger = json!({ "type": "clock", "cron": long_cron, "timezone": "UTC" });
+    let input = json!({ "definition": schedule_rule_definition("Overlong cron", &trigger) });
+    let (status, validation) = app
+        .request(
+            &app.owner,
+            "POST",
+            "/api/hook-rules/validate",
+            input.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{validation}");
+    assert!(
+        validation["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| problem["path"] == "/trigger/cron"),
+        "{validation}"
+    );
+    let (status, result) = app
+        .request(&app.owner, "POST", "/api/hook-rules", input)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+}
+
+#[tokio::test]
 async fn clock_rejects_dates_outside_the_rfc3339_year_range() {
     let app = App::new().await;
     let trigger = json!({

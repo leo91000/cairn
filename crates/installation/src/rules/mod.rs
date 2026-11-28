@@ -1011,8 +1011,11 @@ pub(crate) async fn preview_schedule(
     actor.require_scope("read")?;
     actor.recheck().await?;
     s.store.read(move |db| actor.authorize(db)).await?;
-    let count = input.count.clamp(1, 20) as usize;
-    let occurrences = crate::service::next_occurrences(&input.cron, &input.timezone, now(), count)?;
+    if !(1..=20).contains(&input.count) {
+        return Err(Error::bad("Choose between 1 and 20 schedule occurrences."));
+    }
+    let occurrences =
+        crate::service::next_occurrences(&input.cron, &input.timezone, now(), input.count.into())?;
     Ok(SchedulePreviewOutput {
         occurrences,
         timezone: input.timezone,

@@ -14724,7 +14724,7 @@
       "additionalProperties": false,
       "properties": {
         "count": {
-          "default": 5,
+          "default": 3,
           "format": "uint8",
           "maximum": 20,
           "minimum": 1,
