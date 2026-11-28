@@ -128,7 +128,9 @@ Tout est migré ; il ne reste qu’un lecteur de conversations.
 - Chaque run devient une conversation dont l’origine est cette règle, avec sa
   timeline, ses livrables et son résultat. L’historique de la règle ouvre aussi
   les conversations créées par l’ancienne mission. Les missions qui utilisaient
-  `worktree=false` ou une liste de skills explicite les perdent.
+  `worktree=false` ou une liste de skills explicite les perdent. Quand la
+  reprise d’une mission arrêtée dépendait du projet partagé, le prochain
+  message ouvre une session dans une copie isolée en reprenant l’historique.
 
 ### Ordre de livraison
 

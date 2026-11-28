@@ -871,6 +871,30 @@ pub(crate) fn upgrade_to_v39(writer: &mut Connection) -> Result<()> {
 
     // Include conversations the old converter had already created. Their saved
     // direct preparation cannot become the working directory of another turn.
+    // A stopped session tied to the shared checkout needs a fresh handoff.
+    let direct_resumes = {
+        let mut statement = tx.prepare(
+            "SELECT r.id FROM runs r JOIN run_checkpoints k ON k.run_id=r.id
+             WHERE json_type(r.boundary,'$.sourceTaskId')='text'
+               AND r.status IN ('failed','interrupted','cancelled')
+               AND r.resume_available=1 AND r.session_id IS NOT NULL
+               AND EXISTS(SELECT 1 FROM json_each(k.state,'$.prepared.workspaces')
+                          WHERE json_extract(value,'$.kind')='direct')",
+        )?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for run in direct_resumes {
+        tx.execute(
+            "UPDATE conversations SET session_restart_requested=1 WHERE run_id=?",
+            [&run],
+        )?;
+        tx.execute(
+            "UPDATE runs SET session_id=NULL,resume_available=0 WHERE id=?",
+            [&run],
+        )?;
+    }
     tx.execute_batch(
         "UPDATE runs SET snapshot=json_set(snapshot,'$.task.worktree',json('true')) \
          WHERE json_type(boundary,'$.sourceTaskId')='text' AND json_type(snapshot,'$.task')='object'; \

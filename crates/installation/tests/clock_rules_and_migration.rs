@@ -319,7 +319,12 @@ async fn a_deleted_clock_rule_keeps_its_conversation_origin_identity() {
     assert_eq!(created["id"], creation);
     let path = format!("/api/hook-rules/{creation}");
     let (status, started) = app
-        .request(&app.owner, "POST", &format!("{path}/run"), Value::Null)
+        .request(
+            &app.owner,
+            "POST",
+            &format!("{path}/run"),
+            json!({ "ruleId": creation }),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{started}");
     cairn_installation::rules::engine::tick(&app.service)
@@ -1754,6 +1759,36 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         [saved_group["members"][3]["result"].to_string()],
     ).unwrap();
 
+    // A terminal shared-workspace mission could resume its saved session in
+    // v38. The matching v39 conversation needs a fresh isolated session.
+    let direct_resume_run = id();
+    conn.execute(
+        "INSERT INTO runs(id,task_id,status,trigger,created_at,started_at,finished_at,session_id,snapshot,boundary,
+          recovery_pending,resume_available,resume_count,summary)
+         VALUES(?1,?2,'failed','manual',?3,?3,?3,'shared-checkout-session',?4,?5,0,1,0,'Retained reply')",
+        params![
+            direct_resume_run,
+            disabled_mission_id,
+            t0 + 9000,
+            json!({ "agent": agent, "task": { "name": "Shared checkout", "prompt": "Continue", "worktree": false } }).to_string(),
+            json!({ "missionTurnId": "direct-turn" }).to_string(),
+        ],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO run_checkpoints(run_id,state) VALUES(?1,?2)",
+        params![
+            direct_resume_run,
+            json!({
+                "launched": true,
+                "launchedTurn": "direct-turn",
+                "workspaceInitialized": true,
+                "prepared": { "workspaces": [{ "kind": "direct", "path": "/shared-project" }] },
+            })
+            .to_string(),
+        ],
+    )
+    .unwrap();
+
     let interrupted_run = id();
     conn.execute(
         "INSERT INTO runs(id,task_id,status,trigger,created_at,started_at,finished_at,session_id,snapshot,boundary, \
@@ -3074,4 +3109,44 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         .unwrap();
     let response = common::send(&app, request).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let direct = service.store.run(&direct_resume_run).await.unwrap();
+    let direct_chat = text(&direct, "taskId");
+    assert_eq!(direct["status"], "failed");
+    assert_eq!(direct["summary"], "Retained reply");
+    assert_eq!(direct["sourceSessionId"], "shared-checkout-session");
+    assert_eq!(direct["resumeAvailable"], false);
+    assert!(direct["sessionId"].is_null());
+    assert_eq!(direct["snapshot"]["task"]["worktree"], true);
+    let chat = service.chat_detail(direct_chat).await.unwrap();
+    assert_eq!(chat["sessionRestartRequested"], true);
+
+    let request = owner
+        .authorize(common::request(
+            "POST",
+            &format!("/api/runs/{direct_resume_run}/resume"),
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"turnId":"direct-turn"}"#))
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(text(&common::read_json(response).await, "error").contains("Send a new message"));
+
+    let message = id();
+    service
+        .chat_send(
+            direct_chat,
+            json!({ "id": message, "text": "Continue in a new workspace.", "mode": "queue" }),
+        )
+        .await
+        .unwrap();
+    service
+        .chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    let continued = service.store.run(&direct_resume_run).await.unwrap();
+    assert_eq!(continued["chatExecution"]["messageId"], message);
+    assert_eq!(continued["snapshot"]["task"]["worktree"], true);
+    assert!(continued["sessionId"].is_null());
 }
