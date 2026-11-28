@@ -1,6 +1,11 @@
 package build.cairn.app.data
 
 import build.cairn.contracts.HookRuleCatalog
+import java.time.DateTimeException
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -138,23 +143,30 @@ fun triggerKey(trigger: JsonElement?): String =
         else -> "cairn:${trigger.text("hook")}"
     }
 
+internal fun clockDisplayZone(timezone: String): ZoneId =
+    try {
+        ZoneId.of(timezone)
+    } catch (_: DateTimeException) {
+        ZoneId.of("UTC")
+    }
+
+internal fun clockTimeFormatter(timezone: String): (Long) -> String {
+    val zone = clockDisplayZone(timezone)
+    val format = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM).withZone(zone)
+    return { timestamp ->
+        val date = format.format(Instant.ofEpochMilli(timestamp))
+        if (zone.id == timezone) date else "$date UTC"
+    }
+}
+
 /** Where the event comes from and what it is, for a trigger. */
 fun describeTrigger(trigger: JsonElement?, catalog: HookRuleCatalog?): Pair<String, String> {
     if (trigger.text("type") == "clock") {
         val timezone = trigger.text("timezone")
-        val cron = trigger.text("cron")
-        val date =
-            trigger.text("at").toLongOrNull()?.let { time ->
-                runCatching {
-                    java.time.Instant.ofEpochMilli(time)
-                        .atZone(java.time.ZoneId.of(timezone))
-                        .toLocalDateTime()
-                        .toString()
-                        .replace('T', ' ')
-                }
-                    .getOrNull()
+        val timing =
+            trigger.text("cron").ifBlank {
+                trigger.text("at").toLongOrNull()?.let(clockTimeFormatter(timezone)).orEmpty()
             }
-        val timing = cron.ifBlank { date.orEmpty() }
         return "Cairn" to if (timing.isBlank()) "Horloge" else "Programmation · $timing ($timezone)"
     }
     if (trigger.text("type") == "cairn")

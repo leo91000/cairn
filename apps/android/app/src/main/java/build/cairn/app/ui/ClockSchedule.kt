@@ -35,8 +35,6 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -109,7 +107,7 @@ internal fun ClockScheduleFields(
     var previewError by remember(recurring, cron, timezone, api) { mutableStateOf("") }
     var previewing by remember(recurring, cron, timezone, api) { mutableStateOf(false) }
     var date by rememberSaveable {
-        val zone = runCatching { ZoneId.of(timezone) }.getOrDefault(ZoneId.systemDefault())
+        val zone = clockDisplayZone(timezone.trim())
         val value = initial.at?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDateTime() }
         mutableStateOf(
             (value ?: LocalDateTime.now(zone).plusDays(1).withHour(9).withMinute(0)).toString()
@@ -117,9 +115,9 @@ internal fun ClockScheduleFields(
     }
     val local = LocalDateTime.parse(date)
     fun update() {
-        val zone = runCatching { ZoneId.of(timezone.trim()) }.getOrNull()
+        val zone = clockDisplayZone(timezone.trim())
         val selected = LocalDateTime.parse(date).withSecond(0).withNano(0)
-        val offset = zone?.rules?.getValidOffsets(selected)?.firstOrNull()
+        val offset = zone.rules.getValidOffsets(selected).firstOrNull()
         val instant = if (recurring) null else offset?.let { selected.toInstant(it).toEpochMilli() }
         val draft = runCatching {
             HookRuleTrigger.C(
@@ -150,11 +148,13 @@ internal fun ClockScheduleFields(
             label = { Text("Cron (cinq champs)") },
             singleLine = true,
         )
-    else
+    else {
+        if (clockDisplayZone(timezone.trim()).id != timezone.trim()) Text("Date et heure en UTC")
         DateAndTime(local, maximumDate = LocalDate.of(9999, 12, 31)) {
             date = it.toString()
             update()
         }
+    }
     OutlinedTextField(
         timezone,
         {
@@ -177,12 +177,7 @@ internal fun ClockScheduleFields(
                     previews = emptyList()
                     try {
                         val result = api.previewSchedule(input)
-                        val zone = ZoneId.of(result.timezone)
-                        val formatter = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM)
-                        previews =
-                            result.occurrences.map {
-                                formatter.format(Instant.ofEpochMilli(it).atZone(zone))
-                            }
+                        previews = result.occurrences.map(clockTimeFormatter(result.timezone))
                     } catch (error: Exception) {
                         if (error is CancellationException) throw error
                         previewError = error.message.orEmpty()

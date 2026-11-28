@@ -1,9 +1,14 @@
 <script setup lang="ts">
 import type { HookRuleTrigger } from '../../../../packages/contracts/generated/typescript/HookRuleTrigger'
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { previewSchedule } from '../../../../packages/contracts/generated/previewSchedule'
 import { api } from '../api'
-import { localDateTime, scheduledTimestamp } from '../schedule-time'
+import {
+  localDateTime,
+  scheduleDisplayZone,
+  scheduledTimestamp,
+  scheduleTimeFormatter,
+} from '../schedule-time'
 import UiButton from './UiButton.vue'
 
 type ClockTrigger = Extract<HookRuleTrigger, { type: 'clock' }>
@@ -11,6 +16,7 @@ type ClockTrigger = Extract<HookRuleTrigger, { type: 'clock' }>
 const model = defineModel<ClockTrigger>({ required: true })
 const mode = ref<'cron' | 'once'>(model.value.cron == null ? 'once' : 'cron')
 const timezone = ref(model.value.timezone)
+const dateZone = computed(() => scheduleDisplayZone(timezone.value.trim()))
 const cron = ref(model.value.cron ?? '0 9 * * *')
 const date = ref('')
 const occurrences = ref<string[]>([])
@@ -19,7 +25,7 @@ const previewing = ref(false)
 let previewGeneration = 0
 if (model.value.at != null) {
   try {
-    date.value = localDateTime(model.value.at, timezone.value)
+    date.value = localDateTime(model.value.at, dateZone.value)
   }
   catch {
     // An invalid stored date or timezone leaves an editable empty date field.
@@ -33,7 +39,7 @@ watch([mode, timezone, cron, date], () => {
   previewing.value = false
   model.value = mode.value === 'cron'
     ? { type: 'clock', cron: cron.value.trim(), timezone: timezone.value.trim() }
-    : { type: 'clock', at: scheduledTimestamp(date.value, timezone.value.trim()), timezone: timezone.value.trim() }
+    : { type: 'clock', at: scheduledTimestamp(date.value, dateZone.value), timezone: timezone.value.trim() }
 })
 
 async function preview() {
@@ -44,12 +50,7 @@ async function preview() {
   try {
     const result = await previewSchedule(api, { cron: cron.value.trim(), timezone: timezone.value.trim(), count: 5 })
     if (generation === previewGeneration) {
-      const format = new Intl.DateTimeFormat(undefined, {
-        dateStyle: 'medium',
-        timeStyle: 'short',
-        timeZone: result.timezone,
-      })
-      occurrences.value = result.occurrences.map(at => format.format(at))
+      occurrences.value = result.occurrences.map(scheduleTimeFormatter(result.timezone))
     }
   }
   catch (error) {
@@ -77,7 +78,7 @@ async function preview() {
       <input v-model="cron" placeholder="0 9 * * *" required>
     </label>
     <label v-else>
-      Date and time
+      {{ dateZone === timezone.trim() ? 'Date and time' : 'Date and time (UTC)' }}
       <input v-model="date" type="datetime-local" required>
     </label>
     <label>

@@ -73,7 +73,7 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                                     wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
                                 )
                                 reply(
-                                    """{"timezone":"Europe/Paris","occurrences":[1796000000000]}"""
+                                    """{"timezone":"Fixture/MissingZone","occurrences":[1796000000000]}"""
                                 )
                             }
                             path.endsWith("/hook-rules/$id/run") -> {
@@ -150,6 +150,12 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                     .performClick()
                 compose.waitUntil(10000) { previewBody.get() != null }
                 assertEquals("0 9 * * *", previewBody.get().text("cron"))
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText(" UTC", substring = true)
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
                 compose.onNodeWithText("Créer la programmation").performClick()
                 compose.waitUntil(15000) {
                     compose

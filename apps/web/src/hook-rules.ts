@@ -25,6 +25,7 @@ import {
 } from './icons'
 import { valueJsonDrafts } from './rule-json-drafts'
 import { resolveRuleSchema, ruleLiteralDefault, ruleToolInputSchema } from './rule-schema'
+import { scheduleTimeFormatter } from './schedule-time'
 
 // Hook rules (ADR-0075): presentation and editing helpers shared by the list, the detail
 // and the visual editor. The installation validates and authorizes everything again.
@@ -184,7 +185,7 @@ export function catalogTool(catalog: HookRuleCatalog | null, instanceId: string,
 export function describeTrigger(trigger: HookRuleTrigger, catalog: HookRuleCatalog | null) {
   const hook = catalogHook(catalog, trigger)
   if (trigger.type === 'clock') {
-    const timing = trigger.cron ?? (trigger.at == null ? '' : new Date(trigger.at).toLocaleString(undefined, { timeZone: trigger.timezone }))
+    const timing = trigger.cron ?? (trigger.at == null ? '' : scheduleTimeFormatter(trigger.timezone, 'medium')(trigger.at))
     return { title: timing ? `Schedule · ${timing} (${trigger.timezone})` : 'Clock', source: 'Cairn', description: hook?.description ?? '' }
   }
 

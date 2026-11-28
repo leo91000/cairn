@@ -52,6 +52,51 @@ test('a schedule opens an ordinary conversation that can accept a follow-up', as
   await expect.poll(async () => (await nextChat())?.personParticipated).toBe(true)
 })
 
+test('a Clock zone missing from the browser stays readable and editable in UTC', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const timezone = 'CET'
+  await page.addInitScript((unsupportedZone) => {
+    Intl.DateTimeFormat = new Proxy(Intl.DateTimeFormat, {
+      construct(format, args, newTarget) {
+        if (args[1]?.timeZone === unsupportedZone)
+          throw new RangeError('Time zone unavailable in this client')
+
+        return Reflect.construct(format, args, newTarget)
+      },
+    })
+  }, timezone)
+  const at = Math.floor((Date.now() + 86400000) / 60000) * 60000
+  const agent = workspace.service.agent({ name: 'Timezone scheduler' })
+  const definition = {
+    ...scheduleDefinition('Clock timezone fallback', agent.id, 'Check in.'),
+    trigger: { type: 'clock', at, timezone },
+  }
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
+  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
+  await signIn(page)
+  await expect(page.getByRole('heading', { name: definition.name, exact: true })).toBeVisible()
+  await expect(page.getByText(/UTC \(CET\)/).first()).toBeVisible()
+
+  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
+  const date = page.getByLabel('Date and time (UTC)', { exact: true })
+  await expect(date).toHaveValue(new Date(at).toISOString().slice(0, 16))
+  const next = at + 60000
+  await date.fill(new Date(next).toISOString().slice(0, 16))
+  await page.getByRole('button', { name: 'Save version' }).click()
+  await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).definition.trigger).toMatchObject({
+    type: 'clock',
+    at: next,
+    timezone,
+  })
+
+  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
+  await page.getByLabel('Schedule', { exact: true }).selectOption('cron')
+  await page.getByRole('button', { name: 'Preview next runs' }).click()
+  const occurrences = page.getByRole('list', { name: 'Upcoming runs' }).getByRole('listitem')
+  await expect(occurrences).toHaveCount(5)
+  await expect(occurrences.first()).toHaveText(/ UTC$/)
+})
+
 test('retrying an uncertain creation keeps one schedule', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/rules'))
