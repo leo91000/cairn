@@ -461,6 +461,8 @@ pub(super) fn continue_run(
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_state == Some(EnvironmentState::Expired)
         || run["environmentState"] == "expired";
+    let retired_shared_checkout =
+        !expired && run["retiredSharedCheckout"] == true && run["sessionId"].is_null();
     let fresh_environment_without_session =
         run["environmentExpiredAt"].is_number() && !run["sessionId"].is_string();
     // A turn that handed the conversation over failed before its session existed: the
@@ -477,6 +479,7 @@ pub(super) fn continue_run(
                     && checkpoint.antigravity_replay_refused(Some(previous))
             });
     let restart_requested = expired
+        || retired_shared_checkout
         || fresh_environment_without_session
         || unfinished_handoff
         || new_input_without_antigravity_session
@@ -509,6 +512,8 @@ pub(super) fn continue_run(
         )?;
         let status = if expired {
             "Starting a fresh environment using the preserved conversation history".to_owned()
+        } else if retired_shared_checkout {
+            "Starting a new isolated workspace using the conversation history".to_owned()
         } else {
             format!(
                 "Continuing with {} · conversation context and workspace preserved",
@@ -584,6 +589,7 @@ pub(super) fn continue_run(
         boundary: Some(json!({
             "chatExecution": serde_json::to_value(execution)?,
             "sourceTaskInitialTurn": null,
+            "retiredSharedCheckout": retired_shared_checkout.then_some(true),
             "chatMessageDigest": null,
             "chatMessageChanged": null,
             "environmentState": if expired { json!("expired") } else { run["environmentState"].clone() },

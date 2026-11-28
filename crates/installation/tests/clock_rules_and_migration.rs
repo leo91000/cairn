@@ -3149,4 +3149,17 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
     assert_eq!(continued["chatExecution"]["messageId"], message);
     assert_eq!(continued["snapshot"]["task"]["worktree"], true);
     assert!(continued["sessionId"].is_null());
+    assert_eq!(continued["retiredSharedCheckout"], true);
+    let events = service
+        .store
+        .read(move |db| db.events_fixture(&direct_resume_run, 0, 100))
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "status"
+                && text(event, "text").starts_with("Starting a new isolated workspace")
+        }),
+        "{events:?}"
+    );
 }

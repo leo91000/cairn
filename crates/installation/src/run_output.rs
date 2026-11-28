@@ -572,6 +572,7 @@ pub fn chat_plan(
         "execution": run["chatExecution"],
         "environmentExpiredAt": run["environmentExpiredAt"],
         "environmentExpirationCause": run["environmentExpirationCause"],
+        "retiredSharedCheckout": run["retiredSharedCheckout"],
         "instructions": prompt(&context, true),
         "inputDirectory": input_directory,
         "output": prepared["output"],

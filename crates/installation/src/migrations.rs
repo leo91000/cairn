@@ -891,7 +891,8 @@ pub(crate) fn upgrade_to_v39(writer: &mut Connection) -> Result<()> {
             [&run],
         )?;
         tx.execute(
-            "UPDATE runs SET session_id=NULL,resume_available=0 WHERE id=?",
+            "UPDATE runs SET session_id=NULL,resume_available=0,
+             boundary=json_set(boundary,'$.retiredSharedCheckout',json('true')) WHERE id=?",
             [&run],
         )?;
     }
