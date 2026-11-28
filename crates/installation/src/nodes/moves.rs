@@ -499,7 +499,14 @@ pub(crate) async fn node_ready_for_attempt(
             "Execution attempt changed during recovery.",
         ));
     }
-    if !run["cancelRequestedAt"].is_null() {
+    if !run["cancelRequestedAt"].is_null()
+        || super::placement::released_rejected_native_preparation(
+            s,
+            run_id,
+            current_checkpoint.as_ref(),
+        )
+        .await?
+    {
         return Ok(true);
     }
     let checkpoint = super::checkpoint(s, run_id).await?;

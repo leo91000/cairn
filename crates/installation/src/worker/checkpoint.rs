@@ -86,7 +86,7 @@ pub struct RunCheckpoint {
     /// Explicit controller rejection of this attempt; absent is not proof of rejection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_rejected: Option<bool>,
-    /// Canonical physical refusal before the first native environment started.
+    /// Canonical capacity refusal before the native attempt started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_preparation_refused_at: Option<i64>,
     /// The first admission consumed an explicit target or movement reservation.
@@ -917,6 +917,9 @@ impl RunCheckpoint {
     /// it to be reused until an explicit capacity rejection proves no start.
     pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::RunState) {
         if self.runner_id() != Some(runner) {
+            if self.native_preparation_refused_at.take().is_some() {
+                self.start_rejected = None;
+            }
             self.acknowledged_finalization_failure_attempt = None;
             let controller =
                 self.controller_recoveries() > 0 && self.has_controller_recovery_reservation();

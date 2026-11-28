@@ -1527,6 +1527,90 @@ async fn failed_fences_spend_the_same_durable_deadline() {
 }
 
 #[tokio::test]
+async fn released_native_preparation_recovers_after_the_old_node_goes_offline() {
+    use crate::node_fixture::DbNodeFixture;
+    let (_root, service, _chat, run, _workspace) = fixture().await;
+    let node = crate::config::id();
+    let attempt = crate::config::id();
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.prepared = Some(Some(json!({"backend":"native","isolated":true})));
+    saved.runner_id = Some(Some(attempt.clone()));
+    saved.node_id = Some(Some(node.clone()));
+    saved.start_rejected = Some(true);
+    saved.native_preparation_refused_at = Some(now());
+    saved.store(&service.store, &run).await.unwrap();
+    let run_id = run.clone();
+    service
+        .store
+        .transaction(move |db| {
+            db.put_node_fixture(&json!({
+                "id": node, "executionReady": false, "capabilities": {"backend":"native"},
+            }))?;
+            db.put_attempt_fixture(&json!({
+                "id": attempt, "runId": run_id, "nodeId": node, "released": true,
+                "releasedAt": now(), "diskMaterialized": false,
+            }))?;
+            db.change_run(
+                &run_id,
+                crate::runs::RunChanges {
+                    recovery_pending: Some(true),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.worker.tick(&service).await.unwrap();
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert!(!state.recovery_pending);
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn reclamation_wait_before_reservation_does_not_recover_a_local_runner() {
+    let (_root, service, _chat, run, _workspace) = fixture().await;
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.prepared = Some(Some(json!({"backend":"native","isolated":true})));
+    let checkpoint =
+        super::super::checkpoint::Checkpoint::new(service.store.clone(), run.clone(), saved);
+    let cancel = CancellationToken::new();
+    let error = Error::coded(
+        503,
+        crate::nodes::placement::NATIVE_RECLAMATION_WAIT,
+        format!(
+            "{} can take this work while Titan reclaims capacity.",
+            crate::nodes::placement::NO_CAPACITY
+        ),
+    );
+    crate::worker::execution::record_failure_fixture(&service, &checkpoint, &cancel, &error, &[])
+        .await
+        .unwrap();
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert!(!state.recovery_pending);
+    assert!(
+        RunCheckpoint::load(&service.store, &run)
+            .await
+            .unwrap()
+            .unwrap()
+            .runner_id()
+            .is_none()
+    );
+    service.worker.tick(&service).await.unwrap();
+    assert!(
+        !service
+            .store
+            .run_state(&run)
+            .await
+            .unwrap()
+            .recovery_pending
+    );
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn recovery_fences_completed_failed_turn_before_pending_move() {
     use axum::{Router, routing::any};
     let app = Router::new().fallback(any(|| async { axum::http::StatusCode::NO_CONTENT }));

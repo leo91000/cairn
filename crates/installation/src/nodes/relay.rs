@@ -288,15 +288,23 @@ async fn forward(
             executor.prepare(master.client, master.url, master.token, attempt),
         )
         .await;
-        let status = match prepared {
-            Ok(Ok(())) => 200,
+        let reply = match prepared {
+            Ok(Ok(())) => End::with_status(id, 200),
             Ok(Err(error)) => {
                 tracing::warn!(attempt, status = error.status, error = %error, "Node workspace preparation failed");
-                error.status
+                let proof = crate::native::ingress::CAPACITY_REFUSAL;
+                let data = (executor.native()
+                    && error.status == 507
+                    && error.code.as_deref() == Some(proof))
+                .then(|| STANDARD.encode(proof));
+                End {
+                    data,
+                    ..End::with_status(id, error.status)
+                }
             }
-            Err(_) => 504,
+            Err(_) => End::with_status(id, 504),
         };
-        return master.send(&End::with_status(id, status)).await;
+        return master.send(&reply).await;
     }
     let native = executor.native();
     let project_import = native && crate::nodes::is_project_import_request(method, path);

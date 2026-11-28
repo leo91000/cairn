@@ -808,6 +808,98 @@ async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone
 }
 
 #[tokio::test]
+async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal() {
+    use axum::{Router, http::StatusCode, routing::post};
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    let authority = Authority::for_run(&service, &run).await.unwrap();
+    let authorization = crate::plugins::run_credentials::Authorization::new(
+        &service,
+        authority,
+        &RunCredentials::default(),
+    );
+    run["snapshot"]["agent"]["access"]["backend"] = "native".into();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route(
+            "/plain/prepare/attempt",
+            post(|| async { (StatusCode::INSUFFICIENT_STORAGE, "") }),
+        )
+        .route(
+            "/prepare/attempt",
+            post(|| async {
+                (
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    crate::native::ingress::CAPACITY_REFUSAL,
+                )
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let id = text(&run, "id").to_owned();
+    let mut saved = RunCheckpoint::fresh(Some(60_000));
+    saved.runner_id = Some(Some("attempt".into()));
+    saved.node_id = Some(Some("remote".into()));
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    let cancel = CancellationToken::new();
+    let mut account = None;
+    let sensitive = History::default();
+    let execution = Execution {
+        s: &service,
+        id,
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut account,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &sensitive,
+        observation: None,
+        provider: Provider::Codex,
+        directory: root.path().into(),
+        attempt_id: String::new(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    let error = execution
+        .prepare_remote(
+            &format!("http://{address}/plain"),
+            "attempt",
+            "remote",
+            &authorization,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 507);
+    assert!(
+        checkpoint
+            .snapshot()
+            .await
+            .native_preparation_refused_at
+            .is_none()
+    );
+    let error = execution
+        .prepare_remote(
+            &format!("http://{address}"),
+            "attempt",
+            "remote",
+            &authorization,
+        )
+        .await
+        .unwrap_err();
+    assert!(placement::is_no_capacity(&error));
+    let saved = checkpoint.snapshot().await;
+    assert_eq!(saved.start_rejected, Some(true));
+    assert!(saved.native_preparation_refused_at.is_some());
+    assert!(!saved.launched());
+    server.abort();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
     use axum::{Router, routing::post};
     let root = tempfile::tempdir().unwrap();

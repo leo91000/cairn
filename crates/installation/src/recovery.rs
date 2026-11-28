@@ -303,6 +303,11 @@ async fn fence_attempt_authorized(
         .and_then(|node| node.as_deref())
         .map(str::to_owned);
     authorize.recheck().await?;
+    if crate::nodes::placement::released_rejected_native_preparation(s, run_id, checkpoint.as_ref())
+        .await?
+    {
+        return Ok(FenceDisposition::Fenced);
+    }
     if let Some(process) = &process {
         fence_process(process).await?;
     }

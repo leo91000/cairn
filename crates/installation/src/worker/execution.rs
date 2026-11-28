@@ -365,6 +365,8 @@ async fn record_failure_for_revision(
     let summary = run_output::redact(&error.message, sensitive);
     let unavailable = error.is_unavailable();
     let capacity = crate::nodes::placement::is_no_capacity(error);
+    let waiting_for_reclamation =
+        error.code.as_deref() == Some(crate::nodes::placement::NATIVE_RECLAMATION_WAIT);
     let cancel = cancel.clone();
     let shutdown = s.shutdown.clone();
     let capacity_detail = error.message.clone();
@@ -406,11 +408,24 @@ async fn record_failure_for_revision(
                     }
                 }
                 saved.capacity_retry_at = Some(now() + CONTROLLER_CAPACITY_RETRY_MS);
+                // Reclamation may have been scheduled before the first
+                // reservation. An isolated plan alone owns no runner to fence.
+                let environment_since = run.boundary["environmentExpiredAt"].as_i64().unwrap_or(0);
+                let before_first_attempt = waiting_for_reclamation
+                    && saved.runner_id().is_none()
+                    && saved.process().is_none()
+                    && !saved.launched()
+                    && run.placement.node_id.is_none()
+                    && run.state.session_id.is_none()
+                    && !db.run_attempts(&id)?.iter().any(|attempt| {
+                        crate::nodes::is_active_attempt(attempt)
+                            || attempt.disk_materialized && attempt.created_at >= environment_since
+                    });
                 db.change_run(
                     &id,
                     crate::runs::RunChanges {
                         status: Some(RunStatus::Queued),
-                        recovery_pending: Some(true),
+                        recovery_pending: Some(!before_first_attempt),
                         finished_at: Some(None),
                         retry: restored_retry.map(Some),
                         ..Default::default()

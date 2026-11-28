@@ -98,6 +98,13 @@ impl<'a> Request<'a> {
         self.moving && self.checkpoint["nodeId"] != node
     }
 
+    fn fixed_destination(&self, node: &str) -> bool {
+        self.run["targetNodeId"].is_string()
+            || !self.moving
+                && self.checkpoint["nodeId"] == node
+                && self.checkpoint["fixedDestinationAdmission"] == true
+    }
+
     fn refused_at(&self, node: &Value) -> Option<i64> {
         (self.checkpoint["nativePreparationRefusedNode"] == node["id"])
             .then(|| self.checkpoint["nativePreparationRefusedAt"].as_i64())
@@ -471,18 +478,63 @@ fn allow_retry_placement(checkpoint: &mut Value, run: &Value, attempts: &[Attemp
     ) else {
         return;
     };
-    // Keep the real checkpoint binding available to fencing. Selection can
-    // try another node once the positively rejected attempt is released.
+    // Keep the real checkpoint binding available to fencing. A refused
+    // replacement cannot orphan an earlier potentially materialized attempt
+    // from the same environment, even if no provider session survived.
+    let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
+    if attempts.iter().any(|attempt| {
+        attempt.run_id == run["id"]
+            && attempt.id != runner
+            && (is_active_attempt(attempt)
+                || attempt.disk_materialized && attempt.created_at >= environment_since)
+    }) {
+        return;
+    }
     if attempts.iter().any(|attempt| {
         attempt.id == runner
             && attempt.run_id == run["id"]
             && attempt.node_id == node
             && attempt.role == AttemptRole::Execution
             && attempt.released
+            && !attempt.disk_materialized
     }) {
         checkpoint["nativePreparationRefusedNode"] = node.to_owned().into();
         checkpoint["nodeId"] = Value::Null;
     }
+}
+
+/// Recovery may bypass the former node only after a positively rejected
+/// startup has already been fenced and durably released.
+pub(crate) async fn released_rejected_native_preparation(
+    s: &Service,
+    run: &str,
+    expected: Option<&crate::worker::checkpoint::RunCheckpoint>,
+) -> Result<bool> {
+    use crate::worker::checkpoint::RunCheckpoint;
+    let Some(expected) = expected
+        .filter(|saved| saved.native_preparation_refused_at.is_some() && saved.process().is_none())
+    else {
+        return Ok(false);
+    };
+    let expected = expected.clone();
+    let run = run.to_owned();
+    s.store
+        .read(move |db| {
+            let current = RunCheckpoint::load_in(db, &run)?;
+            if !crate::recovery::same_execution(current.as_ref(), Some(&expected)) {
+                return Err(Error::conflict(
+                    "Execution attempt changed during recovery.",
+                ));
+            }
+            let Some(run) = db.run(&run)? else {
+                return Ok(false);
+            };
+            let id = text(&run, "id");
+            let mut checkpoint = super::db_checkpoint(db, id)?;
+            allow_retry_placement(&mut checkpoint, &run, &db.run_attempts(id)?);
+            Ok(checkpoint["nativePreparationRefusedNode"].is_string())
+        })
+        .await
 }
 
 impl Snapshot {
@@ -627,6 +679,7 @@ impl Snapshot {
 
 /// Starts every message for a conversation no authorized node can take now.
 pub const NO_CAPACITY: &str = "No authorized node";
+pub(crate) const NATIVE_RECLAMATION_WAIT: &str = "native_reclamation_wait";
 
 /// Whether `error` means the conversation only has to wait for a node to have room.
 pub fn is_no_capacity(error: &Error) -> bool {
@@ -771,9 +824,13 @@ impl Pressure {
         let node = match self {
             Self::Waiting(name) | Self::Reclaim { name, .. } => name,
         };
-        Error::unavailable(format!(
-            "{NO_CAPACITY} can take this work while {node} measures or reclaims inactive environments."
-        ))
+        Error::coded(
+            503,
+            NATIVE_RECLAMATION_WAIT,
+            format!(
+                "{NO_CAPACITY} can take this work while {node} measures or reclaims inactive environments."
+            ),
+        )
     }
 }
 
@@ -1058,7 +1115,6 @@ fn check_in(
             &run["environmentAdmissionRevision"],
         )?;
     }
-    let run = current.as_ref().unwrap_or(run);
     let automatic = without_stale_target(db, run)?;
     let run = automatic.as_ref().unwrap_or(run);
     let snapshot = Snapshot::load(db, run, configured)?;
@@ -1072,6 +1128,7 @@ fn check_in(
             RunStatus::of(current),
             Some(RunStatus::Queued | RunStatus::Running)
         ) && current["cancelRequestedAt"].is_null()
+            && super::run_agent(current) == super::run_agent(run)
             && !snapshot
                 .attempts
                 .iter()
@@ -1268,7 +1325,7 @@ fn admit(
         resources: &serde_json::to_value(&best.resources)?,
         runtime_id: &runtime_id.into(),
         lease_expires_at: Some(lease_expires_at),
-        fixed_destination: run["targetNodeId"].is_string().then_some(true),
+        fixed_destination: request.fixed_destination(id).then_some(true),
         automatic_backend: automatic.then_some(true),
     };
     Ok(serde_json::to_value(placement)?)
@@ -1476,7 +1533,7 @@ fn restore_rejected_automatic_backend(
     {
         return Ok(());
     }
-    allow_retry_placement(&mut checkpoint, &run, std::slice::from_ref(attempt));
+    allow_retry_placement(&mut checkpoint, &run, &db.run_attempts(&attempt.run_id)?);
     if checkpoint["nativePreparationRefusedNode"] != attempt.node_id {
         return Ok(());
     }
@@ -1782,6 +1839,16 @@ mod tests {
         let mut fixed = checkpoint.clone();
         fixed["fixedDestinationAdmission"] = true.into();
         allow_retry_placement(&mut fixed, &run, std::slice::from_ref(&attempt));
+        assert_eq!(fixed["nodeId"], "preferred");
+        // Publication already consumed the explicit target, but the next
+        // reservation reads the durable placement choice from its checkpoint.
+        let fixed_again = Request::new(&run, &access, &fixed).fixed_destination("preferred");
+        assert!(fixed_again);
+        fixed["fixedDestinationAdmission"] = fixed_again.into();
+        let mut second = attempt.clone();
+        second.id = "second".into();
+        fixed["runnerId"] = second.id.clone().into();
+        allow_retry_placement(&mut fixed, &run, &[second]);
         assert_eq!(fixed["nodeId"], "preferred");
         allow_retry_placement(&mut checkpoint, &run, &[attempt]);
         assert!(checkpoint["nodeId"].is_null());

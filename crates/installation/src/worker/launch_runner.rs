@@ -1,5 +1,24 @@
 use super::*;
 
+async fn native_ingress_refused(mut response: reqwest::Response) -> bool {
+    if response.status() != reqwest::StatusCode::INSUFFICIENT_STORAGE {
+        return false;
+    }
+    let mut remaining = crate::native::ingress::CAPACITY_REFUSAL.as_bytes();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let Some(next) = remaining.strip_prefix(chunk.as_ref()) else {
+                    return false;
+                };
+                remaining = next;
+            }
+            Ok(None) => return remaining.is_empty(),
+            Err(_) => return false,
+        }
+    }
+}
+
 impl Execution<'_> {
     pub(super) async fn resume_environment(
         &mut self,
@@ -491,6 +510,33 @@ impl Execution<'_> {
         authorization.recheck().await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
+            if crate::native::policy::native(&self.run["snapshot"]["agent"])
+                && native_ingress_refused(response).await
+            {
+                let runner = runner.to_owned();
+                let node_id = node_id.to_owned();
+                let authorization = authorization.clone();
+                self.checkpoint
+                    .decide(move |c, db| {
+                        authorization.authorize_in(db)?;
+                        if c.runner_id() != Some(runner.as_str())
+                            || c.node_id.as_ref().and_then(Option::as_deref)
+                                != Some(node_id.as_str())
+                        {
+                            return Err(Error::conflict("Preparation attempt changed."));
+                        }
+                        if !c.launched() && c.process().is_none() {
+                            c.start_rejected = Some(true);
+                            c.native_preparation_refused_at = Some(now());
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                return Err(Error::unavailable(format!(
+                    "{} has capacity to stage this native workspace. Source files are preserved.",
+                    placement::NO_CAPACITY,
+                )));
+            }
             if status == 504 {
                 return Err(Error::unavailable(
                     "Remote workspace preparation timed out after 280 seconds; source files are preserved.",
