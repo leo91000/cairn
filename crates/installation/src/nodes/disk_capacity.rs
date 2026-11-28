@@ -10,7 +10,7 @@ pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks pre
 
 /// Both a sample start and a disk retirement acknowledgement are stamped by
 /// the same controller clock, before any sampling and after physical deletion.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PoolStamp {
     boot_id: String,
@@ -343,43 +343,24 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
     value.is_current().then_some(value)
 }
 
-/// Preserve the original pool usage and preparation commitments until the
-/// retirement can be independently confirmed.
-pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Observation>> {
+/// Remember the exact pre-delete observation so it can still admit independent
+/// work while it is current and before a partial unlink enters telemetry.
+pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Value>> {
     let Some(node) = db.node_boundary(id)? else {
         return Ok(None);
     };
-    let Some(mut sample) = observation(&node) else {
+    let Some(sample) = observation(&node) else {
         return Ok(None);
     };
     let Some(pressure) = pressure_sample(db, &node, &sample)? else {
         return Ok(None);
     };
-    sample.reflink_pool = pressure.reflink_pool;
-    sample.preparation_bytes = pressure.preparation_bytes;
-    sample.other_preparation_bytes = pressure.other_preparation_bytes;
-    sample.reclaimable = pressure.reclaimable;
-    Ok(Some(sample))
+    Ok(Some(
+        json!({ "capturedAt": sample.captured_at, "stamp": pressure.stamp }),
+    ))
 }
 
 impl Observation {
-    pub(super) fn retirement_model(
-        &self,
-        node: &Value,
-        attempts: &[super::attempts::Attempt],
-        run: &str,
-    ) -> Model {
-        model(
-            self.reflink_pool,
-            &self.preparation_bytes,
-            self.other_preparation_bytes,
-            node,
-            attempts,
-            self,
-        )
-        .with_reusable_bytes(reusable_bytes(&self.reclaimable, node, attempts, self, run))
-    }
-
     pub(super) fn is_current(&self) -> bool {
         self.protocol == 1
             && now()

@@ -11,7 +11,10 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{cmp::Reverse, collections::HashSet};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 
 /// How long a new reservation stays valid before its execution must renew it.
 const RESERVATION_LEASE_MS: i64 = 60_000;
@@ -555,29 +558,13 @@ impl Snapshot {
                 | crate::environment_expiration::ReclaimState::Failed(before),
             ) = pressure
             {
-                // The pre-delete observation bounds how much space is available
-                // independently of this retirement. The live report below still
-                // has to be fresh. Never reuse the disk currently being removed.
-                reuse = request.run_id() != before.victim;
-                let allowance = resources
-                    .disk_mi_b
-                    .saturating_mul(super::disk_capacity::MIB);
-                if !serde_json::from_value::<super::disk_capacity::Observation>(before.observation)
-                    .is_ok_and(|sample| {
-                        super::disk_capacity::admission_shortfall(
-                            node,
-                            &self.attempts,
-                            &sample,
-                            request.run_id(),
-                            allowance,
-                            reuse && !request.replacing(text(node, "id")),
-                            sample.retirement_model(node, &self.attempts, request.run_id()),
-                        ) == 0
-                    })
-                {
+                // Only the original fresh observation is known to exclude a
+                // partial unlink. A later report can mix freed bytes and new writes.
+                if !before.same_observation {
                     full.push(fleet.describe(request, node)?);
                     continue;
                 }
+                reuse = request.run_id() != before.victim;
             }
             let Some(headroom) = fleet.fit(request, node, &resources, model, reuse)? else {
                 full.push(fleet.describe(request, node)?);
@@ -791,6 +778,16 @@ impl Snapshot {
                 .then_with(|| b.headroom.total_cmp(&a.headroom))
         });
 
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut attempts_by_run: HashMap<&str, Vec<&Attempt>> = HashMap::new();
+        for attempt in &self.attempts {
+            attempts_by_run
+                .entry(&attempt.run_id)
+                .or_default()
+                .push(attempt);
+        }
         for candidate in candidates {
             let node = &candidate.node;
             let id = text(node, "id");
@@ -857,11 +854,10 @@ impl Snapshot {
                 else {
                     continue;
                 };
-                let attempts = || {
-                    self.attempts
-                        .iter()
-                        .filter(|attempt| attempt.run_id == *run)
+                let Some(related) = attempts_by_run.get(run.as_str()) else {
+                    continue;
                 };
+                let attempts = || related.iter().copied();
                 if attempts().any(|attempt| {
                     is_active_attempt(attempt)
                         || attempt.created_at >= sample.captured_at
@@ -1846,35 +1842,36 @@ mod tests {
                 small["resources"] = json!({ "diskMiB": 8192 });
                 let small = Request::new(&small, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(snapshot.select(db, &small, true)?.node["id"], primary);
+                let mut resuming = run.clone();
+                resuming["id"] = newer.into();
+                resuming["resources"] = json!({ "diskMiB": 24576 });
+                let resuming = Request::new(&resuming, &snapshot.access, &snapshot.checkpoint);
+                assert_eq!(snapshot.select(db, &resuming, true)?.node["id"], primary);
 
                 // Unlink may restore space before the controller durably acknowledges
-                // the deletion. Independent work still fits and large work falls back.
+                // deletion. After another writer uses some of that space, neither
+                // the old nor the new sample can show that the small request fits
+                // without the deletion.
                 let mut retirement = db.list("environment-retirements")?.remove(0);
                 retirement["error"] = "The node did not acknowledge retirement.".into();
                 db.put("environment-retirements", &retirement)?;
-                let mut baseline = db.list("native-capacity-reclaims")?.remove(0);
-                baseline["before"]["capturedAt"] = (stamp - 31_000).into();
-                db.put("native-capacity-reclaims", &baseline)?;
                 let mut refreshed = snapshot.nodes[0].clone();
                 let mut sample = super::super::disk_capacity::observation(&refreshed).unwrap();
-                sample.free_bytes = 40 * 1024 * MIB;
-                sample.used_bytes = 60 * 1024 * MIB;
+                sample.free_bytes = 18 * 1024 * MIB;
+                sample.used_bytes = 82 * 1024 * MIB;
                 sample.stamp = Some(serde_json::from_value(json!({
                     "bootId": "fixture", "bootMs": 20,
                 }))?);
                 super::super::disk_capacity::save_observation(db, &mut refreshed, &mut sample)?;
                 snapshot.nodes[0] = refreshed;
                 assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
-                assert_eq!(snapshot.select(db, &small, true)?.node["id"], primary);
-                let mut resuming = run.clone();
-                resuming["id"] = newer.into();
-                resuming["resources"] = json!({ "diskMiB": 24576 });
-                let resuming = Request::new(&resuming, &snapshot.access, &snapshot.checkpoint);
-                assert_eq!(snapshot.select(db, &resuming, true)?.node["id"], primary);
+                assert_eq!(snapshot.select(db, &small, true)?.node["id"], fallback);
                 // An unstamped report during controller renegotiation still
                 // cannot admit work that depends on the unacknowledged deletion.
                 let mut unstamped = snapshot.nodes[0].clone();
                 let mut sample = super::super::disk_capacity::observation(&unstamped).unwrap();
+                sample.free_bytes = 40 * 1024 * MIB;
+                sample.used_bytes = 60 * 1024 * MIB;
                 super::super::disk_capacity::save_observation(db, &mut unstamped, &mut sample)?;
                 snapshot.nodes[0] = unstamped;
                 assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);

@@ -49,7 +49,7 @@ pub(crate) enum ReclaimState {
 
 pub(crate) struct BeforeRetirement {
     pub victim: String,
-    pub observation: Value,
+    pub same_observation: bool,
 }
 
 fn pressure_reclaim_key(node: &str) -> String {
@@ -66,9 +66,15 @@ pub(crate) fn pressure_reclaim_state(
     let Some(reclaim) = db.get(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))? else {
         return Ok(ReclaimState::Available);
     };
-    let before = || BeforeRetirement {
-        victim: text(&reclaim, "victim").to_owned(),
-        observation: reclaim["before"].clone(),
+    let before = || {
+        let saved_stamp: Option<PoolStamp> =
+            serde_json::from_value(reclaim["before"]["stamp"].clone()).ok();
+        BeforeRetirement {
+            victim: text(&reclaim, "victim").to_owned(),
+            same_observation: stamp.is_some()
+                && saved_stamp.as_ref() == stamp
+                && reclaim["before"]["capturedAt"] == captured_at,
+        }
     };
     let waiting = || ReclaimState::Waiting(before());
     if let Some(at) = reclaim["releasedAt"].as_i64() {
