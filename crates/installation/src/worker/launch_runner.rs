@@ -288,6 +288,8 @@ impl Execution<'_> {
                     c.runtime_id = Some(Some(runtime_id));
                     c.fixed_destination_admission =
                         (placement["fixedDestination"] == true).then_some(true);
+                    c.automatic_backend_admission =
+                        (placement["automaticBackend"] == true).then_some(true);
                 },
                 move |db| {
                     publication.authorize_in(db)?;

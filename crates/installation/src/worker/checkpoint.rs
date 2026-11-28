@@ -92,6 +92,8 @@ pub struct RunCheckpoint {
     /// The first admission consumed an explicit target or movement reservation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fixed_destination_admission: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic_backend_admission: Option<bool>,
     /// Output was truncated for this attempt; completion may be missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_interrupted: Option<bool>,

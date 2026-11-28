@@ -278,6 +278,11 @@ impl Execution<'_> {
         if !automatic && !fresh_environment {
             return Ok(());
         }
+        let rebuild_workspace = fresh_environment
+            || self
+                .checkpoint
+                .read(|checkpoint| automatic && checkpoint.native_preparation_refused_at.is_some())
+                .await;
         let runner = crate::config::id();
         let mut admission = self.run.clone();
         admission["environmentAdmissionRevision"] = self.admission_revision.clone();
@@ -289,7 +294,7 @@ impl Execution<'_> {
             // Keep the selected backend, but never give recovery a node to contact.
             placement::release(self.s, &runner).await?;
             self.reservation = None;
-            if fresh_environment {
+            if rebuild_workspace {
                 let revision = self.admission_revision.clone();
                 let id = self.id.clone();
                 let generation = crate::config::id();
@@ -326,7 +331,7 @@ impl Execution<'_> {
         self.checkpoint
             .update_and_publish(
                 |checkpoint| {
-                    if fresh_environment {
+                    if rebuild_workspace {
                         checkpoint.prepared = None;
                         checkpoint.workspace_initialized = None;
                         checkpoint.generation = Some(generation);

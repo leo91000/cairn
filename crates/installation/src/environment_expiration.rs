@@ -128,7 +128,11 @@ pub(crate) fn confirm_pressure_release(
 
 pub(crate) fn reclaim_under_pressure(db: &Db<'_>, node: &str, victim: &str) -> Result<()> {
     let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
-    request_in(db, victim, &Expiration::new(Cause::Inactivity), false)?;
+    let expiration = Expiration {
+        preserve_pins: true,
+        ..Expiration::new(Cause::Inactivity)
+    };
+    request_in(db, victim, &expiration, false)?;
     db.put(
         PRESSURE_RECLAIMS,
         &json!({
@@ -166,6 +170,8 @@ pub(crate) struct Expiration {
     /// The conversation's own agent changed node: its turn continues there.
     #[serde(default)]
     pub continue_turn: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) preserve_pins: bool,
 }
 
 impl Expiration {
@@ -174,6 +180,7 @@ impl Expiration {
             cause,
             destination: None,
             continue_turn: false,
+            preserve_pins: false,
         }
     }
 }
@@ -703,7 +710,7 @@ fn detach_environment_in(
         && !replay_refused
         && (mission || run["chatExecution"].is_object());
     let node_change = expiration.cause == Cause::NodeChange;
-    let keep_pins = expiration.cause == Cause::NodeRevocation;
+    let keep_pins = expiration.preserve_pins || expiration.cause == Cause::NodeRevocation;
 
     let mut boundary = json!({
         "environmentState": "expired",
@@ -1328,7 +1335,7 @@ mod tests {
                 }
                 db.save_checkpoint_boundary(&run, &checkpoint)?;
                 let interrupt = request_in(db, &run, &Expiration {
-                    cause: Cause::NodeChange, destination: Some(id()), continue_turn: false,
+                    cause: Cause::NodeChange, destination: Some(id()), continue_turn: false, preserve_pins: false,
                 }, live)?;
                 assert!(!interrupt);
                 if live {

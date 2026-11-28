@@ -67,6 +67,8 @@ struct Placement<'a> {
     lease_expires_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fixed_destination: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automatic_backend: Option<bool>,
 }
 
 /// A run's placement constraints, resolved against its agent and checkpoint.
@@ -94,6 +96,12 @@ impl<'a> Request<'a> {
     /// A move to another node copies the disk beside any stale copy already there.
     fn replacing(&self, node: &str) -> bool {
         self.moving && self.checkpoint["nodeId"] != node
+    }
+
+    fn refused_at(&self, node: &Value) -> Option<i64> {
+        (self.checkpoint["nativePreparationRefusedNode"] == node["id"])
+            .then(|| self.checkpoint["nativePreparationRefusedAt"].as_i64())
+            .flatten()
     }
 
     /// These constraints hold even while the node is temporarily unavailable.
@@ -138,14 +146,16 @@ impl<'a> Request<'a> {
         if !self.allowed_destination(node, configured) {
             return false;
         }
-        let retrying_stale_refusal = self.checkpoint["nativePreparationRefusedNode"] == node["id"]
-            && self.checkpoint["nativePreparationRefusedAt"]
-                .as_i64()
-                .is_some_and(|at| {
-                    now().saturating_sub(at) < FRESH_HEARTBEAT_MS
-                        && super::disk_capacity::observation(node)
-                            .is_none_or(|sample| sample.captured_at <= at)
-                });
+        let retrying_stale_refusal = self.refused_at(node).is_some_and(|at| {
+            if node["diskGrowthProtocol"] == 1 {
+                super::disk_capacity::observation(node)
+                    .is_none_or(|sample| sample.captured_at <= at)
+            } else {
+                node["lastSeen"]
+                    .as_i64()
+                    .is_none_or(|observed| observed <= at)
+            }
+        });
         let local_unconfigured = node["local"] == true && !configured;
         let native = crate::native::policy::node_native(node);
         let same_version = local_unconfigured || node["runtimeId"] == super::component_runtime();
@@ -568,6 +578,7 @@ impl Snapshot {
     fn select(&self, db: &Db<'_>, request: &Request, configured: bool) -> Result<Candidate> {
         let fleet = self.fleet();
         let mut best: Option<Candidate> = None;
+        let mut refused = None;
         let mut full = Vec::new();
         for node in &self.nodes {
             if !request.eligible(node, configured)
@@ -599,11 +610,18 @@ impl Snapshot {
                 continue;
             };
             let candidate = self.candidate(request, node, resources, headroom);
+            if request.refused_at(node).is_some() {
+                // An authenticated refusal outranks a new estimate of fit.
+                // Keep this node retryable if no alternative can admit.
+                refused = Some(candidate);
+                continue;
+            }
             if best.as_ref().is_none_or(|best| candidate.beats(best)) {
                 best = Some(candidate);
             }
         }
-        best.ok_or_else(|| Error::unavailable(shortage(&full)))
+        best.or(refused)
+            .ok_or_else(|| Error::unavailable(shortage(&full)))
     }
 }
 
@@ -1147,6 +1165,7 @@ fn claim_reservation(
         runtime_id: &held.runtime_id.clone().into(),
         lease_expires_at: None,
         fixed_destination: Some(true),
+        automatic_backend: None,
     };
     Ok(serde_json::to_value(placement)?)
 }
@@ -1212,7 +1231,8 @@ fn admit(
     };
     db.save_attempt(&record)?;
     db.put("node-volumes", &volume)?;
-    if policy(&run["snapshot"]["agent"])["backend"] == "auto" {
+    let automatic = policy(&run["snapshot"]["agent"])["backend"] == "auto";
+    if automatic {
         let mut snapshot = run["snapshot"].clone();
         let backend = if crate::native::policy::node_native(&best.node) {
             "native"
@@ -1243,6 +1263,7 @@ fn admit(
         runtime_id: &runtime_id.into(),
         lease_expires_at: Some(lease_expires_at),
         fixed_destination: run["targetNodeId"].is_string().then_some(true),
+        automatic_backend: automatic.then_some(true),
     };
     Ok(serde_json::to_value(placement)?)
 }
@@ -1389,6 +1410,7 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     record.released = true;
     record.released_at = Some(now());
     db.save_attempt(&record)?;
+    restore_rejected_automatic_backend(db, &record)?;
     let volume_id = format!("{}:{}", record.run_id, record.node_id);
     let Some(mut volume) = db.get("node-volumes", &volume_id)? else {
         return Ok(());
@@ -1410,6 +1432,43 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
         db.put("node-volumes", &volume)?;
     }
     Ok(())
+}
+
+fn restore_rejected_automatic_backend(db: &Db<'_>, attempt: &Attempt) -> Result<()> {
+    if attempt.role != AttemptRole::Execution || !attempt.disk_materialized {
+        return Ok(());
+    }
+    let mut checkpoint = super::db_checkpoint(db, &attempt.run_id)?;
+    if checkpoint["automaticBackendAdmission"] != true || checkpoint["runnerId"] != attempt.id {
+        return Ok(());
+    }
+    let Some(run) = db.run(&attempt.run_id)? else {
+        return Ok(());
+    };
+    if run["nodeId"] != attempt.node_id || policy(&run["snapshot"]["agent"])["backend"] != "native"
+    {
+        return Ok(());
+    }
+    allow_retry_placement(&mut checkpoint, &run, std::slice::from_ref(attempt));
+    if checkpoint["nativePreparationRefusedNode"] != attempt.node_id {
+        return Ok(());
+    }
+    let mut snapshot = run["snapshot"].clone();
+    snapshot["agent"]["access"]["backend"] = "auto".into();
+    db.change_run(
+        &attempt.run_id,
+        crate::runs::RunChanges {
+            snapshot: Some(serde_json::from_value(snapshot)?),
+            placement: Some(Box::new(super::run_placement::PlacementChanges {
+                node_id: Some(None),
+                resources: Some(None),
+                execution_backend: Some(None),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    )
+    .map(|_| ())
 }
 
 /// Once a controller may have created a disk, keep its allocation until explicit disk deletion.
@@ -1607,6 +1666,72 @@ use crate::run_fixture::DbRunFixture;
 mod tests {
     use super::*;
     use crate::node_fixture::DbNodeFixture;
+
+    #[tokio::test]
+    async fn released_auto_startup_refusal_prefers_an_authorized_vm_on_the_next_queued_attempt() {
+        use crate::config::id;
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store.transaction(|db| {
+            let native = id();
+            let vm = id();
+            let run_id = id();
+            let attempt_id = id();
+            let refused_at = now() - 31_000;
+            let node = |id: &str, backend: &str| json!({
+                "id": id, "name": id, "accepting": true, "lastSeen": now(),
+                "executionReady": true, "runtimeId": super::super::component_runtime(),
+                "capabilities": {"backend": backend, "kvm": true, "diskMiB": 65536},
+                "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 65536},
+                "slots": 2,
+            });
+            let primary = node(&native, "native");
+            let fallback = node(&vm, "firecracker");
+            db.put_node_fixture(&primary)?;
+            db.put_node_fixture(&fallback)?;
+            db.add_run_fixture(&json!({
+                "id": run_id, "taskId": id(), "createdAt": now(), "status": "queued",
+                "snapshot": {"agent": {"access": {"backend": "auto", "nodes": [&native, &vm]}}},
+            }), None)?;
+            let run = db.run(&run_id)?.unwrap();
+            let access = json!({"backend":"auto","nodes":[&native,&vm]});
+            let request = Request::new(&run, &access, &Value::Null);
+            let bound = admit(db, &request, &Candidate {
+                preferred: false, priority: 0, headroom: 1.0, node: primary.clone(),
+                resources: request.resources_for(&primary, false).unwrap(),
+            }, &[], &attempt_id)?;
+            assert_eq!(bound["automaticBackend"], true);
+            assert_eq!(db.run(&run_id)?.unwrap()["snapshot"]["agent"]["access"]["backend"], "native");
+            let mut attempt = db.attempt(&attempt_id)?.unwrap();
+            attempt.disk_materialized = true;
+            db.save_attempt(&attempt)?;
+            db.update_run_placement(&run_id, super::super::run_placement::PlacementChanges {
+                node_id: Some(Some(native.clone())), ..Default::default()
+            })?;
+            db.save_checkpoint_boundary(&run_id, &json!({
+                "nodeId": native, "runnerId": attempt_id, "startRejected": true,
+                "nativePreparationRefusedAt": refused_at, "automaticBackendAdmission": bound["automaticBackend"],
+            }))?;
+            release_in(db, &attempt_id)?;
+            let run = db.run(&run_id)?.unwrap();
+            assert_eq!(run["snapshot"]["agent"]["access"]["backend"], "auto");
+            let attempts = db.attempts()?;
+            let mut checkpoint = super::super::db_checkpoint(db, &run_id)?;
+            allow_retry_placement(&mut checkpoint, &run, &attempts);
+            let mut snapshot = Snapshot {
+                access, priorities: vec![json!(native), json!(vm)], checkpoint,
+                nodes: vec![primary, fallback], attempts, volumes: Vec::new(), retiring: Vec::new(),
+            };
+            let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+            let selected = snapshot.select(db, &request, true)?;
+            assert_eq!(selected.node["id"], vm);
+            snapshot.nodes[1]["accepting"] = false.into();
+            assert_eq!(snapshot.select(db, &request, true)?.node["id"], native);
+            admit(db, &request, &selected, &snapshot.attempts, &id())?;
+            assert_eq!(db.run(&run_id)?.unwrap()["snapshot"]["agent"]["access"]["backend"], "firecracker");
+            Ok(())
+        }).await.unwrap();
+    }
 
     #[test]
     fn a_released_initial_native_preparation_refusal_does_not_pin_automatic_admission() {
@@ -1882,7 +2007,15 @@ mod tests {
                         .is_none()
                 );
 
+                db.update_run_placement(
+                    &oldest,
+                    super::super::run_placement::PlacementChanges {
+                        pinned_node_id: Some(Some(primary.clone())),
+                        ..Default::default()
+                    },
+                )?;
                 crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest)?;
+                assert_eq!(db.run(&oldest)?.unwrap()["pinnedNodeId"], primary);
                 assert_eq!(
                     crate::environment_expiration::retiring_nodes(db, &oldest)?,
                     std::slice::from_ref(&primary)

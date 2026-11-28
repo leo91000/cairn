@@ -380,6 +380,7 @@ async fn requested(
         cause: EnvironmentExpirationCause::NodeChange,
         destination: Some(node.clone()),
         continue_turn,
+        preserve_pins: false,
     };
     let (owner, chosen) = (run_id.clone(), node.clone());
     let check = authorize.clone();
