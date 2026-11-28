@@ -107,6 +107,8 @@ quota-charged blocks do not reduce physical promises because rewriting shared
 extents can allocate additional blocks without increasing the quota charge.
 Same-node resumes can reuse recently measured exclusive extents of the retained
 generation.
+Legacy journals stored on the controller filesystem are accounted separately
+until they have been copied into the work pool.
 Background template and spare preparation waits for active grants to finish on
 negotiated pools. A startup copy already covered by an active grant consumes
 that grant once. Unrelated staging still reduces physical headroom.

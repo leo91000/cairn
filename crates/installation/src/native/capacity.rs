@@ -259,11 +259,12 @@ impl Capacity {
             .map(|attempt| attempt.bytes)
             .fold(0u64, u64::saturating_add);
         tokio::task::spawn_blocking(move || {
+            let active_only = super::disk::active_allowances_only(&state);
             let active = attempts
                 .values()
                 .map(|attempt| attempt.run.clone())
                 .collect();
-            let retained = retained_credits(&state, &active)?;
+            let retained = retained_credits(&state, &active, active_only)?;
             let retained_inventory_busy = retained.is_none();
             let (retained_bytes, mut targets) = retained.unwrap_or_default();
             let mut owned_bytes = HashMap::new();
@@ -276,13 +277,17 @@ impl Capacity {
                     super::quota::usage(&super::workspace::workload(&state, &attempt.run)?)
                         .unwrap_or(0)
                         .min(attempt.bytes)
-                } else {
+                } else if !active_only {
                     let local =
                         crate::storage::LazyDisk::cached_backing_bytes(&directory.join("lazy"))
                             .unwrap_or(0);
                     local.min(attempt.workspace_bytes).saturating_add(
                         super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0),
                     )
+                } else {
+                    // Legacy journals are stored on the controller filesystem.
+                    // Reopening them can require a new copy in the work pool.
+                    0
                 };
                 owned_bytes.insert(id.clone(), owned);
                 if attempt.requested {
@@ -294,7 +299,6 @@ impl Capacity {
             }
             let pool = super::workspace::data_root(&state);
             let filesystem = if pool.exists() { &pool } else { &state };
-            let active_only = super::disk::active_allowances_only(&state);
             let reflink_pool = active_only
                 && std::fs::File::open(filesystem)
                     .ok()
@@ -377,7 +381,11 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
 
 type RetainedFootprints = (HashMap<String, u64>, Targets);
 
-fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<Option<RetainedFootprints>> {
+fn retained_credits(
+    state: &Path,
+    active: &HashSet<String>,
+    active_only: bool,
+) -> Result<Option<RetainedFootprints>> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let mut credits = HashMap::new();
     let mut reclaimable = HashMap::new();
@@ -421,6 +429,9 @@ fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<Option<Ret
         };
         let environment = crate::storage::environment::directory(state, &run)?;
         let direct = environment.join("directory.json").exists();
+        if active_only && !direct {
+            continue;
+        }
         let directory = if direct {
             environment
         } else {
@@ -534,6 +545,14 @@ mod tests {
         assert!(busy_sample.retained_inventory_busy);
         assert_eq!(busy_sample.protocol, 1);
         drop(storage);
+        super::super::disk::use_active_allowances(state.path())
+            .await
+            .unwrap();
+        let negotiated = Capacity::default()
+            .report(state.path(), u64::MAX, || Ok(4 * MIB))
+            .await
+            .unwrap();
+        assert!(!negotiated.retained_bytes.contains_key(&run));
         drop(disk);
         let original = directory.with_file_name("previous");
         std::fs::rename(&directory, &original).unwrap();
@@ -543,11 +562,10 @@ mod tests {
             directory.join("capacity.json"),
         )
         .unwrap();
-        let sample = Capacity::default()
-            .report(state.path(), u64::MAX, || Ok(MIB))
-            .await
+        let (legacy_credits, _) = retained_credits(state.path(), &HashSet::new(), false)
+            .unwrap()
             .unwrap();
-        assert!(!sample.retained_bytes.contains_key(&run));
+        assert!(!legacy_credits.contains_key(&run));
     }
 
     #[tokio::test]
