@@ -461,8 +461,9 @@ pub(super) fn continue_run(
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_state == Some(EnvironmentState::Expired)
         || run["environmentState"] == "expired";
-    let retired_shared_checkout =
-        !expired && run["retiredSharedCheckout"] == true && run["sessionId"].is_null();
+    let retired_shared_checkout = !expired
+        && run["retiredSharedCheckout"] == true
+        && (checkpoint.prepared().is_none() || run["sessionId"].is_null());
     let fresh_environment_without_session =
         run["environmentExpiredAt"].is_number() && !run["sessionId"].is_string();
     // A turn that handed the conversation over failed before its session existed: the
@@ -486,7 +487,10 @@ pub(super) fn continue_run(
         || chat.session_restart_requested
         || checkpoint.fresh_session == Some(true);
     if provider != Provider::of_run(run)? || restart_requested {
-        if !expired && (run["sessionId"].is_string() || new_input_without_antigravity_session) {
+        if !expired
+            && !retired_shared_checkout
+            && (run["sessionId"].is_string() || new_input_without_antigravity_session)
+        {
             checkpoint.workspace_initialized = Some(true);
         }
         // The next provider cannot resolve requests from the session being replaced.

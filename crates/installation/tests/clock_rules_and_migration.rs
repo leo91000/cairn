@@ -1295,6 +1295,7 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
                 "completed": true,
                 "runnerId": "legacy-controller-attempt",
                 "remainingMs": 10_000,
+                "prepared": { "workspaces": [{ "kind": "direct", "path": "/shared-waiting-project" }] },
             })
             .to_string(),
         ],
@@ -1788,6 +1789,20 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         ],
     )
     .unwrap();
+
+    let direct_success_run = id();
+    conn.execute(
+        "INSERT INTO runs(id,task_id,status,trigger,created_at,started_at,finished_at,session_id,snapshot,boundary,
+          recovery_pending,resume_available,resume_count,summary)
+         SELECT ?1,task_id,'succeeded',trigger,created_at,started_at,finished_at,
+            'completed-shared-session',snapshot,boundary,0,0,0,'Completed in shared checkout'
+         FROM runs WHERE id=?2",
+        params![direct_success_run, direct_resume_run],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO run_checkpoints(run_id,state) SELECT ?1,state FROM run_checkpoints WHERE run_id=?2",
+        params![direct_success_run, direct_resume_run],
+    ).unwrap();
 
     let interrupted_run = id();
     conn.execute(
@@ -2844,6 +2859,8 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
     );
     assert_ne!(resumed["chatExecution"]["messageId"], "legacy-turn");
     assert!(text(&resumed["chatExecution"], "text").contains("Wait for deploy"));
+    assert_eq!(resumed["retiredSharedCheckout"], true);
+    assert!(resumed["sessionId"].is_null());
     let checkpoint = service
         .store
         .checkpoint_boundary(&waiting_run_id)
@@ -3162,4 +3179,25 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         }),
         "{events:?}"
     );
+
+    let completed = service.store.run(&direct_success_run).await.unwrap();
+    assert_eq!(completed["retiredSharedCheckout"], true);
+    assert_eq!(completed["sessionId"], "completed-shared-session");
+    let completed_chat = text(&completed, "taskId");
+    let message = id();
+    service
+        .chat_send(
+            completed_chat,
+            json!({ "id": message, "text": "Follow up on the completed work.", "mode": "queue" }),
+        )
+        .await
+        .unwrap();
+    service
+        .chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    let followup = service.store.run(&direct_success_run).await.unwrap();
+    assert_eq!(followup["chatExecution"]["messageId"], message);
+    assert_eq!(followup["retiredSharedCheckout"], true);
+    assert!(followup["sessionId"].is_null());
 }
