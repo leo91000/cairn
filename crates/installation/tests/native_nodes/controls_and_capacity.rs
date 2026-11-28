@@ -1350,7 +1350,7 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
             }
         });
         if boot_ms >= 3 {
-            body["diskGrowth"]["stamp"] = json!({"bootId": boot, "bootMs": boot_ms});
+            body["nativeDiskCapacity"] = json!({ "stamp": {"bootId": boot, "bootMs": boot_ms} });
         }
         let request = Request::builder()
             .method("POST")

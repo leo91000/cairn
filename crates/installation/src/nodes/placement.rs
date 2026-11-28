@@ -22,6 +22,8 @@ const RESERVATION_LEASE_MS: i64 = 60_000;
 const FRESH_HEARTBEAT_MS: i64 = 30_000;
 /// Disk kept aside for a new on-demand journal or a pending attempt.
 const JOURNAL_MIB: u64 = 128;
+/// The seed must be remeasured on a new worker attempt before using a pressure eviction.
+const PRESSURE_PREPARATION: &str = "nativePressurePreparation";
 
 pub(crate) use super::attempts::{Attempt, AttemptRole};
 
@@ -107,6 +109,12 @@ impl<'a> Request<'a> {
     /// A move to another node copies the disk beside any stale copy already there.
     fn replacing(&self, node: &str) -> bool {
         self.moving && self.checkpoint["nodeId"] != node
+    }
+
+    fn needs_remeasured_preparation(&self) -> bool {
+        self.run[PRESSURE_PREPARATION].is_object()
+            && self.run[PRESSURE_PREPARATION]["revision"]
+                == self.run["environmentAdmissionRevision"]
     }
 
     fn fixed_destination(&self, node: &str) -> bool {
@@ -348,16 +356,29 @@ impl Candidate {
 
 /// Select within current grants and preserve the location of an existing environment.
 pub async fn reserve(s: &Service, run: &Value, attempt: &str) -> Result<Value> {
-    reserve_authorized(s, run, attempt, super::moves::Authorization::default()).await
+    reserve_with_preparation(s, run, attempt, PreparationSource::ProtocolBound)
+        .await?
+        .ok_or_else(|| Error::internal("Expected an eligible execution controller."))
 }
 
-pub(crate) async fn reserve_authorized(
+/// Use the usual reservation path unless a preferred native destination
+/// needs the authorized manager workspace before it can be chosen safely.
+pub(crate) async fn reserve_before_preparation(
     s: &Service,
     run: &Value,
     attempt: &str,
-    authorize: super::moves::Authorization,
-) -> Result<Value> {
-    reserve_with_preparation(s, run, attempt, authorize, None).await
+) -> Result<Option<Value>> {
+    reserve_with_preparation(s, run, attempt, PreparationSource::Deferred).await
+}
+
+enum PreparationSource<'a> {
+    ProtocolBound,
+    Deferred,
+    Ready {
+        directory: &'a std::path::Path,
+        project: &'a std::path::Path,
+        authorization: &'a crate::plugins::run_credentials::Authorization,
+    },
 }
 
 pub(crate) async fn reserve_prepared(
@@ -365,24 +386,33 @@ pub(crate) async fn reserve_prepared(
     run: &Value,
     attempt: &str,
     source: &std::path::Path,
+    project: &std::path::Path,
     authorization: &crate::plugins::run_credentials::Authorization,
 ) -> Result<Value> {
-    let local = authorization.clone();
     reserve_with_preparation(
         s,
         run,
         attempt,
-        super::moves::Authorization::new(move |db| local.authorize_in(db), None),
-        Some((source, authorization)),
+        PreparationSource::Ready {
+            directory: source,
+            project,
+            authorization,
+        },
     )
-    .await
+    .await?
+    .ok_or_else(|| Error::internal("Expected an eligible execution controller."))
 }
 
-async fn inspect_preparation(source: &std::path::Path, run: &Value) -> Result<PreparationProof> {
+async fn inspect_preparation(
+    source: &std::path::Path,
+    project: &std::path::Path,
+    run: &Value,
+) -> Result<PreparationProof> {
     let source = source.to_owned();
+    let project = project.to_owned();
     let run = run.clone();
     tokio::task::spawn_blocking(move || {
-        match super::workspace::prepared_seed_bound(&source, &run) {
+        match super::workspace::prepared_seed_bound(&source, &project, &run) {
             Ok(bound) => PreparationProof::Measured(bound),
             Err(error) => {
                 tracing::debug!(
@@ -401,28 +431,35 @@ async fn reserve_with_preparation(
     s: &Service,
     run: &Value,
     attempt: &str,
-    authorize: super::moves::Authorization,
-    prepared: Option<(
-        &std::path::Path,
-        &crate::plugins::run_credentials::Authorization,
-    )>,
-) -> Result<Value> {
+    source: PreparationSource<'_>,
+) -> Result<Option<Value>> {
     // Placement falls back to the last recorded local runner state.
     let _ = super::refresh_local(s).await;
-    authorize.recheck(s).await?;
-    if let Some((_, authorization)) = prepared {
-        authorization.recheck().await?;
-    }
-    let source = prepared.map(|(source, _)| source);
+    let (prepared_paths, prepared_auth, mut proof) = match source {
+        PreparationSource::ProtocolBound => (None, None, PreparationProof::ProtocolBound),
+        PreparationSource::Deferred => (None, None, PreparationProof::PrepareLocally),
+        PreparationSource::Ready {
+            directory,
+            project,
+            authorization,
+        } => {
+            authorization.recheck().await?;
+            (
+                Some((directory, project)),
+                Some(authorization),
+                PreparationProof::InspectSource,
+            )
+        }
+    };
+    let authorize = prepared_auth
+        .cloned()
+        .map_or_else(super::moves::Authorization::default, |local| {
+            super::moves::Authorization::new(move |db| local.authorize_in(db), None)
+        });
     let run = run.clone();
     let attempt = attempt.to_owned();
     let configured = !s.config.runner_url.is_empty();
     let mut excluded = HashSet::new();
-    let mut proof = if source.is_some() {
-        PreparationProof::InspectSource
-    } else {
-        PreparationProof::ProtocolBound
-    };
     loop {
         let request = run.clone();
         let attempt_id = attempt.clone();
@@ -436,7 +473,7 @@ async fn reserve_with_preparation(
                 if let Some(pressure) = pressure {
                     return Ok(Reservation::Pressure(pressure));
                 }
-                match reserve_in(db, &request, &attempt_id, configured) {
+                match reserve_in(db, &request, &attempt_id, configured, proof) {
                     Ok(placement) => Ok(Reservation::Ready(Ok(placement))),
                     Err(error) if is_no_capacity(&error) => Ok(Reservation::Ready(Err(error))),
                     Err(error) => Err(error),
@@ -444,12 +481,12 @@ async fn reserve_with_preparation(
             })
             .await?;
         let pressure = match outcome {
-            Reservation::Ready(result) => return result,
+            Reservation::Ready(result) => return result.map(Some),
             Reservation::Pressure(Pressure::InspectPreparation) => {
-                proof = match source {
-                    Some(source) => inspect_preparation(source, &run).await?,
-                    None => PreparationProof::Unavailable,
+                let Some((directory, project)) = prepared_paths else {
+                    return Ok(None);
                 };
+                proof = inspect_preparation(directory, project, &run).await?;
                 continue;
             }
             Reservation::Pressure(pressure) => pressure,
@@ -464,11 +501,11 @@ async fn reserve_with_preparation(
         };
         // The worker still owns this prepared manager seed. Re-read its
         // bounds just before the transaction that can expire another run.
-        if let (PreparationProof::Measured(_), Some(source)) = (proof, source) {
-            proof = inspect_preparation(source, &run).await?;
+        if let (PreparationProof::Measured(_), Some((directory, project))) = (proof, prepared_paths)
+        {
+            proof = inspect_preparation(directory, project, &run).await?;
         }
-        authorize.recheck(s).await?;
-        if let Some((_, authorization)) = prepared {
+        if let Some(authorization) = prepared_auth {
             authorization.recheck().await?;
         }
         let active = s.worker.active.lock().await;
@@ -508,6 +545,14 @@ async fn reserve_with_preparation(
                     &selected.1,
                     text(&current, "id"),
                 )?;
+                if matches!(proof, PreparationProof::Measured(_)) {
+                    db.update_run_boundary(
+                        text(&current, "id"),
+                        &json!({ (PRESSURE_PREPARATION): {
+                            "revision": current["environmentAdmissionRevision"],
+                        } }),
+                    )?;
+                }
                 Ok(true)
             })
             .await?;
@@ -734,6 +779,9 @@ impl Snapshot {
 
     /// The best node for `request`, or why none can take it now.
     fn select(&self, db: &Db<'_>, request: &Request, configured: bool) -> Result<Candidate> {
+        use super::disk_capacity::{observation, pressure_sample};
+        use crate::environment_expiration::{ReclaimState, pressure_reclaim_state};
+
         let fleet = self.fleet();
         let mut best: Option<Candidate> = None;
         let mut refused = None;
@@ -744,17 +792,38 @@ impl Snapshot {
             {
                 continue;
             }
-            let (model, pressure) =
-                pressure_release_state(db, node, &self.attempts, request.run_id())?;
+            let sample = observation(node);
+            let pressure = sample
+                .as_ref()
+                .map(|sample| pressure_sample(db, node, sample))
+                .transpose()?
+                .flatten();
+            let current = pressure.as_ref().zip(sample.as_ref());
+            let model = current.map_or(DiskModel::Legacy, |(pressure, sample)| {
+                pressure.admission_model(node, &self.attempts, sample, request.run_id())
+            });
             let Some(resources) = request.resources_for(node, model.negotiated()) else {
                 continue;
             };
             let mut reuse = true;
-            if let Some(
-                crate::environment_expiration::ReclaimState::Waiting(before)
-                | crate::environment_expiration::ReclaimState::Failed(before),
-            ) = pressure
+            let release = sample
+                .as_ref()
+                .map(|sample| {
+                    pressure_reclaim_state(
+                        db,
+                        text(node, "id"),
+                        pressure.as_ref().map(|pressure| &pressure.stamp),
+                        sample.captured_at,
+                    )
+                })
+                .transpose()?;
+            if let Some(ReclaimState::Waiting(before)) = &release
+                && before.requesting_run == request.run_id()
             {
+                full.push(fleet.describe(request, node)?);
+                continue;
+            }
+            if let Some(ReclaimState::Waiting(before) | ReclaimState::Failed(before)) = release {
                 // Only the original fresh observation is known to exclude a
                 // partial unlink. A later report can mix freed bytes and new writes.
                 if !before.same_observation {
@@ -767,6 +836,32 @@ impl Snapshot {
                 full.push(fleet.describe(request, node)?);
                 continue;
             };
+            if let (PreparationProof::Measured(preparation), Some((pressure, sample))) =
+                (request.preparation, current)
+            {
+                let allowance = resources
+                    .disk_mi_b
+                    .saturating_mul(super::disk_capacity::MIB);
+                let peak_fits = self
+                    .preparation_capacity(request, node, pressure, allowance, preparation)
+                    .is_some_and(|staging| {
+                        staging.fits
+                            && staging.shortfall() == 0
+                            && super::disk_capacity::admission_shortfall(
+                                node,
+                                &self.attempts,
+                                sample,
+                                request.run_id(),
+                                allowance,
+                                reuse && !request.replacing(text(node, "id")),
+                                staging.charge(model),
+                            ) == 0
+                    });
+                if !peak_fits {
+                    full.push(fleet.describe(request, node)?);
+                    continue;
+                }
+            }
             let candidate = self.candidate(request, node, resources, headroom);
             if request.refused_at(node).is_some() {
                 // An authenticated refusal outranks a new estimate of fit.
@@ -847,7 +942,13 @@ fn persisted_placement_request<'a>(
     })
 }
 
-fn reserve_in(db: &Db<'_>, run: &Value, attempt: &str, configured: bool) -> Result<Value> {
+fn reserve_in(
+    db: &Db<'_>,
+    run: &Value,
+    attempt: &str,
+    configured: bool,
+    proof: PreparationProof,
+) -> Result<Value> {
     if crate::environment_expiration::admission_blocked(db, text(run, "id"))? {
         return Err(Error::unavailable(
             "Waiting for the previous environment to stop and release its local files.",
@@ -879,7 +980,8 @@ fn reserve_in(db: &Db<'_>, run: &Value, attempt: &str, configured: bool) -> Resu
     let automatic = without_stale_target(db, run)?;
     let run = automatic.as_ref().unwrap_or(run);
     let snapshot = Snapshot::load(db, run, configured)?;
-    let request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
+    let mut request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
+    request.preparation = proof;
     if !request.moving
         && let Some(reservation) = run["moveReservation"].as_str()
     {
@@ -901,31 +1003,20 @@ enum Reservation {
     Pressure(Pressure),
 }
 
-fn pressure_release_state(
-    db: &Db<'_>,
-    node: &Value,
-    attempts: &[Attempt],
-    run: &str,
-) -> Result<(
-    DiskModel,
-    Option<crate::environment_expiration::ReclaimState>,
-)> {
-    let Some(sample) = super::disk_capacity::observation(node) else {
-        return Ok((DiskModel::Legacy, None));
-    };
-    let pressure = super::disk_capacity::pressure_sample(db, node, &sample)?;
-    crate::environment_expiration::pressure_reclaim_state(
-        db,
-        text(node, "id"),
-        pressure.as_ref().map(|sample| &sample.stamp),
-        sample.captured_at,
-    )
-    .map(|state| {
-        let model = pressure.map_or(DiskModel::Legacy, |pressure| {
-            pressure.admission_model(node, attempts, &sample, run)
-        });
-        (model, Some(state))
-    })
+struct PreparationCapacity {
+    storage: super::disk_capacity::StagingCapacity,
+    bytes: u64,
+    fits: bool,
+}
+
+impl PreparationCapacity {
+    fn shortfall(&self) -> u64 {
+        self.bytes.saturating_sub(self.storage.headroom_bytes)
+    }
+
+    fn charge(&self, model: DiskModel) -> DiskModel {
+        model.with_initial_staging(self.bytes, self.storage.shares_pool)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -956,6 +1047,64 @@ impl Pressure {
 }
 
 impl Snapshot {
+    fn preparation_capacity(
+        &self,
+        request: &Request,
+        node: &Value,
+        pressure: &super::disk_capacity::PressureSample,
+        allowance: u64,
+        preparation: super::workspace::InitialPreparationBound,
+    ) -> Option<PreparationCapacity> {
+        let capacity = pressure.staging?;
+        let id = text(node, "id");
+        let environment_since = request.run["environmentExpiredAt"].as_i64().unwrap_or(0);
+        let own = || {
+            self.attempts.iter().filter(|attempt| {
+                attempt.run_id == request.run_id() && attempt.created_at >= environment_since
+            })
+        };
+        let existing_usage = if own()
+            .any(|attempt| attempt.node_id == id && attempt.disk_materialized)
+        {
+            pressure
+                .retained_quota
+                .get(request.run_id())
+                .filter(|usage| {
+                    super::disk_capacity::matches_retained_generation(own(), id, &usage.attempt_id)
+                })
+                .map(|usage| (usage.bytes, usage.inodes, usage.initialized))
+        } else {
+            Some((0, 0, false))
+        };
+        let (retained_bytes, retained_inodes, initialized) = existing_usage?;
+        let work = preparation.workload(initialized);
+        let extra_per_entry = super::files::entry_allocation(capacity.allocation_unit)
+            .saturating_sub(super::files::ENTRY_ALLOCATION);
+        let bytes = preparation
+            .staging_bytes
+            .saturating_add(preparation.staging_inodes.saturating_mul(extra_per_entry));
+        let inodes_fit = if capacity.shares_pool {
+            capacity.free_inodes >= preparation.staging_inodes.saturating_add(work.inodes)
+        } else {
+            capacity.free_inodes >= preparation.staging_inodes
+                && capacity.work_pool_free_inodes >= work.inodes
+                && capacity.headroom_bytes >= bytes
+        };
+        let per_entry = super::files::entry_allocation(capacity.work_quota.allocation_unit);
+        let new_bytes = work
+            .payload_bytes
+            .saturating_add(work.inodes.saturating_mul(per_entry))
+            .saturating_add(crate::native::disk::MIB);
+        let quota_fits = retained_bytes.saturating_add(new_bytes) <= allowance
+            && retained_inodes.saturating_add(work.inodes)
+                <= capacity.work_quota.inode_limit(allowance);
+        Some(PreparationCapacity {
+            storage: capacity,
+            bytes,
+            fits: inodes_fit && quota_fits,
+        })
+    }
+
     fn pressure(
         &self,
         db: &Db<'_>,
@@ -972,8 +1121,17 @@ impl Snapshot {
         let can_expire = db.conversation_retention()?.inactivity_days != 0
             && !matches!(request.preparation, PreparationProof::Unavailable);
         let inspect_source = matches!(request.preparation, PreparationProof::InspectSource);
+        let measured_source = matches!(request.preparation, PreparationProof::Measured(_));
         let preferred = if ready.is_some() {
-            let Some(node) = self.preferred_destination(request, configured) else {
+            let Some(node) = self.preferred_destination(request, configured).or_else(|| {
+                ready
+                    .filter(|chosen| {
+                        inspect_source
+                            && (request.run["pinnedNodeId"] == chosen.node["id"]
+                                || request.fixed_destination(text(&chosen.node, "id")))
+                    })
+                    .map(|chosen| &chosen.node)
+            }) else {
                 return Ok(None);
             };
             Some(text(node, "id"))
@@ -1003,7 +1161,13 @@ impl Snapshot {
                 resources,
                 slots as f64 / super::slots(node) as f64,
             );
-            if ready.is_some_and(|best| candidate.preference() <= best.preference()) {
+            if ready.is_some_and(|best| {
+                candidate.preference() < best.preference()
+                    || candidate.preference() == best.preference()
+                        && !(can_expire
+                            && inspect_source
+                            && candidate.node["id"] == best.node["id"])
+            }) {
                 continue;
             }
             candidates.push(candidate);
@@ -1044,61 +1208,8 @@ impl Snapshot {
                 .resources
                 .disk_mi_b
                 .saturating_mul(super::disk_capacity::MIB);
-            let environment_since = request.run["environmentExpiredAt"].as_i64().unwrap_or(0);
-            let own = || {
-                self.attempts.iter().filter(|attempt| {
-                    attempt.run_id == request.run_id() && attempt.created_at >= environment_since
-                })
-            };
-            let existing_usage =
-                if own().any(|attempt| attempt.node_id == id && attempt.disk_materialized) {
-                    pressure
-                        .retained_quota
-                        .get(request.run_id())
-                        .filter(|usage| {
-                            super::disk_capacity::matches_retained_generation(
-                                own(),
-                                id,
-                                &usage.attempt_id,
-                            )
-                        })
-                        .map(|usage| (usage.bytes, usage.inodes))
-                } else {
-                    Some((0, 0))
-                };
-            let staging_bytes = pressure
-                .staging
-                .map_or(preparation.staging_bytes, |capacity| {
-                    let extra_per_entry = super::files::entry_allocation(capacity.allocation_unit)
-                        .saturating_sub(super::files::ENTRY_ALLOCATION);
-                    preparation
-                        .staging_bytes
-                        .saturating_add(preparation.staging_inodes.saturating_mul(extra_per_entry))
-                });
-            let staging = pressure.staging.filter(|capacity| {
-                if existing_usage.is_none_or(|(bytes, inodes)| {
-                    let per_entry =
-                        super::files::entry_allocation(capacity.work_quota.allocation_unit);
-                    let new_bytes = preparation
-                        .payload_bytes
-                        .saturating_add(preparation.work_inodes.saturating_mul(per_entry))
-                        .saturating_add(crate::native::disk::MIB);
-                    bytes.saturating_add(new_bytes) > allowance
-                        || inodes.saturating_add(preparation.work_inodes)
-                            > capacity.work_quota.inode_limit(allowance)
-                }) {
-                    return false;
-                }
-                if capacity.shares_pool {
-                    return capacity.free_inodes
-                        >= preparation
-                            .staging_inodes
-                            .saturating_add(preparation.work_inodes);
-                }
-                capacity.free_inodes >= preparation.staging_inodes
-                    && capacity.work_pool_free_inodes >= preparation.work_inodes
-                    && capacity.headroom_bytes >= staging_bytes
-            });
+            let staging =
+                self.preparation_capacity(request, node, &pressure, allowance, preparation);
             let model = pressure.admission_model(node, &self.attempts, &sample, request.run_id());
             let shortfall = |model| {
                 super::disk_capacity::admission_shortfall(
@@ -1115,7 +1226,7 @@ impl Snapshot {
             match pressure_reclaim_state(db, id, Some(&pressure.stamp), sample.captured_at)? {
                 ReclaimState::Waiting(before) => {
                     let wait = || Pressure::Waiting(text(node, "name").to_owned());
-                    if staging.is_some() && before.requesting_run == request.run_id() {
+                    if before.requesting_run == request.run_id() {
                         return Ok(Some(wait()));
                     }
                     if ready.is_none() {
@@ -1124,11 +1235,11 @@ impl Snapshot {
                     continue;
                 }
                 ReclaimState::Failed(_) => continue,
-                ReclaimState::Available if needed == 0 => continue,
                 ReclaimState::Available => {}
             }
+            let staging_fits = staging.as_ref().is_some_and(|staging| staging.fits);
             if pressure.waiting_for_retained_inventory()
-                && (can_expire && staging.is_some()
+                && (needed > 0 && can_expire && (staging_fits || inspect_source)
                     || request.checkpoint["nodeId"] == id
                     || request.run["nodeId"] == id)
             {
@@ -1136,7 +1247,8 @@ impl Snapshot {
             }
             // Measure this run's own exclusive backing before expiring another
             // workspace when its existing files could make the resume fit.
-            if matches!(model, DiskModel::Reflink { .. })
+            if needed > 0
+                && matches!(model, DiskModel::Reflink { .. })
                 && (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
                 && !pressure.reclaimable.contains_key(request.run_id())
                 && sample
@@ -1149,20 +1261,26 @@ impl Snapshot {
                 }
                 continue;
             }
-            let Some(capacity) = pressure.staging.filter(|_| can_expire) else {
+            let Some(staging) = staging.filter(|_| can_expire) else {
                 continue;
             };
-            if staging.is_none()
+            if !staging_fits
                 && !(inspect_source
-                    && capacity.free_inodes > 0
-                    && capacity.work_pool_free_inodes > 0)
+                    && staging.storage.free_inodes > 0
+                    && staging.storage.work_pool_free_inodes > 0)
             {
                 continue;
             }
-            let staging_shortfall = staging_bytes.saturating_sub(capacity.headroom_bytes);
-            let peak_needed =
-                shortfall(model.with_initial_staging(staging_bytes, capacity.shares_pool))
-                    .max(staging_shortfall);
+            let peak_needed = shortfall(staging.charge(model)).max(staging.shortfall());
+            let floor = model.pressure_floor();
+            let proven_shortfall = if measured_source || inspect_source {
+                shortfall(staging.charge(floor)).max(staging.shortfall())
+            } else {
+                shortfall(floor)
+            };
+            if proven_shortfall == 0 {
+                continue;
+            }
 
             let mut victims = Vec::new();
             let mut measured = 0u64;
@@ -1225,6 +1343,14 @@ impl Snapshot {
                         ));
                 }
             }
+            if inspect_source {
+                // Inspect when there is a plausible oldest prefix. An upper bound
+                // larger than the ordinary need may overstate the real peak.
+                if measured.saturating_add(possible) >= needed && (measured > 0 || possible > 0) {
+                    return Ok(Some(Pressure::InspectPreparation));
+                }
+                continue;
+            }
             victims.sort_unstable();
             // Resolve any unknown within the oldest prefix before using its
             // byte total to justify expiry. A newer proof cannot stand in for
@@ -1233,30 +1359,23 @@ impl Snapshot {
             let mut prefix_end = None;
             for (item, bytes) in &victims {
                 recovered = recovered.saturating_add(*bytes);
-                if recovered >= needed {
+                if recovered >= proven_shortfall {
                     prefix_end = Some(item);
                     break;
                 }
             }
-            let threshold = if inspect_source { needed } else { peak_needed };
             if oldest_unmeasured
                 .as_ref()
                 .is_some_and(|unknown| prefix_end.is_none_or(|end| unknown < end))
             {
-                if measured.saturating_add(possible) >= threshold
+                if measured.saturating_add(possible) >= peak_needed
                     && super::disk_capacity::wait_for_measurement(db, id)?
                 {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
                 }
                 continue;
             }
-            if prefix_end.is_none() {
-                continue;
-            }
-            if inspect_source {
-                return Ok(Some(Pressure::InspectPreparation));
-            }
-            if staging.is_some() && recovered >= peak_needed {
+            if prefix_end.is_some() && recovered >= peak_needed {
                 return Ok(Some(Pressure::Reclaim {
                     node: id.to_owned(),
                     name: text(node, "name").to_owned(),
@@ -1356,8 +1475,7 @@ fn check_in(
     let mut request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
     request.preparation = match proof {
         PreparationProof::PrepareLocally
-            if crate::native::policy::native(&run["snapshot"]["agent"])
-                && run["environmentState"] != "expired" =>
+            if crate::native::policy::supports(&run["snapshot"]["agent"], "native") =>
         {
             PreparationProof::InspectSource
         }
@@ -1380,7 +1498,13 @@ fn check_in(
             && crate::conversation_lifecycle::require_active_run(db, text(current, "id")).is_ok()
     }) && !crate::environment_expiration::admission_blocked(db, text(run, "id"))?
     {
-        snapshot.pressure(db, &request, configured, selection.as_ref().ok(), excluded)?
+        snapshot
+            .pressure(db, &request, configured, selection.as_ref().ok(), excluded)?
+            .or_else(|| {
+                (matches!(request.preparation, PreparationProof::InspectSource)
+                    && request.needs_remeasured_preparation())
+                .then_some(Pressure::InspectPreparation)
+            })
     } else {
         None
     };
@@ -1546,6 +1670,9 @@ fn admit(
     };
     db.save_attempt(&record)?;
     db.put("node-volumes", &volume)?;
+    if request.needs_remeasured_preparation() {
+        db.update_run_boundary(request.run_id(), &json!({ (PRESSURE_PREPARATION): null }))?;
+    }
     let automatic = policy(&run["snapshot"]["agent"])["backend"] == "auto";
     if automatic {
         let mut snapshot = run["snapshot"].clone();
@@ -2206,7 +2333,8 @@ mod tests {
                 assert!(is_no_capacity(&result.unwrap_err()));
                 assert!(pressure.is_none());
                 assert!(is_no_capacity(
-                    &reserve_in(db, &cached, &id(), true).unwrap_err()
+                    &reserve_in(db, &cached, &id(), true, PreparationProof::ProtocolBound)
+                        .unwrap_err()
                 ));
                 Ok(())
             })
@@ -2259,7 +2387,7 @@ mod tests {
                     headroom_bytes: preparation.staging_bytes,
                     allocation_unit: 4096,
                     free_inodes: preparation.staging_inodes,
-                    work_pool_free_inodes: preparation.work_inodes,
+                    work_pool_free_inodes: preparation.workload(false).inodes,
                     work_quota: super::super::disk_capacity::WorkQuotaGeometry {
                         total_bytes: 180 * 1024 * MIB,
                         workload_inodes: 180 * 1024 * 1024,
@@ -2383,8 +2511,8 @@ mod tests {
                     },
                     super::super::disk_capacity::StagingCapacity {
                         headroom_bytes: 64 * MIB,
-                        free_inodes: preparation.staging_inodes + preparation.work_inodes,
-                        work_pool_free_inodes: preparation.staging_inodes + preparation.work_inodes,
+                        free_inodes: preparation.staging_inodes + preparation.workload(false).inodes,
+                        work_pool_free_inodes: preparation.staging_inodes + preparation.workload(false).inodes,
                         shares_pool: true,
                         ..staging
                     },
@@ -2412,9 +2540,11 @@ mod tests {
                     Some(Pressure::InspectPreparation)
                 );
                 let source = tempfile::tempdir()?;
-                std::fs::write(source.path().join("seed"), b"prepared source")?;
+                let project = source.path().join("workspace");
+                std::fs::create_dir(&project)?;
+                std::fs::write(project.join("seed"), b"prepared source")?;
                 measured_request.preparation = PreparationProof::Measured(
-                    super::super::workspace::prepared_seed_bound(source.path(), &run)?,
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, &run)?,
                 );
                 assert_eq!(
                     snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
@@ -2433,13 +2563,13 @@ mod tests {
                     "an available source must be checked even when the protocol bound would fit",
                 );
 
-                let seed = std::fs::File::options().write(true).open(source.path().join("seed"))?;
+                let seed = std::fs::File::options().write(true).open(project.join("seed"))?;
                 seed.set_len(18 * 1024 * MIB)?;
                 let mut small_allowance = run.clone();
                 small_allowance["resources"] = json!({"diskMiB":16 * 1024});
                 let mut small = Request::new(&small_allowance, &snapshot.access, &snapshot.checkpoint);
                 small.preparation = PreparationProof::Measured(
-                    super::super::workspace::prepared_seed_bound(source.path(), &small_allowance)?,
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, &small_allowance)?,
                 );
                 assert!(
                     snapshot.pressure(db, &small, true, Some(&ready), &HashSet::new())?.is_none(),
@@ -2447,15 +2577,122 @@ mod tests {
                 );
                 seed.set_len(16 * 1024 * MIB - 1)?;
                 small.preparation = PreparationProof::Measured(
-                    super::super::workspace::prepared_seed_bound(source.path(), &small_allowance)?,
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, &small_allowance)?,
                 );
                 assert!(
                     snapshot.pressure(db, &small, true, Some(&ready), &HashSet::new())?.is_none(),
                     "allocation rounding and metadata must also fit the task's byte quota",
                 );
                 seed.set_len(33 * 1024 * MIB)?;
-                assert!(super::super::workspace::prepared_seed_bound(source.path(), &run).is_err());
+                assert!(super::super::workspace::prepared_seed_bound(source.path(), &project, &run).is_err());
                 snapshot.nodes[0]["limits"]["diskMiB"] = 102400.into();
+
+                // A measured seed can require a larger oldest prefix than
+                // the ordinary allowance when staging shares the work pool.
+                seed.set_len(12 * 1024 * MIB)?;
+                let mut peak_run = run.clone();
+                peak_run["resources"]["diskMiB"] = (16 * 1024).into();
+                let mut peak_request = Request::new(&peak_run, &snapshot.access, &snapshot.checkpoint);
+                peak_request.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, &peak_run)?,
+                );
+                let separate = staging;
+                let shared = super::super::disk_capacity::StagingCapacity {
+                    headroom_bytes: 12 * 1024 * MIB,
+                    free_inodes: staging.free_inodes + staging.work_pool_free_inodes,
+                    shares_pool: true,
+                    ..staging
+                };
+                let original_node = snapshot.nodes[0].clone();
+                let mut shared_sample = measured.clone();
+                shared_sample.stamp = Some(pressure_sample.stamp.clone());
+                shared_sample.staging = Some(shared);
+                shared_sample.reclaimable = pressure_sample.reclaimable.clone();
+                super::super::disk_capacity::save_observation(db, &mut snapshot.nodes[0], &mut shared_sample)?;
+                let ready_for_peak = snapshot.select(db, &peak_request, true)?;
+                assert_eq!(ready_for_peak.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
+                    Some(Pressure::Reclaim { node: primary.clone(), name: primary.clone(), victim: oldest.clone() })
+                );
+                shared_sample.stamp = Some(pressure_sample.stamp.clone());
+                shared_sample.staging = Some(shared);
+                shared_sample.reclaimable = pressure_sample.reclaimable.clone();
+                shared_sample.reclaimable.remove(&newer);
+                shared_sample.can_measure_reclaimable = true;
+                super::super::disk_capacity::save_observation(db, &mut snapshot.nodes[0], &mut shared_sample)?;
+                assert_eq!(
+                    snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "the unknown footprint is inside the measured peak prefix",
+                );
+
+                // The first victim can cover the ordinary allowance while the
+                // remaining source preparation still needs the next victim.
+                shared_sample.free_bytes += 12 * 1024 * MIB;
+                shared_sample.used_bytes -= 12 * 1024 * MIB;
+                shared_sample.retained_bytes.remove(&oldest);
+                shared_sample.stamp = Some(pressure_sample.stamp.clone());
+                shared_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
+                    headroom_bytes: shared_sample.free_bytes, ..shared
+                });
+                shared_sample.reclaimable = pressure_sample.reclaimable.clone();
+                shared_sample.reclaimable.remove(&oldest);
+                super::super::disk_capacity::save_observation(db, &mut snapshot.nodes[0], &mut shared_sample)?;
+                let mut ordinary = Request::new(&peak_run, &snapshot.access, &snapshot.checkpoint);
+                let ordinary_ready = snapshot.select(db, &ordinary, true)?;
+                assert_eq!(ordinary_ready.node["id"], primary);
+                ordinary.preparation = PreparationProof::InspectSource;
+                assert_eq!(
+                    snapshot.pressure(db, &ordinary, true, Some(&ordinary_ready), &HashSet::new())?,
+                    Some(Pressure::InspectPreparation),
+                );
+                assert_eq!(snapshot.select(db, &peak_request, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
+                    Some(Pressure::Reclaim { node: primary.clone(), name: primary.clone(), victim: newer.clone() })
+                );
+                snapshot.nodes[0] = original_node;
+                observation = measured.clone();
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(separate);
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+
+                // CoW uncertainty can keep the controller from reserving a
+                // second allowance, but it cannot justify deleting idle work
+                // if that allowance fits when the active bytes are exclusive.
+                let live = id();
+                db.put_attempt_fixture(&json!({
+                    "id": live, "runId": id(), "nodeId": primary, "createdAt": stamp - 100,
+                    "resources": {"cpu": 1, "memoryMiB": 128, "diskMiB": 32 * 1024},
+                }))?;
+                let attempts = std::mem::replace(&mut snapshot.attempts, db.attempts()?);
+                let mut cow = measured.clone();
+                cow.used_bytes = 88 * 1024 * MIB;
+                cow.free_bytes = 40 * 1024 * MIB;
+                cow.owned_bytes.insert(live, 30 * 1024 * MIB);
+                cow.reflink_pool = true;
+                cow.reclaimable = pressure_sample.reclaimable.clone();
+                cow.stamp = Some(pressure_sample.stamp.clone());
+                cow.staging = Some(staging);
+                let prior = snapshot.nodes[0].clone();
+                snapshot.nodes[0]["limits"]["diskMiB"] = generous_budget.clone();
+                super::super::disk_capacity::save_observation(db, &mut snapshot.nodes[0], &mut cow)?;
+                let mut cow_run = peak_run.clone();
+                cow_run["resources"]["diskMiB"] = (32 * 1024).into();
+                let mut cow_request = Request::new(&cow_run, &snapshot.access, &snapshot.checkpoint);
+                cow_request.preparation = peak_request.preparation;
+                let cow_ready = snapshot.select(db, &cow_request, true)?;
+                assert_eq!(cow_ready.node["id"], fallback);
+                assert!(snapshot.pressure(db, &cow_request, true, Some(&cow_ready), &HashSet::new())?.is_none());
+                snapshot.attempts = attempts;
+                snapshot.nodes[0] = prior;
+                observation = measured.clone();
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(staging);
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
 
                 // When the middle proof is pending, the much larger newest
                 // candidate could otherwise hide the actual oldest prefix.
@@ -2638,6 +2875,15 @@ mod tests {
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone()))
+                );
+                let mut unresolved = run.clone();
+                unresolved["resources"] = json!({"diskMiB": 32 * 1024});
+                let mut unresolved = Request::new(&unresolved, &snapshot.access, &snapshot.checkpoint);
+                unresolved.preparation = PreparationProof::InspectSource;
+                assert_eq!(
+                    snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "the initiating request always waits for its outstanding deletion",
                 );
                 let mut unrelated = run.clone();
                 unrelated["id"] = id().into();

@@ -93,11 +93,17 @@ kernels advertising `UBLK_F_UPDATE_SIZE`. Firecracker paired disks retain their
 existing behavior. Old managers/controllers and unsupported kernels keep their
 existing allowance and hard stop. Already negotiated nodes with missing measurements
 wait for current observations rather than reverting to legacy admission.
+The original disk-growth report remains decodable by older managers. Native
+accounting travels in an optional heartbeat extension.
 
 On a preferred eligible native node, an admission shortfall can trigger early
 expiration of the oldest inactive environment with measured reclaimable
-capacity. The manager waits for the node's deletion receipt and a later
-capacity measurement before considering another environment.
+capacity. When admission needs a fresh seed, the manager can prepare it before
+choosing a backend or rebuilding an expired environment. It uses the measured seed
+to check the task quota and the temporary preparation peak before claiming a
+victim. The manager waits for the node's deletion receipt and a later capacity
+measurement before continuing. It rechecks the current seed and measured peak
+before claiming another victim or placing the waiting work.
 [ADR-0083](0083-local-conversation-disks-without-s3.md) defines the expiration
 contract. Queued work takes no reservation. An active conversation's existing
 allowance is never reduced.
@@ -105,6 +111,9 @@ The manager can request a reclamation measurement when its pending startup
 reservations are not yet visible to the controller. On reflink-enabled XFS,
 quota-charged blocks do not reduce physical promises because rewriting shared
 extents can allocate additional blocks without increasing the quota charge.
+An early expiration must be necessary even if the active allocations prove
+exclusive, and its measured prefix must also cover the conservative admission
+estimate.
 Same-node resumes can reuse recently measured exclusive extents of the retained
 generation.
 Legacy journals stored on the controller filesystem are accounted separately

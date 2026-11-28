@@ -55,6 +55,8 @@ struct HeartbeatRequest<'a> {
     node_protocol: &'a Value,
     native_mode: &'a Value,
     disk_growth: &'a Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    native_disk_capacity: &'a Value,
 }
 
 pub(crate) fn master(input: &str) -> Result<url::Url> {
@@ -463,6 +465,7 @@ async fn heartbeat(
             node_protocol: &protocol,
             native_mode: &health["nativeMode"],
             disk_growth: &health["diskGrowth"],
+            native_disk_capacity: &health["nativeDiskCapacity"],
         };
         let request = client
             .post(

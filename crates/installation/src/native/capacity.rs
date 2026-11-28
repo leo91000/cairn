@@ -514,6 +514,7 @@ fn retained_credits(
                         attempt_id: attempt.clone(),
                         bytes,
                         inodes,
+                        initialized: root.join("initialized").is_file(),
                     },
                 );
             }

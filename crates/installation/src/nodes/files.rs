@@ -46,6 +46,14 @@ pub(super) fn staging_inventory(
     root: &Path,
     include: impl Fn(&Path) -> bool,
 ) -> Result<(u64, u64)> {
+    staging_inventory_with(root, include, |_, _| {})
+}
+
+pub(super) fn staging_inventory_with(
+    root: &Path,
+    include: impl Fn(&Path) -> bool,
+    mut visit: impl FnMut(&Path, u64),
+) -> Result<(u64, u64)> {
     let mut pending = vec![root.to_owned()];
     let mut bytes = 0u64;
     let mut entries = 0u64;
@@ -61,13 +69,19 @@ pub(super) fn staging_inventory(
             return Err(Error::bad("Too many workspace entries."));
         }
         let metadata = std::fs::symlink_metadata(&path)?;
-        bytes = bytes.saturating_add(ENTRY_ALLOCATION);
+        let length = if metadata.is_file() {
+            metadata.len()
+        } else {
+            0
+        };
+        visit(relative, length);
+        bytes = bytes
+            .saturating_add(ENTRY_ALLOCATION)
+            .saturating_add(length);
         if metadata.is_dir() {
             for entry in std::fs::read_dir(path)? {
                 pending.push(entry?.path());
             }
-        } else if metadata.is_file() {
-            bytes = bytes.saturating_add(metadata.len());
         } else if metadata.is_symlink() {
             seed_link(std::fs::read_link(path)?)?;
         }

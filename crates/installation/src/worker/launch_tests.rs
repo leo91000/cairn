@@ -35,6 +35,90 @@ async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
     (service, run)
 }
 
+#[tokio::test]
+async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_backend() {
+    use crate::agent_fixture::StoreAgentFixture;
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "id").to_owned();
+    let mut agent = service
+        .agent_snapshot(crate::config::MAIN_AGENT_ID)
+        .await
+        .unwrap();
+    agent["access"]["backend"] = "auto".into();
+    service.store.put_agent_fixture(agent).await.unwrap();
+    let mut snapshot = run["snapshot"].clone();
+    snapshot["agent"]["access"]["backend"] = "auto".into();
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges {
+                snapshot: Some(serde_json::from_value(snapshot.clone()).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    run = service.store.run(&id).await.unwrap();
+    let directory = service.config.data_dir.join("runs").join(&id);
+    let checkpoint = Checkpoint::new(
+        service.store.clone(),
+        id.clone(),
+        RunCheckpoint::fresh(None),
+    );
+    let cancel = CancellationToken::new();
+    let sensitive = History::default();
+    let mut execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &sensitive,
+        observation: None,
+        provider: Provider::Codex,
+        directory,
+        attempt_id: String::new(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    let staged = execution.stage_workspace(false, true).await.unwrap();
+    let source = Path::new(staged.prepared["projectRoot"].as_str().unwrap());
+    let seed = source.join("prepared-before-admission");
+    std::fs::write(&seed, b"retained seed").unwrap();
+    assert_eq!(
+        checkpoint.snapshot().await.prepared().unwrap()[CAPACITY_PREPARED],
+        true
+    );
+    snapshot["agent"]["access"]["backend"] = "native".into();
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges {
+                snapshot: Some(serde_json::from_value(snapshot).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    *execution.run = service.store.run(&id).await.unwrap();
+    let resumed = execution.stage_workspace(true, false).await.unwrap();
+    assert_eq!(resumed.prepared["backend"], "native");
+    assert_eq!(
+        resumed.prepared["projectRoot"],
+        staged.prepared["projectRoot"]
+    );
+    assert_eq!(std::fs::read(seed).unwrap(), b"retained seed");
+}
+
 #[test]
 fn first_negotiated_turn_cannot_fall_back_to_automatic_account_replacement() {
     let saved = RunCheckpoint::fresh(None);

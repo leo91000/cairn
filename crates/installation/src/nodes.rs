@@ -1411,7 +1411,11 @@ fn record_heartbeat(
     }
     node.execution_ready = execution_ready(&serde_json::to_value(&node)?, body, expected);
     let mut disk_boundary = serde_json::to_value(&node)?;
-    let disk_growth = disk_capacity::report(db, &mut disk_boundary, &body["diskGrowth"])?;
+    let disk_growth = disk_capacity::report(
+        db,
+        &mut disk_boundary,
+        &disk_capacity::heartbeat_report(body),
+    )?;
     node.disk_growth_protocol = decode(disk_boundary["diskGrowthProtocol"].clone())?;
     node.disk_capacity = decode(disk_boundary["diskCapacity"].clone())?;
     db.save_node(&node)?;

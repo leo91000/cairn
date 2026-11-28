@@ -167,15 +167,8 @@ impl Execution<'_> {
     }
 
     /// Every execution uses the coding agent’s chat protocol.
-    pub(super) async fn chat_plan(
-        &self,
-        workspace: &Workspace,
-        resume: Option<&str>,
-        launch: &mut Launch,
-    ) -> Result<Value> {
+    pub(super) async fn prepare_chat_inputs(&self) -> Result<()> {
         let s = self.s;
-        let adapter = self.provider.adapter();
-        let chat_execution = self.run["chatExecution"].is_object();
         private_dir(&self.directory.join("chat-input")).await?;
         if self.run["environmentExpiredAt"].is_number() {
             let run_id = self.id.clone();
@@ -195,6 +188,19 @@ impl Execution<'_> {
         }
         s.prepare_chat_files(&self.id, &self.run["chatExecution"]["attachments"])
             .await?;
+        Ok(())
+    }
+
+    pub(super) async fn chat_plan(
+        &self,
+        workspace: &Workspace,
+        resume: Option<&str>,
+        launch: &mut Launch,
+    ) -> Result<Value> {
+        let s = self.s;
+        let adapter = self.provider.adapter();
+        let chat_execution = self.run["chatExecution"].is_object();
+        self.prepare_chat_inputs().await?;
         let run = crate::plugins::agents::with_instructions(s, self.run).await;
         let mut chat = run_output::chat_plan(
             &run,
@@ -276,6 +282,7 @@ impl Execution<'_> {
                         &admission,
                         &runner,
                         &self.directory,
+                        Path::new(text(&workspace.prepared, "projectRoot")),
                         &workspace.authorization,
                     )
                     .await?

@@ -40,6 +40,7 @@ use tracing::Instrument;
 const STOPPED: i32 = 143;
 const SUMMARY_LIMIT: usize = 100_000;
 const HISTORY_LIMIT: usize = 16_000;
+const CAPACITY_PREPARED: &str = "preparedBeforePlacement";
 const RESUME_PROMPT: &str = "Continue the same task from the saved conversation and current workspace. Execution was interrupted. Resume the original task from its last completed step. Preserve completed work and verify external effects before repeating any action.";
 
 #[cfg(test)]
@@ -109,9 +110,9 @@ async fn execute_inner(
         execution.mark_running().await?;
         timing.next("access");
         execution.refresh_access().await?;
-        execution.resolve_backend().await?;
+        let staged = execution.resolve_backend(existing).await?;
         timing.next("workspace");
-        let mut workspace = execution.prepare(existing).await?;
+        let mut workspace = execution.prepare(existing, staged).await?;
         timing.next("session_lookup");
         let mut resume = execution.resume_session(&workspace).await?;
         timing.finish();
@@ -184,6 +185,14 @@ struct Execution<'a> {
     turn: String,
     #[cfg(test)]
     output_probe: Option<stream_tests::OutputProbe>,
+}
+
+/// Prepared manager files and the authority under which they were created.
+struct StagedWorkspace {
+    prepared: Value,
+    state_home: PathBuf,
+    credentials: crate::plugins::run_credentials::RunCredentials,
+    authorization: crate::plugins::run_credentials::Authorization,
 }
 
 /// The prepared execution environment shared by every launch attempt.
@@ -268,15 +277,27 @@ struct RunnerStorage<'a> {
     policy: Policy,
 }
 
+/// The managed manager seed is shared by both isolated backends. A saved
+/// provisional descriptor follows the backend selected by durable admission.
+fn bind_prepared_backend(prepared: &mut Value, run: &Value) {
+    let backend = if crate::native::policy::native(&run["snapshot"]["agent"]) {
+        "native"
+    } else {
+        "firecracker"
+    };
+    prepared["backend"] = backend.into();
+    prepared.as_object_mut().unwrap().remove(CAPACITY_PREPARED);
+}
+
 impl Execution<'_> {
-    /// Reserve before preparing paths: VM and native environments differ. Binding
-    /// the concrete backend shares the atomic admission transaction, so retries
-    /// cannot turn an already-created environment into another execution kind.
-    async fn resolve_backend(&mut self) -> Result<()> {
+    /// Bind a concrete backend atomically with admission. If the preferred
+    /// native controller needs reclamation, prepare the manager files first
+    /// so the expiry decision uses this authorized seed.
+    async fn resolve_backend(&mut self, existing: bool) -> Result<Option<StagedWorkspace>> {
         let automatic = policy(&self.run["snapshot"]["agent"])["backend"] == "auto";
         let fresh_environment = self.run["environmentState"] == "expired";
         if !automatic && !fresh_environment {
-            return Ok(());
+            return Ok(None);
         }
         let rebuild_workspace = fresh_environment
             || self
@@ -286,7 +307,55 @@ impl Execution<'_> {
         let runner = crate::config::id();
         let mut admission = self.run.clone();
         admission["environmentAdmissionRevision"] = self.admission_revision.clone();
-        let placement = placement::reserve(self.s, &admission, &runner).await?;
+        let (placement, mut staged) =
+            match placement::reserve_before_preparation(self.s, &admission, &runner).await? {
+                Some(placement) => (placement, None),
+                None => {
+                    if rebuild_workspace
+                        && self
+                            .checkpoint
+                            .read(|checkpoint| {
+                                checkpoint
+                                    .prepared()
+                                    .is_some_and(|p| p[CAPACITY_PREPARED] != true)
+                                    || checkpoint.generation.is_none()
+                            })
+                            .await
+                    {
+                        let revision = self.admission_revision.clone();
+                        let id = self.id.clone();
+                        self.checkpoint
+                            .update_and_publish(
+                                |checkpoint| {
+                                    checkpoint.prepared = None;
+                                    checkpoint.workspace_initialized = None;
+                                    checkpoint.generation = Some(crate::config::id());
+                                },
+                                move |db| {
+                                    let current = db
+                                        .run(&id)?
+                                        .ok_or_else(|| Error::not_found("Run not found"))?;
+                                    crate::environment_expiration::require_admission_revision(
+                                        &current, &revision,
+                                    )
+                                },
+                            )
+                            .await?;
+                    }
+                    let staged = self.stage_workspace(existing, true).await?;
+                    self.prepare_chat_inputs().await?;
+                    let placement = placement::reserve_prepared(
+                        self.s,
+                        &admission,
+                        &runner,
+                        &self.directory,
+                        Path::new(text(&staged.prepared, "projectRoot")),
+                        &staged.authorization,
+                    )
+                    .await?;
+                    (placement, Some(staged))
+                }
+            };
         self.reservation = Some((runner.clone(), placement.clone()));
         *self.run = self.s.store.run(&self.id).await?;
         if !execution::uses_vm(self.run, &self.s.config) {
@@ -294,7 +363,7 @@ impl Execution<'_> {
             // Keep the selected backend, but never give recovery a node to contact.
             placement::release(self.s, &runner).await?;
             self.reservation = None;
-            if rebuild_workspace {
+            if rebuild_workspace || staged.is_some() {
                 let revision = self.admission_revision.clone();
                 let id = self.id.clone();
                 let generation = crate::config::id();
@@ -319,7 +388,7 @@ impl Execution<'_> {
                     )
                     .await?;
             }
-            return Ok(());
+            return Ok(None);
         }
         let saved_runner = runner.clone();
         let state = self.s.store.run_state(&self.id).await?;
@@ -328,10 +397,17 @@ impl Execution<'_> {
         let id = self.id.clone();
         let revision = self.admission_revision.clone();
         let generation = crate::config::id();
+        if let Some(staged) = staged.as_mut() {
+            bind_prepared_backend(&mut staged.prepared, self.run);
+        }
+        let prepared = staged.as_ref().map(|staged| staged.prepared.clone());
+        let publication = staged.as_ref().map(|staged| staged.authorization.clone());
         self.checkpoint
             .update_and_publish(
                 |checkpoint| {
-                    if rebuild_workspace {
+                    if let Some(prepared) = prepared {
+                        checkpoint.prepared = Some(Some(prepared));
+                    } else if rebuild_workspace {
                         checkpoint.prepared = None;
                         checkpoint.workspace_initialized = None;
                         checkpoint.generation = Some(generation);
@@ -354,11 +430,14 @@ impl Execution<'_> {
                     if !current["cancelRequestedAt"].is_null() {
                         return Err(Error::conflict("Execution stopped before preparation."));
                     }
+                    if let Some(authorization) = publication {
+                        authorization.authorize_in(db)?;
+                    }
                     Ok(())
                 },
             )
             .await?;
-        Ok(())
+        Ok(staged)
     }
 
     fn stopping(&self) -> bool {
@@ -486,15 +565,22 @@ impl Execution<'_> {
         Ok(())
     }
 
-    async fn prepare(&mut self, existing: bool) -> Result<Workspace> {
+    async fn prepare(
+        &mut self,
+        existing: bool,
+        staged: Option<StagedWorkspace>,
+    ) -> Result<Workspace> {
         let s = self.s;
         let mut timing = Operation::new("workspace_prepare", &self.id, "execution");
-        let (prepared, credentials, authorization) = self.prepare_execution(existing).await?;
-        // Plugin credentials written into the run are masked wherever they appear.
-        self.sensitive.extend(credentials.secrets.iter().cloned());
-        timing.next("account_home");
-        authorization.recheck().await?;
-        let state_home = self.prepare_state_home(&prepared).await?;
+        let StagedWorkspace {
+            prepared,
+            credentials,
+            authorization,
+            state_home,
+        } = match staged {
+            Some(staged) => staged,
+            None => self.stage_workspace(existing, false).await?,
+        };
         let patch = crate::runs::RunChanges {
             workspace: Some(serde_json::from_value(prepared["cwd"].clone())?),
             placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
@@ -586,14 +672,11 @@ impl Execution<'_> {
     }
 
     /// Prepares the workspace, or restores the one saved before a restart.
-    async fn prepare_execution(
-        &self,
+    async fn stage_workspace(
+        &mut self,
         existing: bool,
-    ) -> Result<(
-        Value,
-        crate::plugins::run_credentials::RunCredentials,
-        crate::plugins::run_credentials::Authorization,
-    )> {
+        before_placement: bool,
+    ) -> Result<StagedWorkspace> {
         let s = self.s;
         if existing && self.checkpoint.read(|c| c.prepared().is_none()).await {
             // A fresh generation keeps a half-prepared workspace from being reused.
@@ -617,9 +700,13 @@ impl Execution<'_> {
             crate::plugins::run_credentials::Authorization::new(s, authority, &credentials);
         let prepared = match saved.prepared() {
             Some(prepared) => {
+                let mut prepared = prepared.clone();
+                if prepared[CAPACITY_PREPARED] == true {
+                    bind_prepared_backend(&mut prepared, self.run);
+                }
                 execution::restore_authorized(
                     self.run,
-                    prepared.clone(),
+                    prepared,
                     &s.config,
                     &credentials,
                     &authorization,
@@ -639,7 +726,10 @@ impl Execution<'_> {
                 .await?
             }
         };
-        let saved_prepared = prepared.clone();
+        let mut saved_prepared = prepared.clone();
+        if before_placement {
+            saved_prepared[CAPACITY_PREPARED] = true.into();
+        }
         let publication = authorization.clone();
         let id = self.id.clone();
         let revision = self.admission_revision.clone();
@@ -655,8 +745,16 @@ impl Execution<'_> {
                 },
             )
             .await?;
+        // Plugin credentials written into the run are masked wherever they appear.
+        self.sensitive.extend(credentials.secrets.iter().cloned());
         authorization.recheck().await?;
-        Ok((prepared, credentials, authorization))
+        let state_home = self.prepare_state_home(&prepared).await?;
+        Ok(StagedWorkspace {
+            prepared,
+            state_home,
+            credentials,
+            authorization,
+        })
     }
 
     async fn prepare_state_home(&mut self, prepared: &Value) -> Result<PathBuf> {

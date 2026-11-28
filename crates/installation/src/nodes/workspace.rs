@@ -30,12 +30,33 @@ const SEED_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const SEED_ALLOCATION: &str = "x-cairn-seed-allocation";
 const SEED_OUTGREW_RESERVATION: &str = "Native seed outgrew its staging reservation.";
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct WorkSeed {
+    pub payload_bytes: u64,
+    pub inodes: u64,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct InitialPreparationBound {
-    pub payload_bytes: u64,
     pub staging_bytes: u64,
     pub staging_inodes: u64,
-    pub work_inodes: u64,
+    home: WorkSeed,
+    project: WorkSeed,
+}
+
+impl InitialPreparationBound {
+    pub(super) fn workload(&self, initialized: bool) -> WorkSeed {
+        if initialized {
+            return self.home;
+        }
+        WorkSeed {
+            payload_bytes: self
+                .home
+                .payload_bytes
+                .saturating_add(self.project.payload_bytes),
+            inodes: self.home.inodes.saturating_add(self.project.inodes),
+        }
+    }
 }
 
 /// Admission can precede the frozen seed offer. Use the transfer bounds when
@@ -58,10 +79,13 @@ fn preparation_bound(
     let projects = crate::service::run_projects(run).len() as u64;
     if projects == 0 {
         return InitialPreparationBound {
-            payload_bytes: payload,
             staging_bytes: seed,
             staging_inodes: entries,
-            work_inodes: entries,
+            home: WorkSeed {
+                payload_bytes: payload,
+                inodes: entries,
+            },
+            project: WorkSeed::default(),
         };
     }
     // A full replacement can coexist with a partial seed and its archive cache.
@@ -72,22 +96,56 @@ fn preparation_bound(
         projects * (crate::project_archives::MAX_ARCHIVE_ENTRIES as u64 + 1)
     };
     InitialPreparationBound {
-        payload_bytes: payload,
         staging_bytes: 2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB,
         staging_inodes: 2 * entries + 2 * projects,
-        work_inodes: entries + archive_entries,
+        home: WorkSeed {
+            payload_bytes: payload,
+            inodes: entries + archive_entries,
+        },
+        project: WorkSeed::default(),
     }
 }
 
-pub(super) fn prepared_seed_bound(root: &Path, run: &Value) -> Result<InitialPreparationBound> {
-    let (bytes, entries) = initial_seed_inventory(root, None)?;
+pub(super) fn prepared_seed_bound(
+    root: &Path,
+    project: &Path,
+    run: &Value,
+) -> Result<InitialPreparationBound> {
+    let project_path = project
+        .strip_prefix(root)
+        .ok()
+        .filter(|path| path.components().count() == 1)
+        .ok_or_else(|| Error::bad("Prepared project is outside the run's seed."))?;
+    let mut home = WorkSeed::default();
+    let mut project = WorkSeed::default();
+    let (bytes, entries) = super::files::staging_inventory_with(
+        root,
+        |path| initial_seed_path(path, None),
+        |path, length| {
+            let work = if path.starts_with("home") {
+                &mut home
+            } else if path.starts_with(project_path) {
+                &mut project
+            } else {
+                return;
+            };
+            work.payload_bytes = work.payload_bytes.saturating_add(length);
+            work.inodes += 1;
+        },
+    )?;
     let payload = bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION));
     if payload > SEED_BUDGET_BYTES {
         return Err(Error::too_large(
             "The full native seed exceeds the transfer limit.",
         ));
     }
-    Ok(preparation_bound(run, payload, entries, true))
+    let mut bound = preparation_bound(run, payload, entries, true);
+    // The initial transfer includes attachments and prior staging generations.
+    // Only the current project and the provider home are copied into the quota.
+    home.inodes += skill_cache::MAX_ENTRIES as u64 + 8;
+    bound.home = home;
+    bound.project = project;
+    Ok(bound)
 }
 
 /// The provider's configuration directory inside the conversation home, where its
@@ -267,11 +325,13 @@ async fn renew_lease(s: &Service, attempt: &str) -> Result<u64> {
     Ok(lease_ms)
 }
 
+fn initial_seed_path(path: &Path, skipped_project: Option<&Path>) -> bool {
+    skipped_project != Some(path)
+        && path != Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
+}
+
 fn initial_seed_inventory(source: &Path, skipped_project: Option<&Path>) -> Result<(u64, u64)> {
-    super::files::staging_inventory(source, |path| {
-        skipped_project != Some(path)
-            && path != Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
-    })
+    super::files::staging_inventory(source, |path| initial_seed_path(path, skipped_project))
 }
 
 /// Compute the manager's pre-response skill digest and staging estimate.
@@ -1373,6 +1433,31 @@ mod native_inbox_tests {
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[test]
+    fn measured_staging_includes_attachments_but_uses_only_work_quota_for_project_and_home() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("workspace");
+        let home = root.path().join("home");
+        let inbox = root.path().join("chat-input");
+        for directory in [&project, &home, &inbox] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(project.join("source"), [0; 128]).unwrap();
+        std::fs::write(home.join("config"), [0; 64]).unwrap();
+        std::fs::File::create(inbox.join("attachment"))
+            .unwrap()
+            .set_len(32 * 1024 * 1024)
+            .unwrap();
+        let bound = prepared_seed_bound(root.path(), &project, &Value::Null).unwrap();
+        assert!(bound.staging_bytes > 32 * 1024 * 1024);
+        assert_eq!(bound.workload(false).payload_bytes, 192);
+        assert_eq!(bound.workload(true).payload_bytes, 64);
+        assert_eq!(
+            bound.workload(false).inodes,
+            bound.workload(true).inodes + 2
+        );
+    }
 
     #[tokio::test]
     async fn initial_seed_never_marks_a_remote_stage_as_manager_owned() {

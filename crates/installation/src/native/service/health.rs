@@ -60,6 +60,11 @@ impl Controller {
     }
 
     async fn sample_health_once(&self) -> Result<Value> {
+        // The stamp must precede every input used to authorize a later expiry.
+        let started_at = crate::config::now();
+        let stamp = disk::active_allowances_only(&self.state)
+            .then(crate::nodes::disk_capacity::PoolStamp::capture)
+            .flatten();
         let (state, control) = (self.state.clone(), self.data.clone());
         let (capabilities, data_pool, staging) =
             tokio::task::spawn_blocking(move || -> Result<_> {
@@ -77,10 +82,6 @@ impl Controller {
             })
             .await
             .map_err(Error::internal)??;
-        let started_at = crate::config::now();
-        let stamp = disk::active_allowances_only(&self.state)
-            .then(crate::nodes::disk_capacity::PoolStamp::capture)
-            .flatten();
         let budget = self.budget.lock().await.clone();
         let capacity = self.capacity.lock().await.clone();
         let budget_bytes = budget["limits"]["diskMiB"]
@@ -108,7 +109,8 @@ impl Controller {
             observation.preparation_bytes.clear();
             observation.other_preparation_bytes = 0;
         }
-        let disk_growth = serde_json::to_value(observation)?;
+        let (disk_growth, native_disk_capacity) =
+            crate::nodes::disk_capacity::split_report(observation)?;
         let used = disk_growth["usedBytes"].as_u64().unwrap_or(0);
         let usage = json!({
             "memoryMiB": 0, "diskMiB": used.div_ceil(disk::MIB), "diskBytes": used,
@@ -127,6 +129,7 @@ impl Controller {
                     && (capacity.headroom_bytes <= disk::METADATA_RESERVE || capacity.free_inodes == 0)
             }).then_some(STAGING_PRESSURE),
             "diskGrowth": disk_growth,
+            "nativeDiskCapacity": native_disk_capacity,
             "storagePolicy": self.storage_policy.current().await,
             "dataPool": data_pool
         }))

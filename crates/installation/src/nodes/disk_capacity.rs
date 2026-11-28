@@ -69,6 +69,8 @@ pub(crate) struct RetainedQuota {
     pub attempt_id: String,
     pub bytes: u64,
     pub inodes: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initialized: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -113,6 +115,52 @@ pub(crate) struct Observation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<PoolStamp>,
     pub requests: Vec<GrowthRequest>,
+}
+
+// Protocol 1 originally rejected unknown fields inside diskGrowth. Keep
+// native accounting in an outer extension so an older manager can keep
+// making admission decisions after this controller has negotiated once.
+const NATIVE_REPORT_FIELDS: &[&str] = &[
+    "stamp",
+    "retainedQuota",
+    "reclaimable",
+    "measuringReclaimable",
+    "canMeasureReclaimable",
+    "reflinkPool",
+    "retainedInventoryBusy",
+    "preparationBytes",
+    "otherPreparationBytes",
+    "staging",
+];
+
+pub(crate) fn split_report(report: Observation) -> Result<(Value, Value)> {
+    let mut growth = serde_json::to_value(report)?;
+    let fields = growth.as_object_mut().unwrap();
+    let details: serde_json::Map<_, _> = NATIVE_REPORT_FIELDS
+        .iter()
+        .filter_map(|key| fields.remove(*key).map(|value| ((*key).to_owned(), value)))
+        .collect();
+    let details = if details.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(details)
+    };
+    Ok((growth, details))
+}
+
+pub(super) fn heartbeat_report(body: &Value) -> Value {
+    let mut growth = body["diskGrowth"].clone();
+    if let (Some(fields), Some(details)) = (
+        growth.as_object_mut(),
+        body["nativeDiskCapacity"].as_object(),
+    ) {
+        for key in NATIVE_REPORT_FIELDS {
+            if let Some(value) = details.get(*key) {
+                fields.insert((*key).to_owned(), value.clone());
+            }
+        }
+    }
+    growth
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -178,8 +226,8 @@ impl Model {
         }
     }
 
-    /// Estimate staging overlap for the expiry decision. This never issues an
-    /// allowance or changes ordinary reservations.
+    /// Account for staging overlap while checking whether an initial
+    /// preparation can fit. This only changes the capacity estimate.
     pub(super) fn with_initial_staging(self, bytes: u64, shares_pool: bool) -> Self {
         let charge = |mut preparations: PreparationCharges| {
             let target = if shares_pool {
@@ -200,6 +248,16 @@ impl Model {
                 preparations: charge(preparations),
                 reusable_bytes,
             },
+        }
+    }
+
+    /// The shortage still present if all charged allocations turn out to be
+    /// exclusive. Uncertainty about reflinks may block admission, but must not
+    /// be the reason to expire another environment.
+    pub(super) fn pressure_floor(self) -> Self {
+        match self {
+            Self::Reflink { preparations, .. } => Self::Exclusive(preparations),
+            model => model,
         }
     }
 
@@ -826,6 +884,44 @@ fn persist_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_negotiated_controller_keeps_protocol_one_disk_growth_compatible() {
+        let stamp = PoolStamp {
+            boot_id: "boot".into(),
+            boot_ms: 42,
+        };
+        let report = Observation {
+            protocol: 1,
+            free_bytes: 1000,
+            stamp: Some(stamp.clone()),
+            ..Default::default()
+        };
+        let (growth, details) = split_report(report).unwrap();
+        let mut fields = growth
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "capturedAt",
+                "freeBytes",
+                "ownedBytes",
+                "protocol",
+                "requests",
+                "retainedBytes",
+                "usedBytes"
+            ]
+        );
+        let merged =
+            heartbeat_report(&json!({ "diskGrowth": growth, "nativeDiskCapacity": details }));
+        let current: Observation = serde_json::from_value(merged).unwrap();
+        assert_eq!(current.stamp, Some(stamp));
+    }
 
     fn node() -> Value {
         json!({
