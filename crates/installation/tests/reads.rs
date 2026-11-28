@@ -688,10 +688,31 @@ async fn a_withdrawn_question_cannot_restore_an_older_snooze() {
     let withdrawn = find(&listed, "id", chat_id);
     assert_eq!(withdrawn["pendingQuestions"], 0);
     assert!(withdrawn["snoozedUntil"].is_null());
+    assert_eq!(withdrawn["unread"], false);
 
     let (status, delayed) = app.snooze(&app.owner, chat_id, action).await;
     assert_eq!(status, StatusCode::OK, "{delayed}");
     assert!(delayed["snoozedUntil"].is_null());
+
+    // Use the refreshed activity fields exactly as the app does. The older
+    // request remains stale, while a new deliberate snooze is valid.
+    let fresh_observation = withdrawn["readAt"]
+        .as_i64()
+        .or_else(|| withdrawn["finishedAt"].as_i64())
+        .or_else(|| withdrawn["updatedAt"].as_i64())
+        .max(withdrawn["lastActivityAt"].as_i64())
+        .unwrap();
+    assert!(fresh_observation > observed_at);
+    let fresh_until = until + 60_000;
+    let (status, fresh) = app
+        .snooze(
+            &app.owner,
+            chat_id,
+            json!({ "kind": "snooze", "finishedAt": fresh_observation, "until": fresh_until }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["snoozedUntil"], fresh_until);
 }
 
 #[tokio::test]

@@ -65,10 +65,8 @@ fn activity_at(chat: &Value) -> Option<i64> {
         .or_else(|| chat["updatedAt"].as_i64())
 }
 
-fn snooze_activity_at(db: &Db<'_>, chat: &Value) -> Result<Option<i64>> {
-    Ok(activity_at(chat)
-        .max(chat["lastActivityAt"].as_i64())
-        .max(db.latest_question_at(text(chat, "id"))?))
+fn snooze_activity_at(chat: &Value) -> Option<i64> {
+    activity_at(chat).max(chat["lastActivityAt"].as_i64())
 }
 
 /// Already-converted v38 chats keep their ordinary attention behavior even
@@ -87,7 +85,7 @@ fn was_ordinary_conversation(db: &Db<'_>, chat: &str) -> Result<bool> {
 /// one for an idle conversation that has never run.
 pub(crate) fn detail_reminder(db: &Db<'_>, account: &str, chat: &mut Value) -> Result<()> {
     if chat["lifecycle"] == "active"
-        && let Some(activity_at) = snooze_activity_at(db, chat)?
+        && let Some(activity_at) = snooze_activity_at(chat)
         && let Some(until) = db.snoozed_until(account, text(chat, "id"), activity_at)?
         && until <= now()
     {
@@ -168,15 +166,9 @@ impl Reads {
                         || (finished && (!quiet_rule || was_ordinary_conversation(db, &id)?))));
 
             let activity_at = activity_at(chat);
-            let matching_snooze = match self.snoozes.get(&id).copied() {
-                Some(snooze)
-                    if snooze_activity_at(db, chat)?
-                        .is_some_and(|observed| observed <= snooze.finished_at) =>
-                {
-                    Some(snooze)
-                }
-                _ => None,
-            };
+            let matching_snooze = self.snoozes.get(&id).copied().filter(|snooze| {
+                snooze_activity_at(chat).is_some_and(|observed| observed <= snooze.finished_at)
+            });
             chat["snoozedUntil"] =
                 matching_snooze.map_or(Value::Null, |snooze| snooze.until.into());
 

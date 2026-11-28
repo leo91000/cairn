@@ -367,6 +367,8 @@ read or save only the installation's disconnection and shutdown deadlines.
 authorized the connection. `snooze_chat` accepts
 `{chatId, action: {kind: "snooze", finishedAt, until}}` with an observed
 activity timestamp and a future deadline, or `{chatId, action: {kind: "restore"}}`.
+For `finishedAt`, use the later of `lastActivityAt` and `readAt`, falling back
+from `readAt` to `finishedAt` and then `updatedAt` when necessary.
 `list_chats` returns `unread`, `preview` and `snoozedUntil` for that account.
 Execution grants without an account delegation receive a refusal for personal
 writes.

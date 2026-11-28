@@ -220,6 +220,7 @@ fn conversation_view_with_run(
 ) -> Result<cairn_contracts::Chat> {
     use cairn_contracts::{Chat, ChatRequester, ConversationStatus};
     let (pending_questions, question_at) = db.pending_question_summary(&chat.id)?;
+    let last_activity_at = chat.last_activity_at.max(db.latest_question_at(&chat.id)?);
     let agent_name =
         db.0.query_row(
             "SELECT name FROM agents WHERE id=?",
@@ -324,7 +325,7 @@ fn conversation_view_with_run(
         lifecycle: chat.lifecycle,
         created_at: chat.created_at,
         updated_at: chat.updated_at,
-        last_activity_at: chat.last_activity_at,
+        last_activity_at,
         trashed_at: chat.trashed_at,
         purge_at: chat.purge_at,
         restored_at: chat.restored_at,
