@@ -544,7 +544,8 @@ impl Snapshot {
             {
                 continue;
             }
-            let (model, pressure) = pressure_release_state(db, node, &self.attempts)?;
+            let (model, pressure) =
+                pressure_release_state(db, node, &self.attempts, request.run_id())?;
             let Some(resources) = request.resources_for(node, model.negotiated()) else {
                 continue;
             };
@@ -570,7 +571,7 @@ impl Snapshot {
                             request.run_id(),
                             allowance,
                             reuse && !request.replacing(text(node, "id")),
-                            sample.retirement_model(node, &self.attempts),
+                            sample.retirement_model(node, &self.attempts, request.run_id()),
                         ) == 0
                     })
                 {
@@ -699,6 +700,7 @@ fn pressure_release_state(
     db: &Db<'_>,
     node: &Value,
     attempts: &[Attempt],
+    run: &str,
 ) -> Result<(
     DiskModel,
     Option<crate::environment_expiration::ReclaimState>,
@@ -715,7 +717,7 @@ fn pressure_release_state(
     )
     .map(|state| {
         let model = pressure.map_or(DiskModel::Legacy, |pressure| {
-            pressure.model(node, attempts, &sample)
+            pressure.admission_model(node, attempts, &sample, run)
         });
         (model, Some(state))
     })
@@ -798,6 +800,7 @@ impl Snapshot {
             let Some(pressure) = super::disk_capacity::pressure_sample(db, node, &sample)? else {
                 continue;
             };
+            let model = pressure.admission_model(node, &self.attempts, &sample, request.run_id());
             let needed = super::disk_capacity::admission_shortfall(
                 node,
                 &self.attempts,
@@ -808,7 +811,7 @@ impl Snapshot {
                     .disk_mi_b
                     .saturating_mul(super::disk_capacity::MIB),
                 true,
-                pressure.model(node, &self.attempts, &sample),
+                model,
             );
             match pressure_reclaim_state(db, id, Some(&pressure.stamp), sample.captured_at)? {
                 ReclaimState::Waiting(_) => {
@@ -820,6 +823,21 @@ impl Snapshot {
             }
             if pressure.waiting_for_retained_inventory() {
                 return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+            }
+            // Measure this run's own exclusive backing before expiring another
+            // workspace when its existing files could make the resume fit.
+            if matches!(model, DiskModel::Reflink { .. })
+                && (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
+                && !pressure.reclaimable.contains_key(request.run_id())
+                && sample
+                    .retained_bytes
+                    .get(request.run_id())
+                    .is_some_and(|bytes| *bytes >= needed)
+            {
+                if super::disk_capacity::wait_for_measurement(db, id)? {
+                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                }
+                continue;
             }
 
             let mut victims = Vec::new();
@@ -1580,6 +1598,7 @@ mod tests {
                 "id": id, "accepting": true, "lastSeen": now(),
                 "executionReady": true, "runtimeId": super::super::component_runtime(),
                 "capabilities": {"backend": "native"},
+            "diskGrowthProtocol": 1,
             "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 16384},
                 "diskCapacity": {"protocol": 1, "capturedAt": captured, "freeBytes": 1,
                     "usedBytes": 0, "ownedBytes": {}, "requests": []},

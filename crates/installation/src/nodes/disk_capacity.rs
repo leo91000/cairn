@@ -108,7 +108,10 @@ pub(super) struct PreparationCharges {
 pub(super) enum Model {
     Legacy,
     Exclusive(PreparationCharges),
-    Reflink(PreparationCharges),
+    Reflink {
+        preparations: PreparationCharges,
+        reusable_bytes: u64,
+    },
 }
 
 impl Model {
@@ -119,7 +122,21 @@ impl Model {
     fn preparations(self) -> PreparationCharges {
         match self {
             Self::Legacy => PreparationCharges::default(),
-            Self::Exclusive(bytes) | Self::Reflink(bytes) => bytes,
+            Self::Exclusive(bytes)
+            | Self::Reflink {
+                preparations: bytes,
+                ..
+            } => bytes,
+        }
+    }
+
+    fn with_reusable_bytes(self, reusable_bytes: u64) -> Self {
+        match self {
+            Self::Reflink { preparations, .. } => Self::Reflink {
+                preparations,
+                reusable_bytes,
+            },
+            _ => self,
         }
     }
 }
@@ -144,6 +161,58 @@ impl PressureSample {
     pub(super) fn waiting_for_retained_inventory(&self) -> bool {
         self.retained_busy_since
             .is_some_and(|since| now().saturating_sub(since) < 2 * super::HEARTBEAT_INTERVAL_MS)
+    }
+
+    pub(super) fn admission_model(
+        &self,
+        node: &Value,
+        attempts: &[super::attempts::Attempt],
+        sample: &Observation,
+        run: &str,
+    ) -> Model {
+        self.model(node, attempts, sample)
+            .with_reusable_bytes(reusable_bytes(
+                &self.reclaimable,
+                node,
+                attempts,
+                sample,
+                run,
+            ))
+    }
+}
+
+fn reusable_bytes(
+    footprints: &HashMap<String, ReclaimableFootprint>,
+    node: &Value,
+    attempts: &[super::attempts::Attempt],
+    sample: &Observation,
+    run: &str,
+) -> u64 {
+    let Some(proof) = footprints.get(run) else {
+        return 0;
+    };
+    let mut generation_matches = false;
+    for attempt in attempts.iter().filter(|attempt| attempt.run_id == run) {
+        if super::is_active_attempt(attempt)
+            || attempt.created_at >= sample.captured_at
+            || attempt
+                .released_at
+                .is_some_and(|at| at >= sample.captured_at)
+        {
+            return 0;
+        }
+        generation_matches |= attempt.id == proof.attempt_id
+            && attempt.node_id == node["id"]
+            && attempt.released
+            && attempt.disk_materialized
+            && attempt.role == super::attempts::AttemptRole::Execution;
+    }
+    if generation_matches {
+        proof
+            .bytes
+            .min(sample.retained_bytes.get(run).copied().unwrap_or(0))
+    } else {
+        0
     }
 }
 
@@ -183,7 +252,10 @@ fn model(
         other: other_preparation_bytes,
     };
     if reflink_pool {
-        Model::Reflink(charges)
+        Model::Reflink {
+            preparations: charges,
+            reusable_bytes: 0,
+        }
     } else {
         Model::Exclusive(charges)
     }
@@ -286,6 +358,7 @@ pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Observ
     sample.reflink_pool = pressure.reflink_pool;
     sample.preparation_bytes = pressure.preparation_bytes;
     sample.other_preparation_bytes = pressure.other_preparation_bytes;
+    sample.reclaimable = pressure.reclaimable;
     Ok(Some(sample))
 }
 
@@ -294,6 +367,7 @@ impl Observation {
         &self,
         node: &Value,
         attempts: &[super::attempts::Attempt],
+        run: &str,
     ) -> Model {
         model(
             self.reflink_pool,
@@ -303,6 +377,7 @@ impl Observation {
             attempts,
             self,
         )
+        .with_reusable_bytes(reusable_bytes(&self.reclaimable, node, attempts, self, run))
     }
 
     pub(super) fn is_current(&self) -> bool {
@@ -425,7 +500,7 @@ fn shortfall(
     let promised = unused(attempts, node, sample).0.saturating_add(additional);
     // XFS project quota charges shared blocks to each reflink. A later CoW
     // write can allocate those blocks without increasing the quota usage.
-    let physical = if matches!(model, Model::Reflink(_)) {
+    let physical = if matches!(model, Model::Reflink { .. }) {
         attempts
             .iter()
             .filter(|attempt| attempt.node_id == node["id"] && super::is_active_attempt(attempt))
@@ -473,7 +548,11 @@ pub(super) fn admission_shortfall(
     model: Model,
 ) -> u64 {
     let additional = admission_bytes(node, attempts, sample, run, allowance, reuse);
-    shortfall(node, attempts, sample, additional, allowance, model)
+    let physical = match model {
+        Model::Reflink { reusable_bytes, .. } if reuse => allowance.saturating_sub(reusable_bytes),
+        _ => allowance,
+    };
+    shortfall(node, attempts, sample, additional, physical, model)
 }
 
 pub(super) fn admission_bytes(
@@ -695,7 +774,10 @@ mod tests {
             &node,
             &attempts,
             8 * 1024 * MIB,
-            Model::Reflink(PreparationCharges::default())
+            Model::Reflink {
+                preparations: PreparationCharges::default(),
+                reusable_bytes: 0
+            }
         ));
         assert!(fits(
             &node,
@@ -736,7 +818,10 @@ mod tests {
             &node,
             &attempts,
             16 * 1024 * MIB,
-            Model::Reflink(PreparationCharges::default())
+            Model::Reflink {
+                preparations: PreparationCharges::default(),
+                reusable_bytes: 0
+            }
         ));
     }
 
@@ -810,8 +895,58 @@ mod tests {
             "resuming",
             32_768 * MIB,
             true,
-            Model::Reflink(PreparationCharges::default())
+            Model::Reflink {
+                preparations: PreparationCharges::default(),
+                reusable_bytes: 0
+            }
         ));
+        let sample = observation(&node).unwrap();
+        let proofs = HashMap::from([(
+            "resuming".into(),
+            ReclaimableFootprint {
+                bytes: 256 * MIB,
+                attempt_id: "previous".into(),
+            },
+        )]);
+        let mut previous = crate::attempt_fixture::attempt(&json!({
+            "id": "previous", "runId": "resuming", "nodeId": "node", "diskMaterialized": true,
+            "released": true, "createdAt": sample.captured_at - 10,
+            "releasedAt": sample.captured_at - 1,
+        }))
+        .unwrap();
+        let credit = reusable_bytes(
+            &proofs,
+            &node,
+            std::slice::from_ref(&previous),
+            &sample,
+            "resuming",
+        );
+        assert_eq!(credit, 256 * MIB);
+        let reflink = Model::Reflink {
+            preparations: PreparationCharges::default(),
+            reusable_bytes: credit,
+        };
+        assert!(admission_fits(
+            &node,
+            &[],
+            "resuming",
+            32_768 * MIB,
+            true,
+            reflink
+        ));
+        assert!(!admission_fits(
+            &node,
+            &[],
+            "resuming",
+            32_768 * MIB,
+            false,
+            reflink
+        ));
+        previous.released_at = Some(sample.captured_at);
+        assert_eq!(
+            reusable_bytes(&proofs, &node, &[previous], &sample, "resuming"),
+            0
+        );
         assert!(!admission_fits(
             &node,
             &[],

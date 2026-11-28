@@ -419,7 +419,8 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
         .unwrap();
     let limit = seed.div_ceil(disk::MIB) + 128;
     plan["resources"]["diskMiB"] = limit.into();
-    controller.budget.lock().await["limits"]["diskMiB"] = limit.into();
+    // The logical budget must cover both the source and the incoming copy.
+    controller.budget.lock().await["limits"]["diskMiB"] = (limit + seed.div_ceil(disk::MIB)).into();
     assert!(controller.disk_growth().await.unwrap() > seed);
     let error = controller.check_preparation_space(&plan).await.unwrap_err();
     assert_eq!(error.status, 507);

@@ -105,6 +105,8 @@ The manager can request a reclamation measurement when its pending startup
 reservations are not yet visible to the controller. On reflink-enabled XFS,
 quota-charged blocks do not reduce physical promises because rewriting shared
 extents can allocate additional blocks without increasing the quota charge.
+Same-node resumes can reuse recently measured exclusive extents of the retained
+generation.
 Background template and spare preparation waits for active grants to finish on
 negotiated pools. A startup copy already covered by an active grant consumes
 that grant once. Unrelated staging still reduces physical headroom.
