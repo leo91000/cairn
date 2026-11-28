@@ -19,7 +19,7 @@ use std::{
     sync::OnceLock,
 };
 
-const CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const LOGICAL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

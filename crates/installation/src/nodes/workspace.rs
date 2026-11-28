@@ -30,6 +30,25 @@ const SEED_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const SEED_ALLOCATION: &str = "x-cairn-seed-allocation";
 const SEED_OUTGREW_RESERVATION: &str = "Native seed outgrew its staging reservation.";
 
+/// Admission can precede the frozen seed offer. Use the transfer bounds when
+/// deciding whether to discard a workspace on a different filesystem.
+pub(super) fn initial_staging_bound(run: &Value) -> u64 {
+    let seed = SEED_BUDGET_BYTES
+        + (super::files::MAX_ENTRIES + 3) * super::files::ENTRY_ALLOCATION
+        + skill_cache::CACHE_WRITE_MARGIN
+        + 2 * crate::native::disk::MIB;
+    let projects = crate::service::run_projects(run);
+    if projects.is_empty()
+        || projects
+            .iter()
+            .any(|project| project["sourceMode"] == "local")
+    {
+        return seed;
+    }
+    // A full replacement can coexist with a partial seed and its archive cache.
+    2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB
+}
+
 /// The provider's configuration directory inside the conversation home, where its
 /// credential broker listens. Each coding agent's adapter names it, as for microVMs.
 pub(crate) fn provider_home(plan: &Value) -> &'static str {

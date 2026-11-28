@@ -349,6 +349,7 @@ impl Capacity {
                 retained_inventory_busy,
                 preparation_bytes,
                 other_preparation_bytes,
+                staging_headroom_bytes: None,
                 stamp: None,
                 requests,
             })

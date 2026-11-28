@@ -15,6 +15,9 @@ the oldest eligible environment, waits for the node's deletion receipt and a
 subsequent capacity measurement, then checks placement again. The usual
 protections for active and pending work still apply. Setting the delay to 0
 also disables early expiration under disk pressure.
+When a node uses a separate controller filesystem for staging, Cairn checks its
+headroom against the initial transfer limits before expiring a workspace. The
+workspace disk cannot cover a shortfall on that separate filesystem.
 
 Expiration removes the conversation's working environment: local run files,
 managed worktrees (including unpushed changes), tools stored in the environment, native provider

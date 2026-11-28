@@ -841,6 +841,7 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
     let mut saved = RunCheckpoint::fresh(Some(60_000));
     saved.runner_id = Some(Some("attempt".into()));
     saved.node_id = Some(Some("remote".into()));
+    saved.store(&service.store, &id).await.unwrap();
     let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
     let cancel = CancellationToken::new();
     let mut account = None;
@@ -890,7 +891,7 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
         )
         .await
         .unwrap_err();
-    assert!(placement::is_no_capacity(&error));
+    assert!(placement::is_no_capacity(&error), "{error:?}");
     let saved = checkpoint.snapshot().await;
     assert_eq!(saved.start_rejected, Some(true));
     assert!(saved.native_preparation_refused_at.is_some());

@@ -7,13 +7,13 @@ const MAX_SAMPLE_AGE: Duration = Duration::from_secs(15);
 
 const STAGING_PRESSURE: &str = "free space on the controller staging filesystem";
 
-fn staging_pressure(state: &Path, control: &Path, pool: &Path) -> Result<Option<&'static str>> {
+fn separate_staging_headroom(state: &Path, control: &Path, pool: &Path) -> Result<Option<u64>> {
     if std::fs::metadata(control)?.dev() == std::fs::metadata(pool)?.dev() {
         // Reclaiming a workspace can also improve staging on a shared device.
         return Ok(None);
     }
     let free = disk::physical_headroom(state, control, &storage::policy::Policy::default(), None)?;
-    Ok((free <= disk::METADATA_RESERVE).then_some(STAGING_PRESSURE))
+    Ok(Some(free))
 }
 
 #[derive(Clone, Default)]
@@ -44,19 +44,19 @@ impl Controller {
 
     async fn sample_health_once(&self) -> Result<Value> {
         let (state, control) = (self.state.clone(), self.data.clone());
-        let (capabilities, data_pool, pressure) =
+        let (capabilities, data_pool, staging_headroom) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let capabilities = crate::nodes::connector::capabilities(&state)?;
                 systemd::tools(&crate::nodes::component_runtime())?;
                 // Filesystem, reflink support and quota enforcement of the pool;
                 // an unavailable pool is reported by the storage checks instead.
                 let data_pool = super::super::quota::describe(&state).ok();
-                let pressure = if data_pool.is_some() && disk::active_allowances_only(&state) {
-                    staging_pressure(&state, &control, &workspace::data_root(&state))?
+                let staging_headroom = if disk::active_allowances_only(&state) {
+                    separate_staging_headroom(&state, &control, &workspace::data_root(&state))?
                 } else {
                     None
                 };
-                Ok((capabilities, data_pool, pressure))
+                Ok((capabilities, data_pool, staging_headroom))
             })
             .await
             .map_err(Error::internal)??;
@@ -78,6 +78,9 @@ impl Controller {
             .await?;
         observation.captured_at = started_at;
         observation.stamp = stamp;
+        if observation.stamp.is_some() {
+            observation.staging_headroom_bytes = staging_headroom;
+        }
         if observation.stamp.is_none() {
             observation.reclaimable.clear();
             observation.measuring_reclaimable = false;
@@ -101,7 +104,9 @@ impl Controller {
             "exclusiveReservations": true,
             "budget": budget,
             "usage": usage,
-            "pressure": pressure,
+            "pressure": staging_headroom
+                .is_some_and(|free| free <= disk::METADATA_RESERVE)
+                .then_some(STAGING_PRESSURE),
             "diskGrowth": disk_growth,
             "storagePolicy": self.storage_policy.current().await,
             "dataPool": data_pool
@@ -153,10 +158,13 @@ mod tests {
             std::fs::metadata(other).unwrap().dev()
         );
         assert_eq!(
-            staging_pressure(control, control, other).unwrap(),
-            Some(STAGING_PRESSURE)
+            separate_staging_headroom(control, control, other).unwrap(),
+            Some(0)
         );
-        assert_eq!(staging_pressure(control, control, control).unwrap(), None);
+        assert_eq!(
+            separate_staging_headroom(control, control, control).unwrap(),
+            None
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

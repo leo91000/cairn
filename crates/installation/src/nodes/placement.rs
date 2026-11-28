@@ -948,6 +948,9 @@ impl Snapshot {
             let Some(pressure) = super::disk_capacity::pressure_sample(db, node, &sample)? else {
                 continue;
             };
+            let staging_fits = pressure.staging_headroom_bytes.is_none_or(|available| {
+                available >= super::workspace::initial_staging_bound(request.run)
+            });
             let model = pressure.admission_model(node, &self.attempts, &sample, request.run_id());
             let needed = super::disk_capacity::admission_shortfall(
                 node,
@@ -964,7 +967,7 @@ impl Snapshot {
             match pressure_reclaim_state(db, id, Some(&pressure.stamp), sample.captured_at)? {
                 ReclaimState::Waiting(before) => {
                     let wait = || Pressure::Waiting(text(node, "name").to_owned());
-                    if before.requesting_run == request.run_id() {
+                    if staging_fits && before.requesting_run == request.run_id() {
                         return Ok(Some(wait()));
                     }
                     if ready.is_none() {
@@ -977,7 +980,9 @@ impl Snapshot {
                 ReclaimState::Available => {}
             }
             if pressure.waiting_for_retained_inventory()
-                && (can_expire || request.checkpoint["nodeId"] == id || request.run["nodeId"] == id)
+                && (can_expire && staging_fits
+                    || request.checkpoint["nodeId"] == id
+                    || request.run["nodeId"] == id)
             {
                 return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
             }
@@ -996,7 +1001,7 @@ impl Snapshot {
                 }
                 continue;
             }
-            if !can_expire {
+            if !can_expire || !staging_fits {
                 continue;
             }
 
@@ -2132,6 +2137,17 @@ mod tests {
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none()
                 );
                 snapshot.nodes[0]["pressure"] = Value::Null;
+                let mut reporting = snapshot.nodes[0].clone();
+                for headroom in [64 * MIB, super::super::workspace::initial_staging_bound(&run)] {
+                    let mut observation = measured.clone();
+                    observation.stamp = Some(pressure_sample.stamp.clone());
+                    observation.reclaimable = pressure_sample.reclaimable.clone();
+                    observation.staging_headroom_bytes = Some(headroom);
+                    super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                    if headroom == 64 * MIB {
+                        assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                    }
+                }
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Reclaim {
@@ -2144,13 +2160,8 @@ mod tests {
                 // later timestamp than the new generation's release.
                 let replacement = snapshot.attempts.iter().position(|attempt| attempt.id == replacement).unwrap();
                 snapshot.attempts[replacement].disk_materialized = true;
-                assert_eq!(
-                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Reclaim {
-                        node: primary.clone(),
-                        name: primary.clone(),
-                        victim: newer.clone(),
-                    })
+                assert!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none()
                 );
                 snapshot.attempts[replacement].disk_materialized = false;
 

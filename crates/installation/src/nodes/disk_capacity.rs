@@ -69,6 +69,8 @@ pub(crate) struct Observation {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub other_preparation_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_headroom_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<PoolStamp>,
     pub requests: Vec<GrowthRequest>,
 }
@@ -95,6 +97,7 @@ pub(super) struct PressureSample {
     pub preparation_bytes: HashMap<String, u64>,
     #[serde(default)]
     pub other_preparation_bytes: u64,
+    pub staging_headroom_bytes: Option<u64>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -341,6 +344,7 @@ pub(super) fn save_observation(
                 "retainedBusySince": retained_busy_since,
                 "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
                 "otherPreparationBytes": std::mem::take(&mut sample.other_preparation_bytes),
+                "stagingHeadroomBytes": sample.staging_headroom_bytes.take(),
             }),
         )?;
     } else {
@@ -353,6 +357,7 @@ pub(super) fn save_observation(
     sample.retained_inventory_busy = false;
     sample.preparation_bytes.clear();
     sample.other_preparation_bytes = 0;
+    sample.staging_headroom_bytes = None;
     node["diskCapacity"] = serde_json::to_value(sample)?;
     Ok(())
 }
