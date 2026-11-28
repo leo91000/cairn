@@ -282,7 +282,7 @@ impl Execution<'_> {
                         &admission,
                         &runner,
                         &self.directory,
-                        Path::new(text(&workspace.prepared, "projectRoot")),
+                        &workspace.prepared,
                         &workspace.authorization,
                     )
                     .await?

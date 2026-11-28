@@ -55,6 +55,7 @@ struct HeartbeatRequest<'a> {
     node_protocol: &'a Value,
     native_mode: &'a Value,
     disk_growth: &'a Value,
+    native_capacity_report: bool,
     #[serde(skip_serializing_if = "Value::is_null")]
     native_disk_capacity: &'a Value,
 }
@@ -433,6 +434,7 @@ async fn heartbeat(
         stop.clone(),
     ));
     let mut last_report = 0;
+    let mut send_native_capacity = false;
     loop {
         let started = super::boot_ms();
         let runner = std::env::var("RUNNER_URL").unwrap_or_default();
@@ -465,7 +467,12 @@ async fn heartbeat(
             node_protocol: &protocol,
             native_mode: &health["nativeMode"],
             disk_growth: &health["diskGrowth"],
-            native_disk_capacity: &health["nativeDiskCapacity"],
+            native_capacity_report: health["backend"] == "native",
+            native_disk_capacity: if send_native_capacity {
+                &health["nativeDiskCapacity"]
+            } else {
+                &Value::Null
+            },
         };
         let request = client
             .post(
@@ -491,6 +498,7 @@ async fn heartbeat(
                     .json()
                     .await
                     .map_err(|_| Error::bad("Invalid master heartbeat."))?;
+                send_native_capacity = value["nativeCapacityReport"] == true;
                 let master_ms = super::boot_ms()
                     .saturating_sub(started)
                     .saturating_sub(health_ms);
@@ -520,17 +528,23 @@ async fn heartbeat(
                     last_report = finished;
                 }
             }
-            Ok(response) => tracing::warn!(
-                status = response.status().as_u16(),
-                elapsed_ms = super::boot_ms().saturating_sub(started),
-                "Node heartbeat rejected"
-            ),
-            Err(error) => tracing::warn!(
-                timeout = error.is_timeout(),
-                connect = error.is_connect(),
-                elapsed_ms = super::boot_ms().saturating_sub(started),
-                "Node heartbeat transport failed"
-            ),
+            Ok(response) => {
+                send_native_capacity = false;
+                tracing::warn!(
+                    status = response.status().as_u16(),
+                    elapsed_ms = super::boot_ms().saturating_sub(started),
+                    "Node heartbeat rejected"
+                );
+            }
+            Err(error) => {
+                send_native_capacity = false;
+                tracing::warn!(
+                    timeout = error.is_timeout(),
+                    connect = error.is_connect(),
+                    elapsed_ms = super::boot_ms().saturating_sub(started),
+                    "Node heartbeat transport failed"
+                );
+            }
         }
         tokio::select! {
             () = stop.cancelled() => return Ok(()),

@@ -451,7 +451,13 @@ impl Input {
                 path.split('/').collect::<Vec<_>>().as_slice(),
                 ["", "api", "skills", _, _, "bundle"]
             );
-        let limit = if path.starts_with("/internal/node-workspace/") && large {
+        let limit = if path == "/internal/nodes/heartbeat"
+            && parts.method == "POST"
+            && crate::nodes::bearer(&parts.headers).is_some_and(|token| token.len() == 43)
+        {
+            // The bounded native report can carry several 4,096-entry maps.
+            4 * 1024 * 1024
+        } else if path.starts_with("/internal/node-workspace/") && large {
             2_000_000
         } else if path == "/api/plugins/packages" && parts.method == "POST" {
             cairn_plugin_api::MAX_FRAME_BYTES

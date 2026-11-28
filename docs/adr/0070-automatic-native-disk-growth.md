@@ -93,8 +93,9 @@ kernels advertising `UBLK_F_UPDATE_SIZE`. Firecracker paired disks retain their
 existing behavior. Old managers/controllers and unsupported kernels keep their
 existing allowance and hard stop. Already negotiated nodes with missing measurements
 wait for current observations rather than reverting to legacy admission.
-The original disk-growth report remains decodable by older managers. Native
-accounting travels in an optional heartbeat extension.
+The original disk-growth report remains decodable by older managers. The
+controller's bounded native inventory travels in a heartbeat extension after
+the manager advertises that it can receive it.
 
 On a preferred eligible native node, an admission shortfall can trigger early
 expiration of the oldest inactive environment with measured reclaimable

@@ -62,22 +62,22 @@ impl InitialPreparationBound {
 /// Admission can precede the frozen seed offer. Use the transfer bounds when
 /// deciding whether to discard a workspace to make room for this preparation.
 pub(super) fn initial_preparation_bound(run: &Value) -> InitialPreparationBound {
-    preparation_bound(run, SEED_BUDGET_BYTES, super::files::MAX_ENTRIES, false)
+    let archives = crate::service::run_projects(run)
+        .into_iter()
+        .filter(|project| project["sourceMode"] != "local")
+        .count() as u64;
+    let mut bound = preparation_bound(SEED_BUDGET_BYTES, super::files::MAX_ENTRIES, archives);
+    bound.home.inodes += archives * (crate::project_archives::MAX_ARCHIVE_ENTRIES as u64 + 1);
+    bound
 }
 
-fn preparation_bound(
-    run: &Value,
-    payload: u64,
-    seed_entries: u64,
-    measured: bool,
-) -> InitialPreparationBound {
+fn preparation_bound(payload: u64, seed_entries: u64, archives: u64) -> InitialPreparationBound {
     let seed = payload
         + (seed_entries + 3) * super::files::ENTRY_ALLOCATION
         + skill_cache::CACHE_WRITE_MARGIN
         + 2 * crate::native::disk::MIB;
     let entries = seed_entries + skill_cache::MAX_ENTRIES as u64 + 8;
-    let projects = crate::service::run_projects(run).len() as u64;
-    if projects == 0 {
+    if archives == 0 {
         return InitialPreparationBound {
             staging_bytes: seed,
             staging_inodes: entries,
@@ -89,18 +89,12 @@ fn preparation_bound(
         };
     }
     // A full replacement can coexist with a partial seed and its archive cache.
-    // A measured seed already includes the authorized project source trees.
-    let archive_entries = if measured {
-        projects
-    } else {
-        projects * (crate::project_archives::MAX_ARCHIVE_ENTRIES as u64 + 1)
-    };
     InitialPreparationBound {
         staging_bytes: 2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB,
-        staging_inodes: 2 * entries + 2 * projects,
+        staging_inodes: 2 * entries + 2 * archives,
         home: WorkSeed {
             payload_bytes: payload,
-            inodes: entries + archive_entries,
+            inodes: entries,
         },
         project: WorkSeed::default(),
     }
@@ -109,7 +103,7 @@ fn preparation_bound(
 pub(super) fn prepared_seed_bound(
     root: &Path,
     project: &Path,
-    run: &Value,
+    archives: u64,
 ) -> Result<InitialPreparationBound> {
     let project_path = project
         .strip_prefix(root)
@@ -139,7 +133,7 @@ pub(super) fn prepared_seed_bound(
             "The full native seed exceeds the transfer limit.",
         ));
     }
-    let mut bound = preparation_bound(run, payload, entries, true);
+    let mut bound = preparation_bound(payload, entries, archives);
     // The initial transfer includes attachments and prior staging generations.
     // Only the current project and the provider home are copied into the quota.
     home.inodes += skill_cache::MAX_ENTRIES as u64 + 8;
@@ -1449,7 +1443,7 @@ mod seed_tests {
             .unwrap()
             .set_len(32 * 1024 * 1024)
             .unwrap();
-        let bound = prepared_seed_bound(root.path(), &project, &Value::Null).unwrap();
+        let bound = prepared_seed_bound(root.path(), &project, 0).unwrap();
         assert!(bound.staging_bytes > 32 * 1024 * 1024);
         assert_eq!(bound.workload(false).payload_bytes, 192);
         assert_eq!(bound.workload(true).payload_bytes, 64);

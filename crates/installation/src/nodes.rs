@@ -1302,6 +1302,7 @@ struct HeartbeatReply {
     storage_policy: crate::storage::policy::Configuration,
     #[serde(skip_serializing_if = "Value::is_null")]
     disk_growth: Value,
+    native_capacity_report: bool,
     heartbeat_interval_ms: i64,
     disconnect_timeout_ms: i64,
 }
@@ -1411,11 +1412,14 @@ fn record_heartbeat(
     }
     node.execution_ready = execution_ready(&serde_json::to_value(&node)?, body, expected);
     let mut disk_boundary = serde_json::to_value(&node)?;
-    let disk_growth = disk_capacity::report(
-        db,
-        &mut disk_boundary,
-        &disk_capacity::heartbeat_report(body),
-    )?;
+    let report = disk_capacity::heartbeat_report(body);
+    let disk_growth = if disk_capacity::requires_extended_report(db, &disk_boundary, body, &report)?
+    {
+        disk_boundary["diskCapacity"] = Value::Null;
+        Value::Null
+    } else {
+        disk_capacity::report(db, &mut disk_boundary, &report)?
+    };
     node.disk_growth_protocol = decode(disk_boundary["diskGrowthProtocol"].clone())?;
     node.disk_capacity = decode(disk_boundary["diskCapacity"].clone())?;
     db.save_node(&node)?;
@@ -1426,6 +1430,7 @@ fn record_heartbeat(
             .ok_or_else(|| Error::not_found("Node missing."))?,
         native_mode: node.native_mode_request.clone().unwrap_or_default(),
         disk_growth,
+        native_capacity_report: node.capabilities.backend == NodeBackend::Native,
         node_id,
         accepting: node.accepting,
         slots: u64::from(node.slots()),

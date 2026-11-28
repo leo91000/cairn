@@ -201,6 +201,30 @@ pub(crate) async fn checkout_authorized(
     Ok(true)
 }
 
+fn archive_project<'a>(projects: &'a [Value], workspace: &Value) -> Option<&'a Value> {
+    workspace["revision"].as_str()?;
+    projects
+        .iter()
+        .find(|project| project["id"] == workspace["projectId"] && project["sourceMode"] != "local")
+}
+
+/// Only an entirely archiveable prepared set can use the archive/fallback
+/// path. Local projects transfer the single full seed.
+pub(crate) fn archiveable_workspaces(run: &Value, workspaces: &Value) -> u64 {
+    let Some(workspaces) = workspaces.as_array() else {
+        return 0;
+    };
+    let projects = crate::service::run_projects(run);
+    if workspaces
+        .iter()
+        .all(|workspace| archive_project(&projects, workspace).is_some())
+    {
+        workspaces.len() as u64
+    } else {
+        0
+    }
+}
+
 pub(crate) async fn run_archives(
     s: &Service,
     run: &Value,
@@ -210,15 +234,10 @@ pub(crate) async fn run_archives(
     let projects = crate::service::run_projects(run);
     let mut archives = Vec::new();
     for entry in run["workspaces"].as_array().into_iter().flatten() {
-        let Some(project) = projects
-            .iter()
-            .find(|p| p["id"] == entry["projectId"] && p["sourceMode"] != "local")
-        else {
+        let Some(project) = archive_project(&projects, entry) else {
             return Ok(None);
         };
-        let Some(revision) = entry["revision"].as_str() else {
-            return Ok(None);
-        };
+        let revision = text(entry, "revision");
         let archive = async {
             let source =
                 crate::execution::project_seed_source(root, plan, text(project, "id")).await?;

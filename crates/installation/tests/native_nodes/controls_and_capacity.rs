@@ -1323,6 +1323,13 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
         (4, 32768, 40960, "replay an allowance already issued"),
         (5, 40960, 49152, "physical retirement confirmed"),
         (6, 49152, 57344, "active-only reservations"),
+        (
+            7,
+            57344,
+            57344,
+            "basic reconnect keeps negotiated capacity closed",
+        ),
+        (8, 57344, 65536, "extended observations resume growth"),
     ] {
         if boot_ms == 3 || boot_ms == 5 {
             let mut state = json!({"id": reclaim, "victim": victim});
@@ -1349,8 +1356,35 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
                 "requests": [{ "attemptId": attempt, "currentMiB": current }]
             }
         });
-        if boot_ms >= 3 {
+        body["nativeCapacityReport"] = true.into();
+        if boot_ms >= 3 && boot_ms != 7 {
             body["nativeDiskCapacity"] = json!({ "stamp": {"bootId": boot, "bootMs": boot_ms} });
+        }
+        if boot_ms == 6 {
+            let mut retained = serde_json::Map::new();
+            let mut quotas = serde_json::Map::new();
+            let mut footprints = serde_json::Map::new();
+            for _ in 0..1024 {
+                let run = id();
+                let attempt = id();
+                retained.insert(run.clone(), json!(10 * 1024 * 1024));
+                quotas.insert(
+                    run.clone(),
+                    json!({
+                        "attemptId": attempt, "bytes": 10 * 1024 * 1024, "inodes": 32
+                    }),
+                );
+                footprints.insert(
+                    run,
+                    json!({
+                        "attemptId": attempt, "bytes": 10 * 1024 * 1024
+                    }),
+                );
+            }
+            body["diskGrowth"]["retainedBytes"] = retained.into();
+            body["nativeDiskCapacity"]["retainedQuota"] = quotas.into();
+            body["nativeDiskCapacity"]["reclaimable"] = footprints.into();
+            assert!(body.to_string().len() > 150_000);
         }
         let request = Request::builder()
             .method("POST")
@@ -1363,6 +1397,22 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
         let response = common::send(&f.router, request).await;
         assert_eq!(response.status(), StatusCode::OK);
         let reply = read_json(response).await;
+        assert_eq!(reply["nativeCapacityReport"], true);
+        if boot_ms == 7 {
+            assert!(reply["diskGrowth"].is_null());
+            assert_eq!(
+                f.service
+                    .store
+                    .attempt(&attempt)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .resources
+                    .disk_mi_b,
+                expected
+            );
+            continue;
+        }
         assert_eq!(reply["diskGrowth"]["nativePoolActiveAllowancesOnly"], true);
         assert_eq!(
             reply["diskGrowth"]["grants"][0]["allowanceMiB"], expected,

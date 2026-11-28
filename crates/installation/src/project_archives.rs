@@ -8,7 +8,8 @@ mod tests;
 
 pub(crate) use archive::MAX_ENTRIES as MAX_ARCHIVE_ENTRIES;
 pub(crate) use manager::{
-    catalog, checkout, checkout_authorized, maintain, run_archives, serve_cached, serve_run,
+    archiveable_workspaces, catalog, checkout, checkout_authorized, maintain, run_archives,
+    serve_cached, serve_run,
 };
 pub(crate) use node::{abandon_stage, foreground_waiter, prefetch, stage};
 

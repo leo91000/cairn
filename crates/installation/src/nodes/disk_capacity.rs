@@ -547,6 +547,33 @@ fn model(
     }
 }
 
+/// A reconnect first uses the legacy-sized heartbeat. While it negotiates
+/// extension delivery, a previously measured node must not lose its live
+/// preparation charges or grow an allowance using legacy accounting.
+pub(super) fn requires_extended_report(
+    db: &Db<'_>,
+    node: &Value,
+    heartbeat: &Value,
+    report: &Value,
+) -> Result<bool> {
+    if report["stamp"].is_object() || !crate::native::policy::node_native(node) {
+        return Ok(false);
+    }
+    let id = text(node, "id");
+    if heartbeat["nativeCapacityReport"] == true
+        && db
+            .get(PRESSURE_SAMPLES, &format!("{PRESSURE_SAMPLES}:{id}"))?
+            .is_some()
+    {
+        return Ok(true);
+    }
+    Ok(db.0.query_row(
+        "SELECT EXISTS (SELECT 1 FROM records JOIN attempts ON attempts.id=json_extract(records.data,'$.attemptId')
+         WHERE records.kind=? AND json_extract(records.data,'$.nodeId')=? AND attempts.released=0)",
+        [STAGE_RESERVATIONS, id], |row| row.get(0),
+    )?)
+}
+
 fn measurement_key(node: &str) -> String {
     format!("{PRESSURE_MEASUREMENTS}:{node}")
 }

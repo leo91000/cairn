@@ -349,7 +349,7 @@ impl Execution<'_> {
                         &admission,
                         &runner,
                         &self.directory,
-                        Path::new(text(&staged.prepared, "projectRoot")),
+                        &staged.prepared,
                         &staged.authorization,
                     )
                     .await?;

@@ -378,7 +378,7 @@ enum PreparationSource<'a> {
     Deferred,
     Ready {
         directory: &'a std::path::Path,
-        project: &'a std::path::Path,
+        workspace: &'a Value,
         authorization: &'a crate::plugins::run_credentials::Authorization,
     },
 }
@@ -388,7 +388,7 @@ pub(crate) async fn reserve_prepared(
     run: &Value,
     attempt: &str,
     source: &std::path::Path,
-    project: &std::path::Path,
+    workspace: &Value,
     authorization: &crate::plugins::run_credentials::Authorization,
 ) -> Result<Value> {
     reserve_with_preparation(
@@ -397,7 +397,7 @@ pub(crate) async fn reserve_prepared(
         attempt,
         PreparationSource::Ready {
             directory: source,
-            project,
+            workspace,
             authorization,
         },
     )
@@ -407,14 +407,14 @@ pub(crate) async fn reserve_prepared(
 
 async fn inspect_preparation(
     source: &std::path::Path,
-    project: &std::path::Path,
+    workspace: &Value,
     run: &Value,
 ) -> Result<super::workspace::InitialPreparationBound> {
     let source = source.to_owned();
-    let project = project.to_owned();
-    let run = run.clone();
+    let project = std::path::PathBuf::from(text(workspace, "projectRoot"));
+    let archives = crate::project_archives::archiveable_workspaces(run, &workspace["workspaces"]);
     tokio::task::spawn_blocking(move || {
-        super::workspace::prepared_seed_bound(&source, &project, &run)
+        super::workspace::prepared_seed_bound(&source, &project, archives)
     })
     .await
     .map_err(Error::internal)?
@@ -433,12 +433,12 @@ async fn reserve_with_preparation(
         PreparationSource::Deferred => (None, None, PreparationProof::PrepareLocally),
         PreparationSource::Ready {
             directory,
-            project,
+            workspace,
             authorization,
         } => {
             authorization.recheck().await?;
             (
-                Some((directory, project)),
+                Some((directory, workspace)),
                 Some(authorization),
                 PreparationProof::InspectSource,
             )
@@ -481,10 +481,10 @@ async fn reserve_with_preparation(
                     .map_err(|error| invalid_seed.unwrap_or(error));
             }
             Reservation::Pressure(Pressure::InspectPreparation) => {
-                let Some((directory, project)) = prepared_paths else {
+                let Some((directory, workspace)) = prepared_paths else {
                     return Ok(None);
                 };
-                match inspect_preparation(directory, project, &run).await {
+                match inspect_preparation(directory, workspace, &run).await {
                     Ok(bound) => proof = PreparationProof::Measured(bound),
                     Err(error) => {
                         invalid_seed = Some(error);
@@ -505,9 +505,10 @@ async fn reserve_with_preparation(
         };
         // The worker still owns this prepared manager seed. Re-read its
         // bounds just before the transaction that can expire another run.
-        if let (PreparationProof::Measured(_), Some((directory, project))) = (proof, prepared_paths)
+        if let (PreparationProof::Measured(_), Some((directory, workspace))) =
+            (proof, prepared_paths)
         {
-            match inspect_preparation(directory, project, &run).await {
+            match inspect_preparation(directory, workspace, &run).await {
                 Ok(bound) => proof = PreparationProof::Measured(bound),
                 Err(error) => {
                     invalid_seed = Some(error);
@@ -2675,7 +2676,7 @@ mod tests {
                 std::fs::create_dir(&project)?;
                 std::fs::write(project.join("seed"), b"prepared source")?;
                 measured_request.preparation = PreparationProof::Measured(
-                    super::super::workspace::prepared_seed_bound(source.path(), &project, &run)?,
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
                 );
                 assert_eq!(
                     snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
@@ -2685,6 +2686,36 @@ mod tests {
                         victim: oldest.clone(),
                     })
                 );
+
+                // Small local projects need one transfer, even with catalog
+                // and revision metadata. Archiveable projects can take the
+                // partial-then-full transfer path on the same controller.
+                let mut local_run = run.clone();
+                local_run["resources"]["diskMiB"] = (8 * 1024).into();
+                let project_id = id();
+                local_run["snapshot"]["projects"] = json!([{"id": project_id, "sourceMode": "local"}]);
+                let workspaces = json!([{"projectId": project_id, "revision": "fixture"}]);
+                let archives = crate::project_archives::archiveable_workspaces(&local_run, &workspaces);
+                assert_eq!(archives, 0);
+                let mut local = Request::new(&local_run, &snapshot.access, &snapshot.checkpoint);
+                local.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, archives)?,
+                );
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(super::super::disk_capacity::StagingCapacity {
+                    headroom_bytes: 512 * MIB, ..staging
+                });
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                assert_eq!(snapshot.select(db, &local, true)?.node["id"], primary);
+                let mut git_run = local_run.clone();
+                git_run["snapshot"]["projects"][0]["sourceMode"] = "git".into();
+                let archives = crate::project_archives::archiveable_workspaces(&git_run, &workspaces);
+                assert_eq!(archives, 1);
+                local.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, archives)?,
+                );
+                assert_eq!(snapshot.select(db, &local, true)?.node["id"], fallback);
 
                 // Retained journals get their first direct quota during
                 // controller startup. They can resume with a full allowance,
@@ -2737,7 +2768,7 @@ mod tests {
                 small_allowance["resources"] = json!({"diskMiB":16 * 1024});
                 let mut small = Request::new(&small_allowance, &snapshot.access, &snapshot.checkpoint);
                 small.preparation = PreparationProof::Measured(
-                    super::super::workspace::prepared_seed_bound(source.path(), &project, &small_allowance)?,
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
                 );
                 assert!(
                     snapshot.pressure(db, &small, true, Some(&ready), &HashSet::new())?.is_none(),
@@ -2745,14 +2776,14 @@ mod tests {
                 );
                 seed.set_len(16 * 1024 * MIB - 1)?;
                 small.preparation = PreparationProof::Measured(
-                    super::super::workspace::prepared_seed_bound(source.path(), &project, &small_allowance)?,
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
                 );
                 assert!(
                     snapshot.pressure(db, &small, true, Some(&ready), &HashSet::new())?.is_none(),
                     "allocation rounding and metadata must also fit the task's byte quota",
                 );
                 seed.set_len(33 * 1024 * MIB)?;
-                assert!(super::super::workspace::prepared_seed_bound(source.path(), &project, &run).is_err());
+                assert!(super::super::workspace::prepared_seed_bound(source.path(), &project, 0).is_err());
                 snapshot.nodes[0]["limits"]["diskMiB"] = 102400.into();
 
                 // A measured seed can require a larger oldest prefix than
@@ -2762,7 +2793,7 @@ mod tests {
                 peak_run["resources"]["diskMiB"] = (16 * 1024).into();
                 let mut peak_request = Request::new(&peak_run, &snapshot.access, &snapshot.checkpoint);
                 peak_request.preparation = PreparationProof::Measured(
-                    super::super::workspace::prepared_seed_bound(source.path(), &project, &peak_run)?,
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
                 );
                 let separate = staging;
                 let shared = super::super::disk_capacity::StagingCapacity {
