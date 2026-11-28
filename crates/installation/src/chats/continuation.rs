@@ -160,11 +160,15 @@ pub(super) fn cancel(db: &Db<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Explicit Stop settles the original migrated occurrence without overwriting
-/// the live conversation's completed reply.
+/// Stopping a parked wait settles the original occurrence. An executing or
+/// recovering attempt records its result after the worker actually stops it.
 pub(crate) fn stop_for_run(db: &Db<'_>, run: &str) -> Result<bool> {
     let waiting = cancel_for_run(db, run)?;
-    if waiting && let Some(state) = db.run_state(run)? {
+    if waiting
+        && let Some(state) = db.run_state(run)?
+        && !state.status.is_active()
+        && !state.recovery_pending
+    {
         record_stopped_occurrence(db, state)?;
     }
     Ok(waiting)

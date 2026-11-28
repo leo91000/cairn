@@ -2797,6 +2797,53 @@ fn seed_migrated_recovery_wait(db: &Db<'_>, chat: &str, run: &str) -> Result<()>
 }
 
 #[tokio::test]
+async fn stopping_a_running_migrated_mission_waits_for_worker_settlement() {
+    let (_root, service, chat, run, _workspace) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            db.change_run(
+                &run,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Running),
+                    ..Default::default()
+                },
+            )?;
+            seed_migrated_recovery_wait(db, &chat, &run)?;
+
+            let executing = std::collections::HashSet::from([run.clone()]);
+            crate::worker::control::stop_chat_in(db, &chat, &executing)?;
+            assert!(db.wakeup(true, &chat)?.is_none());
+            let active = db.run_state(&run)?.unwrap();
+            assert_eq!(active.status, RunStatus::Running);
+            assert!(active.cancel_requested_at.is_some());
+            assert!(db.unsettled_migrated_occurrence(&chat, &run)?);
+
+            let settled_at = now();
+            db.change_run(
+                &run,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Cancelled),
+                    finished_at: Some(Some(settled_at)),
+                    ..Default::default()
+                },
+            )?;
+            let settled: (String, i64) = db.0.query_row(
+                "SELECT json_extract(origin,'$.legacyRun.status'),
+                    json_extract(origin,'$.legacyRun.finishedAt')
+             FROM hook_rule_conversations WHERE chat_id=?",
+                [&chat],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(settled, ("cancelled".into(), settled_at));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn failed_finalization_clears_a_migrated_conversation_wakeup() {
     let (_root, service, chat, run, _workspace) = fixture().await;
     service
