@@ -90,7 +90,7 @@ test('a Clock zone missing from the browser stays readable and editable in UTC',
   })
 
   await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-  await page.getByLabel('Schedule', { exact: true }).selectOption('cron')
+  await page.getByRole('combobox', { name: 'Schedule', exact: true }).selectOption('cron')
   await page.getByRole('button', { name: 'Preview next runs' }).click()
   const occurrences = page.getByRole('list', { name: 'Upcoming runs' }).getByRole('listitem')
   await expect(occurrences).toHaveCount(5)
