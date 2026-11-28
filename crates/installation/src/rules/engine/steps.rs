@@ -927,6 +927,37 @@ pub(super) struct Act {
     pub(super) input: Json,
 }
 
+/// The quick schedule and migrated missions have one guarded launch.
+fn guarded_clock_launch(definition: &cairn_contracts::HookRuleDefinition) -> bool {
+    let [
+        RuleNode::If {
+            condition,
+            then,
+            otherwise,
+            ..
+        },
+    ] = definition.steps.as_slice()
+    else {
+        return false;
+    };
+    let cairn_contracts::RuleCondition::Not { condition } = condition else {
+        return false;
+    };
+    matches!(
+        definition.trigger,
+        cairn_contracts::HookRuleTrigger::Clock { .. }
+    ) && matches!(
+        condition.as_ref(),
+        cairn_contracts::RuleCondition::RuleConversationWorking {}
+    ) && matches!(
+        then.as_slice(),
+        [RuleNode::Action {
+            action: RuleAction::StartAgent { .. },
+            ..
+        }]
+    ) && otherwise.is_empty()
+}
+
 /// Runs a conversation action. Its effect and its record share one transaction, so it
 /// is never ambiguous: a failure leaves nothing done and is recorded as such.
 pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
@@ -960,11 +991,19 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
         .unwrap_or_default();
     let depth = conversations::chain_depth(&triggering.event).saturating_add(1);
     let meters = conversations::meters(&action);
+    let guard_working = matches!(action, RuleAction::StartAgent { .. })
+        && guarded_clock_launch(&version.definition);
     let effect = action.clone();
     let (step, result) = s
         .store
         .transaction(move |db| {
             if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
+                return Ok((Step::Done, None));
+            }
+            // Input can arrive for the earlier conversation during preparation.
+            // Recheck before admitting this slot or consuming its budget.
+            if guard_working && conversations::rule_has_working_conversation(db, &row.id)? {
+                db.save_hook_triggering(&triggering, "completed", None, None)?;
                 return Ok((Step::Done, None));
             }
             let mut acting = triggering.clone();
@@ -1381,6 +1420,132 @@ pub(crate) fn get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_guarded_clock_launch_skips_work_queued_after_planning() {
+        use crate::run_fixture::DbRunFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Arc::new(
+            Service::new(crate::common::config(root.path()))
+                .await
+                .unwrap(),
+        );
+        let (acting, earlier_run) = service.store.transaction(|db| {
+            let rule = id();
+            db.0.execute(
+                "INSERT INTO hook_rules(id,creator_account_id,creator_owner,revision,version,created_at,updated_at)
+                 VALUES(?1,'owner',1,'revision',1,1,1)",
+                [&rule],
+            )?;
+            let definition: cairn_contracts::HookRuleDefinition = serde_json::from_value(json!({
+                "name": "Guarded schedule",
+                "description": "",
+                "executionAgentId": crate::config::MAIN_AGENT_ID,
+                "trigger": { "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" },
+                "limits": cairn_contracts::HookRuleLimits::default(),
+                "steps": [{
+                    "type": "if", "id": "guard",
+                    "condition": { "type": "not", "condition": { "type": "ruleConversationWorking" } },
+                    "then": [{
+                        "type": "action", "id": "start",
+                        "action": {
+                            "type": "startAgent", "agentId": crate::config::MAIN_AGENT_ID,
+                            "prompt": { "type": "literal", "value": "Check in." },
+                        },
+                    }],
+                    "otherwise": [],
+                }],
+            }))?;
+            let RuleNode::If { then, .. } = &definition.steps[0] else {
+                unreachable!()
+            };
+            let node = then[0].clone();
+            let version = VersionRow {
+                rule_id: rule.clone(),
+                version: 1,
+                definition,
+                saved_by: "owner".into(),
+                source: cairn_contracts::HookRuleSource::App,
+                conversation_id: None,
+                native_grant: json!({}),
+                saved_at: 1,
+            };
+            db.insert_hook_rule_version(&version, &[])?;
+            let triggering = db.insert_rule_triggering(&rule, 1, "clock:1", "{}", now())?.unwrap();
+            let (earlier_run, earlier_chat) = (id(), id());
+            db.add_run_fixture(&json!({
+                "id": earlier_run, "taskId": earlier_chat, "trigger": "chat",
+                "status": "succeeded", "createdAt": 1, "finishedAt": 2,
+            }), None)?;
+            db.save_conversation_boundary(&json!({ "id": earlier_chat, "runId": earlier_run }))?;
+            db.0.execute(
+                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,run_id,created_at)
+                 VALUES(?1,'owner',?2,?3,'{}',?4,1)",
+                params![earlier_chat, crate::config::MAIN_AGENT_ID, rule, earlier_run],
+            )?;
+            assert!(!conversations::rule_has_working_conversation(db, &rule)?);
+            let row = db.hook_rule(&rule)?.unwrap();
+            assert!(blocked(db, &row, &version)?.is_none());
+            Ok((Act {
+                triggering: db.hook_triggering(&triggering)?.unwrap(),
+                row,
+                version,
+                node,
+                position: 0,
+                cursor: Cursor::default(),
+                input: json!({ "agentId": crate::config::MAIN_AGENT_ID, "prompt": "Check in." }),
+            }, earlier_run))
+        }).await.unwrap();
+        let rule = acting.row.id.clone();
+        let triggering = acting.triggering.id.clone();
+        let RuleNode::Action { action, .. } = &acting.node else {
+            unreachable!()
+        };
+        conversations::prepare(&service, &acting.row, action, &acting.input)
+            .await
+            .unwrap();
+
+        // The plan selected StartAgent while the prior chat was idle. A
+        // separate writer queues its next turn before this start can commit.
+        service
+            .store
+            .transaction(move |db| {
+                db.change_run(
+                    &earlier_run,
+                    crate::runs::RunChanges {
+                        status: Some(crate::run_status::RunStatus::Queued),
+                        finished_at: Some(None),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(matches!(act(&service, acting).await.unwrap(), Step::Done));
+        service
+            .store
+            .read(move |db| {
+                let origins: i64 = db.0.query_row(
+                    "SELECT count(*) FROM hook_rule_conversations WHERE rule_id=?",
+                    [&rule],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(origins, 1);
+                assert!(db.hook_triggering(&triggering)?.is_none());
+                let counted: i64 = db.0.query_row(
+                    "SELECT count(*) FROM hook_rule_conversation_counts WHERE rule_id=?",
+                    [&rule],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(counted, 0);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
+    }
 
     #[tokio::test]
     async fn member_work_leaves_executor_capacity_for_owner_rules() {

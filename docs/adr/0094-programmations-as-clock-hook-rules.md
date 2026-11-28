@@ -69,7 +69,8 @@ duplication et un éditeur sans code. Seul un déclencheur horaire manquait.
   cette règle travaille », est vrai tant qu’un tour est en file, en cours ou en
   attente d’un réveil. Une question sans réponse ne compte pas, pour qu’un oubli ne
   bloque pas la programmation indéfiniment. L’éditeur rapide l’utilise pour sauter le
-  déclenchement ; l’éditeur complet permet de l’enlever.
+  déclenchement et vérifie la condition dans la transaction qui admet ce lancement.
+  L’éditeur complet permet d’enlever la condition.
 - **Éditeur rapide** : « Programmer un agent » demande l’agent, le projet, le brief,
   le cron ou la date, et le fuseau, puis crée une règle ordinaire, comme un modèle de
   règles fourni par Cairn, dont l’agent d’exécution est l’agent démarré. On la modifie
