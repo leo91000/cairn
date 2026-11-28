@@ -1618,6 +1618,59 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         params![pending_wait_run_id, t0 + 12_000, t0 + 72_000],
     ).unwrap();
 
+    // A parked pre-upgrade conversation has two waits on finite mission
+    // runs, a normal chat dependency, and a plugin with opaque recorded data.
+    let waiter_chat = id();
+    conn.execute(
+        "INSERT INTO conversations(id,slug,agent_id,title,paused,lifecycle,revision,created_at,
+           updated_at,persisted_at,session_restart_requested,cancelled_by_deletion)
+         VALUES(?1,'waiter-chat',?2,'Waiting for earlier work',1,'active','r1',?3,?3,?3,0,0)",
+        params![waiter_chat, MAIN_AGENT_ID, t0],
+    )
+    .unwrap();
+    let native_condition = json!({ "type": "run_finished", "runId": blocked_run_id });
+    let native_observation = json!({
+        "state": "completed",
+        "type": "run_finished",
+        "runId": blocked_run_id,
+        "status": "succeeded",
+        "outcomeStatus": "needs_input",
+    });
+    let saved_group = json!({
+        "state": "timed_out", "type": "group", "mode": "all",
+        "members": [
+            { "condition": { "type": "run_finished", "runId": queued_id }, "result": null },
+            { "condition": native_condition, "result": native_observation },
+            { "condition": { "type": "run_finished", "runId": converted_run }, "result": null },
+            {
+                "condition": { "type": "plugin", "pluginId": "fixture", "conditionType": "result", "input": {} },
+                "result": { "state": "completed", "outcomeStatus": "needs_input", "pluginResult": { "outcomeStatus": "needs_input" } },
+            },
+        ],
+    });
+    conn.execute(
+        "INSERT INTO durable_wakeups(key,chat_id,id,reason,seconds,created_at,wake_at,group_mode,observation)
+         VALUES(900,?1,'legacy-group','Wait for earlier work',60,?2,?3,'all',?4)",
+        params![waiter_chat, t0, t0 + 60_000, saved_group.to_string()],
+    ).unwrap();
+    for (position, target, observation) in [
+        (0, &queued_id, None),
+        (1, &blocked_run_id, Some(native_observation.to_string())),
+        (2, &converted_run, None),
+    ] {
+        conn.execute(
+            "INSERT INTO wait_conditions(wakeup_key,position,kind,target_run_id,observation)
+             VALUES(900,?1,'run_finished',?2,?3)",
+            params![position, target, observation],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO wait_conditions(wakeup_key,position,kind,plugin_id,condition_type,plugin_input,observation)
+         VALUES(900,3,'plugin','fixture','result','{}',?1)",
+        [saved_group["members"][3]["result"].to_string()],
+    ).unwrap();
+
     let interrupted_run = id();
     conn.execute(
         "INSERT INTO runs(id,task_id,status,trigger,created_at,started_at,finished_at,session_id,snapshot,boundary, \
@@ -1901,6 +1954,22 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         )
         .unwrap();
     assert_eq!(wakeup_chat_id, waiting_chat_id);
+    let condition_kinds = migrated
+        .prepare("SELECT kind FROM wait_conditions WHERE wakeup_key=900 ORDER BY position")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        condition_kinds,
+        [
+            "legacy_run_finished",
+            "legacy_run_finished",
+            "run_finished",
+            "plugin"
+        ]
+    );
     let waiting_status: String = migrated
         .query_row(
             "SELECT status FROM runs WHERE id=?1",
@@ -2198,6 +2267,35 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     };
+    let retained_group = service
+        .store
+        .read(move |db| {
+            Ok(serde_json::to_value(
+                db.wakeup(true, &waiter_chat)?.unwrap(),
+            )?)
+        })
+        .await
+        .unwrap();
+    for path in [
+        "/members/1/observation/outcomeStatus",
+        "/observation/members/1/result/outcomeStatus",
+    ] {
+        assert_eq!(
+            retained_group.pointer(path).and_then(Value::as_str),
+            Some("blocked")
+        );
+    }
+    for path in [
+        "/members/3/observation/outcomeStatus",
+        "/members/3/observation/pluginResult/outcomeStatus",
+        "/observation/members/3/result/outcomeStatus",
+        "/observation/members/3/result/pluginResult/outcomeStatus",
+    ] {
+        assert_eq!(
+            retained_group.pointer(path).and_then(Value::as_str),
+            Some("needs_input")
+        );
+    }
     let old_link = get(
         &owner,
         &format!("/api/hook-rules/migrated/{disabled_mission_id}"),

@@ -1,13 +1,14 @@
 //! Current durable continuation SQL. Plugin input and typed result snapshots are the JSON boundaries.
 use crate::{
-    error::{Error, Result},
+    error::{Error, Result, required},
     store::Db,
 };
 use cairn_contracts::{
-    ChatWakeup, PluginWaitData, TimeCondition, WaitCondition, WaitMemberProgress,
+    ChatWakeup, PluginWaitData, TimeCondition, WaitCondition, WaitMemberProgress, WaitObservation,
 };
 use rusqlite::{OptionalExtension, Row, params};
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE durable_wakeups(
@@ -33,7 +34,7 @@ CREATE UNIQUE INDEX durable_wakeups_chat ON durable_wakeups(chat_id);
 CREATE TABLE wait_conditions(
     wakeup_key INTEGER NOT NULL REFERENCES durable_wakeups(key) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK(position>=0),
-    kind TEXT NOT NULL CHECK(kind IN ('run_finished','task_finished','job_finished','delay','at','plugin')),
+    kind TEXT NOT NULL CHECK(kind IN ('run_finished','legacy_run_finished','task_finished','job_finished','delay','at','plugin')),
     target_run_id TEXT,
     target_chat_id TEXT,
     plugin_id TEXT,
@@ -44,7 +45,7 @@ CREATE TABLE wait_conditions(
     display TEXT CHECK(display IS NULL OR json_valid(display)),
     next_check_at INTEGER CHECK(next_check_at BETWEEN 0 AND 9007199254740991),
     last_error TEXT,
-    CHECK((kind='run_finished' AND target_run_id IS NOT NULL AND target_chat_id IS NULL AND plugin_id IS NULL AND condition_type IS NULL AND project_id IS NULL AND plugin_input IS NULL)
+    CHECK((kind IN ('run_finished','legacy_run_finished') AND target_run_id IS NOT NULL AND target_chat_id IS NULL AND plugin_id IS NULL AND condition_type IS NULL AND project_id IS NULL AND plugin_input IS NULL)
        OR (kind='task_finished' AND target_chat_id IS NOT NULL AND target_run_id IS NULL AND plugin_id IS NULL AND condition_type IS NULL AND project_id IS NULL AND plugin_input IS NULL)
        OR (kind IN ('job_finished','delay','at') AND target_run_id IS NULL AND target_chat_id IS NULL AND plugin_id IS NULL AND condition_type IS NOT NULL AND project_id IS NULL AND plugin_input IS NULL)
        OR (kind='plugin' AND target_run_id IS NULL AND target_chat_id IS NULL AND plugin_id IS NOT NULL AND condition_type IS NOT NULL AND plugin_input IS NOT NULL)),
@@ -123,7 +124,7 @@ fn condition_row(
 ) -> rusqlite::Result<(WaitCondition, WaitMemberProgress)> {
     let kind: String = row.get(start)?;
     let condition = match kind.as_str() {
-        "run_finished" => WaitCondition::RunFinished {
+        "run_finished" | "legacy_run_finished" => WaitCondition::RunFinished {
             run_id: row.get(start + 1)?,
         },
         "task_finished" => WaitCondition::TaskFinished {
@@ -157,17 +158,50 @@ fn condition_row(
     Ok((condition, progress(row, start + 7)?))
 }
 
+fn normalize_observation(condition: &WaitCondition, observation: &mut WaitObservation) {
+    match condition {
+        WaitCondition::RunFinished { .. } | WaitCondition::TaskFinished { .. } => {
+            if observation.outcome_status.as_deref() == Some("needs_input") {
+                observation.outcome_status = Some("blocked".into());
+            }
+        }
+        WaitCondition::Group { conditions, .. } => {
+            if let Some(members) = &mut observation.members {
+                for (condition, member) in conditions.iter().zip(members) {
+                    if let Some(result) = &mut member.result {
+                        normalize_observation(condition, result);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn attach_conditions(
     wakeup: &mut ChatWakeup,
     mode: Option<String>,
     slots: Vec<(WaitCondition, WaitMemberProgress)>,
 ) {
     if let Some(mode) = mode {
-        let (conditions, progress) = slots.into_iter().unzip();
+        let (conditions, progress) = slots
+            .into_iter()
+            .map(|(condition, mut progress)| {
+                if let Some(observation) = &mut progress.observation {
+                    normalize_observation(&condition, observation);
+                }
+                (condition, progress)
+            })
+            .unzip();
         wakeup.condition = Some(WaitCondition::Group { mode, conditions });
         wakeup.members = Some(progress);
     } else {
         wakeup.condition = slots.into_iter().next().map(|(condition, _)| condition);
+    }
+    if let (Some(condition), Some(observation)) =
+        (&wakeup.condition, &mut wakeup.progress.observation)
+    {
+        normalize_observation(condition, observation);
     }
 }
 
@@ -292,7 +326,50 @@ impl Db<'_> {
         }
     }
 
+    // Migration marks only waits that already targeted a finite mission run.
+    // The wire condition stays run_finished, including when the caller reads it back.
+    pub(crate) fn legacy_wait_occurrence(
+        &self,
+        chat_id: &str,
+        wakeup_id: &str,
+        target_run_id: &str,
+    ) -> Result<Option<Value>> {
+        let occurrence: Option<Option<String>> = self
+            .0
+            .prepare_cached(
+                "SELECT json_extract(h.origin,'$.legacyRun')
+             FROM durable_wakeups w JOIN wait_conditions c ON c.wakeup_key=w.key
+             LEFT JOIN runs r ON r.id=c.target_run_id
+             LEFT JOIN hook_rule_conversations h ON h.chat_id=r.task_id AND h.run_id=r.id
+             WHERE w.chat_id=?1 AND w.id=?2 AND c.kind='legacy_run_finished' AND c.target_run_id=?3
+             LIMIT 1",
+            )?
+            .query_row(params![chat_id, wakeup_id, target_run_id], |row| row.get(0))
+            .optional()?;
+        occurrence
+            .map(|data| {
+                let data = required(data, "The original run no longer exists.")?;
+                Ok(serde_json::from_str(&data)?)
+            })
+            .transpose()
+    }
+
+    fn retained_legacy_targets(&self, chat_id: &str, wakeup_id: &str) -> Result<HashSet<String>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT c.target_run_id FROM durable_wakeups w
+             JOIN wait_conditions c ON c.wakeup_key=w.key
+             WHERE w.chat_id=?1 AND w.id=?2 AND c.kind='legacy_run_finished'",
+        )?;
+        Ok(statement
+            .query_map(params![chat_id, wakeup_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     fn write_wakeup(&self, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {
+        let legacy_targets = wakeup
+            .map(|wakeup| self.retained_legacy_targets(chat_id, &wakeup.id))
+            .transpose()?
+            .unwrap_or_default();
         self.0
             .execute("DELETE FROM durable_wakeups WHERE chat_id=?", [chat_id])?;
         let Some(w) = wakeup else {
@@ -358,7 +435,12 @@ impl Db<'_> {
             let (condition_kind, run, task, plugin, condition_type, project, input) =
                 match condition {
                     WaitCondition::RunFinished { run_id } => {
-                        ("run_finished", Some(run_id), None, None, None, None, None)
+                        let kind = if legacy_targets.contains(run_id) {
+                            "legacy_run_finished"
+                        } else {
+                            "run_finished"
+                        };
+                        (kind, Some(run_id), None, None, None, None, None)
                     }
                     WaitCondition::TaskFinished { chat_id } => {
                         ("task_finished", None, Some(chat_id), None, None, None, None)

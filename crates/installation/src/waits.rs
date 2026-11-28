@@ -574,8 +574,17 @@ fn check_dependencies(db: &Db<'_>, caller: &str, targets: Vec<String>) -> Result
             continue;
         };
         let owner = Owner::for_run(db, &run)?;
-        if let Some(condition) = owner.wakeup.as_ref().and_then(|w| w.condition.as_ref()) {
+        if let Some(wakeup) = &owner.wakeup
+            && let Some(condition) = &wakeup.condition
+        {
             for member in sources(condition) {
+                if let WaitCondition::RunFinished { run_id } = member
+                    && db
+                        .legacy_wait_occurrence(text(&run, "taskId"), &wakeup.id, run_id)?
+                        .is_some_and(|occurrence| occurrence["status"].is_string())
+                {
+                    continue;
+                }
                 if let Some(target) = dependency(db, member)? {
                     next.push(target);
                 }
@@ -698,6 +707,32 @@ fn native_result(
         }
         _ => Ok(None),
     }
+}
+
+fn persisted_native_result(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &ChatWakeup,
+    condition: &WaitCondition,
+) -> Result<Option<WaitObservation>> {
+    if let WaitCondition::RunFinished { run_id } = condition
+        && let Some(occurrence) =
+            db.legacy_wait_occurrence(text(run, "taskId"), &wakeup.id, run_id)?
+    {
+        return Ok(occurrence["status"].as_str().map(|status| WaitObservation {
+            state: "completed".into(),
+            kind: Some("run_finished".into()),
+            run_id: Some(run_id.clone()),
+            status: Some(status.into()),
+            outcome_status: occurrence["outcome"]["status"].as_str().map(str::to_owned),
+            waiting_on: occurrence["outcome"]["waitingOn"]
+                .as_str()
+                .map(str::to_owned),
+            finished_at: occurrence["finishedAt"].as_i64(),
+            ..Default::default()
+        }));
+    }
+    native_result(db, run, condition, wakeup.created_at)
 }
 
 pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
@@ -923,7 +958,7 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
                 return Some(recorded.clone());
             }
             if is_native(condition) {
-                native_result(db, run, condition, wakeup.created_at)
+                persisted_native_result(db, run, wakeup, condition)
                     .unwrap_or_else(|e| Some(unavailable(e)))
             } else {
                 None
@@ -994,7 +1029,7 @@ fn current_observation(
         return Ok(Some(unavailable(error)));
     }
     if is_native(condition) {
-        match native_result(db, run, condition, wakeup.created_at) {
+        match persisted_native_result(db, run, wakeup, condition) {
             Ok(Some(value)) => return Ok(Some(value)),
             Err(error) => return Ok(Some(unavailable(error))),
             _ => {}
@@ -1186,6 +1221,69 @@ mod background_wait_tests {
         assert!(jsonschema::is_valid(&schema, &request));
         request["mode"] = "all".into();
         assert!(!jsonschema::is_valid(&schema, &request));
+    }
+
+    #[tokio::test]
+    async fn a_migrated_wait_resolves_the_original_occurrence_after_the_chat_continues() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store.transaction(|db| {
+            let caller = id();
+            let target = id();
+            let target_run = id();
+            db.save_conversation_boundary(&json!({ "id": caller }))?;
+            db.save_conversation_boundary(&json!({ "id": target }))?;
+            let run_state = serde_json::from_value(json!({
+                "id": target_run,
+                "taskId": target,
+                "status": "queued",
+                "trigger": "chat",
+                "createdAt": 1,
+            }))?;
+            db.admit_run(&run_state, None, &json!({}), None)?;
+            db.0.execute(
+                "INSERT INTO hook_rule_conversations(chat_id, creator_account_id, agent_id, rule_id, origin, run_id, created_at)
+                 VALUES(?1,'fixture-owner',?2,?3,?4,?5,1)",
+                rusqlite::params![
+                    target,
+                    crate::config::MAIN_AGENT_ID,
+                    id(),
+                    json!({ "legacyRun": {
+                        "status": "succeeded",
+                        "finishedAt": 50,
+                        "outcome": { "status": "blocked" },
+                    }}).to_string(),
+                    target_run,
+                ],
+            )?;
+            let caller_run = json!({ "taskId": caller });
+            let mut wakeup: ChatWakeup = serde_json::from_value(json!({
+                "id": "stored-wait",
+                "messageId": null,
+                "reason": "Finish the mission",
+                "seconds": 60,
+                "createdAt": 10,
+                "wakeAt": 60_010,
+                "condition": { "type": "run_finished", "runId": target_run },
+            }))?;
+            let condition = wakeup.condition.clone().unwrap();
+            db.save_wakeup(&caller, Some(&wakeup))?;
+            db.0.execute("UPDATE wait_conditions SET kind='legacy_run_finished'", [])?;
+
+            // Resaving a wait updates the same logical condition. The ordinary
+            // follow-up still queued on the run does not hide the old outcome.
+            db.save_wakeup(&caller, Some(&wakeup))?;
+            assert_eq!(db.wakeup(true, &caller)?.unwrap().condition, Some(condition.clone()));
+            let original = persisted_native_result(db, &caller_run, &wakeup, &condition)?.unwrap();
+            assert_eq!(original.status.as_deref(), Some("succeeded"));
+            assert_eq!(original.outcome_status.as_deref(), Some("blocked"));
+            assert_eq!(original.finished_at, Some(50));
+
+            wakeup.id = "new-wait".into();
+            db.save_wakeup(&caller, Some(&wakeup))?;
+            assert!(persisted_native_result(db, &caller_run, &wakeup, &condition)?.is_none());
+            Ok(())
+        }).await.unwrap();
     }
 
     #[test]

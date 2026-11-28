@@ -257,6 +257,13 @@ pub(crate) fn upgrade_to_v39(writer: &mut Connection) -> Result<()> {
 
     rebuild_rule_tables(&tx)?;
 
+    // After runs move to conversations, the wire run ID alone cannot tell which
+    // existing waits referred to a finite mission occurrence.
+    tx.execute_batch(
+        "CREATE TEMP TABLE legacy_mission_run_ids(id TEXT PRIMARY KEY) WITHOUT ROWID;
+         INSERT INTO legacy_mission_run_ids SELECT id FROM runs WHERE trigger<>'chat';",
+    )?;
+
     let at = now();
     let known_owner = known_owner_account(&tx)?;
     let mut mission_meta = HashMap::new();
@@ -975,7 +982,7 @@ pub(crate) fn upgrade_to_v39(writer: &mut Connection) -> Result<()> {
             CREATE TABLE wait_conditions_v39(
                 wakeup_key INTEGER NOT NULL REFERENCES durable_wakeups_v39(key) ON DELETE CASCADE,
                 position INTEGER NOT NULL CHECK(position>=0),
-                kind TEXT NOT NULL CHECK(kind IN ('run_finished','task_finished','job_finished','delay','at','plugin')),
+                kind TEXT NOT NULL CHECK(kind IN ('run_finished','legacy_run_finished','task_finished','job_finished','delay','at','plugin')),
                 target_run_id TEXT,
                 target_chat_id TEXT,
                 plugin_id TEXT,
@@ -986,14 +993,22 @@ pub(crate) fn upgrade_to_v39(writer: &mut Connection) -> Result<()> {
                 display TEXT CHECK(display IS NULL OR json_valid(display)),
                 next_check_at INTEGER CHECK(next_check_at BETWEEN 0 AND 9007199254740991),
                 last_error TEXT,
-                CHECK((kind='run_finished' AND target_run_id IS NOT NULL AND target_chat_id IS NULL AND plugin_id IS NULL AND condition_type IS NULL AND project_id IS NULL AND plugin_input IS NULL)
+                CHECK((kind IN ('run_finished','legacy_run_finished') AND target_run_id IS NOT NULL AND target_chat_id IS NULL AND plugin_id IS NULL AND condition_type IS NULL AND project_id IS NULL AND plugin_input IS NULL)
                    OR (kind='task_finished' AND target_chat_id IS NOT NULL AND target_run_id IS NULL AND plugin_id IS NULL AND condition_type IS NULL AND project_id IS NULL AND plugin_input IS NULL)
                    OR (kind IN ('job_finished','delay','at') AND target_run_id IS NULL AND target_chat_id IS NULL AND plugin_id IS NULL AND condition_type IS NOT NULL AND project_id IS NULL AND plugin_input IS NULL)
                    OR (kind='plugin' AND target_run_id IS NULL AND target_chat_id IS NULL AND plugin_id IS NOT NULL AND condition_type IS NOT NULL AND plugin_input IS NOT NULL)),
                 PRIMARY KEY(wakeup_key,position)
             ) WITHOUT ROWID;
             INSERT INTO wait_conditions_v39
-            SELECT c.* FROM wait_conditions c JOIN durable_wakeups_v39 w ON w.key=c.wakeup_key;
+            SELECT c.wakeup_key,c.position,
+                CASE WHEN c.kind='run_finished' AND EXISTS(
+                    SELECT 1 FROM legacy_mission_run_ids m
+                    JOIN runs r ON r.id=m.id AND r.trigger='chat'
+                    WHERE m.id=c.target_run_id
+                ) THEN 'legacy_run_finished' ELSE c.kind END,
+                c.target_run_id,c.target_chat_id,c.plugin_id,c.condition_type,c.project_id,
+                c.plugin_input,c.observation,c.display,c.next_check_at,c.last_error
+            FROM wait_conditions c JOIN durable_wakeups_v39 w ON w.key=c.wakeup_key;
             DROP TABLE wait_conditions;
             DROP TABLE durable_wakeups;
             ALTER TABLE durable_wakeups_v39 RENAME TO durable_wakeups;
@@ -1001,6 +1016,8 @@ pub(crate) fn upgrade_to_v39(writer: &mut Connection) -> Result<()> {
             CREATE UNIQUE INDEX durable_wakeups_chat ON durable_wakeups(chat_id);",
         )?;
     }
+
+    tx.execute_batch("DROP TABLE legacy_mission_run_ids;")?;
 
     // Classify v38 personal state first, then normalize the current outcome and
     // the saved reply an interrupted compaction can restore after the upgrade.
