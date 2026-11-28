@@ -49,6 +49,7 @@ pub(crate) enum ReclaimState {
 
 pub(crate) struct BeforeRetirement {
     pub victim: String,
+    pub requesting_run: String,
     pub same_observation: bool,
 }
 
@@ -71,6 +72,7 @@ pub(crate) fn pressure_reclaim_state(
             serde_json::from_value(reclaim["before"]["stamp"].clone()).ok();
         BeforeRetirement {
             victim: text(&reclaim, "victim").to_owned(),
+            requesting_run: text(&reclaim, "requestingRun").to_owned(),
             same_observation: stamp.is_some()
                 && saved_stamp.as_ref() == stamp
                 && reclaim["before"]["capturedAt"] == captured_at,
@@ -126,7 +128,12 @@ pub(crate) fn confirm_pressure_release(
     Ok(())
 }
 
-pub(crate) fn reclaim_under_pressure(db: &Db<'_>, node: &str, victim: &str) -> Result<()> {
+pub(crate) fn reclaim_under_pressure(
+    db: &Db<'_>,
+    node: &str,
+    victim: &str,
+    requesting_run: &str,
+) -> Result<()> {
     let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
     let expiration = Expiration {
         preserve_pins: true,
@@ -138,6 +145,7 @@ pub(crate) fn reclaim_under_pressure(db: &Db<'_>, node: &str, victim: &str) -> R
         &json!({
             "id": pressure_reclaim_key(node),
             "victim": victim,
+            "requestingRun": requesting_run,
             "before": before,
         }),
     )?;

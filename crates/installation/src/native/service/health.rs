@@ -1,9 +1,20 @@
 //! Expensive diagnostics never own the controller liveness path.
 use super::*;
-use std::time::Instant;
+use std::{os::unix::fs::MetadataExt, time::Instant};
 
 const SAMPLE_PERIOD: Duration = Duration::from_secs(3);
 const MAX_SAMPLE_AGE: Duration = Duration::from_secs(15);
+
+const STAGING_PRESSURE: &str = "free space on the controller staging filesystem";
+
+fn staging_pressure(state: &Path, control: &Path, pool: &Path) -> Result<Option<&'static str>> {
+    if std::fs::metadata(control)?.dev() == std::fs::metadata(pool)?.dev() {
+        // Reclaiming a workspace can also improve staging on a shared device.
+        return Ok(None);
+    }
+    let free = disk::physical_headroom(state, control, &storage::policy::Policy::default(), None)?;
+    Ok((free <= disk::METADATA_RESERVE).then_some(STAGING_PRESSURE))
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Telemetry(Arc<Mutex<Option<(Instant, Value)>>>);
@@ -32,17 +43,23 @@ impl Controller {
     }
 
     async fn sample_health_once(&self) -> Result<Value> {
-        let state = self.state.clone();
-        let (capabilities, data_pool) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let capabilities = crate::nodes::connector::capabilities(&state)?;
-            systemd::tools(&crate::nodes::component_runtime())?;
-            // Filesystem, reflink support and quota enforcement of the pool;
-            // an unavailable pool is reported by the storage checks instead.
-            let data_pool = super::super::quota::describe(&state).ok();
-            Ok((capabilities, data_pool))
-        })
-        .await
-        .map_err(Error::internal)??;
+        let (state, control) = (self.state.clone(), self.data.clone());
+        let (capabilities, data_pool, pressure) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let capabilities = crate::nodes::connector::capabilities(&state)?;
+                systemd::tools(&crate::nodes::component_runtime())?;
+                // Filesystem, reflink support and quota enforcement of the pool;
+                // an unavailable pool is reported by the storage checks instead.
+                let data_pool = super::super::quota::describe(&state).ok();
+                let pressure = if data_pool.is_some() && disk::active_allowances_only(&state) {
+                    staging_pressure(&state, &control, &workspace::data_root(&state))?
+                } else {
+                    None
+                };
+                Ok((capabilities, data_pool, pressure))
+            })
+            .await
+            .map_err(Error::internal)??;
         let started_at = crate::config::now();
         let stamp = disk::active_allowances_only(&self.state)
             .then(crate::nodes::disk_capacity::PoolStamp::capture)
@@ -84,7 +101,7 @@ impl Controller {
             "exclusiveReservations": true,
             "budget": budget,
             "usage": usage,
-            "pressure": null,
+            "pressure": pressure,
             "diskGrowth": disk_growth,
             "storagePolicy": self.storage_policy.current().await,
             "dataPool": data_pool
@@ -114,6 +131,33 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_pool_reclamation_cannot_restore_headroom_to_a_separate_controller_disk() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let control = root.path();
+        let other = Path::new("/dev/shm");
+        let (total, _) = storage::policy::physical_space(control).unwrap();
+        let policy = storage::policy::Policy {
+            reserve_mi_b: total / disk::MIB + 1,
+            ..Default::default()
+        };
+        std::fs::write(
+            control.join("storage-policy.json"),
+            serde_json::to_vec(&policy).unwrap(),
+        )
+        .unwrap();
+
+        assert_ne!(
+            std::fs::metadata(control).unwrap().dev(),
+            std::fs::metadata(other).unwrap().dev()
+        );
+        assert_eq!(
+            staging_pressure(control, control, other).unwrap(),
+            Some(STAGING_PRESSURE)
+        );
+        assert_eq!(staging_pressure(control, control, control).unwrap(), None);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn stalled_physical_worker_does_not_delay_health_or_cancellation() {

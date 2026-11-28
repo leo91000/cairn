@@ -421,6 +421,7 @@ pub(crate) async fn reserve_authorized(
                     db,
                     &selected.0,
                     &selected.1,
+                    text(&current, "id"),
                 )?;
                 Ok(true)
             })
@@ -750,6 +751,18 @@ fn without_stale_target(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
     Ok(Some(automatic))
 }
 
+/// Live node choices can change without replacing an existing workspace.
+fn persisted_placement_request<'a>(
+    request: &Value,
+    current: Option<&'a Value>,
+) -> Option<&'a Value> {
+    current.filter(|current| {
+        request["placementTransition"] != true
+            && !super::run_agent(current).is_empty()
+            && super::run_agent(current) == super::run_agent(request)
+    })
+}
+
 fn reserve_in(db: &Db<'_>, run: &Value, attempt: &str, configured: bool) -> Result<Value> {
     if crate::environment_expiration::admission_blocked(db, text(run, "id"))? {
         return Err(Error::unavailable(
@@ -768,7 +781,9 @@ fn reserve_in(db: &Db<'_>, run: &Value, attempt: &str, configured: bool) -> Resu
     let awaiting_environment = persisted
         .as_ref()
         .is_some_and(|run| run["environmentState"] == "expired");
-    let run = if run["placementTransition"] == true
+    let run = if let Some(current) = persisted_placement_request(run, persisted.as_ref()) {
+        current
+    } else if run["placementTransition"] == true
         || (!awaiting_environment && policy(&run["snapshot"]["agent"])["backend"] != "auto")
     {
         run
@@ -923,6 +938,7 @@ impl Snapshot {
                     .push(attempt);
             }
         }
+        let mut pending = None;
         for candidate in candidates {
             let node = &candidate.node;
             let id = text(node, "id");
@@ -946,8 +962,15 @@ impl Snapshot {
                 model,
             );
             match pressure_reclaim_state(db, id, Some(&pressure.stamp), sample.captured_at)? {
-                ReclaimState::Waiting(_) => {
-                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                ReclaimState::Waiting(before) => {
+                    let wait = || Pressure::Waiting(text(node, "name").to_owned());
+                    if before.requesting_run == request.run_id() {
+                        return Ok(Some(wait()));
+                    }
+                    if ready.is_none() {
+                        pending.get_or_insert_with(wait);
+                    }
+                    continue;
                 }
                 ReclaimState::Failed(_) => continue,
                 ReclaimState::Available if needed == 0 => continue,
@@ -1054,7 +1077,7 @@ impl Snapshot {
                 }));
             }
         }
-        Ok(None)
+        Ok(pending)
     }
 }
 
@@ -1137,11 +1160,7 @@ fn check_in(
     }
     // A live placement edit can change the preferred or pinned node without
     // replacing the workspace. Re-read it before choosing an expiry victim.
-    let persisted = current.as_ref().filter(|current| {
-        run["placementTransition"] != true
-            && !super::run_agent(current).is_empty()
-            && super::run_agent(current) == super::run_agent(run)
-    });
+    let persisted = persisted_placement_request(run, current.as_ref());
     let run = persisted.unwrap_or(run);
     let automatic = without_stale_target(db, run)?;
     let run = automatic.as_ref().unwrap_or(run);
@@ -1384,6 +1403,15 @@ pub fn publish_admission(db: &Db<'_>, run: &str, attempt: &str, revision: &Value
         return Err(Error::conflict(
             "Admission ownership changed before publication.",
         ));
+    }
+    if ["pinnedNodeId", "targetNodeId"].into_iter().any(|field| {
+        current[field]
+            .as_str()
+            .is_some_and(|node| node != held.node_id)
+    }) {
+        return Err(Error::unavailable(format!(
+            "{NO_CAPACITY}: the selected node no longer matches this conversation's placement."
+        )));
     }
     let node = db
         .node_boundary(&held.node_id)?
@@ -1816,6 +1844,10 @@ mod tests {
             let mut attempt = db.attempt(&attempt_id)?.unwrap();
             attempt.disk_materialized = true;
             db.save_attempt(&attempt)?;
+            let volume_id = format!("{run_id}:{native}");
+            let mut volume = db.get("node-volumes", &volume_id)?.unwrap();
+            volume["materialized"] = true.into();
+            db.put("node-volumes", &volume)?;
             db.update_run_placement(&run_id, super::super::run_placement::PlacementChanges {
                 node_id: Some(Some(native.clone())), ..Default::default()
             })?;
@@ -1825,6 +1857,9 @@ mod tests {
             }))?;
             release_in(db, &attempt_id)?;
             assert!(!db.attempt(&attempt_id)?.unwrap().disk_materialized);
+            let volume = db.get("node-volumes", &volume_id)?.unwrap();
+            assert_eq!(volume["diskMiB"], 0);
+            assert_eq!(volume["materialized"], true);
             let run = db.run(&run_id)?.unwrap();
             assert_eq!(run["snapshot"]["agent"]["access"]["backend"], "auto");
             let attempts = db.attempts()?;
@@ -1948,6 +1983,9 @@ mod tests {
                 let (result, pressure) = check_in(db, &cached, true, &HashSet::new())?;
                 assert!(is_no_capacity(&result.unwrap_err()));
                 assert!(pressure.is_none());
+                assert!(is_no_capacity(
+                    &reserve_in(db, &cached, &id(), true).unwrap_err()
+                ));
                 Ok(())
             })
             .await
@@ -2089,6 +2127,11 @@ mod tests {
                 let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
                 let ready = snapshot.select(db, &request, true)?;
                 assert_eq!(ready.node["id"], fallback);
+                snapshot.nodes[0]["pressure"] = "free space on the controller staging filesystem".into();
+                assert!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none()
+                );
+                snapshot.nodes[0]["pressure"] = Value::Null;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Reclaim {
@@ -2222,7 +2265,7 @@ mod tests {
                         ..Default::default()
                     },
                 )?;
-                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest)?;
+                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, &queued)?;
                 assert_eq!(db.run(&oldest)?.unwrap()["pinnedNodeId"], primary);
                 assert_eq!(
                     crate::environment_expiration::retiring_nodes(db, &oldest)?,
@@ -2242,6 +2285,15 @@ mod tests {
                 );
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                let mut unrelated = run.clone();
+                unrelated["id"] = id().into();
+                let unrelated = Request::new(&unrelated, &snapshot.access, &snapshot.checkpoint);
+                assert_eq!(snapshot.select(db, &unrelated, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &unrelated, true, Some(&ready), &HashSet::new())?.is_none());
+                assert_eq!(
+                    snapshot.pressure(db, &unrelated, true, None, &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone()))
                 );
                 let mut small = run.clone();
