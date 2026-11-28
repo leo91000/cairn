@@ -42,6 +42,7 @@ export function workspaceRouter(base = '/') {
       { path: '/plugins/:id', component: () => import('./views/PluginGeneric.vue') },
       { path: '/mcps', component: () => import('./views/Mcps.vue') },
       { path: '/mcps/callback', component: () => import('./views/McpCallback.vue') },
+      { path: '/mcps/:id', component: () => import('./views/McpPage.vue') },
       { path: '/rules', component: () => import('./views/Rules.vue') },
       { path: '/rules/new', component: () => import('./views/RuleEditor.vue') },
       { path: '/rules/:id/edit', component: () => import('./views/RuleEditor.vue') },

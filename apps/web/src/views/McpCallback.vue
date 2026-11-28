@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { api } from '../api'
 import OAuthStatusCard from '../components/OAuthStatusCard.vue'
 import UiButton from '../components/UiButton.vue'
+import { takeOAuthReturn } from '../mcp-actions'
 
 const router = useRouter()
 const status = ref('Completing MCP sign-in…')
@@ -26,7 +27,8 @@ onMounted(async () => {
       status.value = 'Return to Cairn to finish connecting this MCP server.'
     }
     else {
-      await router.replace({ path: '/mcps', query: { oauth: completed.result } })
+      const connection = takeOAuthReturn()
+      await router.replace({ path: connection ? `/mcps/${encodeURIComponent(connection)}` : '/mcps', query: { oauth: completed.result } })
     }
   }
   catch (e) {

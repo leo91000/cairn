@@ -1,0 +1,633 @@
+<script setup lang="ts">
+import type { ProbeMcpOutput } from '../../../../packages/contracts/generated/typescript/ProbeMcpOutput'
+import type { McpInput, McpView } from '../../../../packages/contracts/mcp'
+import type { McpDraft, McpVariable } from '../mcp-input'
+import { twMerge } from 'tailwind-merge'
+import {
+  computed,
+  onBeforeUnmount,
+  ref,
+  watch,
+} from 'vue'
+import { useRouter } from 'vue-router'
+import { createMcp } from '../../../../packages/contracts/generated/createMcp'
+import { probeMcp } from '../../../../packages/contracts/generated/probeMcp'
+import {
+  api,
+  notify,
+  refreshMcps,
+  state,
+} from '../api'
+import {
+  Braces,
+  Check,
+  Copy,
+  Globe,
+  KeyRound,
+  LoaderCircle,
+  LogIn,
+  Plus,
+  Shield,
+  Terminal,
+  TriangleAlert,
+  X,
+} from '../icons'
+import { signIn, testConnection } from '../mcp-actions'
+import { looksPrivate, parseMcpInput } from '../mcp-input'
+import { iconButton } from '../ui'
+import Icon from './Icon.vue'
+import McpMark from './McpMark.vue'
+import Modal from './Modal.vue'
+import UiAlert from './UiAlert.vue'
+import UiButton from './UiButton.vue'
+import UiSwitch from './UiSwitch.vue'
+
+type Auth = McpInput['auth']
+
+const emit = defineEmits<{ close: [] }>()
+const router = useRouter()
+const callbackUrl = `${window.location.origin}/oauth/mcp/callback`
+
+const text = ref('')
+const parsed = computed(() => parseMcpInput(text.value))
+const single = computed(() => parsed.value.kind === 'url' || parsed.value.kind === 'command' ? parsed.value.draft : null)
+
+const name = ref('')
+const nameEdited = ref(false)
+const auth = ref<Auth>('none')
+const authChosen = ref(false)
+const token = ref('')
+const clientId = ref('')
+const clientSecret = ref('')
+const scopes = ref('')
+const allowPrivate = ref(false)
+const env = ref<McpVariable[]>([])
+
+const probe = ref<ProbeMcpOutput | null>(null)
+const probing = ref(false)
+let probeTimer: ReturnType<typeof setTimeout> | undefined
+let probeSequence = 0
+
+// A pasted configuration: each server keeps its own values and detected sign-in.
+const drafts = ref<McpDraft[]>([])
+const chosen = ref<string[]>([])
+const detected = ref<Record<string, ProbeMcpOutput | 'probing'>>({})
+
+const busy = ref('')
+const error = ref('')
+
+function existing(server: McpDraft): McpView | undefined {
+  return state.mcps.find(item => server.transport === 'http'
+    ? item.transport === 'http' && item.url === server.url
+    : item.transport === 'stdio' && item.command === server.command && item.args.join('\u0000') === server.args.join('\u0000'))
+}
+
+async function inspect(url: string, allowPrivateNetwork: boolean) {
+  return probeMcp(api, { url, allowPrivateNetwork })
+}
+
+function scheduleProbe() {
+  clearTimeout(probeTimer)
+  probe.value = null
+  const server = single.value
+  if (!server || server.transport !== 'http')
+    return
+  probing.value = true
+  const sequence = ++probeSequence
+  probeTimer = setTimeout(async () => {
+    try {
+      const result = await inspect(server.url, allowPrivate.value)
+      if (sequence !== probeSequence)
+        return
+      probe.value = result
+      if (result.reachable && !authChosen.value)
+        auth.value = result.auth
+      if (result.name && !nameEdited.value)
+        name.value = result.name.slice(0, 100)
+    }
+    catch {
+      // Detection is a convenience: the person can still choose and save.
+    }
+    finally {
+      if (sequence === probeSequence)
+        probing.value = false
+    }
+  }, 450)
+}
+
+watch(() => JSON.stringify(single.value), () => {
+  const server = single.value
+  if (!server)
+    return
+  if (!nameEdited.value)
+    name.value = server.name
+  if (server.transport === 'stdio')
+    env.value = server.env.map(variable => ({ ...variable }))
+  if (!authChosen.value)
+    auth.value = 'none'
+  allowPrivate.value = server.transport === 'http' && looksPrivate(server.url) && allowPrivate.value
+  scheduleProbe()
+})
+
+watch(allowPrivate, () => {
+  if (single.value?.transport === 'http')
+    scheduleProbe()
+})
+
+watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts) : '', async (key) => {
+  if (!key || parsed.value.kind !== 'config')
+    return
+  drafts.value = parsed.value.drafts.map(server => ({ ...server, env: server.env.map(variable => ({ ...variable })) }))
+  chosen.value = drafts.value.filter(server => !existing(server)).map(server => server.key)
+  detected.value = {}
+  for (const server of drafts.value.filter(item => item.transport === 'http' && !item.token && !item.tokenMissing)) {
+    detected.value[server.key] = 'probing'
+    void inspect(server.url, looksPrivate(server.url))
+      .then(result => detected.value[server.key] = result)
+      .catch(() => delete detected.value[server.key])
+  }
+})
+
+onBeforeUnmount(() => clearTimeout(probeTimer))
+
+const privateAddress = computed(() => single.value?.transport === 'http' && (looksPrivate(single.value.url) || !!probe.value?.privateNetwork))
+const host = computed(() => {
+  try {
+    return single.value ? new URL(single.value.url).host : ''
+  }
+  catch {
+    return ''
+  }
+})
+
+const detection = computed(() => {
+  const server = single.value
+  if (!server)
+    return null
+  if (server.transport === 'stdio') {
+    return {
+      icon: Terminal,
+      title: 'Command',
+      detail: 'runs in the agent VM',
+      tone: 'text-muted',
+    }
+  }
+
+  if (probing.value) {
+    return {
+      icon: LoaderCircle,
+      title: 'Remote server',
+      detail: `checking ${host.value}…`,
+      tone: 'text-muted',
+      spin: true,
+    }
+  }
+
+  const result = probe.value
+  if (!result) {
+    return {
+      icon: Globe,
+      title: 'Remote server',
+      detail: host.value,
+      tone: 'text-muted',
+    }
+  }
+
+  if (!result.reachable) {
+    return {
+      icon: TriangleAlert,
+      title: 'Remote server',
+      detail: result.error || `${host.value} did not answer`,
+      tone: 'text-warning',
+    }
+  }
+
+  const asks = result.auth === 'oauth' ? 'asks for OAuth sign-in' : result.auth === 'bearer' ? 'asks for a token' : 'no sign-in asked'
+  const tools = result.toolCount === null ? '' : ` · ${result.toolCount} ${result.toolCount === 1 ? 'tool' : 'tools'}`
+  return {
+    icon: Check,
+    title: 'Remote server',
+    detail: `${host.value} answered · ${asks}${tools}`,
+    tone: 'text-success',
+  }
+})
+
+const choices = computed(() => [
+  {
+    value: 'oauth' as const,
+    icon: LogIn,
+    title: 'Sign in',
+    detail: `Approve access on ${name.value || 'the provider'}. Tokens refresh on their own.`,
+  },
+  {
+    value: 'bearer' as const,
+    icon: KeyRound,
+    title: 'API token',
+    detail: 'Paste a token the server gave you.',
+  },
+  {
+    value: 'none' as const,
+    icon: Globe,
+    title: 'No sign-in',
+    detail: 'Public or private-network servers.',
+  },
+])
+
+const missingSingle = computed(() => env.value.filter(variable => variable.key.trim() && !variable.value).length)
+const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key)))
+const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (server.tokenMissing && !server.token ? 1 : 0), 0))
+
+const blocked = computed(() => {
+  const kind = parsed.value.kind
+  if (kind === 'config')
+    return selectedDrafts.value.length === 0 || missingConfig.value > 0
+  if (kind !== 'url' && kind !== 'command')
+    return true
+  if (!name.value.trim())
+    return true
+  if (kind === 'url' && auth.value === 'bearer' && !token.value)
+    return true
+  if (kind === 'url' && privateAddress.value && !allowPrivate.value)
+    return true
+  return kind === 'command' && missingSingle.value > 0
+})
+
+const submitLabel = computed(() => {
+  if (parsed.value.kind === 'config')
+    return selectedDrafts.value.length > 1 ? `Add ${selectedDrafts.value.length} MCPs` : 'Add MCP'
+  return parsed.value.kind === 'url' && auth.value === 'oauth' ? 'Add and sign in' : 'Add and test'
+})
+
+const footerHint = computed(() => {
+  const kind = parsed.value.kind
+  if (kind === 'config')
+    return missingConfig.value ? `Fill in ${missingConfig.value} ${missingConfig.value === 1 ? 'value' : 'values'} to continue.` : 'Each server is tested right after it is added.'
+  if (kind === 'url' && auth.value === 'oauth')
+    return `${name.value || 'The provider'} opens to approve access, then you come back here.`
+  if (kind === 'url' || kind === 'command')
+    return 'Cairn tests the connection right after adding it.'
+  return 'Agents get no access until you grant it on their page.'
+})
+
+function chooseAuth(value: Auth) {
+  auth.value = value
+  authChosen.value = true
+}
+
+function input(server: McpDraft, fields: Partial<McpInput>): McpInput {
+  const variables = server.env.filter(variable => variable.key.trim())
+  return {
+    name: server.name.trim().slice(0, 100),
+    transport: server.transport,
+    url: server.url,
+    command: server.command,
+    args: server.args,
+    auth: 'none',
+    clientId: '',
+    scopes: '',
+    allowPrivateNetwork: server.transport === 'http' && looksPrivate(server.url),
+    enabled: true,
+    enabledTools: null,
+    removeEnv: [],
+    ...(variables.length ? { env: Object.fromEntries(variables.map(variable => [variable.key.trim(), variable.value])) } : {}),
+    ...fields,
+  }
+}
+
+async function addSingle() {
+  const server = { ...single.value!, name: name.value, env: env.value }
+  const http = server.transport === 'http'
+  const created = await createMcp(api, input(server, http
+    ? {
+        auth: auth.value,
+        allowPrivateNetwork: allowPrivate.value,
+        ...(auth.value === 'bearer' ? { token: token.value } : {}),
+        ...(auth.value === 'oauth' ? { clientId: clientId.value.trim(), scopes: scopes.value.trim(), ...(clientSecret.value ? { clientSecret: clientSecret.value } : {}) } : {}),
+      }
+    : {}))
+  await refreshMcps()
+  if (http && auth.value === 'oauth') {
+    busy.value = 'Opening sign-in…'
+    await signIn(created.id)
+    return
+  }
+
+  busy.value = 'Testing…'
+  try {
+    await testConnection(created.id)
+  }
+  finally {
+    emit('close')
+    await router.push(`/mcps/${created.id}`)
+  }
+}
+
+async function addConfig() {
+  const added: string[] = []
+  for (const server of selectedDrafts.value) {
+    const detection = detected.value[server.key]
+    const found = detection && detection !== 'probing' && detection.reachable ? detection.auth : null
+    const authKind: Auth = server.token ? 'bearer' : found ?? 'none'
+    const created = await createMcp(api, input(server, authKind === 'bearer' ? { auth: authKind, token: server.token } : { auth: authKind }))
+    added.push(created.id)
+    if (authKind !== 'oauth') {
+      busy.value = `Testing ${server.name}…`
+      await testConnection(created.id).catch(() => {})
+    }
+  }
+
+  await refreshMcps()
+  notify(`${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added`)
+  emit('close')
+}
+
+async function submit() {
+  if (blocked.value || busy.value)
+    return
+  error.value = ''
+  busy.value = 'Adding…'
+  try {
+    if (parsed.value.kind === 'config')
+      await addConfig()
+    else
+      await addSingle()
+  }
+  catch (e) {
+    error.value = (e as Error).message
+  }
+  finally {
+    busy.value = ''
+  }
+}
+
+function toggle(key: string) {
+  chosen.value = chosen.value.includes(key) ? chosen.value.filter(item => item !== key) : [...chosen.value, key]
+}
+
+async function copyCallback() {
+  try {
+    await navigator.clipboard.writeText(callbackUrl)
+    notify('Callback URL copied')
+  }
+  catch {
+    error.value = 'Clipboard unavailable. Select the callback URL to copy it.'
+  }
+}
+
+function endpoint(server: McpDraft) {
+  return server.transport === 'http' ? server.url : [server.command, ...server.args].join(' ')
+}
+</script>
+
+<template>
+  <Modal title="Add MCP" wide @close="emit('close')">
+    <form @submit.prevent="submit">
+      <div class="modal-body grid gap-5 px-6.5 py-6 phone:p-5">
+        <UiAlert v-if="error" class="my-0">
+          {{ error }}
+        </UiAlert>
+        <div class="grid gap-3">
+          <label class="mcp-paste rounded-xl border-[1.5px] border-[color-mix(in_srgb,var(--color-accent)_55%,var(--color-line))] bg-inset px-3.5 pt-3 pb-1 shadow-[0_0_0_4px_color-mix(in_srgb,var(--color-accent)_10%,transparent)]">
+            <span class="text-3xs font-bold uppercase tracking-[.12em] text-subtle">Server URL, command or JSON config</span>
+            <textarea
+              v-model="text"
+              aria-label="Server URL, command or JSON config"
+              class="field-sizing-content max-h-60 min-h-8 resize-none border-0! bg-transparent! p-0! font-mono text-[13px]! leading-relaxed shadow-none!"
+              spellcheck="false"
+              autocomplete="off"
+              autofocus
+              placeholder="https://mcp.example.com/mcp"
+              @keydown.enter.exact="parsed.kind !== 'config' && !text.trimStart().startsWith('{') && ($event.preventDefault(), submit())"
+            />
+          </label>
+          <p v-if="parsed.kind === 'empty'" class="flex flex-wrap items-center gap-1.5 text-xs text-muted">
+            Try
+            <button type="button" class="rounded-md bg-hover px-2 py-0.5 font-mono text-2xs text-ink" @click="text = 'https://mcp.linear.app/mcp'">
+              https://mcp.linear.app/mcp
+            </button>
+            <button type="button" class="rounded-md bg-hover px-2 py-0.5 font-mono text-2xs text-ink" @click="text = 'npx -y @playwright/mcp@latest'">
+              npx -y @playwright/mcp@latest
+            </button>
+            or paste an <span class="font-mono">mcpServers</span> block from Claude, Cursor or VS Code.
+          </p>
+          <p v-else-if="parsed.kind === 'invalid'" class="flex items-center gap-2 text-xs text-warning" role="status">
+            <Icon :name="TriangleAlert" :size="14" />{{ parsed.message }}
+          </p>
+          <p
+            v-else-if="detection"
+            class="flex min-w-0 items-center gap-2.5 text-[12.5px]"
+            role="status"
+            data-testid="mcp-detection"
+          >
+            <span class="grid size-7.5 shrink-0 place-items-center rounded-lg bg-soft text-accent"><Icon :name="detection.icon" :size="15" :class="{ 'animate-spin motion-reduce:animate-none': detection.spin }" /></span>
+            <span class="min-w-0"><strong class="font-semibold">{{ detection.title }}</strong> <span :class="detection.tone">· {{ detection.detail }}</span></span>
+          </p>
+          <p
+            v-else-if="parsed.kind === 'config'"
+            class="flex items-center gap-2.5 text-[12.5px]"
+            role="status"
+            data-testid="mcp-detection"
+          >
+            <span class="grid size-7.5 shrink-0 place-items-center rounded-lg bg-soft text-accent"><Icon :name="Braces" :size="15" /></span>
+            <span><strong class="font-semibold">Client configuration</strong> <span class="text-muted">· {{ parsed.drafts.length }} {{ parsed.drafts.length === 1 ? 'server' : 'servers' }} found{{ parsed.skipped.length ? `, ${parsed.skipped.length} without a URL or command` : '' }}</span></span>
+          </p>
+        </div>
+
+        <template v-if="single">
+          <div v-if="privateAddress" class="grid gap-2.5 rounded-xl bg-warning-surface px-4 py-3 text-xs leading-relaxed text-warning">
+            <p class="flex gap-2.5">
+              <Icon :name="Shield" :size="16" class="mt-px shrink-0" /><span><strong>This address is on your private network or uses plain HTTP.</strong> Cairn blocks such addresses unless you trust this server.</span>
+            </p>
+            <div class="flex items-center justify-between gap-3 pl-6.5 font-semibold text-ink">
+              Allow private network
+              <UiSwitch v-model="allowPrivate" label="Allow private network" />
+            </div>
+          </div>
+          <label>
+            <span class="flex justify-between gap-3">Name<small class="m-0! text-subtle">{{ probe?.name && !nameEdited ? 'From the server · you can rename it' : '' }}</small></span>
+            <span class="flex items-center gap-2.5 rounded-[7px] border border-control bg-inset pl-3 focus-within:border-accent">
+              <McpMark :name="name || '?'" :identity="name" :size="22" />
+              <input
+                v-model="name"
+                aria-label="Name"
+                class="border-0! bg-transparent! pl-0! shadow-none!"
+                maxlength="100"
+                required
+                @input="nameEdited = true"
+              >
+            </span>
+          </label>
+
+          <fieldset v-if="single.transport === 'http'" class="grid gap-2 border-0 p-0">
+            <legend class="mb-2 text-xs font-medium text-muted">
+              How Cairn signs in
+            </legend>
+            <div class="grid grid-cols-3 gap-2 phone:grid-cols-1" role="radiogroup" aria-label="How Cairn signs in">
+              <button
+                v-for="choice in choices"
+                :key="choice.value"
+                type="button"
+                role="radio"
+                :aria-checked="auth === choice.value"
+                class="grid content-start gap-1 rounded-xl border px-3 py-2.5 text-left phone:flex phone:items-center phone:gap-2.5"
+                :class="auth === choice.value ? 'border-[color-mix(in_srgb,var(--color-accent)_60%,var(--color-line))] bg-soft text-accent' : 'border-line bg-raised text-ink hover:bg-hover'"
+                @click="chooseAuth(choice.value)"
+              >
+                <span class="flex items-center gap-1.5 text-[12.5px] font-semibold">
+                  <Icon :name="choice.icon" :size="14" />{{ choice.title }}
+                  <span v-if="probe?.reachable && probe.auth === choice.value" class="ml-auto rounded-[5px] bg-[light-dark(#dff3ee,#163a33)] px-1.5 py-0.5 text-micro font-bold uppercase tracking-[.06em] text-success">Detected</span>
+                </span>
+                <span class="text-2xs leading-snug text-muted phone:hidden">{{ choice.detail }}</span>
+              </button>
+            </div>
+          </fieldset>
+          <label v-if="single.transport === 'http' && auth === 'bearer'">
+            API token
+            <input
+              v-model="token"
+              type="password"
+              autocomplete="new-password"
+              placeholder="Paste the token"
+            >
+          </label>
+          <details v-if="single.transport === 'http' && auth === 'oauth'" class="group rounded-xl border border-line px-3.5 py-2.5">
+            <summary class="cursor-pointer text-[12.5px] font-semibold text-muted">
+              OAuth client and scopes <span class="font-normal text-subtle">· automatic</span>
+            </summary>
+            <div class="mt-3 grid gap-4">
+              <label>Client ID<input v-model="clientId" placeholder="Automatic registration when supported"></label>
+              <label>Client secret<input
+                v-model="clientSecret"
+                type="password"
+                autocomplete="new-password"
+                placeholder="Only if your provider requires it"
+              ></label>
+              <label>Scopes<input v-model="scopes" placeholder="Optional, separated by spaces"></label>
+              <label>Callback URL
+                <span class="copy-field flex items-center rounded-lg border border-line pr-1.25"><input readonly :value="callbackUrl"><button
+                  type="button"
+                  :class="twMerge(iconButton, 'icon-button')"
+                  aria-label="Copy callback URL"
+                  @click="copyCallback"
+                ><Icon :name="Copy" :size="15" /></button></span>
+              </label>
+            </div>
+          </details>
+
+          <fieldset v-if="single.transport === 'stdio'" class="grid min-w-0 gap-2.5 rounded-xl border border-line p-3.5">
+            <legend class="px-1 text-xs font-medium text-muted">
+              Environment variables
+            </legend>
+            <div v-for="(row, index) in env" :key="index" class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_36px] gap-1.75 phone:grid-cols-[minmax(0,1fr)_36px]">
+              <input
+                v-model="row.key"
+                class="font-mono text-2xs!"
+                :aria-label="`Variable ${index + 1} name`"
+                placeholder="NAME"
+              >
+              <input
+                v-model="row.value"
+                type="password"
+                autocomplete="new-password"
+                class="phone:col-start-1"
+                :class="row.missing && !row.value ? 'border-warning!' : ''"
+                :aria-label="`Variable ${index + 1} value`"
+                :placeholder="row.missing ? 'Paste the value · stored encrypted' : 'Value'"
+              >
+              <button
+                type="button"
+                :class="twMerge(iconButton, 'icon-button phone:row-span-2 phone:col-start-2 phone:row-start-1')"
+                :aria-label="`Remove variable ${index + 1}`"
+                @click="env.splice(index, 1)"
+              >
+                <Icon :name="X" :size="15" />
+              </button>
+            </div>
+            <UiButton
+              type="button"
+              size="small"
+              class="justify-self-start"
+              @click="env.push({ key: '', value: '', missing: false })"
+            >
+              <Icon :name="Plus" :size="14" />Add variable
+            </UiButton>
+          </fieldset>
+        </template>
+
+        <div v-else-if="parsed.kind === 'config'" class="overflow-hidden rounded-xl border border-line">
+          <div
+            v-for="server in drafts"
+            :key="server.key"
+            class="grid grid-cols-[18px_32px_minmax(0,1fr)_auto] items-center gap-3 border-b border-line px-3.5 py-3 last:border-b-0"
+            :class="existing(server) ? 'opacity-55' : ''"
+          >
+            <input
+              type="checkbox"
+              class="size-4.25"
+              :checked="chosen.includes(server.key)"
+              :disabled="!!existing(server)"
+              :aria-label="`Add ${server.name}`"
+              @change="toggle(server.key)"
+            >
+            <McpMark :name="server.name" :identity="server.name" :size="32" />
+            <span class="min-w-0">
+              <input
+                v-model="server.name"
+                class="h-auto! border-0! bg-transparent! p-0! text-[13px]! font-semibold shadow-none!"
+                :aria-label="`Name of ${server.key}`"
+                maxlength="100"
+              >
+              <span class="mt-0.5 block truncate font-mono text-2xs text-muted">{{ endpoint(server) }}</span>
+            </span>
+            <span class="text-2xs font-semibold">
+              <span v-if="existing(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
+              <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (server.tokenMissing && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (server.tokenMissing && !server.token ? 1 : 0) }} to fill</span>
+              <span v-else-if="detected[server.key] === 'probing'" class="text-muted">Checking…</span>
+              <span v-else-if="typeof detected[server.key] === 'object' && (detected[server.key] as ProbeMcpOutput).auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
+              <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
+            </span>
+            <div v-for="variable in server.env.filter(item => item.missing)" :key="variable.key" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
+              <span class="shrink-0 font-mono text-2xs">{{ variable.key }}</span>
+              <input
+                v-model="variable.value"
+                type="password"
+                autocomplete="new-password"
+                class="py-2!"
+                :aria-label="`${variable.key} for ${server.name}`"
+                placeholder="Paste the value · stored encrypted"
+              >
+            </div>
+            <div v-if="server.tokenMissing" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
+              <span class="shrink-0 font-mono text-2xs">Bearer token</span>
+              <input
+                v-model="server.token"
+                type="password"
+                autocomplete="new-password"
+                class="py-2!"
+                :aria-label="`Token for ${server.name}`"
+                placeholder="Paste the token · stored encrypted"
+              >
+            </div>
+          </div>
+        </div>
+        <p v-if="parsed.kind === 'config'" class="flex gap-2.5 rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed text-accent">
+          <Icon :name="Shield" :size="15" class="mt-px shrink-0" />Secrets stay encrypted on this installation. Placeholders such as &lt;YOUR_TOKEN&gt; are never saved: fill them in here.
+        </p>
+      </div>
+      <footer class="modal-actions sticky bottom-0 flex items-center justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
+        <span class="mr-auto text-xs text-muted phone:w-full">{{ busy || footerHint }}</span>
+        <UiButton type="button" @click="emit('close')">
+          Cancel
+        </UiButton>
+        <UiButton variant="primary" type="submit" :disabled="blocked || !!busy">
+          <Icon
+            v-if="busy"
+            :name="LoaderCircle"
+            :size="15"
+            class="animate-spin motion-reduce:animate-none"
+          />{{ submitLabel }}
+        </UiButton>
+      </footer>
+    </form>
+  </Modal>
+</template>

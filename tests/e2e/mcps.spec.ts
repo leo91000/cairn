@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import { mcpProvider } from '../fixtures/mcp-provider'
 import {
   signIn as authenticateWorkspace,
@@ -9,6 +10,10 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+
+function connectionState(page: Page) {
+  return page.getByTestId('mcp-state')
+}
 
 type OAuthDepartureProbe = { kind: 'background' } | { kind: 'offer', closed: boolean }
 
@@ -45,10 +50,8 @@ test('failed saves keep feedback visible above a scrolled MCP form', async ({ pa
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByRole('combobox', { name: 'Connection type', exact: true }).click()
-  await page.getByRole('option', { name: 'Command in agent VM', exact: true }).click()
+  await dialog.getByLabel('Server URL, command or JSON config').fill('printf')
   await dialog.getByLabel('Name', { exact: true }).fill('Preserved MCP')
-  await dialog.getByLabel('Command', { exact: true }).fill('printf')
   for (let index = 1; index <= 8; index++) {
     await dialog.getByRole('button', { name: 'Add variable', exact: true }).click()
     await dialog.getByLabel(`Variable ${index} name`).fill(`FIXTURE_${index}`)
@@ -63,7 +66,7 @@ test('failed saves keep feedback visible above a scrolled MCP form', async ({ pa
     await route.fulfill({ status: 503, json: { error: 'Installation unavailable' } })
   })
   await page.route(/\/overview$/, route => route.fulfill({ status: 503, json: { error: 'Installation unavailable' } }))
-  await dialog.getByRole('button', { name: 'Save MCP', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
   const feedback = dialog.getByRole('status').filter({ hasText: /Connection unavailable|Connection lost/ })
   await expect(feedback).toBeInViewport({ ratio: 1 })
   expect(await dialog.locator('.modal-inner').evaluate(element => element.scrollTop)).toBeGreaterThan(0)
@@ -231,8 +234,8 @@ for (const pending of ['authorization', 'offer'] as const) {
       else
         await direct.promise
 
-      const card = page.locator('.mcp-card').filter({ hasText: name })
-      const connecting = card.getByRole('button', { name: 'Connect', exact: true }).click()
+      const row = page.locator('.mcp-row').filter({ hasText: name })
+      const connecting = row.getByRole('button', { name: `Sign in to ${name}`, exact: true }).click()
       await authorizing.promise
       if (pending === 'authorization')
         await directCompleted.promise
@@ -248,7 +251,8 @@ for (const pending of ['authorization', 'offer'] as const) {
       authorized.resolve()
       await connecting
       await page.waitForURL(url => url.pathname.endsWith('/mcps/callback'))
-      await expect(card.getByText('Connected', { exact: true })).toBeVisible()
+      await expect(page.getByRole('heading', { name, exact: true, level: 1 })).toBeVisible()
+      await expect(connectionState(page)).toHaveText('Connected')
       expect(provider.exchanges).toBe(1)
       expect(backgroundRequests).toBe(0)
       if (pending === 'offer')
@@ -283,7 +287,7 @@ for (const pending of ['authorization', 'offer'] as const) {
   })
 }
 
-test('manages MCP connections, OAuth consent, tools and agent access on desktop and mobile', async ({ page, workspace }, testInfo) => {
+test('adds, signs in, narrows tools and shows agent access for MCP connections on desktop and mobile', async ({ page, workspace }, testInfo) => {
   const provider = await mcpProvider()
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
@@ -293,43 +297,53 @@ test('manages MCP connections, OAuth consent, tools and agent access on desktop 
     await expect(page.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
     const dialog = page.getByRole('dialog')
+
+    // A pasted local URL asks for private network access, then detects OAuth sign-in.
+    await dialog.getByLabel('Server URL, command or JSON config').fill(`${provider.origin}/mcp`)
+    await expect(dialog.getByText('This address is on your private network or uses plain HTTP.')).toBeVisible()
+    await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeDisabled()
+    await dialog.getByRole('switch', { name: 'Allow private network' }).check()
+    await expect(dialog.getByTestId('mcp-detection')).toContainText('asks for OAuth sign-in')
+    await expect(dialog.getByRole('radio', { name: /Sign in.*Detected/ })).toHaveAttribute('aria-checked', 'true')
     await dialog.getByLabel('Name', { exact: true }).fill('Design workspace')
-    await dialog.getByLabel('Server URL', { exact: true }).fill(`${provider.origin}/mcp`)
-    await dialog.getByRole('combobox', { name: 'Authentication', exact: true }).click()
-    await page.getByRole('option', { name: 'OAuth · sign in with your account', exact: true }).click()
-    await dialog.getByLabel('Allow private network endpoints').check()
     for (const theme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme: theme })
       for (const width of [1440, 320, 390]) {
         await page.setViewportSize({ width, height: width === 1440 ? 1000 : 844 })
         await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
         await expectSingleScroll(page)
-        await page.screenshot({ path: testInfo.outputPath(`${theme}-${width}-oauth-editor.png`), animations: 'disabled' })
+        await page.screenshot({ path: testInfo.outputPath(`${theme}-${width}-add-url.png`), animations: 'disabled' })
       }
     }
 
-    await dialog.getByRole('button', { name: 'Save MCP' }).click()
-    const card = page.locator('.mcp-card').filter({ hasText: 'Design workspace' })
-    await card.getByRole('button', { name: 'Connect', exact: true }).click()
-    await expect(card.getByText('Connected', { exact: true })).toBeVisible()
+    // One click saves and leaves for the provider; the callback returns to the connection.
+    await dialog.getByRole('button', { name: 'Add and sign in', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Design workspace', exact: true, level: 1 })).toBeVisible()
+    await expect(connectionState(page)).toHaveText('Connected')
     expect(provider.exchanges).toBe(1)
-    await card.getByRole('button', { name: /Browse tools/ }).click()
-    await dialog.getByLabel('Enable all tools, including future tools').uncheck()
-    await dialog.locator('.mcp-tool').filter({ hasText: 'Echo message' }).getByRole('checkbox').check()
-    await dialog.getByRole('button', { name: 'Save tool access' }).click()
-    await card.getByRole('button', { name: 'Test', exact: true }).click()
-    await expect(card.getByText('Connected', { exact: true })).toBeVisible()
+
+    await page.getByRole('button', { name: /^Tools/ }).click()
+    await page.getByRole('radio', { name: /Only the tools I pick/ }).click()
+    await page.locator('.mcp-tool').filter({ hasText: 'Reset workspace' }).getByRole('checkbox').uncheck()
+    await expect(page.locator('.mcp-tool').filter({ hasText: 'Echo message' }).getByRole('checkbox')).toBeChecked()
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toContainText('1 unsaved change')
+    await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeHidden()
+    const id = new URL(page.url()).pathname.split('/').at(-1)!
+    const saved = (await workspace.api('/api/mcps')).find((item: { id: string }) => item.id === id)
+    expect(saved.enabledTools).toEqual(['echo'])
+
+    await page.getByRole('button', { name: 'Test now', exact: true }).click()
+    await expect(connectionState(page)).toHaveText('Connected')
     for (const theme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme: theme })
       for (const width of [1440, 320, 390]) {
         await page.setViewportSize({ width, height: width === 1440 ? 1000 : 844 })
-        await page.screenshot({ path: testInfo.outputPath(`${theme}-${width}-connections.png`), animations: 'disabled' })
+        await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+        await page.screenshot({ path: testInfo.outputPath(`${theme}-${width}-tools.png`), fullPage: true, animations: 'disabled' })
       }
     }
 
-    await card.getByRole('button', { name: /Browse tools/ }).click()
-    await page.screenshot({ path: testInfo.outputPath('dark-mobile-tools.png'), animations: 'disabled' })
-    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
     await page.goto(workspacePath('/agents'))
     await page.getByRole('link', { name: 'New agent', exact: true }).click()
     await page.getByLabel('Name', { exact: true }).fill('MCP reader')
@@ -341,27 +355,80 @@ test('manages MCP connections, OAuth consent, tools and agent access on desktop 
     await page.getByLabel('echo', { exact: true }).check()
     await expectSingleScroll(page)
     await page.screenshot({ path: testInfo.outputPath('dark-mobile-agent-access.png'), animations: 'disabled' })
-    const id = await createAgent(page)
-    const reader = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === id)
+    const agentId = await createAgent(page)
+    const reader = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === agentId)
     expect(reader.access.mcpTools).toEqual({ [reader.access.mcps[0]]: ['echo'] })
+
+    // The connection lists the agents that reach it and links to their access.
+    await page.goto(workspacePath(`/mcps/${id}?section=agents`))
+    const reach = page.getByRole('region', { name: 'Agents', exact: true })
+    await expect(reach.getByText('MCP reader', { exact: true })).toBeVisible()
+    await expect(reach.getByText('1 of 1 tool', { exact: true })).toBeVisible()
+    await expect(reach.getByRole('link', { name: 'Edit access for MCP reader', exact: true })).toHaveAttribute('href', new RegExp(`/agents/${agentId}\\?section=mcps$`))
+    await page.screenshot({ path: testInfo.outputPath('dark-mobile-agents.png'), fullPage: true, animations: 'disabled' })
+
+    // The list shows it ready, with its tools and agents.
+    await page.setViewportSize({ width: 1440, height: 1000 })
     await page.goto(workspacePath('/mcps'))
+    const row = page.locator('.mcp-row').filter({ hasText: 'Design workspace' })
+    await expect(row).toHaveAttribute('data-health', 'connected')
+    await expect(row).toContainText('1 of 2')
+    await page.screenshot({ path: testInfo.outputPath('dark-1440-list.png'), animations: 'disabled' })
+
+    // A pasted command keeps its variables and opens on its own page once added.
+    await page.setViewportSize({ width: 390, height: 844 })
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-    await dialog.getByRole('combobox', { name: 'Connection type', exact: true }).click()
-    await page.getByRole('option', { name: 'Command in agent VM', exact: true }).click()
+    await dialog.getByLabel('Server URL, command or JSON config').fill('pnpm dlx example-mcp-server')
+    await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('Example')
     await dialog.getByLabel('Name', { exact: true }).fill('Local tooling')
-    await dialog.getByLabel('Command', { exact: true }).fill('pnpm')
-    await dialog.getByLabel('Arguments', { exact: true }).fill('dlx\nexample-mcp-server')
     await dialog.getByRole('button', { name: 'Add variable' }).click()
     await dialog.getByLabel('Variable 1 name').fill('API_TOKEN')
     await dialog.getByLabel('Variable 1 value').fill('synthetic-browser-test-token')
     await page.screenshot({ path: testInfo.outputPath('dark-mobile-command-editor.png'), animations: 'disabled' })
-    await dialog.getByRole('button', { name: 'Save MCP' }).click()
-    await expect(page.locator('.mcp-card').filter({ hasText: 'Local tooling' })).toBeVisible()
-    await card.getByLabel('Actions for Design workspace').click()
-    await card.getByRole('button', { name: 'Remove credentials', exact: true }).click()
+    await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Local tooling', exact: true, level: 1 })).toBeVisible()
+    const local = (await workspace.api('/api/mcps')).find((item: { name: string }) => item.name === 'Local tooling')
+    expect(local).toMatchObject({
+      transport: 'stdio',
+      command: 'pnpm',
+      args: ['dlx', 'example-mcp-server'],
+      envKeys: ['API_TOKEN'],
+    })
+
+    // The open actions menu floats above the header instead of squeezing the name.
+    await page.goto(workspacePath(`/mcps/${id}`))
+    const heading = page.getByRole('heading', { name: 'Design workspace', exact: true, level: 1 })
+    const closedHeading = await heading.boundingBox()
+    await page.getByRole('button', { name: 'Actions for Design workspace' }).click()
+    await expect(page.getByRole('menuitem', { name: 'Remove credentials', exact: true })).toBeVisible()
+    const openHeading = await heading.boundingBox()
+    expect(openHeading!.width).toBeCloseTo(closedHeading!.width, 0)
+    expect(openHeading!.height).toBeCloseTo(closedHeading!.height, 0)
+    await page.getByRole('menuitem', { name: 'Remove credentials', exact: true }).click()
     await dialog.getByRole('button', { name: 'Remove credentials', exact: true }).click()
-    await expect(card.getByText('Not tested', { exact: true })).toBeVisible()
+    await expect(connectionState(page)).toHaveText('Sign in required')
     expect(errors).toEqual([])
   }
   finally { await provider.close() }
+})
+
+test('imports the servers of a pasted client configuration', async ({ page, workspace }) => {
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+    mcpServers: {
+      'notes': { command: 'printf', args: ['notes'] },
+      'secret-notes': { command: 'printf', args: ['secret'], env: { NOTES_TOKEN: '<YOUR_TOKEN>' } },
+    },
+  }, null, 2))
+  await expect(dialog.getByTestId('mcp-detection')).toContainText('2 servers found')
+  await expect(dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true })).toBeDisabled()
+  await dialog.getByLabel('NOTES_TOKEN for Secret Notes').fill('synthetic-notes-token')
+  await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  const added = (await workspace.api('/api/mcps')).map((item: { name: string, envKeys: string[] }) => [item.name, item.envKeys])
+  expect(added).toEqual(expect.arrayContaining([['Notes', []], ['Secret Notes', ['NOTES_TOKEN']]]))
+  await expect(page.locator('.mcp-row')).toHaveCount(2)
 })

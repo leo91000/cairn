@@ -1,0 +1,312 @@
+// What people paste to add an MCP: a server URL, a command line, or a client configuration
+// (Claude, Cursor, VS Code…) listing several servers. Android parses the same way (McpInput.kt).
+
+export interface McpVariable {
+  key: string
+  value: string
+  /** The configuration held a placeholder or nothing: the person must fill it in. */
+  missing: boolean
+}
+
+export interface McpDraft {
+  /** The server's key in a pasted configuration; empty for a URL or a command. */
+  key: string
+  name: string
+  transport: 'http' | 'stdio'
+  url: string
+  command: string
+  args: string[]
+  env: McpVariable[]
+  /** A bearer token read from an `Authorization` header. */
+  token: string
+  tokenMissing: boolean
+}
+
+export type McpPaste
+  = | { kind: 'empty' }
+    | { kind: 'url', draft: McpDraft }
+    | { kind: 'command', draft: McpDraft }
+    | { kind: 'config', drafts: McpDraft[], skipped: string[] }
+    | { kind: 'invalid', message: string }
+
+const RUNNERS = new Set(['npx', 'pnpm', 'pnpx', 'dlx', 'exec', 'bunx', 'bun', 'uvx', 'uv', 'run', 'tool', 'pipx', 'deno', 'node', 'python', 'python3', 'docker', 'podman', 'npm', 'yarn', 'x', 'jsr'])
+const GENERIC_HOST_LABELS = new Set(['mcp', 'api', 'www', 'server', 'servers', 'gateway', 'app'])
+const SECOND_LEVEL = new Set(['co', 'com', 'org', 'net', 'gov', 'ac', 'edu'])
+
+function draft(fields: Partial<McpDraft>): McpDraft {
+  return {
+    key: '',
+    name: '',
+    transport: 'http',
+    url: '',
+    command: '',
+    args: [],
+    env: [],
+    token: '',
+    tokenMissing: false,
+    ...fields,
+  }
+}
+
+/** Placeholders that documentation leaves for the reader to replace. */
+export function isPlaceholder(value: string) {
+  const text = value.trim()
+  return !text
+    || /^<[^>]*>$/.test(text)
+    || /\$\{[^}]*\}/.test(text)
+    || /^your[-_ ]/i.test(text)
+    || /[-_ ]here$/i.test(text)
+    || /^x{4,}$/i.test(text)
+}
+
+function words(text: string) {
+  return text
+    .split(/[-_.\s]+/)
+    .filter(Boolean)
+    .map(word => word[0]!.toUpperCase() + word.slice(1))
+    .join(' ')
+}
+
+function hostName(url: string) {
+  let host: string
+  try {
+    host = new URL(url).hostname
+  }
+  catch {
+    return ''
+  }
+
+  if (host === 'localhost' || /^[\d.]+$/.test(host) || host.includes(':'))
+    return `MCP on ${host.replace(/^\[|\]$/g, '')}`
+
+  const labels = host.split('.')
+  if (labels.length > 1)
+    labels.pop()
+  if (labels.length > 1 && SECOND_LEVEL.has(labels.at(-1)!))
+    labels.pop()
+  const meaningful = labels.filter(label => !GENERIC_HOST_LABELS.has(label))
+  return words(meaningful.at(-1) ?? labels.at(-1) ?? host)
+}
+
+function packageName(command: string, args: string[]) {
+  const tokens = [command, ...args].filter(token => token && !token.startsWith('-'))
+  const candidate = tokens.find(token => !RUNNERS.has(token.toLowerCase()) && !/^[A-Z_]\w*=/.test(token))
+  if (!candidate)
+    return words(command.split('/').at(-1) ?? command)
+
+  const withoutVersion = candidate.replace(/(?!^)@[^/@]*$/, '').replace(/:[^/:]+$/, '')
+  const segments = withoutVersion.replace(/^@/, '').split('/').filter(Boolean)
+  for (const segment of segments.toReversed()) {
+    const stripped = segment
+      .replace(/\.(m?js|ts|py)$/, '')
+      .replace(/^(mcp-server-|server-|mcp-)/, '')
+      .replace(/(-mcp-server|-mcp|-server)$/, '')
+    if (stripped && stripped !== 'mcp' && stripped !== 'server')
+      return words(stripped)
+  }
+
+  return words(segments[0] ?? candidate)
+}
+
+/** A name to start from: the configuration key, the package or the host. */
+export function suggestedName(server: McpDraft) {
+  if (server.key)
+    return words(server.key)
+  return server.transport === 'http' ? hostName(server.url) : packageName(server.command, server.args)
+}
+
+/** Splits a command line like a POSIX shell: quotes group words, backslashes escape. */
+export function splitCommand(line: string) {
+  const parts: string[] = []
+  let current = ''
+  let started = false
+  let quote: '"' | '\'' | null = null
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index]!
+    if (quote) {
+      if (char === quote)
+        quote = null
+      else if (char === '\\' && quote === '"' && index + 1 < line.length)
+        current += line[++index]
+      else
+        current += char
+    }
+    else if (char === '"' || char === '\'') {
+      quote = char
+      started = true
+    }
+    else if (char === '\\' && index + 1 < line.length) {
+      current += line[++index]
+      started = true
+    }
+    else if (/\s/.test(char)) {
+      if (started)
+        parts.push(current)
+      current = ''
+      started = false
+    }
+    else {
+      current += char
+      started = true
+    }
+  }
+
+  if (started)
+    parts.push(current)
+  return parts
+}
+
+function commandDraft(line: string) {
+  const parts = splitCommand(line)
+  const env: McpVariable[] = []
+  while (parts.length > 1 && /^[A-Z_]\w*=/i.test(parts[0]!)) {
+    const [key, ...value] = parts.shift()!.split('=')
+    const text = value.join('=')
+    env.push({ key: key!, value: isPlaceholder(text) ? '' : text, missing: isPlaceholder(text) })
+  }
+
+  const [command = '', ...args] = parts
+  const server = draft({
+    transport: 'stdio',
+    command,
+    args,
+    env,
+  })
+  server.name = suggestedName(server)
+  return server
+}
+
+function bearer(headers: unknown) {
+  if (!headers || typeof headers !== 'object')
+    return null
+  const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === 'authorization')
+  const value = typeof entry?.[1] === 'string' ? entry[1].trim() : null
+  if (value === null)
+    return null
+  return value.replace(/^bearer\s+/i, '')
+}
+
+function serverMap(root: Record<string, unknown>): Record<string, unknown> | null {
+  for (const key of ['mcpServers', 'servers', 'mcp_servers', 'context_servers']) {
+    const value = root[key]
+    if (value && typeof value === 'object' && !Array.isArray(value))
+      return value as Record<string, unknown>
+  }
+
+  if (typeof root.mcp === 'object' && root.mcp)
+    return serverMap(root.mcp as Record<string, unknown>)
+  if ('command' in root || 'url' in root || 'serverUrl' in root)
+    return { '': root }
+  const values = Object.values(root)
+  const servers = values.length > 0 && values.every(value => value && typeof value === 'object' && ('command' in value || 'url' in value || 'serverUrl' in value))
+  return servers ? root : null
+}
+
+function configDraft(key: string, value: unknown): McpDraft | null {
+  if (!value || typeof value !== 'object')
+    return null
+  const entry = value as Record<string, unknown>
+  const url = [entry.url, entry.serverUrl, entry.httpUrl].find(item => typeof item === 'string') as string | undefined
+  let server: McpDraft
+  if (url) {
+    const token = bearer(entry.headers)
+    server = draft({
+      key,
+      url: url.trim(),
+      token: token && !isPlaceholder(token) ? token : '',
+      tokenMissing: token !== null && isPlaceholder(token),
+    })
+  }
+  else if (typeof entry.command === 'string' && entry.command.trim()) {
+    const args = Array.isArray(entry.args) ? entry.args.filter(arg => typeof arg === 'string') : []
+    const environment = entry.env && typeof entry.env === 'object' ? Object.entries(entry.env) : []
+    server = draft({
+      key,
+      transport: 'stdio',
+      command: entry.command.trim(),
+      args,
+      env: environment.map(([name, text]) => {
+        const valueText = typeof text === 'string' ? text : String(text ?? '')
+        const missing = isPlaceholder(valueText)
+        return { key: name, value: missing ? '' : valueText, missing }
+      }),
+    })
+  }
+  else {
+    return null
+  }
+
+  server.name = suggestedName(server)
+  return server
+}
+
+export function parseMcpInput(text: string): McpPaste {
+  const input = text.trim()
+  if (!input)
+    return { kind: 'empty' }
+
+  if (input.startsWith('{')) {
+    let root: unknown
+    try {
+      root = JSON.parse(input)
+    }
+    catch {
+      return { kind: 'invalid', message: 'This looks like JSON but cannot be read. Check for a missing comma or brace.' }
+    }
+
+    const servers = root && typeof root === 'object' ? serverMap(root as Record<string, unknown>) : null
+    if (!servers)
+      return { kind: 'invalid', message: 'No MCP servers found. Paste an mcpServers block, a URL or a command.' }
+    const drafts: McpDraft[] = []
+    const skipped: string[] = []
+    for (const [key, value] of Object.entries(servers)) {
+      const parsed = configDraft(key, value)
+      if (parsed)
+        drafts.push(parsed)
+      else
+        skipped.push(key)
+    }
+
+    if (!drafts.length)
+      return { kind: 'invalid', message: 'None of these servers has a URL or a command.' }
+    return { kind: 'config', drafts, skipped }
+  }
+
+  if (/^https?:\/\//i.test(input)) {
+    try {
+      // Kept as typed: a bare origin and its `/` are different OAuth resources.
+      void new URL(input)
+      const server = draft({ url: input })
+      server.name = suggestedName(server)
+      return { kind: 'url', draft: server }
+    }
+    catch {
+      return { kind: 'invalid', message: 'This URL is not valid.' }
+    }
+  }
+
+  if (/^[a-z][\w+.-]*:\/\//i.test(input))
+    return { kind: 'invalid', message: 'Use an http:// or https:// URL.' }
+
+  return { kind: 'command', draft: commandDraft(input) }
+}
+
+/** The address is a local or private network one, by name: the server confirms after resolving it. */
+export function looksPrivate(url: string) {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  }
+  catch {
+    return false
+  }
+
+  const host = parsed.hostname.replace(/^\[|\]$/g, '')
+  if (parsed.protocol === 'http:' || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host === '::1')
+    return true
+  const octets = host.split('.').map(Number)
+  if (octets.length !== 4 || octets.some(octet => !Number.isInteger(octet)))
+    return /^f[cd]/i.test(host)
+  const [a, b] = octets as [number, number, number, number]
+  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127)
+}

@@ -1,0 +1,129 @@
+import type { Agent } from '../../../packages/contracts/generated/typescript/Agent'
+import type { McpTool, McpView } from '../../../packages/contracts/mcp'
+import { MAIN_AGENT_ID } from '../../../packages/contracts/constants'
+import { relative } from './api'
+
+// How the MCP pages read a connection: its state, its tools and the agents that may call it.
+// Android follows the same rules (McpModel.kt).
+
+/** What a tool says it does, from the server's annotations; null when it says nothing. */
+export type ToolEffect = 'read' | 'write' | 'destructive'
+
+export function toolEffect(tool: McpTool): ToolEffect | null {
+  const hints = tool.annotations
+  if (!hints || (hints.readOnlyHint === undefined && hints.destructiveHint === undefined))
+    return null
+  if (hints.readOnlyHint)
+    return 'read'
+  // MCP: a tool that is not read-only is destructive unless it says otherwise.
+  return hints.destructiveHint === false ? 'write' : 'destructive'
+}
+
+export interface ToolGroup {
+  key: string
+  label: string
+  tools: McpTool[]
+}
+
+function words(name: string) {
+  return name.split(/[_\-.\s/]+/).filter(Boolean).map(part => part.toLowerCase())
+}
+
+function label(key: string) {
+  return key ? key[0]!.toUpperCase() + key.slice(1) : 'Other'
+}
+
+/**
+ * Groups a catalogue by the word after the prefix every tool shares (`acme_blog_get` and
+ * `acme_blog_delete` make « Blog »). Small catalogues and single tools stay together.
+ */
+export function groupTools(tools: McpTool[]): ToolGroup[] {
+  if (tools.length < 8)
+    return [{ key: '', label: 'Tools', tools }]
+
+  const split = tools.map(tool => words(tool.name))
+  let shared = 0
+  while (split.every(parts => parts.length > shared + 1 && parts[shared] === split[0]![shared]))
+    shared++
+
+  const groups = new Map<string, McpTool[]>()
+  tools.forEach((tool, index) => {
+    const key = split[index]![shared] ?? ''
+    groups.set(key, [...(groups.get(key) ?? []), tool])
+  })
+  const other: McpTool[] = []
+  const result: ToolGroup[] = []
+  for (const [key, members] of groups) {
+    if (members.length < 2)
+      other.push(...members)
+    else
+      result.push({ key, label: label(key), tools: members })
+  }
+
+  if (result.length < 2)
+    return [{ key: '', label: 'Tools', tools }]
+  result.sort((a, b) => a.label.localeCompare(b.label))
+  if (other.length)
+    result.push({ key: '', label: 'Other', tools: other })
+  return result
+}
+
+/** Whether agents may call this tool, given the connection's selection. */
+export function toolEnabled(connection: Pick<McpView, 'enabledTools'>, name: string) {
+  return connection.enabledTools === null || connection.enabledTools.includes(name)
+}
+
+export function enabledToolCount(connection: Pick<McpView, 'enabledTools' | 'tools'>) {
+  return connection.tools.filter(tool => toolEnabled(connection, tool.name)).length
+}
+
+export interface AgentAccess {
+  agent: Agent
+  /** Tools this agent may call; null for every tool the connection enables. */
+  tools: string[] | null
+  /** The main agent always reaches every connection. */
+  fixed: boolean
+}
+
+export function agentsWithAccess(agents: Agent[], connection: Pick<McpView, 'id' | 'enabled' | 'enabledTools' | 'tools'>): AgentAccess[] {
+  if (!connection.enabled)
+    return []
+  return agents.flatMap((agent) => {
+    const fixed = agent.id === MAIN_AGENT_ID
+    if (!fixed && agent.access.mcps !== null && !agent.access.mcps.includes(connection.id))
+      return []
+    const selection = fixed ? undefined : agent.access.mcpTools[connection.id]
+    const tools = selection ? selection.filter(name => toolEnabled(connection, name)) : null
+    return [{ agent, tools, fixed }]
+  })
+}
+
+export type ConnectionHealth = 'error' | 'sign-in' | 'untested' | 'connected' | 'off'
+
+export function connectionHealth(connection: Pick<McpView, 'enabled' | 'state' | 'auth'>): ConnectionHealth {
+  if (!connection.enabled)
+    return 'off'
+  if (connection.state === 'error')
+    return 'error'
+  if (connection.state === 'needs-auth' || (connection.state === 'untested' && connection.auth === 'oauth'))
+    return 'sign-in'
+  return connection.state === 'connected' ? 'connected' : 'untested'
+}
+
+/** Connections that cannot serve agents until someone acts. */
+export function needsAttention(connection: Pick<McpView, 'enabled' | 'state' | 'auth'>) {
+  return ['error', 'sign-in', 'untested'].includes(connectionHealth(connection))
+}
+
+/** Host and path, or the command line, as the list shows them. */
+export function endpointLabel(connection: Pick<McpView, 'transport' | 'url' | 'command' | 'args'>) {
+  if (connection.transport === 'stdio')
+    return [connection.command, ...connection.args].join(' ')
+  return connection.url.replace(/^https:\/\//, '')
+}
+
+/** « Checked 3h ago », « Checked just now ». */
+export function checkedLabel(at: number) {
+  const when = relative(at)
+  return `Checked ${when === 'Just now' ? 'just now' : when}`
+}
