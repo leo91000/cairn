@@ -788,9 +788,10 @@ impl Snapshot {
     ) -> Result<Option<Pressure>> {
         use crate::environment_expiration::{ReclaimState, pressure_reclaim_state};
 
-        if request.moving || db.conversation_retention()?.inactivity_days == 0 {
+        if request.moving {
             return Ok(None);
         }
+        let can_expire = db.conversation_retention()?.inactivity_days != 0;
         let preferred = if ready.is_some() {
             let Some(node) = self.preferred_destination(request, configured) else {
                 return Ok(None);
@@ -837,11 +838,13 @@ impl Snapshot {
             return Ok(None);
         }
         let mut attempts_by_run: HashMap<&str, Vec<&Attempt>> = HashMap::new();
-        for attempt in &self.attempts {
-            attempts_by_run
-                .entry(&attempt.run_id)
-                .or_default()
-                .push(attempt);
+        if can_expire {
+            for attempt in &self.attempts {
+                attempts_by_run
+                    .entry(&attempt.run_id)
+                    .or_default()
+                    .push(attempt);
+            }
         }
         for candidate in candidates {
             let node = &candidate.node;
@@ -873,7 +876,9 @@ impl Snapshot {
                 ReclaimState::Available if needed == 0 => continue,
                 ReclaimState::Available => {}
             }
-            if pressure.waiting_for_retained_inventory() {
+            if pressure.waiting_for_retained_inventory()
+                && (can_expire || request.checkpoint["nodeId"] == id || request.run["nodeId"] == id)
+            {
                 return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
             }
             // Measure this run's own exclusive backing before expiring another
@@ -889,6 +894,9 @@ impl Snapshot {
                 if super::disk_capacity::wait_for_measurement(db, id)? {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
                 }
+                continue;
+            }
+            if !can_expire {
                 continue;
             }
 
@@ -1966,6 +1974,30 @@ mod tests {
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone()))
                 );
+                let policy = db.conversation_retention()?;
+                db.save_conversation_retention(&cairn_contracts::ConversationRetention {
+                    inactivity_days: 0,
+                })?;
+                assert!(
+                    snapshot
+                        .pressure(db, &request, true, Some(&ready), &HashSet::new())?
+                        .is_none()
+                );
+                let mut resume = run.clone();
+                resume["id"] = oldest.clone().into();
+                resume["resources"] = json!({"diskMiB": 16 * 1024});
+                let checkpoint = json!({"nodeId": primary});
+                let resume = Request::new(&resume, &snapshot.access, &checkpoint);
+                result.stamp = Some(pressure_sample.stamp.clone());
+                result.reflink_pool = true;
+                result.can_measure_reclaimable = true;
+                super::super::disk_capacity::save_observation(db, &mut node, &mut result)?;
+                assert_eq!(
+                    snapshot.pressure(db, &resume, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                db.save_conversation_retention(&policy)?;
+                result.reflink_pool = false;
                 result.stamp = Some(pressure_sample.stamp);
                 result.reclaimable = pressure_sample.reclaimable;
                 result.reclaimable.insert(newer.clone(), newer_proof);

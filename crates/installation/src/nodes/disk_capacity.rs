@@ -596,6 +596,20 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         return Ok(Value::Null);
     }
     let requests = std::mem::take(&mut sample.requests);
+    let can_grow = if requests.is_empty() {
+        true
+    } else {
+        use crate::environment_expiration::ReclaimState;
+        match crate::environment_expiration::pressure_reclaim_state(
+            db,
+            text(node, "id"),
+            sample.stamp.as_ref(),
+            sample.captured_at,
+        )? {
+            ReclaimState::Available => true,
+            ReclaimState::Waiting(before) | ReclaimState::Failed(before) => before.same_observation,
+        }
+    };
     let measurement = measurement_key(text(node, "id"));
     if sample.stamp.is_none()
         || !(sample.measuring_reclaimable
@@ -657,6 +671,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         let allowance = if request.current_mi_b < current {
             current
         } else if request.current_mi_b == current
+            && can_grow
             && next.is_some()
             && fits(
                 node,

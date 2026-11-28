@@ -1313,12 +1313,29 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
     waiting["isolated"] = true.into();
     common::add_run(&f.service.store, &waiting).await;
 
-    for (current, expected, acknowledged) in [
-        (32768, 40960, false),
-        (40960, 40960, false),
-        (40960, 49152, true),
-        (49152, 57344, true),
+    let boot = id();
+    let victim = id();
+    let reclaim = format!("native-capacity-reclaims:{}", text(&node, "id"));
+    for (boot_ms, current, expected, scenario) in [
+        (1, 32768, 40960, "initial growth"),
+        (2, 40960, 40960, "queued legacy reservation"),
+        (3, 40960, 40960, "unacknowledged retirement"),
+        (4, 32768, 40960, "replay an allowance already issued"),
+        (5, 40960, 49152, "physical retirement confirmed"),
+        (6, 49152, 57344, "active-only reservations"),
     ] {
+        if boot_ms == 3 || boot_ms == 5 {
+            let mut state = json!({"id": reclaim, "victim": victim});
+            if boot_ms == 5 {
+                state["releasedAt"] = now().into();
+                state["releaseStamp"] = json!({"bootId": boot, "bootMs": 4});
+            }
+            f.service
+                .store
+                .put("native-capacity-reclaims", state)
+                .await
+                .unwrap();
+        }
         let mut body = json!({
             "backend": "native", "nodeProtocol": 2, "executionReady": true,
             "dataRoot": "/fixture", "runtimeId": "development",
@@ -1332,8 +1349,8 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
                 "requests": [{ "attemptId": attempt, "currentMiB": current }]
             }
         });
-        if acknowledged {
-            body["diskGrowth"]["stamp"] = json!({"bootId": id(), "bootMs": 1});
+        if boot_ms >= 3 {
+            body["diskGrowth"]["stamp"] = json!({"bootId": boot, "bootMs": boot_ms});
         }
         let request = Request::builder()
             .method("POST")
@@ -1349,7 +1366,7 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
         assert_eq!(reply["diskGrowth"]["nativePoolActiveAllowancesOnly"], true);
         assert_eq!(
             reply["diskGrowth"]["grants"][0]["allowanceMiB"], expected,
-            "Queued reservations follow the acknowledged capacity model: {reply}"
+            "{scenario}: {reply}"
         );
     }
 }
