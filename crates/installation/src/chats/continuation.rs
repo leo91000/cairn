@@ -223,18 +223,5 @@ pub(crate) fn cancel_for_run(db: &Db<'_>, run: &str) -> Result<bool> {
         cancel(db, &chat.id)?;
         return Ok(waiting);
     }
-    if let Some(record) = db.run_record(run)? {
-        let waiting = record.wakeup.is_some();
-        if waiting {
-            db.change_run(
-                run,
-                crate::runs::RunChanges {
-                    wakeup: Some(None),
-                    ..Default::default()
-                },
-            )?;
-        }
-        return Ok(waiting);
-    }
     Ok(false)
 }

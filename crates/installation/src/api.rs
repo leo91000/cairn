@@ -327,6 +327,15 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             ("install_hook_rule_template", input.body.clone())
         }
         ("POST", ["hook-rules"]) => ("create_hook_rule", input.body.clone()),
+        ("GET", ["hook-rules", "migrated", mission]) => {
+            let identity = input
+                .identity
+                .as_ref()
+                .ok_or_else(|| Error::unauthorized("A verified identity is required."))?;
+            let actor = crate::rules::Actor::from_identity(identity);
+            let rule = crate::rules::get_migrated(s, mission, actor).await?;
+            return Ok(Some(serde_json::to_value(rule)?));
+        }
         ("GET", ["hook-rules", id]) => ("get_hook_rule", json!({ "ruleId": id })),
         ("GET", ["hook-rules", id, "versions"]) => {
             ("list_hook_rule_versions", json!({ "ruleId": id }))

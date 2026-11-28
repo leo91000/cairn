@@ -54,6 +54,18 @@ test('rules show the actual saved tree, creator controls and real triggering his
   await expectSingleScroll(page)
 })
 
+test('a saved mission link opens its migrated rule', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: false })
+  const mission = '00000000-0000-4000-8000-000000000099'
+  await useRelayForHttpMocks(page)
+  await page.route(`**/hook-rules/migrated/${mission}`, route => route.fulfill({ json: rule }))
+  await page.goto(workspacePath(`/tasks?task=${mission}`))
+  await signIn(page)
+  await expect(page).toHaveURL(workspacePath(`/rules?rule=${rule.id}`))
+  await expect(page.getByRole('heading', { name: fixture.definition.name, exact: true })).toBeVisible()
+})
+
 test('agent scopes preserve server key relationships and clearing reloads the list', async ({ page, workspace }) => {
   const fixture = await rulesFixture(workspace)
   const target = workspace.service.agent({ name: 'Conversation target' })

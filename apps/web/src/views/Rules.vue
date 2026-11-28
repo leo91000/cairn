@@ -179,6 +179,23 @@ watch([shownId, listScope], () => {
   void loadShown()
 }, { immediate: true })
 
+watch([() => route.query.mission, listScope, () => state.authenticated], async ([mission, scope, authenticated]) => {
+  if (!authenticated || typeof mission !== 'string' || route.query.rule)
+    return
+  const current = () => !disposed && route.query.mission === mission && listScope.value === scope && !route.query.rule
+  try {
+    const rule = await api<HookRule>(`/hook-rules/migrated/${encodeURIComponent(mission)}`)
+    if (current()) {
+      const { mission: _legacy, ...query } = route.query
+      void router.replace({ query: { ...query, rule: rule.id } })
+    }
+  }
+  catch (e) {
+    if (current())
+      error.value = (e as Error).message
+  }
+}, { immediate: true })
+
 async function loadCatalog() {
   catalogLoading.value = true
   catalogError.value = ''

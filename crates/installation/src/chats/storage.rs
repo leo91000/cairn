@@ -521,7 +521,7 @@ impl Db<'_> {
             now(), c.agent_id, c.project_id
         ])?;
         self.save_lineage(&c.id, c.requested_by.as_ref())?;
-        self.save_wakeup(true, &c.id, c.wakeup.as_ref())?;
+        self.save_wakeup(&c.id, c.wakeup.as_ref())?;
         Ok(c)
     }
 

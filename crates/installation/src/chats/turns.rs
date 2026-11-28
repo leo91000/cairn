@@ -569,9 +569,8 @@ pub(super) fn continue_run(
         && let Some(wakeup) = &chat.wakeup
     {
         // New input ends the parked occurrence before reusing its run.
-        if super::continuation::cancel_for_run(db, run_id)? {
-            super::continuation::settle_superseded_wait(db, run_id, &wakeup.id)?;
-        }
+        db.save_wakeup(&chat.id, None)?;
+        super::continuation::settle_superseded_wait(db, run_id, &wakeup.id)?;
     }
     let compaction = execution.operation.as_deref() == Some(COMPACT);
     let mut patch = crate::runs::RunChanges {

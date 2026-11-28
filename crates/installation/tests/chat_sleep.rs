@@ -477,7 +477,10 @@ async fn queued_follow_ups_are_not_held_by_a_wakeup_that_cannot_resume() {
         .unwrap();
 
     let detail = f.tick().await;
-    assert_eq!(detail["run"]["chatExecution"]["messageId"], follow_up);
+    assert_eq!(
+        detail["run"]["chatExecution"]["messageId"], follow_up,
+        "{detail}"
+    );
     assert!(detail["wakeup"].is_null());
 }
 

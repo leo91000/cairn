@@ -264,25 +264,20 @@ impl Db<'_> {
             .collect())
     }
 
-    pub fn save_wakeup(
-        &self,
-        chat: bool,
-        owner_id: &str,
-        wakeup: Option<&ChatWakeup>,
-    ) -> Result<()> {
+    pub fn save_wakeup(&self, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {
         if self.0.is_autocommit() {
             let tx = rusqlite::Transaction::new_unchecked(
                 self.0,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            Db(&tx).save_wakeup(chat, owner_id, wakeup)?;
+            Db(&tx).save_wakeup(chat_id, wakeup)?;
             tx.commit()?;
             return Ok(());
         }
         self.0.execute_batch("SAVEPOINT durable_wait_write")?;
         let before = self.0.total_changes();
         let discarded_before = self.discarded_change_count()?;
-        let result = self.write_wakeup(chat, owner_id, wakeup);
+        let result = self.write_wakeup(chat_id, wakeup);
         match result {
             Ok(()) => {
                 self.0.execute_batch("RELEASE durable_wait_write")?;
@@ -297,12 +292,9 @@ impl Db<'_> {
         }
     }
 
-    fn write_wakeup(&self, chat: bool, owner_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {
-        if !chat {
-            return Ok(());
-        }
+    fn write_wakeup(&self, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {
         self.0
-            .execute("DELETE FROM durable_wakeups WHERE chat_id=?", [owner_id])?;
+            .execute("DELETE FROM durable_wakeups WHERE chat_id=?", [chat_id])?;
         let Some(w) = wakeup else {
             return Ok(());
         };
@@ -331,7 +323,7 @@ impl Db<'_> {
                 "INSERT INTO durable_wakeups(chat_id,id,message_id,reason,seconds,created_at,wake_at,group_mode,time_kind,time_seconds,time_date,observation,display,next_check_at,last_error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )?
             .execute(params![
-                owner_id,
+                chat_id,
                 w.id,
                 w.message_id,
                 w.reason,

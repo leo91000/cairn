@@ -303,14 +303,14 @@ impl StorageEntity for Continuation {
     }
 
     fn write(&self, db: &Db<'_>, _: bool) {
-        db.save_wakeup(true, &self.id, Some(self.wakeup.current()))
+        db.save_wakeup(&self.id, Some(self.wakeup.current()))
             .unwrap();
         db.save_lineage(&self.id, Some(&self.requester)).unwrap();
         db.audit(Self::SAVE, &json!({"id":self.id})).unwrap();
     }
 
     fn delete_candidate(db: &Db<'_>, id: &str) {
-        db.save_wakeup(true, id, None).unwrap();
+        db.save_wakeup(id, None).unwrap();
         db.save_lineage(id, None).unwrap();
     }
 

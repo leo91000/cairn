@@ -540,7 +540,6 @@ impl Db<'_> {
         let result = (|| {
             let previous_state = required(self.run_state(id)?, "Run not found")?;
             let mut state = previous_state.clone();
-            let wakeup = change.wakeup.clone();
             let mut change = change;
             let placement_change = change.placement.take();
             let (snapshot, boundary) = change.apply(&mut state);
@@ -558,9 +557,6 @@ impl Db<'_> {
             // still commit independently of whether lifecycle fields changed.
             if state != previous_state {
                 self.write_run_state(&state)?;
-            }
-            if let Some(wakeup) = wakeup {
-                self.save_wakeup(false, id, wakeup.as_ref())?;
             }
             if let Some(boundary) = boundary {
                 self.write_run_boundary(id, &boundary)?;

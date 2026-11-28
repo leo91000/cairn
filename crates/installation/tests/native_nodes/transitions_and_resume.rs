@@ -954,7 +954,12 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         assert_ne!(chat["sessionRestartRequested"], true);
         f.service.chat_tick(&HashSet::new()).await.unwrap();
         let continued = f.service.store.run(&rid).await.unwrap();
-        assert_eq!(continued["status"], "queued");
+        assert_eq!(
+            continued["status"],
+            "queued",
+            "{}",
+            f.service.chat_detail(&cid).await.unwrap()
+        );
         assert_eq!(continued["targetNodeId"], replacement["id"]);
         assert!(continued["chatExecution"]["context"].is_string());
         f.service.retire_environments().await.unwrap();

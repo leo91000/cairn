@@ -619,7 +619,7 @@ async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
                 "createdAt": now(),
                 "wakeAt": now() + 60_000,
             }))?;
-            db.save_wakeup(true, &first_chat_db, Some(&wakeup))?;
+            db.save_wakeup(&first_chat_db, Some(&wakeup))?;
             db.save_question(&serde_json::from_value(json!({
                 "id": id(),
                 "chatId": first_chat_db,
@@ -642,7 +642,7 @@ async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
     );
     app.service
         .store
-        .write(move |db| db.save_wakeup(true, &first_chat_id, None))
+        .write(move |db| db.save_wakeup(&first_chat_id, None))
         .await
         .unwrap();
     assert_eq!(
@@ -1423,6 +1423,30 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
     )
     .unwrap();
 
+    // v38 pruned events for old mission runs before someone converted them.
+    // A surviving chat reply—even in the conversion's millisecond—is newer.
+    let converted_after_pruning = id();
+    let pruned_origin_run = id();
+    conn.execute(
+        "INSERT INTO runs(id,task_id,status,trigger,created_at,finished_at,snapshot,boundary,
+           recovery_pending,resume_available,resume_count,summary)
+         SELECT ?1,?2,'succeeded','chat',created_at,?3,snapshot,
+            json_set(boundary,'$.chatExecution',json(?4)),0,0,0,'Later reply' FROM runs WHERE id=?5",
+        params![pruned_origin_run, converted_after_pruning, t0 + 1000,
+            json!({ "messageId": "later-reply", "text": "New request" }).to_string(), converted_run],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO conversations(id,slug,agent_id,title,paused,lifecycle,revision,created_at,updated_at,persisted_at,
+             session_restart_requested,cancelled_by_deletion,run_id)
+         VALUES(?1,'pruned-origin',?2,'Previously converted',0,'active','r1',?3,?3,?3,0,0,?4)",
+        params![converted_after_pruning, MAIN_AGENT_ID, t0, pruned_origin_run],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO events(run_id,created_at,type,text) VALUES
+         (?1,?2,'chat.user','New request'),(?1,?2,'status','succeeded'),(?1,?3,'status','succeeded')",
+        params![pruned_origin_run, t0, t0 + 1000],
+    ).unwrap();
+
     // Removing a mission did not remove a conversation previously converted from it.
     let deleted_mission_id = id();
     let converted_orphan = id();
@@ -2092,6 +2116,13 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     };
+    let old_link = get(
+        &owner,
+        &format!("/api/hook-rules/migrated/{disabled_mission_id}"),
+    )
+    .await;
+    assert_eq!(old_link["id"], replacement);
+    assert_eq!(old_link["definition"]["name"], "Paused mission");
     let retired_run = retirement_run_id.clone();
     let retirement_chat_id = service
         .store
@@ -2151,7 +2182,7 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
     service
         .store
         .transaction(move |db| {
-            db.save_wakeup(true, &running_chat, Some(&running_wait))?;
+            db.save_wakeup(&running_chat, Some(&running_wait))?;
             db.change_run(
                 &active_run,
                 cairn_installation::runs::RunChanges {
@@ -2544,6 +2575,15 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
     assert_eq!(converted_entry["status"], "completed");
     assert_eq!(converted_entry["createdAt"], original_run_created_at);
     assert_eq!(converted_entry["finishedAt"], original_run_finished_at);
+    let pruned_entry = get(
+        &owner,
+        &format!("/api/hook-rule-triggerings/{converted_after_pruning}"),
+    )
+    .await;
+    assert_eq!(pruned_entry["status"], "completed");
+    assert_eq!(pruned_entry["createdAt"], original_run_created_at);
+    assert!(pruned_entry["finishedAt"].is_null());
+    assert!(pruned_entry["event"]["payload"]["migratedConversation"]["summary"].is_null());
 
     // Both an already-admitted run and an automatic continuation of a legacy
     // wait settle in v39. A later reply reuses the run without rewriting history.
@@ -2572,7 +2612,7 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
                     .unwrap_or_else(|| json!({}));
                 checkpoint["remainingMs"] = 7_321.into();
                 db.save_checkpoint_boundary(&current_run, &checkpoint)?;
-                db.save_wakeup(true, &current_chat, Some(&continued_wait))?;
+                db.save_wakeup(&current_chat, Some(&continued_wait))?;
                 db.change_run(
                     &current_run,
                     cairn_installation::runs::RunChanges {

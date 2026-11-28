@@ -130,7 +130,7 @@ async fn ready_job_wakeup_prevents_idle_close_before_scheduler_adoption() {
         let id = id.clone();
         move |db| {
             db.change_run(&id, crate::runs::RunChanges { status: Some(RunStatus::Succeeded), ..Default::default() })?;
-            db.save_wakeup(true, &id, Some(&serde_json::from_value(json!({
+            db.save_wakeup(&id, Some(&serde_json::from_value(json!({
                 "id": "wake",
                 "messageId": null,
                 "reason": "job",
@@ -184,7 +184,7 @@ async fn ready_job_wakeup_prevents_idle_close_before_scheduler_adoption() {
     assert!(checkpoint.snapshot().await.held_environment.is_some());
     service
         .store
-        .write(move |db| db.save_wakeup(true, &id, None))
+        .write(move |db| db.save_wakeup(&id, None))
         .await
         .unwrap();
     checkpoint

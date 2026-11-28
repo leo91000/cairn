@@ -1076,7 +1076,6 @@ impl Execution<'_> {
                     let message = "Run exceeded its time limit.";
                     patch.error = Some(Some(message.into()));
                     patch.summary = Some(message.into());
-                    patch.wakeup = Some(None);
                     RunStatus::Failed
                 } else {
                     status

@@ -1677,11 +1677,12 @@ async fn cancellation_interrupts_a_pending_scheduler_observation() {
 
 #[tokio::test]
 async fn recovered_interruption_respects_controller_recovery_ceiling() {
-    let (_root, service, _chat, run, _workspace) = fixture().await;
+    let (_root, service, chat, run, _workspace) = fixture().await;
     for recoveries in [2, 3] {
         for code in [75, 143] {
             for (cancel, remaining) in [(false, None), (true, None), (false, Some(0))] {
                 let id = run.clone();
+                let chat = chat.clone();
                 service
                     .store
                     .transaction(move |db| {
@@ -1690,17 +1691,15 @@ async fn recovered_interruption_respects_controller_recovery_ceiling() {
                             crate::runs::RunChanges {
                                 status: Some(RunStatus::Queued),
                                 cancel_requested_at: Some(cancel.then(now)),
-                                wakeup: Some(Some(serde_json::from_value(json!({
-                                    "id": "old",
-                                    "messageId": null,
-                                    "reason": "Waiting",
-                                    "seconds": 3600,
-                                    "createdAt": now(),
-                                    "wakeAt": now() + 3_600_000,
-                                }))?)),
                                 ..Default::default()
                             },
                         )?;
+                        seed_migrated_recovery_wait(db, &chat, &id)?;
+                        if cancel {
+                            // A real Stop clears the chat-owned wait before the
+                            // controller settles the requested cancellation.
+                            crate::chats::continuation::stop_for_run(db, &id)?;
+                        }
                         let saved = RunCheckpoint::from_value(json!({
                             "prepared": { "backend": "native", "isolated": true },
                             "runnerId": "old-attempt", "completed": false,
@@ -1732,9 +1731,7 @@ async fn recovered_interruption_respects_controller_recovery_ceiling() {
                                 Some("Run exceeded its time limit.")
                             );
                         }
-                        if !may_launch {
-                            assert!(db.run(&id)?.unwrap()["wakeup"].is_null());
-                        }
+                        assert_eq!(db.wakeup(true, &chat)?.is_some(), may_launch);
                         Ok(())
                     })
                     .await
@@ -2644,29 +2641,40 @@ async fn recovery_may_spend_a_reservation_already_charged_to_the_attempt() {
     service.shutdown.cancel();
 }
 
+fn seed_migrated_recovery_wait(db: &Db<'_>, chat: &str, run: &str) -> Result<()> {
+    db.0.execute(
+        "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,run_id,created_at)
+         VALUES(?1,'fixture-owner',?2,?3,'{\"legacyRun\":{\"status\":null}}',?4,1)
+         ON CONFLICT(chat_id) DO UPDATE SET origin=excluded.origin",
+        rusqlite::params![chat, crate::config::MAIN_AGENT_ID, crate::config::id(), run],
+    )?;
+    let wakeup = serde_json::from_value(json!({
+        "id": "wake",
+        "messageId": null,
+        "reason": "Waiting",
+        "seconds": 3600,
+        "createdAt": now(),
+        "wakeAt": now() + 3_600_000,
+    }))?;
+    db.save_wakeup(chat, Some(&wakeup))?;
+    assert_eq!(db.wakeup(false, run)?.unwrap().id, "wake");
+    Ok(())
+}
+
 #[tokio::test]
-async fn failed_finalization_removes_typed_mission_wakeup() {
-    let (_root, service, _chat, run, _workspace) = fixture().await;
+async fn failed_finalization_clears_a_migrated_conversation_wakeup() {
+    let (_root, service, chat, run, _workspace) = fixture().await;
     service
         .store
         .transaction(move |db| {
-            let wakeup = serde_json::from_value(json!({
-                "id": "wake",
-                "messageId": null,
-                "reason": "Waiting",
-                "seconds": 3600,
-                "createdAt": now(),
-                "wakeAt": now() + 3_600_000,
-            }))?;
             db.change_run(
                 &run,
                 crate::runs::RunChanges {
                     status: Some(RunStatus::Queued),
-                    trigger: Some("manual".into()),
-                    wakeup: Some(Some(wakeup)),
                     ..Default::default()
                 },
             )?;
+            seed_migrated_recovery_wait(db, &chat, &run)?;
             let saved = RunCheckpoint::from_value(json!({
                 "prepared": { "backend": "native", "isolated": true },
                 "completed": true,
@@ -3102,7 +3110,6 @@ async fn completed_conversation_recovery_preserves_outcome_and_respects_cancella
                         status: Some(cairn_contracts::RunStatus::Queued),
                         recovery_pending: Some(true),
                         cancel_requested_at: Some(Some(now())),
-                        wakeup: Some(None),
                         ..Default::default()
                     },
                 )?;

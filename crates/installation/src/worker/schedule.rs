@@ -1319,9 +1319,7 @@ fn finish_recovery_in(
         }
         if matches!(checkpoint.remaining_ms, Some(Some(i64::MIN..=0))) {
             let settled = Settled::failure(RunStatus::Failed, "Run exceeded its time limit.");
-            let mut patch = settled.run_changes();
-            patch.wakeup = Some(None);
-            db.change_run(id, patch)?;
+            db.change_run(id, settled.run_changes())?;
             return Ok(false);
         }
         if let Some(error) = checkpoint
@@ -1329,9 +1327,7 @@ fn finish_recovery_in(
             .or_else(|| checkpoint.output_error())
         {
             let settled = Settled::failure(RunStatus::Failed, error);
-            let mut patch = settled.run_changes();
-            patch.wakeup = Some(None);
-            db.change_run(id, patch)?;
+            db.change_run(id, settled.run_changes())?;
             return Ok(false);
         }
         if checkpoint.provider_failed() && super::retry::expire_in(db, id)? {
@@ -1365,7 +1361,6 @@ fn finish_recovery_in(
                 checkpoint.last_error()
             };
             let mut patch = Settled::failure(RunStatus::Failed, message).run_changes();
-            patch.wakeup = Some(None);
             if let Some(mut retry) = current.retry.clone()
                 && retry.next_attempt_at.take().is_some()
             {
@@ -1414,9 +1409,7 @@ fn finish_recovery_in(
                 "Execution recovery budget exhausted. Working files were preserved."
             };
             let settled = Settled::failure(RunStatus::Failed, message);
-            let mut patch = settled.run_changes();
-            patch.wakeup = Some(None);
-            db.change_run(id, patch)?;
+            db.change_run(id, settled.run_changes())?;
             return Ok(false);
         }
     }
@@ -1460,7 +1453,6 @@ fn cancel_recovery(db: &Db<'_>, id: &str, run: &RunState, finished_at: Option<i6
             account_wait_reason: Some(None),
             recovery_pending: Some(false),
             retry: Some(None),
-            wakeup: Some(None),
             ..Default::default()
         },
     )?;

@@ -1145,6 +1145,22 @@ pub(crate) async fn get(s: &Service, input: HookRuleInput, actor: Actor) -> Resu
         .await
 }
 
+/// Resolve a pre-upgrade mission link, even if its UUID was already used by a rule.
+pub(crate) async fn get_migrated(s: &Service, mission: &str, actor: Actor) -> Result<HookRule> {
+    let mission = uuid::Uuid::parse_str(mission).map_err(|_| Error::not_found("Rule not found"))?;
+    actor.require_scope("read")?;
+    actor.recheck().await?;
+    let viewer = actor.viewer();
+    s.store
+        .read(move |db| {
+            actor.authorize(db)?;
+            let key = crate::migrations::migrated_rule_key(&mission.to_string());
+            let id: String = required(db.kv_as(&key)?, "Rule not found")?;
+            view(db, &id, &viewer)
+        })
+        .await
+}
+
 /// Every member sees every rule and its state.
 pub(crate) async fn list(
     s: &Service,

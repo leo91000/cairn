@@ -131,10 +131,6 @@ impl DbRunFixture for Db<'_> {
 
     fn add_run_fixture(&self, input: &Value, dedupe: Option<&str>) -> Result<Value> {
         let state: RunState = serde_json::from_value(input.clone())?;
-        let wakeup = input
-            .get("wakeup")
-            .filter(|v| v.is_object())
-            .map(complete_wakeup_fixture);
         let mut payload = input.clone();
         complete_placement_fixture(&mut payload);
         for key in cairn_installation::runs::RUN_FIELDS {
@@ -148,7 +144,6 @@ impl DbRunFixture for Db<'_> {
             .remove("snapshot")
             .map(|s| complete_snapshot_fixture(&s));
         self.admit_run(&state, None, &payload, dedupe)?;
-        self.save_wakeup(false, &state.id, wakeup.as_ref())?;
         if let Some(snapshot) = snapshot {
             self.0.execute(
                 "UPDATE runs SET snapshot=? WHERE id=?",
@@ -164,10 +159,6 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
     merge(&mut current, input);
     complete_placement_fixture(&mut current);
     let state: RunState = serde_json::from_value(current.clone())?;
-    let wakeup = current
-        .get("wakeup")
-        .filter(|v| v.is_object())
-        .map(complete_wakeup_fixture);
     for key in cairn_installation::runs::RUN_FIELDS {
         if *key != "snapshot" {
             current.as_object_mut().unwrap().remove(*key);
@@ -193,7 +184,6 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
     db.change_run(
         id,
         RunChanges {
-            wakeup: Some(wakeup),
             task_id: Some(state.task_id),
             project_id: Some(state.project_id),
             status: Some(state.status),

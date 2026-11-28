@@ -242,7 +242,7 @@ async fn run_and_chat_tools_report_the_same_current_wakeup() {
     let chat = chat_id.clone();
     let saved: cairn_contracts::ChatWakeup = serde_json::from_value(wakeup.clone()).unwrap();
     s.store
-        .transaction(move |db| db.save_wakeup(true, &chat, Some(&saved)))
+        .transaction(move |db| db.save_wakeup(&chat, Some(&saved)))
         .await
         .unwrap();
     let mcp = Mcp {
@@ -263,7 +263,7 @@ async fn run_and_chat_tools_report_the_same_current_wakeup() {
     assert!(result(&get_chat)["chat"]["wakeup"]["condition"].is_null());
     let chat = chat_id.clone();
     s.store
-        .transaction(move |db| db.save_wakeup(true, &chat, None))
+        .transaction(move |db| db.save_wakeup(&chat, None))
         .await
         .unwrap();
     let get_run = mcp.call("get_run", json!({ "runId": run_id })).await;

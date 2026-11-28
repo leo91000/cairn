@@ -18,6 +18,10 @@ use std::collections::HashMap;
 pub(crate) const PRE_MISSION_SUNSET_VERSION: i64 = 38;
 pub(crate) const TARGET_VERSION: i64 = 39;
 
+pub(crate) fn migrated_rule_key(mission: &str) -> String {
+    format!("migration:mission-rule:{mission}")
+}
+
 struct LegacyMission {
     id: String,
     agent_id: String,
@@ -442,6 +446,7 @@ pub(crate) fn upgrade_to_v39(writer: &mut Connection) -> Result<()> {
             });
 
             db.save_hook_rule(&row)?;
+            db.set_as(&migrated_rule_key(&mission.id), &row.id, None)?;
             let uses = vec![
                 Use {
                     kind: "executionAgent",
@@ -788,7 +793,7 @@ pub(crate) fn upgrade_to_v39(writer: &mut Connection) -> Result<()> {
                 )?;
             } else if let Some(mut wakeup) = saved_wait {
                 wakeup.message_id = Some(turn.to_owned());
-                Db(&tx).save_wakeup(true, &chat_id, Some(&wakeup))?;
+                Db(&tx).save_wakeup(&chat_id, Some(&wakeup))?;
             }
             if let Some(wakeup_id) = wakeup_id {
                 tx.execute(
@@ -1033,11 +1038,17 @@ fn link_converted_mission_runs(
             coalesce(nullif(r.task_name,''),c.title), \
             coalesce(\
                 (SELECT e.created_at FROM events e WHERE e.run_id=r.id \
-                 AND e.type='status' AND e.text='succeeded' ORDER BY e.id LIMIT 1), \
-                CASE WHEN r.status='succeeded' AND json_type(r.boundary,'$.chatExecution') IS NULL \
+                 AND e.type='status' AND e.text='succeeded' \
+                 AND (e.created_at<c.created_at OR (e.created_at=c.created_at AND e.id < \
+                     (SELECT min(input.id) FROM events input WHERE input.run_id=r.id AND input.type='chat.user'))) \
+                 ORDER BY e.id LIMIT 1), \
+                CASE WHEN r.status='succeeded' AND r.finished_at<=c.created_at \
+                          AND json_type(r.boundary,'$.chatExecution') IS NULL \
                      THEN r.finished_at END), \
-            CASE WHEN json_type(r.boundary,'$.chatExecution') IS NULL THEN r.summary END, \
             CASE WHEN json_type(r.boundary,'$.chatExecution') IS NULL \
+                 AND (r.finished_at IS NULL OR r.finished_at<=c.created_at) THEN r.summary END, \
+            CASE WHEN json_type(r.boundary,'$.chatExecution') IS NULL \
+                 AND (r.finished_at IS NULL OR r.finished_at<=c.created_at) \
                  AND json_type(r.boundary,'$.outcome')='object' THEN json_extract(r.boundary,'$.outcome') END \
          FROM conversations c JOIN runs r ON r.id=c.run_id \
          WHERE r.trigger='chat' AND json_type(r.boundary,'$.sourceTaskId')='text'",
