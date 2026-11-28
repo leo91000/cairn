@@ -29,6 +29,11 @@ pub(crate) const MCP_OPERATIONS: &[McpOperation] = &[
         description: "Replace connection settings using the current revision.",
     },
     McpOperation {
+        name: "probe_mcp",
+        scope: "manage",
+        description: "Inspect an unsaved HTTP endpoint without credentials: whether it answers, the sign-in it asks for and its name. Nothing is stored.",
+    },
+    McpOperation {
         name: "test_mcp",
         scope: "manage",
         description: "Discover tools using the connection's current credentials.",
@@ -78,6 +83,10 @@ impl McpOperation {
             "update_mcp" => (
                 schema_for::<UpdateMcpInput>(Contract::Deserialize),
                 schema_for::<McpView>(Contract::Serialize),
+            ),
+            "probe_mcp" => (
+                schema_for::<ProbeMcpInput>(Contract::Deserialize),
+                schema_for::<ProbeMcpOutput>(Contract::Serialize),
             ),
             "test_mcp" => (
                 schema_for::<McpIdInput>(Contract::Deserialize),
@@ -165,6 +174,12 @@ impl McpOperation {
                             authorize,
                         )
                         .await?,
+                )?)
+            }
+            "probe_mcp" => {
+                let input: ProbeMcpInput = decode(input)?;
+                Ok(serde_json::to_value(
+                    s.mcps.probe_live(s, input, authorize).await?,
                 )?)
             }
             "begin_mcp_connection" => {

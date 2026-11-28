@@ -7656,6 +7656,16 @@
     "McpTool": {
       "description": "Public projection of a third-party tool. Schemas remain opaque JSON.",
       "properties": {
+        "annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/McpToolAnnotations"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "description": {
           "type": [
             "string",
@@ -7679,6 +7689,36 @@
         "description",
         "inputSchema"
       ],
+      "type": "object"
+    },
+    "McpToolAnnotations": {
+      "description": "Effects a server declares for one of its tools. They describe the tool to\npeople choosing what to enable; Cairn never authorizes a call from them.",
+      "properties": {
+        "destructiveHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "idempotentHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "openWorldHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "readOnlyHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "McpView": {
@@ -11298,6 +11338,70 @@
       "additionalProperties": true,
       "type": "object",
       "x-cairn-json-object": true
+    },
+    "ProbeMcpInput": {
+      "additionalProperties": false,
+      "description": "An endpoint to inspect before it is saved as a connection.",
+      "properties": {
+        "allowPrivateNetwork": {
+          "default": false,
+          "type": "boolean"
+        },
+        "url": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "allowPrivateNetwork"
+      ],
+      "type": "object"
+    },
+    "ProbeMcpOutput": {
+      "description": "What an endpoint answered without credentials.",
+      "properties": {
+        "auth": {
+          "description": "The sign-in the server asks for: none when it answered anonymously.",
+          "pattern": "^(none|bearer|oauth)$",
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "name": {
+          "description": "The display name the server gives itself, when it answered.",
+          "type": "string"
+        },
+        "privateNetwork": {
+          "description": "The endpoint uses plain HTTP or resolves to a private address.",
+          "type": "boolean"
+        },
+        "reachable": {
+          "description": "The server answered the MCP handshake or asked for credentials.",
+          "type": "boolean"
+        },
+        "toolCount": {
+          "description": "Tools listed anonymously; null when the server asks for credentials.",
+          "format": "uint32",
+          "maximum": 1000,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reachable",
+        "auth",
+        "name",
+        "toolCount",
+        "privateNetwork",
+        "error"
+      ],
+      "type": "object"
     },
     "ProgramRelease": {
       "additionalProperties": false,

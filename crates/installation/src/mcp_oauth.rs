@@ -222,11 +222,21 @@ async fn protected_resource(
         .or(candidate)
 }
 
-async fn discover(
+/// Whether an endpoint that refused anonymous access offers OAuth sign-in:
+/// it publishes protected resource metadata naming an authorization server.
+pub(crate) async fn offers_oauth(
     s: &Service,
     server: &McpServer,
     authorize: Authorization,
-) -> Result<OAuthDiscovery> {
+) -> bool {
+    protected_resource_of(s, server, authorize).await.is_ok()
+}
+
+async fn protected_resource_of(
+    s: &Service,
+    server: &McpServer,
+    authorize: Authorization,
+) -> Result<ProtectedResourceMetadata> {
     let endpoint = valid_url(server, &server.url)?;
     let configured_without_query = server.url.split('?').next().unwrap_or(&server.url);
     let configured_has_path = configured_without_query
@@ -243,15 +253,15 @@ async fn discover(
     };
     let probe_url = format!("{origin}{resource_suffix}");
     let advertised = probe(server, &probe_url, authorize.clone()).await?;
-    let resource = protected_resource(
-        s,
-        server,
-        &endpoint,
-        &probe_url,
-        advertised,
-        authorize.clone(),
-    )
-    .await?;
+    protected_resource(s, server, &endpoint, &probe_url, advertised, authorize).await
+}
+
+async fn discover(
+    s: &Service,
+    server: &McpServer,
+    authorize: Authorization,
+) -> Result<OAuthDiscovery> {
+    let resource = protected_resource_of(s, server, authorize.clone()).await?;
     let metadata =
         authorization_metadata(s, server, &resource.authorization_server, authorize.clone())
             .await?;

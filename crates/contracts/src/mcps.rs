@@ -106,6 +106,43 @@ pub struct McpTool {
     pub description: Option<String>,
     #[ts(type = "unknown")]
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub annotations: Option<McpToolAnnotations>,
+}
+
+/// Effects a server declares for one of its tools. They describe the tool to
+/// people choosing what to enable; Cairn never authorizes a call from them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub open_world_hint: Option<bool>,
+}
+
+impl McpToolAnnotations {
+    /// Reads the boolean hints of a third-party descriptor, ignoring anything else.
+    pub fn from_descriptor(tool: &Value) -> Option<Self> {
+        let annotations = tool.get("annotations")?;
+        let hint = |name: &str| annotations.get(name).and_then(Value::as_bool);
+        let parsed = Self {
+            read_only_hint: hint("readOnlyHint"),
+            destructive_hint: hint("destructiveHint"),
+            idempotent_hint: hint("idempotentHint"),
+            open_world_hint: hint("openWorldHint"),
+        };
+        (parsed != Self::default()).then_some(parsed)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -303,6 +340,36 @@ pub struct BeginMcpInput {
 #[serde(rename_all = "camelCase")]
 pub struct BeginMcpOutput {
     pub url: String,
+}
+
+/// An endpoint to inspect before it is saved as a connection.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProbeMcpInput {
+    #[schemars(length(min = 1, max = 2000))]
+    pub url: String,
+    #[serde(default)]
+    pub allow_private_network: bool,
+}
+
+/// What an endpoint answered without credentials.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeMcpOutput {
+    /// The server answered the MCP handshake or asked for credentials.
+    pub reachable: bool,
+    /// The sign-in the server asks for: none when it answered anonymously.
+    #[schemars(with = "String", pattern("^(none|bearer|oauth)$"))]
+    pub auth: AuthKind,
+    /// The display name the server gives itself, when it answered.
+    pub name: String,
+    /// Tools listed anonymously; null when the server asks for credentials.
+    #[schemars(range(min = 0, max = 1000))]
+    #[ts(type = "number | null")]
+    pub tool_count: Option<u32>,
+    /// The endpoint uses plain HTTP or resolves to a private address.
+    pub private_network: bool,
+    pub error: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]

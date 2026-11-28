@@ -11,7 +11,7 @@ use crate::{
     store::Db,
     validation::text,
 };
-use cairn_contracts::{McpInput, McpView};
+use cairn_contracts::{McpInput, McpToolAnnotations, McpView, ProbeMcpInput, ProbeMcpOutput};
 use record::{AuthKind, ConnectionState, GrantScope, McpSecrets, McpServer, RunGrant};
 use serde_json::{Value, json};
 use std::{
@@ -96,6 +96,17 @@ fn failure_message(error: &Error) -> &str {
     } else {
         "Could not connect. Check the endpoint, credentials, and server availability."
     }
+}
+
+/// The name a server announced for itself, preferring its display title.
+fn announced_name(server_info: &Value) -> String {
+    let title = text(server_info, "title").trim();
+    let name = if title.is_empty() {
+        text(server_info, "name").trim()
+    } else {
+        title
+    };
+    name.chars().take(100).collect()
 }
 
 fn validate_credentials(server: &McpServer, secrets: &McpSecrets) -> Result<()> {
@@ -343,12 +354,16 @@ impl Mcps {
             .tools
             .iter()
             .map(|tool| {
-                json!({
+                let mut public = json!({
                     "name":text(tool,"name"),
                     "title":tool["title"].as_str(),
                     "description":tool["description"].as_str(),
                     "inputSchema":tool.get("inputSchema").cloned().unwrap_or_else(||json!({})),
-                })
+                });
+                if let Some(annotations) = McpToolAnnotations::from_descriptor(tool) {
+                    public["annotations"] = json!(annotations);
+                }
+                public
             })
             .collect();
         let view = McpView {
@@ -706,6 +721,94 @@ impl Mcps {
         self.record_discovery_live(s, server, tools, authorize)
             .await?;
         self.view(s, &self.server(s, id).await?).await
+    }
+
+    pub async fn probe(&self, s: &Service, input: ProbeMcpInput) -> Result<ProbeMcpOutput> {
+        self.probe_live(
+            s,
+            input,
+            crate::authorization::Authorization::local(|_| Ok(())),
+        )
+        .await
+    }
+
+    /// Inspects an unsaved HTTP endpoint without credentials: whether it answers,
+    /// the sign-in it asks for and the name it gives itself. Nothing is stored.
+    pub(crate) async fn probe_live(
+        &self,
+        s: &Service,
+        input: ProbeMcpInput,
+        authorize: crate::authorization::Authorization,
+    ) -> Result<ProbeMcpOutput> {
+        authorize.recheck().await?;
+        s.store
+            .read({
+                let authorize = authorize.clone();
+                move |db| authorize.authorize(db)
+            })
+            .await?;
+        let server = McpServer {
+            url: input.url.trim().to_owned(),
+            allow_private_network: input.allow_private_network,
+            enabled: true,
+            ..McpServer::default()
+        };
+        let mut output = ProbeMcpOutput::default();
+
+        match crate::network::private_endpoint(&server.url).await {
+            Ok(private) => output.private_network = private,
+            Err(error) => {
+                output.error = failure_message(&error).to_owned();
+                return Ok(output);
+            }
+        }
+        if output.private_network && !server.allow_private_network {
+            output.error = KNOWN_FAILURES[0].to_owned();
+            return Ok(output);
+        }
+
+        let denied = |error: &Error| crate::mcp_client::upstream_access_denied(error);
+        let answered =
+            crate::mcp_client::Client::connect_anonymous(s, &server, authorize.clone()).await;
+        let refusal = match answered {
+            Ok(mut client) => {
+                output.reachable = true;
+                output.name = announced_name(&client.server_info);
+                let tools = client.discover().await;
+                client.close().await;
+                match tools {
+                    Ok(tools) => {
+                        output.tool_count = Some(tools.len().try_into().unwrap_or(u32::MAX));
+                        None
+                    }
+                    // Discovery can be public while the catalogue asks for credentials.
+                    Err(error) if denied(&error) => Some(error),
+                    Err(error) => {
+                        output.error = failure_message(&error).to_owned();
+                        None
+                    }
+                }
+            }
+            Err(error) if denied(&error) => {
+                output.reachable = true;
+                Some(error)
+            }
+            Err(error) => {
+                output.error = failure_message(&error).to_owned();
+                None
+            }
+        };
+        if refusal.is_some() {
+            output.auth = if crate::mcp_oauth::offers_oauth(s, &server, authorize.clone()).await {
+                AuthKind::OAuth
+            } else {
+                AuthKind::Bearer
+            };
+        }
+
+        // Failures above may come from a revoked caller: never answer one.
+        authorize.recheck().await?;
+        Ok(output)
     }
 
     pub async fn run_configuration(&self, s: &Service, run: &Value) -> Result<Value> {

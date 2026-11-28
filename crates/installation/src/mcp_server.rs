@@ -1261,6 +1261,7 @@ pub async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
             let (name, body) = match (input.method.as_str(), segments.as_slice()) {
                 ("GET", ["mcps"]) => ("list_mcps", json!({})),
                 ("POST", ["mcps"]) => ("create_mcp", input.body.clone()),
+                ("POST", ["mcps", "probe"]) => ("probe_mcp", input.body.clone()),
                 ("PUT", ["mcps", id]) => {
                     let command: cairn_contracts::UpdateMcpInput =
                         serde_json::from_value(input.body.clone())

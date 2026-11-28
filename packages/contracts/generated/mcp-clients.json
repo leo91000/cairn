@@ -28,6 +28,13 @@
     "path": "/mcps/{id}"
   },
   {
+    "input": "ProbeMcpInput",
+    "method": "POST",
+    "name": "probeMcp",
+    "output": "ProbeMcpOutput",
+    "path": "/mcps/probe"
+  },
+  {
     "input": "McpIdInput",
     "method": "POST",
     "name": "testMcp",

@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "What an endpoint answered without credentials.",
+  "properties": {
+    "auth": {
+      "description": "The sign-in the server asks for: none when it answered anonymously.",
+      "pattern": "^(none|bearer|oauth)$",
+      "type": "string"
+    },
+    "error": {
+      "type": "string"
+    },
+    "name": {
+      "description": "The display name the server gives itself, when it answered.",
+      "type": "string"
+    },
+    "privateNetwork": {
+      "description": "The endpoint uses plain HTTP or resolves to a private address.",
+      "type": "boolean"
+    },
+    "reachable": {
+      "description": "The server answered the MCP handshake or asked for credentials.",
+      "type": "boolean"
+    },
+    "toolCount": {
+      "description": "Tools listed anonymously; null when the server asks for credentials.",
+      "format": "uint32",
+      "maximum": 1000,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "reachable",
+    "auth",
+    "name",
+    "toolCount",
+    "privateNetwork",
+    "error"
+  ],
+  "title": "ProbeMcpOutput",
+  "type": "object"
+}

@@ -654,11 +654,13 @@ fn main() {
     export::<UpdateMcpInput>(root, &mut generator, Contract::Deserialize);
     export::<ListMcpsInput>(root, &mut generator, Contract::Deserialize);
     export::<BeginMcpInput>(root, &mut generator, Contract::Deserialize);
+    export::<ProbeMcpInput>(root, &mut generator, Contract::Deserialize);
     export::<McpView>(root, &mut generator, Contract::Serialize);
     export::<ListMcpsOutput>(root, &mut generator, Contract::Serialize);
     export::<McpMutationOutput>(root, &mut generator, Contract::Serialize);
     export::<BeginMcpOutput>(root, &mut generator, Contract::Serialize);
     export::<McpConnectionStatus>(root, &mut generator, Contract::Serialize);
+    export::<ProbeMcpOutput>(root, &mut generator, Contract::Serialize);
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/mcp-contracts.json")).unwrap();
     let creates: Vec<McpInput> = corpus["creates"]
@@ -716,6 +718,13 @@ fn main() {
             "output": "McpMutationOutput",
             "method": "DELETE",
             "path": "/mcps/{id}"
+        },
+        {
+            "name": "probeMcp",
+            "input": "ProbeMcpInput",
+            "output": "ProbeMcpOutput",
+            "method": "POST",
+            "path": "/mcps/probe"
         },
         {
             "name": "testMcp",

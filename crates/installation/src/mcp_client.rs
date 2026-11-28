@@ -75,6 +75,8 @@ pub struct Client {
     authorization: Option<Authorization>,
     transport: Transport,
     pub capabilities: Value,
+    /// The `serverInfo` the server announced while negotiating.
+    pub server_info: Value,
     protocol: String,
     sequence: u64,
 }
@@ -259,6 +261,7 @@ impl Client {
             authorization,
             transport,
             capabilities: json!({}),
+            server_info: json!({}),
             protocol: protocol.into(),
             sequence: 0,
         }
@@ -293,12 +296,37 @@ impl Client {
                     .invalidate_matching(&id, revision, credentials);
             }));
         }
-        let mut client = Self::new(transport, MODERN, authorization);
-        match client.probe_modern().await {
-            Ok(true) => Ok(client),
-            Ok(false) => client.initialize_legacy(s, server, secrets).await,
+        Self::new(transport, MODERN, authorization)
+            .negotiate(s, server, secrets)
+            .await
+    }
+
+    /// Connects to an unsaved HTTP endpoint without credentials, to see what it
+    /// answers before it becomes a connection.
+    pub(crate) async fn connect_anonymous(
+        s: &Service,
+        server: &McpServer,
+        authorize: Authorization,
+    ) -> Result<Self> {
+        let secrets = McpSecrets::default();
+        let authorization = Some(authorize);
+        let transport = Self::transport(s, server, &secrets, &authorization).await?;
+        Self::new(transport, MODERN, authorization)
+            .negotiate(s, server, &secrets)
+            .await
+    }
+
+    async fn negotiate(
+        mut self,
+        s: &Service,
+        server: &McpServer,
+        secrets: &McpSecrets,
+    ) -> Result<Self> {
+        match self.probe_modern().await {
+            Ok(true) => Ok(self),
+            Ok(false) => self.initialize_legacy(s, server, secrets).await,
             Err(error) => {
-                client.close().await;
+                self.close().await;
                 Err(error)
             }
         }
@@ -316,6 +344,7 @@ impl Client {
                     return Err(unsupported_version());
                 }
                 self.capabilities = discovery["capabilities"].clone();
+                self.server_info = discovery["_meta"]["io.modelcontextprotocol/serverInfo"].clone();
                 Ok(true)
             }
             Err(error) if [401, 403].contains(&error.status) || upstream_access_denied(&error) => {
@@ -362,6 +391,7 @@ impl Client {
         }
         self.protocol = version.into();
         self.capabilities = result["capabilities"].clone();
+        self.server_info = result["serverInfo"].clone();
         self.notify("notifications/initialized", json!({})).await
     }
 

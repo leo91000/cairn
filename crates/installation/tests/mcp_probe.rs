@@ -1,0 +1,179 @@
+use common::McpFixture;
+
+mod common;
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use cairn_contracts::{AuthKind, ProbeMcpInput, ProbeMcpOutput};
+use cairn_installation::{config::Config, service::Service};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const PRIVATE_NETWORK: &str = "Private network access is disabled for this connection.";
+
+/// Answers MCP anonymously on `/open/mcp`, asks for OAuth on `/oauth/mcp` and
+/// for an unspecified token on `/token/mcp`.
+async fn upstream() -> String {
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route("/open/mcp", post(open))
+        .route("/oauth/mcp", post(oauth))
+        .route("/token/mcp", post(token))
+        .route(
+            "/.well-known/oauth-protected-resource/oauth/mcp",
+            get(resource),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+    origin
+}
+
+async fn open(Json(request): Json<Value>) -> Response {
+    let Some(id) = request.get("id").cloned() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let result = match request["method"].as_str().unwrap_or_default() {
+        // Without the modern protocol, the client falls back to `initialize`.
+        "server/discover" => return StatusCode::BAD_REQUEST.into_response(),
+        "initialize" => json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "fixture-server", "title": "Fixture Server", "version": "1" },
+        }),
+        "tools/list" => json!({
+            "tools": [
+                {
+                    "name": "read_notes",
+                    "inputSchema": { "type": "object" },
+                    "annotations": { "readOnlyHint": true, "title": "Read", "vendorHint": 7 },
+                },
+                { "name": "write_note", "inputSchema": { "type": "object" } },
+            ],
+        }),
+        _ => json!({}),
+    };
+    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+async fn oauth(State(origin): State<String>) -> Response {
+    let challenge = format!(
+        r#"Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource/oauth/mcp""#
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
+    (StatusCode::UNAUTHORIZED, headers).into_response()
+}
+
+async fn resource(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "resource": format!("{origin}/oauth/mcp"),
+        "authorization_servers": [origin],
+    }))
+}
+
+async fn token() -> StatusCode {
+    StatusCode::UNAUTHORIZED
+}
+
+async fn probe(s: &Service, url: String, allow_private_network: bool) -> ProbeMcpOutput {
+    s.mcps
+        .probe(
+            s,
+            ProbeMcpInput {
+                url,
+                allow_private_network,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+async fn service(root: &TempDir) -> std::sync::Arc<Service> {
+    Service::new(Config {
+        ..common::config(root.path())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn probe_reads_an_anonymous_server_without_saving_it() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let origin = upstream().await;
+
+    let answered = probe(&s, format!("{origin}/open/mcp"), true).await;
+
+    assert_eq!(
+        answered,
+        ProbeMcpOutput {
+            reachable: true,
+            auth: AuthKind::None,
+            name: "Fixture Server".into(),
+            tool_count: Some(2),
+            private_network: true,
+            error: String::new(),
+        }
+    );
+    assert!(s.mcps.list(&s).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn probe_tells_oauth_from_token_sign_in() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let origin = upstream().await;
+
+    let oauth = probe(&s, format!("{origin}/oauth/mcp"), true).await;
+    let token = probe(&s, format!("{origin}/token/mcp"), true).await;
+
+    assert!(oauth.reachable && token.reachable);
+    assert_eq!(oauth.auth, AuthKind::OAuth);
+    assert_eq!(token.auth, AuthKind::Bearer);
+    assert_eq!(oauth.tool_count, None);
+    assert!(oauth.error.is_empty() && token.error.is_empty());
+}
+
+#[tokio::test]
+async fn probe_reports_private_endpoints_before_connecting() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let origin = upstream().await;
+
+    let refused = probe(&s, format!("{origin}/open/mcp"), false).await;
+    let unsupported = probe(&s, "ftp://example.com/mcp".into(), true).await;
+
+    assert!(!refused.reachable && refused.private_network);
+    assert_eq!(refused.error, PRIVATE_NETWORK);
+    assert!(!unsupported.reachable && !unsupported.error.is_empty());
+}
+
+#[tokio::test]
+async fn views_keep_only_the_boolean_effects_of_tool_annotations() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let origin = upstream().await;
+    let item = s
+        .mcp_fixture(
+            json!({
+                "name": "Annotated fixture",
+                "url": format!("{origin}/open/mcp"),
+                "allowPrivateNetwork": true,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let tested = s.mcps.test(&s, item["id"].as_str().unwrap()).await.unwrap();
+    let tools = serde_json::to_value(&tested.server.tools).unwrap();
+
+    assert_eq!(tools[0]["annotations"], json!({ "readOnlyHint": true }));
+    assert!(tools[1].get("annotations").is_none());
+}

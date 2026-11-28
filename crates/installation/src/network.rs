@@ -121,16 +121,13 @@ pub async fn fetch(
     fetch_with_response_limit(url, method, headers, body, allow_private, None, |_, _| {}).await
 }
 
-pub(crate) async fn fetch_with_response_limit(
-    url: &str,
-    method: reqwest::Method,
-    headers: reqwest::header::HeaderMap,
-    body: Option<Vec<u8>>,
-    allow_private: bool,
-    response_limit: Option<usize>,
-    on_headers: impl FnOnce(u16, &reqwest::header::HeaderMap) + Send,
-) -> Result<Response> {
-    const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+struct Endpoint {
+    url: url::Url,
+    hostname: String,
+    addresses: Vec<SocketAddr>,
+}
+
+async fn endpoint(url: &str) -> Result<Endpoint> {
     let url = url::Url::parse(url).map_err(|_| Error::bad("Unsupported MCP endpoint."))?;
     if !["https", "http"].contains(&url.scheme())
         || !url.username().is_empty()
@@ -144,20 +141,52 @@ pub(crate) async fn fetch_with_response_limit(
         .ok_or_else(|| Error::bad("Unsupported MCP endpoint."))?
         .trim_matches(['[', ']'])
         .to_owned();
+    let port = url.port_or_known_default().unwrap();
+    let addresses = if let Ok(ip) = hostname.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((hostname.as_str(), port))
+            .await
+            .map_err(|_| Error::bad_gateway("Unable to resolve MCP endpoint."))?
+            .collect::<Vec<_>>()
+    };
+    Ok(Endpoint {
+        url,
+        hostname,
+        addresses,
+    })
+}
+
+fn needs_private_network(url: &url::Url, addresses: &[SocketAddr]) -> bool {
+    url.scheme() != "https" || addresses.iter().any(|a| private(a.ip()))
+}
+
+/// Whether connecting to `url` requires private network access: plain HTTP,
+/// or a name that resolves to a private address.
+pub(crate) async fn private_endpoint(url: &str) -> Result<bool> {
+    let resolved = tokio::time::timeout(Duration::from_secs(10), endpoint(url))
+        .await
+        .map_err(|_| Error::gateway_timeout("MCP endpoint timed out."))??;
+    Ok(needs_private_network(&resolved.url, &resolved.addresses))
+}
+
+pub(crate) async fn fetch_with_response_limit(
+    url: &str,
+    method: reqwest::Method,
+    headers: reqwest::header::HeaderMap,
+    body: Option<Vec<u8>>,
+    allow_private: bool,
+    response_limit: Option<usize>,
+    on_headers: impl FnOnce(u16, &reqwest::header::HeaderMap) + Send,
+) -> Result<Response> {
+    const MAX_RESPONSE: usize = 8 * 1024 * 1024;
     tokio::time::timeout(Duration::from_secs(60), async {
-        let port = url.port_or_known_default().unwrap();
-        let addresses = if let Ok(ip) = hostname.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            tokio::net::lookup_host((hostname.as_str(), port))
-                .await
-                .map_err(|_| Error::bad_gateway("Unable to resolve MCP endpoint."))?
-                .collect::<Vec<_>>()
-        };
-        if addresses.is_empty()
-            || (!allow_private
-                && (url.scheme() != "https" || addresses.iter().any(|a| private(a.ip()))))
-        {
+        let Endpoint {
+            url,
+            hostname,
+            addresses,
+        } = endpoint(url).await?;
+        if addresses.is_empty() || (!allow_private && needs_private_network(&url, &addresses)) {
             return Err(Error::bad(
                 "Private network access is disabled for this connection.",
             ));
