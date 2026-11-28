@@ -104,7 +104,7 @@ impl Controller {
         let (data, state) = (self.data.clone(), self.state.clone());
         let mut observation = capacity
             .report(&self.state, budget_bytes, move || {
-                disk::actual_usage_sync(&data, &state)
+                disk::actual_usage_parts(&data, &state)
             })
             .await?;
         observation.captured_at = started_at;
@@ -119,6 +119,7 @@ impl Controller {
             observation.measuring_reclaimable = false;
             observation.can_measure_reclaimable = false;
             observation.reflink_pool = false;
+            observation.exclusive_pool_usage = None;
             observation.retained_inventory_busy = false;
             observation.preparation_bytes.clear();
             observation.pool_staging_bytes = 0;
@@ -283,7 +284,7 @@ mod tests {
             let state = controller.state.clone();
             let sampling = tokio::spawn(async move {
                 crate::native::capacity::Capacity::default()
-                    .report(&state, u64::MAX, || Ok(0))
+                    .report(&state, u64::MAX, || Ok(0.into()))
                     .await
             });
             tokio::time::timeout(Duration::from_secs(5), observed_open)

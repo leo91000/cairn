@@ -40,6 +40,8 @@ pub(super) struct WorkSeed {
 pub(super) struct InitialPreparationBound {
     pub staging_bytes: u64,
     pub staging_inodes: u64,
+    /// Bytes that must be transferred even when optional cache paths hit.
+    pub required_staging_bytes: u64,
     home: WorkSeed,
     project: WorkSeed,
 }
@@ -81,6 +83,7 @@ fn preparation_bound(payload: u64, seed_entries: u64, archives: u64) -> InitialP
         return InitialPreparationBound {
             staging_bytes: seed,
             staging_inodes: entries,
+            required_staging_bytes: 0,
             home: WorkSeed {
                 payload_bytes: payload,
                 inodes: entries,
@@ -92,6 +95,7 @@ fn preparation_bound(payload: u64, seed_entries: u64, archives: u64) -> InitialP
     InitialPreparationBound {
         staging_bytes: 2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB,
         staging_inodes: 2 * entries + 2 * archives,
+        required_staging_bytes: 0,
         home: WorkSeed {
             payload_bytes: payload,
             inodes: entries,
@@ -112,10 +116,16 @@ pub(super) fn prepared_seed_bound(
         .ok_or_else(|| Error::bad("Prepared project is outside the run's seed."))?;
     let mut home = WorkSeed::default();
     let mut project = WorkSeed::default();
+    let mut required_staging_bytes = 0u64;
     let (bytes, entries) = super::files::staging_inventory_with(
         root,
         |path| initial_seed_path(path, None),
         |path, length| {
+            if !(archives > 0 && path.starts_with(project_path))
+                && !path.starts_with("home/.agents/skills")
+            {
+                required_staging_bytes = required_staging_bytes.saturating_add(length);
+            }
             let work = if path.starts_with("home") {
                 &mut home
             } else if path.starts_with(project_path) {
@@ -137,6 +147,7 @@ pub(super) fn prepared_seed_bound(
     // The initial transfer includes attachments and prior staging generations.
     // Only the current project and the provider home are copied into the quota.
     home.inodes += skill_cache::MAX_ENTRIES as u64 + 8;
+    bound.required_staging_bytes = required_staging_bytes;
     bound.home = home;
     bound.project = project;
     Ok(bound)

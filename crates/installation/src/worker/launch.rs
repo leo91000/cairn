@@ -1,6 +1,9 @@
 use super::{
     Admission,
-    checkpoint::{Checkpoint, RetainedCompletion, RunCheckpoint, antigravity_execution_id},
+    checkpoint::{
+        Checkpoint, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
+        antigravity_execution_id,
+    },
     held::HELD_DEADLINE_CODE,
     output,
 };
@@ -40,7 +43,6 @@ use tracing::Instrument;
 const STOPPED: i32 = 143;
 const SUMMARY_LIMIT: usize = 100_000;
 const HISTORY_LIMIT: usize = 16_000;
-const CAPACITY_PREPARED: &str = "preparedBeforePlacement";
 const RESUME_PROMPT: &str = "Continue the same task from the saved conversation and current workspace. Execution was interrupted. Resume the original task from its last completed step. Preserve completed work and verify external effects before repeating any action.";
 
 #[cfg(test)]
@@ -136,7 +138,13 @@ async fn execute_inner(
     if let Some((runner, _)) = execution.reservation.take() {
         // No controller received this attempt: ownership did not reach its
         // durable checkpoint, so preparation must release the reservation.
-        placement::release(s, &runner).await?;
+        let revision = execution.admission_revision;
+        execution
+            .checkpoint
+            .decide(move |saved, db| {
+                placement::release_before_publication(db, &runner, &revision, saved)
+            })
+            .await?;
     }
     result
 }
@@ -286,7 +294,10 @@ fn bind_prepared_backend(prepared: &mut Value, run: &Value) {
         "firecracker"
     };
     prepared["backend"] = backend.into();
-    prepared.as_object_mut().unwrap().remove(CAPACITY_PREPARED);
+    prepared
+        .as_object_mut()
+        .unwrap()
+        .remove(PREPARED_BEFORE_PLACEMENT);
 }
 
 impl Execution<'_> {
@@ -317,7 +328,7 @@ impl Execution<'_> {
                             .read(|checkpoint| {
                                 checkpoint
                                     .prepared()
-                                    .is_some_and(|p| p[CAPACITY_PREPARED] != true)
+                                    .is_some_and(|p| p[PREPARED_BEFORE_PLACEMENT] != true)
                                     || checkpoint.generation.is_none()
                             })
                             .await
@@ -701,7 +712,7 @@ impl Execution<'_> {
         let prepared = match saved.prepared() {
             Some(prepared) => {
                 let mut prepared = prepared.clone();
-                if prepared[CAPACITY_PREPARED] == true {
+                if prepared[PREPARED_BEFORE_PLACEMENT] == true {
                     bind_prepared_backend(&mut prepared, self.run);
                 }
                 execution::restore_authorized(
@@ -728,7 +739,7 @@ impl Execution<'_> {
         };
         let mut saved_prepared = prepared.clone();
         if before_placement {
-            saved_prepared[CAPACITY_PREPARED] = true.into();
+            saved_prepared[PREPARED_BEFORE_PLACEMENT] = true.into();
         }
         let publication = authorization.clone();
         let id = self.id.clone();

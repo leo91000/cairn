@@ -1040,6 +1040,7 @@ enum Reservation {
 struct PreparationCapacity {
     storage: super::disk_capacity::StagingCapacity,
     bytes: u64,
+    required_bytes: u64,
     pending: u64,
     work_inodes: u64,
     verified_quota: bool,
@@ -1053,7 +1054,8 @@ impl PreparationCapacity {
     }
 
     fn observed_shortfall(&self) -> u64 {
-        self.bytes.saturating_sub(self.storage.headroom_bytes)
+        self.required_bytes
+            .saturating_sub(self.storage.headroom_bytes)
     }
 
     fn charge(&self, model: DiskModel) -> DiskModel {
@@ -1163,6 +1165,7 @@ impl Snapshot {
         Some(PreparationCapacity {
             storage: capacity,
             bytes,
+            required_bytes: preparation.required_staging_bytes,
             pending,
             work_inodes,
             verified_quota,
@@ -1206,6 +1209,9 @@ impl Snapshot {
             let still_preferred = node.is_some_and(|node| {
                 matches!(state, ReclaimState::Waiting(_))
                     && request.eligible(node, configured)
+                    && !node["pressure"].is_string()
+                    && !self.retiring.contains(&id)
+                    && self.fleet().free_slots(request, node) > 0
                     && pressure.is_some()
                     && ready.is_some_and(|ready| {
                         ready.preference()
@@ -1224,7 +1230,6 @@ impl Snapshot {
         let can_expire = db.conversation_retention()?.inactivity_days != 0
             && !matches!(request.preparation, PreparationProof::Unavailable);
         let inspect_source = matches!(request.preparation, PreparationProof::InspectSource);
-        let measured_source = matches!(request.preparation, PreparationProof::Measured(_));
         let preferred = if ready.is_some() {
             let Some(node) = self.preferred_destination(request, configured).or_else(|| {
                 ready
@@ -1382,12 +1387,11 @@ impl Snapshot {
             }
             let peak_needed = shortfall(staging.charge(model)).max(staging.shortfall());
             let floor = model.pressure_floor();
-            let proven_shortfall = if measured_source || inspect_source {
-                shortfall(staging.charge(floor)).max(staging.observed_shortfall())
-            } else {
-                shortfall(floor)
-            };
-            if proven_shortfall == 0 {
+            let proven_shortfall = shortfall(
+                floor.with_initial_staging(staging.required_bytes, staging.storage.shares_pool),
+            )
+            .max(staging.observed_shortfall());
+            if proven_shortfall == 0 && !inspect_source {
                 continue;
             }
 
@@ -1757,6 +1761,10 @@ fn admit(
     let disk = disk_total(&volume, best.resources.disk_mi_b, request.replacing(id));
     volume["diskMiB"] = disk.into();
     let lease_expires_at = now() + RESERVATION_LEASE_MS;
+    let automatic = policy(&run["snapshot"]["agent"])["backend"] == "auto";
+    if automatic && !request.moving {
+        volume["automaticAdmissionAttempt"] = attempt.into();
+    }
     let record = Attempt {
         id: attempt.into(),
         role: if request.moving {
@@ -1786,7 +1794,6 @@ fn admit(
     if request.needs_remeasured_preparation() {
         db.update_run_boundary(request.run_id(), &json!({ (PRESSURE_PREPARATION): null }))?;
     }
-    let automatic = policy(&run["snapshot"]["agent"])["backend"] == "auto";
     if automatic {
         let mut snapshot = run["snapshot"].clone();
         let backend = if crate::native::policy::node_native(&best.node) {
@@ -1842,7 +1849,6 @@ pub fn publish_admission(db: &Db<'_>, run: &str, attempt: &str, revision: &Value
     if held.run_id != run
         || held.released
         || held.role != AttemptRole::Execution
-        || !held.disk_materialized
         || checkpoint["runnerId"] != attempt
         || checkpoint["nodeId"] != held.node_id
     {
@@ -1880,6 +1886,7 @@ pub fn publish_admission(db: &Db<'_>, run: &str, attempt: &str, revision: &Value
             "{NO_CAPACITY}: the selected node is no longer authorized."
         )));
     }
+    materialize_in(db, held.clone())?;
     db.update_run_placement(
         run,
         super::run_placement::PlacementChanges {
@@ -1900,6 +1907,61 @@ pub async fn release(s: &Service, attempt: &str) -> Result<()> {
     s.store
         .transaction(move |db| release_in(db, &attempt))
         .await
+}
+
+/// Unpublish a candidate which failed before there was any controller contact.
+pub(crate) fn release_before_publication(
+    db: &Db<'_>,
+    attempt: &str,
+    revision: &Value,
+    checkpoint: &mut crate::worker::checkpoint::RunCheckpoint,
+) -> Result<()> {
+    let Some(held) = db.attempt(attempt)?.filter(|held| !held.released) else {
+        return Ok(());
+    };
+    if held.disk_materialized || held.role != AttemptRole::Execution {
+        return release_in(db, attempt);
+    }
+    let current = db.run(&held.run_id)?.unwrap_or_default();
+    let volume = db.get("node-volumes", &format!("{}:{}", held.run_id, held.node_id))?;
+    if current.is_object() && current["nodeId"].is_null() {
+        let automatic = current["environmentAdmissionRevision"] == *revision
+            && volume.is_some_and(|volume| volume["automaticAdmissionAttempt"] == attempt);
+        if automatic {
+            let mut snapshot = current["snapshot"].clone();
+            snapshot["agent"]["access"]["backend"] = "auto".into();
+            db.change_run(
+                &held.run_id,
+                crate::runs::RunChanges {
+                    snapshot: Some(serde_json::from_value(snapshot)?),
+                    placement: Some(Box::new(super::run_placement::PlacementChanges {
+                        execution_backend: Some(None),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )?;
+            if let Some(Some(prepared)) = &mut checkpoint.prepared {
+                prepared[crate::worker::checkpoint::PREPARED_BEFORE_PLACEMENT] = true.into();
+            }
+        }
+        if checkpoint.runner_id() == Some(attempt) && checkpoint.process().is_none() {
+            checkpoint.runner_id = None;
+            checkpoint.node_id = None;
+            checkpoint.runtime_id = None;
+            checkpoint.fixed_destination_admission = None;
+            checkpoint.automatic_backend_admission = None;
+            if let Some(paid) = checkpoint.pending_paid_admission.take() {
+                if paid.controller {
+                    checkpoint.controller_recovery_reservation = Some(paid.attempt.clone());
+                }
+                if paid.provider_cause.is_some() {
+                    checkpoint.provider_retry_reservation = Some(paid.attempt);
+                }
+            }
+        }
+    }
+    release_in(db, attempt)
 }
 
 /// Initial automatic admission precedes workspace preparation. Keep its capacity
@@ -2082,31 +2144,35 @@ pub(crate) async fn materialize_authorized(
     s.store
         .transaction(move |db| {
             authorize.check_local(db)?;
-            let mut record = db
+            let record = db
                 .attempt(&attempt)?
                 .ok_or_else(|| Error::conflict("Missing disk allocation."))?;
-            if record.released {
-                return Err(Error::conflict("Disk reservation was released."));
-            }
-            if let Some(run) = db.run(&record.run_id)? {
-                crate::backend_migration::require_lineage(db, &run)?;
-            }
-            record.disk_materialized = true;
-            db.save_attempt(&record)?;
-            let id = format!("{}:{}", record.run_id, record.node_id);
-            let mut volume = db
-                .get("node-volumes", &id)?
-                .ok_or_else(|| Error::conflict("Missing disk allocation."))?;
-            if volume["materialized"] != true {
-                volume["materializedBy"] = record.id.clone().into();
-            }
-            volume["materialized"] = true.into();
-            volume["stagingCleanup"] = Value::Null;
-            volume["activeDiskMiB"] = record.resources.disk_mi_b.into();
-            db.put("node-volumes", &volume)?;
-            Ok(())
+            materialize_in(db, record)
         })
         .await
+}
+
+fn materialize_in(db: &Db<'_>, mut record: Attempt) -> Result<()> {
+    if record.released {
+        return Err(Error::conflict("Disk reservation was released."));
+    }
+    if let Some(run) = db.run(&record.run_id)? {
+        crate::backend_migration::require_lineage(db, &run)?;
+    }
+    record.disk_materialized = true;
+    db.save_attempt(&record)?;
+    let id = format!("{}:{}", record.run_id, record.node_id);
+    let mut volume = db
+        .get("node-volumes", &id)?
+        .ok_or_else(|| Error::conflict("Missing disk allocation."))?;
+    if volume["materialized"] != true {
+        volume["materializedBy"] = record.id.clone().into();
+    }
+    volume["materialized"] = true.into();
+    volume["stagingCleanup"] = Value::Null;
+    volume["activeDiskMiB"] = record.resources.disk_mi_b.into();
+    db.put("node-volumes", &volume)?;
+    Ok(())
 }
 
 /// Owner controls still obey the selected agent's current node grants.
@@ -2416,7 +2482,7 @@ mod tests {
                 let primary = id();
                 let pinned = id();
                 let agent = crate::agent_fixture::profile(json!({
-                    "id": id(), "access": {"backend": "firecracker", "nodes": [&primary, &pinned]},
+                    "id": id(), "access": {"backend": "auto", "nodes": [&primary, &pinned]},
                 }))?;
                 db.save_agent(&agent)?;
                 for (node, accepting) in [(&primary, true), (&pinned, false)] {
@@ -2448,6 +2514,15 @@ mod tests {
                     .0
                     .is_ok()
                 );
+                let first = id();
+                let placement =
+                    reserve_in(db, &cached, &first, true, PreparationProof::ProtocolBound)?;
+                assert_eq!(placement["nodeId"], primary);
+                let mut checkpoint = crate::worker::checkpoint::RunCheckpoint::from_value(json!({
+                    "runnerId": first, "nodeId": primary,
+                    "prepared": {"backend": "firecracker", "isolated": true},
+                }))?;
+                checkpoint.store_in(db, &run)?;
                 configure_in(db, &run, Some(json!({"pinnedNodeId": pinned})))?;
                 let current = db.run(&run)?.unwrap();
                 assert_eq!(
@@ -2468,6 +2543,21 @@ mod tests {
                     &reserve_in(db, &cached, &id(), true, PreparationProof::ProtocolBound)
                         .unwrap_err()
                 ));
+                let revision = cached["environmentAdmissionRevision"].clone();
+                let refused = publish_admission(db, &run, &first, &revision).unwrap_err();
+                assert!(is_no_capacity(&refused));
+                assert!(!db.attempt(&first)?.unwrap().disk_materialized);
+                release_before_publication(db, &first, &revision, &mut checkpoint)?;
+                checkpoint.store_in(db, &run)?;
+                assert!(checkpoint.runner_id().is_none());
+                assert!(checkpoint.node_id.is_none());
+                let current = db.run(&run)?.unwrap();
+                assert_eq!(current["snapshot"]["agent"]["access"]["backend"], "auto");
+                let mut changed = db.node_boundary(&pinned)?.unwrap();
+                changed["accepting"] = true.into();
+                db.put_node_fixture(&changed)?;
+                let next = reserve_in(db, &current, &id(), true, PreparationProof::ProtocolBound)?;
+                assert_eq!(next["nodeId"], pinned);
                 Ok(())
             })
             .await
@@ -2716,6 +2806,22 @@ mod tests {
                     super::super::workspace::prepared_seed_bound(source.path(), &project, archives)?,
                 );
                 assert_eq!(snapshot.select(db, &local, true)?.node["id"], fallback);
+
+                git_run["resources"]["diskMiB"] = (11 * 1024).into();
+                let mut archive_overlap = Request::new(&git_run, &snapshot.access, &snapshot.checkpoint);
+                archive_overlap.preparation = local.preparation;
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(super::super::disk_capacity::StagingCapacity {
+                    headroom_bytes: 12 * 1024 * MIB,
+                    free_inodes: staging.free_inodes + staging.work_pool_free_inodes,
+                    shares_pool: true, ..staging
+                });
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                let ready_without_archive_overlap = snapshot.select(db, &archive_overlap, true)?;
+                assert_eq!(ready_without_archive_overlap.node["id"], fallback);
+                assert!(snapshot.pressure(db, &archive_overlap, true, Some(&ready_without_archive_overlap), &HashSet::new())?.is_none(),
+                    "the possible archive overlap was the entire shortfall");
 
                 // Retained journals get their first direct quota during
                 // controller startup. They can resume with a full allowance,
@@ -3084,6 +3190,9 @@ mod tests {
                     Some(Pressure::Waiting(primary.clone())),
                     "the initiating request always waits for its outstanding deletion",
                 );
+                snapshot.nodes[0]["pressure"] = "separate controller staging is full".into();
+                assert!(snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?.is_none());
+                snapshot.nodes[0]["pressure"] = Value::Null;
                 snapshot.nodes[0]["accepting"] = false.into();
                 assert_eq!(
                     snapshot.pressure(db, &unresolved, true, None, &HashSet::new())?,

@@ -162,18 +162,37 @@ pub(crate) async fn actual_used(data: &Path, state: &Path) -> Result<u64> {
         .map_err(Error::internal)?
 }
 
-pub(super) fn actual_usage_sync(data: &Path, state: &Path) -> Result<u64> {
+#[derive(Clone, Copy, Default)]
+pub(super) struct Usage {
+    pub total: u64,
+    pub dedicated_pool: Option<u64>,
+}
+
+impl From<u64> for Usage {
+    fn from(total: u64) -> Self {
+        Self {
+            total,
+            dedicated_pool: None,
+        }
+    }
+}
+
+pub(super) fn actual_usage_parts(data: &Path, state: &Path) -> Result<Usage> {
     measure_usage(data, state, false, None)
+}
+
+pub(super) fn actual_usage_sync(data: &Path, state: &Path) -> Result<u64> {
+    actual_usage_parts(data, state).map(|usage| usage.total)
 }
 
 /// Admission includes reserved incoming bytes; supervision uses only bytes
 /// already materialized, so a copy cannot be charged twice and stop a peer.
 pub(crate) fn usage_sync(data: &Path, state: &Path) -> Result<u64> {
-    measure_usage(data, state, true, None)
+    measure_usage(data, state, true, None).map(|usage| usage.total)
 }
 
 pub(super) fn usage_except(data: &Path, state: &Path, preparation: &Path) -> Result<u64> {
-    measure_usage(data, state, true, Some(preparation))
+    measure_usage(data, state, true, Some(preparation)).map(|usage| usage.total)
 }
 
 static USAGE_SCANS: AtomicU64 = AtomicU64::new(0);
@@ -212,7 +231,7 @@ fn measure_usage(
     state: &Path,
     include_reservations: bool,
     except: Option<&Path>,
-) -> Result<u64> {
+) -> Result<Usage> {
     fn size(
         path: &Path,
         physical: bool,
@@ -247,6 +266,7 @@ fn measure_usage(
     }
     let mut seen = std::collections::HashSet::new();
     let mut used = 0u64;
+    let mut dedicated_pool = None;
     if include_reservations {
         for (path, reservation) in preparations(state)? {
             let materialized = match &reservation.staging {
@@ -277,12 +297,12 @@ fn measure_usage(
             // The dedicated data filesystem accounts directories, deleted-open
             // inodes and all project payloads without rescanning every file.
             let filesystem = super::workspace::filesystem(&entry.path())?;
-            used = used.saturating_add(
-                filesystem
-                    .f_blocks
-                    .saturating_sub(filesystem.f_bfree)
-                    .saturating_mul(filesystem.f_frsize),
-            );
+            let pool_used = filesystem
+                .f_blocks
+                .saturating_sub(filesystem.f_bfree)
+                .saturating_mul(filesystem.f_frsize);
+            dedicated_pool = Some(pool_used);
+            used = used.saturating_add(pool_used);
         } else if name == "roots" {
             for plan in std::fs::read_dir(entry.path())? {
                 let plan = plan?;
@@ -326,7 +346,10 @@ fn measure_usage(
             used = used.saturating_add(size(&entry.path(), physical, &mut seen)?);
         }
     }
-    Ok(used)
+    Ok(Usage {
+        total: used,
+        dedicated_pool,
+    })
 }
 
 /// Incoming bytes remain charged while the copy's physical worker is alive.

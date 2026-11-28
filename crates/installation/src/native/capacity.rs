@@ -248,7 +248,7 @@ impl Capacity {
         &self,
         state: &Path,
         budget_bytes: u64,
-        measure_usage: impl FnOnce() -> Result<u64> + Send + 'static,
+        measure_usage: impl FnOnce() -> Result<super::disk::Usage> + Send + 'static,
     ) -> Result<Observation> {
         let (state, attempts) = (state.to_owned(), self.attempts.clone());
         let reclamation = self.reclamation.clone();
@@ -300,7 +300,24 @@ impl Capacity {
             };
             // A copy can advance its preparation receipt while usage is read.
             // Sample its commitment first so materialized bytes are never omitted.
-            let used_bytes = measure_usage()?;
+            let usage = measure_usage()?;
+            let used_bytes = usage.total;
+            let exclusive_pool_usage = if active_only && !reflink_pool && !attempts.is_empty() {
+                usage.dedicated_pool.and_then(|pool_used| {
+                    let owners = attempts
+                        .iter()
+                        .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
+                    super::quota::exclusive_usage(&state, owners, pool_used)
+                        .ok()
+                        .flatten()
+                        .map(|mut basis| {
+                            basis.outside_pool_bytes = used_bytes.saturating_sub(pool_used);
+                            basis
+                        })
+                })
+            } else {
+                None
+            };
             let free_bytes = if active_only {
                 let pending = crate::storage::cache::pending_write_bytes();
                 crate::storage::policy::physical_space(filesystem)?
@@ -347,6 +364,7 @@ impl Capacity {
                 measuring_reclaimable,
                 can_measure_reclaimable,
                 reflink_pool,
+                exclusive_pool_usage,
                 retained_inventory_busy,
                 preparation_bytes,
                 pool_staging_bytes,
@@ -582,7 +600,7 @@ mod tests {
             .await
             .unwrap();
         let sample = Capacity::default()
-            .report(state.path(), u64::MAX, || Ok(4 * MIB))
+            .report(state.path(), u64::MAX, || Ok((4 * MIB).into()))
             .await
             .unwrap();
         assert!(sample.retained_bytes[&run] > 0);
@@ -593,7 +611,7 @@ mod tests {
         .unwrap();
         let busy_sample = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            Capacity::default().report(state.path(), u64::MAX, || Ok(4 * MIB)),
+            Capacity::default().report(state.path(), u64::MAX, || Ok((4 * MIB).into())),
         )
         .await
         .expect("busy storage must not delay fresh telemetry")
@@ -606,7 +624,7 @@ mod tests {
             .await
             .unwrap();
         let negotiated = Capacity::default()
-            .report(state.path(), u64::MAX, || Ok(4 * MIB))
+            .report(state.path(), u64::MAX, || Ok((4 * MIB).into()))
             .await
             .unwrap();
         assert!(!negotiated.retained_bytes.contains_key(&run));
@@ -639,7 +657,7 @@ mod tests {
         .await
         .unwrap();
         let legacy = capacity
-            .report(state.path(), u64::MAX, || Ok(0))
+            .report(state.path(), u64::MAX, || Ok((0).into()))
             .await
             .unwrap();
         let legacy_wire = serde_json::to_value(&legacy).unwrap();
@@ -655,13 +673,13 @@ mod tests {
         let negotiated = capacity
             .report(state.path(), u64::MAX, move || {
                 progress.credit(512 * MIB)?;
-                Ok(512 * MIB)
+                Ok((512 * MIB).into())
             })
             .await
             .unwrap();
         drop(reservation);
         let released = capacity
-            .report(state.path(), u64::MAX, || Ok(0))
+            .report(state.path(), u64::MAX, || Ok((0).into()))
             .await
             .unwrap();
         assert_eq!(negotiated.preparation_bytes[&attempt], 1024 * MIB);
@@ -702,14 +720,14 @@ mod tests {
             .observe(&attempt, 20 * MIB, 16 * MIB, 64 * MIB)
             .unwrap();
         let sample = capacity
-            .report(state.path(), u64::MAX, || Ok(40 * MIB))
+            .report(state.path(), u64::MAX, || Ok((40 * MIB).into()))
             .await
             .unwrap();
         assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
         std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
         std::fs::write(directory.join("cache").join("obsolete-hash"), &payload).unwrap();
         let sample = capacity
-            .report(state.path(), u64::MAX, || Ok(48 * MIB))
+            .report(state.path(), u64::MAX, || Ok((48 * MIB).into()))
             .await
             .unwrap();
         assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
@@ -720,7 +738,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             capacity
-                .report(state.path(), u64::MAX, || Ok(48 * MIB))
+                .report(state.path(), u64::MAX, || Ok((48 * MIB).into()))
                 .await
                 .unwrap()
                 .owned_bytes[&attempt],

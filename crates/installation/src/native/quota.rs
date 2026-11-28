@@ -378,6 +378,92 @@ fn current(file: &File, project: u32) -> Result<Quota> {
     }
 }
 
+/// In an ext4 pool every data block can be attributed to a project quota.
+/// Read a disjoint set of projects and reconcile it with the aggregate
+/// observation before using it to credit any active backing.
+pub(super) fn exclusive_usage(
+    state: &Path,
+    active: impl Iterator<Item = (String, String)>,
+    sampled_pool_bytes: u64,
+) -> Result<Option<crate::nodes::disk_capacity::ExclusivePoolUsage>> {
+    use crate::nodes::disk_capacity::ExclusivePoolUsage;
+    use std::collections::{HashMap, HashSet};
+
+    let path = super::workspace::data_root(state);
+    let pool = open(&path)?;
+    if Pool::of(&pool)? != Some(Pool::Ext4) || !project_enforced(&pool) {
+        return Ok(None);
+    }
+    let _guard = super::disk::try_storage_lock(
+        state,
+        "native_storage_distinct_quota_sample",
+        "",
+        "Native storage is busy.",
+    )?;
+    let pool_device = pool.metadata()?.dev();
+    let mut owners = HashMap::new();
+    for (attempt, run) in active {
+        let marker = super::workspace::directory(state, &run)?.join("attempt");
+        if !std::fs::read_to_string(marker).is_ok_and(|owner| owner == attempt) {
+            continue;
+        }
+        let workload = super::workspace::workload(state, &run)?;
+        let Ok(file) = open(&workload) else {
+            continue;
+        };
+        if file.metadata()?.dev() != pool_device {
+            continue;
+        }
+        if let Ok(project) = owned_project(&workload, &file)
+            && project != 0
+            && owners.insert(project, attempt).is_some()
+        {
+            return Ok(None);
+        }
+    }
+    if owners.is_empty() {
+        return Ok(None);
+    }
+    let mut requested = 0;
+    let mut attributed = 0u64;
+    let mut unowned = 0u64;
+    let mut matched = HashSet::new();
+    loop {
+        let mut quota = Quota::default();
+        match control(&pool, 0x800009, requested, &mut quota) {
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => break,
+            Err(error) => return Err(error.into()),
+            Ok(()) if quota.id < requested => return Ok(None),
+            Ok(()) => {}
+        }
+        attributed = attributed.saturating_add(quota.space);
+        if let Some(attempt) = owners.remove(&quota.id) {
+            matched.insert(attempt);
+        } else {
+            unowned = unowned.saturating_add(quota.space);
+        }
+        let Some(next) = quota.id.checked_add(1) else {
+            break;
+        };
+        requested = next;
+    }
+    if matched.is_empty() || !owners.is_empty() || attributed != sampled_pool_bytes {
+        return Ok(None);
+    }
+    let physical = super::workspace::filesystem(&path)?;
+    let usable = physical
+        .f_blocks
+        .saturating_sub(physical.f_bfree.saturating_sub(physical.f_bavail))
+        .saturating_mul(physical.f_frsize)
+        .saturating_sub(super::disk::METADATA_RESERVE);
+    Ok(Some(ExclusivePoolUsage {
+        unowned_pool_bytes: unowned,
+        usable_pool_bytes: usable,
+        matched_attempts: matched,
+        outside_pool_bytes: 0,
+    }))
+}
+
 fn unused_project(file: &File, mut candidate: u32) -> Result<u32> {
     loop {
         if candidate == 0 {
@@ -1041,6 +1127,27 @@ mod tests {
             file.write_all(&buffer).unwrap();
             file.sync_all().unwrap();
             peak = peak.max(usage(&workload).unwrap());
+            if cycle == 0 {
+                let pool = super::super::workspace::data_root(&state);
+                if Pool::of(&open(&pool).unwrap()).unwrap() == Some(Pool::Ext4) {
+                    let attempt = crate::config::id();
+                    super::super::atomic_write(&root.join("attempt"), attempt.as_bytes())
+                        .await
+                        .unwrap();
+                    let data = state.join("unused-manager");
+                    let usage = super::super::disk::actual_usage_parts(&data, &state).unwrap();
+                    let run = root.file_name().unwrap().to_str().unwrap().to_owned();
+                    let basis = exclusive_usage(
+                        &state,
+                        std::iter::once((attempt.clone(), run)),
+                        usage.dedicated_pool.unwrap(),
+                    )
+                    .unwrap()
+                    .expect("exclusive project quota accounts for this quiescent pool");
+                    assert!(basis.matched_attempts.contains(&attempt));
+                    assert!(basis.unowned_pool_bytes >= self::usage(&foreign_data).unwrap());
+                }
+            }
             // An unlinked but open file retains quota. Persisted retirement
             // cannot acknowledge success until that last consumer is gone.
             assert!(retire(&root).await.is_err());

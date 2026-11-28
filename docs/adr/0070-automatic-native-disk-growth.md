@@ -115,7 +115,10 @@ pool counters can change independently during a heartbeat. Without coherent
 attribution, admission keeps the full active allowance in its upper bound.
 Early expiry also requires a lower bound that assumes those allowances are
 already backed, so uncertain ownership can make placement wait but cannot
-cause a deletion. On reflink-enabled XFS, rewriting shared extents can allocate
+cause a deletion. When the ext4 controller's distinct project-quota sample
+reconciles with aggregate usage, the manager charges matching live allowances
+against the rest of the pool, without charging their existing data twice.
+On reflink-enabled XFS, rewriting shared extents can allocate
 additional blocks without increasing the quota charge.
 Same-node resumes can reuse recently measured exclusive extents of the retained
 generation.

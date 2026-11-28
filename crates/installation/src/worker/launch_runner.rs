@@ -305,7 +305,6 @@ impl Execution<'_> {
             })?;
         }
         workspace.authorization.recheck().await?;
-        placement::materialize(s, &runner).await?;
         let node_id = placement["nodeId"].as_str().map(str::to_owned);
         let runtime_id = placement["runtimeId"].clone();
         let state = s.store.run_state(&self.id).await?;

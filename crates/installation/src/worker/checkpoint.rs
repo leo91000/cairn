@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod terminal_tests;
 
+pub(crate) const PREPARED_BEFORE_PLACEMENT: &str = "preparedBeforePlacement";
+
 use crate::{
     config::now,
     error::Result,

@@ -97,7 +97,7 @@ async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_back
     let seed = source.join("prepared-before-admission");
     std::fs::write(&seed, b"retained seed").unwrap();
     assert_eq!(
-        checkpoint.snapshot().await.prepared().unwrap()[CAPACITY_PREPARED],
+        checkpoint.snapshot().await.prepared().unwrap()[PREPARED_BEFORE_PLACEMENT],
         true
     );
     snapshot["agent"]["access"]["backend"] = "native".into();

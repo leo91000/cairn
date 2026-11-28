@@ -107,6 +107,16 @@ pub(crate) struct StagingCapacity {
     pub shares_pool: bool,
 }
 
+/// Distinct ext4 project usage, reconciled against the same pool observation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExclusivePoolUsage {
+    pub unowned_pool_bytes: u64,
+    pub outside_pool_bytes: u64,
+    pub usable_pool_bytes: u64,
+    pub matched_attempts: HashSet<String>,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Observation {
@@ -127,6 +137,8 @@ pub(crate) struct Observation {
     pub can_measure_reclaimable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reflink_pool: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_pool_usage: Option<ExclusivePoolUsage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retained_inventory_busy: bool,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -154,6 +166,7 @@ const NATIVE_REPORT_FIELDS: &[&str] = &[
     "measuringReclaimable",
     "canMeasureReclaimable",
     "reflinkPool",
+    "exclusivePoolUsage",
     "retainedInventoryBusy",
     "preparationBytes",
     "poolStagingBytes",
@@ -213,6 +226,8 @@ pub(super) struct PressureSample {
     pub measuring_reclaimable: bool,
     pub can_measure_reclaimable: bool,
     pub reflink_pool: bool,
+    #[serde(default)]
+    pub exclusive_pool_usage: Option<ExclusivePoolUsage>,
     pub retained_busy_since: Option<i64>,
     pub preparation_bytes: HashMap<String, u64>,
     #[serde(default)]
@@ -343,6 +358,12 @@ fn pending_stages(
 pub(super) enum Model {
     Legacy,
     Exclusive(PreparationCharges),
+    Partitioned {
+        preparations: PreparationCharges,
+        unowned: u64,
+        outside: u64,
+        usable: u64,
+    },
     VerifiedPressure(PreparationCharges),
     Reflink {
         preparations: PreparationCharges,
@@ -360,6 +381,10 @@ impl Model {
             Self::Legacy => PreparationCharges::default(),
             Self::Exclusive(bytes)
             | Self::VerifiedPressure(bytes)
+            | Self::Partitioned {
+                preparations: bytes,
+                ..
+            }
             | Self::Reflink {
                 preparations: bytes,
                 ..
@@ -382,6 +407,17 @@ impl Model {
         match self {
             Self::Legacy => Self::Legacy,
             Self::Exclusive(preparations) => Self::Exclusive(charge(preparations)),
+            Self::Partitioned {
+                preparations,
+                unowned,
+                outside,
+                usable,
+            } => Self::Partitioned {
+                preparations: charge(preparations),
+                unowned,
+                outside,
+                usable,
+            },
             Self::VerifiedPressure(preparations) => Self::VerifiedPressure(charge(preparations)),
             Self::Reflink {
                 preparations,
@@ -401,7 +437,45 @@ impl Model {
             Self::Exclusive(preparations) | Self::Reflink { preparations, .. } => {
                 Self::VerifiedPressure(preparations.without_pending())
             }
+            Self::Partitioned {
+                preparations,
+                unowned,
+                outside,
+                usable,
+            } => Self::Partitioned {
+                preparations: preparations.without_pending(),
+                unowned,
+                outside,
+                usable,
+            },
             model => model,
+        }
+    }
+
+    fn with_distinct_usage(
+        self,
+        basis: Option<&ExclusivePoolUsage>,
+        node: &Value,
+        attempts: &[super::attempts::Attempt],
+    ) -> Self {
+        let (Self::Exclusive(preparations), Some(basis)) = (self, basis) else {
+            return self;
+        };
+        let active = attempts
+            .iter()
+            .filter(|attempt| attempt.node_id == node["id"] && super::is_active_attempt(attempt))
+            .filter(|attempt| basis.matched_attempts.contains(&attempt.id))
+            .count();
+        if active == 0 || active != basis.matched_attempts.len() {
+            // An excluded project without a matching live allowance must
+            // stay charged. Wait for the controller's next reconciled sample.
+            return self;
+        }
+        Self::Partitioned {
+            preparations,
+            unowned: basis.unowned_pool_bytes,
+            outside: basis.outside_pool_bytes,
+            usable: basis.usable_pool_bytes,
         }
     }
 
@@ -438,6 +512,7 @@ impl PressureSample {
             node,
             attempts,
         )
+        .with_distinct_usage(self.exclusive_pool_usage.as_ref(), node, attempts)
     }
 
     pub(super) fn waiting_for_retained_inventory(&self) -> bool {
@@ -649,6 +724,7 @@ pub(super) fn save_observation(
                 "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
                 "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
                 "reflinkPool": std::mem::take(&mut sample.reflink_pool),
+                "exclusivePoolUsage": sample.exclusive_pool_usage.take(),
                 "retainedBusySince": retained_busy_since,
                 "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
                 "poolStagingBytes": std::mem::take(&mut sample.pool_staging_bytes),
@@ -665,6 +741,7 @@ pub(super) fn save_observation(
     sample.measuring_reclaimable = false;
     sample.can_measure_reclaimable = false;
     sample.reflink_pool = false;
+    sample.exclusive_pool_usage = None;
     sample.retained_inventory_busy = false;
     sample.preparation_bytes.clear();
     sample.pool_staging_bytes = 0;
@@ -820,6 +897,24 @@ fn shortfall(
             .map(|attempt| attempt.resources.disk_mi_b.saturating_mul(MIB))
             .fold(0, u64::saturating_add)
     };
+    if let Model::Partitioned {
+        preparations,
+        unowned,
+        outside,
+        usable,
+    } = model
+    {
+        let staging = preparations.pool.saturating_add(preparations.pending_pool);
+        let incoming = additional.saturating_add(staging);
+        let work = unowned.saturating_add(active()).saturating_add(incoming);
+        return work
+            .saturating_add(outside)
+            .saturating_add(preparations.other)
+            .saturating_add(preparations.pending_other)
+            .saturating_sub(limit)
+            .max(work.saturating_sub(usable))
+            .max(incoming.saturating_sub(sample.free_bytes));
+    }
     let (used, physical) = match model {
         Model::Legacy => (
             sample.used_bytes,
@@ -831,6 +926,7 @@ fn shortfall(
         Model::Exclusive(_) => (sample.used_bytes, active().saturating_add(additional)),
         Model::Reflink { .. } => (sample.used_bytes, active().saturating_add(allowance)),
         Model::VerifiedPressure(_) => (sample.used_bytes.max(active()), additional),
+        Model::Partitioned { .. } => unreachable!(),
     };
     let preparations = model.preparations();
     let physical = physical
@@ -916,6 +1012,10 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || !(0..=30_000).contains(&age)
         || sample.owned_bytes.len() > 4096
         || sample.prepared_work_attempts.len() > 4096
+        || sample
+            .exclusive_pool_usage
+            .as_ref()
+            .is_some_and(|basis| basis.matched_attempts.len() > 4096)
         || sample.retained_bytes.len() > 4096
         || sample.retained_quota.len() > 4096
         || sample.reclaimable.len() > 4096
@@ -978,6 +1078,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             node,
             &attempts,
         )
+        .with_distinct_usage(sample.exclusive_pool_usage.as_ref(), node, &attempts)
     } else {
         Model::Legacy
     };
@@ -1152,6 +1253,47 @@ mod tests {
         assert!(!fits(&node, &attempts, 20 * gib, model));
         node["diskCapacity"]["capturedAt"] = (now() - 31_000).into();
         assert!(!fits(&node, &attempts, 0, model));
+    }
+
+    #[test]
+    fn a_distinct_ext4_observation_credits_active_files_without_double_charging() {
+        let mut node = node();
+        let gib = 1024 * MIB;
+        node["diskCapacity"]["usedBytes"] = (60 * gib).into();
+        node["diskCapacity"]["freeBytes"] = (40 * gib).into();
+        let mut holder = crate::attempt_fixture::attempt(
+            &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 60 * 1024 } }),
+        )
+        .unwrap();
+        let basis = ExclusivePoolUsage {
+            unowned_pool_bytes: 0,
+            outside_pool_bytes: 0,
+            usable_pool_bytes: 100 * gib,
+            matched_attempts: HashSet::from(["one".into()]),
+        };
+        let conservative = Model::Exclusive(PreparationCharges::default());
+        assert!(!fits(
+            &node,
+            std::slice::from_ref(&holder),
+            32 * gib,
+            conservative
+        ));
+        let measured =
+            conservative.with_distinct_usage(Some(&basis), &node, std::slice::from_ref(&holder));
+        assert!(fits(
+            &node,
+            std::slice::from_ref(&holder),
+            32 * gib,
+            measured
+        ));
+        assert!(!fits(
+            &node,
+            std::slice::from_ref(&holder),
+            41 * gib,
+            measured
+        ));
+        holder.released = true;
+        assert!(conservative.with_distinct_usage(Some(&basis), &node, &[holder]) == conservative);
     }
 
     #[test]
