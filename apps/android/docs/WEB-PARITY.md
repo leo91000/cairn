@@ -473,7 +473,9 @@ The Clock editor uses the same creator and agent checks as other hook rules.
 Membership or agent access changes are checked when saving a rule and launching it.
 The browser sharing journey covers member schedule creation, access changes and
 launching a creator's schedule. `RulesCreationCases` covers the native editor on JVM
-and Android devices.
+and Android devices. Migrated schedules open from the rules list on both platforms.
+Saved Web mission URLs also open the migrated rule. Android used native navigation
+for those screens and has no legacy mission URL.
 A conversation they cannot direct shows a read-only notice, a disabled composer and
 questions waiting for someone with access. Asking a side question and implementing a proposed plan also require access, including when access is removed while the view is open; retained side-question answers stay readable. Attachments and the assistant picker are
 disabled there too. Context compaction is unavailable in the header and conversation

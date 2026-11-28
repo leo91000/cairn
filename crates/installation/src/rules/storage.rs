@@ -219,12 +219,20 @@ impl Db<'_> {
         Ok(())
     }
 
-    pub(crate) fn delete_hook_rule(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .0
+    pub(crate) fn delete_hook_rule(&self, id: &str) -> Result<()> {
+        self.0
             .prepare_cached("DELETE FROM hook_rules WHERE id=?")?
-            .execute([id])?
-            > 0)
+            .execute([id])?;
+
+        // Dropping the alias with the rule avoids sending an old mission link
+        // to an unrelated rule that later reuses this client-supplied UUID.
+        self.0
+            .prepare_cached("DELETE FROM kv WHERE key GLOB ? AND data=?")?
+            .execute(params![
+                crate::migrations::migrated_rule_key("*"),
+                serde_json::to_string(id)?
+            ])?;
+        Ok(())
     }
 
     pub(crate) fn hook_rule_version(&self, id: &str, number: u32) -> Result<Option<VersionRow>> {

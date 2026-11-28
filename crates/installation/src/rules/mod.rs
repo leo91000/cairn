@@ -1153,10 +1153,13 @@ pub(crate) async fn get_migrated(s: &Service, mission: &str, actor: Actor) -> Re
     let viewer = actor.viewer();
     s.store
         .read(move |db| {
+            let snapshot = db.0.unchecked_transaction()?;
             actor.authorize(db)?;
             let key = crate::migrations::migrated_rule_key(&mission.to_string());
             let id: String = required(db.kv_as(&key)?, "Rule not found")?;
-            view(db, &id, &viewer)
+            let rule = view(db, &id, &viewer)?;
+            snapshot.commit()?;
+            Ok(rule)
         })
         .await
 }

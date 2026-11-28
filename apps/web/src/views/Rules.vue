@@ -33,6 +33,7 @@ const catalog = ref<HookRuleCatalog | null>(null)
 const shownRule = ref<HookRule | null>(null)
 const loading = ref(true)
 const error = ref('')
+const legacyLinkError = ref('')
 const catalogError = ref('')
 const catalogLoading = ref(false)
 const query = ref('')
@@ -79,7 +80,8 @@ async function scheduled(rule: HookRule) {
 }
 
 const chosenId = computed(() => typeof route.query.rule === 'string' ? route.query.rule : null)
-const shownId = computed(() => chosenId.value ?? (wide.value ? visible.value[0]?.id : undefined))
+const legacyMission = computed(() => typeof route.query.mission === 'string' ? route.query.mission : null)
+const shownId = computed(() => chosenId.value ?? (wide.value && !legacyMission.value ? visible.value[0]?.id : undefined))
 const summary = computed(() => {
   const active = scoped.value.filter(rule => !rule.blocks.length).length
   return `${active} active · ${scoped.value.length - active} stopped`
@@ -129,7 +131,8 @@ async function loadShown() {
 }
 
 function select(rule: HookRuleSummary) {
-  void router.replace({ query: { ...route.query, rule: rule.id } })
+  const { mission: _legacy, ...query } = route.query
+  void router.replace({ query: { ...query, rule: rule.id } })
 }
 
 function closeSheet() {
@@ -179,10 +182,11 @@ watch([shownId, listScope], () => {
   void loadShown()
 }, { immediate: true })
 
-watch([() => route.query.mission, listScope, () => state.authenticated], async ([mission, scope, authenticated]) => {
-  if (!authenticated || typeof mission !== 'string' || route.query.rule)
+watch([legacyMission, listScope, () => state.authenticated], async ([mission, scope, authenticated]) => {
+  legacyLinkError.value = ''
+  if (!authenticated || !mission || chosenId.value)
     return
-  const current = () => !disposed && route.query.mission === mission && listScope.value === scope && !route.query.rule
+  const current = () => !disposed && state.authenticated && legacyMission.value === mission && listScope.value === scope && !chosenId.value
   try {
     const rule = await api<HookRule>(`/hook-rules/migrated/${encodeURIComponent(mission)}`)
     if (current()) {
@@ -192,7 +196,7 @@ watch([() => route.query.mission, listScope, () => state.authenticated], async (
   }
   catch (e) {
     if (current())
-      error.value = (e as Error).message
+      legacyLinkError.value = (e as Error).message
   }
 }, { immediate: true })
 
@@ -250,8 +254,8 @@ onBeforeUnmount(() => {
     @close="schedule(false)"
     @created="scheduled"
   />
-  <UiAlert v-if="error">
-    {{ error }}
+  <UiAlert v-if="legacyLinkError || error">
+    {{ legacyLinkError || error }}
   </UiAlert>
   <div class="rules flex min-h-0 flex-1">
     <section class="flex min-h-0 w-111 shrink-0 flex-col pr-6 tablet:w-full tablet:pr-0" aria-label="Rule list">
@@ -362,7 +366,7 @@ onBeforeUnmount(() => {
         :creator-name="creatorName(shownRule.creatorAccountId)"
         @changed="changed"
       />
-      <Empty v-else-if="!loading" title="Your rules, in one place" description="Create a rule to answer events from your plugins." />
+      <Empty v-else-if="!loading && !legacyMission" title="Your rules, in one place" description="Create a rule to answer events from your plugins." />
     </section>
   </div>
   <Modal

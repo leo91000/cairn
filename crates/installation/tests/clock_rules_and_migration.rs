@@ -1423,6 +1423,31 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
     )
     .unwrap();
 
+    // Compaction can still hold the original reply after its events were pruned.
+    let original_compaction_chat = id();
+    let original_compaction_run = id();
+    conn.execute(
+        "INSERT INTO runs(id,task_id,status,trigger,created_at,finished_at,snapshot,boundary,
+           recovery_pending,resume_available,resume_count)
+         SELECT ?1,?2,status,trigger,created_at,finished_at,snapshot,
+            json_set(boundary,'$.chatExecution.previous.finishedAt',?3,
+                     '$.chatExecution.previous.summary','Original mission reply'),0,0,0
+         FROM runs WHERE id=?4",
+        params![
+            original_compaction_run,
+            original_compaction_chat,
+            original_run_finished_at,
+            converted_run
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversations(id,slug,agent_id,title,paused,lifecycle,revision,created_at,updated_at,persisted_at,
+             session_restart_requested,cancelled_by_deletion,run_id)
+         VALUES(?1,'original-compaction',?2,'Originally compacted',0,'active','r1',?3,?3,?3,0,0,?4)",
+        params![original_compaction_chat, MAIN_AGENT_ID, t0, original_compaction_run],
+    ).unwrap();
+
     // v38 pruned events for old mission runs before someone converted them.
     // A surviving chat reply—even in the conversion's millisecond—is newer.
     let converted_after_pruning = id();
@@ -2575,6 +2600,31 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
     assert_eq!(converted_entry["status"], "completed");
     assert_eq!(converted_entry["createdAt"], original_run_created_at);
     assert_eq!(converted_entry["finishedAt"], original_run_finished_at);
+    let later_compaction = &converted_entry["event"]["payload"]["migratedConversation"];
+    assert!(later_compaction["summary"].is_null());
+    assert!(later_compaction["outcome"].is_null());
+    let original_compaction_entry = get(
+        &owner,
+        &format!("/api/hook-rule-triggerings/{original_compaction_chat}"),
+    )
+    .await;
+    assert_eq!(original_compaction_entry["status"], "completed");
+    assert_eq!(
+        original_compaction_entry["finishedAt"],
+        original_run_finished_at
+    );
+    let original_compaction =
+        &original_compaction_entry["event"]["payload"]["migratedConversation"];
+    assert_eq!(original_compaction["summary"], "Original mission reply");
+    assert_eq!(
+        original_compaction["outcome"],
+        json!({
+            "status": "blocked",
+            "reason": "Needs the saved input",
+            "evidence": ["retained compaction evidence"],
+        })
+    );
+
     let pruned_entry = get(
         &owner,
         &format!("/api/hook-rule-triggerings/{converted_after_pruning}"),
@@ -2676,4 +2726,53 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         );
         assert_eq!(service.store.run(run_id).await.unwrap()["status"], "failed");
     }
+
+    // Deleting an unused migrated rule must also invalidate its saved link,
+    // even when the normal creation endpoint later accepts the old UUID.
+    let legacy_rule_url = format!("/api/hook-rules/migrated/{removed_mission_id}");
+    let legacy_rule = get(&owner, &legacy_rule_url).await;
+    assert_eq!(legacy_rule["id"], removed_mission_id);
+    let request = owner
+        .authorize(common::request(
+            "DELETE",
+            &format!("/api/hook-rules/{removed_mission_id}"),
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        common::read_json(response).await
+    );
+
+    let definition = schedule_rule_definition(
+        "Unrelated schedule",
+        &json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" }),
+    );
+    let request = owner
+        .authorize(common::request("POST", "/api/hook-rules"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "creationId": removed_mission_id,
+                "definition": definition,
+                "enabled": false,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = common::send(&app, request).await;
+    let status = response.status();
+    let recreated = common::read_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{recreated}");
+    assert_eq!(recreated["id"], removed_mission_id);
+
+    let request = owner
+        .authorize(common::request("GET", &legacy_rule_url))
+        .body(Body::empty())
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

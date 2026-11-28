@@ -63,7 +63,15 @@ test('a saved mission link opens its migrated rule', async ({ page, workspace })
   await page.goto(workspacePath(`/tasks?task=${mission}`))
   await signIn(page)
   await expect(page).toHaveURL(workspacePath(`/rules?rule=${rule.id}`))
-  await expect(page.getByRole('heading', { name: fixture.definition.name, exact: true })).toBeVisible()
+  const heading = page.getByRole('heading', { name: fixture.definition.name, exact: true })
+  await expect(heading).toBeVisible()
+
+  await page.unroute(`**/hook-rules/migrated/${mission}`)
+  await page.route(`**/hook-rules/migrated/${mission}`, route =>
+    route.fulfill({ status: 404, json: { error: 'Rule not found' } }))
+  await page.goto(workspacePath(`/tasks?task=${mission}`))
+  await expect(page.getByText('Rule not found', { exact: true })).toBeVisible()
+  await expect(heading).toHaveCount(0)
 })
 
 test('agent scopes preserve server key relationships and clearing reloads the list', async ({ page, workspace }) => {

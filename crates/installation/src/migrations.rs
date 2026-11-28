@@ -1049,7 +1049,11 @@ fn link_converted_mission_runs(
                  AND (r.finished_at IS NULL OR r.finished_at<=c.created_at) THEN r.summary END, \
             CASE WHEN json_type(r.boundary,'$.chatExecution') IS NULL \
                  AND (r.finished_at IS NULL OR r.finished_at<=c.created_at) \
-                 AND json_type(r.boundary,'$.outcome')='object' THEN json_extract(r.boundary,'$.outcome') END \
+                 AND json_type(r.boundary,'$.outcome')='object' THEN json_extract(r.boundary,'$.outcome') END, \
+            c.created_at, \
+            CASE WHEN json_extract(r.boundary,'$.chatExecution.operation')='compact' \
+                 AND json_type(r.boundary,'$.chatExecution.previous')='object' \
+                 THEN json_extract(r.boundary,'$.chatExecution.previous') END \
          FROM conversations c JOIN runs r ON r.id=c.run_id \
          WHERE r.trigger='chat' AND json_type(r.boundary,'$.sourceTaskId')='text'",
     )?;
@@ -1078,13 +1082,29 @@ fn link_converted_mission_runs(
         let agent_id: String = row.get(1)?;
         let created_at: i64 = row.get(2)?;
         let run_id: String = row.get(3)?;
-        let finished_at: Option<i64> = row.get(6)?;
-        let summary: Option<String> = row.get(7)?;
-        let outcome = row
+        let mut finished_at: Option<i64> = row.get(6)?;
+        let mut summary: Option<String> = row.get(7)?;
+        let mut outcome = row
             .get::<_, Option<String>>(8)?
             .map(|value| serde_json::from_str::<Value>(&value))
-            .transpose()?
-            .map(normalize_outcome);
+            .transpose()?;
+        let converted_at: i64 = row.get(9)?;
+
+        // v38 compaction retains the previous reply while changing the run's
+        // current status. Copy it only if that reply predates the conversion,
+        // or its timestamp already identifies the original success.
+        if let Some(previous) = row.get::<_, Option<String>>(10)? {
+            let previous: Value = serde_json::from_str(&previous)?;
+            if let Some(previous_finish) = previous["finishedAt"].as_i64()
+                && (previous_finish < converted_at || finished_at == Some(previous_finish))
+            {
+                finished_at = finished_at.or(Some(previous_finish));
+                summary = previous["summary"].as_str().map(str::to_owned);
+                outcome = previous["outcome"]
+                    .is_object()
+                    .then(|| previous["outcome"].clone());
+            }
+        }
         let origin = json!({
             "hook": "clock",
             "ruleName": rule_name,
@@ -1094,7 +1114,7 @@ fn link_converted_mission_runs(
                 "status": "succeeded",
                 "finishedAt": finished_at,
                 "summary": summary,
-                "outcome": outcome,
+                "outcome": outcome.map(normalize_outcome),
             },
         });
         insert.execute(params![
