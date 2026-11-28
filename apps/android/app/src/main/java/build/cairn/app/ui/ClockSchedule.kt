@@ -101,6 +101,18 @@ internal fun ClockScheduleFields(
     var recurring by rememberSaveable { mutableStateOf(initial.cron != null) }
     var cron by rememberSaveable { mutableStateOf(initial.cron ?: "0 9 * * *") }
     var timezone by rememberSaveable { mutableStateOf(initial.timezone) }
+    val savedAt by rememberSaveable { mutableStateOf(initial.at) }
+    val savedZone by rememberSaveable { mutableStateOf(initial.timezone.trim()) }
+    val savedMinute =
+        remember(savedAt, savedZone) {
+            savedAt?.let {
+                Instant.ofEpochMilli(it)
+                    .atZone(clockDisplayZone(savedZone))
+                    .toLocalDateTime()
+                    .withSecond(0)
+                    .withNano(0)
+            }
+        }
     val scope = rememberCoroutineScope()
     var previews by
         remember(recurring, cron, timezone, api) { mutableStateOf<List<String>>(emptyList()) }
@@ -115,10 +127,17 @@ internal fun ClockScheduleFields(
     }
     val local = LocalDateTime.parse(date)
     fun update() {
-        val zone = clockDisplayZone(timezone.trim())
+        val zone = timezone.trim()
         val selected = LocalDateTime.parse(date).withSecond(0).withNano(0)
-        val offset = zone.rules.getValidOffsets(selected).firstOrNull()
-        val instant = if (recurring) null else offset?.let { selected.toInstant(it).toEpochMilli() }
+        val instant =
+            when {
+                recurring -> null
+                selected == savedMinute && zone == savedZone -> savedAt
+                else ->
+                    clockDisplayZone(zone).rules.getValidOffsets(selected).firstOrNull()?.let {
+                        selected.toInstant(it).toEpochMilli()
+                    }
+            }
         val draft = runCatching {
             HookRuleTrigger.C(
                 at = instant,

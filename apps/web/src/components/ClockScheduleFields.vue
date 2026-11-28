@@ -23,23 +23,29 @@ const occurrences = ref<string[]>([])
 const previewError = ref('')
 const previewing = ref(false)
 let previewGeneration = 0
-if (model.value.at != null) {
+const savedAt = model.value.at
+const savedZone = timezone.value.trim()
+if (savedAt != null) {
   try {
-    date.value = localDateTime(model.value.at, dateZone.value)
+    date.value = localDateTime(savedAt, dateZone.value)
   }
   catch {
-    // An invalid stored date or timezone leaves an editable empty date field.
+    // A malformed stored date leaves an editable empty date field.
   }
 }
+
+const savedDate = date.value
 
 watch([mode, timezone, cron, date], () => {
   previewGeneration++
   occurrences.value = []
   previewError.value = ''
   previewing.value = false
+  const zone = timezone.value.trim()
+  const sameDate = savedAt != null && date.value === savedDate && zone === savedZone
   model.value = mode.value === 'cron'
-    ? { type: 'clock', cron: cron.value.trim(), timezone: timezone.value.trim() }
-    : { type: 'clock', at: scheduledTimestamp(date.value, dateZone.value), timezone: timezone.value.trim() }
+    ? { type: 'clock', cron: cron.value.trim(), timezone: zone }
+    : { type: 'clock', at: sameDate ? savedAt : scheduledTimestamp(date.value, dateZone.value), timezone: zone }
 })
 
 async function preview() {

@@ -43,7 +43,7 @@ export function scheduledTimestamp(date: string, timeZone: string) {
     const offsets = [-86400000, 0, 86400000].map((distance) => {
       const sample = wallTime + distance
       return Date.parse(`${localDateTime(sample, timeZone)}Z`) - sample
-    })
+    }).filter(Number.isFinite)
     const matches = offsets.map(offset => wallTime - offset)
       .filter(timestamp => localDateTime(timestamp, timeZone) === date)
     return matches.length ? Math.min(...matches) : null

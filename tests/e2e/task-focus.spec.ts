@@ -97,6 +97,28 @@ test('a Clock zone missing from the browser stays readable and editable in UTC',
   await expect(occurrences.first()).toHaveText(/ UTC$/)
 })
 
+test('editing a one-time schedule preserves the saved instant during a repeated hour', async ({ page, workspace }) => {
+  const timezone = 'Europe/Paris'
+  const year = new Date().getUTCFullYear() + 1
+  const lastOctoberDay = new Date(Date.UTC(year, 9, 31))
+  const lastSunday = 31 - lastOctoberDay.getUTCDay()
+  const at = Date.UTC(year, 9, lastSunday, 1, 30, 17, 234)
+  const agent = workspace.service.agent({ name: 'DST scheduler' })
+  const definition = {
+    ...scheduleDefinition('Second 02:30', agent.id, 'Check in.'),
+    trigger: { type: 'clock', at, timezone },
+  }
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
+  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
+  await signIn(page)
+  await expect(page.getByLabel('Date and time', { exact: true })).toHaveValue(/T02:30/)
+  await page.getByLabel('Time zone', { exact: true }).fill(`${timezone} `)
+  await page.getByRole('textbox', { name: 'Rule name' }).fill('Second 02:30 edited')
+  await page.getByRole('button', { name: 'Save version' }).click()
+  await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
+  expect((await workspace.api(`/api/hook-rules/${rule.id}`)).definition.trigger).toMatchObject({ at, timezone })
+})
+
 test('retrying an uncertain creation keeps one schedule', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/rules'))

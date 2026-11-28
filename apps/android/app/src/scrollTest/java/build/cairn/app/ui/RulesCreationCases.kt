@@ -658,6 +658,19 @@ abstract class RulesCreationCases {
         recoverCreation(false, replace = true)
 
     @Test
+    fun aTimezoneWhitespaceEditKeepsTheSavedOneTimeInstant() {
+        val at = java.time.Instant.parse("2027-10-31T01:30:17.234Z").toEpochMilli()
+        val initial = build.cairn.contracts.HookRuleTrigger.C(at = at, timezone = "Europe/Paris")
+        var changed: build.cairn.contracts.HookRuleTrigger.C? = null
+        compose.setContent { CairnTheme { ClockScheduleFields(initial) { changed = it } } }
+        compose.onNodeWithText("Fuseau horaire (IANA)").performTextReplacement("Europe/Paris ")
+        compose.runOnIdle {
+            assertEquals(at, changed?.at)
+            assertEquals("Europe/Paris", changed?.timezone)
+        }
+    }
+
+    @Test
     fun acceptingAnIdenticalSavedDefinitionResetsTheClockFields() =
         recoverCreation(false, replace = true, sameDefinitionConflict = true)
 
