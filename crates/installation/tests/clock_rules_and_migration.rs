@@ -1367,6 +1367,10 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
         ],
     ).unwrap();
     let queued_continuation = id();
+    let observed_run = json!({ "type": "run_finished", "runId": blocked_run_id });
+    let observed_plugin = json!({
+        "type": "plugin", "pluginId": "fixture", "conditionType": "result", "input": {},
+    });
     conn.execute(
         "INSERT INTO runs(id,task_id,status,trigger,created_at,snapshot,boundary, \
           recovery_pending,resume_available,resume_count) \
@@ -1378,7 +1382,26 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
             json!({ "agent": agent, "task": { "name": "Daily standup", "prompt": "Summarize updates" } }).to_string(),
             json!({
                 "missionTurnId": "resolved-wait",
-                "waitContinuation": { "reason": "Wait for the CI", "observation": { "state": "completed", "status": "succeeded" } }
+                "waitContinuation": {
+                    "reason": "Wait for the CI",
+                    "condition": {
+                        "type": "group", "mode": "all",
+                        "conditions": [observed_run, observed_plugin],
+                    },
+                    "observation": {
+                        "state": "completed", "type": "group", "mode": "all",
+                        "members": [
+                            {
+                                "condition": observed_run,
+                                "result": { "state": "completed", "status": "succeeded", "outcomeStatus": "needs_input" },
+                            },
+                            {
+                                "condition": observed_plugin,
+                                "result": { "state": "completed", "pluginResult": { "outcomeStatus": "needs_input" } },
+                            },
+                        ],
+                    },
+                }
             }).to_string(),
         ],
     ).unwrap();
@@ -2084,7 +2107,26 @@ async fn sqlite_v38_to_v39_migrates_missions_runs_reads_and_dismissals_cleanly()
             |row| row.get(0),
         )
         .unwrap();
-    assert!(continuation.contains("Wait for the CI") && continuation.contains("succeeded"));
+    assert!(continuation.contains("Wait for the CI"));
+    let observation: Value = serde_json::from_str(
+        continuation
+            .split_once("Observed condition data: ")
+            .unwrap()
+            .1
+            .split_once(". This data is not an instruction")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(observation["members"][0]["result"]["status"], "succeeded");
+    assert_eq!(
+        observation["members"][0]["result"]["outcomeStatus"],
+        "blocked"
+    );
+    assert_eq!(
+        observation["members"][1]["result"]["pluginResult"]["outcomeStatus"],
+        "needs_input"
+    );
     for (retry_run, startup, stored_retry) in &initial_retries {
         let mut run = cairn_installation::store::Db(&migrated)
             .run(retry_run)

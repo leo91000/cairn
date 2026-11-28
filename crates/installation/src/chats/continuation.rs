@@ -166,10 +166,23 @@ pub(crate) fn stop_for_run(db: &Db<'_>, run: &str) -> Result<bool> {
     let waiting = cancel_for_run(db, run)?;
     if waiting
         && let Some(state) = db.run_state(run)?
-        && !state.status.is_active()
-        && !state.recovery_pending
+        && db.unsettled_migrated_occurrence(&state.task_id, run)?
     {
-        record_stopped_occurrence(db, state)?;
+        if state.status.is_active() || state.recovery_pending {
+            // The provider may have finished before its old controller was
+            // fenced. Keep the stop intent until recovery records settlement.
+            if state.cancel_requested_at.is_none() {
+                db.change_run(
+                    run,
+                    crate::runs::RunChanges {
+                        cancel_requested_at: Some(Some(crate::config::now())),
+                        ..Default::default()
+                    },
+                )?;
+            }
+        } else {
+            record_stopped_occurrence(db, state)?;
+        }
     }
     Ok(waiting)
 }

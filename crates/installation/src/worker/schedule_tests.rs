@@ -2844,6 +2844,52 @@ async fn stopping_a_running_migrated_mission_waits_for_worker_settlement() {
 }
 
 #[tokio::test]
+async fn stopping_a_migrated_wait_during_vm_recovery_preserves_the_stop_intent() {
+    let (_root, service, chat, run, _workspace) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            db.change_run(
+                &run,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Succeeded),
+                    finished_at: Some(Some(now())),
+                    recovery_pending: Some(true),
+                    ..Default::default()
+                },
+            )?;
+            seed_migrated_recovery_wait(db, &chat, &run)?;
+            let saved = RunCheckpoint::from_value(json!({
+                "prepared": { "backend": "firecracker", "isolated": true },
+                "runnerId": "old-attempt",
+                "completed": true,
+                "settled": { "status": "succeeded", "finishedAt": now() },
+            }))?;
+            saved.store_in(db, &run)?;
+
+            crate::worker::control::stop_chat_in(db, &chat, &std::collections::HashSet::new())?;
+            assert!(db.wakeup(true, &chat)?.is_none());
+            assert!(db.run_state(&run)?.unwrap().cancel_requested_at.is_some());
+            assert!(db.unsettled_migrated_occurrence(&chat, &run)?);
+
+            assert!(!finish_recovery(db, &run, Some(&saved))?);
+            let state = db.run_state(&run)?.unwrap();
+            assert_eq!(state.status, RunStatus::Cancelled);
+            let status: String = db.0.query_row(
+                "SELECT json_extract(origin,'$.legacyRun.status')
+             FROM hook_rule_conversations WHERE chat_id=?",
+                [&chat],
+                |row| row.get(0),
+            )?;
+            assert_eq!(status, "cancelled");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn failed_finalization_clears_a_migrated_conversation_wakeup() {
     let (_root, service, chat, run, _workspace) = fixture().await;
     service

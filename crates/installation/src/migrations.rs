@@ -88,6 +88,29 @@ fn normalize_outcome(mut outcome: Value) -> Value {
     outcome
 }
 
+// An already-admitted v38 wake lives in the run's original JSON snapshot.
+// Normalize only Cairn's native outcomes when building the new live prompt.
+fn normalize_admitted_observation(condition: &Value, observation: &mut Value) {
+    match condition["type"].as_str() {
+        Some("run_finished" | "task_finished") if observation["outcomeStatus"] == "needs_input" => {
+            observation["outcomeStatus"] = "blocked".into();
+        }
+        Some("group") => {
+            if let (Some(conditions), Some(members)) = (
+                condition["conditions"].as_array(),
+                observation["members"].as_array_mut(),
+            ) {
+                for (condition, member) in conditions.iter().zip(members) {
+                    if let Some(result) = member.get_mut("result") {
+                        normalize_admitted_observation(condition, result);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 struct LegacyRun {
     id: String,
     task_id: String,
@@ -759,10 +782,15 @@ pub(crate) fn upgrade_to_v39(writer: &mut Connection) -> Result<()> {
                     }
                 },
                 |reason| {
-                    let observation = boundary["waitContinuation"]
+                    let continuation = &boundary["waitContinuation"];
+                    let mut observation = continuation
                         .get("observation")
-                        .filter(|data| !data.is_null());
-                    crate::chats::continuation::resume_prompt(reason, observation)
+                        .filter(|data| !data.is_null())
+                        .cloned();
+                    if let Some(observation) = &mut observation {
+                        normalize_admitted_observation(&continuation["condition"], observation);
+                    }
+                    crate::chats::continuation::resume_prompt(reason, observation.as_ref())
                 },
             );
             let execution = json!({
