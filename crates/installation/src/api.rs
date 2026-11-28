@@ -358,9 +358,10 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         ("DELETE", ["hook-rules", id]) => ("delete_hook_rule", json!({ "ruleId": id })),
         _ => return Ok(None),
     };
-    // Optional filters arrive as nulls; the contracts omit them instead.
+    // Preserve the existing filter normalization for older rule routes.
+    // Clock preview passes explicit nulls to the shared decoder, as MCP does.
     let body = match body {
-        Value::Object(mut fields) => {
+        Value::Object(mut fields) if name != "preview_schedule" => {
             fields.retain(|_, value| !value.is_null());
             Value::Object(fields)
         }

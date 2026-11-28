@@ -132,6 +132,8 @@ async fn clock_preview_and_rule_creation_enforce_schedule_input_limits() {
         json!({ "cron": long_cron, "timezone": "UTC", "count": 3 }),
         json!({ "cron": "0 9 * * *", "timezone": "UTC", "count": 0 }),
         json!({ "cron": "0 9 * * *", "timezone": "UTC", "count": 21 }),
+        json!({ "cron": "0 9 * * *", "timezone": "UTC", "count": null }),
+        json!({ "cron": "0 9 * * *", "timezone": null }),
     ] {
         let (status, result) = app.request(&app.owner, "POST", preview, input).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
@@ -147,15 +149,11 @@ async fn clock_preview_and_rule_creation_enforce_schedule_input_limits() {
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["occurrences"].as_array().unwrap().len(), 20);
     let (status, result) = app
-        .request(
-            &app.owner,
-            "POST",
-            preview,
-            json!({ "cron": "0 9 * * *", "timezone": "UTC" }),
-        )
+        .request(&app.owner, "POST", preview, json!({ "cron": "0 9 * * *" }))
         .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["occurrences"].as_array().unwrap().len(), 3);
+    assert_eq!(result["timezone"], "Europe/Paris");
 
     let trigger = json!({ "type": "clock", "cron": long_cron, "timezone": "UTC" });
     let input = json!({ "definition": schedule_rule_definition("Overlong cron", &trigger) });
