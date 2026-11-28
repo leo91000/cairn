@@ -230,8 +230,9 @@ impl Controller {
             }
         }
         if incoming > disk::available(limit, used) || used > limit {
-            return Err(Error::conflict(
-                "Retained native work leaves insufficient shared disk budget for this preparation.",
+            return Err(Error::new(
+                507,
+                crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET,
             ));
         }
         Ok(PreparationSpace {

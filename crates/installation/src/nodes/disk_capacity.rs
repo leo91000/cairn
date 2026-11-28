@@ -8,6 +8,9 @@ pub(crate) const MIB: u64 = 1_048_576;
 pub(crate) const STEP_MIB: u64 = 8192;
 pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks preparation headroom.";
 
+pub(crate) const NATIVE_PREPARATION_SHARED_BUDGET: &str =
+    "Native preparation exceeds the remaining shared disk budget.";
+
 /// Both a sample start and a disk retirement acknowledgement are stamped by
 /// the same controller clock, before any sampling and after physical deletion.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -181,6 +184,31 @@ impl PressureSample {
     }
 }
 
+/// The proof must identify the latest potentially materialized generation on
+/// this node. The controller's wall clock cannot order manager attempt rows.
+pub(super) fn matches_retained_generation<'a>(
+    mut attempts: impl Iterator<Item = &'a super::attempts::Attempt> + Clone,
+    node: &str,
+    proof: &ReclaimableFootprint,
+) -> bool {
+    let Some(owner) = attempts.clone().find(|attempt| {
+        attempt.id == proof.attempt_id
+            && attempt.node_id == node
+            && attempt.released
+            && attempt.disk_materialized
+            && attempt.role == super::attempts::AttemptRole::Execution
+    }) else {
+        return false;
+    };
+    attempts.all(|attempt| {
+        !super::is_active_attempt(attempt)
+            && (!attempt.disk_materialized
+                || attempt.node_id != node
+                || attempt.id == owner.id
+                || attempt.created_at < owner.created_at)
+    })
+}
+
 fn reusable_bytes(
     footprints: &HashMap<String, ReclaimableFootprint>,
     node: &Value,
@@ -191,29 +219,20 @@ fn reusable_bytes(
     let Some(proof) = footprints.get(run) else {
         return 0;
     };
-    let mut generation_matches = false;
-    for attempt in attempts.iter().filter(|attempt| attempt.run_id == run) {
-        if super::is_active_attempt(attempt)
-            || attempt.created_at >= sample.captured_at
-            || attempt
-                .released_at
-                .is_some_and(|at| at >= sample.captured_at)
-        {
-            return 0;
-        }
-        generation_matches |= attempt.id == proof.attempt_id
-            && attempt.node_id == node["id"]
-            && attempt.released
-            && attempt.disk_materialized
-            && attempt.role == super::attempts::AttemptRole::Execution;
+    let mut related = attempts.iter().filter(|attempt| attempt.run_id == run);
+    if !matches_retained_generation(related.clone(), text(node, "id"), proof)
+        || related.any(|attempt| {
+            attempt.created_at >= sample.captured_at
+                || attempt
+                    .released_at
+                    .is_some_and(|at| at >= sample.captured_at)
+        })
+    {
+        return 0;
     }
-    if generation_matches {
-        proof
-            .bytes
-            .min(sample.retained_bytes.get(run).copied().unwrap_or(0))
-    } else {
-        0
-    }
+    proof
+        .bytes
+        .min(sample.retained_bytes.get(run).copied().unwrap_or(0))
 }
 
 fn model(
@@ -918,6 +937,32 @@ mod tests {
             "resuming",
         );
         assert_eq!(credit, 256 * MIB);
+        let mut replacement = previous.clone();
+        replacement.id = "replacement".into();
+        replacement.created_at += 1;
+        assert_eq!(
+            reusable_bytes(
+                &proofs,
+                &node,
+                &[previous.clone(), replacement.clone()],
+                &sample,
+                "resuming"
+            ),
+            0,
+            "a sample timestamp later than both releases cannot prove that the old generation is current",
+        );
+        replacement.disk_materialized = false;
+        assert_eq!(
+            reusable_bytes(
+                &proofs,
+                &node,
+                &[previous.clone(), replacement],
+                &sample,
+                "resuming"
+            ),
+            256 * MIB,
+            "a confirmed preflight refusal did not replace the retained data",
+        );
         let reflink = Model::Reflink {
             preparations: PreparationCharges::default(),
             reusable_bytes: credit,

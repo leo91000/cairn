@@ -33,7 +33,13 @@ struct Controller {
 
 fn native_preparation_refused(status: StatusCode, reason: Option<&str>) -> bool {
     status == StatusCode::INSUFFICIENT_STORAGE
-        && reason == Some(crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM)
+        && matches!(
+            reason,
+            Some(
+                crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM
+                    | crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
+            )
+        )
 }
 
 /// Normalize explicit controller capacity refusals into the manager's wait contract.
@@ -970,12 +976,15 @@ mod tests {
             Some("VM controller unavailable"),
         );
         assert!(!capacity);
-        let (message, capacity) = startup_rejection(
-            StatusCode::INSUFFICIENT_STORAGE,
-            Some(crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM),
-        );
-        assert!(message.starts_with(crate::nodes::placement::NO_CAPACITY));
-        assert!(capacity);
+        for reason in [
+            crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM,
+            crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET,
+        ] {
+            let (message, capacity) =
+                startup_rejection(StatusCode::INSUFFICIENT_STORAGE, Some(reason));
+            assert!(message.starts_with(crate::nodes::placement::NO_CAPACITY));
+            assert!(capacity);
+        }
         assert!(!startup_rejection(StatusCode::INSUFFICIENT_STORAGE, None).1);
     }
 }

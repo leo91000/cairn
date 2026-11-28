@@ -931,8 +931,6 @@ impl Snapshot {
                     continue;
                 }
                 let item = (activity, run.clone());
-                // Match the generation reported by the controller. Reservations
-                // and rejected startups can leave an earlier generation on disk.
                 let released = |attempt: &super::attempts::Attempt| {
                     attempt.released
                         && attempt.node_id == id
@@ -940,7 +938,7 @@ impl Snapshot {
                         && attempt.disk_materialized
                 };
                 let proof = pressure.reclaimable.get(run).filter(|proof| {
-                    attempts().any(|attempt| released(attempt) && attempt.id == proof.attempt_id)
+                    super::disk_capacity::matches_retained_generation(attempts(), id, proof)
                 });
                 if let Some(proof) = proof {
                     let bytes = proof.bytes.min(*retained);
@@ -1415,10 +1413,18 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     if !is_active_attempt(&record) {
         return Ok(());
     }
+    let rejected = rejected_native_preparation(db, &record)?;
     record.released = true;
     record.released_at = Some(now());
+    // Materialization was pessimistically recorded before contacting the
+    // controller. A positive preflight rejection never replaces an old disk.
+    if rejected.is_some() {
+        record.disk_materialized = false;
+    }
     db.save_attempt(&record)?;
-    restore_rejected_automatic_backend(db, &record)?;
+    if let Some(checkpoint) = rejected {
+        restore_rejected_automatic_backend(db, &record, checkpoint)?;
+    }
     let volume_id = format!("{}:{}", record.run_id, record.node_id);
     let Some(mut volume) = db.get("node-volumes", &volume_id)? else {
         return Ok(());
@@ -1442,12 +1448,25 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     Ok(())
 }
 
-fn restore_rejected_automatic_backend(db: &Db<'_>, attempt: &Attempt) -> Result<()> {
+fn rejected_native_preparation(db: &Db<'_>, attempt: &Attempt) -> Result<Option<Value>> {
     if attempt.role != AttemptRole::Execution || !attempt.disk_materialized {
-        return Ok(());
+        return Ok(None);
     }
-    let mut checkpoint = super::db_checkpoint(db, &attempt.run_id)?;
-    if checkpoint["automaticBackendAdmission"] != true || checkpoint["runnerId"] != attempt.id {
+    let checkpoint = super::db_checkpoint(db, &attempt.run_id)?;
+    Ok((checkpoint["runnerId"] == attempt.id
+        && checkpoint["nodeId"] == attempt.node_id
+        && checkpoint["startRejected"] == true
+        && checkpoint["launched"] != true
+        && checkpoint["nativePreparationRefusedAt"].is_number())
+    .then_some(checkpoint))
+}
+
+fn restore_rejected_automatic_backend(
+    db: &Db<'_>,
+    attempt: &Attempt,
+    mut checkpoint: Value,
+) -> Result<()> {
+    if checkpoint["automaticBackendAdmission"] != true {
         return Ok(());
     }
     let Some(run) = db.run(&attempt.run_id)? else {
@@ -1721,6 +1740,7 @@ mod tests {
                 "nativePreparationRefusedAt": refused_at, "automaticBackendAdmission": bound["automaticBackend"],
             }))?;
             release_in(db, &attempt_id)?;
+            assert!(!db.attempt(&attempt_id)?.unwrap().disk_materialized);
             let run = db.run(&run_id)?.unwrap();
             assert_eq!(run["snapshot"]["agent"]["access"]["backend"], "auto");
             let attempts = db.attempts()?;
@@ -1885,11 +1905,11 @@ mod tests {
                         }),
                     )?;
                 }
-                // The manager conservatively marks disk allocation before
-                // the controller may reject startup and preserve the old tree.
+                // A positive preparation refusal leaves the old generation in place.
+                let replacement = id();
                 db.put_attempt_fixture(&json!({
-                    "id": id(), "runId": oldest, "nodeId": primary,
-                    "released": true, "diskMaterialized": true,
+                    "id": replacement, "runId": oldest, "nodeId": primary,
+                    "released": true, "diskMaterialized": false,
                     "createdAt": stamp - 10, "releasedAt": stamp - 5,
                 }))?;
                 let run = json!({
@@ -1935,6 +1955,20 @@ mod tests {
                         victim: oldest.clone(),
                     })
                 );
+                // A node clock ahead of the manager can give a stale sample a
+                // later timestamp than the new generation's release.
+                let replacement = snapshot.attempts.iter().position(|attempt| attempt.id == replacement).unwrap();
+                snapshot.attempts[replacement].disk_materialized = true;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: newer.clone(),
+                    })
+                );
+                snapshot.attempts[replacement].disk_materialized = false;
+
                 // A ready fallback does not justify deleting on an intermediate
                 // node when the highest configured preference is unavailable.
                 let mut unavailable = node(&higher_priority, 0, json!({}));

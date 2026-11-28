@@ -372,6 +372,35 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
 }
 
 #[tokio::test]
+async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits() {
+    let (_fixture, controller) = fixture().await;
+    let run = crate::config::id();
+    let project = controller.data.join("runs").join(&run).join("workspace");
+    private_dir(&project).await.unwrap();
+    std::fs::write(project.join("seed"), vec![1; 5 * disk::MIB as usize]).unwrap();
+    let mut plan = json!({
+        "runId": run,
+        "projectRoot": project,
+        "resources": { "diskMiB": 16 },
+        "imports": [{ "source": project, "target": project }],
+    });
+    controller.budget.lock().await["limits"]["diskMiB"] = 10.into();
+    let error = controller.check_preparation_space(&plan).await.unwrap_err();
+    assert_eq!(error.status, 507);
+    assert_eq!(
+        error.message,
+        crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
+    );
+    plan["resources"]["diskMiB"] = 4.into();
+    let error = controller.check_preparation_space(&plan).await.unwrap_err();
+    assert_eq!(error.status, 409);
+
+    plan["resources"]["diskMiB"] = 16.into();
+    controller.budget.lock().await["limits"]["diskMiB"] = 16.into();
+    controller.check_preparation_space(&plan).await.unwrap();
+}
+
+#[tokio::test]
 async fn physical_shortfall_reclaims_only_unpinned_bases() {
     let (_fixture, controller) = fixture().await;
     let state = &controller.state;
