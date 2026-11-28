@@ -89,6 +89,9 @@ pub struct RunCheckpoint {
     /// Canonical physical refusal before the first native environment started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_preparation_refused_at: Option<i64>,
+    /// The first admission consumed an explicit target or movement reservation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_destination_admission: Option<bool>,
     /// Output was truncated for this attempt; completion may be missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_interrupted: Option<bool>,

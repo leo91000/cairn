@@ -267,36 +267,6 @@ impl Capacity {
             let retained = retained_credits(&state, &active, active_only)?;
             let retained_inventory_busy = retained.is_none();
             let (retained_bytes, mut targets) = retained.unwrap_or_default();
-            let mut owned_bytes = HashMap::new();
-            let mut requests = Vec::new();
-            for (id, attempt) in attempts {
-                let directory = crate::storage::environment::directory(&state, &attempt.run)?;
-                let root = super::workspace::directory(&state, &attempt.run)?;
-                let direct = directory.join("directory.json").exists();
-                let owned = if direct {
-                    super::quota::usage(&super::workspace::workload(&state, &attempt.run)?)
-                        .unwrap_or(0)
-                        .min(attempt.bytes)
-                } else if !active_only {
-                    let local =
-                        crate::storage::LazyDisk::cached_backing_bytes(&directory.join("lazy"))
-                            .unwrap_or(0);
-                    local.min(attempt.workspace_bytes).saturating_add(
-                        super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0),
-                    )
-                } else {
-                    // Legacy journals are stored on the controller filesystem.
-                    // Reopening them can require a new copy in the work pool.
-                    0
-                };
-                owned_bytes.insert(id.clone(), owned);
-                if attempt.requested {
-                    requests.push(GrowthRequest {
-                        attempt_id: id,
-                        current_mi_b: attempt.bytes / MIB,
-                    });
-                }
-            }
             let pool = super::workspace::data_root(&state);
             let filesystem = if pool.exists() { &pool } else { &state };
             let reflink_pool = active_only
@@ -304,6 +274,23 @@ impl Capacity {
                     .ok()
                     .and_then(|file| super::quota::reflink(&file).ok())
                     .unwrap_or(true);
+            let bracket_ownership = active_only && !reflink_pool && !attempts.is_empty();
+            let free_before = if bracket_ownership {
+                crate::storage::policy::physical_space(filesystem)?.1
+            } else {
+                u64::MAX
+            };
+            let mut owned_bytes = HashMap::new();
+            let mut requests = Vec::new();
+            for (id, attempt) in &attempts {
+                owned_bytes.insert(id.clone(), owned_backing(&state, attempt, active_only)?);
+                if attempt.requested {
+                    requests.push(GrowthRequest {
+                        attempt_id: id.clone(),
+                        current_mi_b: attempt.bytes / MIB,
+                    });
+                }
+            }
             // Observe owned backing and commitments before free space. A late
             // allocation cannot increase attribution against an earlier free sample.
             let (preparation_bytes, other_preparation_bytes) = if active_only {
@@ -318,11 +305,19 @@ impl Capacity {
                 let pending = crate::storage::cache::pending_write_bytes();
                 crate::storage::policy::physical_space(filesystem)?
                     .1
+                    .min(free_before)
                     .saturating_sub(pending)
                     .saturating_sub(super::disk::METADATA_RESERVE)
             } else {
                 crate::storage::policy::space(filesystem)?.1
             };
+            if bracket_ownership {
+                // A workload can free its allocation while the pool is sampled.
+                // Retain only the lower quota attribution around that reading.
+                bound_owned_bytes(&mut owned_bytes, |id| {
+                    owned_backing(&state, &attempts[id], true).unwrap_or(0)
+                });
+            }
             let max_retained = targets
                 .values()
                 .map(|(_, _, allowance)| *allowance)
@@ -360,6 +355,35 @@ impl Capacity {
         })
         .await
         .map_err(crate::error::Error::internal)?
+    }
+}
+
+fn owned_backing(state: &Path, attempt: &Allowance, active_only: bool) -> Result<u64> {
+    let directory = crate::storage::environment::directory(state, &attempt.run)?;
+    if directory.join("directory.json").exists() {
+        let workload = super::workspace::workload(state, &attempt.run)?;
+        return Ok(super::quota::usage(&workload)
+            .unwrap_or(0)
+            .min(attempt.bytes));
+    }
+    // Legacy journals live on the controller filesystem. Their backing does
+    // not reduce the room required for a fresh copy in the work pool.
+    if active_only {
+        return Ok(0);
+    }
+    let root = super::workspace::directory(state, &attempt.run)?;
+    let local =
+        crate::storage::LazyDisk::cached_backing_bytes(&directory.join("lazy")).unwrap_or(0);
+    Ok(local
+        .min(attempt.workspace_bytes)
+        .saturating_add(super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0)))
+}
+
+fn bound_owned_bytes(owned: &mut HashMap<String, u64>, read: impl Fn(&str) -> u64) {
+    for (attempt, bytes) in owned {
+        if *bytes != 0 {
+            *bytes = (*bytes).min(read(attempt));
+        }
     }
 }
 
@@ -498,6 +522,17 @@ fn retained_credits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_active_deallocation_is_not_credited_as_new_growth_space() {
+        let mut owned = HashMap::from([("shrinking".into(), 40 * MIB), ("stable".into(), 5 * MIB)]);
+        bound_owned_bytes(
+            &mut owned,
+            |attempt| if attempt == "stable" { 5 * MIB } else { 0 },
+        );
+        assert_eq!(owned["shrinking"], 0);
+        assert_eq!(owned["stable"], 5 * MIB);
+    }
 
     fn local_manifest(hash: &str) -> Value {
         let block = 4 * MIB;

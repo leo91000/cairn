@@ -65,6 +65,8 @@ struct Placement<'a> {
     native_mode: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     lease_expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixed_destination: Option<bool>,
 }
 
 /// A run's placement constraints, resolved against its agent and checkpoint.
@@ -448,8 +450,8 @@ fn allow_retry_placement(checkpoint: &mut Value, run: &Value, attempts: &[Attemp
         || checkpoint["startRejected"] != true
         || checkpoint["launched"] == true
         || checkpoint["workspaceInitialized"] == true
+        || checkpoint["fixedDestinationAdmission"] == true
         || !run["sessionId"].is_null()
-        || !run["environmentExpiredAt"].is_null()
     {
         return;
     }
@@ -1144,6 +1146,7 @@ fn claim_reservation(
         resources: &serde_json::to_value(&held.resources)?,
         runtime_id: &held.runtime_id.clone().into(),
         lease_expires_at: None,
+        fixed_destination: Some(true),
     };
     Ok(serde_json::to_value(placement)?)
 }
@@ -1239,6 +1242,7 @@ fn admit(
         resources: &serde_json::to_value(&best.resources)?,
         runtime_id: &runtime_id.into(),
         lease_expires_at: Some(lease_expires_at),
+        fixed_destination: run["targetNodeId"].is_string().then_some(true),
     };
     Ok(serde_json::to_value(placement)?)
 }
@@ -1612,6 +1616,7 @@ mod tests {
             "nativePreparationRefusedAt": captured,
         });
         let run = json!({"id":"run","resources":{"diskMiB":32768},
+            "environmentExpiredAt": captured - 1000,
             "snapshot":{"agent":{"access":{"backend":"native"}}}});
         let access = json!({"backend":"native","nodes":["preferred","fallback"]});
         let mut attempt = crate::attempt_fixture::attempt(
@@ -1621,6 +1626,10 @@ mod tests {
         allow_retry_placement(&mut checkpoint, &run, std::slice::from_ref(&attempt));
         assert_eq!(checkpoint["nodeId"], "preferred");
         attempt.released = true;
+        let mut fixed = checkpoint.clone();
+        fixed["fixedDestinationAdmission"] = true.into();
+        allow_retry_placement(&mut fixed, &run, std::slice::from_ref(&attempt));
+        assert_eq!(fixed["nodeId"], "preferred");
         allow_retry_placement(&mut checkpoint, &run, &[attempt]);
         assert!(checkpoint["nodeId"].is_null());
 

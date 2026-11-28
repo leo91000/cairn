@@ -286,6 +286,8 @@ impl Execution<'_> {
                     c.provider_failed = None;
                     c.node_id = Some(node_id);
                     c.runtime_id = Some(Some(runtime_id));
+                    c.fixed_destination_admission =
+                        (placement["fixedDestination"] == true).then_some(true);
                 },
                 move |db| {
                     publication.authorize_in(db)?;
