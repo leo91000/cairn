@@ -60,7 +60,7 @@ fn pressure_reclaim_key(node: &str) -> String {
 pub(crate) fn pressure_reclaim_state(
     db: &Db<'_>,
     node: &str,
-    stamp: &PoolStamp,
+    stamp: Option<&PoolStamp>,
     captured_at: i64,
 ) -> Result<ReclaimState> {
     let Some(reclaim) = db.get(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))? else {
@@ -75,9 +75,9 @@ pub(crate) fn pressure_reclaim_state(
         let release_stamp: Option<PoolStamp> =
             serde_json::from_value(reclaim["releaseStamp"].clone()).ok();
         return Ok(
-            match release_stamp
-                .as_ref()
-                .and_then(|previous| stamp.after(previous))
+            match stamp
+                .zip(release_stamp.as_ref())
+                .and_then(|(stamp, previous)| stamp.after(previous))
             {
                 Some(true) => ReclaimState::Available,
                 Some(false) => waiting(),
@@ -1242,11 +1242,11 @@ mod tests {
                 )?;
                 // A sample received late is still pre-delete if its collection started before the receipt.
                 assert!(matches!(
-                    pressure_reclaim_state(db, "node", &stamp(9), at + 20_000)?,
+                    pressure_reclaim_state(db, "node", Some(&stamp(9)), at + 20_000)?,
                     ReclaimState::Waiting(_)
                 ));
                 assert!(matches!(
-                    pressure_reclaim_state(db, "node", &stamp(11), at - 20_000)?,
+                    pressure_reclaim_state(db, "node", Some(&stamp(11)), at - 20_000)?,
                     ReclaimState::Available
                 ));
                 db.put(
@@ -1261,11 +1261,11 @@ mod tests {
                     .unwrap();
                 let released_at = release["releasedAt"].as_i64().unwrap();
                 assert!(matches!(
-                    pressure_reclaim_state(db, "node", &stamp(12), released_at + 30_000)?,
+                    pressure_reclaim_state(db, "node", Some(&stamp(12)), released_at + 30_000)?,
                     ReclaimState::Waiting(_)
                 ));
                 assert!(matches!(
-                    pressure_reclaim_state(db, "node", &stamp(13), released_at + 30_001)?,
+                    pressure_reclaim_state(db, "node", Some(&stamp(13)), released_at + 30_001)?,
                     ReclaimState::Available
                 ));
                 Ok(())

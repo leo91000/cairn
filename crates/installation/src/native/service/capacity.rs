@@ -89,6 +89,7 @@ impl Controller {
         ))
     }
 
+    #[cfg(test)]
     pub(super) async fn usage(&self) -> Result<Value> {
         let used = disk::actual_used(&self.data, &self.state).await?;
         Ok(json!({

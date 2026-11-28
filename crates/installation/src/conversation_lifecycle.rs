@@ -9,7 +9,7 @@ use crate::{
     store::Db,
     validation::{string_enum, text},
 };
-use cairn_contracts::ConversationEnvironmentState as EnvironmentState;
+use cairn_contracts::{ConversationEnvironmentState as EnvironmentState, RunState};
 use serde_json::{Value, json};
 
 pub type StorageLock = crate::file_lock::Guard;
@@ -455,26 +455,24 @@ fn mark_purging(db: &Db<'_>, id: &str) -> Result<Option<Conversation>> {
 fn environment_idle(
     db: &Db<'_>,
     chat: &Conversation,
-    run: Option<&Value>,
+    run: Option<&RunState>,
     cutoff: Option<i64>,
 ) -> Result<bool> {
     let run_id = chat.run_id.as_deref().unwrap_or("");
     let run_busy = run.is_some_and(|run| {
-        run_is_active(Some(run))
-            || run["recoveryPending"] == true
-            || run["finishedAt"]
-                .as_i64()
+        run.status.is_active()
+            || run.recovery_pending
+            || run
+                .finished_at
                 .zip(cutoff)
                 .is_some_and(|(finished, cutoff)| finished > cutoff)
     });
-    let pending = chat.wakeup.is_some()
-        || db
-            .conversation_messages(&chat.id)?
-            .iter()
-            .any(message_is_pending)
-        || db.questions(&chat.id)?.iter().any(Question::is_open)
-        || crate::environment_expiration::pending(db, run_id)?;
-    Ok(!run_busy && !pending && !crate::chats::coding_agent::pending_for_run(db, run_id)?)
+    Ok(!run_busy
+        && chat.wakeup.is_none()
+        && !db.has_pending_messages(&chat.id)?
+        && !db.has_open_questions(&chat.id)?
+        && !crate::environment_expiration::pending(db, run_id)?
+        && !crate::chats::coding_agent::pending_for_run(db, run_id)?)
 }
 
 /// Returns the last activity only for an inactive, still-local conversation.
@@ -491,13 +489,15 @@ pub(crate) fn pressure_victim(
     if !inactive_due(&chat, cutoff) {
         return Ok(None);
     }
-    let Some(run) = db.run(run_id)? else {
+    let Some(run) = db.run_state(run_id)? else {
         return Ok(None);
     };
-    if run["nodeId"] != node || !environment_idle(db, &chat, Some(&run), cutoff)? {
+    if db.run_placement(run_id)?.node_id.as_deref() != Some(node)
+        || !environment_idle(db, &chat, Some(&run), cutoff)?
+    {
         return Ok(None);
     }
-    Ok(chat.last_activity_at.max(run["finishedAt"].as_i64()))
+    Ok(chat.last_activity_at.max(run.finished_at))
 }
 
 /// Expires an inactive environment in this transaction. Its physical retirement
@@ -511,7 +511,7 @@ fn expire_inactive(db: &Db<'_>, id: &str) -> Result<bool> {
         return Ok(false);
     }
     let run_id = chat.run_id.as_deref().unwrap_or("");
-    let run = db.run(run_id)?;
+    let run = db.run_state(run_id)?;
     if !environment_idle(db, &chat, run.as_ref(), cutoff)? {
         return Ok(false);
     }

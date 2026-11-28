@@ -247,8 +247,8 @@ impl Capacity {
     pub async fn report(
         &self,
         state: &Path,
-        used_bytes: u64,
         budget_bytes: u64,
+        measure_usage: impl FnOnce() -> Result<u64> + Send + 'static,
     ) -> Result<Observation> {
         let (state, attempts) = (state.to_owned(), self.attempts.clone());
         let reclamation = self.reclamation.clone();
@@ -307,6 +307,9 @@ impl Capacity {
             } else {
                 (HashMap::new(), 0)
             };
+            // A copy can advance its preparation receipt while usage is read.
+            // Sample its commitment first so materialized bytes are never omitted.
+            let used_bytes = measure_usage()?;
             let free_bytes = if active_only {
                 let pending = crate::storage::cache::pending_write_bytes();
                 crate::storage::policy::physical_space(filesystem)?
@@ -511,7 +514,7 @@ mod tests {
             .await
             .unwrap();
         let sample = Capacity::default()
-            .report(state.path(), 4 * MIB, u64::MAX)
+            .report(state.path(), u64::MAX, || Ok(4 * MIB))
             .await
             .unwrap();
         assert!(sample.retained_bytes[&run] > 0);
@@ -522,7 +525,7 @@ mod tests {
         .unwrap();
         let busy_sample = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            Capacity::default().report(state.path(), 4 * MIB, u64::MAX),
+            Capacity::default().report(state.path(), u64::MAX, || Ok(4 * MIB)),
         )
         .await
         .expect("busy storage must not delay fresh telemetry")
@@ -541,7 +544,7 @@ mod tests {
         )
         .unwrap();
         let sample = Capacity::default()
-            .report(state.path(), MIB, u64::MAX)
+            .report(state.path(), u64::MAX, || Ok(MIB))
             .await
             .unwrap();
         assert!(!sample.retained_bytes.contains_key(&run));
@@ -560,7 +563,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let legacy = capacity.report(state.path(), 0, u64::MAX).await.unwrap();
+        let legacy = capacity
+            .report(state.path(), u64::MAX, || Ok(0))
+            .await
+            .unwrap();
         let legacy_wire = serde_json::to_value(&legacy).unwrap();
         assert!(legacy_wire.get("stamp").is_none());
         assert!(legacy_wire.get("reclaimable").is_none());
@@ -570,10 +576,21 @@ mod tests {
         super::super::disk::use_active_allowances(state.path())
             .await
             .unwrap();
-        let negotiated = capacity.report(state.path(), 0, u64::MAX).await.unwrap();
+        let progress = reservation.progress().unwrap();
+        let negotiated = capacity
+            .report(state.path(), u64::MAX, move || {
+                progress.credit(512 * MIB)?;
+                Ok(512 * MIB)
+            })
+            .await
+            .unwrap();
         drop(reservation);
-        let released = capacity.report(state.path(), 0, u64::MAX).await.unwrap();
+        let released = capacity
+            .report(state.path(), u64::MAX, || Ok(0))
+            .await
+            .unwrap();
         assert_eq!(negotiated.preparation_bytes[&attempt], 1024 * MIB);
+        assert_eq!(negotiated.used_bytes, 512 * MIB);
         assert!(released.preparation_bytes.is_empty());
     }
 
@@ -610,14 +627,14 @@ mod tests {
             .observe(&attempt, 20 * MIB, 16 * MIB, 64 * MIB)
             .unwrap();
         let sample = capacity
-            .report(state.path(), 40 * MIB, u64::MAX)
+            .report(state.path(), u64::MAX, || Ok(40 * MIB))
             .await
             .unwrap();
         assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
         std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
         std::fs::write(directory.join("cache").join("obsolete-hash"), &payload).unwrap();
         let sample = capacity
-            .report(state.path(), 48 * MIB, u64::MAX)
+            .report(state.path(), u64::MAX, || Ok(48 * MIB))
             .await
             .unwrap();
         assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
@@ -628,7 +645,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             capacity
-                .report(state.path(), 48 * MIB, u64::MAX)
+                .report(state.path(), u64::MAX, || Ok(48 * MIB))
                 .await
                 .unwrap()
                 .owned_bytes[&attempt],

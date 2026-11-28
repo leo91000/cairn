@@ -47,19 +47,17 @@ impl Controller {
         let stamp = disk::active_allowances_only(&self.state)
             .then(crate::nodes::disk_capacity::PoolStamp::capture)
             .flatten();
-        let usage = self.usage().await?;
         let budget = self.budget.lock().await.clone();
         let capacity = self.capacity.lock().await.clone();
         let budget_bytes = budget["limits"]["diskMiB"]
             .as_u64()
             .unwrap_or(0)
             .saturating_mul(disk::MIB);
+        let (data, state) = (self.data.clone(), self.state.clone());
         let mut observation = capacity
-            .report(
-                &self.state,
-                usage["diskBytes"].as_u64().unwrap_or(0),
-                budget_bytes,
-            )
+            .report(&self.state, budget_bytes, move || {
+                disk::actual_usage_sync(&data, &state)
+            })
             .await?;
         observation.captured_at = started_at;
         observation.stamp = stamp;
@@ -73,6 +71,10 @@ impl Controller {
             observation.other_preparation_bytes = 0;
         }
         let disk_growth = serde_json::to_value(observation)?;
+        let used = disk_growth["usedBytes"].as_u64().unwrap_or(0);
+        let usage = json!({
+            "memoryMiB": 0, "diskMiB": used.div_ceil(disk::MIB), "diskBytes": used,
+        });
         Ok(json!({
             "capabilities": capabilities,
             "activeRuns": self.active.lock().await.len(),
@@ -191,7 +193,7 @@ mod tests {
             let state = controller.state.clone();
             let sampling = tokio::spawn(async move {
                 crate::native::capacity::Capacity::default()
-                    .report(&state, 0, u64::MAX)
+                    .report(&state, u64::MAX, || Ok(0))
                     .await
             });
             tokio::time::timeout(Duration::from_secs(5), observed_open)

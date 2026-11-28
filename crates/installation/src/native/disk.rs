@@ -131,9 +131,13 @@ pub(crate) async fn used(data: &Path, state: &Path) -> Result<u64> {
 
 pub(crate) async fn actual_used(data: &Path, state: &Path) -> Result<u64> {
     let (data, state) = (data.to_owned(), state.to_owned());
-    tokio::task::spawn_blocking(move || measure_usage(&data, &state, false, None))
+    tokio::task::spawn_blocking(move || actual_usage_sync(&data, &state))
         .await
         .map_err(Error::internal)?
+}
+
+pub(super) fn actual_usage_sync(data: &Path, state: &Path) -> Result<u64> {
+    measure_usage(data, state, false, None)
 }
 
 /// Admission includes reserved incoming bytes; supervision uses only bytes

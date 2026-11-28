@@ -153,24 +153,28 @@ impl<'a> Request<'a> {
     /// Native negotiated allowances reserve capacity; VM ceilings retain their policy.
     fn resources_for(&self, node: &Value, active_only: bool) -> Option<Resources> {
         let limits: Resources = serde_json::from_value(node["limits"].clone()).ok()?;
-        let disk = self.run["resources"]["diskMiB"]
-            .as_u64()
-            .or(self.checkpoint["resources"]["diskMiB"].as_u64())
-            .unwrap_or_else(|| {
-                let usable = if node["diskGrowthProtocol"] == 1 {
-                    let reserve = if active_only {
-                        0
-                    } else {
-                        super::disk_capacity::legacy_pool_reserve(
-                            limits.disk_mi_b.saturating_mul(super::disk_capacity::MIB),
-                        ) / super::disk_capacity::MIB
-                    };
-                    limits.disk_mi_b.saturating_sub(reserve + JOURNAL_MIB) / 4 * 4
+        let prior = if self.checkpoint["nativePreparationRefusedNode"].is_string() {
+            None
+        } else {
+            self.run["resources"]["diskMiB"]
+                .as_u64()
+                .or(self.checkpoint["resources"]["diskMiB"].as_u64())
+        };
+        let disk = prior.unwrap_or_else(|| {
+            let usable = if node["diskGrowthProtocol"] == 1 {
+                let reserve = if active_only {
+                    0
                 } else {
-                    limits.disk_mi_b
+                    super::disk_capacity::legacy_pool_reserve(
+                        limits.disk_mi_b.saturating_mul(super::disk_capacity::MIB),
+                    ) / super::disk_capacity::MIB
                 };
-                defaults().disk_mi_b.min(usable)
-            });
+                limits.disk_mi_b.saturating_sub(reserve + JOURNAL_MIB) / 4 * 4
+            } else {
+                limits.disk_mi_b
+            };
+            defaults().disk_mi_b.min(usable)
+        });
         Some(Resources {
             cpu: limits.cpu.min(32),
             memory_mi_b: limits.memory_mi_b,
@@ -702,16 +706,19 @@ fn pressure_release_state(
     let Some(sample) = super::disk_capacity::observation(node) else {
         return Ok((DiskModel::Legacy, None));
     };
-    let Some(pressure) = super::disk_capacity::pressure_sample(db, node, &sample)? else {
-        return Ok((DiskModel::Legacy, None));
-    };
+    let pressure = super::disk_capacity::pressure_sample(db, node, &sample)?;
     crate::environment_expiration::pressure_reclaim_state(
         db,
         text(node, "id"),
-        &pressure.stamp,
+        pressure.as_ref().map(|sample| &sample.stamp),
         sample.captured_at,
     )
-    .map(|state| (pressure.model(node, attempts, &sample), Some(state)))
+    .map(|state| {
+        let model = pressure.map_or(DiskModel::Legacy, |pressure| {
+            pressure.model(node, attempts, &sample)
+        });
+        (model, Some(state))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -803,7 +810,7 @@ impl Snapshot {
                 true,
                 pressure.model(node, &self.attempts, &sample),
             );
-            match pressure_reclaim_state(db, id, &pressure.stamp, sample.captured_at)? {
+            match pressure_reclaim_state(db, id, Some(&pressure.stamp), sample.captured_at)? {
                 ReclaimState::Waiting(_) => {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
                 }
@@ -1555,7 +1562,8 @@ mod tests {
             "nodeId": "preferred", "runnerId": "attempt", "startRejected": true,
             "nativePreparationRefusedAt": captured,
         });
-        let run = json!({"id":"run","snapshot":{"agent":{"access":{"backend":"native"}}}});
+        let run = json!({"id":"run","resources":{"diskMiB":32768},
+            "snapshot":{"agent":{"access":{"backend":"native"}}}});
         let access = json!({"backend":"native","nodes":["preferred","fallback"]});
         let mut attempt = crate::attempt_fixture::attempt(
             &json!({"id":"attempt", "runId":"run", "nodeId":"preferred"}),
@@ -1572,6 +1580,7 @@ mod tests {
                 "id": id, "accepting": true, "lastSeen": now(),
                 "executionReady": true, "runtimeId": super::super::component_runtime(),
                 "capabilities": {"backend": "native"},
+            "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 16384},
                 "diskCapacity": {"protocol": 1, "capturedAt": captured, "freeBytes": 1,
                     "usedBytes": 0, "ownedBytes": {}, "requests": []},
             })
@@ -1580,6 +1589,13 @@ mod tests {
         let mut preferred = node("preferred");
         assert!(!request.eligible(&preferred, true));
         assert!(request.eligible(&node("fallback"), true));
+        assert_eq!(
+            request
+                .resources_for(&node("fallback"), true)
+                .unwrap()
+                .disk_mi_b,
+            16256
+        );
         preferred["diskCapacity"]["capturedAt"] = (captured + 1).into();
         assert!(request.eligible(&preferred, true));
     }
@@ -1836,6 +1852,13 @@ mod tests {
                 resuming["resources"] = json!({ "diskMiB": 24576 });
                 let resuming = Request::new(&resuming, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(snapshot.select(db, &resuming, true)?.node["id"], primary);
+                // An unstamped report during controller renegotiation still
+                // cannot admit work that depends on the unacknowledged deletion.
+                let mut unstamped = snapshot.nodes[0].clone();
+                let mut sample = super::super::disk_capacity::observation(&unstamped).unwrap();
+                super::super::disk_capacity::save_observation(db, &mut unstamped, &mut sample)?;
+                snapshot.nodes[0] = unstamped;
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
                 Ok(())
             })
             .await
