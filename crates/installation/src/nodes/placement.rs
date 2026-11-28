@@ -94,8 +94,8 @@ impl<'a> Request<'a> {
         self.moving && self.checkpoint["nodeId"] != node
     }
 
-    /// Checks that do not depend on the node's current reservations.
-    fn eligible(&self, node: &Value, configured: bool) -> bool {
+    /// These constraints hold even while the node is temporarily unavailable.
+    fn allowed_destination(&self, node: &Value, configured: bool) -> bool {
         let id = text(node, "id");
         let run = self.run;
         let has_tags = run["requiredTags"]
@@ -106,14 +106,6 @@ impl<'a> Request<'a> {
         let only = |field: &str| run[field].as_str().is_none_or(|only| only == id);
         // An existing environment stays where it is unless it is moving.
         let existing = self.moving || self.checkpoint["nodeId"].as_str().is_none_or(|p| p == id);
-        let retrying_stale_refusal = self.checkpoint["nativePreparationRefusedNode"] == id
-            && self.checkpoint["nativePreparationRefusedAt"]
-                .as_i64()
-                .is_some_and(|at| {
-                    now().saturating_sub(at) < FRESH_HEARTBEAT_MS
-                        && super::disk_capacity::observation(node)
-                            .is_none_or(|sample| sample.captured_at <= at)
-                });
         let local_unconfigured = node["local"] == true && !configured;
         // Development's shared process is not an available VM controller.
         let automatic_needs_controller = policy(&run["snapshot"]["agent"])["backend"] == "auto"
@@ -130,6 +122,30 @@ impl<'a> Request<'a> {
         {
             return false;
         }
+        !(local_unconfigured && (run["isolated"] == true || automatic_needs_controller))
+            && has_tags
+            && only("targetNodeId")
+            && allowed(&self.access["nodes"], id)
+            && only("pinnedNodeId")
+            && existing
+            && node["revoked"] != true
+    }
+
+    /// Checks that do not depend on the node's current reservations.
+    fn eligible(&self, node: &Value, configured: bool) -> bool {
+        if !self.allowed_destination(node, configured) {
+            return false;
+        }
+        let retrying_stale_refusal = self.checkpoint["nativePreparationRefusedNode"] == node["id"]
+            && self.checkpoint["nativePreparationRefusedAt"]
+                .as_i64()
+                .is_some_and(|at| {
+                    now().saturating_sub(at) < FRESH_HEARTBEAT_MS
+                        && super::disk_capacity::observation(node)
+                            .is_none_or(|sample| sample.captured_at <= at)
+                });
+        let local_unconfigured = node["local"] == true && !configured;
+        let native = crate::native::policy::node_native(node);
         let same_version = local_unconfigured || node["runtimeId"] == super::component_runtime();
         let ready = same_version
             && ((native
@@ -141,14 +157,7 @@ impl<'a> Request<'a> {
                     && super::seen_within(node, FRESH_HEARTBEAT_MS)));
         !node["maintenance"].is_string()
             && !node["exclusiveReservation"].is_object()
-            && !(local_unconfigured && (run["isolated"] == true || automatic_needs_controller))
-            && has_tags
-            && only("targetNodeId")
-            && allowed(&self.access["nodes"], id)
-            && only("pinnedNodeId")
-            && existing
             && !retrying_stale_refusal
-            && node["revoked"] != true
             && node["accepting"] == true
             && ready
     }
@@ -525,15 +534,32 @@ impl Snapshot {
     ) -> Candidate {
         Candidate {
             preferred: node["id"] == request.run["preferredNodeId"],
-            priority: self
-                .priorities
-                .iter()
-                .position(|id| id == &node["id"])
-                .unwrap_or(usize::MAX),
+            priority: self.priority(node),
             headroom,
             node: node.clone(),
             resources,
         }
+    }
+
+    fn priority(&self, node: &Value) -> usize {
+        self.priorities
+            .iter()
+            .position(|id| id == &node["id"])
+            .unwrap_or(usize::MAX)
+    }
+
+    fn preferred_destination(&self, request: &Request, configured: bool) -> Option<&Value> {
+        self.nodes
+            .iter()
+            .filter(|node| request.allowed_destination(node, configured))
+            .filter_map(|node| {
+                let preferred = node["id"] == request.run["preferredNodeId"];
+                let priority = self.priority(node);
+                (preferred || priority != usize::MAX)
+                    .then_some(((preferred, Reverse(priority)), node))
+            })
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, node)| node)
     }
 
     /// The best node for `request`, or why none can take it now.
@@ -745,11 +771,20 @@ impl Snapshot {
         if request.moving || db.conversation_retention()?.inactivity_days == 0 {
             return Ok(None);
         }
+        let preferred = if ready.is_some() {
+            let Some(node) = self.preferred_destination(request, configured) else {
+                return Ok(None);
+            };
+            Some(text(node, "id"))
+        } else {
+            None
+        };
         let fleet = self.fleet();
         let mut candidates = Vec::new();
         for node in &self.nodes {
             let id = text(node, "id");
-            if node["diskGrowthProtocol"] != 1
+            if preferred.is_some_and(|preferred| preferred != id)
+                || node["diskGrowthProtocol"] != 1
                 || !crate::native::policy::node_native(node)
                 || !request.eligible(node, configured)
                 || self.retiring.iter().any(|retiring| retiring == id)
@@ -1626,6 +1661,7 @@ mod tests {
             .transaction(|db| {
                 let primary = id();
                 let fallback = id();
+                let higher_priority = id();
                 let oldest = id();
                 let newer = id();
                 let busy = id();
@@ -1718,7 +1754,7 @@ mod tests {
                     "id": queued, "snapshot": {"agent": {"access": {"backend": "native"}}},
                 });
                 let mut snapshot = Snapshot {
-                    access: json!({"backend": "native", "nodes": [&primary, &fallback]}),
+                    access: json!({"backend": "native", "nodes": [&primary, &fallback, &higher_priority]}),
                     priorities: vec![json!(primary), json!(fallback)],
                     checkpoint: Value::Null,
                     retiring: Vec::new(),
@@ -1757,6 +1793,27 @@ mod tests {
                         victim: oldest.clone(),
                     })
                 );
+                // A ready fallback does not justify deleting on an intermediate
+                // node when the highest configured preference is unavailable.
+                let mut unavailable = node(&higher_priority, 0, json!({}));
+                unavailable["accepting"] = false.into();
+                snapshot.nodes.push(unavailable);
+                snapshot.priorities.insert(0, json!(higher_priority));
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                snapshot.nodes[1]["accepting"] = false.into();
+                assert!(snapshot.select(db, &request, true).is_err());
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    })
+                );
+                snapshot.nodes[1]["accepting"] = true.into();
+                snapshot.nodes.pop();
+                snapshot.priorities.remove(0);
                 let mut node = snapshot.nodes[0].clone();
                 let mut result = super::super::disk_capacity::observation(&node).unwrap();
                 result.stamp = Some(pressure_sample.stamp.clone());

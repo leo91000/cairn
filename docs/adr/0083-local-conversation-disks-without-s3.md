@@ -201,8 +201,9 @@ expirer un environnement inactif avant le délai normal. Il choisit le plus
 ancien sur cette node si les environnements éligibles peuvent couvrir le
 manque. Il attend la suppression physique et une nouvelle mesure avant
 d’expirer le suivant ou d’admettre la tâche qui dépend de cet espace. Si la
-node prioritaire ne peut pas libérer assez de place, le manager poursuit avec
-les autres nodes éligibles selon leur priorité. Une conversation en cours, avec
+node prioritaire ne peut pas libérer assez de place, le manager utilise une
+autre node déjà prête. Il envisage une expiration sur les autres nodes dans
+l’ordre de priorité seulement si aucune ne peut démarrer la tâche. Une conversation en cours, avec
 une reprise, une question ou un message en attente reste protégée. L’expiration
 garde l’historique et les artefacts et efface les fichiers de travail. Une
 politique d’expiration désactivée désactive aussi cette expiration sous pression.
