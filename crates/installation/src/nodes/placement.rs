@@ -938,7 +938,7 @@ impl Snapshot {
                     .push(attempt);
             }
         }
-        let (staging_bytes, staging_inodes) = super::workspace::initial_staging_bound(request.run);
+        let preparation = super::workspace::initial_preparation_bound(request.run);
         let mut pending = None;
         for candidate in candidates {
             let node = &candidate.node;
@@ -950,8 +950,15 @@ impl Snapshot {
                 continue;
             };
             let staging = pressure.staging.filter(|capacity| {
-                capacity.free_inodes >= staging_inodes
-                    && (capacity.shares_pool || capacity.headroom_bytes >= staging_bytes)
+                if capacity.shares_pool {
+                    return capacity.free_inodes
+                        >= preparation
+                            .staging_inodes
+                            .saturating_add(preparation.work_inodes);
+                }
+                capacity.free_inodes >= preparation.staging_inodes
+                    && capacity.work_pool_free_inodes >= preparation.work_inodes
+                    && capacity.headroom_bytes >= preparation.staging_bytes
             });
             let model = pressure.admission_model(node, &self.attempts, &sample, request.run_id());
             let allowance = candidate
@@ -1010,10 +1017,13 @@ impl Snapshot {
             let Some(staging) = staging.filter(|_| can_expire) else {
                 continue;
             };
-            let staging_shortfall = staging_bytes.saturating_sub(staging.headroom_bytes);
-            let peak_needed =
-                shortfall(model.with_initial_staging(staging_bytes, staging.shares_pool))
-                    .max(staging_shortfall);
+            let staging_shortfall = preparation
+                .staging_bytes
+                .saturating_sub(staging.headroom_bytes);
+            let peak_needed = shortfall(
+                model.with_initial_staging(preparation.staging_bytes, staging.shares_pool),
+            )
+            .max(staging_shortfall);
 
             let mut victims = Vec::new();
             let mut measured = 0u64;
@@ -2058,11 +2068,11 @@ mod tests {
                     (&busy): 50 * 1024 * MIB,
                 });
                 let mut preferred = node(&primary, 12 * 1024, retained);
-                let (staging_bytes, free_inodes) =
-                    super::super::workspace::initial_staging_bound(&Value::Null);
+                let preparation = super::super::workspace::initial_preparation_bound(&Value::Null);
                 let staging = super::super::disk_capacity::StagingCapacity {
-                    headroom_bytes: staging_bytes,
-                    free_inodes,
+                    headroom_bytes: preparation.staging_bytes,
+                    free_inodes: preparation.staging_inodes,
+                    work_pool_free_inodes: preparation.work_inodes,
                     shares_pool: false,
                 };
                 let mut sample = preferred["diskCapacity"].clone();
@@ -2170,8 +2180,12 @@ mod tests {
                 for blocked in [
                     super::super::disk_capacity::StagingCapacity { headroom_bytes: 64 * MIB, ..staging },
                     super::super::disk_capacity::StagingCapacity { free_inodes: 0, ..staging },
+                    super::super::disk_capacity::StagingCapacity { work_pool_free_inodes: 0, ..staging },
                     super::super::disk_capacity::StagingCapacity {
-                        headroom_bytes: 64 * MIB, shares_pool: true, ..staging
+                        headroom_bytes: 64 * MIB,
+                        free_inodes: preparation.staging_inodes + preparation.work_inodes,
+                        work_pool_free_inodes: preparation.staging_inodes + preparation.work_inodes,
+                        shares_pool: true,
                     },
                 ] {
                     let mut observation = measured.clone();

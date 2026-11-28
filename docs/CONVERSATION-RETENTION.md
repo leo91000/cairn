@@ -15,7 +15,7 @@ the oldest eligible environment, waits for the node's deletion receipt and a
 subsequent capacity measurement, then checks placement again. The usual
 protections for active and pending work still apply. Setting the delay to 0
 also disables early expiration under disk pressure.
-Cairn checks staging headroom and file-entry capacity before expiring a
+Cairn checks staging headroom and free file entries on both filesystems before expiring a
 workspace. The oldest environments needed for ordinary admission must also
 cover the peak shared budget while the staged source and its workspace copy
 coexist. A shortfall on a separate staging filesystem cannot be covered by

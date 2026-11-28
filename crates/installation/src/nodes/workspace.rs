@@ -30,23 +30,34 @@ const SEED_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const SEED_ALLOCATION: &str = "x-cairn-seed-allocation";
 const SEED_OUTGREW_RESERVATION: &str = "Native seed outgrew its staging reservation.";
 
+pub(super) struct InitialPreparationBound {
+    pub staging_bytes: u64,
+    pub staging_inodes: u64,
+    pub work_inodes: u64,
+}
+
 /// Admission can precede the frozen seed offer. Use the transfer bounds when
-/// deciding whether to discard a workspace on a different filesystem.
-pub(super) fn initial_staging_bound(run: &Value) -> (u64, u64) {
+/// deciding whether to discard a workspace to make room for this preparation.
+pub(super) fn initial_preparation_bound(run: &Value) -> InitialPreparationBound {
     let seed = SEED_BUDGET_BYTES
         + (super::files::MAX_ENTRIES + 3) * super::files::ENTRY_ALLOCATION
         + skill_cache::CACHE_WRITE_MARGIN
         + 2 * crate::native::disk::MIB;
     let entries = super::files::MAX_ENTRIES + skill_cache::MAX_ENTRIES as u64 + 8;
-    let projects = crate::service::run_projects(run);
-    if projects.is_empty() {
-        return (seed, entries);
+    let projects = crate::service::run_projects(run).len() as u64;
+    if projects == 0 {
+        return InitialPreparationBound {
+            staging_bytes: seed,
+            staging_inodes: entries,
+            work_inodes: entries,
+        };
     }
     // A full replacement can coexist with a partial seed and its archive cache.
-    (
-        2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB,
-        2 * entries + 2 * projects.len() as u64,
-    )
+    InitialPreparationBound {
+        staging_bytes: 2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB,
+        staging_inodes: 2 * entries + 2 * projects,
+        work_inodes: entries + projects * (crate::project_archives::MAX_ARCHIVE_ENTRIES as u64 + 1),
+    }
 }
 
 /// The provider's configuration directory inside the conversation home, where its

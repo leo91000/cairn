@@ -15,11 +15,17 @@ fn controller_staging_capacity(
 ) -> Result<StagingCapacity> {
     let shares_pool = std::fs::metadata(control)?.dev() == std::fs::metadata(pool)?.dev();
     let free_inodes = crate::nodes::connector::filesystem(control)?.f_favail;
+    let work_pool_free_inodes = if shares_pool {
+        free_inodes
+    } else {
+        crate::nodes::connector::filesystem(pool)?.f_favail
+    };
     let headroom_bytes =
         disk::physical_headroom(state, control, &storage::policy::Policy::default(), None)?;
     Ok(StagingCapacity {
         headroom_bytes,
         free_inodes,
+        work_pool_free_inodes,
         shares_pool,
     })
 }
@@ -171,13 +177,10 @@ mod tests {
         assert_eq!(separate.headroom_bytes, 0);
         assert!(separate.free_inodes > 0);
         assert!(!separate.shares_pool);
-        assert_eq!(
-            shared,
-            StagingCapacity {
-                shares_pool: true,
-                ..separate
-            }
-        );
+        assert!(separate.work_pool_free_inodes > 0);
+        assert!(shared.shares_pool);
+        assert_eq!(shared.headroom_bytes, 0);
+        assert_eq!(shared.work_pool_free_inodes, shared.free_inodes);
     }
 
     #[tokio::test(flavor = "current_thread")]

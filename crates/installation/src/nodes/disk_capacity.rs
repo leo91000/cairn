@@ -49,6 +49,7 @@ pub(crate) struct ReclaimableFootprint {
 pub(crate) struct StagingCapacity {
     pub headroom_bytes: u64,
     pub free_inodes: u64,
+    pub work_pool_free_inodes: u64,
     pub shares_pool: bool,
 }
 
