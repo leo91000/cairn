@@ -59,6 +59,8 @@ pub(crate) struct Observation {
     pub can_measure_reclaimable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reflink_pool: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_inventory_busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<PoolStamp>,
     pub requests: Vec<GrowthRequest>,
@@ -82,6 +84,7 @@ pub(super) struct PressureSample {
     pub measuring_reclaimable: bool,
     pub can_measure_reclaimable: bool,
     pub reflink_pool: bool,
+    pub retained_busy_since: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,26 +108,31 @@ impl PressureSample {
             Model::Exclusive
         }
     }
-}
 
-fn measurement_pending(db: &Db<'_>, node: &str) -> Result<bool> {
-    let key = format!("{PRESSURE_MEASUREMENTS}:{node}");
-    Ok(db
-        .get(PRESSURE_MEASUREMENTS, &key)?
-        .is_some_and(|record| record["until"].as_i64().unwrap_or(0) > now()))
-}
-
-pub(super) fn request_measurement(db: &Db<'_>, node: &str) -> Result<()> {
-    if !measurement_pending(db, node)? {
-        db.put(
-            PRESSURE_MEASUREMENTS,
-            &json!({
-                "id": format!("{PRESSURE_MEASUREMENTS}:{node}"),
-                "until": now() + 60_000,
-            }),
-        )?;
+    pub(super) fn waiting_for_retained_inventory(&self) -> bool {
+        self.retained_busy_since
+            .is_some_and(|since| now().saturating_sub(since) < 2 * super::HEARTBEAT_INTERVAL_MS)
     }
-    Ok(())
+}
+
+fn measurement_key(node: &str) -> String {
+    format!("{PRESSURE_MEASUREMENTS}:{node}")
+}
+
+/// Keep a requested scan running after the admission wait expires. Its result
+/// can still help later requests without making them wait on the entire scan.
+pub(super) fn wait_for_measurement(db: &Db<'_>, node: &str) -> Result<bool> {
+    let key = measurement_key(node);
+    if let Some(record) = db.get(PRESSURE_MEASUREMENTS, &key)? {
+        return Ok(record["waitUntil"]
+            .as_i64()
+            .is_some_and(|until| until > now()));
+    }
+    db.put(
+        PRESSURE_MEASUREMENTS,
+        &json!({ "id": key, "waitUntil": now() + 60_000 }),
+    )?;
+    Ok(true)
 }
 
 pub(super) fn pressure_sample(
@@ -149,6 +157,12 @@ pub(super) fn save_observation(
 ) -> Result<()> {
     let id = format!("{PRESSURE_SAMPLES}:{}", text(node, "id"));
     if let Some(stamp) = sample.stamp.take() {
+        let retained_busy_since = if sample.retained_inventory_busy {
+            let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
+            Some(previous["retainedBusySince"].as_i64().unwrap_or_else(now))
+        } else {
+            None
+        };
         db.put(
             PRESSURE_SAMPLES,
             &json!({
@@ -159,6 +173,7 @@ pub(super) fn save_observation(
                 "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
                 "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
                 "reflinkPool": std::mem::take(&mut sample.reflink_pool),
+                "retainedBusySince": retained_busy_since,
             }),
         )?;
     } else {
@@ -168,6 +183,7 @@ pub(super) fn save_observation(
     sample.measuring_reclaimable = false;
     sample.can_measure_reclaimable = false;
     sample.reflink_pool = false;
+    sample.retained_inventory_busy = false;
     node["diskCapacity"] = serde_json::to_value(sample)?;
     Ok(())
 }
@@ -307,7 +323,7 @@ fn shortfall(
     };
     sample
         .used_bytes
-        .saturating_add(promised)
+        .saturating_add(physical)
         .saturating_add(pool_reserve)
         .saturating_sub(limit)
         .max(
@@ -398,6 +414,14 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         return Ok(Value::Null);
     }
     let requests = std::mem::take(&mut sample.requests);
+    let measurement = measurement_key(text(node, "id"));
+    if sample.stamp.is_none()
+        || !(sample.measuring_reclaimable
+            || sample.can_measure_reclaimable
+            || sample.retained_inventory_busy)
+    {
+        db.remove(PRESSURE_MEASUREMENTS, &measurement)?;
+    }
     let model = if sample.stamp.is_none() {
         Model::Legacy
     } else if sample.reflink_pool {
@@ -479,7 +503,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
     Ok(json!({
         "protocol": 1,
         "nativePoolActiveAllowancesOnly": true,
-        "measureReclaimable": measurement_pending(db, text(node, "id"))?,
+        "measureReclaimable": db.get(PRESSURE_MEASUREMENTS, &measurement)?.is_some(),
         "maxTaskDiskMiB": task_limit_mib,
         "grants": grants,
     }))
@@ -540,6 +564,18 @@ mod tests {
         ));
         node["diskCapacity"]["capturedAt"] = (now() - 31_000).into();
         assert!(!fits(&node, &attempts, 0, Model::Exclusive));
+    }
+
+    #[test]
+    fn reflink_quota_credit_cannot_overcommit_the_configured_physical_budget() {
+        let mut node = node();
+        node["limits"]["diskMiB"] = (60 * 1024).into();
+        let attempts = [crate::attempt_fixture::attempt(
+            &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 32768 } }),
+        )
+        .unwrap()];
+        assert!(fits(&node, &attempts, 16 * 1024 * MIB, Model::Exclusive));
+        assert!(!fits(&node, &attempts, 16 * 1024 * MIB, Model::Reflink));
     }
 
     #[test]

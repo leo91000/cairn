@@ -263,7 +263,9 @@ impl Capacity {
                 .values()
                 .map(|attempt| attempt.run.clone())
                 .collect();
-            let (retained_bytes, mut targets) = retained_credits(&state, &active)?;
+            let retained = retained_credits(&state, &active)?;
+            let retained_inventory_busy = retained.is_none();
+            let (retained_bytes, mut targets) = retained.unwrap_or_default();
             let mut owned_bytes = HashMap::new();
             let mut requests = Vec::new();
             for (id, attempt) in attempts {
@@ -336,6 +338,7 @@ impl Capacity {
                 measuring_reclaimable,
                 can_measure_reclaimable,
                 reflink_pool,
+                retained_inventory_busy,
                 stamp: None,
                 requests,
             })
@@ -363,7 +366,7 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
 
 type RetainedFootprints = (HashMap<String, u64>, Targets);
 
-fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<RetainedFootprints> {
+fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<Option<RetainedFootprints>> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let mut credits = HashMap::new();
     let mut reclaimable = HashMap::new();
@@ -377,13 +380,13 @@ fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<RetainedFo
         "Native retained capacity observation is busy.",
     ) {
         Ok(storage) => storage,
-        Err(error) if error.status == 409 => return Ok((credits, reclaimable)),
+        Err(error) if error.status == 409 => return Ok(None),
         Err(error) => return Err(error),
     };
     let entries = match std::fs::read_dir(state.join("native")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((credits, reclaimable));
+            return Ok(Some((credits, reclaimable)));
         }
         Err(error) => return Err(error.into()),
     };
@@ -467,7 +470,7 @@ fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<RetainedFo
         };
         credits.insert(run, owned);
     }
-    Ok((credits, reclaimable))
+    Ok(Some((credits, reclaimable)))
 }
 
 #[cfg(test)]
@@ -517,6 +520,7 @@ mod tests {
         .expect("busy storage must not delay fresh telemetry")
         .unwrap();
         assert!(busy_sample.retained_bytes.is_empty());
+        assert!(busy_sample.retained_inventory_busy);
         assert_eq!(busy_sample.protocol, 1);
         drop(storage);
         drop(disk);

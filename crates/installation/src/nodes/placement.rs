@@ -764,6 +764,9 @@ impl Snapshot {
                 ReclaimState::Available if needed == 0 => continue,
                 ReclaimState::Available => {}
             }
+            if pressure.waiting_for_retained_inventory() {
+                return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+            }
 
             let mut victims = Vec::new();
             let mut measured = 0u64;
@@ -830,10 +833,10 @@ impl Snapshot {
                 measured < needed || oldest.as_ref().is_none_or(|known| unknown < known)
             }) && measured.saturating_add(possible) >= needed
             {
-                if pressure.can_measure_reclaimable {
-                    super::disk_capacity::request_measurement(db, id)?;
+                if super::disk_capacity::wait_for_measurement(db, id)? {
+                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
                 }
-                return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                continue;
             }
             if measured >= needed
                 && let Some((_, victim)) = oldest
@@ -1637,6 +1640,13 @@ mod tests {
                 let mut node = snapshot.nodes[0].clone();
                 let mut result = super::super::disk_capacity::observation(&node).unwrap();
                 result.stamp = Some(pressure_sample.stamp.clone());
+                result.retained_inventory_busy = true;
+                super::super::disk_capacity::save_observation(db, &mut node, &mut result)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                result.stamp = Some(pressure_sample.stamp.clone());
                 result.reclaimable = pressure_sample.reclaimable.clone();
                 let newer_proof = result.reclaimable.remove(&newer).unwrap();
                 result.can_measure_reclaimable = true;
@@ -1707,7 +1717,9 @@ mod tests {
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone()))
                 );
-                let small = json!({"id": id(), "resources": { "diskMiB": 8192 }});
+                let mut small = run.clone();
+                small["id"] = id().into();
+                small["resources"] = json!({ "diskMiB": 8192 });
                 let small = Request::new(&small, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(snapshot.select(db, &small, true)?.node["id"], primary);
                 Ok(())
