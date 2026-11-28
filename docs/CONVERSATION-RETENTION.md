@@ -18,7 +18,9 @@ also disables early expiration under disk pressure.
 Cairn checks staging headroom and free file entries on both filesystems before expiring a
 workspace. The oldest environments needed for ordinary admission must also
 cover the peak shared budget while the staged source and its workspace copy
-coexist. A shortfall on a separate staging filesystem cannot be covered by
+coexist. Cairn measures an already prepared source when its size can change
+that decision. When the source is still being prepared, it uses the transfer
+limits. A shortfall on a separate staging filesystem cannot be covered by
 reclaiming the work volume.
 
 Expiration removes the conversation's working environment: local run files,

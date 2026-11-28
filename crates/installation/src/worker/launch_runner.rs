@@ -270,7 +270,11 @@ impl Execution<'_> {
                 let runner = crate::config::id();
                 let mut admission = s.store.run(&self.id).await?;
                 admission["environmentAdmissionRevision"] = self.admission_revision.clone();
-                let placement = placement::reserve(s, &admission, &runner).await?;
+                let placement = if workspace.prepared["backend"] == "native" {
+                    placement::reserve_prepared(s, &admission, &runner, &self.directory).await?
+                } else {
+                    placement::reserve(s, &admission, &runner).await?
+                };
                 (runner, placement)
             }
         };

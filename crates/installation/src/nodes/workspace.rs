@@ -30,6 +30,7 @@ const SEED_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const SEED_ALLOCATION: &str = "x-cairn-seed-allocation";
 const SEED_OUTGREW_RESERVATION: &str = "Native seed outgrew its staging reservation.";
 
+#[derive(Clone, Copy)]
 pub(super) struct InitialPreparationBound {
     pub staging_bytes: u64,
     pub staging_inodes: u64,
@@ -39,11 +40,20 @@ pub(super) struct InitialPreparationBound {
 /// Admission can precede the frozen seed offer. Use the transfer bounds when
 /// deciding whether to discard a workspace to make room for this preparation.
 pub(super) fn initial_preparation_bound(run: &Value) -> InitialPreparationBound {
-    let seed = SEED_BUDGET_BYTES
-        + (super::files::MAX_ENTRIES + 3) * super::files::ENTRY_ALLOCATION
+    preparation_bound(run, SEED_BUDGET_BYTES, super::files::MAX_ENTRIES, false)
+}
+
+fn preparation_bound(
+    run: &Value,
+    payload: u64,
+    seed_entries: u64,
+    measured: bool,
+) -> InitialPreparationBound {
+    let seed = payload
+        + (seed_entries + 3) * super::files::ENTRY_ALLOCATION
         + skill_cache::CACHE_WRITE_MARGIN
         + 2 * crate::native::disk::MIB;
-    let entries = super::files::MAX_ENTRIES + skill_cache::MAX_ENTRIES as u64 + 8;
+    let entries = seed_entries + skill_cache::MAX_ENTRIES as u64 + 8;
     let projects = crate::service::run_projects(run).len() as u64;
     if projects == 0 {
         return InitialPreparationBound {
@@ -53,11 +63,28 @@ pub(super) fn initial_preparation_bound(run: &Value) -> InitialPreparationBound 
         };
     }
     // A full replacement can coexist with a partial seed and its archive cache.
+    // A measured seed already includes the authorized project source trees.
+    let archive_entries = if measured {
+        projects
+    } else {
+        projects * (crate::project_archives::MAX_ARCHIVE_ENTRIES as u64 + 1)
+    };
     InitialPreparationBound {
         staging_bytes: 2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB,
         staging_inodes: 2 * entries + 2 * projects,
-        work_inodes: entries + projects * (crate::project_archives::MAX_ARCHIVE_ENTRIES as u64 + 1),
+        work_inodes: entries + archive_entries,
     }
+}
+
+pub(super) fn prepared_seed_bound(root: &Path, run: &Value) -> Result<InitialPreparationBound> {
+    let (bytes, entries) = initial_seed_inventory(root, None)?;
+    let payload = bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION));
+    if payload > SEED_BUDGET_BYTES {
+        return Err(Error::too_large(
+            "The full native seed exceeds the transfer limit.",
+        ));
+    }
+    Ok(preparation_bound(run, payload, entries, true))
 }
 
 /// The provider's configuration directory inside the conversation home, where its
@@ -237,6 +264,13 @@ async fn renew_lease(s: &Service, attempt: &str) -> Result<u64> {
     Ok(lease_ms)
 }
 
+fn initial_seed_inventory(source: &Path, skipped_project: Option<&Path>) -> Result<(u64, u64)> {
+    super::files::staging_inventory(source, |path| {
+        skipped_project != Some(path)
+            && path != Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
+    })
+}
+
 /// Compute the manager's pre-response skill digest and staging estimate.
 /// The disposable native qualification measures this same work separately.
 #[doc(hidden)]
@@ -245,21 +279,18 @@ pub fn native_seed_offer(
     skipped_project: Option<&Path>,
 ) -> (Option<String>, Option<u64>) {
     let key = skill_cache::key(&source.join("home"));
-    let allocation = super::files::staging_size(source, |path| {
-        skipped_project != Some(path)
-            && path != Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
-    })
-    .ok()
-    .map(|bytes| {
-        let margin = if key.is_some() {
-            skill_cache::CACHE_WRITE_MARGIN
-        } else {
-            0
-        };
-        bytes
-            .saturating_add(margin)
-            .saturating_add(crate::native::disk::MIB)
-    });
+    let allocation = initial_seed_inventory(source, skipped_project)
+        .ok()
+        .map(|(bytes, _)| {
+            let margin = if key.is_some() {
+                skill_cache::CACHE_WRITE_MARGIN
+            } else {
+                0
+            };
+            bytes
+                .saturating_add(margin)
+                .saturating_add(crate::native::disk::MIB)
+        });
     (key, allocation)
 }
 

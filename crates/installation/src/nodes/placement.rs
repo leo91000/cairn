@@ -77,6 +77,15 @@ struct Request<'a> {
     access: &'a Value,
     checkpoint: &'a Value,
     moving: bool,
+    preparation: PreparationProof,
+}
+
+#[derive(Clone, Copy)]
+enum PreparationProof {
+    ProtocolBound,
+    InspectSource,
+    Measured(super::workspace::InitialPreparationBound),
+    Unavailable,
 }
 
 impl<'a> Request<'a> {
@@ -86,6 +95,7 @@ impl<'a> Request<'a> {
             access,
             checkpoint,
             moving: run["placementTransition"] == true,
+            preparation: PreparationProof::ProtocolBound,
         }
     }
 
@@ -346,6 +356,51 @@ pub(crate) async fn reserve_authorized(
     attempt: &str,
     authorize: super::moves::Authorization,
 ) -> Result<Value> {
+    reserve_with_preparation(s, run, attempt, authorize, None).await
+}
+
+pub(crate) async fn reserve_prepared(
+    s: &Service,
+    run: &Value,
+    attempt: &str,
+    source: &std::path::Path,
+) -> Result<Value> {
+    reserve_with_preparation(
+        s,
+        run,
+        attempt,
+        super::moves::Authorization::default(),
+        Some(source),
+    )
+    .await
+}
+
+async fn inspect_preparation(source: &std::path::Path, run: &Value) -> Result<PreparationProof> {
+    let source = source.to_owned();
+    let run = run.clone();
+    tokio::task::spawn_blocking(move || {
+        match super::workspace::prepared_seed_bound(&source, &run) {
+            Ok(bound) => PreparationProof::Measured(bound),
+            Err(error) => {
+                tracing::debug!(
+                    status = error.status,
+                    "Prepared native seed could not be bounded for workspace expiry"
+                );
+                PreparationProof::Unavailable
+            }
+        }
+    })
+    .await
+    .map_err(Error::internal)
+}
+
+async fn reserve_with_preparation(
+    s: &Service,
+    run: &Value,
+    attempt: &str,
+    authorize: super::moves::Authorization,
+    source: Option<&std::path::Path>,
+) -> Result<Value> {
     // Placement falls back to the last recorded local runner state.
     let _ = super::refresh_local(s).await;
     authorize.recheck(s).await?;
@@ -353,6 +408,11 @@ pub(crate) async fn reserve_authorized(
     let attempt = attempt.to_owned();
     let configured = !s.config.runner_url.is_empty();
     let mut excluded = HashSet::new();
+    let mut proof = if source.is_some() {
+        PreparationProof::InspectSource
+    } else {
+        PreparationProof::ProtocolBound
+    };
     loop {
         let request = run.clone();
         let attempt_id = attempt.clone();
@@ -362,7 +422,7 @@ pub(crate) async fn reserve_authorized(
             .store
             .transaction(move |db| {
                 authorization.check(db)?;
-                let (_, pressure) = check_in(db, &request, configured, &skipped)?;
+                let (_, pressure) = check_in(db, &request, configured, &skipped, proof)?;
                 if let Some(pressure) = pressure {
                     return Ok(Reservation::Pressure(pressure));
                 }
@@ -375,6 +435,13 @@ pub(crate) async fn reserve_authorized(
             .await?;
         let pressure = match outcome {
             Reservation::Ready(result) => return result,
+            Reservation::Pressure(Pressure::InspectPreparation) => {
+                proof = match source {
+                    Some(source) => inspect_preparation(source, &run).await?,
+                    None => PreparationProof::Unavailable,
+                };
+                continue;
+            }
             Reservation::Pressure(pressure) => pressure,
         };
         let Pressure::Reclaim { node, victim, .. } = &pressure else {
@@ -385,6 +452,11 @@ pub(crate) async fn reserve_authorized(
             excluded.insert(victim.clone());
             continue;
         };
+        // The worker still owns this prepared manager seed. Re-read its
+        // bounds just before the transaction that can expire another run.
+        if let (PreparationProof::Measured(_), Some(source)) = (proof, source) {
+            proof = inspect_preparation(source, &run).await?;
+        }
         authorize.recheck(s).await?;
         let active = s.worker.active.lock().await;
         if active.contains_key(victim) {
@@ -400,7 +472,7 @@ pub(crate) async fn reserve_authorized(
             .store
             .transaction(move |db| {
                 authorization.check(db)?;
-                let (_, pressure) = check_in(db, &request, configured, &skipped)?;
+                let (_, pressure) = check_in(db, &request, configured, &skipped, proof)?;
                 if pressure != Some(expected) {
                     return Ok(false);
                 }
@@ -846,6 +918,7 @@ fn pressure_release_state(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Pressure {
+    InspectPreparation,
     Waiting(String),
     Reclaim {
         node: String,
@@ -858,6 +931,11 @@ impl Pressure {
     fn wait(&self) -> Error {
         let node = match self {
             Self::Waiting(name) | Self::Reclaim { name, .. } => name,
+            Self::InspectPreparation => {
+                return Error::unavailable(format!(
+                    "{NO_CAPACITY} can take this work before its preparation is measured."
+                ));
+            }
         };
         Error::coded(
             503,
@@ -883,7 +961,9 @@ impl Snapshot {
         if request.moving {
             return Ok(None);
         }
-        let can_expire = db.conversation_retention()?.inactivity_days != 0;
+        let can_expire = db.conversation_retention()?.inactivity_days != 0
+            && !matches!(request.preparation, PreparationProof::Unavailable);
+        let inspect_source = matches!(request.preparation, PreparationProof::InspectSource);
         let preferred = if ready.is_some() {
             let Some(node) = self.preferred_destination(request, configured) else {
                 return Ok(None);
@@ -938,7 +1018,10 @@ impl Snapshot {
                     .push(attempt);
             }
         }
-        let preparation = super::workspace::initial_preparation_bound(request.run);
+        let preparation = match request.preparation {
+            PreparationProof::Measured(bound) => bound,
+            _ => super::workspace::initial_preparation_bound(request.run),
+        };
         let mut pending = None;
         for candidate in candidates {
             let node = &candidate.node;
@@ -1014,14 +1097,21 @@ impl Snapshot {
                 }
                 continue;
             }
-            let Some(staging) = staging.filter(|_| can_expire) else {
+            let Some(capacity) = pressure.staging.filter(|_| can_expire) else {
                 continue;
             };
+            if staging.is_none()
+                && !(inspect_source
+                    && capacity.free_inodes > 0
+                    && capacity.work_pool_free_inodes > 0)
+            {
+                continue;
+            }
             let staging_shortfall = preparation
                 .staging_bytes
-                .saturating_sub(staging.headroom_bytes);
+                .saturating_sub(capacity.headroom_bytes);
             let peak_needed = shortfall(
-                model.with_initial_staging(preparation.staging_bytes, staging.shares_pool),
+                model.with_initial_staging(preparation.staging_bytes, capacity.shares_pool),
             )
             .max(staging_shortfall);
 
@@ -1083,34 +1173,42 @@ impl Snapshot {
                 }
             }
             victims.sort_unstable();
-            let oldest = victims.first().map(|(item, _)| item);
-            if oldest_unmeasured.as_ref().is_some_and(|unknown| {
-                measured < needed || oldest.is_none_or(|known| unknown < known)
-            }) && measured.saturating_add(possible) >= peak_needed
+            // Resolve any unknown within the oldest prefix before using its
+            // byte total to justify expiry. A newer proof cannot stand in for
+            // a smaller or larger environment in that prefix.
+            let mut recovered = 0u64;
+            let mut prefix_end = None;
+            for (item, bytes) in &victims {
+                recovered = recovered.saturating_add(*bytes);
+                if recovered >= needed {
+                    prefix_end = Some(item);
+                    break;
+                }
+            }
+            let threshold = if inspect_source { needed } else { peak_needed };
+            if oldest_unmeasured
+                .as_ref()
+                .is_some_and(|unknown| prefix_end.is_none_or(|end| unknown < end))
             {
-                if super::disk_capacity::wait_for_measurement(db, id)? {
+                if measured.saturating_add(possible) >= threshold
+                    && super::disk_capacity::wait_for_measurement(db, id)?
+                {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
                 }
                 continue;
             }
-            let Some((_, victim)) = oldest else {
+            if prefix_end.is_none() {
                 continue;
-            };
-            // Consider just the oldest prefix that can cover normal admission.
-            // An unknown staging size must never justify extra victims.
-            let mut recovered = 0u64;
-            for (_, bytes) in &victims {
-                recovered = recovered.saturating_add(*bytes);
-                if recovered >= needed {
-                    break;
-                }
             }
-            if recovered >= peak_needed {
+            if staging.is_some() && recovered >= peak_needed {
                 return Ok(Some(Pressure::Reclaim {
                     node: id.to_owned(),
                     name: text(node, "name").to_owned(),
-                    victim: victim.clone(),
+                    victim: victims[0].0.1.clone(),
                 }));
+            }
+            if inspect_source {
+                return Ok(Some(Pressure::InspectPreparation));
             }
         }
         Ok(pending)
@@ -1186,6 +1284,7 @@ fn check_in(
     run: &Value,
     configured: bool,
     excluded: &HashSet<String>,
+    proof: PreparationProof,
 ) -> Result<(Result<()>, Option<Pressure>)> {
     let current = db.run(text(run, "id"))?;
     if let Some(current) = &current {
@@ -1201,7 +1300,12 @@ fn check_in(
     let automatic = without_stale_target(db, run)?;
     let run = automatic.as_ref().unwrap_or(run);
     let snapshot = Snapshot::load(db, run, configured)?;
-    let request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
+    let mut request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
+    if crate::native::policy::native(&run["snapshot"]["agent"])
+        && run["environmentState"] != "expired"
+    {
+        request.preparation = proof;
+    }
     if !request.moving && run["moveReservation"].is_string() {
         return Ok((Ok(()), None));
     }
@@ -1233,11 +1337,19 @@ pub async fn check(s: &Service, run: &Value) -> Result<()> {
     let run = run.clone();
     let (ready, pressure) = s
         .store
-        .transaction(move |db| check_in(db, &run, configured, &HashSet::new()))
+        .transaction(move |db| {
+            check_in(
+                db,
+                &run,
+                configured,
+                &HashSet::new(),
+                PreparationProof::InspectSource,
+            )
+        })
         .await?;
     match pressure {
         Some(wait @ Pressure::Waiting(_)) => Err(wait.wait()),
-        Some(Pressure::Reclaim { .. }) => Ok(()),
+        Some(Pressure::Reclaim { .. } | Pressure::InspectPreparation) => Ok(()),
         None => ready,
     }
 }
@@ -2008,7 +2120,17 @@ mod tests {
                     None,
                 )?;
                 let cached = db.run(&run)?.unwrap();
-                assert!(check_in(db, &cached, true, &HashSet::new())?.0.is_ok());
+                assert!(
+                    check_in(
+                        db,
+                        &cached,
+                        true,
+                        &HashSet::new(),
+                        PreparationProof::ProtocolBound
+                    )?
+                    .0
+                    .is_ok()
+                );
                 configure_in(db, &run, Some(json!({"pinnedNodeId": pinned})))?;
                 let current = db.run(&run)?.unwrap();
                 assert_eq!(
@@ -2016,7 +2138,13 @@ mod tests {
                     current["environmentAdmissionRevision"]
                 );
                 assert_eq!(current["pinnedNodeId"], pinned);
-                let (result, pressure) = check_in(db, &cached, true, &HashSet::new())?;
+                let (result, pressure) = check_in(
+                    db,
+                    &cached,
+                    true,
+                    &HashSet::new(),
+                    PreparationProof::ProtocolBound,
+                )?;
                 assert!(is_no_capacity(&result.unwrap_err()));
                 assert!(pressure.is_none());
                 assert!(is_no_capacity(
@@ -2203,6 +2331,54 @@ mod tests {
                 let generous_budget = snapshot.nodes[0]["limits"]["diskMiB"].clone();
                 snapshot.nodes[0]["limits"]["diskMiB"] = 102400.into();
                 assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+
+                let mut measured_request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+                measured_request.preparation = PreparationProof::InspectSource;
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::InspectPreparation)
+                );
+                let source = tempfile::tempdir()?;
+                std::fs::write(source.path().join("seed"), b"prepared source")?;
+                measured_request.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &run)?,
+                );
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    })
+                );
+
+                // When the middle proof is pending, the much larger newest
+                // candidate could otherwise hide the actual oldest prefix.
+                db.change_run(&busy, crate::runs::RunChanges {
+                    status: Some(RunStatus::Succeeded),
+                    finished_at: Some(Some(stamp - 1)),
+                    ..Default::default()
+                })?;
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(staging);
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                observation.reclaimable.remove(&newer);
+                observation.can_measure_reclaimable = true;
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(staging);
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                db.change_run(&busy, crate::runs::RunChanges {
+                    status: Some(RunStatus::Queued),
+                    finished_at: Some(None),
+                    ..Default::default()
+                })?;
                 snapshot.nodes[0]["limits"]["diskMiB"] = generous_budget;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,

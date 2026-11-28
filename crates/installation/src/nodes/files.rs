@@ -20,7 +20,10 @@ pub(super) const AVAILABLE_BUDGET_EXHAUSTED: &str = "workspace_available_budget_
 
 /// An upper bound on the logical bytes and entry creation debits for a seed.
 /// A mutable source can grow afterwards, so the receiver enforces its own cap.
-pub(super) fn staging_size(root: &Path, include: impl Fn(&Path) -> bool) -> Result<u64> {
+pub(super) fn staging_inventory(
+    root: &Path,
+    include: impl Fn(&Path) -> bool,
+) -> Result<(u64, u64)> {
     let mut pending = vec![root.to_owned()];
     let mut bytes = 0u64;
     let mut entries = 0u64;
@@ -43,7 +46,7 @@ pub(super) fn staging_size(root: &Path, include: impl Fn(&Path) -> bool) -> Resu
             bytes = bytes.saturating_add(metadata.len());
         }
     }
-    Ok(bytes)
+    Ok((bytes, entries))
 }
 
 /// The frame announcing one workspace entry. File contents follow as `data` frames.
