@@ -27,6 +27,7 @@ const TURN_START_TIMEOUT: Duration = Duration::from_secs(180);
 const TURN_RECEIPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const TURN_RECONNECT_GRACE: Duration = Duration::from_secs(30);
 const TURN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const HEALTHY_OUTPUT_SPAN: Duration = Duration::from_secs(15);
 const TURN_RECEIPT_UNAVAILABLE: &str = "Provider turn completion is unavailable.";
 /// Terminal reconciliation after output EOF is bounded independently of execution.
 pub(crate) const RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -307,9 +308,13 @@ impl Controller {
                     };
                     Ok((status, receipt))
                 };
-                let (status, receipt) =
-                    retry_turn_observation(|| !output_ended.is_cancelled(), observe_receipt)
-                        .await?;
+                let mut reconnect_until = None;
+                let (status, receipt) = retry_turn_observation(
+                    &mut reconnect_until,
+                    || !output_ended.is_cancelled(),
+                    observe_receipt,
+                )
+                .await?;
                 // A pending response from before the end marker may be stale.
                 // After the marker, allow one more bounded receipt observation.
                 if status != StatusCode::ACCEPTED || after_output_end {
@@ -348,6 +353,8 @@ impl Controller {
     ) -> Result<i32> {
         let mut receipt = None;
         let mut reader = None;
+        let mut reconnect_until = None;
+        let mut progress = OutputProgress::default();
         let code = 'relay: loop {
             if let Some(receipt) = &receipt {
                 let receipt: &crate::background_jobs::controller::TurnReceipt = receipt;
@@ -359,7 +366,7 @@ impl Controller {
                 }
             }
             let packet = {
-                let packet = retry_turn_observation(|| true, async || {
+                let packet = retry_turn_observation(&mut reconnect_until, || true, async || {
                     if reader.is_none() {
                         let response = self.logs(offset).await?;
                         let stream = response
@@ -377,6 +384,7 @@ impl Controller {
                         }
                         _ => {
                             reader = None;
+                            progress = OutputProgress::default();
                             Err(Error::unavailable("Provider turn output was interrupted."))
                         }
                     }
@@ -395,6 +403,10 @@ impl Controller {
                 }
             }
             .map_err(|error| Error::unavailable(error.message))?;
+            progress.received();
+            if progress.observed_span >= HEALTHY_OUTPUT_SPAN {
+                reconnect_until = None;
+            }
             if packet["type"] == "heartbeat" {
                 continue;
             }
@@ -455,6 +467,7 @@ impl Controller {
 /// report that the turn is still pending. Once opened, the window retains its
 /// deadline if the caller stops admitting new reconnects.
 async fn retry_turn_observation<T>(
+    reconnect_until: &mut Option<Instant>,
     may_start_reconnect: impl Fn() -> bool,
     mut observe: impl AsyncFnMut() -> Result<T>,
 ) -> Result<T> {
@@ -463,7 +476,7 @@ async fn retry_turn_observation<T>(
         Err(error) if reconnectable(&error) && may_start_reconnect() => error,
         result => return result,
     };
-    let deadline = Instant::now() + TURN_RECONNECT_GRACE;
+    let deadline = *reconnect_until.get_or_insert_with(|| Instant::now() + TURN_RECONNECT_GRACE);
     loop {
         let next = (Instant::now() + TURN_RECONNECT_DELAY).min(deadline);
         tokio::time::sleep_until(next).await;
@@ -530,7 +543,7 @@ where
         {
             return result;
         }
-        if progress.observed_span >= Duration::from_secs(15) {
+        if progress.observed_span >= HEALTHY_OUTPUT_SPAN {
             failures = 0;
         }
         if failures >= 3 {
@@ -1740,6 +1753,52 @@ mod physical_result_tests {
         assert_eq!(reads.load(Ordering::SeqCst), 3);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn brief_log_reconnects_do_not_reset_the_turn_output_deadline() {
+        use axum::{Router, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let app = Router::new().route(
+            "/logs",
+            get(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { "{\"type\":\"heartbeat\"}\n" }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let completion = std::future::pending();
+        tokio::pin!(completion);
+        let result = tokio::time::timeout(
+            TURN_RECONNECT_GRACE + Duration::from_secs(5),
+            controller.relay_turn(
+                0,
+                &mut completion,
+                &CancellationToken::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            ),
+        )
+        .await;
+        server.abort();
+
+        let error = result.unwrap().unwrap_err();
+        assert!(error.is_unavailable());
+        assert_eq!(error.message, "Provider turn output was interrupted.");
+        assert!(reads.load(Ordering::SeqCst) > 1);
+    }
+
     #[tokio::test]
     async fn provider_turn_does_not_retry_a_definitive_log_failure() {
         for (status, body, error) in [
@@ -1887,6 +1946,7 @@ mod physical_result_tests {
     async fn provider_turn_reconnect_allows_a_recovered_controller_to_report_pending() {
         let started = Instant::now();
         let result = retry_turn_observation(
+            &mut None,
             || started.elapsed() < Duration::from_secs(2),
             async || {
                 if started.elapsed() < Duration::from_secs(12) {
@@ -1907,6 +1967,7 @@ mod physical_result_tests {
         let mut calls = 0;
         let started = Instant::now();
         let result = retry_turn_observation(
+            &mut None,
             || true,
             async || -> Result<()> {
                 calls += 1;
