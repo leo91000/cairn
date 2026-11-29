@@ -147,10 +147,11 @@ with a full allowance. An unverified retained quota cannot justify expiry of
 another environment. Unrelated staging still reduces physical headroom.
 Early expiry requires a seed that can pass the transfer limit on a cache miss.
 
-Node inventory exposes fresh disk accounting through the existing UI and agent
-interfaces: local usage, unused grants, host free space and reserves, a conservative
-lower bound of reclaimable acknowledged backing, and last-reported unpublished
-journal bytes. For negotiated native pools, reported free space accounts for
+Node inventory exposes fresh local usage, unused grants, host free space and
+reserves, and last-reported unpublished journal bytes through the existing UI
+and agent interfaces. The scheduler uses a conservative lower bound of
+reclaimable acknowledged backing to decide whether it can retire environments.
+For negotiated native pools, reported free space accounts for
 in-flight preparation writes and the filesystem's 1 MiB preparation margin.
 Web and Android explain that these measurements overlap. Stale
 capacity observations omit the breakdown rather than presenting old headroom as current.

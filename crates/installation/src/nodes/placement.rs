@@ -674,8 +674,7 @@ pub(crate) async fn rejected_native_preparation_state(
 ) -> Result<Option<RejectedNativePreparation>> {
     use crate::worker::checkpoint::RunCheckpoint;
 
-    let Some(expected) = expected
-        .filter(|saved| saved.native_preparation_refused_at.is_some() && saved.process().is_none())
+    let Some(expected) = expected.filter(|saved| saved.native_preparation_refused_at.is_some())
     else {
         return Ok(None);
     };
@@ -697,7 +696,7 @@ pub(crate) async fn rejected_native_preparation_state(
             let attempts = db.run_attempts(id)?;
             Ok(
                 retryable_native_preparation(&checkpoint, &run, &attempts).map(|attempt| {
-                    if attempt.released {
+                    if attempt.released && expected.process().is_none() {
                         RejectedNativePreparation::Released
                     } else {
                         RejectedNativePreparation::NeedsFence
