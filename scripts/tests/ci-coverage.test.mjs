@@ -530,6 +530,10 @@ describe('parallel CI coverage', () => {
       'cargo build --locked -p cairn-beacon --bin cairn-beacon --example beacon_sql_fixture',
       'VITE_CAIRN_TEST_RESUME_DIAGNOSTICS=true pnpm exec vite build --config apps/web/vite.config.ts',
     ])
+
+    const existingRuleEditorJourneys = browser.steps.find(step => step.name === 'Run existing rule editor journeys')
+    expect(existingRuleEditorJourneys['timeout-minutes']).toBe(7)
+
     const journey = browser.steps.find(step => step.name === 'Run the saved-chat resume journey')
     expect(journey['timeout-minutes']).toBe(10)
     expect(journey.run).toBe('pnpm test:e2e --project=journeys-chats tests/e2e/chats.spec.ts --grep \'same-provider quota resume\' --workers=1 --fail-on-flaky-tests')
