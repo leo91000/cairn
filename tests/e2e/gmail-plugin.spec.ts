@@ -27,7 +27,7 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
         id: 'gmail',
         builtin: true,
         status: 'active',
-        active: '1.0.0',
+        active: gmailEntry.active,
         manifest: { ...gmail, instanceView: false },
         setup: gmailEntry.setup,
         versions: [],
@@ -134,6 +134,10 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
   await capture('step-sign-in', editor)
   await editor.getByRole('button', { name: 'Continue' }).click()
 
+  await expect(editor.getByRole('heading', { name: 'Rules', exact: true })).toBeVisible()
+  await expect(editor.getByRole('checkbox', { name: /^Mail for rules/ })).not.toBeChecked()
+  await editor.getByRole('button', { name: 'Continue' }).click()
+
   // The last step grants agents and names the account after the verified mailbox.
   await expect(editor.getByRole('heading', { name: 'Agents' })).toBeVisible()
   await expect(editor.getByLabel('Name', { exact: true })).toHaveValue('alice@example.test')
@@ -142,7 +146,7 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
   await editor.getByRole('button', { name: 'Save account', exact: true }).click()
   await expect(editor).toHaveCount(0)
 
-  // Second mailbox: the same Google Cloud app is offered, so only permissions and sign-in remain.
+  // The second mailbox can reuse the Google Cloud app and choose its own permissions.
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   editor = page.getByRole('dialog', { name: 'New account' })
   await expect(editor.getByRole('radio', { name: /Use the same one as alice@example\.test/ })).toBeChecked()
@@ -160,6 +164,9 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
   await expect(editor.getByRole('button', { name: 'Continue' })).toBeDisabled()
   await editor.getByRole('button', { name: 'Sign in with Google', exact: true }).click()
   await expect(editor.getByText('Connected as bob@example.test')).toBeVisible({ timeout: 10000 })
+  await editor.getByRole('button', { name: 'Continue' }).click()
+  await expect(editor.getByRole('heading', { name: 'Rules', exact: true })).toBeVisible()
+  await expect(editor.getByRole('checkbox', { name: /^Mail for rules/ })).not.toBeChecked()
   await editor.getByRole('button', { name: 'Continue' }).click()
   await expect(editor.getByLabel('Name', { exact: true })).toHaveValue('bob@example.test')
   await editor.getByRole('button', { name: 'Save account', exact: true }).click()
@@ -182,6 +189,7 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
   expect(starts[2]).toMatchObject({ sharedFrom: connections[0]!.id, settings: { allowSend: true } })
   expect(saves.map(value => value.name)).toEqual(['alice@example.test', 'bob@example.test'])
   expect(saves.map(value => value.settings.email)).toEqual(['alice@example.test', 'bob@example.test'])
+  expect(saves.map(value => value.settings.watchMail)).toEqual([false, false])
   expect(saves.map(value => value.credentialFlow)).toEqual(['flow-1', 'flow-3'])
   expect(saves[1].sharedFrom).toBe(connections[0]!.id)
   // Creation grants the agents ticked on the last step, and only those.
