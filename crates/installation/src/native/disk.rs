@@ -265,17 +265,22 @@ fn measure_usage(
     except: Option<&Path>,
     active: Option<&super::capacity::Capacity>,
 ) -> Result<Usage> {
-    fn size(
+    fn size_outside_pool(
         path: &Path,
         physical: bool,
         seen: &mut std::collections::HashSet<(u64, u64)>,
+        dedicated_device: Option<u64>,
     ) -> Result<u64> {
         use std::os::unix::fs::MetadataExt;
         match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() => {
-                super::workspace::measure_unique(path, physical, seen)
+                super::workspace::measure_unique(path, physical, seen, dedicated_device)
             }
-            Ok(metadata) if metadata.is_file() && seen.insert((metadata.dev(), metadata.ino())) => {
+            Ok(metadata)
+                if metadata.is_file()
+                    && Some(metadata.dev()) != dedicated_device
+                    && seen.insert((metadata.dev(), metadata.ino())) =>
+            {
                 Ok(if physical {
                     metadata.blocks().saturating_mul(512)
                 } else {
@@ -297,32 +302,47 @@ fn measure_usage(
             .entry(state.to_owned())
             .or_default() += 1;
     }
+    let pool = work_filesystem(state)?;
+    let pool_device = std::fs::metadata(&pool)?.dev();
+    let dedicated_device = (pool_device != std::fs::metadata(state)?.dev()).then_some(pool_device);
+    let size = |path: &Path, physical, seen: &mut _| {
+        size_outside_pool(path, physical, seen, dedicated_device)
+    };
     let mut seen = std::collections::HashSet::new();
     let mut used = 0u64;
     let mut dedicated_pool = None;
     let mut commitments = AllowanceCommitments::default();
-    let pool_device = active
-        .map(|_| -> Result<_> { Ok(std::fs::metadata(work_filesystem(state)?)?.dev()) })
-        .transpose()?;
     if include_reservations {
         for (path, reservation) in preparations(state)? {
+            let mut unspent_pool_staging = None;
             let materialized = match &reservation.staging {
                 Some(staging) => {
                     staging.validate_location(&data.join("runs"))?;
-                    size(&staging.path, false, &mut seen)?
+                    unspent_pool_staging = reservation
+                        .physical
+                        .as_ref()
+                        .filter(|claim| Some(claim.device) == dedicated_device)
+                        .map(|claim| claim.remaining);
+                    if unspent_pool_staging.is_some() {
+                        // On this device the later statvfs includes written
+                        // blocks, including non-pathname allocations.
+                        0
+                    } else {
+                        size(&staging.path, false, &mut seen)?
+                    }
                 }
                 None => 0,
             };
-            // Charge the same observed inode bytes exactly once. The normal
-            // inventory shares `seen` with this sample and therefore skips
-            // bytes already covered by an in-flight transfer's commitment.
+            // Sample commitments before allocated bytes, with the same inode
+            // visited at most once by the off-pool inventory.
             let outstanding = if except == Some(path.as_path()) {
                 0
             } else {
-                reservation.bytes.saturating_sub(materialized)
+                unspent_pool_staging
+                    .unwrap_or_else(|| reservation.bytes.saturating_sub(materialized))
             };
-            if let Some(device) = pool_device {
-                commitments.record(&path, &reservation, outstanding, device);
+            if active.is_some() {
+                commitments.record(&path, &reservation, outstanding, pool_device);
             }
             used = used
                 .saturating_add(materialized)
@@ -333,7 +353,7 @@ fn measure_usage(
     for entry in std::fs::read_dir(state)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == "native-data" && entry.metadata()?.dev() != std::fs::metadata(state)?.dev() {
+        if name == "native-data" && dedicated_device.is_some() {
             // The dedicated data filesystem accounts directories, deleted-open
             // inodes and all project payloads without rescanning every file.
             let filesystem = super::workspace::filesystem(&entry.path())?;

@@ -41,6 +41,7 @@ const RETIREMENTS: &str = "environment-retirements";
 const RETRY_MS: i64 = 60_000;
 const PRESSURE_RECLAIMS: &str = "native-capacity-reclaims";
 const DISK_RELEASES: &str = "native-capacity-disk-releases";
+const PURGE_RELEASES: &str = "native-capacity-purge-releases";
 
 pub(crate) enum ReclaimState {
     Available,
@@ -74,7 +75,12 @@ fn pressure_reclaim_key(node: &str) -> String {
 /// the requester's placement barrier without recording any reclaimed bytes.
 pub(crate) fn abandon_revoked_reclaim(db: &Db<'_>, node: &str) -> Result<()> {
     db.remove(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))?;
-    db.remove(DISK_RELEASES, &disk_release_key(node))
+    db.remove(DISK_RELEASES, &disk_release_key(node))?;
+    db.0.execute(
+        "DELETE FROM records WHERE kind=?1 AND json_extract(data, '$.nodeId')=?2",
+        [PURGE_RELEASES, node],
+    )?;
+    Ok(())
 }
 
 /// A request must give its existing retirement time to settle before
@@ -111,6 +117,40 @@ fn disk_release_key(node: &str) -> String {
     format!("{DISK_RELEASES}:{node}")
 }
 
+fn purge_release_key(run: &str, node: &str) -> String {
+    format!("{run}:{node}")
+}
+
+/// Publish the purge fence before the controller can erase any files.
+pub(crate) fn begin_purge_release(db: &Db<'_>, run: &str, node: &str) -> Result<bool> {
+    if !db
+        .node_boundary(node)?
+        .as_ref()
+        .is_some_and(crate::native::policy::node_native)
+    {
+        return Ok(false);
+    }
+    db.put(
+        PURGE_RELEASES,
+        &json!({
+            "id": purge_release_key(run, node),
+            "nodeId": node,
+            "fallbackAfter": now().saturating_add(RETRY_MS),
+        }),
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn finish_purge_release(
+    db: &Db<'_>,
+    run: &str,
+    node: &str,
+    stamp: Option<&PoolStamp>,
+) -> Result<()> {
+    confirm_pressure_release(db, run, node, stamp)?;
+    db.remove(PURGE_RELEASES, &purge_release_key(run, node))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScheduledRetirement {
     Clear,
@@ -138,10 +178,21 @@ pub(crate) fn scheduled_retirement(
              WHERE records.kind=?1 AND n.value=?2",
         )?
         .query_row(rusqlite::params![RETIREMENTS, node], |row| row.get(0))?;
-    Ok(match next_retry {
-        None => ScheduledRetirement::Clear,
-        Some(at) if at > now() => ScheduledRetirement::Deferred,
-        Some(_) => ScheduledRetirement::Pending,
+    let fallback_after: Option<i64> =
+        db.0.prepare_cached(
+            "SELECT MAX(json_extract(data, '$.fallbackAfter')) FROM records
+         WHERE kind=?1 AND json_extract(data, '$.nodeId')=?2",
+        )?
+        .query_row([PURGE_RELEASES, node], |row| row.get(0))?;
+    let at = now();
+    Ok(match (next_retry, fallback_after) {
+        (None, None) => ScheduledRetirement::Clear,
+        (retry, purge)
+            if retry.is_some_and(|when| when <= at) || purge.is_some_and(|when| when > at) =>
+        {
+            ScheduledRetirement::Pending
+        }
+        _ => ScheduledRetirement::Deferred,
     })
 }
 
@@ -1407,6 +1458,20 @@ mod tests {
                 assert_eq!(status("node", 13)?, ScheduledRetirement::Clear);
                 observe_pressure_release(db, "node", Some(&stamp(13)), at)?;
                 assert!(db.get(DISK_RELEASES, &disk_release_key("node"))?.is_none());
+
+                let mut purge = json!({
+                    "id": purge_release_key("purged-run", "node"),
+                    "nodeId": "node", "fallbackAfter": at + RETRY_MS,
+                });
+                db.put(PURGE_RELEASES, &purge)?;
+                assert_eq!(status("node", 13)?, ScheduledRetirement::Pending);
+                assert_eq!(status("other", 13)?, ScheduledRetirement::Clear);
+                purge["fallbackAfter"] = at.into();
+                db.put(PURGE_RELEASES, &purge)?;
+                assert_eq!(status("node", 13)?, ScheduledRetirement::Deferred);
+                finish_purge_release(db, "purged-run", "node", Some(&stamp(14)))?;
+                assert_eq!(status("node", 14)?, ScheduledRetirement::Pending);
+                assert_eq!(status("node", 15)?, ScheduledRetirement::Clear);
                 Ok(())
             })
             .await

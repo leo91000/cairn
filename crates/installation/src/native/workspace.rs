@@ -259,33 +259,34 @@ pub(crate) fn measure(root: &Path, physical: bool) -> Result<u64> {
     } else {
         Measurement::Logical
     };
-    measure_with_seen(root, basis, None)
+    measure_with_seen(root, basis, None, None)
 }
 
 pub(crate) fn measure_unique(
     root: &Path,
     physical: bool,
     seen: &mut std::collections::HashSet<(u64, u64)>,
+    excluded_device: Option<u64>,
 ) -> Result<u64> {
     let basis = if physical {
         Measurement::Allocated
     } else {
         Measurement::Logical
     };
-    measure_with_seen(root, basis, Some(seen))
+    measure_with_seen(root, basis, Some(seen), excluded_device)
 }
 
 /// Future-space credit uses pinned ancestry, unique inodes and allocated bytes
 /// capped by logical tmp usage. Unknown paths never create a reservation credit.
 pub(super) fn credit_bytes(root: &Path) -> Result<u64> {
     let mut seen = std::collections::HashSet::new();
-    measure_with_seen(root, Measurement::ExclusiveCredit, Some(&mut seen))
+    measure_with_seen(root, Measurement::ExclusiveCredit, Some(&mut seen), None)
 }
 
 /// Conservative physical bytes exclusively held by this workload on its pool.
 pub(super) fn reclaimable_bytes(root: &Path) -> Result<u64> {
     let mut seen = std::collections::HashSet::new();
-    measure_with_seen(root, Measurement::Reclaimable, Some(&mut seen))
+    measure_with_seen(root, Measurement::Reclaimable, Some(&mut seen), None)
 }
 
 fn exclusive_extents(file: &std::fs::File) -> Result<u64> {
@@ -359,6 +360,7 @@ fn measure_with_seen(
     root: &Path,
     basis: Measurement,
     mut seen: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    excluded_device: Option<u64>,
 ) -> Result<u64> {
     use std::{
         ffi::CString,
@@ -440,7 +442,7 @@ fn measure_with_seen(
             }
             let entries = std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
             stack.push((file, entries));
-        } else if metadata.is_file() {
+        } else if metadata.is_file() && Some(metadata.dev()) != excluded_device {
             if seen
                 .as_mut()
                 .is_some_and(|seen| !seen.insert((metadata.dev(), metadata.ino())))

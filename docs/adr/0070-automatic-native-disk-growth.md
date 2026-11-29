@@ -106,8 +106,9 @@ victim. The manager waits for the node's deletion receipt and a later capacity
 measurement before continuing. It rechecks the current seed and measured peak
 before claiming another victim or placing the waiting work. An outstanding
 retirement still prevents another expiry when its node disconnects.
-A routine disk retirement already in progress also defers early expiry
-until the controller acknowledges the deletion and reports fresh capacity.
+A routine disk retirement or an explicit purge already in progress also
+defers early expiry until the controller acknowledges deletion and reports
+fresh capacity. A ready fallback can proceed after the reclaim wait expires.
 A permanent revocation clears the placement barrier, with no credit for
 unconfirmed disk erasure.
 [ADR-0083](0083-local-conversation-disks-without-s3.md) defines the expiration

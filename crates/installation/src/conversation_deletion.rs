@@ -152,6 +152,15 @@ async fn disk_on(
         None if action == "delete" => json!({ "permanentlyDeleted": true }),
         None => json!({}),
     };
+    let purge = retirement.is_none() && action == "delete";
+    let tracked_purge = if purge {
+        let (run, node) = (run.to_owned(), node.to_owned());
+        s.store
+            .write(move |db| crate::environment_expiration::begin_purge_release(db, &run, &node))
+            .await?
+    } else {
+        false
+    };
     let response = s
         .http
         .post(format!("{base}/disks/{run}/{action}"))
@@ -174,20 +183,33 @@ async fn disk_on(
             "The node did not acknowledge durable disk retirement. Upgrade the node before reusing this conversation's disk.",
         ));
     }
-    let deleted = action == "delete";
-    if deleted {
+    if tracked_purge && value["deleted"] != true {
+        return Err(Error::unavailable(
+            "The node did not acknowledge the deleted disk.",
+        ));
+    }
+    if action == "delete" {
         forget_deleted_disk(s, run, node).await?;
         if value["deleted"] == true {
             let stamp = serde_json::from_value(value["poolStamp"].clone()).ok();
             let (run, node) = (run.to_owned(), node.to_owned());
             s.store
-                .write(move |db| {
-                    crate::environment_expiration::confirm_pressure_release(
-                        db,
-                        &run,
-                        &node,
-                        stamp.as_ref(),
-                    )
+                .transaction(move |db| {
+                    if purge {
+                        crate::environment_expiration::finish_purge_release(
+                            db,
+                            &run,
+                            &node,
+                            stamp.as_ref(),
+                        )
+                    } else {
+                        crate::environment_expiration::confirm_pressure_release(
+                            db,
+                            &run,
+                            &node,
+                            stamp.as_ref(),
+                        )
+                    }
                 })
                 .await?;
         }

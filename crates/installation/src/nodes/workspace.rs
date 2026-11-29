@@ -30,6 +30,17 @@ const SEED_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const SEED_ALLOCATION: &str = "x-cairn-seed-allocation";
 const SEED_OUTGREW_RESERVATION: &str = "Native seed outgrew its staging reservation.";
 
+fn charge_seed_allocation(remaining: &mut u64, allocation: u64, reserved: bool) -> Result<()> {
+    *remaining = remaining.checked_sub(allocation).ok_or_else(|| {
+        if reserved {
+            Error::new(507, SEED_OUTGREW_RESERVATION)
+        } else {
+            crate::native::ingress::capacity_refusal()
+        }
+    })?;
+    Ok(())
+}
+
 const ARCHIVES_REQUIRED: &str =
     "Project archives are unavailable and the full native seed exceeds the transfer limit.";
 
@@ -976,9 +987,7 @@ pub(super) async fn seed_with_stop(
     timing.next("receive");
     let mut admit = |bytes| {
         if let Some(remaining) = &mut remaining {
-            *remaining = remaining
-                .checked_sub(bytes)
-                .ok_or_else(|| Error::new(507, SEED_OUTGREW_RESERVATION))?;
+            charge_seed_allocation(remaining, bytes, reserved)?;
         }
         admission
             .as_mut()
@@ -1108,6 +1117,9 @@ pub(super) async fn seed_with_stop(
             let home = temp.path().join("home");
             if skill_hit {
                 if let Err(error) = skill_cache::install(&cache, &key, &home, &mut admit).await {
+                    if error.message == SEED_OUTGREW_RESERVATION {
+                        return Err(crate::native::ingress::capacity_refusal());
+                    }
                     if error.status == 507 {
                         return Err(error);
                     }
@@ -1608,6 +1620,44 @@ mod native_inbox_tests {
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn serialized_seed_allocation_exhaustion_retains_the_capacity_proof() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::File::create(source.path().join("first")).unwrap();
+        std::fs::File::create(source.path().join("second")).unwrap();
+        let mut encoded = Vec::new();
+        super::super::files::send(source.path(), &mut encoded)
+            .await
+            .unwrap();
+
+        for reserved in [false, true] {
+            let target = tempfile::tempdir().unwrap();
+            let budget = 2 * super::super::files::ENTRY_ALLOCATION;
+            let mut remaining = budget;
+            let mut reader = BufReader::new(encoded.as_slice());
+            let error = super::super::files::receive_admitted(
+                &mut reader,
+                target.path(),
+                budget,
+                budget,
+                |_| std::future::ready(Ok(0)),
+                super::super::files::Durability::StagedTree,
+                &mut |bytes| charge_seed_allocation(&mut remaining, bytes, reserved),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, 507);
+            if reserved {
+                assert_eq!(error.message, SEED_OUTGREW_RESERVATION);
+            } else {
+                assert_eq!(
+                    error.code.as_deref(),
+                    Some(crate::native::ingress::CAPACITY_REFUSAL)
+                );
+            }
+        }
+    }
 
     #[test]
     fn archive_only_seed_checks_the_partial_stream_entry_limit() {

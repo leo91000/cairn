@@ -1065,6 +1065,45 @@ mod tests {
             std::env::var_os("CAIRN_NATIVE_QUOTA_TEST_STATE").expect("dedicated fixture state"),
         );
         require(&state).unwrap();
+        {
+            use super::super::disk;
+            let pool = super::super::workspace::data_root(&state);
+            let separate = tempfile::tempdir_in(&state).unwrap();
+            let control = tempfile::tempdir_in(&pool).unwrap();
+            let runs = control.path().join("runs");
+            std::fs::create_dir(&runs).unwrap();
+            let stage = tempfile::Builder::new()
+                .prefix(disk::SEED_TEMP_PREFIX)
+                .tempdir_in(&runs)
+                .unwrap();
+            let mut output = std::fs::File::create(stage.path().join("materialized")).unwrap();
+            output.write_all(&vec![17u8; disk::MIB as usize]).unwrap();
+            output.sync_all().unwrap();
+            let on_pool = disk::actual_usage_parts(control.path(), &state).unwrap();
+            let separate = disk::actual_usage_parts(separate.path(), &state).unwrap();
+            assert_eq!(on_pool.dedicated_pool, separate.dedicated_pool);
+            assert_eq!(on_pool.total, separate.total);
+
+            let receipt = disk::Preparation::reserve_staging(
+                &state,
+                &crate::config::id(),
+                2 * disk::MIB,
+                control.path(),
+                stage.path(),
+            )
+            .await
+            .unwrap();
+            receipt.progress().unwrap().credit(disk::MIB).unwrap();
+            assert_eq!(
+                disk::usage_sync(control.path(), &state).unwrap(),
+                on_pool.total + disk::MIB,
+            );
+            assert_eq!(
+                disk::usage_except(control.path(), &state, &receipt.progress().unwrap().path)
+                    .unwrap(),
+                on_pool.total,
+            );
+        }
         let mut concurrent = Vec::new();
         for _ in 0..8 {
             let state = state.clone();
