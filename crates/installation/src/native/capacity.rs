@@ -1,6 +1,6 @@
 //! Native observations and manager-issued allowances; workloads cannot grant space.
 use crate::{
-    error::Result,
+    error::{Error, Result},
     nodes::disk_capacity::{
         GrowthRequest, MIB, Observation, RECLAIMABLE_FRESH_MS, ReclaimableFootprint, RetainedQuota,
     },
@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(super) struct Allowance {
@@ -32,6 +33,7 @@ pub(super) struct Capacity {
     max_task_bytes: u64,
     measure_reclaimable: bool,
     reclamation: Arc<Mutex<ReclamationScan>>,
+    reclamation_stop: CancellationToken,
 }
 
 impl Default for Capacity {
@@ -40,6 +42,7 @@ impl Default for Capacity {
             negotiated: false,
             attempts: HashMap::new(),
             reclamation: Arc::default(),
+            reclamation_stop: CancellationToken::new(),
             max_task_bytes: u64::from(cairn_contracts::DEFAULT_TASK_DISK_GIB) * 1024 * MIB,
             measure_reclaimable: false,
         }
@@ -65,7 +68,11 @@ impl ReclamationScan {
     fn sample(
         state: &Arc<Mutex<Self>>,
         targets: Targets,
+        stop: &CancellationToken,
     ) -> (HashMap<String, ReclaimableFootprint>, bool) {
+        if stop.is_cancelled() {
+            return (HashMap::new(), false);
+        }
         let Ok(mut scan) = state.lock() else {
             return (HashMap::new(), false);
         };
@@ -87,37 +94,62 @@ impl ReclamationScan {
                 .collect();
             scan.measuring = true;
             let state = state.clone();
-            tokio::task::spawn_blocking(move || {
-                // Do not hold the controller storage gate across tree traversal.
-                // The next health report attests that each generation is still
-                // retained before publishing its result.
-                for (run, (attempt_id, path, _)) in pending {
-                    let started = Instant::now();
-                    // Publish each result independently. A long scan cannot
-                    // make its earliest measurements appear new when it ends.
-                    if let Ok(bytes) = super::workspace::reclaimable_workload_bytes(&path)
-                        && started.elapsed() < FOOTPRINT_AGE
-                        && let Ok(mut scan) = state.lock()
-                    {
-                        scan.footprints.insert(
-                            run,
-                            MeasuredFootprint {
-                                started,
-                                proof: ReclaimableFootprint { bytes, attempt_id },
-                            },
-                        );
+            let stop = stop.clone();
+            // A stalled filesystem read must not keep the daemon's Tokio runtime
+            // alive after shutdown. This worker owns no write or cleanup handles.
+            let worker = std::thread::Builder::new()
+                .name("native-reclamation".into())
+                .spawn(move || {
+                    for (run, (attempt_id, path, _)) in pending {
+                        if stop.is_cancelled() {
+                            break;
+                        }
+                        let started = Instant::now();
+                        let check = || {
+                            if stop.is_cancelled() || started.elapsed() >= FOOTPRINT_AGE {
+                                return Err(Error::timeout(
+                                    "Native reclamation measurement stopped.",
+                                ));
+                            }
+                            Ok(())
+                        };
+                        // Publish independently, then let the next health report
+                        // attest that the measured generation is still retained.
+                        if let Ok(bytes) =
+                            super::workspace::reclaimable_workload_bytes(&path, check)
+                            && let Ok(mut scan) = state.lock()
+                            && check().is_ok()
+                        {
+                            scan.footprints.insert(
+                                run,
+                                MeasuredFootprint {
+                                    started,
+                                    proof: ReclaimableFootprint { bytes, attempt_id },
+                                },
+                            );
+                        }
                     }
-                }
-                if let Ok(mut scan) = state.lock() {
-                    scan.measuring = false;
-                }
-            });
+                    if let Ok(mut scan) = state.lock() {
+                        scan.measuring = false;
+                    }
+                });
+            if let Err(error) = worker {
+                scan.measuring = false;
+                tracing::warn!(%error, "Could not start native reclamation measurement");
+            }
         }
         (current, scan.measuring)
     }
 }
 
 impl Capacity {
+    pub(super) fn with_reclamation_stop(stop: CancellationToken) -> Self {
+        Self {
+            reclamation_stop: stop,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn promised_bytes(&self) -> u64 {
         self.attempts
             .values()
@@ -286,6 +318,7 @@ impl Capacity {
     ) -> Result<Observation> {
         let (state, attempts) = (state.to_owned(), self.attempts.clone());
         let reclamation = self.reclamation.clone();
+        let reclamation_stop = self.reclamation_stop.clone();
         let max_task_bytes = self.max_task_bytes;
         let measure_reclaimable = self.measure_reclaimable;
         let active_allowances = self.promised_bytes();
@@ -390,7 +423,7 @@ impl Capacity {
                 targets.clear();
             }
             let (mut reclaimable, measuring_reclaimable) =
-                ReclamationScan::sample(&reclamation, targets);
+                ReclamationScan::sample(&reclamation, targets, &reclamation_stop);
             reclaimable.extend(unavailable);
             Ok(Observation {
                 protocol: 1,
@@ -664,14 +697,15 @@ mod tests {
                 ),
             ]),
         }));
-        let (proofs, measuring) = ReclamationScan::sample(&scan, targets);
+        let (proofs, measuring) =
+            ReclamationScan::sample(&scan, targets, &CancellationToken::new());
         assert!(measuring);
         assert!(!proofs.contains_key("older"));
         assert_eq!(proofs["newer"].bytes, 64);
     }
 
-    #[tokio::test]
-    async fn failed_reclamation_scan_is_retried_without_zero_byte_proof() {
+    #[test]
+    fn failed_reclamation_scan_is_retried_without_zero_byte_proof() {
         let root = tempfile::tempdir().unwrap();
         let unreadable = root.path().join("not-a-directory");
         let empty = root.path().join("empty");
@@ -682,18 +716,53 @@ mod tests {
             ("newest".into(), ("other".into(), empty, 1024)),
         ]);
         let scan = Arc::new(Mutex::new(ReclamationScan::default()));
-        assert!(ReclamationScan::sample(&scan, targets.clone()).1);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while scan.lock().unwrap().measuring {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let (proofs, measuring) = ReclamationScan::sample(&scan, targets);
+        assert!(ReclamationScan::sample(&scan, targets.clone(), &CancellationToken::new()).1);
+        // Pressure scanning must work independently of the daemon's Tokio runtime.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while scan.lock().unwrap().measuring {
+            assert!(
+                Instant::now() < deadline,
+                "Reclamation worker did not finish."
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (proofs, measuring) =
+            ReclamationScan::sample(&scan, targets, &CancellationToken::new());
         assert!(measuring);
         assert!(!proofs.contains_key("oldest"));
         assert_eq!(proofs["newest"].bytes, 0);
+    }
+
+    #[test]
+    fn stopped_reclamation_does_not_start_a_worker_or_publish_cached_space() {
+        let root = tempfile::tempdir().unwrap();
+        let targets = HashMap::from([
+            ("run".into(), ("attempt".into(), root.path().into(), 64)),
+            (
+                "unmeasured".into(),
+                ("other".into(), root.path().into(), 64),
+            ),
+        ]);
+        let state = Arc::new(Mutex::new(ReclamationScan {
+            measuring: false,
+            footprints: HashMap::from([(
+                "run".into(),
+                MeasuredFootprint {
+                    started: Instant::now(),
+                    proof: ReclaimableFootprint {
+                        bytes: 64,
+                        attempt_id: "attempt".into(),
+                    },
+                },
+            )]),
+        }));
+        let stop = CancellationToken::new();
+        stop.cancel();
+
+        let (proofs, measuring) = ReclamationScan::sample(&state, targets, &stop);
+        assert!(proofs.is_empty());
+        assert!(!measuring);
+        assert!(!state.lock().unwrap().measuring);
     }
 
     #[test]

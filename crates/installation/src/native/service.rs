@@ -2191,7 +2191,9 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         mode["error"] = error.message.into();
         atomic_write(&state.join(mode::FILE), &serde_json::to_vec(&mode)?).await?;
     }
-    let capacity = Arc::default();
+    let capacity = Arc::new(Mutex::new(
+        super::capacity::Capacity::with_reclamation_stop(stop.clone()),
+    ));
     let controller = Controller {
         bootstrap: bootstrap::Registry::new(
             crate::nodes::component_runtime(),

@@ -269,7 +269,7 @@ pub(crate) fn measure(root: &Path, physical: bool) -> Result<u64> {
     } else {
         Measurement::Logical
     };
-    measure_with_seen(root, basis, None, None)
+    measure_with_seen(root, basis, None, None, &|| Ok(()))
 }
 
 pub(crate) fn measure_unique(
@@ -283,31 +283,47 @@ pub(crate) fn measure_unique(
     } else {
         Measurement::Logical
     };
-    measure_with_seen(root, basis, Some(seen), excluded_device)
+    measure_with_seen(root, basis, Some(seen), excluded_device, &|| Ok(()))
 }
 
 /// Future-space credit uses pinned ancestry, unique inodes and allocated bytes
 /// capped by logical tmp usage. Unknown paths never create a reservation credit.
 pub(super) fn credit_bytes(root: &Path) -> Result<u64> {
     let mut seen = std::collections::HashSet::new();
-    measure_with_seen(root, Measurement::ExclusiveCredit, Some(&mut seen), None)
+    measure_with_seen(
+        root,
+        Measurement::ExclusiveCredit,
+        Some(&mut seen),
+        None,
+        &|| Ok(()),
+    )
 }
 
 /// Conservative physical bytes exclusively held by this workload on its pool.
 pub(super) fn reclaimable_bytes(root: &Path) -> Result<u64> {
+    reclaimable_bytes_checked(root, &|| Ok(()))
+}
+
+fn reclaimable_bytes_checked(root: &Path, check: &impl Fn() -> Result<()>) -> Result<u64> {
     let mut seen = std::collections::HashSet::new();
-    measure_with_seen(root, Measurement::Reclaimable, Some(&mut seen), None)
+    measure_with_seen(root, Measurement::Reclaimable, Some(&mut seen), None, check)
 }
 
 /// Reclamation must be possible under the same mount fence used by erasure.
-pub(super) fn reclaimable_workload_bytes(root: &Path) -> Result<u64> {
+pub(super) fn reclaimable_workload_bytes(
+    root: &Path,
+    check: impl Fn() -> Result<()>,
+) -> Result<u64> {
+    check()?;
     require_no_mounts(root)?;
-    let bytes = reclaimable_bytes(root)?;
+    let bytes = reclaimable_bytes_checked(root, &check)?;
+    check()?;
     require_no_mounts(root)?;
+    check()?;
     Ok(bytes)
 }
 
-fn exclusive_extents(file: &std::fs::File) -> Result<u64> {
+fn exclusive_extents(file: &std::fs::File, check: &impl Fn() -> Result<()>) -> Result<u64> {
     use std::os::fd::AsRawFd;
 
     const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
@@ -340,6 +356,7 @@ fn exclusive_extents(file: &std::fs::File) -> Result<u64> {
     let mut start = 0;
     let mut total = 0u64;
     loop {
+        check()?;
         let mut map = Map {
             start,
             length: u64::MAX - start,
@@ -379,6 +396,7 @@ fn measure_with_seen(
     basis: Measurement,
     mut seen: Option<&mut std::collections::HashSet<(u64, u64)>>,
     excluded_device: Option<u64>,
+    check: &impl Fn() -> Result<()>,
 ) -> Result<u64> {
     use std::{
         ffi::CString,
@@ -390,6 +408,7 @@ fn measure_with_seen(
             },
         },
     };
+    check()?;
     let directory = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -410,6 +429,7 @@ fn measure_with_seen(
     let mut stack = vec![(directory, entries)];
     let mut total = 0u64;
     while let Some((directory, entries)) = stack.last_mut() {
+        check()?;
         let Some(entry) = entries.next() else {
             stack.pop();
             continue;
@@ -475,7 +495,7 @@ fn measure_with_seen(
                     metadata.len().min(allocated)
                 }
                 Measurement::Reclaimable if metadata.nlink() == 1 && allocated > 0 => {
-                    exclusive_extents(&file)?.min(allocated)
+                    exclusive_extents(&file, check)?.min(allocated)
                 }
                 Measurement::ExclusiveCredit | Measurement::Reclaimable => 0,
             };
@@ -524,6 +544,24 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_reclamation_traversal_does_not_return_partial_credit() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..8 {
+            std::fs::create_dir(root.path().join(index.to_string())).unwrap();
+        }
+        let checks = std::cell::Cell::new(0);
+        let measured = reclaimable_workload_bytes(root.path(), || {
+            checks.set(checks.get() + 1);
+            if checks.get() >= 6 {
+                return Err(Error::timeout("Fixture cancelled the scan."));
+            }
+            Ok(())
+        });
+        assert_eq!(measured.unwrap_err().status, 408);
+        assert_eq!(checks.get(), 6);
+    }
+
+    #[test]
     fn cleanup_refuses_submounts_without_confusing_sibling_paths() {
         let line = |path: &str| format!("1 0 8:1 / {path} rw - ext4 /dev/test rw\n");
         let root = Path::new("/native/our work");
@@ -533,7 +571,7 @@ mod tests {
         assert!(!has_mount("/native/our\\040work-other/data"));
         assert!(!has_mount("/native"));
         assert!(
-            reclaimable_workload_bytes(Path::new("/proc"))
+            reclaimable_workload_bytes(Path::new("/proc"), || Ok(()))
                 .unwrap_err()
                 .is_conflict()
         );
