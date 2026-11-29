@@ -15,6 +15,7 @@ use super::{
 use crate::{
     config::now,
     error::{Error, Result},
+    nodes::LeaseGrant,
     run_status::RunStatus,
     store::Db,
     validation::text,
@@ -336,18 +337,59 @@ impl Observation {
     }
 }
 
-/// Holding an environment is explicit and bounded; an ordinary completed run
-/// must never renew a lease merely because its old checkpoint still exists.
-pub(crate) fn authorized(
+/// A paused lease needs either a live hold or a bounded close observation.
+pub(crate) fn execution_lease(
     db: &Db<'_>,
     run: &serde_json::Value,
     attempt: &str,
-) -> crate::error::Result<bool> {
+    requested_ms: u64,
+    current_time: i64,
+) -> Result<LeaseGrant> {
+    if !run["cancelRequestedAt"].is_null() {
+        return Ok(LeaseGrant::default());
+    }
+    if run["status"] == RunStatus::Running {
+        return Ok(LeaseGrant {
+            remaining_ms: requested_ms,
+            ..Default::default()
+        });
+    }
     let id = text(run, "id");
     let Some(saved) = RunCheckpoint::load_in(db, id)? else {
-        return Ok(false);
+        return Ok(LeaseGrant::default());
     };
-    Ok(owned_hold(db, run, &saved, attempt).is_some_and(|held| held.expires_at > now()))
+    if run["status"] == RunStatus::Queued
+        && run["recoveryPending"] == true
+        && saved.runner_id() == Some(attempt)
+        && (saved.codex_close_lease_until.is_some() || saved.needs_codex_close_recovery())
+    {
+        let Some(until) = saved
+            .codex_close_lease_until
+            .filter(|_| saved.needs_codex_close_recovery())
+        else {
+            return Ok(LeaseGrant::default());
+        };
+        if crate::conversation_lifecycle::require_active_run(db, id).is_err() {
+            return Ok(LeaseGrant::default());
+        }
+        let until = saved
+            .recovery_deadline_at(current_time)
+            .map_or(until, |deadline| until.min(deadline));
+        return Ok(LeaseGrant {
+            remaining_ms: requested_ms.min(until.saturating_sub(current_time).max(0) as u64),
+            preserve_existing: true,
+        });
+    }
+    Ok(LeaseGrant {
+        remaining_ms: if owned_hold(db, run, &saved, attempt)
+            .is_some_and(|held| held.expires_at > current_time)
+        {
+            requested_ms
+        } else {
+            0
+        },
+        ..Default::default()
+    })
 }
 
 fn owned_hold<'a>(
@@ -648,8 +690,10 @@ pub(crate) async fn turn_receipt(
     s: &crate::service::Service,
     run_id: &str,
     turn: &str,
+    nonblocking: bool,
 ) -> crate::error::Result<crate::background_jobs::controller::TurnReceipt> {
     use crate::error::Error;
+    use reqwest::StatusCode;
     let saved = RunCheckpoint::load(&s.store, run_id)
         .await?
         .ok_or_else(|| Error::conflict("No environment checkpoint."))?;
@@ -660,19 +704,42 @@ pub(crate) async fn turn_receipt(
         s,
         saved.node_id.as_ref().and_then(|value| value.as_deref()),
     );
+    let mut url = format!("{url}/runs/{attempt}/turn/{turn}");
+    if nonblocking {
+        url.push('?');
+        url.push_str(crate::runner::CODEX_RECEIPT_QUERY);
+    }
     let response = s
         .http
-        .get(format!("{url}/runs/{attempt}/turn/{turn}"))
+        .get(url)
         .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
-        .map_err(|_| Error::unavailable("Provider completion could not be verified."))?;
+        .map_err(|_| observation_unavailable("Provider completion could not be verified."))?;
+    if matches!(
+        response.status(),
+        StatusCode::ACCEPTED
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+            | StatusCode::REQUEST_TIMEOUT
+    ) {
+        return Err(observation_unavailable(
+            "Provider completion was not confirmed.",
+        ));
+    }
     if !response.status().is_success() {
         return Err(Error::unavailable("Provider completion was not confirmed."));
     }
     let receipt: crate::background_jobs::controller::TurnReceipt =
-        response.json().await.map_err(Error::internal)?;
+        response.json().await.map_err(|error| {
+            if error.is_timeout() || error.is_body() {
+                observation_unavailable("Provider completion response was interrupted.")
+            } else {
+                Error::internal(error)
+            }
+        })?;
     if receipt.attempt_id != attempt
         || receipt.turn_id != turn
         || receipt.generation.is_empty()

@@ -890,13 +890,7 @@ impl Execution<'_> {
                     let message = error.message.clone();
                     self.checkpoint
                         .update_and_publish(
-                            |saved| {
-                                saved.completed = Some(false);
-                                saved.provider_failed = Some(true);
-                                saved.terminal_code = Some(None);
-                                saved.last_error = Some(Some(error.message.clone()));
-                                saved.retry_cause = Some(cause);
-                            },
+                            |saved| saved.record_manager_startup_failure(&error, cause),
                             move |db| {
                                 db.event(&id, &EventKind::TurnFailed, &message, Some(&failure))
                             },
@@ -1047,7 +1041,7 @@ impl Execution<'_> {
                 Box::pin(self.supervise(workspace, launch, log_total, paid_retry)).await?;
             let receipt =
                 if workspace.env.contains_key("CAIRN_PROVIDER_TURN") && exit.code == Some(0) {
-                    let receipt = super::held::turn_receipt(s, &self.id, &self.turn).await?;
+                    let receipt = super::held::turn_receipt(s, &self.id, &self.turn, false).await?;
                     if receipt.code != 0 {
                         return Err(Error::unavailable(
                             "Provider turn failed despite successful client exit.",
@@ -1095,8 +1089,7 @@ impl Execution<'_> {
                     // controller result. Nonzero process statuses are ambiguous: local
                     // errors, panics, signals and worker stops share the same channel.
                     // Only a read of this attempt can establish their provenance.
-                    c.terminal_code =
-                        (exit.code == Some(0) && receipt.is_none()).then_some(Some(0));
+                    c.record_relay_exit(exit.code, receipt.is_some());
                     if let Some(receipt) = &receipt {
                         c.held_environment = Some(super::checkpoint::HeldEnvironment {
                             attempt: receipt.attempt_id.clone(),

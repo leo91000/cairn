@@ -2459,7 +2459,8 @@ pub async fn renew_local(s: &Service, run_id: &str) -> Result<()> {
     let lease_ms = super::settings::lease_ms(s).await?;
     let owned = attempt.to_owned();
     let run_id = run_id.to_owned();
-    s.store
+    let grant = s
+        .store
         .transaction(move |db| {
             let run = db
                 .run(&run_id)?
@@ -2470,27 +2471,35 @@ pub async fn renew_local(s: &Service, run_id: &str) -> Result<()> {
             let mut record = db
                 .attempt(&owned)?
                 .ok_or_else(|| Error::conflict("Attempt removed."))?;
-            if (run["status"] != RunStatus::Running
-                && !crate::worker::held::authorized(db, &run, &owned)?)
-                || !run["cancelRequestedAt"].is_null()
-                || record.released
+            if record.released
+                || record.node_id != LOCAL_NODE_ID
+                || super::db_checkpoint(db, &run_id)?["runnerId"] != owned
                 || !super::agent_allows(&agent, LOCAL_NODE_ID)
             {
                 return Err(Error::conflict("Execution no longer authorized."));
             }
+            let grant = crate::worker::held::execution_lease(db, &run, &owned, lease_ms, now())?;
+            if grant.remaining_ms == 0 {
+                return Err(Error::conflict("Execution no longer authorized."));
+            }
             record.lease_required = true;
-            record.lease_duration_ms = Some(record.lease_duration_ms.unwrap_or(0).max(lease_ms));
+            record.lease_duration_ms = Some(
+                record
+                    .lease_duration_ms
+                    .unwrap_or(0)
+                    .max(grant.remaining_ms),
+            );
             db.save_attempt(&record)?;
-            Ok(())
+            Ok(grant)
         })
         .await?;
     // Record an upper bound even if the acknowledgement is lost.
-    super::record_lease(s, attempt, lease_ms + 3000).await;
+    super::record_lease(s, attempt, grant.remaining_ms + 3000).await?;
     let response = s
         .http
         .post(format!("{}/runs/{attempt}/lease", s.config.runner_url))
         .bearer_auth(super::runner_secret(s).await?)
-        .json(&json!({ "remainingMs": lease_ms }))
+        .json(&grant)
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await

@@ -19,6 +19,10 @@ use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_CONTROLLER_RECOVERIES: u64 = 3;
+const RECEIPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const CODEX_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
+// Job drain, guest sync, VMM shutdown and host image sync all precede the exit.
+pub(super) const CODEX_CLOSE_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_STOP_WAIT_REASON: &str = "Waiting for the previous VM to stop.";
 const CONTROLLER_CAPACITY_RETRY_MS: i64 = 30_000;
 
@@ -74,7 +78,23 @@ pub(super) async fn execute(
     if s.shutdown.is_cancelled() {
         // An otherwise finished relay may have lost the race to shutdown
         // after emitting the provider failure but before reconciliation.
-        let _ = confirm_antigravity_refusal(s, &checkpoint, &cancel).await;
+        let _ = confirm_provider_failure(s, &checkpoint, &cancel).await;
+        let state = s.store.run_state(&checkpoint.id).await?;
+        if state.status == RunStatus::Queued
+            && state.recovery_pending
+            && state.cancel_requested_at.is_none()
+            && !cancel.is_cancelled()
+            && !checkpoint.expired()
+            && checkpoint
+                .read(RunCheckpoint::needs_codex_close_recovery)
+                .await
+        {
+            // Restart recovery owns the bounded graceful close. Forcing DELETE
+            // here could interrupt a healthy guest or host filesystem sync.
+            stop_heartbeat.cancel();
+            let _ = heartbeat.await;
+            return checkpoint.persist().await;
+        }
     }
     let fenced = fence(s, &checkpoint).await?;
     stop_heartbeat.cancel();
@@ -186,12 +206,9 @@ pub(super) async fn reconcile(
     if saved.confirmed_provider_failure().is_some() {
         return Ok(());
     }
-    if tokio::select! {
-        () = s.shutdown.cancelled() => return Ok(()),
-        confirmed = confirm_antigravity_refusal(s, checkpoint, cancel) => confirmed?,
-    } {
-        // A provider receipt confirms the end of the turn, independently of
-        // physical retirement. Admission still fences that environment.
+    confirm_provider_failure(s, checkpoint, cancel).await?;
+    let saved = checkpoint.snapshot().await;
+    if saved.terminal_code.is_some() || saved.confirmed_provider_failure().is_some() {
         return Ok(());
     }
     let Some(attempt) = saved.runner_id() else {
@@ -259,39 +276,160 @@ pub(super) async fn reconcile(
     .await
 }
 
-pub(super) async fn confirm_antigravity_refusal(
+pub(super) async fn confirm_provider_failure(
     s: &Service,
     checkpoint: &Checkpoint,
     cancel: &CancellationToken,
-) -> Result<bool> {
+) -> Result<()> {
     let saved = checkpoint.snapshot().await;
-    let remaining_ms = checkpoint.deadline().map_or(5000, |deadline| {
-        deadline.saturating_sub(now()).clamp(0, 5000)
-    });
     let receipt = tokio::select! {
-        () = cancel.cancelled() => return Ok(false),
-        receipt = read_antigravity_refusal(s, &checkpoint.id, &saved, Duration::from_millis(remaining_ms as u64)) => receipt,
+        () = cancel.cancelled() => return Ok(()),
+        () = s.shutdown.cancelled(), if saved.needs_codex_close_recovery() => return Ok(()),
+        receipt = read_provider_failure_receipt(s, &checkpoint.id, &saved, checkpoint.deadline()) => receipt,
     };
-    let Some(receipt) = receipt else {
-        return Ok(false);
+    if let Some(receipt) = receipt {
+        checkpoint
+            .decide(move |current, _| {
+                current.record_provider_retry_receipt(&receipt);
+                Ok(())
+            })
+            .await?;
+    }
+    let saved = checkpoint.snapshot().await;
+    let observation = tokio::select! {
+        () = cancel.cancelled() => return Ok(()),
+        result = observe_codex_failure_close(
+            s, &checkpoint.id, &saved, checkpoint.deadline()
+        ) => result,
     };
+    let Some((attempt, result)) = observation else {
+        return Ok(());
+    };
+    let run_id = checkpoint.id.clone();
     checkpoint
-        .decide(move |current, _| Ok(current.record_antigravity_retry_receipt(&receipt)))
+        .decide(move |current, db| {
+            if current.codex_failure_close_attempt() == Some(attempt.as_str()) {
+                current.record_controller_observation(db, &run_id, &attempt, Some(result))?;
+            }
+            Ok(())
+        })
         .await
 }
 
-pub(super) async fn read_antigravity_refusal(
+pub(super) async fn read_provider_failure_receipt(
+    s: &Service,
+    run_id: &str,
+    saved: &RunCheckpoint,
+    deadline: Option<i64>,
+) -> Option<crate::background_jobs::controller::TurnReceipt> {
+    let turn = saved.provider_receipt_to_observe()?;
+    let nonblocking = saved.needs_codex_close_recovery();
+    let limit = if nonblocking {
+        CODEX_RECEIPT_TIMEOUT
+    } else {
+        RECEIPT_REQUEST_TIMEOUT
+    };
+    let budget = observation_budget(limit, deadline);
+    tokio::time::timeout(budget, async {
+        loop {
+            let request = super::held::turn_receipt(s, run_id, turn, nonblocking);
+            match tokio::time::timeout(RECEIPT_REQUEST_TIMEOUT, request).await {
+                Ok(Ok(receipt)) => return (receipt.code == 1).then_some(receipt),
+                Ok(Err(error)) if !super::held::observation_ended(&error) => return None,
+                _ => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    })
+    .await
+    .ok()?
+}
+
+fn observation_budget(limit: Duration, deadline: Option<i64>) -> Duration {
+    deadline.map_or(limit, |deadline| {
+        Duration::from_millis(deadline.saturating_sub(now()).max(0) as u64).min(limit)
+    })
+}
+
+/// Provider failure leaves the managed helper alive. Its normal Close request
+/// drains background work and publishes the environment's actual exit.
+pub(super) async fn observe_codex_failure_close(
+    s: &Service,
+    run_id: &str,
+    saved: &RunCheckpoint,
+    deadline: Option<i64>,
+) -> Option<(String, crate::runner::ControllerResult)> {
+    let close_deadline = [deadline, saved.codex_close_lease_until]
+        .into_iter()
+        .flatten()
+        .min();
+    let close_budget = observation_budget(CODEX_CLOSE_TIMEOUT, close_deadline);
+    let result = observe_codex_exit(s, run_id, saved, close_budget, true).await;
+    if result.is_some()
+        || saved
+            .codex_close_lease_until
+            .is_none_or(|until| now() < until)
+    {
+        return result;
+    }
+
+    // The runner can persist a healthy exit while the manager is offline.
+    // Once the lease expires, only read the result of that same attempt.
+    let read_budget = observation_budget(RECEIPT_REQUEST_TIMEOUT, deadline);
+    observe_codex_exit(s, run_id, saved, read_budget, false).await
+}
+
+async fn observe_codex_exit(
     s: &Service,
     run_id: &str,
     saved: &RunCheckpoint,
     budget: Duration,
-) -> Option<crate::background_jobs::controller::TurnReceipt> {
-    let turn = saved.antigravity_receipt_to_observe()?;
-    let receipt = tokio::time::timeout(budget, super::held::turn_receipt(s, run_id, turn))
-        .await
-        .ok()?
-        .ok()?;
-    (receipt.code == 1).then_some(receipt)
+    request_close: bool,
+) -> Option<(String, crate::runner::ControllerResult)> {
+    use crate::background_jobs::protocol::Request;
+    if budget.is_zero() || s.shutdown.is_cancelled() {
+        return None;
+    }
+    let attempt = saved.codex_failure_close_attempt()?;
+    let observation = tokio::time::timeout(budget, async {
+        let url = crate::nodes::transport::url_for_node(
+            s,
+            saved.node_id.as_ref().and_then(|node| node.as_deref()),
+        );
+        let token = crate::execution::secret(&s.config.data_dir, "runner-secret").await?;
+        let url = format!("{url}/runs/{attempt}");
+        let retry_delay = Duration::from_millis(200);
+        let read_timeout = RECEIPT_REQUEST_TIMEOUT.min(budget);
+        let read_exit = || crate::runner::read_codex_close(&s.http, &url, &token, read_timeout);
+        if request_close {
+            let run = s.store.run(run_id).await?;
+            let request = Request::Close {
+                request_id: crate::config::id(),
+            };
+            // Send Close before polling so outstanding observations cannot
+            // take the relay slots needed to deliver the Close commands.
+            loop {
+                let outcome = super::held::request_bound(s, &run, Some(attempt), &request).await;
+                if !outcome.as_ref().is_err_and(super::held::observation_ended) {
+                    break;
+                }
+                if let Ok(Some(result)) = read_exit().await {
+                    return Ok::<_, Error>(result);
+                }
+                tokio::time::sleep(retry_delay).await;
+            }
+        }
+        loop {
+            if let Ok(Some(result)) = read_exit().await {
+                return Ok(result);
+            }
+            tokio::time::sleep(retry_delay).await;
+        }
+    });
+    let result = tokio::select! {
+        () = s.shutdown.cancelled() => return None,
+        result = observation => result.ok()?.ok()?,
+    };
+    Some((attempt.to_owned(), result))
 }
 
 #[cfg(test)]

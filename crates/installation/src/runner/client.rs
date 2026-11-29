@@ -24,6 +24,9 @@ const TURN_START_TIMEOUT: Duration = Duration::from_secs(180);
 /// Terminal reconciliation after output EOF is bounded independently of execution.
 pub(crate) const RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const NATIVE_CLEANUP_RETIREMENT_QUERY: &str = "cleanupRetirement=1";
+pub(crate) const CODEX_CLOSE_WAIT_QUERY: &str = "observe=codex-close";
+pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
+pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
 
 struct Controller {
     http: reqwest::Client,
@@ -526,7 +529,22 @@ pub(crate) async fn wait_for_exit(
     url: &str,
     token: &str,
 ) -> Result<ControllerResult> {
-    wait_result(http, url, token, "").await
+    wait_result(http, url, token, "", None).await
+}
+
+pub(crate) async fn read_codex_close(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<Option<ControllerResult>> {
+    let response = wait_response(http, url, token, CODEX_CLOSE_WAIT_QUERY, Some(timeout)).await?;
+    if response.status() == StatusCode::ACCEPTED {
+        return Ok(None);
+    }
+    let value = decode_wait_response(response).await?;
+    let attempt = url.rsplit('/').next().unwrap_or_default();
+    terminal_result(&value, attempt).map(Some)
 }
 
 pub(crate) async fn observe_cleanup_retirement(
@@ -534,7 +552,7 @@ pub(crate) async fn observe_cleanup_retirement(
     url: &str,
     token: &str,
 ) -> Result<ControllerResult> {
-    wait_result(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY).await
+    wait_result(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY, None).await
 }
 
 pub(crate) async fn read_cleanup_retirement(
@@ -542,7 +560,7 @@ pub(crate) async fn read_cleanup_retirement(
     url: &str,
     token: &str,
 ) -> Result<Value> {
-    wait_value(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY).await
+    wait_value(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY, None).await
 }
 
 /// Plain, attempt-scoped flush failure. A structured Native receipt must be
@@ -561,7 +579,7 @@ pub(crate) async fn observe_plain_finalization_failure(
     url: &str,
     token: &str,
 ) -> Result<Option<ControllerResult>> {
-    let value = wait_value(http, url, token, "").await?;
+    let value = wait_value(http, url, token, "", None).await?;
     Ok(plain_finalization_failure(&value))
 }
 
@@ -570,27 +588,50 @@ async fn wait_result(
     url: &str,
     token: &str,
     query: &str,
+    timeout: Option<Duration>,
 ) -> Result<ControllerResult> {
-    let value = wait_value(http, url, token, query).await?;
+    let value = wait_value(http, url, token, query, timeout).await?;
     let attempt = url.rsplit('/').next().unwrap_or_default();
     terminal_result(&value, attempt)
 }
 
-async fn wait_value(http: &reqwest::Client, url: &str, token: &str, query: &str) -> Result<Value> {
+async fn wait_value(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    query: &str,
+    timeout: Option<Duration>,
+) -> Result<Value> {
+    decode_wait_response(wait_response(http, url, token, query, timeout).await?).await
+}
+
+async fn wait_response(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    query: &str,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response> {
     let wait_url = if query.is_empty() {
         format!("{url}/wait")
     } else {
         format!("{url}/wait?{query}")
     };
-    let response = http
-        .post(wait_url)
-        .bearer_auth(token)
+    let mut request = http.post(wait_url).bearer_auth(token);
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    let response = request
         .send()
         .await
         .map_err(|_| Error::unavailable("Could not wait for execution."))?;
     if !response.status().is_success() {
         return Err(Error::unavailable("Could not wait for execution."));
     }
+    Ok(response)
+}
+
+async fn decode_wait_response(response: reqwest::Response) -> Result<Value> {
     response
         .json()
         .await
@@ -764,9 +805,7 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         () = stop.cancelled() => Ok(STOPPED),
         result = controller.run() => result,
     };
-    // An uncertain transport result is not a request to stop the workload.
-    // The manager observes this same attempt before its existing fencing path.
-    if stop.is_cancelled() {
+    if stop.is_cancelled() && !preserve_codex_attempt(id).await {
         controller.stop().await;
     }
     match result {
@@ -777,6 +816,33 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         Ok(STOPPED) if !stop.is_cancelled() => Ok(CONTROLLER_INTERRUPTED),
         result => result,
     }
+}
+
+async fn preserve_codex_attempt(attempt: &str) -> bool {
+    let (Some(directory), Ok(run), Ok(turn)) = (
+        std::env::var_os(MANAGED_CODEX_RECOVERY_DIR_ENV),
+        std::env::var(MANAGED_CODEX_RUN_ENV),
+        std::env::var("CAIRN_PROVIDER_TURN"),
+    ) else {
+        return false;
+    };
+    if uuid(&run).is_err() || uuid(&turn).is_err() {
+        return false;
+    }
+    let attempt = attempt.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::worker::checkpoint::RunCheckpoint::pending_codex_close_on_disk(
+            std::path::Path::new(&directory),
+            &run,
+            &attempt,
+            &turn,
+        )
+        // If the manager's proof cannot be read, its explicit fence or the
+        // existing node lease can still stop this exact attempt.
+        .unwrap_or(true)
+    })
+    .await
+    .unwrap_or(true)
 }
 
 #[cfg(test)]

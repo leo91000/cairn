@@ -31,7 +31,6 @@ use crate::{
     error::{Error, Result},
     http::{App, Input},
     native::policy as native_policy,
-    run_status::RunStatus,
     service::Service,
     storage::policy::Policy,
     store::Db,
@@ -49,7 +48,7 @@ use cairn_contracts::{
 pub use cairn_contracts::{NodeCapabilities as Capabilities, NodeResources as Resources};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 pub const LOCAL_NODE_ID: &str = "00000000-0000-4000-8000-000000000002";
 const HEARTBEAT_TIMEOUT_MS: i64 = 60_000;
@@ -1312,7 +1311,16 @@ struct Expectations {
 #[serde(rename_all = "camelCase")]
 struct Lease {
     id: String,
-    remaining_ms: u64,
+    #[serde(flatten)]
+    grant: LeaseGrant,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LeaseGrant {
+    pub remaining_ms: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_existing: bool,
 }
 
 #[derive(Serialize)]
@@ -1368,7 +1376,7 @@ async fn heartbeat(s: &Service, input: &Input, node: &str) -> Result<Value> {
         })
         .await??;
     for lease in &reply.leases {
-        record_lease(s, &lease.id, lease.remaining_ms).await;
+        record_lease(s, &lease.id, lease.grant.remaining_ms).await?;
     }
     Ok(serde_json::to_value(&reply)?)
 }
@@ -1527,15 +1535,9 @@ fn renew_leases(
         let run = db.run(run_id)?.unwrap_or_default();
         let checkpoint = db_checkpoint(db, run_id)?;
         let agent = db.agent_snapshot(run_agent(&run))?.unwrap_or_default();
-        let owns_execution = (run["status"] == RunStatus::Running
-            || crate::worker::held::authorized(db, &run, &attempt.id)?)
-            && run["cancelRequestedAt"].is_null()
-            && checkpoint["runnerId"] == attempt.id
-            && agent_allows(&agent, node_id);
-        if !owns_execution {
+        if checkpoint["runnerId"] != attempt.id || !agent_allows(&agent, node_id) {
             continue;
         }
-
         let proof = if native {
             let Some(proof) = authority else {
                 continue;
@@ -1548,9 +1550,20 @@ fn renew_leases(
             None
         };
         let lease_started_at = now();
-        let lease_ms = proof.map_or(lease_ms, |proof| {
-            lease_ms.min(proof.lease_remaining_ms(lease_started_at))
-        });
+        let mut grant = crate::worker::held::execution_lease(
+            db,
+            &run,
+            &attempt.id,
+            lease_ms,
+            lease_started_at,
+        )?;
+        if let Some(proof) = proof {
+            grant.remaining_ms = grant
+                .remaining_ms
+                .min(proof.lease_remaining_ms(lease_started_at));
+            grant.preserve_existing = false;
+        }
+        let lease_ms = grant.remaining_ms;
         if lease_ms == 0 {
             continue;
         }
@@ -1567,12 +1580,19 @@ fn renew_leases(
         {
             continue;
         }
-        attempt.lease_expires_at = Some(expires_at);
+        attempt.lease_expires_at = Some(if grant.preserve_existing {
+            attempt
+                .lease_expires_at
+                .unwrap_or(expires_at)
+                .max(expires_at)
+        } else {
+            expires_at
+        });
         attempt.lease_duration_ms = Some(attempt.lease_duration_ms.unwrap_or(0).max(lease_ms));
         db.save_attempt(&attempt)?;
         leases.push(Lease {
             id: attempt.id.clone(),
-            remaining_ms: lease_ms,
+            grant,
         });
     }
     Ok(leases)
@@ -1739,12 +1759,33 @@ pub async fn daemon(
     result.map_err(Error::internal)?
 }
 
-pub(crate) async fn record_lease(s: &Service, attempt: &str, remaining_ms: u64) {
-    let until = tokio::time::Instant::now() + std::time::Duration::from_millis(remaining_ms);
+pub(crate) fn restart_lease_deadline(
+    s: &Service,
+    attempt: &attempts::Attempt,
+) -> tokio::time::Instant {
+    let lease_ms = attempt.lease_duration_ms.unwrap_or(60_000).min(300_000);
+    s.started + Duration::from_millis(lease_ms + 3_000)
+}
+
+pub(crate) async fn record_lease(s: &Service, attempt: &str, remaining_ms: u64) -> Result<()> {
+    let duration = Duration::from_millis(remaining_ms);
+    if let Some(deadline) = s.node_lease_deadlines.lock().await.get_mut(attempt) {
+        *deadline = (*deadline).max(tokio::time::Instant::now() + duration);
+        return Ok(());
+    }
+    let previous = s
+        .store
+        .attempt(attempt)
+        .await?
+        .ok_or_else(|| Error::conflict("Attempt removed."))?;
+    // Until delivery is acknowledged, a shorter grant can leave the lease
+    // issued by the previous manager in effect.
+    let until = (tokio::time::Instant::now() + duration).max(restart_lease_deadline(s, &previous));
     s.node_lease_deadlines
         .lock()
         .await
         .entry(attempt.into())
         .and_modify(|deadline| *deadline = (*deadline).max(until))
         .or_insert(until);
+    Ok(())
 }

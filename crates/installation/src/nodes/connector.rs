@@ -753,7 +753,10 @@ async fn forward_leases(
                             runner.trim_end_matches('/')
                         ))
                         .bearer_auth(credential)
-                        .json(&json!({ "remainingMs": remaining }))
+                        .json(&super::LeaseGrant {
+                            remaining_ms: remaining,
+                            preserve_existing: lease["preserveExisting"] == true,
+                        })
                         .timeout(Duration::from_secs(3))
                         .send()
                         .await;
