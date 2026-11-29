@@ -159,6 +159,10 @@ abstract class McpJourneyCases {
         val writes = CopyOnWriteArrayList<Pair<String, String>>()
         val probes = mutableMapOf<String, ProbeMcpOutput>()
         val requests = CopyOnWriteArrayList<String>()
+        /** Starting a browser sign-in fails, after the connection was created. */
+        @Volatile var failConnect = false
+        /** Names whose next creation fails once. */
+        val failCreate: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
         fun bodies(path: String) =
             writes
@@ -198,6 +202,10 @@ abstract class McpJourneyCases {
                             wireJson.encodeToString(ListMcpsOutput(fixture.mcps.toList()))
                         path == "/api/installations/fixture/api/mcps" -> {
                             val input = wireJson.decodeFromString(McpInput.serializer(), body)
+                            if (fixture.failCreate.remove(input.name))
+                                return MockResponse()
+                                    .setResponseCode(502)
+                                    .setBody("""{"error":"Le serveur ne répond pas."}""")
                             val created =
                                 Mcp(
                                     id =
@@ -251,6 +259,10 @@ abstract class McpJourneyCases {
                                     fixture.mcps[index] = tested
                                     wireJson.encodeToString(tested)
                                 }
+                                action == "connect" && fixture.failConnect ->
+                                    return MockResponse()
+                                        .setResponseCode(502)
+                                        .setBody("""{"error":"Fournisseur OAuth injoignable."}""")
                                 action == "connect" ->
                                     wireJson.encodeToString(
                                         BeginMcpOutput("https://provider.example/authorize")
@@ -268,12 +280,20 @@ abstract class McpJourneyCases {
                                 request.method == "PUT" -> {
                                     val update =
                                         wireJson.decodeFromString(UpdateMcpInput.serializer(), body)
+                                    if (update.revision != current.revision)
+                                        return MockResponse()
+                                            .setResponseCode(409)
+                                            .setBody(
+                                                """{"error":"Ce MCP a changé entre-temps. Rechargez-le."}"""
+                                            )
                                     val saved =
                                         current.copy(
                                             name = update.connection.name,
                                             args = update.connection.args,
                                             enabled = update.connection.enabled,
                                             enabledTools = update.connection.enabledTools,
+                                            // Saving resets the state, as the server does.
+                                            state = "untested",
                                             revision = current.revision + 1,
                                         )
                                     fixture.mcps[index] = saved
@@ -668,6 +688,230 @@ abstract class McpJourneyCases {
             compose.waitUntil(15000) {
                 compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
             }
+            // Saving resets the state: a connection that worked is tested again.
+            waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-00000000b004/test")
+        }
+
+    @Test
+    fun aChangeMadeElsewhereWhileEditingIsAConflictNotARevert() =
+        journey("mcps/00000000-0000-4000-8000-00000000b004?section=&oauth=") { fixture, _ ->
+            waitForTag("mcp-page")
+            compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
+            compose.onNodeWithTag("mcp-save-bar").assertExists()
+
+            // Someone renames the connection elsewhere; the page refreshes while it is edited.
+            val index =
+                fixture.mcps.indexOfFirst { it.id == "00000000-0000-4000-8000-00000000b004" }
+            fixture.mcps[index] = fixture.mcps[index].copy(name = "Fichiers partagés", revision = 9)
+            compose.runOnUiThread { model.perform { refresh() } }
+            waitForText("Fichiers partagés")
+            compose.onNodeWithTag("mcp-save-bar").assertExists()
+            compose.onNodeWithText("Enregistrer").performClick()
+
+            waitForWrite(fixture, "PUT /mcps/00000000-0000-4000-8000-00000000b004")
+            val command = fixture.bodies("PUT /mcps/00000000-0000-4000-8000-00000000b004").single()
+            assertEquals(4L, command["revision"]?.jsonPrimitive?.long)
+            assertEquals(
+                "Fichiers",
+                command["connection"]!!.jsonObject["name"]?.jsonPrimitive?.content,
+            )
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                model.state.value.error == "Ce MCP a changé entre-temps. Rechargez-le."
+            }
+            assertEquals("Fichiers partagés", fixture.mcps[index].name)
+        }
+
+    @Test
+    fun rejectedCredentialsAreFixedInTheSignInSectionNeverByOAuth() =
+        journey(
+            "mcps",
+            mcps =
+                listOf(
+                    docs.copy(state = "needs-auth", error = ""),
+                    notes.copy(
+                        transport = "http",
+                        url = "https://notes.example.com/mcp",
+                        command = "",
+                        args = emptyList(),
+                        state = "needs-auth",
+                    ),
+                ),
+        ) { _, opened ->
+            waitForTag("mcps-Attention")
+            compose
+                .onNodeWithText(
+                    "Le serveur a refusé le jeton enregistré. Remplacez-le pour que les agents puissent appeler ses outils."
+                )
+                .assertExists()
+            compose
+                .onNodeWithText(
+                    "Le serveur demande maintenant des identifiants. Choisissez comment Cairn se connecte."
+                )
+                .assertExists()
+            compose.onNodeWithText("Se connecter").assertDoesNotExist()
+            compose.onNodeWithText("Remplacer le jeton").assertExists()
+            compose.onNodeWithText("Choisir la connexion").performClick()
+            assertEquals(
+                "mcps/00000000-0000-4000-8000-00000000b003?section=SignIn&oauth=",
+                opened.last(),
+            )
+        }
+
+    @Test
+    fun aFailedSignInStartContinuesOnTheCreatedConnection() =
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                failConnect = true
+                probes["https://mcp.linear.app/mcp"] =
+                    ProbeMcpOutput(
+                        auth = "oauth",
+                        error = "",
+                        name = "Linear",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = null,
+                    )
+            },
+        ) { fixture, opened ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput("https://mcp.linear.app/mcp")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et se connecter") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText("Ajouter et se connecter").performClick()
+
+            waitForTag("mcp-page")
+            assertEquals("mcps/00000000-0000-4000-8000-0000000c0001?section=&oauth=", opened.last())
+            assertEquals(1, fixture.bodies("POST /mcps").size)
+            assertEquals("Fournisseur OAuth injoignable.", model.state.value.error)
+            compose.onNodeWithTag("mcp-add-sheet").assertDoesNotExist()
+        }
+
+    @Test
+    fun aRetriedImportCreatesOnlyWhatWasNotCreated() =
+        journey("mcps", mcps = listOf(files), prepare = { failCreate += "Time" }) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput(
+                    """{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp@latest"]},""" +
+                        """"time":{"command":"uvx","args":["mcp-server-time"]}}}"""
+                )
+            compose.onNodeWithText("Ajouter 2 MCP").performClick()
+            waitForText("Le serveur ne répond pas.")
+            // The created server left the selection: retrying adds only the other one.
+            compose.onNodeWithText("Ajouter le MCP").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
+            }
+            assertEquals(
+                listOf("Playwright", "Time", "Time"),
+                fixture.bodies("POST /mcps").map { it["name"]!!.jsonPrimitive.content },
+            )
+            assertEquals(1, fixture.mcps.count { it.name == "Playwright" })
+        }
+
+    @Test
+    fun pastedServersGetPrivateAccessOnlyWhenAllowedAndUnsupportedHeadersStayOut() =
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput(
+                    """{"mcpServers":{"keyed":{"url":"https://a.example.com/mcp","headers":{"X-API-Key":"abc"}},""" +
+                        """"nas":{"url":"http://192.168.1.50/mcp"}}}"""
+                )
+            waitForText("En-têtes non pris en charge")
+            compose.onNodeWithContentDescription("Ajouter Keyed").assertIsOff().assertIsNotEnabled()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                fixture.bodies("POST /mcps/probe").isNotEmpty()
+            }
+            compose
+                .onNodeWithText(
+                    "Autorisez le réseau privé pour les serveurs qui en ont besoin, ou retirez-les."
+                )
+                .assertExists()
+            compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
+            assertEquals(
+                listOf("http://192.168.1.50/mcp" to false),
+                fixture.bodies("POST /mcps/probe").map {
+                    it["url"]!!.jsonPrimitive.content to
+                        it["allowPrivateNetwork"]!!.jsonPrimitive.boolean
+                },
+            )
+
+            compose
+                .onNodeWithContentDescription("Autoriser le réseau privé pour Nas")
+                .performScrollTo()
+                .performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                fixture.bodies("POST /mcps/probe").size == 2
+            }
+            assertTrue(
+                fixture
+                    .bodies("POST /mcps/probe")
+                    .last()["allowPrivateNetwork"]!!
+                    .jsonPrimitive
+                    .boolean
+            )
+            compose.onNodeWithText("Ajouter le MCP").assertIsEnabled().performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
+            }
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals("Nas", created["name"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(true), created["allowPrivateNetwork"])
+        }
+
+    @Test
+    fun editingTheCommandKeepsTypedAndAddedVariables() =
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput("TOKEN=<t> npx -y pkg")
+            waitForText("Valeur de TOKEN · stockée chiffrée")
+            compose
+                .onNodeWithText("Valeur de TOKEN · stockée chiffrée")
+                .performScrollTo()
+                .performTextInput("secret")
+            click("Ajouter une variable")
+            compose
+                .onNodeWithText("Nom de la variable 2")
+                .performScrollTo()
+                .performTextInput("EXTRA")
+            compose.onNodeWithText("Valeur de EXTRA").performScrollTo().performTextInput("x")
+
+            compose.onNodeWithTag("mcp-paste").performTextInput(" --flag")
+            waitForText("TOKEN=<t> npx -y pkg --flag")
+            compose.onNodeWithText("Ajouter et tester").assertIsEnabled().performClick()
+            waitForWrite(fixture, "POST /mcps")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals(
+                listOf("-y", "pkg", "--flag"),
+                created["args"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
+            assertEquals(
+                buildJsonObject {
+                    put("TOKEN", "secret")
+                    put("EXTRA", "x")
+                },
+                created["env"],
+            )
         }
 
     @Test

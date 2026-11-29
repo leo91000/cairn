@@ -98,21 +98,40 @@ export function agentsWithAccess(agents: Agent[], connection: Pick<McpView, 'id'
   })
 }
 
-export type ConnectionHealth = 'error' | 'sign-in' | 'untested' | 'connected' | 'off'
+export type ConnectionHealth = 'error' | 'sign-in' | 'credentials' | 'untested' | 'connected' | 'off'
 
-export function connectionHealth(connection: Pick<McpView, 'enabled' | 'state' | 'auth'>): ConnectionHealth {
+type HealthFields = Pick<McpView, 'enabled' | 'state' | 'auth' | 'signedIn'>
+
+export function connectionHealth(connection: HealthFields): ConnectionHealth {
   if (!connection.enabled)
     return 'off'
   if (connection.state === 'error')
     return 'error'
-  if (connection.state === 'needs-auth' || (connection.state === 'untested' && connection.auth === 'oauth'))
+  if (connection.auth === 'oauth' && (connection.state === 'needs-auth' || (connection.state === 'untested' && !connection.signedIn)))
     return 'sign-in'
+  // A rejected token, or a server that started asking for credentials: OAuth sign-in cannot fix it.
+  if (connection.state === 'needs-auth')
+    return 'credentials'
   return connection.state === 'connected' ? 'connected' : 'untested'
 }
 
 /** Connections that cannot serve agents until someone acts. */
-export function needsAttention(connection: Pick<McpView, 'enabled' | 'state' | 'auth'>) {
-  return ['error', 'sign-in', 'untested'].includes(connectionHealth(connection))
+export function needsAttention(connection: HealthFields) {
+  return ['error', 'sign-in', 'credentials', 'untested'].includes(connectionHealth(connection))
+}
+
+export type ConnectionFix = 'sign-in' | 'replace-token' | 'choose-sign-in'
+
+/** The action that repairs a connection's sign-in, besides testing it again. */
+export function connectionFix(connection: HealthFields & Pick<McpView, 'transport'>): ConnectionFix | null {
+  const health = connectionHealth(connection)
+  if (connection.transport === 'stdio' || !['sign-in', 'credentials', 'error'].includes(health))
+    return null
+  if (connection.auth === 'oauth')
+    return 'sign-in'
+  if (connection.auth === 'bearer')
+    return 'replace-token'
+  return health === 'credentials' ? 'choose-sign-in' : null
 }
 
 /** Host and path, or the command line, as the list shows them. */

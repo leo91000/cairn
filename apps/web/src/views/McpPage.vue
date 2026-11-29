@@ -56,6 +56,7 @@ import { oauthMessages, signIn, testConnection } from '../mcp-actions'
 import {
   agentsWithAccess,
   checkedLabel,
+  connectionFix,
   connectionHealth,
   enabledToolCount,
   endpointLabel,
@@ -197,9 +198,11 @@ watch(connection, (item) => {
 }, { immediate: true })
 
 const health = computed<ConnectionHealth>(() => connection.value ? connectionHealth(connection.value) : 'untested')
+const fix = computed(() => connection.value ? connectionFix(connection.value) : null)
 const healthLabels: Record<ConnectionHealth, string> = {
   'error': 'Connection error',
   'sign-in': 'Sign in required',
+  'credentials': 'Credentials rejected',
   'untested': 'Not tested',
   'connected': 'Connected',
   'off': 'Off',
@@ -207,6 +210,7 @@ const healthLabels: Record<ConnectionHealth, string> = {
 const healthTones: Record<ConnectionHealth, string> = {
   'error': 'bg-coral-soft text-coral',
   'sign-in': 'bg-warning-surface text-warning',
+  'credentials': 'bg-warning-surface text-warning',
   'untested': 'bg-hover text-muted',
   'connected': 'bg-[light-dark(#dff3ee,#163a33)] text-success',
   'off': 'bg-hover text-muted',
@@ -303,6 +307,8 @@ async function save() {
     return
   busy.value = 'save'
   error.value = ''
+  // Saving resets the state to « not tested »: check again a connection that worked.
+  const retest = saved.state === 'connected' && draft.value.enabled
   try {
     await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
     draft.value.token = ''
@@ -310,6 +316,8 @@ async function save() {
     await refreshMcps()
     reset()
     notify('MCP saved')
+    if (retest)
+      await testConnection(saved.id).catch(() => {})
   }
   catch (e) {
     error.value = (e as Error).message
@@ -460,9 +468,9 @@ const accountState = computed(() => {
     return ''
   if (saved.state === 'connected')
     return 'Signed in. Tokens refresh on their own.'
-  if (saved.state === 'needs-auth')
-    return 'Not signed in.'
-  return saved.checkedAt ? 'The last check failed.' : 'Not signed in yet.'
+  if (saved.state === 'needs-auth' || !saved.signedIn)
+    return saved.signedIn ? 'The provider asks to sign in again.' : 'Not signed in yet.'
+  return saved.state === 'error' ? 'Signed in, but the last check failed.' : 'Signed in. Test to check the connection.'
 })
 </script>
 
@@ -583,7 +591,7 @@ const accountState = computed(() => {
             :class="health === 'error' ? 'bg-coral-soft text-[light-dark(#8a3520,#ffb4a2)]' : health === 'off' ? 'bg-hover text-muted' : 'bg-warning-surface text-warning'"
             role="status"
           >
-            <Icon :name="health === 'error' ? TriangleAlert : health === 'off' ? Info : LogIn" :size="17" class="mt-0.5 shrink-0" />
+            <Icon :name="health === 'error' ? TriangleAlert : health === 'off' ? Info : health === 'credentials' ? KeyRound : LogIn" :size="17" class="mt-0.5 shrink-0" />
             <p class="min-w-0 flex-1 leading-relaxed">
               <template v-if="health === 'off'">
                 Turned off: agents keep their selection but cannot call this MCP until it is available again.
@@ -594,12 +602,15 @@ const accountState = computed(() => {
               <template v-else-if="health === 'untested'">
                 Test the connection to discover its tools.
               </template>
+              <template v-else-if="health === 'credentials'">
+                {{ connection.auth === 'bearer' ? 'The server rejected the saved token. Replace it so agents can call its tools.' : 'The server now asks for credentials. Choose how Cairn signs in.' }}
+              </template>
               <template v-else>
                 {{ connection.error || 'The last check failed.' }}
               </template>
             </p>
             <UiButton
-              v-if="health === 'sign-in' || (health === 'error' && connection.auth === 'oauth')"
+              v-if="fix === 'sign-in'"
               size="small"
               variant="primary"
               :disabled="!!busy || dirty"
@@ -616,12 +627,12 @@ const accountState = computed(() => {
               Cancel sign-in
             </UiButton>
             <UiButton
-              v-else-if="health === 'error' && connection.auth === 'bearer'"
+              v-else-if="fix"
               size="small"
               variant="primary"
               @click="open('sign-in')"
             >
-              <Icon :name="KeyRound" :size="14" />Replace token
+              <Icon :name="KeyRound" :size="14" />{{ fix === 'replace-token' ? 'Replace token' : 'Choose sign-in' }}
             </UiButton>
           </div>
 

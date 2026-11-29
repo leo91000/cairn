@@ -32,6 +32,7 @@ class McpModelTest {
         command: String = "",
         args: List<String> = emptyList(),
         envKeys: List<String> = emptyList(),
+        signedIn: Boolean = false,
     ) =
         Mcp(
             id = id,
@@ -47,6 +48,7 @@ class McpModelTest {
             command = command,
             args = args,
             envKeys = envKeys,
+            signedIn = signedIn,
         )
 
     @Test
@@ -144,22 +146,38 @@ class McpModelTest {
 
     @Test
     fun namesConnectionHealthAndEndpointsTheWayTheListShowsThem() {
+        assertEquals(McpHealth.OFF, connectionHealth(connection(enabled = false, state = "error")))
+        assertEquals(McpHealth.SIGN_IN, connectionHealth(connection(auth = "oauth")))
+        // Saving resets the state; a signed-in connection only needs a new test.
         assertEquals(
-            McpHealth.OFF,
-            connectionHealth(connection(enabled = false, state = "error", auth = "none")),
+            McpHealth.UNTESTED,
+            connectionHealth(connection(auth = "oauth", signedIn = true)),
         )
         assertEquals(
             McpHealth.SIGN_IN,
-            connectionHealth(connection(state = "untested", auth = "oauth")),
+            connectionHealth(connection(auth = "oauth", signedIn = true, state = "needs-auth")),
         )
-        assertEquals(
-            McpHealth.UNTESTED,
-            connectionHealth(connection(state = "untested", auth = "bearer")),
-        )
+        assertEquals(McpHealth.UNTESTED, connectionHealth(connection(auth = "bearer")))
         assertEquals(
             McpHealth.CONNECTED,
-            connectionHealth(connection(state = "connected", auth = "oauth")),
+            connectionHealth(connection(auth = "oauth", state = "connected")),
         )
+        // A rejected token is not fixed by an OAuth sign-in.
+        assertEquals(
+            McpHealth.CREDENTIALS,
+            connectionHealth(connection(auth = "bearer", state = "needs-auth")),
+        )
+        assertTrue(needsAttention(connection(auth = "bearer", state = "needs-auth")))
+
+        fun fix(auth: String = "none", state: String = "needs-auth", transport: String = "http") =
+            connectionFix(connection(auth = auth, state = state, transport = transport))
+        assertEquals(McpFix.REPLACE_TOKEN, fix(auth = "bearer"))
+        assertEquals(McpFix.CHOOSE_SIGN_IN, fix(auth = "none"))
+        assertEquals(McpFix.SIGN_IN, fix(auth = "oauth"))
+        assertEquals(McpFix.SIGN_IN, fix(auth = "oauth", state = "error"))
+        assertNull(fix(auth = "none", state = "error"))
+        assertNull(fix(transport = "stdio"))
+        assertNull(fix(auth = "oauth", state = "connected"))
         assertEquals(
             "mcp.linear.app/mcp",
             endpointLabel(connection(transport = "http", url = "https://mcp.linear.app/mcp")),
@@ -173,6 +191,19 @@ class McpModelTest {
         assertTrue(needsAttention(connection(state = "error")))
         assertFalse(needsAttention(connection(state = "connected")))
         assertFalse(needsAttention(connection(enabled = false, state = "error")))
+    }
+
+    @Test
+    fun describesTheOAuthAccountFromItsStateAndStoredTokens() {
+        fun account(state: String, signedIn: Boolean, auth: String = "oauth") =
+            accountState(connection(auth = auth, state = state, signedIn = signedIn))
+        assertEquals("", account("connected", true, auth = "bearer"))
+        assertEquals("Connecté. Les jetons se renouvellent seuls.", account("connected", true))
+        assertEquals("Le fournisseur demande de se reconnecter.", account("needs-auth", true))
+        assertEquals("Pas encore connecté.", account("untested", false))
+        assertEquals("Pas encore connecté.", account("error", false))
+        assertEquals("Connecté, mais le dernier test a échoué.", account("error", true))
+        assertEquals("Connecté. Testez pour vérifier la connexion.", account("untested", true))
     }
 
     @Test

@@ -71,6 +71,21 @@ describe('parseMcpInput', () => {
     expect(parsed.drafts[3]).toMatchObject({ token: 'real-token', tokenMissing: false })
   })
 
+  it('flags headers Cairn cannot send instead of dropping them', () => {
+    const parsed = parseMcpInput(JSON.stringify({
+      mcpServers: {
+        keyed: { url: 'https://a.example.com/mcp', headers: { 'X-API-Key': 'abc' } },
+        basic: { url: 'https://b.example.com/mcp', headers: { Authorization: 'Basic dXNlcg==' } },
+        bearer: { url: 'https://c.example.com/mcp', headers: { Authorization: 'Bearer abc' } },
+      },
+    }))
+    expect(parsed.kind === 'config' && parsed.drafts.map(server => [server.key, server.token, server.unsupportedHeaders])).toEqual([
+      ['keyed', '', ['X-API-Key']],
+      ['basic', '', ['Authorization']],
+      ['bearer', 'abc', []],
+    ])
+  })
+
   it('accepts VS Code, nested and single-server shapes', () => {
     expect(parseMcpInput('{"servers":{"a":{"url":"https://a.example.com/mcp"}}}')).toMatchObject({ kind: 'config', drafts: [{ key: 'a' }] })
     expect(parseMcpInput('{"mcp":{"servers":{"b":{"command":"uvx","args":["mcp-server-time"]}}}}')).toMatchObject({ drafts: [{ key: 'b', name: 'B' }] })
@@ -100,6 +115,6 @@ it('recognises documentation placeholders', () => {
 it('flags local and private addresses before the server resolves them', () => {
   for (const url of ['http://example.com/mcp', 'https://localhost:8080', 'https://nas.local/mcp', 'https://10.0.0.4', 'https://172.20.1.1', 'https://[::1]:3000'])
     expect(looksPrivate(url), url).toBe(true)
-  for (const url of ['https://mcp.linear.app/mcp', 'https://8.8.8.8', 'not a url'])
+  for (const url of ['https://mcp.linear.app/mcp', 'https://8.8.8.8', 'not a url', 'https://fcm.example.com/mcp', 'https://fd.io/mcp'])
     expect(looksPrivate(url), url).toBe(false)
 })

@@ -72,6 +72,8 @@ let probeSequence = 0
 const drafts = ref<McpDraft[]>([])
 const chosen = ref<string[]>([])
 const detected = ref<Record<string, ProbeMcpOutput | 'probing'>>({})
+// Private network access each pasted server was explicitly granted, by key.
+const privateAllowed = ref<Record<string, boolean>>({})
 
 const busy = ref('')
 const error = ref('')
@@ -121,8 +123,16 @@ watch(() => JSON.stringify(single.value), () => {
     return
   if (!nameEdited.value)
     name.value = server.name
-  if (server.transport === 'stdio')
-    env.value = server.env.map(variable => ({ ...variable }))
+  if (server.transport === 'stdio') {
+    // Editing the command line keeps the values already typed for the same variables.
+    const typed = new Map(env.value.map(variable => [variable.key.trim(), variable]))
+    const parsedKeys = new Set(server.env.map(variable => variable.key))
+    env.value = [
+      ...server.env.map(variable => ({ ...variable, value: variable.value || typed.get(variable.key)?.value || '' })),
+      ...env.value.filter(variable => variable.key.trim() && !parsedKeys.has(variable.key.trim())),
+    ]
+  }
+
   if (!authChosen.value)
     auth.value = 'none'
   allowPrivate.value = server.transport === 'http' && looksPrivate(server.url) && allowPrivate.value
@@ -138,15 +148,32 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
   if (!key || parsed.value.kind !== 'config')
     return
   drafts.value = parsed.value.drafts.map(server => ({ ...server, env: server.env.map(variable => ({ ...variable })) }))
-  chosen.value = drafts.value.filter(server => !existing(server)).map(server => server.key)
+  chosen.value = drafts.value.filter(server => !existing(server) && !server.unsupportedHeaders.length).map(server => server.key)
   detected.value = {}
-  for (const server of drafts.value.filter(item => item.transport === 'http' && !item.token && !item.tokenMissing)) {
-    detected.value[server.key] = 'probing'
-    void inspect(server.url, looksPrivate(server.url))
-      .then(result => detected.value[server.key] = result)
-      .catch(() => delete detected.value[server.key])
-  }
+  privateAllowed.value = {}
+  for (const server of drafts.value.filter(item => item.transport === 'http'))
+    detectConfig(server)
 })
+
+/** Probes a pasted server, without private network access until the person grants it. */
+function detectConfig(server: McpDraft) {
+  if (server.token || server.tokenMissing || server.unsupportedHeaders.length)
+    return
+  detected.value[server.key] = 'probing'
+  void inspect(server.url, !!privateAllowed.value[server.key])
+    .then(result => detected.value[server.key] = result)
+    .catch(() => delete detected.value[server.key])
+}
+
+function needsPrivate(server: McpDraft) {
+  const detection = detected.value[server.key]
+  return server.transport === 'http' && (looksPrivate(server.url) || (typeof detection === 'object' && detection.privateNetwork))
+}
+
+function allowPrivateFor(server: McpDraft, allowed: boolean) {
+  privateAllowed.value[server.key] = allowed
+  detectConfig(server)
+}
 
 onBeforeUnmount(() => clearTimeout(probeTimer))
 
@@ -236,11 +263,12 @@ const choices = computed(() => [
 const missingSingle = computed(() => env.value.filter(variable => variable.key.trim() && !variable.value).length)
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key)))
 const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (server.tokenMissing && !server.token ? 1 : 0), 0))
+const privateConfig = computed(() => selectedDrafts.value.filter(server => needsPrivate(server) && !privateAllowed.value[server.key]).length)
 
 const blocked = computed(() => {
   const kind = parsed.value.kind
   if (kind === 'config')
-    return selectedDrafts.value.length === 0 || missingConfig.value > 0
+    return selectedDrafts.value.length === 0 || missingConfig.value > 0 || privateConfig.value > 0
   if (kind !== 'url' && kind !== 'command')
     return true
   if (!name.value.trim())
@@ -248,6 +276,9 @@ const blocked = computed(() => {
   if (kind === 'url' && auth.value === 'bearer' && !token.value)
     return true
   if (kind === 'url' && privateAddress.value && !allowPrivate.value)
+    return true
+  // The detected sign-in decides what is saved: wait for it.
+  if (kind === 'url' && probing.value)
     return true
   return kind === 'command' && missingSingle.value > 0
 })
@@ -260,8 +291,12 @@ const submitLabel = computed(() => {
 
 const footerHint = computed(() => {
   const kind = parsed.value.kind
-  if (kind === 'config')
-    return missingConfig.value ? `Fill in ${missingConfig.value} ${missingConfig.value === 1 ? 'value' : 'values'} to continue.` : 'Each server is tested right after it is added.'
+  if (kind === 'config') {
+    if (missingConfig.value)
+      return `Fill in ${missingConfig.value} ${missingConfig.value === 1 ? 'value' : 'values'} to continue.`
+  }
+
+  return privateConfig.value ? 'Allow private network access for the servers that need it, or leave them out.' : 'Each server is tested right after it is added.'
   if (kind === 'url' && auth.value === 'oauth')
     return `${name.value || 'The provider'} opens to approve access, then you come back here.`
   if (kind === 'url' || kind === 'command')
@@ -285,7 +320,7 @@ function input(server: McpDraft, fields: Partial<McpInput>): McpInput {
     auth: 'none',
     clientId: '',
     scopes: '',
-    allowPrivateNetwork: server.transport === 'http' && looksPrivate(server.url),
+    allowPrivateNetwork: server.transport === 'http' && !!privateAllowed.value[server.key],
     enabled: true,
     enabledTools: null,
     removeEnv: [],
@@ -308,7 +343,16 @@ async function addSingle() {
   await refreshMcps()
   if (http && auth.value === 'oauth') {
     busy.value = 'Opening sign-in…'
-    await signIn(created.id)
+    try {
+      await signIn(created.id)
+    }
+    catch (e) {
+      // The connection exists: continue on its page rather than offering to create it again.
+      notify((e as Error).message)
+      emit('close')
+      await router.push(`/mcps/${created.id}`)
+    }
+
     return
   }
 
@@ -324,19 +368,25 @@ async function addSingle() {
 
 async function addConfig() {
   const added: string[] = []
-  for (const server of selectedDrafts.value) {
-    const detection = detected.value[server.key]
-    const found = detection && detection !== 'probing' && detection.reachable ? detection.auth : null
-    const authKind: Auth = server.token ? 'bearer' : found ?? 'none'
-    const created = await createMcp(api, input(server, authKind === 'bearer' ? { auth: authKind, token: server.token } : { auth: authKind }))
-    added.push(created.id)
-    if (authKind !== 'oauth') {
-      busy.value = `Testing ${server.name}…`
-      await testConnection(created.id).catch(() => {})
+  try {
+    for (const server of selectedDrafts.value) {
+      const detection = detected.value[server.key]
+      const found = detection && detection !== 'probing' && detection.reachable ? detection.auth : null
+      const authKind: Auth = server.token ? 'bearer' : found ?? 'none'
+      const created = await createMcp(api, input(server, authKind === 'bearer' ? { auth: authKind, token: server.token } : { auth: authKind }))
+      added.push(created.id)
+      // A retry after a failure must not create this server again.
+      chosen.value = chosen.value.filter(key => key !== server.key)
+      if (authKind !== 'oauth') {
+        busy.value = `Testing ${server.name}…`
+        await testConnection(created.id).catch(() => {})
+      }
     }
   }
+  finally {
+    await refreshMcps()
+  }
 
-  await refreshMcps()
   notify(`${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added`)
   emit('close')
 }
@@ -559,13 +609,13 @@ function endpoint(server: McpDraft) {
             v-for="server in drafts"
             :key="server.key"
             class="grid grid-cols-[18px_32px_minmax(0,1fr)_auto] items-center gap-3 border-b border-line px-3.5 py-3 last:border-b-0"
-            :class="existing(server) ? 'opacity-55' : ''"
+            :class="existing(server) || server.unsupportedHeaders.length ? 'opacity-55' : ''"
           >
             <input
               type="checkbox"
               class="size-4.25"
               :checked="chosen.includes(server.key)"
-              :disabled="!!existing(server)"
+              :disabled="!!existing(server) || server.unsupportedHeaders.length > 0"
               :aria-label="`Add ${server.name}`"
               @change="toggle(server.key)"
             >
@@ -581,6 +631,7 @@ function endpoint(server: McpDraft) {
             </span>
             <span class="text-2xs font-semibold">
               <span v-if="existing(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
+              <span v-else-if="server.unsupportedHeaders.length" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (server.tokenMissing && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (server.tokenMissing && !server.token ? 1 : 0) }} to fill</span>
               <span v-else-if="detected[server.key] === 'probing'" class="text-muted">Checking…</span>
               <span v-else-if="typeof detected[server.key] === 'object' && (detected[server.key] as ProbeMcpOutput).auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
@@ -607,6 +658,10 @@ function endpoint(server: McpDraft) {
                 :aria-label="`Token for ${server.name}`"
                 placeholder="Paste the token · stored encrypted"
               >
+            </div>
+            <div v-if="needsPrivate(server) && !existing(server)" class="col-span-2 col-start-3 flex min-w-0 items-center justify-between gap-2 rounded-lg bg-warning-surface px-3 py-2 text-2xs text-warning phone:col-span-3 phone:col-start-2">
+              <span class="flex items-center gap-1.5"><Icon :name="Shield" :size="13" />Private address or plain HTTP</span>
+              <UiSwitch :model-value="!!privateAllowed[server.key]" :label="`Allow private network for ${server.name}`" @update:model-value="allowPrivateFor(server, $event)" />
             </div>
           </div>
         </div>

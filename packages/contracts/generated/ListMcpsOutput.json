@@ -167,6 +167,11 @@
           "default": "",
           "type": "string"
         },
+        "signedIn": {
+          "default": false,
+          "description": "OAuth tokens are stored: the connection has been signed in.",
+          "type": "boolean"
+        },
         "state": {
           "default": "untested",
           "pattern": "^(untested|connected|needs-auth|error)$",
@@ -211,6 +216,7 @@
         "error",
         "hasToken",
         "hasClientSecret",
+        "signedIn",
         "envKeys",
         "callbackUrl"
       ],

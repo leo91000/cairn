@@ -91,7 +91,8 @@ internal fun McpHealth.badge() =
         label,
         when (this) {
             McpHealth.ERROR -> PluginTone.ATTENTION
-            McpHealth.SIGN_IN -> PluginTone.WARNING
+            McpHealth.SIGN_IN,
+            McpHealth.CREDENTIALS -> PluginTone.WARNING
             McpHealth.CONNECTED -> PluginTone.OK
             McpHealth.UNTESTED,
             McpHealth.OFF -> PluginTone.MUTED
@@ -102,7 +103,8 @@ internal fun McpHealth.badge() =
 internal fun McpHealth.tone(): Color =
     when (this) {
         McpHealth.ERROR -> signal.attention
-        McpHealth.SIGN_IN -> signal.warning
+        McpHealth.SIGN_IN,
+        McpHealth.CREDENTIALS -> signal.warning
         McpHealth.CONNECTED -> signal.success
         McpHealth.UNTESTED,
         McpHealth.OFF -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -212,6 +214,7 @@ internal fun attentionReason(item: Mcp): String =
         McpHealth.SIGN_IN ->
             "Connectez-vous à ${item.name} pour que les agents découvrent et appellent ses outils."
         McpHealth.UNTESTED -> "Testez la connexion pour découvrir ses outils."
+        McpHealth.CREDENTIALS -> credentialsReason(item)
         else ->
             item.error.ifBlank { "La connexion a échoué." } +
                 (item.checkedAt?.let { " · ${relativeStamp(it)}" } ?: "")
@@ -360,7 +363,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
                             open = { open(mcpRoute(item.id)) },
                             test = { test(item) },
                             signIn = { signIn(item) },
-                            replaceToken = { open(mcpRoute(item.id, McpSection.SignIn)) },
+                            chooseSignIn = { open(mcpRoute(item.id, McpSection.SignIn)) },
                         )
                     }
                 }
@@ -383,7 +386,7 @@ private fun McpRow(
     open: () -> Unit,
     test: () -> Unit,
     signIn: () -> Unit,
-    replaceToken: () -> Unit,
+    chooseSignIn: () -> Unit,
 ) {
     val health = connectionHealth(item)
     val access = agentsWithAccess(agents, item)
@@ -425,13 +428,13 @@ private fun McpRow(
                     Modifier.padding(top = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (
-                        health == McpHealth.SIGN_IN ||
-                            (health == McpHealth.ERROR && item.auth == "oauth")
-                    )
-                        McpAction("Se connecter", true, !busy, CairnIcons.Key, signIn)
-                    else if (health == McpHealth.ERROR && item.auth == "bearer")
-                        McpAction("Remplacer le jeton", true, onClick = replaceToken)
+                    // A rejected token or a new demand for credentials is fixed in the sign-in
+                    // section, never by an OAuth sign-in.
+                    when (val fix = connectionFix(item)) {
+                        McpFix.SIGN_IN -> McpAction(fix.label, true, !busy, CairnIcons.Key, signIn)
+                        null -> {}
+                        else -> McpAction(fix.label, true, onClick = chooseSignIn)
+                    }
                     McpAction(
                         if (health == McpHealth.UNTESTED) "Tester" else "Réessayer",
                         false,

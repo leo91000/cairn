@@ -369,6 +369,7 @@ impl Mcps {
         let view = McpView {
             server: public,
             has_token: !secrets.token().is_empty(),
+            signed_in: !secrets.access_token().is_empty() || !secrets.refresh_token().is_empty(),
             has_client_secret: !secrets.client_secret().is_empty(),
             env_keys: secrets.env_keys(),
             callback_url: callback_url(s).await.unwrap_or_default(),
@@ -747,6 +748,9 @@ impl Mcps {
                 move |db| authorize.authorize(db)
             })
             .await?;
+        if input.url.trim().is_empty() || input.url.chars().count() > 2000 {
+            return Err(Error::bad("Enter a URL of at most 2000 characters."));
+        }
         let server = McpServer {
             url: input.url.trim().to_owned(),
             allow_private_network: input.allow_private_network,

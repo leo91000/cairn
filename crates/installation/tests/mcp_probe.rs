@@ -152,6 +152,18 @@ async fn probe_reports_private_endpoints_before_connecting() {
     assert!(!refused.reachable && refused.private_network);
     assert_eq!(refused.error, PRIVATE_NETWORK);
     assert!(!unsupported.reachable && !unsupported.error.is_empty());
+
+    let oversized = s
+        .mcps
+        .probe(
+            &s,
+            ProbeMcpInput {
+                url: format!("https://example.com/{}", "a".repeat(2000)),
+                allow_private_network: true,
+            },
+        )
+        .await;
+    assert_eq!(oversized.unwrap_err().status, 400);
 }
 
 #[tokio::test]

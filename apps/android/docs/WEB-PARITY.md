@@ -50,7 +50,7 @@ Public MCP and `cairn_installation` use the same stop and cancellation actions.
 Web (`Mcps.vue`, `McpPage.vue`, `McpAddDialog.vue`) and Android (`McpsScreen.kt`,
 `McpPage.kt`, `McpAddSheet.kt`) share the MCP redesign. The list puts connections that need
 someone first (« À traiter ») with the reason and the action that fixes it (sign in, replace the
-token, retry or test), then the ready ones with their enabled tools, the agents that reach them,
+token, choose a sign-in, retry or test), then the ready ones with their enabled tools, the agents that reach them,
 their health and last check, then those turned off; a search and All / Needs you / Connected /
 Off filters narrow it. Each connection opens on its own page: header with health, last check,
 Test, availability switch and a menu (sign in again, remove credentials, delete), an overview
@@ -60,13 +60,27 @@ explicit policy (every tool including new ones, or only those picked), a search,
 effect filters, effect badges from MCP annotations and family groups with group toggles. Agents
 lists who reaches the connection and how many tools, with a link to each agent's MCP section;
 the main agent is shown as always having access. Edits stay in one draft saved with the
-connection's revision from an unsaved-changes bar, with the same validation. Adding starts from
+connection's revision from an unsaved-changes bar, with the same validation. The draft keeps the
+version it started from: a refresh replaces it only while nothing is edited, and saving sends that
+version's revision, so a change made elsewhere meanwhile is refused (409) instead of reverted. A
+connection that was connected is tested again after saving, since saving resets its state.
+Health follows the same rules on both platforms: OAuth connections without stored tokens
+(`signedIn`) or asked to sign in again need a sign-in; any other `needs-auth` connection shows
+« Identifiants refusés » and is fixed in the Connexion section (« Remplacer le jeton » for a
+token, « Choisir la connexion » without sign-in), never by an OAuth sign-in. Adding starts from
 one field that accepts a URL, a command line or an `mcpServers` / `servers` / `mcp.servers`
 configuration: URLs are probed with `POST /mcps/probe` to prefill the name and pre-select the
 detected sign-in, the private-network switch appears only for private addresses and blocks
-adding until allowed, commands get their environment rows, and configurations become a
-checklist that disables servers already added and asks for missing secrets. One button adds and
-signs in, adds and tests (then opens the page), or adds every chosen server. The paste parser
+adding until allowed, and adding waits for the probe since the detected sign-in decides what is
+saved. Commands get their environment rows, and editing the command keeps the values already
+typed and the rows added by hand. Configurations become a checklist that disables servers
+already added or carrying headers other than `Authorization: Bearer` (« En-têtes non pris en
+charge »), asks for missing secrets, and never grants private network access silently: servers
+are probed without it, and those on a private address or reported private need their own
+« Autoriser le réseau privé » switch before adding. One button adds and
+signs in, adds and tests (then opens the page), or adds every chosen server. A retry never
+creates a server twice: a failed sign-in start opens the created connection's page with the
+error, and an import drops each created server from the selection as it goes. The paste parser
 (`McpInput.kt`) and connection rules (`McpModel.kt`) mirror `mcp-input.ts` and `mcp-tools.ts`
 and are tested case for case, including the suggested names.
 

@@ -31,6 +31,7 @@ import { oauthMessages, signIn, testConnection } from '../mcp-actions'
 import {
   agentsWithAccess,
   checkedLabel,
+  connectionFix,
   connectionHealth,
   enabledToolCount,
   endpointLabel,
@@ -51,6 +52,7 @@ const busy = ref<Record<string, 'test' | 'connect'>>({})
 const healthLabels: Record<ConnectionHealth, string> = {
   'error': 'Connection error',
   'sign-in': 'Sign in required',
+  'credentials': 'Credentials rejected',
   'untested': 'Not tested',
   'connected': 'Connected',
   'off': 'Off',
@@ -58,6 +60,7 @@ const healthLabels: Record<ConnectionHealth, string> = {
 const healthTones: Record<ConnectionHealth, string> = {
   'error': 'text-coral',
   'sign-in': 'text-warning',
+  'credentials': 'text-warning',
   'untested': 'text-muted',
   'connected': 'text-success',
   'off': 'text-subtle',
@@ -135,6 +138,12 @@ function reason(item: McpView) {
     return `Sign in to ${item.name} so agents can discover and call its tools.`
   if (health === 'untested')
     return 'Test the connection to discover its tools.'
+  if (health === 'credentials') {
+    return item.auth === 'bearer'
+      ? 'The server rejected the saved token. Replace it so agents can call its tools.'
+      : 'The server now asks for credentials. Choose how Cairn signs in.'
+  }
+
   const when = item.checkedAt ? ` · ${relative(item.checkedAt)}` : ''
   return `${item.error || 'The connection failed.'}${when}`
 }
@@ -219,7 +228,7 @@ const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
                 :class="healthTones[connectionHealth(item)]"
                 role="status"
               >
-                <Icon :name="connectionHealth(item) === 'error' ? TriangleAlert : connectionHealth(item) === 'sign-in' ? LogIn : RefreshCw" :size="13" class="mt-0.5 shrink-0" />{{ reason(item) }}
+                <Icon :name="connectionHealth(item) === 'error' ? TriangleAlert : connectionHealth(item) === 'sign-in' ? LogIn : connectionHealth(item) === 'credentials' ? KeyRound : RefreshCw" :size="13" class="mt-0.5 shrink-0" />{{ reason(item) }}
               </p>
               <p v-else class="mt-1.5 hidden items-center gap-2.5 text-2xs text-muted tablet:flex">
                 <span class="inline-flex items-center gap-1.5 font-semibold" :class="healthTones[connectionHealth(item)]"><span class="size-1.5 rounded-full bg-current" />{{ healthLabels[connectionHealth(item)] }}</span>
@@ -228,7 +237,7 @@ const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
               </p>
               <div v-if="section.key === 'attention'" class="relative z-1 mt-2.5 hidden gap-2 tablet:flex">
                 <UiButton
-                  v-if="connectionHealth(item) === 'sign-in' || (connectionHealth(item) === 'error' && item.auth === 'oauth')"
+                  v-if="connectionFix(item) === 'sign-in'"
                   size="small"
                   variant="primary"
                   :disabled="!!busy[item.id]"
@@ -237,12 +246,12 @@ const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
                   <Icon :name="busy[item.id] === 'connect' ? LoaderCircle : LogIn" :size="14" :class="{ 'animate-spin motion-reduce:animate-none': busy[item.id] === 'connect' }" />Sign in
                 </UiButton>
                 <UiButton
-                  v-else-if="connectionHealth(item) === 'error' && item.auth === 'bearer'"
+                  v-else-if="connectionFix(item)"
                   size="small"
                   variant="primary"
                   @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in' } })"
                 >
-                  <Icon :name="KeyRound" :size="14" />Replace token
+                  <Icon :name="KeyRound" :size="14" />{{ connectionFix(item) === 'replace-token' ? 'Replace token' : 'Choose sign-in' }}
                 </UiButton>
                 <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test')">
                   <Icon
@@ -266,7 +275,7 @@ const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
               />{{ connectionHealth(item) === 'untested' ? 'Test' : 'Retry' }}
             </UiButton>
             <UiButton
-              v-if="connectionHealth(item) === 'sign-in' || (connectionHealth(item) === 'error' && item.auth === 'oauth')"
+              v-if="connectionFix(item) === 'sign-in'"
               size="small"
               variant="primary"
               :disabled="!!busy[item.id]"
@@ -275,12 +284,12 @@ const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
               <Icon :name="busy[item.id] === 'connect' ? LoaderCircle : LogIn" :size="14" :class="{ 'animate-spin motion-reduce:animate-none': busy[item.id] === 'connect' }" />Sign in to {{ item.name }}
             </UiButton>
             <UiButton
-              v-else-if="connectionHealth(item) === 'error' && item.auth === 'bearer'"
+              v-else-if="connectionFix(item)"
               size="small"
               variant="primary"
               @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in' } })"
             >
-              <Icon :name="KeyRound" :size="14" />Replace token
+              <Icon :name="KeyRound" :size="14" />{{ connectionFix(item) === 'replace-token' ? 'Replace token' : 'Choose sign-in' }}
             </UiButton>
           </div>
           <template v-else>

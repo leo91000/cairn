@@ -136,15 +136,22 @@ private fun McpPage(
     var removing by remember { mutableStateOf<String?>(null) }
     var discarding by remember { mutableStateOf(false) }
 
-    // A refresh after saving or testing adopts the new revision unless the person is editing.
+    // [baseline] is the saved version the draft started from: edits compare with it and save
+    // against its revision, so a change made elsewhere meanwhile is a conflict, not a silent
+    // overwrite. A refresh adopts the new version unless the person is editing.
+    fun reset(to: Mcp) {
+        baseline = to
+        draft = McpPageDraft.of(to)
+    }
     LaunchedEffect(connection) {
-        if (connection != baseline) {
-            if (draft.changes(baseline).isEmpty()) draft = McpPageDraft.of(connection)
-            baseline = connection
-        }
+        if (
+            connection != baseline &&
+                (connection.id != baseline.id || draft.changes(baseline).isEmpty())
+        )
+            reset(connection)
     }
 
-    val changes = draft.changes(connection)
+    val changes = draft.changes(baseline)
     val dirty = changes.isNotEmpty()
     val current = McpSection.entries.find { it.name == section }
     val health = connectionHealth(connection)
@@ -176,19 +183,23 @@ private fun McpPage(
     }
 
     fun save() = vm.perform {
-        val payload = draft.payload(connection)
+        val base = baseline
+        val payload = draft.payload(base)
+        // Saving resets the state to « Non testé »: check again a connection that worked.
+        val retest = connection.state == "connected" && draft.enabled
         val saved =
             api.updateMcp(
-                UpdateMcpInput(
-                    id = connection.id,
-                    revision = connection.revision,
-                    connection = payload,
-                )
+                UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
             )
-        baseline = saved
-        draft = McpPageDraft.of(saved)
+        reset(saved)
         refresh()
         notify("MCP enregistré")
+        if (retest)
+            try {
+                testConnection(saved.id)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
     }
 
     val summaries =
@@ -199,15 +210,7 @@ private fun McpPage(
             McpSection.Agents to access.size.toString(),
             McpSection.Network to if (draft.allowPrivateNetwork) "Privé autorisé" else "Public",
         )
-    val accountState =
-        if (connection.auth != "oauth") ""
-        else
-            when {
-                connection.state == "connected" -> "Connecté. Les jetons se renouvellent seuls."
-                connection.state == "needs-auth" -> "Non connecté."
-                connection.checkedAt != null -> "La dernière vérification a échoué."
-                else -> "Pas encore connecté."
-            }
+    val accountState = accountState(connection)
 
     Column(Modifier.fillMaxSize().testTag("mcp-page")) {
         if (current == null)
@@ -308,7 +311,7 @@ private fun McpPage(
                         fontWeight = FontWeight.SemiBold,
                     )
                     TextButton(
-                        onClick = { draft = McpPageDraft.of(connection) },
+                        onClick = { reset(connection) },
                         enabled = !state.busy,
                     ) {
                         Text("Annuler")
@@ -366,7 +369,7 @@ private fun McpPage(
                 TextButton(
                     onClick = {
                         discarding = false
-                        draft = McpPageDraft.of(connection)
+                        reset(connection)
                         back()
                     }
                 ) {
@@ -530,23 +533,20 @@ private fun Overview(
                     McpHealth.SIGN_IN ->
                         "Connectez-vous pour que les agents découvrent et appellent les outils de ${connection.name}."
                     McpHealth.UNTESTED -> "Testez la connexion pour découvrir ses outils."
+                    McpHealth.CREDENTIALS -> credentialsReason(connection)
                     else -> connection.error.ifBlank { "La dernière vérification a échoué." }
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = content,
             )
+            val fix = connectionFix(connection)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (
-                    health == McpHealth.SIGN_IN ||
-                        (health == McpHealth.ERROR && connection.auth == "oauth")
-                )
-                    McpAction("Se connecter", true, !busy && !dirty, CairnIcons.Key, signIn)
+                if (fix == McpFix.SIGN_IN)
+                    McpAction(fix.label, true, !busy && !dirty, CairnIcons.Key, signIn)
                 if (connection.state == "needs-auth" && connection.auth == "oauth")
                     McpAction("Annuler la connexion", false, !busy, onClick = cancelSignIn)
-                else if (health == McpHealth.ERROR && connection.auth == "bearer")
-                    McpAction("Remplacer le jeton", true, icon = CairnIcons.Key) {
-                        open(McpSection.SignIn)
-                    }
+                else if (fix != null && fix != McpFix.SIGN_IN)
+                    McpAction(fix.label, true, icon = CairnIcons.Key) { open(McpSection.SignIn) }
             }
         }
     }

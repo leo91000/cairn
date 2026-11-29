@@ -1,7 +1,19 @@
 # MCP connections for agents
 
-Open **MCPs → Add MCP** to connect an external server. This is separate from the
+Open **MCPs → Add MCP** to connect an external server. Its single field accepts a
+server URL, a command line (`npx -y @playwright/mcp@latest`, with optional leading
+`NAME=value` variables) or an `mcpServers` block copied from Claude, Cursor or
+VS Code. A pasted configuration lists its servers: those already added, or that
+need headers other than `Authorization: Bearer`, are left out, and placeholders
+such as `<YOUR_TOKEN>` must be filled in before adding. This is separate from the
 manager’s inbound `/mcp` endpoint described in [MCP.md](MCP.md).
+
+The MCPs list shows connections that need someone first, with the reason and the
+action that fixes it: sign in for OAuth, replace a rejected token, choose a sign-in
+for a server that started asking for one, or test again. Each connection opens on
+its own page with an overview and **Server**, **Sign-in**, **Tools**, **Agents** and
+**Network** sections; edits are saved together against the revision they started
+from, so a change made elsewhere meanwhile is reported as a conflict.
 
 For access to Cairn itself, enable **Allow access to the current Cairn installation**
 in the agent editor instead of adding a self-connection. This supplies a private,
@@ -17,6 +29,7 @@ Agents and external clients can use the manager's own MCP tools:
 | Tool | Scope | Purpose |
 | --- | --- | --- |
 | `list_mcps` | `read` | Inspect connections, authentication state and discovered tools |
+| `probe_mcp` | `manage` | Inspect an unsaved HTTP URL without credentials: whether it answers, the sign-in it asks for, its name, anonymous tool count and private network need. Nothing is stored |
 | `create_mcp` | `manage` | Add an HTTP or command server |
 | `update_mcp` | `manage` | Replace connection settings, preserving omitted secrets |
 | `test_mcp` | `manage` | Connect and discover tools; command servers execute during testing |
@@ -49,13 +62,15 @@ MCPs UI once that request finishes to manage the self-connection itself.
 
 ## Remote servers
 
-Choose **Remote HTTP server**, enter its final Streamable HTTP endpoint, and
-select no authentication, a bearer token, or OAuth. Save, then use **Test** to
-discover tools or **Connect** to sign in. OAuth returns to the manager in the
-same browser, including on a phone; no terminal callback or laptop is needed.
+Paste its final Streamable HTTP endpoint. Before saving, Cairn probes it without
+credentials and preselects what it found: OAuth when the server publishes protected
+resource metadata, an API token when it refuses without one, or no sign-in. Choose
+**Add and sign in** for OAuth or **Add and test** otherwise. OAuth returns to the
+connection's page in the same browser, including on a phone; no terminal callback
+or laptop is needed.
 
 The callback uses the Beacon and the current installation. Register
-the URL shown under **OAuth settings** when your provider requires a pre-created client:
+the URL shown under **OAuth client and scopes** when your provider requires a pre-created client:
 
 ```text
 https://cairn.example/installations/INSTALLATION_ID/mcps/callback
@@ -71,14 +86,17 @@ OAuth uses PKCE, a ten-minute, single-use state bound to the signed-in Cairn acc
 Concurrent calls share serialized refresh handling. Reconnect starts fresh
 consent; cancelling it leaves the connection requiring sign-in.
 
-Private HTTP/DNS addresses require explicit **Allow private network endpoints**.
+Private HTTP/DNS addresses require explicit **Allow private network**, which the
+form asks for only when the address is private or plain HTTP, also per server of a
+pasted configuration; probes do not reach private addresses before it is allowed.
 This permission also applies to OAuth discovery and token endpoints. Connections
 pin the validated DNS address and reject redirects; instance metadata addresses
 are always blocked. Use the final server URL rather than a redirecting URL.
 
 ## Command servers
 
-Choose **Command in agent VM**, an executable, and one argument per line.
+Paste the command line, or choose **Command in the agent VM** in the connection's
+**Server** section and give an executable with one argument per line.
 Add credentials as environment variables, rather than command arguments.
 Executables must be available in the agent image; the built-in toolkit includes
 Node, pnpm, Python, uv, and mise. Package runners can install a server on demand.
@@ -94,8 +112,11 @@ The main agent receives all enabled connections. Other agents can inherit all
 connections or select individual ones under **Agents → Access & execution**.
 Restricted agents receive only the connections their owner grants.
 
-**Browse tools** chooses the connection-wide tool allowlist; each agent can
-narrow it further. “All tools” includes future tools. An explicit empty list
+The connection's **Tools** section chooses the connection-wide tool allowlist,
+grouped by family and marked read-only, writes or destructive from the server's
+own annotations; each agent can narrow it further. **All tools, including new
+ones** includes future tools. The **Agents** section lists the agents that reach
+the connection and links to their access. An explicit empty list
 allows no tools. Effective access is the intersection of both selections.
 
 Remote calls go through the manager gateway with a temporary run credential.

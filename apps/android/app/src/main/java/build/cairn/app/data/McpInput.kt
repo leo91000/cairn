@@ -34,6 +34,8 @@ data class McpDraft(
     /** A bearer token read from an `Authorization` header. */
     val token: String = "",
     val tokenMissing: Boolean = false,
+    /** Headers of a pasted configuration that Cairn cannot send (only `Authorization: Bearer`). */
+    val unsupportedHeaders: List<String> = emptyList(),
 )
 
 sealed interface McpPaste {
@@ -210,11 +212,24 @@ private fun commandDraft(line: String): McpDraft {
 private val JsonElement?.string: String?
     get() = (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-private fun bearer(headers: JsonElement?): String? {
-    if (headers !is JsonObject) return null
-    val entry = headers.entries.find { it.key.lowercase() == "authorization" }
-    val value = entry?.value.string?.trim() ?: return null
-    return value.replaceFirst(Regex("^bearer\\s+", RegexOption.IGNORE_CASE), "")
+private val BEARER = Regex("^bearer\\s+", RegexOption.IGNORE_CASE)
+
+/** The bearer token of an `Authorization` header, and the headers Cairn cannot send. */
+private fun headerCredentials(headers: JsonElement?): Pair<String?, List<String>> {
+    val unsupported = mutableListOf<String>()
+    var token: String? = null
+    if (headers !is JsonObject) return token to unsupported
+    for ((name, value) in headers) {
+        val text = value.string?.trim().orEmpty()
+        if (
+            name.lowercase() == "authorization" &&
+                (BEARER.containsMatchIn(text) || isPlaceholder(text))
+        )
+            token = text.replaceFirst(BEARER, "")
+        else unsupported += name
+    }
+
+    return token to unsupported
 }
 
 private fun JsonObject.describesServer() = "command" in this || "url" in this || "serverUrl" in this
@@ -251,12 +266,13 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
     val command = value["command"].string
     val server =
         if (!url.isNullOrEmpty()) {
-            val token = bearer(value["headers"])
+            val (token, unsupported) = headerCredentials(value["headers"])
             McpDraft(
                 key = key,
                 url = url.trim(),
                 token = if (token != null && !isPlaceholder(token)) token else "",
                 tokenMissing = token != null && isPlaceholder(token),
+                unsupportedHeaders = unsupported,
             )
         } else if (command != null && command.isNotBlank()) {
             val args = (value["args"] as? JsonArray)?.mapNotNull { it.string }.orEmpty()
@@ -334,9 +350,11 @@ fun looksPrivate(url: String): Boolean {
             host == "::1"
     )
         return true
+    // Unique local (fc00::/7) and link-local (fe80::/10) only for IPv6 literals: `fd.io` is public.
+    if (host.contains(':'))
+        return Regex("^(f[cd]|fe[89ab])", RegexOption.IGNORE_CASE).containsMatchIn(host)
     val octets = host.split('.').map { it.toIntOrNull() }
-    if (octets.size != 4 || octets.any { it == null })
-        return Regex("^f[cd]", RegexOption.IGNORE_CASE).containsMatchIn(host)
+    if (octets.size != 4 || octets.any { it == null }) return false
     val a = octets[0]!!
     val b = octets[1]!!
     return a == 10 ||

@@ -36,8 +36,10 @@ import build.cairn.contracts.createMcp
 import build.cairn.contracts.probeMcp
 import build.cairn.contracts.testMcp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private const val EXAMPLE_URL = "https://mcp.linear.app/mcp"
@@ -45,7 +47,7 @@ private const val EXAMPLE_COMMAND = "npx -y @playwright/mcp@latest"
 
 private fun McpDraft.input(
     auth: String = "none",
-    allowPrivateNetwork: Boolean = transport == "http" && looksPrivate(url),
+    allowPrivateNetwork: Boolean = false,
     token: String? = null,
     clientId: String = "",
     scopes: String = "",
@@ -111,12 +113,18 @@ internal fun McpAddSheet(
 
     var probe by remember { mutableStateOf<ProbeMcpOutput?>(null) }
     var probing by remember { mutableStateOf(false) }
+    // The address and private access the last finished probe was for.
+    var settled by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
     // A pasted configuration: each server keeps its own values and detected sign-in; a key mapped
     // to null is still being checked.
     var drafts by remember { mutableStateOf(emptyList<McpDraft>()) }
     var chosen by remember { mutableStateOf(emptySet<String>()) }
     var detected by remember { mutableStateOf(emptyMap<String, ProbeMcpOutput?>()) }
+    // Private network access each pasted server was explicitly granted, by key: never implied.
+    var privateAllowed by remember { mutableStateOf(emptyMap<String, Boolean>()) }
+    var generation by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
 
     var progress by remember { mutableStateOf("") }
 
@@ -129,7 +137,16 @@ internal fun McpAddSheet(
     LaunchedEffect(single) {
         val server = single ?: return@LaunchedEffect
         if (!nameEdited) name = server.name
-        if (server.transport == "stdio") env = server.env
+        if (server.transport == "stdio") {
+            // Editing the command line keeps the values already typed for the same variables and
+            // the rows added by hand.
+            val typed = env.associateBy { it.key.trim() }
+            val parsedKeys = server.env.map { it.key }.toSet()
+            env =
+                server.env.map {
+                    it.copy(value = it.value.ifEmpty { typed[it.key]?.value.orEmpty() })
+                } + env.filter { it.key.isNotBlank() && it.key.trim() !in parsedKeys }
+        }
         if (!authChosen) auth = "none"
         allowPrivate = server.transport == "http" && looksPrivate(server.url) && allowPrivate
     }
@@ -151,33 +168,49 @@ internal fun McpAddSheet(
             if (e is CancellationException) throw e
         }
         probing = false
+        settled = probed to allowPrivate
     }
+
+    /** Probes a pasted server, without private network access until the person grants it. */
+    fun detectConfig(server: McpDraft, allowed: Boolean) {
+        if (
+            server.transport != "http" ||
+                server.token.isNotEmpty() ||
+                server.tokenMissing ||
+                server.unsupportedHeaders.isNotEmpty()
+        )
+            return
+        val current = generation
+        detected = detected + (server.key to null)
+        scope.launch {
+            try {
+                val result =
+                    vm.api.probeMcp(ProbeMcpInput(url = server.url, allowPrivateNetwork = allowed))
+                if (current == generation) detected = detected + (server.key to result)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (current == generation) detected = detected - server.key
+            }
+        }
+    }
+
+    fun needsPrivate(server: McpDraft) =
+        server.transport == "http" &&
+            (looksPrivate(server.url) || detected[server.key]?.privateNetwork == true)
 
     val configured = (parsed as? McpPaste.Config)?.drafts
     LaunchedEffect(configured) {
         val list = configured ?: return@LaunchedEffect
+        generation++
         drafts = list
-        chosen = list.filter { existing(it) == null }.map { it.key }.toSet()
+        chosen =
+            list
+                .filter { existing(it) == null && it.unsupportedHeaders.isEmpty() }
+                .map { it.key }
+                .toSet()
         detected = emptyMap()
-        for (server in
-            list.filter { it.transport == "http" && it.token.isEmpty() && !it.tokenMissing }) {
-            detected = detected + (server.key to null)
-            launch {
-                try {
-                    val result =
-                        vm.api.probeMcp(
-                            ProbeMcpInput(
-                                url = server.url,
-                                allowPrivateNetwork = looksPrivate(server.url),
-                            )
-                        )
-                    detected = detected + (server.key to result)
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    detected = detected - server.key
-                }
-            }
-        }
+        privateAllowed = emptyMap()
+        list.forEach { detectConfig(it, allowed = false) }
     }
 
     val host =
@@ -194,13 +227,17 @@ internal fun McpAddSheet(
     val selected = drafts.filter { it.key in chosen }
     val missingSingle = env.count { it.key.isNotBlank() && it.value.isEmpty() }
     val missingConfig = selected.sumOf { it.missing() }
+    val privateConfig = selected.count { needsPrivate(it) && privateAllowed[it.key] != true }
     val blocked =
         when (parsed) {
-            is McpPaste.Config -> selected.isEmpty() || missingConfig > 0
+            is McpPaste.Config -> selected.isEmpty() || missingConfig > 0 || privateConfig > 0
             is McpPaste.Url ->
                 name.isBlank() ||
                     (auth == "bearer" && token.isEmpty()) ||
-                    (privateAddress && !allowPrivate)
+                    (privateAddress && !allowPrivate) ||
+                    // The detected sign-in decides what is saved: wait for it.
+                    probing ||
+                    settled != (parsed.draft.url to allowPrivate)
             is McpPaste.Command -> name.isBlank() || missingSingle > 0
             else -> true
         }
@@ -215,9 +252,13 @@ internal fun McpAddSheet(
     val hint =
         when {
             parsed is McpPaste.Config ->
-                if (missingConfig > 0)
-                    "Renseignez ${plural(missingConfig, "valeur")} pour continuer."
-                else "Chaque serveur est testé juste après son ajout."
+                when {
+                    missingConfig > 0 ->
+                        "Renseignez ${plural(missingConfig, "valeur")} pour continuer."
+                    privateConfig > 0 ->
+                        "Autorisez le réseau privé pour les serveurs qui en ont besoin, ou retirez-les."
+                    else -> "Chaque serveur est testé juste après son ajout."
+                }
             signsIn ->
                 "${name.ifBlank { "Le fournisseur" }} s’ouvre pour approuver l’accès, puis vous revenez ici."
             single != null -> "Cairn teste la connexion juste après l’ajout."
@@ -245,7 +286,16 @@ internal fun McpAddSheet(
         refresh()
         if (http && auth == "oauth") {
             progress = "Ouverture de la connexion…"
-            beginSignIn(context, created.id)
+            try {
+                beginSignIn(context, created.id)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // The connection exists: continue on its page rather than offering to create it
+                // again.
+                report(e)
+                opened(mcpRoute(created.id))
+                return
+            }
             opened(mcpRoute(created.id, signingIn = true))
             return
         }
@@ -262,26 +312,36 @@ internal fun McpAddSheet(
 
     suspend fun CairnViewModel.addConfig() {
         val added = mutableListOf<String>()
-        for (server in selected) {
-            val found = detected[server.key]?.takeIf { it.reachable }?.auth
-            val kind = if (server.token.isNotEmpty()) "bearer" else found ?: "none"
-            progress = "Ajout de ${server.name}…"
-            val created =
-                api.createMcp(
-                    server.input(auth = kind, token = server.token.takeIf { kind == "bearer" })
-                )
-            added += created.id
-            if (kind != "oauth") {
-                progress = "Test de ${server.name}…"
-                try {
-                    api.testMcp(McpIdInput(created.id))
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
+        try {
+            for (server in selected) {
+                val found = detected[server.key]?.takeIf { it.reachable }?.auth
+                val kind = if (server.token.isNotEmpty()) "bearer" else found ?: "none"
+                progress = "Ajout de ${server.name}…"
+                val created =
+                    api.createMcp(
+                        server.input(
+                            auth = kind,
+                            allowPrivateNetwork =
+                                server.transport == "http" && privateAllowed[server.key] == true,
+                            token = server.token.takeIf { kind == "bearer" },
+                        )
+                    )
+                added += created.id
+                // A retry after a failure must not create this server again.
+                chosen = chosen - server.key
+                if (kind != "oauth") {
+                    progress = "Test de ${server.name}…"
+                    try {
+                        api.testMcp(McpIdInput(created.id))
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                    }
                 }
             }
+        } finally {
+            withContext(NonCancellable) { runCatching { refresh() } }
         }
 
-        refresh()
         notify(plural(added.size, "MCP ajouté", "MCP ajoutés"))
         close()
     }
@@ -543,7 +603,19 @@ internal fun McpAddSheet(
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             ImportRow(
                                 server,
-                                already = existing(server) != null,
+                                unavailable =
+                                    when {
+                                        existing(server) != null -> "Déjà ajouté"
+                                        server.unsupportedHeaders.isNotEmpty() ->
+                                            "En-têtes non pris en charge"
+                                        else -> null
+                                    },
+                                needsPrivate = needsPrivate(server),
+                                privateAllowed = privateAllowed[server.key] == true,
+                                allowPrivate = { allowed ->
+                                    privateAllowed = privateAllowed + (server.key to allowed)
+                                    detectConfig(server, allowed)
+                                },
                                 checked = server.key in chosen,
                                 detection = detected[server.key],
                                 checking =
@@ -686,13 +758,18 @@ internal fun AuthChoice(
 @Composable
 private fun ImportRow(
     server: McpDraft,
-    already: Boolean,
+    /** Why the server cannot be added: already there, or headers Cairn cannot send. */
+    unavailable: String?,
+    needsPrivate: Boolean,
+    privateAllowed: Boolean,
+    allowPrivate: (Boolean) -> Unit,
     checked: Boolean,
     detection: ProbeMcpOutput?,
     checking: Boolean,
     toggle: (Boolean) -> Unit,
     edit: ((McpDraft) -> McpDraft) -> Unit,
 ) {
+    val already = unavailable != null
     Column(
         Modifier.fillMaxWidth()
             .testTag("mcp-import-${server.key}")
@@ -734,9 +811,9 @@ private fun ImportRow(
             Spacer(Modifier.width(8.dp))
             val missing = server.missing()
             when {
-                already ->
+                unavailable != null ->
                     Pill(
-                        "Déjà ajouté",
+                        unavailable,
                         MaterialTheme.colorScheme.surfaceVariant,
                         MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -756,6 +833,21 @@ private fun ImportRow(
                 else -> Pill("Prêt", signal.success.copy(alpha = 0.14f), signal.success)
             }
         }
+        if (!already && needsPrivate)
+            Column(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(signal.warningSoft)
+                    .padding(horizontal = 12.dp)
+            ) {
+                SwitchRow(
+                    "Autoriser le réseau privé",
+                    "Adresse privée ou HTTP.",
+                    privateAllowed,
+                    description = "Autoriser le réseau privé pour ${server.name}",
+                    change = allowPrivate,
+                )
+            }
         if (!already && checked) {
             Field(
                 "Nom de ${server.key.ifBlank { "ce serveur" }}",

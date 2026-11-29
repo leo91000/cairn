@@ -7,6 +7,10 @@ import type { Transport } from './Transport'
 export interface McpView {
   hasToken: boolean
   hasClientSecret: boolean
+  /**
+   * OAuth tokens are stored: the connection has been signed in.
+   */
+  signedIn: boolean
   envKeys: Array<string>
   callbackUrl: string
   id: string

@@ -122,6 +122,25 @@ class McpInputTest {
     }
 
     @Test
+    fun flagsHeadersCairnCannotSendInsteadOfDroppingThem() {
+        val parsed =
+            config(
+                """{"mcpServers":{""" +
+                    """"keyed":{"url":"https://a.example.com/mcp","headers":{"X-API-Key":"abc"}},""" +
+                    """"basic":{"url":"https://b.example.com/mcp","headers":{"Authorization":"Basic dXNlcg=="}},""" +
+                    """"bearer":{"url":"https://c.example.com/mcp","headers":{"Authorization":"Bearer abc"}}}}"""
+            )
+        assertEquals(
+            listOf(
+                Triple("keyed", "", listOf("X-API-Key")),
+                Triple("basic", "", listOf("Authorization")),
+                Triple("bearer", "abc", emptyList()),
+            ),
+            parsed.drafts.map { Triple(it.key, it.token, it.unsupportedHeaders) },
+        )
+    }
+
+    @Test
     fun acceptsVsCodeNestedAndSingleServerShapes() {
         val vscode = config("""{"servers":{"a":{"url":"https://a.example.com/mcp"}}}""")
         assertEquals(listOf("a"), vscode.drafts.map { it.key })
@@ -178,9 +197,17 @@ class McpInputTest {
                 "https://10.0.0.4",
                 "https://172.20.1.1",
                 "https://[::1]:3000",
+                "https://[fd00::4]/mcp",
+                "https://[fe80::1]/mcp",
             )) assertTrue(url, looksPrivate(url))
         for (url in
-            listOf("https://mcp.linear.app/mcp", "https://8.8.8.8", "not a url")) assertFalse(
+            listOf(
+                "https://mcp.linear.app/mcp",
+                "https://8.8.8.8",
+                "not a url",
+                "https://fcm.example.com/mcp",
+                "https://fd.io/mcp",
+            )) assertFalse(
             url,
             looksPrivate(url),
         )

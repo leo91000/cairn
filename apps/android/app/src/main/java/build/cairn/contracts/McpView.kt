@@ -24,6 +24,7 @@ data class McpView(
     val name: String = "",
     val revision: Long = 0,
     val scopes: String = "",
+    val signedIn: Boolean = false,
     val state: String = "untested",
     val tools: List<McpTool> = listOf(),
     val transport: String = "http",

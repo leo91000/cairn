@@ -4,6 +4,7 @@ import { expect, it } from 'vitest'
 import { MAIN_AGENT_ID } from '../../../packages/contracts/constants'
 import {
   agentsWithAccess,
+  connectionFix,
   connectionHealth,
   enabledToolCount,
   endpointLabel,
@@ -76,10 +77,37 @@ it('lists the agents a connection serves and the tools each may call', () => {
 })
 
 it('names connection health and endpoints the way the list shows them', () => {
-  expect(connectionHealth({ enabled: false, state: 'error', auth: 'none' })).toBe('off')
-  expect(connectionHealth({ enabled: true, state: 'untested', auth: 'oauth' })).toBe('sign-in')
-  expect(connectionHealth({ enabled: true, state: 'untested', auth: 'bearer' })).toBe('untested')
-  expect(connectionHealth({ enabled: true, state: 'connected', auth: 'oauth' })).toBe('connected')
+  const health = (fields: Partial<Parameters<typeof connectionHealth>[0]>) => connectionHealth({
+    enabled: true,
+    state: 'untested',
+    auth: 'none',
+    signedIn: false,
+    ...fields,
+  })
+  expect(health({ enabled: false, state: 'error' })).toBe('off')
+  expect(health({ auth: 'oauth' })).toBe('sign-in')
+  // Saving resets the state; a signed-in connection only needs a new test.
+  expect(health({ auth: 'oauth', signedIn: true })).toBe('untested')
+  expect(health({ auth: 'oauth', signedIn: true, state: 'needs-auth' })).toBe('sign-in')
+  expect(health({ auth: 'bearer' })).toBe('untested')
+  expect(health({ auth: 'oauth', state: 'connected' })).toBe('connected')
+  // A rejected token is not fixed by an OAuth sign-in.
+  expect(health({ auth: 'bearer', state: 'needs-auth' })).toBe('credentials')
+  const fix = (fields: Partial<Parameters<typeof connectionFix>[0]>) => connectionFix({
+    enabled: true,
+    state: 'needs-auth',
+    auth: 'none',
+    signedIn: false,
+    transport: 'http',
+    ...fields,
+  })
+  expect(fix({ auth: 'bearer' })).toBe('replace-token')
+  expect(fix({ auth: 'none' })).toBe('choose-sign-in')
+  expect(fix({ auth: 'oauth' })).toBe('sign-in')
+  expect(fix({ auth: 'oauth', state: 'error' })).toBe('sign-in')
+  expect(fix({ auth: 'none', state: 'error' })).toBeNull()
+  expect(fix({ transport: 'stdio' })).toBeNull()
+  expect(fix({ auth: 'oauth', state: 'connected' })).toBeNull()
   expect(endpointLabel({
     transport: 'http',
     url: 'https://mcp.linear.app/mcp',

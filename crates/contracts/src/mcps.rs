@@ -153,6 +153,8 @@ pub struct McpView {
     pub server: McpServer,
     pub has_token: bool,
     pub has_client_secret: bool,
+    /// OAuth tokens are stored: the connection has been signed in.
+    pub signed_in: bool,
     pub env_keys: Vec<String>,
     pub callback_url: String,
 }

@@ -20,6 +20,8 @@ export interface McpDraft {
   /** A bearer token read from an `Authorization` header. */
   token: string
   tokenMissing: boolean
+  /** Headers of a pasted configuration that Cairn cannot send (only `Authorization: Bearer`). */
+  unsupportedHeaders: string[]
 }
 
 export type McpPaste
@@ -44,6 +46,7 @@ function draft(fields: Partial<McpDraft>): McpDraft {
     env: [],
     token: '',
     tokenMissing: false,
+    unsupportedHeaders: [],
     ...fields,
   }
 }
@@ -176,14 +179,21 @@ function commandDraft(line: string) {
   return server
 }
 
-function bearer(headers: unknown) {
+/** The bearer token of an `Authorization` header, and the headers Cairn cannot send. */
+function headerCredentials(headers: unknown) {
+  const unsupported: string[] = []
+  let token: string | null = null
   if (!headers || typeof headers !== 'object')
-    return null
-  const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === 'authorization')
-  const value = typeof entry?.[1] === 'string' ? entry[1].trim() : null
-  if (value === null)
-    return null
-  return value.replace(/^bearer\s+/i, '')
+    return { token, unsupported }
+  for (const [name, value] of Object.entries(headers)) {
+    const text = typeof value === 'string' ? value.trim() : ''
+    if (name.toLowerCase() === 'authorization' && (/^bearer\s+/i.test(text) || isPlaceholder(text)))
+      token = text.replace(/^bearer\s+/i, '')
+    else
+      unsupported.push(name)
+  }
+
+  return { token, unsupported }
 }
 
 function serverMap(root: Record<string, unknown>): Record<string, unknown> | null {
@@ -209,12 +219,13 @@ function configDraft(key: string, value: unknown): McpDraft | null {
   const url = [entry.url, entry.serverUrl, entry.httpUrl].find(item => typeof item === 'string') as string | undefined
   let server: McpDraft
   if (url) {
-    const token = bearer(entry.headers)
+    const { token, unsupported } = headerCredentials(entry.headers)
     server = draft({
       key,
       url: url.trim(),
       token: token && !isPlaceholder(token) ? token : '',
       tokenMissing: token !== null && isPlaceholder(token),
+      unsupportedHeaders: unsupported,
     })
   }
   else if (typeof entry.command === 'string' && entry.command.trim()) {
@@ -305,8 +316,10 @@ export function looksPrivate(url: string) {
   if (parsed.protocol === 'http:' || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host === '::1')
     return true
   const octets = host.split('.').map(Number)
+  if (host.includes(':'))
+    return /^f[cd]/i.test(host) || /^fe[89ab]/i.test(host)
   if (octets.length !== 4 || octets.some(octet => !Number.isInteger(octet)))
-    return /^f[cd]/i.test(host)
+    return false
   const [a, b] = octets as [number, number, number, number]
   return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127)
 }

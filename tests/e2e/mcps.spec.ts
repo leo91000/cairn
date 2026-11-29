@@ -429,15 +429,25 @@ test('imports the servers of a pasted client configuration', async ({ page, work
     mcpServers: {
       'notes': { command: 'printf', args: ['notes'] },
       'secret-notes': { command: 'printf', args: ['secret'], env: { NOTES_TOKEN: '<YOUR_TOKEN>' } },
+      'local-docs': { url: 'http://127.0.0.1:9/mcp' },
+      'keyed': { url: 'https://keyed.example.com/mcp', headers: { 'X-API-Key': 'synthetic' } },
     },
   }, null, 2))
-  await expect(dialog.getByTestId('mcp-detection')).toContainText('2 servers found')
-  await expect(dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true })).toBeDisabled()
+  await expect(dialog.getByTestId('mcp-detection')).toContainText('4 servers found')
+  await expect(dialog.getByText('Headers not supported', { exact: true })).toBeVisible()
+  await expect(dialog.getByLabel('Add Keyed', { exact: true })).toBeDisabled()
+  const add = dialog.getByRole('button', { name: 'Add 3 MCPs', exact: true })
   await dialog.getByLabel('NOTES_TOKEN for Secret Notes').fill('synthetic-notes-token')
-  await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+  // A private address is never granted network access silently.
+  await expect(add).toBeDisabled()
+  await dialog.getByRole('switch', { name: 'Allow private network for Local Docs' }).check()
+  await add.click()
   await expect(dialog).toBeHidden()
-  const added = (await workspace.api('/api/mcps')).map((item: { name: string, envKeys: string[] }) => [item.name, item.envKeys])
-  expect(added).toEqual(expect.arrayContaining([['Notes', []], ['Secret Notes', ['NOTES_TOKEN']]]))
+  const saved = await workspace.api('/api/mcps')
+  const added = saved.map((item: { name: string, envKeys: string[] }) => [item.name, item.envKeys])
+  expect(added).toEqual(expect.arrayContaining([['Notes', []], ['Secret Notes', ['NOTES_TOKEN']], ['Local Docs', []]]))
+  expect(saved.find((item: { name: string }) => item.name === 'Local Docs').allowPrivateNetwork).toBe(true)
+  expect(saved.some((item: { name: string }) => item.name === 'Keyed')).toBe(false)
   for (const name of ['Notes', 'Secret Notes'])
     await expect(page.locator('.mcp-row').filter({ has: page.getByRole('link', { name, exact: true }) })).toBeVisible()
 })

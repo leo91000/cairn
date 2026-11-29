@@ -102,6 +102,7 @@ fun agentsWithAccess(agents: List<Agent>, connection: Mcp): List<AgentAccess> {
 enum class McpHealth(val label: String) {
     ERROR("Erreur de connexion"),
     SIGN_IN("Connexion requise"),
+    CREDENTIALS("Identifiants refusés"),
     UNTESTED("Non testé"),
     CONNECTED("Connecté"),
     OFF("Désactivé"),
@@ -111,15 +112,59 @@ fun connectionHealth(connection: Mcp): McpHealth =
     when {
         !connection.enabled -> McpHealth.OFF
         connection.state == "error" -> McpHealth.ERROR
-        connection.state == "needs-auth" ||
-            (connection.state == "untested" && connection.auth == "oauth") -> McpHealth.SIGN_IN
+        connection.auth == "oauth" &&
+            (connection.state == "needs-auth" ||
+                (connection.state == "untested" && !connection.signedIn)) -> McpHealth.SIGN_IN
+        // A rejected token, or a server that started asking for credentials: OAuth cannot fix it.
+        connection.state == "needs-auth" -> McpHealth.CREDENTIALS
         connection.state == "connected" -> McpHealth.CONNECTED
         else -> McpHealth.UNTESTED
     }
 
 /** Connections that cannot serve agents until someone acts. */
 fun needsAttention(connection: Mcp) =
-    connectionHealth(connection) in setOf(McpHealth.ERROR, McpHealth.SIGN_IN, McpHealth.UNTESTED)
+    connectionHealth(connection) in
+        setOf(McpHealth.ERROR, McpHealth.SIGN_IN, McpHealth.CREDENTIALS, McpHealth.UNTESTED)
+
+/** The action that repairs a connection's sign-in, besides testing it again. */
+enum class McpFix(val label: String) {
+    SIGN_IN("Se connecter"),
+    REPLACE_TOKEN("Remplacer le jeton"),
+    CHOOSE_SIGN_IN("Choisir la connexion"),
+}
+
+fun connectionFix(connection: Mcp): McpFix? {
+    val health = connectionHealth(connection)
+    if (
+        connection.transport == "stdio" ||
+            health !in setOf(McpHealth.SIGN_IN, McpHealth.CREDENTIALS, McpHealth.ERROR)
+    )
+        return null
+    return when {
+        connection.auth == "oauth" -> McpFix.SIGN_IN
+        connection.auth == "bearer" -> McpFix.REPLACE_TOKEN
+        health == McpHealth.CREDENTIALS -> McpFix.CHOOSE_SIGN_IN
+        else -> null
+    }
+}
+
+/** Why a server refuses its credentials, as the list and the page say it. */
+fun credentialsReason(connection: Mcp) =
+    if (connection.auth == "bearer")
+        "Le serveur a refusé le jeton enregistré. Remplacez-le pour que les agents puissent appeler ses outils."
+    else "Le serveur demande maintenant des identifiants. Choisissez comment Cairn se connecte."
+
+/** The OAuth account's state on the connection page; empty for other sign-ins. */
+fun accountState(connection: Mcp): String =
+    when {
+        connection.auth != "oauth" -> ""
+        connection.state == "connected" -> "Connecté. Les jetons se renouvellent seuls."
+        connection.state == "needs-auth" || !connection.signedIn ->
+            if (connection.signedIn) "Le fournisseur demande de se reconnecter."
+            else "Pas encore connecté."
+        connection.state == "error" -> "Connecté, mais le dernier test a échoué."
+        else -> "Connecté. Testez pour vérifier la connexion."
+    }
 
 /** Host and path, or the command line, as the list shows them. */
 fun endpointLabel(connection: Mcp): String =
