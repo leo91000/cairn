@@ -413,7 +413,7 @@ async fn client(
             Some(previous) if previous != issuer => {
                 return Err(Error::unauthorized(ISSUER_CHANGED));
             }
-            None => {
+            None if authorization_redirect.is_some() => {
                 s.mcps
                     .update_secrets_live(
                         s,
@@ -425,6 +425,8 @@ async fn client(
                     )
                     .await?;
             }
+            // A legacy refresh can use its stored discovery without writing
+            // credentials before the token exchange is complete.
             _ => {}
         }
         return Ok(OAuthClient {
