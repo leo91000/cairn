@@ -1336,15 +1336,26 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
         (2, 40960, 40960, "queued legacy reservation"),
         (3, 40960, 40960, "unacknowledged retirement"),
         (4, 32768, 40960, "replay an allowance already issued"),
-        (5, 40960, 49152, "physical retirement confirmed"),
-        (6, 49152, 57344, "active-only reservations"),
         (
-            7,
+            5,
+            40960,
+            40960,
+            "retirement receipt without a coherent observation",
+        ),
+        (
+            6,
+            40960,
+            49152,
+            "coherent observation after physical retirement",
+        ),
+        (7, 49152, 57344, "active-only reservations"),
+        (
+            8,
             57344,
             57344,
             "basic reconnect keeps negotiated capacity closed",
         ),
-        (8, 57344, 65536, "extended observations resume growth"),
+        (9, 57344, 65536, "extended observations resume growth"),
     ] {
         if boot_ms == 3 || boot_ms == 5 {
             let mut state = json!({"id": reclaim, "victim": victim});
@@ -1372,10 +1383,13 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
             }
         });
         body["nativeCapacityReport"] = true.into();
-        if boot_ms >= 3 && boot_ms != 7 {
+        if boot_ms >= 3 && boot_ms != 8 {
             body["nativeDiskCapacity"] = json!({ "stamp": {"bootId": boot, "bootMs": boot_ms} });
+            if boot_ms != 5 {
+                body["nativeDiskCapacity"]["independentStorageGeneration"] = "".into();
+            }
         }
-        if boot_ms == 6 {
+        if boot_ms == 7 {
             let mut retained = serde_json::Map::new();
             let mut quotas = serde_json::Map::new();
             let mut footprints = serde_json::Map::new();
@@ -1413,7 +1427,7 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
         assert_eq!(response.status(), StatusCode::OK);
         let reply = read_json(response).await;
         assert_eq!(reply["nativeCapacityReport"], true);
-        if boot_ms == 7 {
+        if boot_ms == 8 {
             assert!(reply["diskGrowth"].is_null());
             assert_eq!(
                 f.service
