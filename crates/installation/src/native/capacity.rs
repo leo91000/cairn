@@ -464,6 +464,9 @@ fn retained_credits(
         let entry = entry?;
         let run = entry.file_name().to_string_lossy().into_owned();
         if credits.len() >= 4096 {
+            // Directory order is arbitrary. A partial inventory can provide
+            // ordinary reuse credits but must not justify a retirement.
+            reclaimable.clear();
             break;
         }
         if !entry.file_type()?.is_dir()

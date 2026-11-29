@@ -472,6 +472,9 @@ impl Execution<'_> {
                 policy: storage_policy,
             },
             chat,
+            requires_project_archives: (prepared["backend"] == "native"
+                && placement["requiresProjectArchives"] == true)
+                .then_some(true),
             environment_protocol: supports_environment.then_some(1),
             turn_id: supports_environment.then_some(self.turn.as_str()),
         };

@@ -42,6 +42,8 @@ pub(super) struct InitialPreparationBound {
     pub staging_inodes: u64,
     /// Bytes that must be transferred even when optional cache paths hit.
     pub required_staging_bytes: u64,
+    /// The partial seed can fit but the full transfer exceeds its protocol limit.
+    pub requires_archives: bool,
     home: WorkSeed,
     project: WorkSeed,
 }
@@ -68,34 +70,43 @@ pub(super) fn initial_preparation_bound(run: &Value) -> InitialPreparationBound 
         .into_iter()
         .filter(|project| project["sourceMode"] != "local")
         .count() as u64;
-    let mut bound = preparation_bound(SEED_BUDGET_BYTES, super::files::MAX_ENTRIES, archives);
+    let mut bound = preparation_bound(
+        SEED_BUDGET_BYTES,
+        super::files::MAX_ENTRIES,
+        archives,
+        false,
+    );
     bound.home.inodes += archives * (crate::project_archives::MAX_ARCHIVE_ENTRIES as u64 + 1);
     bound
 }
 
-fn preparation_bound(payload: u64, seed_entries: u64, archives: u64) -> InitialPreparationBound {
+fn preparation_bound(
+    payload: u64,
+    seed_entries: u64,
+    archives: u64,
+    requires_archives: bool,
+) -> InitialPreparationBound {
     let seed = payload
         + (seed_entries + 3) * super::files::ENTRY_ALLOCATION
         + skill_cache::CACHE_WRITE_MARGIN
         + 2 * crate::native::disk::MIB;
     let entries = seed_entries + skill_cache::MAX_ENTRIES as u64 + 8;
-    if archives == 0 {
-        return InitialPreparationBound {
-            staging_bytes: seed,
-            staging_inodes: entries,
-            required_staging_bytes: 0,
-            home: WorkSeed {
-                payload_bytes: payload,
-                inodes: entries,
-            },
-            project: WorkSeed::default(),
-        };
-    }
     // A full replacement can coexist with a partial seed and its archive cache.
+    let transfers = if archives > 0 && !requires_archives {
+        2
+    } else {
+        1
+    };
+    let archive_bytes = if archives > 0 {
+        crate::project_archives::CACHE_BYTES + crate::native::disk::MIB
+    } else {
+        0
+    };
     InitialPreparationBound {
-        staging_bytes: 2 * seed + crate::project_archives::CACHE_BYTES + crate::native::disk::MIB,
-        staging_inodes: 2 * entries + 2 * archives,
+        staging_bytes: transfers * seed + archive_bytes,
+        staging_inodes: transfers * entries + 2 * archives,
         required_staging_bytes: 0,
+        requires_archives,
         home: WorkSeed {
             payload_bytes: payload,
             inodes: entries,
@@ -116,19 +127,27 @@ pub(super) fn prepared_seed_bound(
         .ok_or_else(|| Error::bad("Prepared project is outside the run's seed."))?;
     let mut home = WorkSeed::default();
     let mut project = WorkSeed::default();
+    let mut partial = WorkSeed::default();
+    let mut full_required_bytes = 0u64;
     let mut required_staging_bytes = 0u64;
     let (bytes, entries) = super::files::staging_inventory_with(
         root,
         |path| initial_seed_path(path, None),
         |path, length| {
-            if !(archives > 0 && path.starts_with(project_path))
-                && !path.starts_with("home/.agents/skills")
-            {
-                required_staging_bytes = required_staging_bytes.saturating_add(length);
+            let part_of_project = path.starts_with(project_path);
+            if !part_of_project {
+                partial.payload_bytes = partial.payload_bytes.saturating_add(length);
+                partial.inodes += 1;
+            }
+            if !path.starts_with("home/.agents/skills") {
+                full_required_bytes = full_required_bytes.saturating_add(length);
+                if !part_of_project || archives == 0 {
+                    required_staging_bytes = required_staging_bytes.saturating_add(length);
+                }
             }
             let work = if path.starts_with("home") {
                 &mut home
-            } else if path.starts_with(project_path) {
+            } else if part_of_project {
                 &mut project
             } else {
                 return;
@@ -138,12 +157,17 @@ pub(super) fn prepared_seed_bound(
         },
     )?;
     let payload = bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION));
-    if payload > SEED_BUDGET_BYTES {
-        return Err(Error::too_large(
-            "The full native seed exceeds the transfer limit.",
-        ));
-    }
-    let mut bound = preparation_bound(payload, entries, archives);
+    let requires_archives = full_required_bytes > SEED_BUDGET_BYTES;
+    let mut bound = if requires_archives {
+        if archives == 0 || required_staging_bytes > SEED_BUDGET_BYTES {
+            return Err(Error::too_large(
+                "The native seed exceeds the transfer limit.",
+            ));
+        }
+        preparation_bound(partial.payload_bytes, partial.inodes, archives, true)
+    } else {
+        preparation_bound(payload, entries, archives, false)
+    };
     // The initial transfer includes attachments and prior staging generations.
     // Only the current project and the provider home are copied into the quota.
     home.inodes += skill_cache::MAX_ENTRIES as u64 + 8;
@@ -240,11 +264,18 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         "plan" => {
             let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
                 "credentialFiles": crate::execution::credential_files(&root).await });
-            if plan["backend"] == "native"
-                && let Some(archives) =
-                    crate::project_archives::run_archives(s, &run, &root, &plan).await?
-            {
-                descriptor["projectArchives"] = serde_json::to_value(archives)?;
+            if plan["backend"] == "native" {
+                match crate::project_archives::run_archives(s, &run, &root, &plan).await? {
+                    Some(archives) => {
+                        descriptor["projectArchives"] = serde_json::to_value(archives)?;
+                    }
+                    None if plan["requiresProjectArchives"] == true => {
+                        return Err(Error::too_large(
+                            "Project archives are unavailable and the full native seed exceeds the transfer limit.",
+                        ));
+                    }
+                    None => {}
+                }
             }
             Ok(Json(descriptor).into_response())
         }
@@ -1438,6 +1469,33 @@ mod native_inbox_tests {
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[test]
+    fn archived_projects_and_partial_seed_have_separate_transfer_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("workspace");
+        let inbox = root.path().join("chat-input");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        let gib = 1024 * crate::native::disk::MIB;
+        for index in 0..31 {
+            std::fs::File::create(project.join(format!("source-{index}")))
+                .unwrap()
+                .set_len(gib)
+                .unwrap();
+        }
+        let attachment = std::fs::File::create(inbox.join("attachment")).unwrap();
+        attachment.set_len(2 * gib).unwrap();
+
+        assert!(prepared_seed_bound(root.path(), &project, 0).is_err());
+        let bound = prepared_seed_bound(root.path(), &project, 1).unwrap();
+        assert!(bound.requires_archives);
+        assert_eq!(bound.required_staging_bytes, 2 * gib);
+        assert_eq!(bound.workload(false).payload_bytes, 31 * gib);
+        assert!(bound.staging_bytes < 5 * gib);
+        attachment.set_len(33 * gib).unwrap();
+        assert!(prepared_seed_bound(root.path(), &project, 1).is_err());
+    }
 
     #[test]
     fn measured_staging_includes_attachments_but_uses_only_work_quota_for_project_and_home() {

@@ -69,6 +69,12 @@ fn pressure_reclaim_key(node: &str) -> String {
     format!("{PRESSURE_RECLAIMS}:{node}")
 }
 
+/// A revoked node cannot return to this fleet or confirm erasure. Release
+/// the requester's placement barrier without recording any reclaimed bytes.
+pub(crate) fn abandon_revoked_reclaim(db: &Db<'_>, node: &str) -> Result<()> {
+    db.remove(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))
+}
+
 /// A request must give its existing retirement time to settle before
 /// considering victims on another node.
 pub(crate) fn requesting_reclaims(db: &Db<'_>, run: &Value) -> Result<Vec<String>> {

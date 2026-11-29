@@ -477,7 +477,13 @@ async fn reserve_with_preparation(
         let pressure = match outcome {
             Reservation::Ready(result) => {
                 return result
-                    .map(Some)
+                    .map(|mut placement| {
+                        if matches!(proof, PreparationProof::Measured(bound) if bound.requires_archives)
+                        {
+                            placement["requiresProjectArchives"] = true.into();
+                        }
+                        Some(placement)
+                    })
                     .map_err(|error| invalid_seed.unwrap_or(error));
             }
             Reservation::Pressure(Pressure::InspectPreparation) => {
@@ -1228,7 +1234,11 @@ impl Snapshot {
             return Ok(None);
         }
         let can_expire = db.conversation_retention()?.inactivity_days != 0
-            && !matches!(request.preparation, PreparationProof::Unavailable);
+            && match request.preparation {
+                PreparationProof::Unavailable => false,
+                PreparationProof::Measured(bound) => !bound.requires_archives,
+                _ => true,
+            };
         let inspect_source = matches!(request.preparation, PreparationProof::InspectSource);
         let preferred = if ready.is_some() {
             let Some(node) = self.preferred_destination(request, configured).or_else(|| {
@@ -1394,6 +1404,7 @@ impl Snapshot {
             if proven_shortfall == 0 && !inspect_source {
                 continue;
             }
+            let required_prefix = peak_needed.max(proven_shortfall);
 
             let mut victims = Vec::new();
             let mut measured = 0u64;
@@ -1465,14 +1476,14 @@ impl Snapshot {
                 continue;
             }
             victims.sort_unstable();
-            // Resolve any unknown within the oldest prefix before using its
-            // byte total to justify expiry. A newer proof cannot stand in for
-            // a smaller or larger environment in that prefix.
+            // Verify that a measured oldest-first prefix can cover the peak.
+            // Proven pressure permits one retirement. A fresh observation
+            // must independently justify each later retirement.
             let mut recovered = 0u64;
             let mut prefix_end = None;
             for (item, bytes) in &victims {
                 recovered = recovered.saturating_add(*bytes);
-                if recovered >= proven_shortfall {
+                if recovered >= required_prefix {
                     prefix_end = Some(item);
                     break;
                 }
@@ -1481,14 +1492,14 @@ impl Snapshot {
                 .as_ref()
                 .is_some_and(|unknown| prefix_end.is_none_or(|end| unknown < end))
             {
-                if measured.saturating_add(possible) >= peak_needed
+                if measured.saturating_add(possible) >= required_prefix
                     && super::disk_capacity::wait_for_measurement(db, id)?
                 {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
                 }
                 continue;
             }
-            if prefix_end.is_some() && recovered >= peak_needed {
+            if prefix_end.is_some() {
                 return Ok(Some(Pressure::Reclaim {
                     node: id.to_owned(),
                     name: text(node, "name").to_owned(),
@@ -2822,6 +2833,25 @@ mod tests {
                 assert_eq!(ready_without_archive_overlap.node["id"], fallback);
                 assert!(snapshot.pressure(db, &archive_overlap, true, Some(&ready_without_archive_overlap), &HashSet::new())?.is_none(),
                     "the possible archive overlap was the entire shortfall");
+                git_run["resources"]["diskMiB"] = (23 * 1024 + 512).into();
+                let mut with_proven_pressure =
+                    Request::new(&git_run, &snapshot.access, &snapshot.checkpoint);
+                with_proven_pressure.preparation = local.preparation;
+                assert_eq!(
+                    snapshot.pressure(
+                        db,
+                        &with_proven_pressure,
+                        true,
+                        Some(&ready_without_archive_overlap),
+                        &HashSet::new(),
+                    )?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    }),
+                    "the first victim is justified and the complete measured prefix covers the peak",
+                );
 
                 // Retained journals get their first direct quota during
                 // controller startup. They can resume with a full allowance,
@@ -3020,7 +3050,14 @@ mod tests {
                 observation.staging = Some(staging);
                 observation.reclaimable = pressure_sample.reclaimable.clone();
                 super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
-                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    })
+                );
                 db.change_run(&busy, crate::runs::RunChanges {
                     status: Some(RunStatus::Queued),
                     finished_at: Some(None),
@@ -3223,7 +3260,7 @@ mod tests {
                 let small = Request::new(&small, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(snapshot.select(db, &small, true)?.node["id"], primary);
                 let mut resuming = run.clone();
-                resuming["id"] = newer.into();
+                resuming["id"] = newer.clone().into();
                 resuming["resources"] = json!({ "diskMiB": 24576 });
                 let resuming = Request::new(&resuming, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(snapshot.select(db, &resuming, true)?.node["id"], primary);
@@ -3255,6 +3292,49 @@ mod tests {
                 super::super::disk_capacity::save_observation(db, &mut unstamped, &mut sample)?;
                 snapshot.nodes[0] = unstamped;
                 assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+
+                // Permanently revoking the node abandons its claim without
+                // acknowledging erasure or blocking another node's reclamation.
+                snapshot.nodes[0]["revoked"] = true.into();
+                let fallback_attempt = id();
+                db.update_run_placement(
+                    &newer,
+                    super::super::run_placement::PlacementChanges {
+                        node_id: Some(Some(fallback.clone())),
+                        ..Default::default()
+                    },
+                )?;
+                db.put_attempt_fixture(&json!({
+                    "id": fallback_attempt, "runId": newer, "nodeId": fallback,
+                    "released": true, "diskMaterialized": true,
+                    "createdAt": stamp - crate::conversation_lifecycle::DAY,
+                }))?;
+                let mut last_node = snapshot.nodes[1].clone();
+                let mut last_sample = super::super::disk_capacity::observation(&last_node).unwrap();
+                last_sample.free_bytes = 16 * 1024 * MIB;
+                last_sample.used_bytes = 84 * 1024 * MIB;
+                last_sample.retained_bytes = HashMap::from([(newer.clone(), 32 * 1024 * MIB)]);
+                last_sample.staging = Some(staging);
+                last_sample.stamp = Some(serde_json::from_value(json!({ "bootId": "fallback", "bootMs": 10 }))?);
+                last_sample.reclaimable = serde_json::from_value(json!({
+                    (&newer): { "bytes": 32 * 1024 * MIB, "attemptId": fallback_attempt },
+                }))?;
+                super::super::disk_capacity::save_observation(
+                    db,
+                    &mut last_node,
+                    &mut last_sample,
+                )?;
+                snapshot.nodes[1] = last_node;
+                snapshot.attempts = db.attempts()?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                );
+                crate::environment_expiration::abandon_revoked_reclaim(db, &primary)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim { node: fallback.clone(), name: fallback, victim: newer }),
+                );
                 Ok(())
             })
             .await

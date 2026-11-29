@@ -1112,6 +1112,7 @@ pub(crate) async fn revoke_live(
                 }
             }
             db.save_node(&record)?;
+            crate::environment_expiration::abandon_revoked_reclaim(db, &node)?;
             // Agent revocation updates the authoritative grant relations in this transaction.
             record = db
                 .node(&node)?
