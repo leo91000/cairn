@@ -65,6 +65,10 @@ const allowPrivate = ref(false)
 const env = ref<(McpVariable & { pasted: boolean })[]>([])
 
 const probe = ref<ProbeMcpOutput | null>(null)
+// Detection waits at most this long before the person may add with the sign-in they chose.
+const SLOW_PROBE_MS = 8000
+const slowProbe = ref(false)
+let slowTimer: ReturnType<typeof setTimeout> | undefined
 // The last answer about private access, kept while a new probe runs so its switch stays visible.
 const knownPrivate = ref(false)
 const probing = ref(false)
@@ -76,6 +80,8 @@ const drafts = ref<McpDraft[]>([])
 const chosen = ref<string[]>([])
 const detected = ref<Record<string, ProbeMcpOutput | 'probing'>>({})
 const configProbes: Record<string, number> = {}
+const slowConfig = ref(false)
+let slowConfigTimer: ReturnType<typeof setTimeout> | undefined
 const knownConfigPrivate = ref<Record<string, boolean>>({})
 // Private network access each pasted server was explicitly granted, by key.
 const privateAllowed = ref<Record<string, boolean>>({})
@@ -104,6 +110,9 @@ function scheduleProbe() {
   }
 
   probing.value = true
+  slowProbe.value = false
+  clearTimeout(slowTimer)
+  slowTimer = setTimeout(() => slowProbe.value = true, SLOW_PROBE_MS)
   probeTimer = setTimeout(async () => {
     try {
       const result = await inspect(server.url, allowPrivate.value)
@@ -129,8 +138,12 @@ function scheduleProbe() {
 watch(() => JSON.stringify(single.value), () => {
   const server = single.value
   knownPrivate.value = false
-  if (!server)
+  if (!server) {
+    // Nothing to probe any more: an earlier URL must not be probed after all.
+    scheduleProbe()
     return
+  }
+
   if (!nameEdited.value)
     name.value = server.name
   if (server.transport === 'stdio') {
@@ -163,6 +176,12 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
   detected.value = {}
   privateAllowed.value = {}
   knownConfigPrivate.value = {}
+  // A new parse invalidates every probe still running for the previous one.
+  for (const key of Object.keys(configProbes))
+    configProbes[key]! += 1
+  slowConfig.value = false
+  clearTimeout(slowConfigTimer)
+  slowConfigTimer = setTimeout(() => slowConfig.value = true, SLOW_PROBE_MS)
   for (const server of drafts.value.filter(item => item.transport === 'http'))
     detectConfig(server)
 })
@@ -210,7 +229,11 @@ function allowPrivateFor(server: McpDraft, allowed: boolean) {
   detectConfig(server)
 }
 
-onBeforeUnmount(() => clearTimeout(probeTimer))
+onBeforeUnmount(() => {
+  clearTimeout(probeTimer)
+  clearTimeout(slowTimer)
+  clearTimeout(slowConfigTimer)
+})
 
 const privateAddress = computed(() => single.value?.transport === 'http' && (looksPrivate(single.value.url) || (probe.value?.privateNetwork ?? knownPrivate.value)))
 const host = computed(() => {
@@ -239,7 +262,7 @@ const detection = computed(() => {
     return {
       icon: LoaderCircle,
       title: 'Remote server',
-      detail: `checking ${host.value}…`,
+      detail: slowProbe.value ? `${host.value} is slow to answer · you can add it with the sign-in you choose` : `checking ${host.value}…`,
       tone: 'text-muted',
       spin: true,
     }
@@ -305,7 +328,7 @@ const privateConfig = computed(() => selectedDrafts.value.filter(server => needs
 const blocked = computed(() => {
   const kind = parsed.value.kind
   if (kind === 'config')
-    return selectedDrafts.value.length === 0 || missingConfig.value > 0 || privateConfig.value > 0 || probingConfig.value || selectedDrafts.value.some(server => !server.name.trim())
+    return selectedDrafts.value.length === 0 || missingConfig.value > 0 || privateConfig.value > 0 || (probingConfig.value && !slowConfig.value) || selectedDrafts.value.some(server => !server.name.trim())
   if (kind !== 'url' && kind !== 'command')
     return true
   if (!name.value.trim())
@@ -315,7 +338,7 @@ const blocked = computed(() => {
   if (kind === 'url' && privateAddress.value && !allowPrivate.value)
     return true
   // The detected sign-in decides what is saved: wait for it.
-  if (kind === 'url' && probing.value)
+  if (kind === 'url' && probing.value && !slowProbe.value)
     return true
   return kind === 'command' && missingSingle.value > 0
 })
@@ -333,7 +356,9 @@ const footerHint = computed(() => {
       return `Fill in ${missingConfig.value} ${missingConfig.value === 1 ? 'value' : 'values'} to continue.`
     if (privateConfig.value)
       return 'Allow private network access for the servers that need it, or leave them out.'
-    return probingConfig.value ? 'Checking how each server signs in…' : 'Each server is tested right after it is added.'
+    if (probingConfig.value)
+      return slowConfig.value ? 'Some servers are slow to answer: they are added without a detected sign-in.' : 'Checking how each server signs in…'
+    return 'Each server is tested right after it is added.'
   }
 
   if (kind === 'url' && auth.value === 'oauth')

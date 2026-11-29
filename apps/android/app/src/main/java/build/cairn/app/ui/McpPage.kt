@@ -244,6 +244,7 @@ private fun McpPage(
                 draft,
                 health,
                 busy,
+                dirty,
                 back = ::leave,
                 test = ::test,
                 available = { draft = draft.copy(enabled = it) },
@@ -421,6 +422,8 @@ private fun McpHeader(
     draft: McpPageDraft,
     health: McpHealth,
     busy: Boolean,
+    /** Unsaved edits: signing in would use the saved client and scopes, not the edited ones. */
+    dirty: Boolean,
     back: () -> Unit,
     test: () -> Unit,
     available: (Boolean) -> Unit,
@@ -477,7 +480,7 @@ private fun McpHeader(
                                     else "Se connecter"
                                 )
                             },
-                            enabled = !busy,
+                            enabled = !busy && !dirty,
                             onClick = {
                                 menu = false
                                 signIn()

@@ -43,6 +43,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+/** Detection waits at most this long before the person may add with the sign-in they chose. */
+internal const val SLOW_PROBE_MS = 8_000L
+
 private const val EXAMPLE_URL = "https://mcp.linear.app/mcp"
 private const val EXAMPLE_COMMAND = "npx -y @playwright/mcp@latest"
 
@@ -134,6 +137,9 @@ internal fun McpAddSheet(
     var probing by remember { mutableStateOf(false) }
     // The last answer about private access, kept while a new probe runs so its switch stays.
     var knownPrivate by remember { mutableStateOf(false) }
+    // The probe of the pasted URL, or those of a pasted configuration, took too long to wait for.
+    var slowProbe by remember { mutableStateOf(false) }
+    var slowConfig by remember { mutableStateOf(false) }
     // The address and private access the last finished probe was for.
     var settled by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
@@ -172,10 +178,16 @@ internal fun McpAddSheet(
     }
 
     val probed = single?.takeIf { it.transport == "http" }?.url
+    // Restarting cancels the pending probe: a URL edited or replaced by other text is not probed.
     LaunchedEffect(probed, allowPrivate) {
         probe = null
         probing = probed != null
+        slowProbe = false
         if (probed == null) return@LaunchedEffect
+        val slow = launch {
+            delay(SLOW_PROBE_MS)
+            slowProbe = true
+        }
         try {
             delay(450)
             val result =
@@ -188,6 +200,7 @@ internal fun McpAddSheet(
             // Detection is a convenience: the person can still choose and save.
             if (e is CancellationException) throw e
         }
+        slow.cancel()
         probing = false
         settled = probed to allowPrivate
     }
@@ -232,7 +245,11 @@ internal fun McpAddSheet(
         detected = emptyMap()
         privateAllowed = emptyMap()
         knownConfigPrivate = emptyMap()
+        slowConfig = false
         list.forEach { detectConfig(it, allowed = false) }
+        // Pending probes stop blocking after a while; a late answer still updates its row.
+        delay(SLOW_PROBE_MS)
+        slowConfig = true
     }
 
     val host =
@@ -259,15 +276,14 @@ internal fun McpAddSheet(
                 selected.isEmpty() ||
                     missingConfig > 0 ||
                     privateConfig > 0 ||
-                    probingConfig ||
+                    (probingConfig && !slowConfig) ||
                     selected.any { it.name.isBlank() }
             is McpPaste.Url ->
                 name.isBlank() ||
                     (auth == "bearer" && token.isEmpty()) ||
                     (privateAddress && !allowPrivate) ||
-                    // The detected sign-in decides what is saved: wait for it.
-                    probing ||
-                    settled != (parsed.draft.url to allowPrivate)
+                    // The detected sign-in decides what is saved: wait for it, but not forever.
+                    ((probing || settled != (parsed.draft.url to allowPrivate)) && !slowProbe)
             is McpPaste.Command -> name.isBlank() || missingSingle > 0
             else -> true
         }
@@ -287,6 +303,8 @@ internal fun McpAddSheet(
                         "Renseignez ${plural(missingConfig, "valeur")} pour continuer."
                     privateConfig > 0 ->
                         "Autorisez le réseau privé pour les serveurs qui en ont besoin, ou retirez-les."
+                    probingConfig && slowConfig ->
+                        "Certains serveurs répondent lentement : ils sont ajoutés sans connexion détectée."
                     probingConfig -> "Vérification de la connexion de chaque serveur…"
                     else -> "Chaque serveur est testé juste après son ajout."
                 }
@@ -450,7 +468,9 @@ internal fun McpAddSheet(
                             probing ->
                                 Detection(
                                     "Serveur distant",
-                                    "vérification de $host…",
+                                    if (slowProbe)
+                                        "$host répond lentement · vous pouvez l’ajouter avec la connexion choisie"
+                                    else "vérification de $host…",
                                     MaterialTheme.colorScheme.onSurfaceVariant,
                                     checking = true,
                                 )

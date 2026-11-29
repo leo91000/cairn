@@ -1317,6 +1317,137 @@ abstract class McpJourneyCases {
     }
 
     @Test
+    fun signingInAgainWaitsForUnsavedEditsToBeSaved() =
+        journey("mcps/00000000-0000-4000-8000-00000000b001?section=&oauth=") { _, _ ->
+            waitForTag("mcp-page")
+            val menuSignIn =
+                (hasText("Se connecter") or hasText("Se reconnecter")) and hasAnyAncestor(isPopup())
+            compose.onNodeWithContentDescription("Plus d’actions").performClick()
+            compose.onNode(menuSignIn).assertIsEnabled().performClick()
+            // The fixture's provider answers at once: the sign-in ends before the edit.
+            waitForText("MCP connecté.")
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy
+            }
+
+            // Edited client settings are not used before they are saved.
+            compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
+            compose.onNodeWithContentDescription("Plus d’actions").performClick()
+            compose.onNode(menuSignIn).assertIsNotEnabled()
+        }
+
+    @Test
+    fun aSlowProbeStopsBlockingAfterAWhileAndStillUpdatesTheSignIn() {
+        val url = "https://slow.example.com/mcp"
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                heldProbes[url] = release
+                probes[url] =
+                    ProbeMcpOutput(
+                        auth = "oauth",
+                        error = "",
+                        name = "Slow",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = null,
+                    )
+            },
+        ) { fixture, _ ->
+            try {
+                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+                compose.onNodeWithText("Ajouter").performClick()
+                waitForTag("mcp-paste")
+                compose.onNodeWithTag("mcp-paste").performTextInput(url)
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    fixture.bodies("POST /mcps/probe").isNotEmpty()
+                }
+                waitForText("vérification de slow.example.com…", substring = true)
+                compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+
+                compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 100)
+                waitForText(
+                    "slow.example.com répond lentement · vous pouvez l’ajouter avec la connexion choisie",
+                    substring = true,
+                )
+                compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
+            } finally {
+                release.countDown()
+            }
+            // The late answer still pre-selects the detected sign-in.
+            waitForText("Ajouter et se connecter")
+        }
+    }
+
+    @Test
+    fun slowProbesStopBlockingAnImportAfterAWhile() {
+        val url = "https://slow.example.com/mcp"
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                heldProbes[url] = release
+                probes[url] =
+                    ProbeMcpOutput(
+                        auth = "oauth",
+                        error = "",
+                        name = "Slow",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = null,
+                    )
+            },
+        ) { _, _ ->
+            try {
+                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+                compose.onNodeWithText("Ajouter").performClick()
+                waitForTag("mcp-paste")
+                compose
+                    .onNodeWithTag("mcp-paste")
+                    .performTextInput("""{"mcpServers":{"slow":{"url":"$url"}}}""")
+                waitForText("Vérification de la connexion de chaque serveur…")
+                compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
+
+                compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 100)
+                waitForText(
+                    "Certains serveurs répondent lentement : ils sont ajoutés sans connexion détectée."
+                )
+                compose.onNodeWithText("Ajouter le MCP").assertIsEnabled()
+            } finally {
+                release.countDown()
+            }
+            // A late answer still updates the row.
+            waitForText("Connexion après")
+        }
+    }
+
+    @Test
+    fun aUrlReplacedBeforeItsProbeIsNeverProbed() =
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.mainClock.autoAdvance = false
+            try {
+                // Within the debounce, the URL becomes a command: the URL is not probed.
+                compose.onNodeWithTag("mcp-paste").performTextInput("https://old.example.com/mcp")
+                compose.mainClock.advanceTimeBy(100)
+                compose.onNodeWithTag("mcp-paste").performTextClearance()
+                compose.onNodeWithTag("mcp-paste").performTextInput("npx -y @playwright/mcp@latest")
+                compose.mainClock.advanceTimeBy(2_000)
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+            waitForText("Commande · s’exécute dans la VM de l’agent")
+            assertTrue(fixture.bodies("POST /mcps/probe").isEmpty())
+        }
+
+    @Test
     fun editingTheCommandKeepsTypedAndAddedVariables() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")

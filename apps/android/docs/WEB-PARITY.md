@@ -53,7 +53,8 @@ someone first (« À traiter ») with the reason and the action that fixes it (s
 token, choose a sign-in, retry or test), then the ready ones with their enabled tools, the agents that reach them,
 their health and last check, then those turned off; a search and All / Needs you / Connected /
 Off filters narrow it. Each connection opens on its own page: header with health, last check,
-Test, availability switch and a menu (sign in again, remove credentials, delete), an overview
+Test, availability switch and a menu (sign in again, disabled while edits are unsaved so the
+saved client and scopes are not used by mistake, remove credentials, delete), an overview
 (status banner and its action, enabled tools and agents tiles, endpoint with copy, sign-in and
 agents summaries) and the Server, Sign-in, Tools, Agents and Network sections. Tools carry an
 explicit policy (every tool including new ones, or only those picked: at most 500, starting from
@@ -81,7 +82,9 @@ one field that accepts a URL, a command line or an `mcpServers` / `servers` / `m
 configuration, read as strictly as `JSON.parse` (bare words are refused): URLs are probed with `POST /mcps/probe` to prefill the name and pre-select the
 detected sign-in, the private-network switch appears only for private addresses and blocks
 adding until allowed, and adding waits for the probe since the detected sign-in decides what is
-saved; a probe error is shown even when the server answered, and the private-network switch stays
+saved, for at most 8 seconds: a slow server can then be added with the sign-in chosen, and a
+late answer still updates the detection; a URL edited or replaced before its probe is not
+probed; a probe error is shown even when the server answered, and the private-network switch stays
 visible while a new probe runs. A URL or command already used by a connection the list shows gets
 a warning that adding it creates a
 second connection. Commands get their environment rows, and editing the command keeps the values already
@@ -94,7 +97,8 @@ are probed without it, even when they carry a token (probes never send credentia
 a private address or reported private need their own
 « Autoriser le réseau privé » switch before adding; a server's last answer keeps that switch in
 place while it is probed again. Adding waits until every selected server's
-probe has answered (only a server's latest probe counts), and a server whose probe asks for a
+probe has answered, for at most 8 seconds after the paste, after which slow servers are added
+without a detected sign-in (only a server's latest probe counts), and a server whose probe asks for a
 token needs one before it is added, then is saved with it. One button adds and
 signs in, adds and tests (then opens the page), or adds every chosen server. A retry never
 creates a server twice: a failed sign-in start opens the created connection's page with the
