@@ -267,6 +267,9 @@ const effectTones: Record<ToolEffect, string> = {
 }
 
 function setPolicy(all: boolean) {
+  // Choosing the current policy again keeps the tools picked so far.
+  if ((draft.value.enabledTools === null) === all)
+    return
   const names = connection.value?.tools.map(tool => tool.name) ?? []
   // A large catalogue starts from nothing: a connection picks at most MAX_PICKED_TOOLS.
   draft.value.enabledTools = all ? null : names.length <= MAX_PICKED_TOOLS ? names : []
@@ -322,7 +325,7 @@ async function save() {
   busy.value = 'save'
   error.value = ''
   // Saving resets the state to « not tested »: check again a connection that worked.
-  const retest = saved.state === 'connected' && draft.value.enabled
+  const retest = draft.value.enabled && (saved.state === 'connected' || !!draft.value.token)
   try {
     await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
     draft.value.token = ''
@@ -384,6 +387,12 @@ async function confirmRemoval() {
     else {
       await disconnectMcp(api, { id: saved.id })
       await refreshMcps()
+      // Removing credentials makes a new revision: unsaved edits move onto it instead of conflicting.
+      if (dirty.value && connection.value) {
+        base.value = connection.value
+        draft.value.env = draft.value.env.filter(row => !row.saved || connection.value!.envKeys.includes(row.key))
+      }
+
       notify('Credentials removed')
     }
 

@@ -243,6 +243,32 @@ data class McpPageDraft(
     }
 }
 
+/**
+ * What a connection page keeps in saved instance state for the version its draft started from:
+ * never the tool catalogue, which can hold a thousand schemas and come from the live connection.
+ */
+fun savedBaseline(baseline: Mcp): String =
+    wireJson.encodeToString(Mcp.serializer(), baseline.copy(tools = emptyList()))
+
+fun restoredBaseline(saved: String): Mcp = wireJson.decodeFromString(Mcp.serializer(), saved)
+
+/** The draft in saved instance state: typed secrets are never kept and must be typed again. */
+fun savedDraft(draft: McpPageDraft): String =
+    wireJson.encodeToString(
+        McpPageDraft.serializer(),
+        draft.copy(token = "", clientSecret = "", env = draft.env.map { it.copy(value = "") }),
+    )
+
+fun restoredDraft(saved: String): McpPageDraft =
+    wireJson.decodeFromString(McpPageDraft.serializer(), saved)
+
+/**
+ * After this page removed the credentials (a new revision without environment secrets), unsaved
+ * edits move onto [fresh]: saved variables it no longer has are dropped, the rest is kept.
+ */
+fun McpPageDraft.rebased(fresh: Mcp): McpPageDraft =
+    copy(env = env.filter { !it.saved || it.key in fresh.envKeys })
+
 fun McpPageDraft.changes(saved: Mcp): List<McpChange> {
     val envChanged =
         env.any { !it.saved || it.value.isNotEmpty() } ||

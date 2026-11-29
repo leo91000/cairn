@@ -93,10 +93,13 @@ function scheduleProbe() {
   clearTimeout(probeTimer)
   probe.value = null
   const server = single.value
-  if (!server || server.transport !== 'http')
-    return
-  probing.value = true
   const sequence = ++probeSequence
+  if (!server || server.transport !== 'http') {
+    probing.value = false
+    return
+  }
+
+  probing.value = true
   probeTimer = setTimeout(async () => {
     try {
       const result = await inspect(server.url, allowPrivate.value)
@@ -287,7 +290,7 @@ const privateConfig = computed(() => selectedDrafts.value.filter(server => needs
 const blocked = computed(() => {
   const kind = parsed.value.kind
   if (kind === 'config')
-    return selectedDrafts.value.length === 0 || missingConfig.value > 0 || privateConfig.value > 0 || probingConfig.value
+    return selectedDrafts.value.length === 0 || missingConfig.value > 0 || privateConfig.value > 0 || probingConfig.value || selectedDrafts.value.some(server => !server.name.trim())
   if (kind !== 'url' && kind !== 'command')
     return true
   if (!name.value.trim())
@@ -505,6 +508,9 @@ function endpoint(server: McpDraft) {
         </div>
 
         <template v-if="single">
+          <p v-if="existing(single)" class="flex items-center gap-2 rounded-xl bg-warning-surface px-4 py-3 text-xs text-warning" role="status">
+            <Icon :name="TriangleAlert" :size="14" class="shrink-0" />{{ existing(single)!.name }} already uses this {{ single.transport === 'http' ? 'URL' : 'command' }}. Adding it again creates a second connection.
+          </p>
           <div v-if="privateAddress" class="grid gap-2.5 rounded-xl bg-warning-surface px-4 py-3 text-xs leading-relaxed text-warning">
             <p class="flex gap-2.5">
               <Icon :name="Shield" :size="16" class="mt-px shrink-0" /><span><strong>This address is on your private network or uses plain HTTP.</strong> Cairn blocks such addresses unless you trust this server.</span>

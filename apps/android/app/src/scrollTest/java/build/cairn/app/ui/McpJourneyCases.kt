@@ -278,7 +278,18 @@ abstract class McpJourneyCases {
                                     fixture.mcps[index] = current.copy(state = "connected")
                                     wireJson.encodeToString(McpConnectionStatus(false, "connected"))
                                 }
-                                action == "disconnect" || action == "cancel" ->
+                                action == "disconnect" -> {
+                                    // Removing credentials makes a new revision, as on the server.
+                                    fixture.mcps[index] =
+                                        current.copy(
+                                            envKeys = emptyList(),
+                                            hasToken = false,
+                                            hasClientSecret = false,
+                                            revision = current.revision + 1,
+                                        )
+                                    wireJson.encodeToString(McpMutationOutput(true))
+                                }
+                                action == "cancel" ->
                                     wireJson.encodeToString(McpMutationOutput(true))
                                 request.method == "DELETE" -> {
                                     fixture.mcps.removeAt(index)
@@ -1003,13 +1014,108 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Renseignez 1 valeur pour continuer.").assertExists()
             compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
             compose.onNodeWithText("Jeton pour Api").performScrollTo().performTextInput("tok")
+            compose.onNodeWithText("Ajouter le MCP").assertIsEnabled()
+            // A server without a name cannot be added.
+            compose.onNodeWithText("Nom de api").performScrollTo().performTextClearance()
+            compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
+            compose.onNodeWithText("Nom de api").performTextInput("API interne")
             compose.onNodeWithText("Ajouter le MCP").assertIsEnabled().performClick()
             compose.waitUntil(15000) {
                 compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
             }
             val created = fixture.bodies("POST /mcps").single()
             assertEquals("bearer", created["auth"]?.jsonPrimitive?.content)
+            assertEquals("API interne", created["name"]?.jsonPrimitive?.content)
             assertEquals("tok", created["token"]?.jsonPrimitive?.content)
+        }
+
+    @Test
+    fun removingCredentialsWhileEditingKeepsTheEditsSavable() {
+        val tool =
+            Mcp(
+                id = "00000000-0000-4000-8000-00000000b006",
+                checkedAt = null,
+                name = "Mon outil",
+                transport = "stdio",
+                command = "node",
+                envKeys = listOf("TOKEN"),
+                enabled = true,
+                state = "connected",
+                enabledTools = null,
+            )
+        journey("mcps/${tool.id}?section=&oauth=", mcps = listOf(tool)) { fixture, _ ->
+            waitForTag("mcp-page")
+            compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
+            compose.onNodeWithContentDescription("Plus d’actions").performClick()
+            compose.onNodeWithText("Retirer les identifiants").performClick()
+            waitForText("Retirer les identifiants ?")
+            compose.onNodeWithText("Confirmer").performClick()
+            waitForWrite(fixture, "POST /mcps/${tool.id}/disconnect")
+            // The page refreshes after the disconnect: save once that is over.
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy &&
+                    compose
+                        .onAllNodesWithText("Retirer les identifiants ?")
+                        .fetchSemanticsNodes()
+                        .isEmpty()
+            }
+
+            compose.onNodeWithText("● 1 modification non enregistrée").assertExists()
+            compose.onNodeWithText("Enregistrer").performClick()
+            waitForWrite(fixture, "PUT /mcps/${tool.id}")
+            val command = fixture.bodies("PUT /mcps/${tool.id}").single()
+            // The revision the disconnect made: no conflict.
+            assertEquals(1L, command["revision"]?.jsonPrimitive?.long)
+            val payload = command["connection"]!!.jsonObject
+            assertEquals(JsonPrimitive(false), payload["enabled"])
+            assertEquals(JsonArray(emptyList()), payload["removeEnv"])
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
+            }
+            assertNull(model.state.value.error)
+        }
+    }
+
+    @Test
+    fun aReplacedTokenIsTestedRightAfterSaving() =
+        journey(
+            "mcps/00000000-0000-4000-8000-00000000b002?section=SignIn&oauth=",
+            mcps = listOf(docs.copy(state = "needs-auth", error = "")),
+        ) { fixture, _ ->
+            waitForText("Nouveau jeton (vide = conserver)")
+            compose
+                .onNodeWithText("Nouveau jeton (vide = conserver)")
+                .performScrollTo()
+                .performTextInput("new-token")
+            compose.onNodeWithText("Enregistrer").performClick()
+            waitForWrite(fixture, "PUT /mcps/00000000-0000-4000-8000-00000000b002")
+            assertEquals(
+                "new-token",
+                fixture
+                    .bodies("PUT /mcps/00000000-0000-4000-8000-00000000b002")
+                    .single()["connection"]!!
+                    .jsonObject["token"]
+                    ?.jsonPrimitive
+                    ?.content,
+            )
+            waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-00000000b002/test")
+        }
+
+    @Test
+    fun addingAnAddressAlreadyInUseWarnsButStaysPossible() =
+        journey("mcps", mcps = listOf(files)) { _, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput("https://files.example.com/mcp")
+            waitForText("Fichiers utilise déjà cette URL. L’ajouter crée une deuxième connexion.")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
         }
 
     @Test

@@ -39,12 +39,18 @@ import build.cairn.contracts.deleteMcp
 import build.cairn.contracts.disconnectMcp
 import build.cairn.contracts.listMcps
 import build.cairn.contracts.updateMcp
-import kotlinx.serialization.KSerializer
 
-private fun <T> jsonSaver(serializer: KSerializer<T>) =
-    Saver<MutableState<T>, String>(
-        save = { wireJson.encodeToString(serializer, it.value) },
-        restore = { mutableStateOf(wireJson.decodeFromString(serializer, it)) },
+// Saved instance state stays small and free of typed secrets: see savedBaseline and savedDraft.
+private val baselineSaver =
+    Saver<MutableState<Mcp>, String>(
+        save = { savedBaseline(it.value) },
+        restore = { mutableStateOf(restoredBaseline(it)) },
+    )
+
+private val draftSaver =
+    Saver<MutableState<McpPageDraft>, String>(
+        save = { savedDraft(it.value) },
+        restore = { mutableStateOf(restoredDraft(it)) },
     )
 
 /**
@@ -124,10 +130,9 @@ private fun McpPage(
     navigate: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    var baseline by
-        rememberSaveable(saver = jsonSaver(Mcp.serializer())) { mutableStateOf(connection) }
+    var baseline by rememberSaveable(saver = baselineSaver) { mutableStateOf(connection) }
     var draft by
-        rememberSaveable(saver = jsonSaver(McpPageDraft.serializer())) {
+        rememberSaveable(saver = draftSaver) {
             mutableStateOf(McpPageDraft.of(connection))
         }
     var section by rememberSaveable {
@@ -186,7 +191,8 @@ private fun McpPage(
         val base = baseline
         val payload = draft.payload(base)
         // Saving resets the state to « Non testé »: check again a connection that worked.
-        val retest = base.state == "connected" && draft.enabled
+        // A new token may fix a rejected one: test it too.
+        val retest = draft.enabled && (base.state == "connected" || draft.token.isNotEmpty())
         val saved =
             api.updateMcp(
                 UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
@@ -351,6 +357,13 @@ private fun McpPage(
                     api.disconnectMcp(McpIdInput(connection.id))
                     removing = null
                     refresh()
+                    // Removing credentials makes a new revision: unsaved edits move onto it
+                    // instead of conflicting on the next save.
+                    val fresh = vm.state.value.mcps.find { it.id == connection.id }
+                    if (fresh != null && draft.changes(baseline).isNotEmpty()) {
+                        baseline = fresh
+                        draft = draft.rebased(fresh)
+                    }
                     notify("Identifiants retirés")
                 }
             }
@@ -945,7 +958,8 @@ private fun ToolsSection(
             "Les outils ajoutés plus tard par le serveur sont disponibles immédiatement.",
             draft.enabledTools == null,
         ) {
-            change(draft.withPolicy(true, tools))
+            // Choosing the current policy again keeps the tools picked so far.
+            if (draft.enabledTools != null) change(draft.withPolicy(true, tools))
         }
         AuthChoice(
             "Seulement ceux que je choisis",

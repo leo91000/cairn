@@ -141,6 +141,29 @@ class McpInputTest {
     }
 
     @Test
+    fun keepsPastesHoldingACredentialOutOfSavedState() {
+        for (text in
+            listOf(
+                "",
+                "https://mcp.linear.app/mcp",
+                "npx -y @playwright/mcp@latest",
+                "GITHUB_TOKEN=<token> docker run -i ghcr.io/github/github-mcp-server",
+                """{"mcpServers":{"a":{"command":"npx","env":{"TOKEN":"<YOUR_TOKEN>"}}}}""",
+                """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"Authorization":"Bearer ${'$'}{TOKEN}"}}}}""",
+            )) assertFalse(text, pasteHoldsSecret(text))
+        for (text in
+            listOf(
+                "GITHUB_TOKEN=ghp_real docker run -i ghcr.io/github/github-mcp-server",
+                "https://mcp.example.com/mcp?api_key=abc",
+                "https://user:pass@mcp.example.com/mcp",
+                """{"mcpServers":{"a":{"command":"npx","env":{"TOKEN":"real"}}}}""",
+                """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"Authorization":"Bearer real"}}}}""",
+                """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"X-API-Key":"abc"}}}}""",
+                """{"mcpServers":{"a":{"command":"npx","env":{"TOKEN":"real"}""",
+            )) assertTrue(text, pasteHoldsSecret(text))
+    }
+
+    @Test
     fun acceptsVsCodeNestedAndSingleServerShapes() {
         val vscode = config("""{"servers":{"a":{"url":"https://a.example.com/mcp"}}}""")
         assertEquals(listOf("a"), vscode.drafts.map { it.key })

@@ -336,6 +336,30 @@ fun parseMcpInput(text: String): McpPaste {
 }
 
 /**
+ * Whether pasted text may hold a credential, so it must not be kept in saved instance state: an
+ * `Authorization` token or another header value, an environment value or a leading `NAME=value`
+ * that is not a placeholder, or a URL carrying a query or user info. Text that cannot be read is
+ * treated as holding one.
+ */
+fun pasteHoldsSecret(text: String): Boolean {
+    fun McpDraft.holdsSecret(): Boolean {
+        val url = url.toHttpUrlOrNull()
+        return token.isNotEmpty() ||
+            unsupportedHeaders.isNotEmpty() ||
+            env.any { !it.missing } ||
+            (url != null &&
+                (url.query != null || url.username.isNotEmpty() || url.password.isNotEmpty()))
+    }
+    return when (val parsed = parseMcpInput(text)) {
+        McpPaste.Empty -> false
+        is McpPaste.Invalid -> true
+        is McpPaste.Url -> parsed.draft.holdsSecret()
+        is McpPaste.Command -> parsed.draft.holdsSecret()
+        is McpPaste.Config -> parsed.drafts.any { it.holdsSecret() }
+    }
+}
+
+/**
  * The address is a local or private network one, by name: the server confirms after resolving it.
  */
 fun looksPrivate(url: String): Boolean {

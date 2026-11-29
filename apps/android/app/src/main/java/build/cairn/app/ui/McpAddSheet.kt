@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,6 +88,12 @@ private fun McpDraft.missing(detection: ProbeMcpOutput?) =
     env.count { it.missing && it.value.isEmpty() } +
         if (needsToken(detection) && token.isEmpty()) 1 else 0
 
+private val pasteSaver =
+    Saver<MutableState<String>, String>(
+        save = { it.value.takeUnless(::pasteHoldsSecret) },
+        restore = { mutableStateOf(it) },
+    )
+
 /**
  * Adding an MCP starts from one field that accepts a URL, a command line or an mcpServers
  * configuration. A URL is probed before saving: its name, its sign-in and whether it needs private
@@ -100,7 +107,9 @@ internal fun McpAddSheet(
     opened: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    var text by rememberSaveable { mutableStateOf("") }
+    // The paste survives process death only when it holds no credential; every typed token,
+    // secret and variable value below stays in plain `remember`.
+    var text by rememberSaveable(saver = pasteSaver) { mutableStateOf("") }
     val parsed = remember(text) { parseMcpInput(text) }
     val single = (parsed as? McpPaste.Url)?.draft ?: (parsed as? McpPaste.Command)?.draft
 
@@ -239,7 +248,11 @@ internal fun McpAddSheet(
     val blocked =
         when (parsed) {
             is McpPaste.Config ->
-                selected.isEmpty() || missingConfig > 0 || privateConfig > 0 || probingConfig
+                selected.isEmpty() ||
+                    missingConfig > 0 ||
+                    privateConfig > 0 ||
+                    probingConfig ||
+                    selected.any { it.name.isBlank() }
             is McpPaste.Url ->
                 name.isBlank() ||
                     (auth == "bearer" && token.isEmpty()) ||
@@ -463,6 +476,17 @@ internal fun McpAddSheet(
                 }
 
                 if (single != null) {
+                    existing(single)?.let { same ->
+                        Text(
+                            "${same.name} utilise déjà cette ${if (single.transport == "http") "URL" else "commande"}. L’ajouter crée une deuxième connexion.",
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(signal.warningSoft)
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = signal.warning,
+                        )
+                    }
                     if (privateAddress)
                         Column(
                             Modifier.fillMaxWidth()

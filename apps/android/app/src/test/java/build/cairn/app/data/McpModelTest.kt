@@ -3,6 +3,9 @@ package build.cairn.app.data
 import build.cairn.contracts.McpEnvironment
 import build.cairn.contracts.McpToolAnnotations
 import build.cairn.contracts.McpTools
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -247,6 +250,75 @@ class McpModelTest {
             groups.map { it.key to it.label },
         )
         assertEquals(groups.size, groups.map { "${it.key}:${it.label}" }.toSet().size)
+    }
+
+    @Test
+    fun aPageKeepsLittleAndNoTypedSecretInSavedState() {
+        val schema = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                repeat(20) { putJsonObject("field$it") { put("description", "x".repeat(40)) } }
+            }
+        }
+        val catalogue =
+            (0 until 1000).map {
+                McpTool(
+                    name = "tool_$it",
+                    title = "Tool $it",
+                    description = "d".repeat(80),
+                    inputSchema = schema,
+                )
+            }
+        val saved =
+            connection(
+                transport = "stdio",
+                command = "node",
+                envKeys = listOf("TOKEN"),
+                tools = catalogue,
+            )
+        val draft =
+            McpPageDraft.of(saved)
+                .copy(
+                    name = "Renamed",
+                    token = "typed-token-secret",
+                    clientSecret = "typed-client-secret",
+                    env =
+                        listOf(
+                            McpEnvRow("TOKEN", "typed-env-secret", saved = true),
+                            McpEnvRow("NEW", "new-env-secret"),
+                        ),
+                )
+        // The whole connection would far exceed what a Binder transaction carries.
+        assertTrue(wireJson.encodeToString(Mcp.serializer(), saved).length > 1_000_000)
+
+        val state = savedBaseline(saved) + savedDraft(draft)
+        assertTrue("${state.length} characters", state.length < 100_000)
+        for (secret in
+            listOf(
+                "typed-token-secret",
+                "typed-client-secret",
+                "typed-env-secret",
+                "new-env-secret",
+            )) assertFalse(secret, state.contains(secret))
+
+        assertEquals(saved.copy(tools = emptyList()), restoredBaseline(savedBaseline(saved)))
+        val restored = restoredDraft(savedDraft(draft))
+        assertEquals("Renamed", restored.name)
+        assertEquals("", restored.token)
+        assertEquals(listOf(McpEnvRow("TOKEN", saved = true), McpEnvRow("NEW")), restored.env)
+    }
+
+    @Test
+    fun editsMoveOntoTheRevisionLeftByRemovingCredentials() {
+        val saved = connection(transport = "stdio", envKeys = listOf("TOKEN", "LOG"))
+        val edited =
+            McpPageDraft.of(saved)
+                .copy(name = "Renamed", env = McpPageDraft.of(saved).env + McpEnvRow("NEW", "v"))
+        val fresh = saved.copy(envKeys = emptyList(), revision = saved.revision + 1)
+        val moved = edited.rebased(fresh)
+        assertEquals(listOf(McpEnvRow("NEW", "v")), moved.env)
+        assertEquals(listOf(McpChange.Server), moved.changes(fresh))
+        assertEquals(emptyList<String>(), moved.payload(fresh).removeEnv)
     }
 
     @Test

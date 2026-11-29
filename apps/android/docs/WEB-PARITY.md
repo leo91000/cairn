@@ -63,8 +63,10 @@ lists who reaches the connection and how many tools, with a link to each agent's
 the main agent is shown as always having access. Edits stay in one draft saved with the
 connection's revision from an unsaved-changes bar, with the same validation. The draft keeps the
 version it started from: a refresh replaces it only while nothing is edited, and saving sends that
-version's revision, so a change made elsewhere meanwhile is refused (409) instead of reverted. A
-connection that was connected is tested again after saving, since saving resets its state.
+version's revision, so a change made elsewhere meanwhile is refused (409) instead of reverted. Removing
+the credentials from the page moves unsaved edits onto the new revision it makes, dropping saved
+variables that no longer exist. A connection that was connected, or that received a new token,
+is tested again after saving, since saving resets its state.
 Health follows the same rules on both platforms: OAuth connections without stored tokens
 (`signedIn`) or asked to sign in again need a sign-in; any other `needs-auth` connection shows
 « Identifiants refusés » and is fixed in the Connexion section (« Remplacer le jeton » for a
@@ -76,10 +78,11 @@ one field that accepts a URL, a command line or an `mcpServers` / `servers` / `m
 configuration: URLs are probed with `POST /mcps/probe` to prefill the name and pre-select the
 detected sign-in, the private-network switch appears only for private addresses and blocks
 adding until allowed, and adding waits for the probe since the detected sign-in decides what is
-saved. Commands get their environment rows, and editing the command keeps the values already
+saved. A URL or command already used by a connection shows a warning that adding it creates a
+second connection. Commands get their environment rows, and editing the command keeps the values already
 typed and the rows added by hand. Configurations become a checklist that disables servers
 already added or carrying headers other than `Authorization: Bearer` (« En-têtes non pris en
-charge »), asks for missing secrets, and never grants private network access silently: servers
+charge »), asks for missing secrets and a name for each server, and never grants private network access silently: servers
 are probed without it, even when they carry a token (probes never send credentials), and those on
 a private address or reported private need their own
 « Autoriser le réseau privé » switch before adding. Adding waits until every selected server's
@@ -101,7 +104,11 @@ redirecting the whole page; after « Ajouter et se connecter » Android opens th
 page already waiting for that sign-in. Command arguments are edited one field per argument, so
 arguments containing line breaks are kept as they are, where the web edits one argument per
 line. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through
-an optional `section` route argument. Public MCP and `cairn_installation` operations and
+an optional `section` route argument. Android keeps the page's draft across process death without
+the tool catalogue and without typed secrets (token, client secret, variable values), which must
+be typed again after a restore; the add sheet keeps its pasted text only when it holds no
+credential, and never its typed tokens, secrets or variable values. The web keeps no draft
+across a reload. Public MCP and `cairn_installation` operations and
 authorization are unchanged: `probe_mcp` and the tool annotations were added with the backend
 change.
 
