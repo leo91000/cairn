@@ -248,16 +248,18 @@ mod tests {
         let applied = storage::policy::Configuration {
             generation: 3,
             policy: storage::policy::Policy {
-                reserve_mi_b: 0,
-                reserve_percent: 0,
+                reserve_mi_b: 64,
+                reserve_percent: 1,
                 ..Default::default()
             },
         };
         let (fresh, _) =
             controller_staging_capacity(control, control, other, Some(&applied)).unwrap();
         assert_eq!(fresh.storage_policy_generation, Some(3));
-        assert_eq!(fresh.operating_reserve_bytes, Some(0));
-        assert!(fresh.headroom_bytes > 0);
+        assert_eq!(
+            fresh.operating_reserve_bytes,
+            Some(applied.policy.reserve(total))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

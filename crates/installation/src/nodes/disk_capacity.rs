@@ -118,6 +118,16 @@ pub(crate) struct StagingCapacity {
     pub shares_pool: bool,
 }
 
+impl StagingCapacity {
+    fn uses_current_policy(&self, db: &Db<'_>, node: &str) -> Result<bool> {
+        Ok(db
+            .node_storage_configuration(node)?
+            .is_some_and(|configuration| {
+                self.storage_policy_generation == Some(configuration.generation)
+            }))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StagingCommitment {
@@ -573,14 +583,8 @@ impl PressureSample {
     }
 
     pub(super) fn staging_policy_is_current(&self, db: &Db<'_>, node: &str) -> Result<bool> {
-        let Some(staging) = self.staging else {
-            return Ok(true);
-        };
-        Ok(db
-            .node_storage_configuration(node)?
-            .is_some_and(|configuration| {
-                staging.storage_policy_generation == Some(configuration.generation)
-            }))
+        self.staging
+            .map_or(Ok(true), |staging| staging.uses_current_policy(db, node))
     }
 
     fn limit_staging(&mut self, latest: &Self) -> bool {
@@ -845,11 +849,16 @@ pub(super) fn save_observation(
     )?;
     let id = format!("{PRESSURE_SAMPLES}:{node_id}");
     if let Some(stamp) = sample.stamp.take() {
-        let retained_busy_since = if sample.retained_inventory_busy {
-            let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
-            Some(previous["retainedBusySince"].as_i64().unwrap_or_else(now))
-        } else {
-            None
+        let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
+        let retained_busy_since = sample
+            .retained_inventory_busy
+            .then(|| previous["retainedBusySince"].as_i64().unwrap_or_else(now));
+        let wait_for_report_until = match (sample.staging, previous["waitForReportUntil"].as_i64())
+        {
+            (Some(staging), Some(until)) if !staging.uses_current_policy(db, node_id)? => {
+                Some(until)
+            }
+            _ => None,
         };
         db.put(
             PRESSURE_SAMPLES,
@@ -866,6 +875,7 @@ pub(super) fn save_observation(
                 "reflinkPool": std::mem::take(&mut sample.reflink_pool),
                 "exclusivePoolUsage": sample.exclusive_pool_usage.take(),
                 "retainedBusySince": retained_busy_since,
+                "waitForReportUntil": wait_for_report_until,
                 "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
                 "stagingAttempts": std::mem::take(&mut sample.staging_attempts),
                 "controlStagingAttempts": std::mem::take(&mut sample.control_staging_attempts),

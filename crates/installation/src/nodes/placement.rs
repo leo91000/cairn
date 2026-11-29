@@ -1261,6 +1261,7 @@ impl Snapshot {
             let still_preferred = node.is_some_and(|node| {
                 matches!(&state, ReclaimState::Waiting(before) if before.holds_fallback())
                     && request.eligible(node, configured)
+                    && request.refused_at(node).is_none()
                     && !node["pressure"].is_string()
                     && !self.retiring.contains(&id)
                     && self.fleet().free_slots(request, node) > 0
@@ -1306,6 +1307,8 @@ impl Snapshot {
         for node in &self.nodes {
             let id = text(node, "id");
             if preferred.is_some_and(|preferred| preferred != id)
+                || ready.is_some_and(|candidate| candidate.node["id"] != node["id"])
+                    && request.refused_at(node).is_some()
                 || node["diskGrowthProtocol"] != 1
                 || !crate::native::policy::node_native(node)
                 || !request.eligible(node, configured)
@@ -2840,7 +2843,8 @@ mod tests {
                 let mut sample = json!({
                     "protocol":1,"capturedAt":at,"usedBytes":64*gib,"freeBytes":free,
                     "observedFreeBytes":free,"ownedBytes":{},"requests":[],"stamp":{"bootId":"test","bootMs":10},
-                    "staging":{"headroomBytes":64*gib,"allocationUnit":4096,"freeInodes":2_000_000,
+                    "staging":{"storagePolicyGeneration":0,"headroomBytes":64*gib,
+                        "allocationUnit":4096,"freeInodes":2_000_000,
                         "workPoolFreeInodes":2_000_000,"sharesPool":false,
                         "workQuota":{"totalBytes":180*gib,"workloadInodes":180*1024*1024,"allocationUnit":4096}},
                 });
@@ -3197,6 +3201,24 @@ mod tests {
                         victim: oldest.clone(),
                     })
                 );
+                let refused_checkpoint = json!({
+                    "nativePreparationRefusedAt": stamp - 1,
+                    "nativePreparationRefusedNode": primary,
+                });
+                let mut refused = Request::new(&run, &snapshot.access, &refused_checkpoint);
+                refused.preparation = measured_request.preparation;
+                assert_eq!(snapshot.select(db, &refused, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &refused, true, Some(&ready), &HashSet::new())?.is_none());
+                assert_eq!(
+                    snapshot.pressure(db, &refused, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    }),
+                    "only a lone refusable node can retry through a newer capacity report"
+                );
+
                 // A change to the separately mounted staging reserve takes
                 // effect before its fresh controller telemetry arrives.
                 db.0.execute_batch("SAVEPOINT staging_policy_change")?;
@@ -3212,6 +3234,16 @@ mod tests {
                     Some(Pressure::Waiting(primary.clone())),
                     "the old staging policy cannot justify expiring this workspace"
                 );
+                let mut last_sample = db.get("native-capacity-samples", &report_key)?.unwrap();
+                last_sample["waitForReportUntil"] = 0.into();
+                db.put("native-capacity-samples", &last_sample)?;
+                let mut stale_sample = measured.clone();
+                stale_sample.stamp = Some(pressure_sample.stamp.clone());
+                stale_sample.reclaimable = pressure_sample.reclaimable.clone();
+                stale_sample.staging = Some(staging);
+                publish(&mut reporting, &mut stale_sample)?;
+                assert!(snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none());
+
                 let mut updated_sample = measured.clone();
                 updated_sample.stamp = Some(pressure_sample.stamp.clone());
                 updated_sample.reclaimable = pressure_sample.reclaimable.clone();
