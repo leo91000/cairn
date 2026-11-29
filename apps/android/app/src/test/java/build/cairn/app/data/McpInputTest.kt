@@ -150,6 +150,10 @@ class McpInputTest {
                 "GITHUB_TOKEN=<token> docker run -i ghcr.io/github/github-mcp-server",
                 """{"mcpServers":{"a":{"command":"npx","env":{"TOKEN":"<YOUR_TOKEN>"}}}}""",
                 """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"Authorization":"Bearer ${'$'}{TOKEN}"}}}}""",
+                "npx -y @modelcontextprotocol/server-filesystem /home/me/notes",
+                "uvx mcp-server-time --local-timezone Europe/Paris",
+                "npx -y @upstash/context7-mcp --api-key <YOUR_API_KEY>",
+                "https://mcp.example.com/v1/mcp",
             )) assertFalse(text, pasteHoldsSecret(text))
         for (text in
             listOf(
@@ -160,6 +164,12 @@ class McpInputTest {
                 """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"Authorization":"Bearer real"}}}}""",
                 """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"X-API-Key":"abc"}}}}""",
                 """{"mcpServers":{"a":{"command":"npx","env":{"TOKEN":"real"}""",
+                // Arguments: the value of a credential-named flag, or anything shaped like a key.
+                "npx -y @upstash/context7-mcp --api-key ctx7sk-123",
+                "npx server --token=sk-live",
+                "npx server -p ghp_abcdefghijklmnop1234",
+                """{"mcpServers":{"a":{"command":"npx","args":["srv","--api-key","abc"]}}}""",
+                "https://mcp.example.com/mcp/a1b2c3d4e5f6g7h8i9j0k1",
             )) assertTrue(text, pasteHoldsSecret(text))
     }
 
@@ -182,6 +192,18 @@ class McpInputTest {
     }
 
     @Test
+    fun marksServersConfiguredForTheLegacySseTransport() {
+        val parsed =
+            config(
+                """{"mcpServers":{"old":{"type":"sse","url":"https://old.example.com/sse"},"new":{"type":"http","url":"https://new.example.com/mcp"}}}"""
+            )
+        assertEquals(
+            listOf("old" to true, "new" to false),
+            parsed.drafts.map { it.key to it.legacySse },
+        )
+    }
+
+    @Test
     fun acceptsVsCodeNestedAndSingleServerShapes() {
         val vscode = config("""{"servers":{"a":{"url":"https://a.example.com/mcp"}}}""")
         assertEquals(listOf("a"), vscode.drafts.map { it.key })
@@ -197,6 +219,19 @@ class McpInputTest {
         assertEquals(McpPaste.Empty, parseMcpInput(""))
         assertTrue(parseMcpInput("""{"mcpServers": {""") is McpPaste.Invalid)
         assertTrue(parseMcpInput("""{"theme":"dark"}""") is McpPaste.Invalid)
+        // Read as strictly as JSON.parse: a bare word is not a value.
+        assertEquals(
+            McpPaste.Invalid(
+                "Ce JSON est illisible. Vérifiez qu’il ne manque pas une virgule ou une accolade."
+            ),
+            parseMcpInput("""{"mcpServers":{"a":{"command":"npx","args":["-y", pkg]}}}"""),
+        )
+        assertTrue(
+            parseMcpInput(
+                """{"mcpServers":{"a":{"command":"npx","args":["-y"],"timeout":1.5e3,"disabled":false,"cwd":null}}}"""
+            )
+                is McpPaste.Config
+        )
         assertEquals(
             McpPaste.Invalid("Utilisez une URL http:// ou https://."),
             parseMcpInput("ftp://files.example.com"),

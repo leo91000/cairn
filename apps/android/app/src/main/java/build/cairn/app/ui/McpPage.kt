@@ -140,6 +140,8 @@ private fun McpPage(
     }
     var removing by remember { mutableStateOf<String?>(null) }
     var discarding by remember { mutableStateOf(false) }
+    // Where to go once unsaved edits are discarded; back when null.
+    var leavingTo by remember { mutableStateOf<String?>(null) }
 
     // [baseline] is the saved version the draft started from: edits compare with it and save
     // against its revision, so a change made elsewhere meanwhile is a conflict, not a silent
@@ -148,13 +150,19 @@ private fun McpPage(
         baseline = to
         draft = McpPageDraft.of(to)
     }
+    // A late list refresh never takes the page back to an older revision than it already has.
+    val stale = connection.id == baseline.id && connection.revision < baseline.revision
     LaunchedEffect(connection) {
         if (
             connection != baseline &&
+                !stale &&
                 (connection.id != baseline.id || draft.changes(baseline).isEmpty())
         )
             reset(connection)
     }
+
+    /** The newest saved version known: what discarding the draft goes back to. */
+    fun newest() = if (stale) baseline else connection
 
     val changes = draft.changes(baseline)
     val dirty = changes.isNotEmpty()
@@ -173,9 +181,20 @@ private fun McpPage(
     fun leave() {
         when {
             current != null -> section = null
-            dirty -> discarding = true
+            dirty -> {
+                leavingTo = null
+                discarding = true
+            }
             else -> back()
         }
+    }
+
+    // Leaving for another page asks first, like going back, while edits are unsaved.
+    fun go(route: String) {
+        if (dirty) {
+            leavingTo = route
+            discarding = true
+        } else navigate(route)
     }
     BackHandler { leave() }
 
@@ -290,8 +309,7 @@ private fun McpPage(
                     ToolsSection(connection, draft, enabledCount, busy, test = ::test) {
                         draft = it
                     }
-                McpSection.Agents ->
-                    AgentsSection(connection, draft, access, enabledCount, navigate)
+                McpSection.Agents -> AgentsSection(connection, draft, access, enabledCount, ::go)
                 McpSection.Network ->
                     SwitchRow(
                         "Autoriser le réseau privé",
@@ -319,7 +337,7 @@ private fun McpPage(
                         fontWeight = FontWeight.SemiBold,
                     )
                     TextButton(
-                        onClick = { reset(connection) },
+                        onClick = { reset(newest()) },
                         enabled = !state.busy,
                     ) {
                         Text("Annuler")
@@ -384,8 +402,8 @@ private fun McpPage(
                 TextButton(
                     onClick = {
                         discarding = false
-                        reset(connection)
-                        back()
+                        reset(newest())
+                        leavingTo?.let(navigate) ?: back()
                     }
                 ) {
                     Text("Abandonner")

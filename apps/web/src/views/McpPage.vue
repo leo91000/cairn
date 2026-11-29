@@ -187,7 +187,7 @@ const changed = computed(() => {
     list.push('server')
   if (value.auth !== saved.auth || value.clientId !== saved.clientId || value.scopes !== saved.scopes || value.token || value.clientSecret)
     list.push('sign-in')
-  if (JSON.stringify(value.enabledTools) !== JSON.stringify(saved.enabledTools))
+  if (!sameTools(value.enabledTools, saved.enabledTools))
     list.push('tools')
   if (value.allowPrivateNetwork !== saved.allowPrivateNetwork)
     list.push('network')
@@ -196,6 +196,14 @@ const changed = computed(() => {
   return list
 })
 const dirty = computed(() => changed.value.length > 0)
+
+/** Selections compare as sets: « all tools » (null) differs from any list. */
+function sameTools(a: string[] | null, b: string[] | null) {
+  if (a === null || b === null)
+    return a === b
+  const set = new Set(a)
+  return set.size === new Set(b).size && b.every(name => set.has(name))
+}
 
 watch(connection, (item) => {
   // A refresh adopts the new version unless the person is editing the one they opened.
@@ -278,8 +286,11 @@ function setPolicy(all: boolean) {
 const overPicked = computed(() => (draft.value.enabledTools?.length ?? 0) > MAX_PICKED_TOOLS)
 
 function setTools(names: string[], on: boolean) {
-  const current = draft.value.enabledTools ?? connection.value?.tools.map(tool => tool.name) ?? []
-  draft.value.enabledTools = on ? [...new Set([...current, ...names])] : current.filter(name => !names.includes(name))
+  const catalogue = connection.value?.tools.map(tool => tool.name) ?? []
+  const current = draft.value.enabledTools ?? catalogue
+  const picked = new Set(on ? [...current, ...names] : current.filter(name => !names.includes(name)))
+  // Catalogue order first, so turning a tool off and on again is no change.
+  draft.value.enabledTools = [...catalogue.filter(name => picked.has(name)), ...[...picked].filter(name => !catalogue.includes(name))]
 }
 
 function groupState(names: string[]) {

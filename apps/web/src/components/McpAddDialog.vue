@@ -65,6 +65,8 @@ const allowPrivate = ref(false)
 const env = ref<(McpVariable & { pasted: boolean })[]>([])
 
 const probe = ref<ProbeMcpOutput | null>(null)
+// The last answer about private access, kept while a new probe runs so its switch stays visible.
+const knownPrivate = ref(false)
 const probing = ref(false)
 let probeTimer: ReturnType<typeof setTimeout> | undefined
 let probeSequence = 0
@@ -107,6 +109,7 @@ function scheduleProbe() {
       if (sequence !== probeSequence)
         return
       probe.value = result
+      knownPrivate.value = result.privateNetwork
       if (result.reachable && !authChosen.value)
         auth.value = result.auth
       if (result.name && !nameEdited.value)
@@ -124,6 +127,7 @@ function scheduleProbe() {
 
 watch(() => JSON.stringify(single.value), () => {
   const server = single.value
+  knownPrivate.value = false
   if (!server)
     return
   if (!nameEdited.value)
@@ -154,7 +158,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
   if (!key || parsed.value.kind !== 'config')
     return
   drafts.value = parsed.value.drafts.map(server => ({ ...server, env: server.env.map(variable => ({ ...variable })) }))
-  chosen.value = drafts.value.filter(server => !existing(server) && !server.unsupportedHeaders.length).map(server => server.key)
+  chosen.value = drafts.value.filter(server => !existing(server) && !unsupported(server)).map(server => server.key)
   detected.value = {}
   privateAllowed.value = {}
   for (const server of drafts.value.filter(item => item.transport === 'http'))
@@ -164,7 +168,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
 /** Probes a pasted server, without private network access until the person grants it. */
 function detectConfig(server: McpDraft) {
   // Probes never send credentials: a server with a token is still checked for private access.
-  if (server.unsupportedHeaders.length)
+  if (unsupported(server))
     return
   detected.value[server.key] = 'probing'
   // Only the latest probe of a server counts, e.g. after private access was allowed.
@@ -179,6 +183,11 @@ function detectConfig(server: McpDraft) {
       if (configProbes[server.key] === sequence)
         delete detected.value[server.key]
     })
+}
+
+/** Servers Cairn cannot connect to as configured: extra headers or the legacy SSE transport. */
+function unsupported(server: McpDraft) {
+  return server.unsupportedHeaders.length > 0 || server.legacySse
 }
 
 /** A token is needed: the configuration left a placeholder, or the server asks for one. */
@@ -199,7 +208,7 @@ function allowPrivateFor(server: McpDraft, allowed: boolean) {
 
 onBeforeUnmount(() => clearTimeout(probeTimer))
 
-const privateAddress = computed(() => single.value?.transport === 'http' && (looksPrivate(single.value.url) || !!probe.value?.privateNetwork))
+const privateAddress = computed(() => single.value?.transport === 'http' && (looksPrivate(single.value.url) || (probe.value?.privateNetwork ?? knownPrivate.value)))
 const host = computed(() => {
   try {
     return single.value ? new URL(single.value.url).host : ''
@@ -242,7 +251,7 @@ const detection = computed(() => {
     }
   }
 
-  if (!result.reachable) {
+  if (!result.reachable || result.error) {
     return {
       icon: TriangleAlert,
       title: 'Remote server',
@@ -639,13 +648,13 @@ function endpoint(server: McpDraft) {
             v-for="server in drafts"
             :key="server.key"
             class="grid grid-cols-[18px_32px_minmax(0,1fr)_auto] items-center gap-3 border-b border-line px-3.5 py-3 last:border-b-0"
-            :class="existing(server) || server.unsupportedHeaders.length ? 'opacity-55' : ''"
+            :class="existing(server) || unsupported(server) ? 'opacity-55' : ''"
           >
             <input
               type="checkbox"
               class="size-4.25"
               :checked="chosen.includes(server.key)"
-              :disabled="!!existing(server) || server.unsupportedHeaders.length > 0"
+              :disabled="!!existing(server) || unsupported(server)"
               :aria-label="`Add ${server.name}`"
               @change="toggle(server.key)"
             >
@@ -661,7 +670,8 @@ function endpoint(server: McpDraft) {
             </span>
             <span class="text-2xs font-semibold">
               <span v-if="existing(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
-              <span v-else-if="server.unsupportedHeaders.length" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
+              <span v-else-if="server.legacySse" class="rounded-full bg-hover px-2 py-0.75 text-muted" title="Cairn connects to Streamable HTTP servers; this one uses the legacy SSE transport.">SSE not supported</span>
+              <span v-else-if="unsupported(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
               <span v-else-if="detected[server.key] === 'probing'" class="text-muted">Checking…</span>
               <span v-else-if="typeof detected[server.key] === 'object' && (detected[server.key] as ProbeMcpOutput).auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>

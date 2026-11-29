@@ -77,6 +77,9 @@ private fun McpDraft.input(
     )
 }
 
+/** Servers Cairn cannot connect to as configured: extra headers or the legacy SSE transport. */
+private fun McpDraft.unsupported() = unsupportedHeaders.isNotEmpty() || legacySse
+
 private fun McpDraft.endpoint() =
     if (transport == "http") url else (listOf(command) + args).joinToString(" ")
 
@@ -103,6 +106,8 @@ private val pasteSaver =
 internal fun McpAddSheet(
     vm: CairnViewModel,
     state: Workspace,
+    /** The connections the MCP list shows: duplicates are checked against what the person sees. */
+    connections: List<Mcp>,
     close: () -> Unit,
     opened: (String) -> Unit,
 ) {
@@ -127,6 +132,8 @@ internal fun McpAddSheet(
 
     var probe by remember { mutableStateOf<ProbeMcpOutput?>(null) }
     var probing by remember { mutableStateOf(false) }
+    // The last answer about private access, kept while a new probe runs so its switch stays.
+    var knownPrivate by remember { mutableStateOf(false) }
     // The address and private access the last finished probe was for.
     var settled by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
@@ -144,11 +151,10 @@ internal fun McpAddSheet(
 
     var progress by remember { mutableStateOf("") }
 
-    fun existing(server: McpDraft): Mcp? =
-        state.mcps.find {
-            if (server.transport == "http") it.transport == "http" && it.url == server.url
-            else it.transport == "stdio" && it.command == server.command && it.args == server.args
-        }
+    fun existing(server: McpDraft): Mcp? = connections.find {
+        if (server.transport == "http") it.transport == "http" && it.url == server.url
+        else it.transport == "stdio" && it.command == server.command && it.args == server.args
+    }
 
     LaunchedEffect(single) {
         val server = single ?: return@LaunchedEffect
@@ -160,6 +166,7 @@ internal fun McpAddSheet(
         }
         if (!authChosen) auth = "none"
         allowPrivate = server.transport == "http" && looksPrivate(server.url) && allowPrivate
+        knownPrivate = false
     }
 
     val probed = single?.takeIf { it.transport == "http" }?.url
@@ -172,6 +179,7 @@ internal fun McpAddSheet(
             val result =
                 vm.api.probeMcp(ProbeMcpInput(url = probed, allowPrivateNetwork = allowPrivate))
             probe = result
+            knownPrivate = result.privateNetwork
             if (result.reachable && !authChosen) auth = result.auth
             if (result.name.isNotBlank() && !nameEdited) name = result.name.take(100)
         } catch (e: Exception) {
@@ -186,7 +194,7 @@ internal fun McpAddSheet(
     fun detectConfig(server: McpDraft, allowed: Boolean) {
         // Probes never send credentials: a server with a token is still checked for private
         // access. Only headers Cairn cannot send keep a server out.
-        if (server.transport != "http" || server.unsupportedHeaders.isNotEmpty()) return
+        if (server.transport != "http" || server.unsupported()) return
         val current = generation
         val sequence = (probeSequences[server.key] ?: 0) + 1
         probeSequences[server.key] = sequence
@@ -213,11 +221,7 @@ internal fun McpAddSheet(
         val list = configured ?: return@LaunchedEffect
         generation++
         drafts = list
-        chosen =
-            list
-                .filter { existing(it) == null && it.unsupportedHeaders.isEmpty() }
-                .map { it.key }
-                .toSet()
+        chosen = list.filter { existing(it) == null && !it.unsupported() }.map { it.key }.toSet()
         detected = emptyMap()
         privateAllowed = emptyMap()
         list.forEach { detectConfig(it, allowed = false) }
@@ -233,7 +237,8 @@ internal fun McpAddSheet(
             }
             .orEmpty()
     val privateAddress =
-        single?.transport == "http" && (looksPrivate(single.url) || probe?.privateNetwork == true)
+        single?.transport == "http" &&
+            (looksPrivate(single.url) || (probe?.privateNetwork ?: knownPrivate))
     val selected = drafts.filter { it.key in chosen }
     val missingSingle = env.count { it.key.isNotBlank() && it.value.isEmpty() }
     val missingConfig = selected.sumOf { it.missing(detected[it.key]) }
@@ -283,7 +288,7 @@ internal fun McpAddSheet(
             else -> "Les agents n’ont aucun accès tant que vous ne l’accordez pas sur leur page."
         }
     val callbackUrl =
-        state.mcps.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } } ?: mcpCallbackUrl(vm)
+        connections.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } } ?: mcpCallbackUrl(vm)
 
     suspend fun CairnViewModel.addSingle() {
         // Only a command takes environment variables: a URL pasted after one never carries them.
@@ -447,7 +452,8 @@ internal fun McpAddSheet(
                                     host,
                                     MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                            !result.reachable ->
+                            // An error is said even when the server answered.
+                            !result.reachable || result.error.isNotBlank() ->
                                 Detection(
                                     "Serveur distant",
                                     result.error.ifBlank { "$host n’a pas répondu" },
@@ -638,6 +644,7 @@ internal fun McpAddSheet(
                                 unavailable =
                                     when {
                                         existing(server) != null -> "Déjà ajouté"
+                                        server.legacySse -> "SSE non pris en charge"
                                         server.unsupportedHeaders.isNotEmpty() ->
                                             "En-têtes non pris en charge"
                                         else -> null

@@ -23,6 +23,7 @@ async fn upstream() -> String {
     let origin = format!("http://{address}");
     let app = Router::new()
         .route("/open/mcp", post(open))
+        .route("/modern/mcp", post(modern))
         .route("/oauth/mcp", post(oauth))
         .route("/token/mcp", post(token))
         .route(
@@ -56,6 +57,27 @@ async fn open(Json(request): Json<Value>) -> Response {
                 { "name": "write_note", "inputSchema": { "type": "object" } },
             ],
         }),
+        _ => json!({}),
+    };
+    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+/// Answers the modern protocol, which announces its name in `server/discover` metadata.
+async fn modern(Json(request): Json<Value>) -> Response {
+    let Some(id) = request.get("id").cloned() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let result = match request["method"].as_str().unwrap_or_default() {
+        "server/discover" => json!({
+            "supportedVersions": [cairn_installation::mcp_client::MODERN],
+            "capabilities": { "tools": {} },
+            "_meta": {
+                "io.modelcontextprotocol/serverInfo": { "name": "modern-fixture", "version": "1" },
+            },
+        }),
+        "tools/list" => {
+            json!({ "tools": [{ "name": "ping", "inputSchema": { "type": "object" } }] })
+        }
         _ => json!({}),
     };
     Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
@@ -122,6 +144,12 @@ async fn probe_reads_an_anonymous_server_without_saving_it() {
         }
     );
     assert!(s.mcps.list(&s).await.unwrap().is_empty());
+
+    let modern = probe(&s, format!("{origin}/modern/mcp"), true).await;
+    assert_eq!(
+        (modern.name.as_str(), modern.tool_count, modern.auth),
+        ("modern-fixture", Some(1), AuthKind::None)
+    );
 }
 
 #[tokio::test]

@@ -22,6 +22,8 @@ export interface McpDraft {
   tokenMissing: boolean
   /** Headers of a pasted configuration that Cairn cannot send (only `Authorization: Bearer`). */
   unsupportedHeaders: string[]
+  /** The configuration names the legacy HTTP+SSE transport, which Cairn does not speak. */
+  legacySse: boolean
 }
 
 export type McpPaste
@@ -47,6 +49,7 @@ function draft(fields: Partial<McpDraft>): McpDraft {
     token: '',
     tokenMissing: false,
     unsupportedHeaders: [],
+    legacySse: false,
     ...fields,
   }
 }
@@ -226,6 +229,7 @@ function configDraft(key: string, value: unknown): McpDraft | null {
       token: token && !isPlaceholder(token) ? token : '',
       tokenMissing: token !== null && isPlaceholder(token),
       unsupportedHeaders: unsupported,
+      legacySse: entry.type === 'sse' || entry.transport === 'sse',
     })
   }
   else if (typeof entry.command === 'string' && entry.command.trim()) {

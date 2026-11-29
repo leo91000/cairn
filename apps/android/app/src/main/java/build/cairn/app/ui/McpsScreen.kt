@@ -380,7 +380,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
         }
     }
     if (adding)
-        McpAddSheet(vm, state, close = { adding = false }) { route ->
+        McpAddSheet(vm, state, items, close = { adding = false }) { route ->
             adding = false
             open(route)
         }

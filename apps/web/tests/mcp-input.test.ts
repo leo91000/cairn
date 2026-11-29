@@ -86,6 +86,11 @@ describe('parseMcpInput', () => {
     ])
   })
 
+  it('marks servers configured for the legacy SSE transport', () => {
+    const parsed = parseMcpInput('{"mcpServers":{"old":{"type":"sse","url":"https://old.example.com/sse"},"new":{"type":"http","url":"https://new.example.com/mcp"}}}')
+    expect(parsed.kind === 'config' && parsed.drafts.map(server => [server.key, server.legacySse])).toEqual([['old', true], ['new', false]])
+  })
+
   it('accepts VS Code, nested and single-server shapes', () => {
     expect(parseMcpInput('{"servers":{"a":{"url":"https://a.example.com/mcp"}}}')).toMatchObject({ kind: 'config', drafts: [{ key: 'a' }] })
     expect(parseMcpInput('{"mcp":{"servers":{"b":{"command":"uvx","args":["mcp-server-time"]}}}}')).toMatchObject({ drafts: [{ key: 'b', name: 'B' }] })

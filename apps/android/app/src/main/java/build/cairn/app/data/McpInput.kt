@@ -54,6 +54,8 @@ data class McpDraft(
     val tokenMissing: Boolean = false,
     /** Headers of a pasted configuration that Cairn cannot send (only `Authorization: Bearer`). */
     val unsupportedHeaders: List<String> = emptyList(),
+    /** The configuration names the legacy HTTP+SSE transport, which Cairn does not speak. */
+    val legacySse: Boolean = false,
 )
 
 sealed interface McpPaste {
@@ -291,6 +293,7 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
                 token = if (token != null && !isPlaceholder(token)) token else "",
                 tokenMissing = token != null && isPlaceholder(token),
                 unsupportedHeaders = unsupported,
+                legacySse = value["type"].string == "sse" || value["transport"].string == "sse",
             )
         } else if (command != null && command.isNotBlank()) {
             val args = (value["args"] as? JsonArray)?.mapNotNull { it.string }.orEmpty()
@@ -316,12 +319,13 @@ fun parseMcpInput(text: String): McpPaste {
     if (input.startsWith("{")) {
         val root =
             try {
-                wireJson.parseToJsonElement(input)
+                wireJson.parseToJsonElement(input).takeIf(::strictJson)
             } catch (_: Exception) {
-                return McpPaste.Invalid(
+                null
+            }
+                ?: return McpPaste.Invalid(
                     "Ce JSON est illisible. Vérifiez qu’il ne manque pas une virgule ou une accolade."
                 )
-            }
 
         val servers =
             (root as? JsonObject)?.let(::serverMap)
@@ -356,8 +360,10 @@ fun parseMcpInput(text: String): McpPaste {
 /**
  * Whether pasted text may hold a credential, so it must not be kept in saved instance state: an
  * `Authorization` token or another header value, an environment value or a leading `NAME=value`
- * that is not a placeholder, or a URL carrying a query or user info. Text that cannot be read is
- * treated as holding one.
+ * that is not a placeholder, an argument following or attached to a credential-named flag, an
+ * argument or URL path segment shaped like a generated key, or a URL carrying a query or user info.
+ * Text that cannot be read is treated as holding one. This is a heuristic: a secret of another
+ * shape (a short positional argument, say) is not recognised.
  */
 fun pasteHoldsSecret(text: String): Boolean {
     fun McpDraft.holdsSecret(): Boolean {
@@ -365,8 +371,12 @@ fun pasteHoldsSecret(text: String): Boolean {
         return token.isNotEmpty() ||
             unsupportedHeaders.isNotEmpty() ||
             env.any { !it.missing } ||
+            argumentsHoldSecret(args) ||
             (url != null &&
-                (url.query != null || url.username.isNotEmpty() || url.password.isNotEmpty()))
+                (url.query != null ||
+                    url.username.isNotEmpty() ||
+                    url.password.isNotEmpty() ||
+                    url.pathSegments.any(::looksLikeKey)))
     }
     return when (val parsed = parseMcpInput(text)) {
         McpPaste.Empty -> false
@@ -376,6 +386,53 @@ fun pasteHoldsSecret(text: String): Boolean {
         is McpPaste.Config -> parsed.drafts.any { it.holdsSecret() }
     }
 }
+
+private val SECRET_FLAG =
+    Regex("token|key|secret|passw|auth|api|credential|bearer", RegexOption.IGNORE_CASE)
+private val FLAG = Regex("^--?([A-Za-z0-9_.-]+)(?:=(.*))?$", RegexOption.DOT_MATCHES_ALL)
+
+/**
+ * A value shaped like a generated key: 20 or more letters, digits, `-` or `_`, mixing letters and
+ * digits. Package names, image references and paths contain `/`, `.`, `@` or `:` and do not match;
+ * a UUID does, which only means the paste is not kept.
+ */
+private fun looksLikeKey(value: String) =
+    value.length >= 20 &&
+        Regex("[A-Za-z0-9_-]+").matches(value) &&
+        value.any { it.isDigit() } &&
+        value.any { it.isLetter() }
+
+/**
+ * Whether command arguments may carry a credential: the value of a flag whose name mentions a
+ * token, key, secret, password, auth, API or credential (`--api-key v` or `--api-key=v`), or any
+ * argument shaped like a generated key. Placeholders do not count.
+ */
+private fun argumentsHoldSecret(args: List<String>): Boolean =
+    args.withIndex().any { (index, argument) ->
+        val flag = FLAG.matchEntire(argument)
+        val name = flag?.groupValues?.get(1).orEmpty()
+        val inline = flag?.groups?.get(2)?.value
+        val next = args.getOrNull(index + 1)
+        when {
+            looksLikeKey(argument) -> true
+            flag == null || !SECRET_FLAG.containsMatchIn(name) -> false
+            inline != null -> !isPlaceholder(inline)
+            else -> next != null && !next.startsWith("-") && !isPlaceholder(next)
+        }
+    }
+
+/** A JSON tree with only proper literals, as `JSON.parse` requires: no bare words. */
+private fun strictJson(element: JsonElement): Boolean =
+    when (element) {
+        is JsonObject -> element.values.all(::strictJson)
+        is JsonArray -> element.all(::strictJson)
+        is JsonNull -> true
+        is JsonPrimitive ->
+            element.isString ||
+                element.content == "true" ||
+                element.content == "false" ||
+                Regex("-?(0|[1-9]\\d*)(\\.\\d+)?([eE][+-]?\\d+)?").matches(element.content)
+    }
 
 /**
  * The address is a local or private network one, by name: the server confirms after resolving it.

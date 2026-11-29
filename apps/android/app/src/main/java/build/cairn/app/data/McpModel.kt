@@ -291,7 +291,7 @@ fun McpPageDraft.changes(saved: Mcp): List<McpChange> {
                 clientSecret.isNotEmpty()
         )
             add(McpChange.SignIn)
-        if (enabledTools != saved.enabledTools) add(McpChange.Tools)
+        if (!sameTools(enabledTools, saved.enabledTools)) add(McpChange.Tools)
         if (allowPrivateNetwork != saved.allowPrivateNetwork) add(McpChange.Network)
         if (enabled != saved.enabled) add(McpChange.Availability)
     }
@@ -347,8 +347,17 @@ fun McpPageDraft.withPolicy(all: Boolean, tools: List<McpTool>) =
 
 /** Turns [names] on or off; an open policy becomes the explicit list of what stays on. */
 fun McpPageDraft.withTools(names: List<String>, on: Boolean, tools: List<McpTool>): McpPageDraft {
-    val current = enabledTools ?: tools.map { it.name }
+    val catalogue = tools.map { it.name }
+    val current = enabledTools ?: catalogue
+    val picked = (if (on) current + names else current.filter { it !in names }).toSet()
+    // Catalogue order first, so turning a tool off and on again is no change.
     return copy(
-        enabledTools = if (on) (current + names).distinct() else current.filter { it !in names }
+        enabledTools = catalogue.filter { it in picked } + picked.filter { it !in catalogue }
     )
+}
+
+/** Selections compare as sets: « all tools » (null) differs from any list. */
+fun sameTools(a: List<String>?, b: List<String>?): Boolean {
+    if (a == null || b == null) return a == b
+    return a.toSet() == b.toSet()
 }

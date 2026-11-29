@@ -322,6 +322,25 @@ class McpModelTest {
     }
 
     @Test
+    fun turningAToolOffAndOnAgainIsNoChange() {
+        val tools = listOf("read", "write", "delete").map { tool(it) }
+        val saved = connection(enabledTools = listOf("read", "write", "delete"), tools = tools)
+        val draft = McpPageDraft.of(saved)
+        val again =
+            draft.withTools(listOf("read"), false, tools).withTools(listOf("read"), true, tools)
+        assertEquals(listOf("read", "write", "delete"), again.enabledTools)
+        assertEquals(emptyList<McpChange>(), again.changes(saved))
+        // Selections compare as sets; « all tools » differs from any list.
+        assertTrue(sameTools(listOf("write", "read"), listOf("read", "write")))
+        assertFalse(sameTools(null, listOf("read")))
+        assertFalse(sameTools(listOf("read"), listOf("read", "write")))
+        assertEquals(
+            emptyList<McpChange>(),
+            draft.copy(enabledTools = listOf("delete", "read", "write")).changes(saved),
+        )
+    }
+
+    @Test
     fun saysWhenAConnectionWasLastChecked() {
         val now = 1_800_000_000_000
         assertEquals("Vérifié à l’instant", checkedLabel(now - 5_000, now))

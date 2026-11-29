@@ -63,7 +63,10 @@ lists who reaches the connection and how many tools, with a link to each agent's
 the main agent is shown as always having access. Edits stay in one draft saved with the
 connection's revision from an unsaved-changes bar, with the same validation. The draft keeps the
 version it started from: a refresh replaces it only while nothing is edited, and saving sends that
-version's revision, so a change made elsewhere meanwhile is refused (409) instead of reverted. Removing
+version's revision, so a change made elsewhere meanwhile is refused (409) instead of reverted; a
+late refresh carrying an older revision is ignored. Tool selections compare as sets, so turning a
+tool off and on again leaves nothing to save. Leaving the page with unsaved edits, back or through
+a link to an agent, asks before discarding them. Removing
 the credentials from the page moves unsaved edits onto the new revision it makes, dropping saved
 variables that no longer exist. A connection that was connected, or that received a new token,
 is tested again after saving, since saving resets its state.
@@ -75,15 +78,18 @@ error is only retried, since neither fixes a network or server failure. The OAut
 the connection's, or the installation's (`{beacon}/installations/{id}/mcps/callback`) before any
 connection exists. Adding starts from
 one field that accepts a URL, a command line or an `mcpServers` / `servers` / `mcp.servers`
-configuration: URLs are probed with `POST /mcps/probe` to prefill the name and pre-select the
+configuration, read as strictly as `JSON.parse` (bare words are refused): URLs are probed with `POST /mcps/probe` to prefill the name and pre-select the
 detected sign-in, the private-network switch appears only for private addresses and blocks
 adding until allowed, and adding waits for the probe since the detected sign-in decides what is
-saved. A URL or command already used by a connection shows a warning that adding it creates a
+saved; a probe error is shown even when the server answered, and the private-network switch stays
+visible while a new probe runs. A URL or command already used by a connection the list shows gets
+a warning that adding it creates a
 second connection. Commands get their environment rows, and editing the command keeps the values already
 typed and the rows added by hand, while variables of an earlier command line go away with it; a
 URL never carries variables. Configurations become a checklist that disables servers
-already added or carrying headers other than `Authorization: Bearer` (« En-têtes non pris en
-charge »), asks for missing secrets and a name for each server, and never grants private network access silently: servers
+already added (as the list shows them), carrying headers other than `Authorization: Bearer`
+(« En-têtes non pris en charge ») or configured for the legacy SSE transport (« SSE non pris en
+charge », not probed), asks for missing secrets and a name for each server, and never grants private network access silently: servers
 are probed without it, even when they carry a token (probes never send credentials), and those on
 a private address or reported private need their own
 « Autoriser le réseau privé » switch before adding. Adding waits until every selected server's
@@ -107,8 +113,14 @@ arguments containing line breaks are kept as they are, where the web edits one a
 line. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through
 an optional `section` route argument. Android keeps the page's draft across process death without
 the tool catalogue and without typed secrets (token, client secret, variable values), which must
-be typed again after a restore; the add sheet keeps its pasted text only when it holds no
-credential, and never its typed tokens, secrets or variable values. The web keeps no draft
+be typed again after a restore. The add sheet never keeps its typed tokens, secrets or variable
+values, and keeps its pasted text only when a heuristic finds no credential in it: no
+`Authorization` token or other header, no non-placeholder environment value or leading
+`NAME=value`, no value after or attached to a flag whose name mentions a token, key, secret,
+password, auth, API or credential, no argument or URL path segment shaped like a generated key
+(20 or more letters, digits, `-` or `_`, mixing letters and digits), and no URL query or user
+info; unreadable text is not kept. A secret of another shape, such as a short positional
+argument, is not recognised and may be kept. The web keeps no draft
 across a reload. Public MCP and `cairn_installation` operations and
 authorization are unchanged: `probe_mcp` and the tool annotations were added with the backend
 change.

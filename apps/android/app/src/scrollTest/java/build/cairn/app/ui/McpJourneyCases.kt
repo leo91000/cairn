@@ -161,6 +161,8 @@ abstract class McpJourneyCases {
         val requests = CopyOnWriteArrayList<String>()
         /** Starting a browser sign-in fails, after the connection was created. */
         @Volatile var failConnect = false
+        /** A list the server keeps answering, as a late refresh would. */
+        @Volatile var frozenList: List<Mcp>? = null
         /** Probes that wait for their latch before answering, by URL. */
         val heldProbes =
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
@@ -202,7 +204,9 @@ abstract class McpJourneyCases {
                         path == "/api/installations/fixture/api/agents" ->
                             wireJson.encodeToString(build.cairn.contracts.ListAgentsOutput(agents))
                         path == "/api/installations/fixture/api/mcps" && request.method == "GET" ->
-                            wireJson.encodeToString(ListMcpsOutput(fixture.mcps.toList()))
+                            wireJson.encodeToString(
+                                ListMcpsOutput(fixture.frozenList ?: fixture.mcps.toList())
+                            )
                         path == "/api/installations/fixture/api/mcps" -> {
                             val input = wireJson.decodeFromString(McpInput.serializer(), body)
                             if (fixture.failCreate.remove(input.name))
@@ -1168,6 +1172,92 @@ abstract class McpJourneyCases {
                 buildJsonObject { put("EXTRA", "y") },
                 fixture.bodies("POST /mcps").single()["env"],
             )
+        }
+
+    @Test
+    fun leavingForAnAgentWithUnsavedEditsAsksFirst() =
+        journey("mcps/00000000-0000-4000-8000-00000000b004?section=&oauth=") { _, opened ->
+            waitForTag("mcp-page")
+            compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
+            compose.onNodeWithTag("mcp-tile-agents").performClick()
+            waitForTag("mcp-agent-$writer")
+            val before = opened.size
+
+            compose.onNodeWithContentDescription("Modifier l’accès de Rédactrice").performClick()
+            waitForText("Abandonner les modifications ?")
+            assertEquals(before, opened.size)
+            compose.onNodeWithText("Continuer la modification").performClick()
+            compose.onNodeWithTag("mcp-save-bar").assertExists()
+
+            compose.onNode(hasText("Agents") and hasClickAction()).performScrollTo().performClick()
+            waitForText("Abandonner les modifications ?")
+            compose.onNodeWithText("Abandonner").performClick()
+            compose.waitUntil(15000) { opened.size > before }
+            assertEquals("agents", opened.last())
+        }
+
+    @Test
+    fun aLateRefreshNeverTakesThePageBackARevision() =
+        journey("mcps/00000000-0000-4000-8000-00000000b004?section=&oauth=") { fixture, _ ->
+            val id = "00000000-0000-4000-8000-00000000b004"
+            waitForTag("mcp-page")
+            // The list keeps answering revision 4, as a refresh started before saving would.
+            fixture.frozenList = fixture.mcps.toList()
+            compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
+            compose.onNodeWithText("Enregistrer").performClick()
+            waitForWrite(fixture, "PUT /mcps/$id")
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy &&
+                    compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
+            }
+
+            compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
+            compose.onNodeWithText("Enregistrer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                fixture.bodies("PUT /mcps/$id").size == 2
+            }
+            assertEquals(
+                listOf(4L, 5L),
+                fixture.bodies("PUT /mcps/$id").map { it["revision"]!!.jsonPrimitive.long },
+            )
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy
+            }
+            assertNull(model.state.value.error)
+        }
+
+    @Test
+    fun aServerTheListShowsIsADuplicateEvenBeforeTheWorkspaceRefreshes() =
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            // Added elsewhere: only the list's own refresh shows it.
+            fixture.mcps += linear
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b001")
+            assertTrue(model.state.value.mcps.none { it.id == linear.id })
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput("https://mcp.linear.app/mcp")
+            waitForText("Linear utilise déjà cette URL. L’ajouter crée une deuxième connexion.")
+        }
+
+    @Test
+    fun legacySseServersAreNeitherChosenNorProbed() =
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput(
+                    """{"mcpServers":{"old":{"type":"sse","url":"https://old.example.com/sse"}}}"""
+                )
+            waitForText("SSE non pris en charge")
+            compose.onNodeWithContentDescription("Ajouter Old").assertIsOff().assertIsNotEnabled()
+            compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
+            assertTrue(fixture.bodies("POST /mcps/probe").isEmpty())
         }
 
     @Test
