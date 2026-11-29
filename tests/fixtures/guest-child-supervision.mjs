@@ -116,6 +116,8 @@ async function main() {
       assert.equal(docker('inspect', '-f', '{{.State.Running}}', 'turn-supervision-probe').trim(), 'true')
       await assertActivity(true)
       docker('kill', 'turn-supervision-probe')
+      docker('wait', 'turn-supervision-probe')
+      assert.equal(docker('inspect', '-f', '{{.State.Running}}', 'turn-supervision-probe').trim(), 'false')
       await assertActivity(false)
       docker('rm', 'turn-supervision-probe')
       if (mode === 'docker') {

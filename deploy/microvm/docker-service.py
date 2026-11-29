@@ -15,13 +15,22 @@ ACTIVATION = RUNTIME + "/privileged/start.sock"
 ACTIVITY = RUNTIME + "/activity.sock"
 LOG = RUNTIME + "/privileged/dockerd.log"
 DOCKER_SOCKET = "/var/run/docker.sock"
-SYSTEM_ENV = {"HOME": "/root", "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+AGENT_ID = 1000
+MAX_ACTIVATION_BYTES = 256 * 1024
 
 
 def start():
+    # This client already ran through guest sudo. Carry its approved environment
+    # to the launch under the original workload UID so daemon-specific sudo
+    # defaults are still applied.
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("SUDO_")}
+    request = (json.dumps({"cwd": os.getcwd(), "environment": environment}) + "\n").encode()
+    if len(request) > MAX_ACTIVATION_BYTES:
+        raise SystemExit("Guest Docker activation request is too large")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(5)
         client.connect(ACTIVATION)
+        client.sendall(request)
         if client.recv(1) != b"1":
             raise SystemExit("Guest Docker daemon could not start")
 
@@ -37,7 +46,8 @@ def activity():
     # Use Docker's socket directly so observing an idle guest cannot start it.
     if not os.path.exists(DOCKER_SOCKET):
         return b"0"
-    connection = DockerConnection("localhost", timeout=0.5)
+    # Leave headroom within the environment supervisor's two-second budget.
+    connection = DockerConnection("localhost", timeout=1.9)
     try:
         connection.request("GET", "/containers/json")
         response = connection.getresponse()
@@ -54,14 +64,31 @@ def activity():
     return b"?"
 
 
-def launch():
+def activation_request(client):
+    client.settimeout(2)
+    with client.makefile("rb") as reader:
+        packet = reader.readline(MAX_ACTIVATION_BYTES + 1)
+    if not packet.endswith(b"\n") or len(packet) > MAX_ACTIVATION_BYTES:
+        raise ValueError("Invalid guest Docker activation request")
+    request = json.loads(packet)
+    cwd, environment = request["cwd"], request["environment"]
+    if not isinstance(cwd, str) or not isinstance(environment, dict):
+        raise ValueError("Invalid guest Docker activation settings")
+    return cwd, environment
+
+
+def launch(cwd, environment):
     with open(LOG, "w", encoding="utf-8") as log:
         return subprocess.Popen(
-            ["dockerd", "--host=unix://" + DOCKER_SOCKET],
+            ["/usr/bin/sudo", "-n", "dockerd", "--host=unix://" + DOCKER_SOCKET],
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
-            env=SYSTEM_ENV,
+            user=AGENT_ID,
+            group=AGENT_ID,
+            extra_groups=(),
+            cwd=cwd,
+            env=environment,
         )
 
 
@@ -94,11 +121,12 @@ def serve():
                     with client:
                         if listener is activation:
                             try:
+                                cwd, environment = activation_request(client)
                                 if daemon is None or daemon.poll() is not None:
-                                    daemon = launch()
+                                    daemon = launch(cwd, environment)
                                 result = b"1"
-                            except OSError as error:
-                                print(f"Could not launch guest Docker: {error}", file=sys.stderr)
+                            except (KeyError, OSError, TypeError, ValueError):
+                                print("Could not launch guest Docker", file=sys.stderr)
                                 result = b"?"
                         else:
                             result = activity()
