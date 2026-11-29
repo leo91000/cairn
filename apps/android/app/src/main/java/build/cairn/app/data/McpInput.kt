@@ -19,7 +19,25 @@ data class McpVariable(
     val value: String,
     /** The configuration held a placeholder or nothing: the person must fill it in. */
     val missing: Boolean,
+    /** In the add sheet: the row comes from the pasted command line, not from a hand-added row. */
+    val pasted: Boolean = false,
 )
+
+/**
+ * The variables after the command line was pasted or edited again: its own variables, keeping
+ * values already typed for the same names, and the rows added by hand whose names it does not set.
+ * Variables of an earlier command line go away with it.
+ */
+fun mergeCommandVariables(
+    current: List<McpVariable>,
+    parsed: List<McpVariable>,
+): List<McpVariable> {
+    val typed = current.associateBy { it.key.trim() }
+    val keys = parsed.map { it.key }.toSet()
+    return parsed.map {
+        it.copy(value = it.value.ifEmpty { typed[it.key]?.value.orEmpty() }, pasted = true)
+    } + current.filter { !it.pasted && it.key.trim() !in keys }
+}
 
 @Serializable
 data class McpDraft(

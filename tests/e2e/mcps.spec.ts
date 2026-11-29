@@ -379,7 +379,11 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     // A pasted command keeps its variables and opens on its own page once added.
     await page.setViewportSize({ width: 390, height: 844 })
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+    // Variables of an earlier command line go away with it.
+    await dialog.getByLabel('Server URL, command or JSON config').fill('OLD_TOKEN=synthetic npx other-mcp')
+    await expect(dialog.getByLabel('Variable 1 name')).toHaveValue('OLD_TOKEN')
     await dialog.getByLabel('Server URL, command or JSON config').fill('pnpm dlx example-mcp-server')
+    await expect(dialog.getByLabel('Variable 1 name')).toHaveCount(0)
     await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('Example')
     await dialog.getByLabel('Name', { exact: true }).fill('Local tooling')
     await dialog.getByRole('button', { name: 'Add variable' }).click()

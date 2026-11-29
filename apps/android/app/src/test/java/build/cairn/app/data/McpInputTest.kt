@@ -164,6 +164,24 @@ class McpInputTest {
     }
 
     @Test
+    fun anEditedCommandLineDropsTheVariablesOfTheEarlierOne() {
+        val first = (parseMcpInput("GITHUB_TOKEN=x npx github-mcp") as McpPaste.Command).draft.env
+        val typed = mergeCommandVariables(emptyList(), first) + McpVariable("EXTRA", "y", false)
+        assertEquals(listOf(McpVariable("GITHUB_TOKEN", "x", false, pasted = true)), typed.take(1))
+
+        val next = (parseMcpInput("npx @playwright/mcp") as McpPaste.Command).draft.env
+        assertEquals(listOf(McpVariable("EXTRA", "y", false)), mergeCommandVariables(typed, next))
+
+        // The same variable keeps what was typed for it; a placeholder stays to fill.
+        val withToken =
+            mergeCommandVariables(
+                listOf(McpVariable("TOKEN", "secret", true, pasted = true)),
+                (parseMcpInput("TOKEN=<t> npx -y pkg --flag") as McpPaste.Command).draft.env,
+            )
+        assertEquals(listOf(McpVariable("TOKEN", "secret", true, pasted = true)), withToken)
+    }
+
+    @Test
     fun acceptsVsCodeNestedAndSingleServerShapes() {
         val vscode = config("""{"servers":{"a":{"url":"https://a.example.com/mcp"}}}""")
         assertEquals(listOf("a"), vscode.drafts.map { it.key })

@@ -154,14 +154,9 @@ internal fun McpAddSheet(
         val server = single ?: return@LaunchedEffect
         if (!nameEdited) name = server.name
         if (server.transport == "stdio") {
-            // Editing the command line keeps the values already typed for the same variables and
-            // the rows added by hand.
-            val typed = env.associateBy { it.key.trim() }
-            val parsedKeys = server.env.map { it.key }.toSet()
-            env =
-                server.env.map {
-                    it.copy(value = it.value.ifEmpty { typed[it.key]?.value.orEmpty() })
-                } + env.filter { it.key.isNotBlank() && it.key.trim() !in parsedKeys }
+            // Editing the command line keeps values already typed for its variables, and the rows
+            // added by hand; variables of an earlier command line go away with it.
+            env = mergeCommandVariables(env, server.env)
         }
         if (!authChosen) auth = "none"
         allowPrivate = server.transport == "http" && looksPrivate(server.url) && allowPrivate
@@ -291,7 +286,9 @@ internal fun McpAddSheet(
         state.mcps.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } } ?: mcpCallbackUrl(vm)
 
     suspend fun CairnViewModel.addSingle() {
-        val server = single!!.copy(name = name, env = env)
+        // Only a command takes environment variables: a URL pasted after one never carries them.
+        val server =
+            single!!.copy(name = name, env = if (single.transport == "stdio") env else emptyList())
         val http = server.transport == "http"
         progress = "Ajout…"
         val created =

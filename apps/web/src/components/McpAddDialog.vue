@@ -61,7 +61,8 @@ const clientId = ref('')
 const clientSecret = ref('')
 const scopes = ref('')
 const allowPrivate = ref(false)
-const env = ref<McpVariable[]>([])
+// Variables of a command: `pasted` rows come from the command line, the others were added here.
+const env = ref<(McpVariable & { pasted: boolean })[]>([])
 
 const probe = ref<ProbeMcpOutput | null>(null)
 const probing = ref(false)
@@ -128,12 +129,13 @@ watch(() => JSON.stringify(single.value), () => {
   if (!nameEdited.value)
     name.value = server.name
   if (server.transport === 'stdio') {
-    // Editing the command line keeps the values already typed for the same variables.
+    // Editing the command line keeps values already typed for its variables, and the rows added
+    // by hand; variables of an earlier command line go away with it.
     const typed = new Map(env.value.map(variable => [variable.key.trim(), variable]))
     const parsedKeys = new Set(server.env.map(variable => variable.key))
     env.value = [
-      ...server.env.map(variable => ({ ...variable, value: variable.value || typed.get(variable.key)?.value || '' })),
-      ...env.value.filter(variable => variable.key.trim() && !parsedKeys.has(variable.key.trim())),
+      ...server.env.map(variable => ({ ...variable, value: variable.value || typed.get(variable.key)?.value || '', pasted: true })),
+      ...env.value.filter(variable => !variable.pasted && !parsedKeys.has(variable.key.trim())),
     ]
   }
 
@@ -354,7 +356,8 @@ function input(server: McpDraft, fields: Partial<McpInput>): McpInput {
 }
 
 async function addSingle() {
-  const server = { ...single.value!, name: name.value, env: env.value }
+  // Only a command takes environment variables: a URL pasted after one never carries them.
+  const server = { ...single.value!, name: name.value, env: single.value!.transport === 'stdio' ? env.value : [] }
   const http = server.transport === 'http'
   const created = await createMcp(api, input(server, http
     ? {
@@ -624,7 +627,7 @@ function endpoint(server: McpDraft) {
               type="button"
               size="small"
               class="justify-self-start"
-              @click="env.push({ key: '', value: '', missing: false })"
+              @click="env.push({ key: '', value: '', missing: false, pasted: false })"
             >
               <Icon :name="Plus" :size="14" />Add variable
             </UiButton>

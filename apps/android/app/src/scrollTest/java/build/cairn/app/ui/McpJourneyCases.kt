@@ -1119,6 +1119,58 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun variablesOfAnEarlierCommandLineAreNeverSaved() =
+        journey("mcps", mcps = listOf(files)) { fixture, opened ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput("API_KEY=sk-123 npx some-mcp")
+            waitForText("Valeur de API_KEY")
+
+            // A URL replaces the command: its variables do not follow.
+            compose.onNodeWithTag("mcp-paste").performTextClearance()
+            compose.onNodeWithTag("mcp-paste").performTextInput("https://api.example.com/mcp")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForTag("mcp-page")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals("http", created["transport"]?.jsonPrimitive?.content)
+            assertFalse(created.containsKey("env"))
+        }
+
+    @Test
+    fun anotherCommandLineKeepsOnlyHandAddedVariables() =
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput("GITHUB_TOKEN=x npx github-mcp")
+            waitForText("Valeur de GITHUB_TOKEN")
+            click("Ajouter une variable")
+            compose
+                .onNodeWithText("Nom de la variable 2")
+                .performScrollTo()
+                .performTextInput("EXTRA")
+            compose.onNodeWithText("Valeur de EXTRA").performScrollTo().performTextInput("y")
+
+            compose.onNodeWithTag("mcp-paste").performTextClearance()
+            compose.onNodeWithTag("mcp-paste").performTextInput("npx @playwright/mcp")
+            waitForText("Playwright")
+            compose.onNodeWithText("Valeur de GITHUB_TOKEN").assertDoesNotExist()
+            compose.onNodeWithText("Ajouter et tester").assertIsEnabled().performClick()
+            waitForWrite(fixture, "POST /mcps")
+            assertEquals(
+                buildJsonObject { put("EXTRA", "y") },
+                fixture.bodies("POST /mcps").single()["env"],
+            )
+        }
+
+    @Test
     fun editingTheCommandKeepsTypedAndAddedVariables() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")

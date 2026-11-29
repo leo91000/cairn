@@ -80,7 +80,8 @@ detected sign-in, the private-network switch appears only for private addresses 
 adding until allowed, and adding waits for the probe since the detected sign-in decides what is
 saved. A URL or command already used by a connection shows a warning that adding it creates a
 second connection. Commands get their environment rows, and editing the command keeps the values already
-typed and the rows added by hand. Configurations become a checklist that disables servers
+typed and the rows added by hand, while variables of an earlier command line go away with it; a
+URL never carries variables. Configurations become a checklist that disables servers
 already added or carrying headers other than `Authorization: Bearer` (« En-têtes non pris en
 charge »), asks for missing secrets and a name for each server, and never grants private network access silently: servers
 are probed without it, even when they carry a token (probes never send credentials), and those on
