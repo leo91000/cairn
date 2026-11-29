@@ -270,8 +270,10 @@ RUN --mount=from=guest,target=/rootfs,ro truncate -s 8G /root.ext4 && mkfs.ext4 
 FROM debian:bookworm-slim AS guest-control
 RUN apt-get update && apt-get install -y --no-install-recommends squashfs-tools busybox-static && rm -rf /var/lib/apt/lists/*
 RUN mkdir /control && cp /bin/busybox /control/busybox
-COPY deploy/microvm/trim.py deploy/microvm/docker-service.py /control/
+COPY --chmod=644 deploy/microvm/trim.py deploy/microvm/docker-service.py /control/
 COPY --chmod=755 deploy/microvm/docker-client deploy/microvm/docker-dispatch /control/
+COPY --chmod=644 deploy/microvm/docker-config.json /control/docker-config/config.json
+COPY --chmod=755 deploy/microvm/docker-activate /control/docker-plugins/docker-cairngueststart
 COPY --chmod=755 deploy/microvm/init /control/cairn-init
 RUN mksquashfs /control /control.squashfs -comp xz -processors 2 -noappend -all-root -no-progress
 

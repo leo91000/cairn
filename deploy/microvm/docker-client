@@ -1,16 +1,31 @@
 #!/bin/sh
 # The guest owns dockerd even when the first client runs inside a managed turn.
 set -eu
+uid=$(/usr/bin/id -u)
+if [ "$uid" -ne 0 ] &&
+   { [ "$uid" -ne 1000 ] || [ "$(/usr/bin/id -g)" -ne 1000 ] || [ "$(/usr/bin/id -G)" != 1000 ]; }; then
+  # Manual identities outside Cairn's managed guest retain their stock launcher.
+  exec /oldroot/usr/local/bin/docker "$@"
+fi
 if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
-  /usr/bin/python3 -I -S /oldroot/mnt/docker-service.py start
-  count=0
-  until sudo -n /usr/bin/docker info >/dev/null 2>&1; do
-    count=$((count + 1))
-    if [ "$count" -ge 200 ]; then
-      sudo -n /bin/cat /run/cairn-guest-docker/privileged/dockerd.log >&2
-      exit 1
+  (
+    flock -x 9
+    if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
+      # Authorize in the live caller through the same privileged Docker CLI.
+      # Transfer the caller's environment as data so dockerd's own sudo policy
+      # can filter it in the guest-owned launcher.
+      /usr/bin/python3 -I -S /oldroot/mnt/docker-service.py request |
+        sudo -n /usr/bin/docker --config /oldroot/mnt/docker-config cairngueststart
+      count=0
+      until sudo -n /usr/bin/docker info >/dev/null 2>&1; do
+        count=$((count + 1))
+        if [ "$count" -ge 200 ]; then
+          sudo -n /bin/cat /run/cairn-guest-docker/privileged/dockerd.log >&2
+          exit 1
+        fi
+        sleep 0.1
+      done
     fi
-    sleep 0.1
-  done
+  ) 9>/tmp/cairn-docker.lock
 fi
 exec sudo -n /usr/bin/docker "$@"

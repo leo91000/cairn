@@ -38,6 +38,8 @@ async function main() {
   const readOnly = sandbox === 'read-only'
   assert.equal(process.getuid(), 1000)
   assert.notEqual(spawnSync('sudo', ['-n', 'true']).status, 0)
+  assert.notEqual(spawnSync('/usr/local/bin/docker', ['info'], { timeout: 5000, stdio: 'ignore' }).status, 0)
+  assert.equal(fs.existsSync('/var/run/docker.sock'), false, 'Restricted guests cannot start Docker')
   assert.equal(fs.readFileSync(`${workspace}/sentinel`, 'utf8'), sandbox)
   const write = () => fs.writeFileSync(`${workspace}/created`, 'guest only')
   if (readOnly)

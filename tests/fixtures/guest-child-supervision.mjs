@@ -98,6 +98,12 @@ async function main() {
   if (dockerTurn) {
     await assertActivity(false)
     assert.equal(existsSync('/var/run/docker.sock'), false, 'Activity polling must not start Docker')
+    assert.throws(() => execFileSync('/usr/bin/setpriv', [
+      '--no-new-privs',
+      '/usr/local/bin/docker',
+      'info',
+    ], { timeout: 10000, stdio: 'pipe' }), error => error.status === 1)
+    assert.equal(existsSync('/var/run/docker.sock'), false, 'A caller that cannot elevate cannot start Docker')
   }
 
   const root = mkdtempSync(path.join(tmpdir(), 'cairn-child-'))
@@ -128,7 +134,12 @@ async function main() {
         ? [process.execPath, '-e', dockerProvider]
         : [process.execPath, '-e', provider, pidFile],
       environment: dockerTurn
-        ? { PATH: '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', CAIRN_DOCKER_FIXTURE: 'retained' }
+        ? {
+            PATH: '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+            CAIRN_DOCKER_FIXTURE: 'retained',
+            FIXTURE_LARGE_ENV_A: 'a'.repeat(70000),
+            FIXTURE_LARGE_ENV_B: 'b'.repeat(70000),
+          }
         : {},
       deadlineBootMs: Math.floor(uptime() * 1000) + (dockerTurn ? 140000 : 20000),
     })}\n`)

@@ -12,28 +12,41 @@ import subprocess
 import sys
 
 RUNTIME = "/run/cairn-guest-docker"
-ACTIVATION = RUNTIME + "/start.sock"
+ACTIVATION = RUNTIME + "/privileged/start.sock"
 ACTIVITY = RUNTIME + "/activity.sock"
 LOG = RUNTIME + "/privileged/dockerd.log"
 DOCKER_SOCKET = "/var/run/docker.sock"
 AGENT_ID = 1000
-MAX_ACTIVATION_BYTES = 128 * 1024
+# Linux exec accepts up to six MiB of arguments and environment. JSON can
+# escape one byte into six bytes.
+MAX_ACTIVATION_BYTES = 40 * 1024 * 1024
 CREDENTIALS = struct.Struct("3i")
+CALLER = struct.Struct("!H")
 SERVICE = "/oldroot/mnt/docker-service.py"
 
 
-def start():
+def request():
     mask = os.umask(0)
     os.umask(mask)
-    request = json.dumps({"cwd": os.getcwd(), "environment": dict(os.environ), "umask": mask}).encode()
-    if len(request) > MAX_ACTIVATION_BYTES:
+    payload = json.dumps({"cwd": os.getcwd(), "environment": dict(os.environ), "umask": mask}).encode()
+    if len(payload) > MAX_ACTIVATION_BYTES:
         raise SystemExit("Guest Docker activation request is too large")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+    sys.stdout.buffer.write(payload)
+
+
+def activate_as_root():
+    uid = int(os.environ.get("SUDO_UID", 0))
+    if uid not in (0, AGENT_ID) or (uid == AGENT_ID and os.environ.get("SUDO_GID") != str(AGENT_ID)):
+        raise SystemExit("Unsupported managed guest identity")
+    payload = sys.stdin.buffer.read(MAX_ACTIVATION_BYTES + 1)
+    if not payload or len(payload) > MAX_ACTIVATION_BYTES:
+        raise SystemExit("Invalid guest Docker activation request")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(5)
-        # Linux assigns a private abstract reply address.
-        client.bind("")
         client.connect(ACTIVATION)
-        client.sendall(request)
+        client.sendall(CALLER.pack(uid))
+        client.sendall(payload)
+        client.shutdown(socket.SHUT_WR)
         if client.recv(1) != b"1":
             raise SystemExit("Guest Docker daemon could not start")
 
@@ -104,31 +117,28 @@ def launch(packet, uid):
 
 
 def activate(listener, daemon):
-    packet, ancillary, flags, address = listener.recvmsg(
-        MAX_ACTIVATION_BYTES, socket.CMSG_SPACE(CREDENTIALS.size)
-    )
-    if not address or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
-        return daemon
-    uid = next(
-        (
-            CREDENTIALS.unpack(data)[1]
-            for level, kind, data in ancillary
-            if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS
-        ),
-        None,
-    )
-    result = b"?"
-    if uid in (0, AGENT_ID):
+    client, _ = listener.accept()
+    with client:
+        client.settimeout(3)
+        _, uid, _ = CREDENTIALS.unpack(
+            client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, CREDENTIALS.size)
+        )
+        if uid != 0:
+            return daemon
         try:
+            with client.makefile("rb") as reader:
+                caller = reader.read(CALLER.size)
+                packet = reader.read(MAX_ACTIVATION_BYTES + 1)
+            if len(caller) != CALLER.size or not packet or len(packet) > MAX_ACTIVATION_BYTES:
+                return daemon
+            uid, = CALLER.unpack(caller)
+            if uid not in (0, AGENT_ID):
+                return daemon
             if daemon is None or daemon.poll() is not None:
                 daemon = launch(packet, uid)
-            result = b"1"
+            client.sendall(b"1")
         except OSError:
             print("Could not launch guest Docker", file=sys.stderr)
-    try:
-        listener.sendto(result, socket.MSG_DONTWAIT, address)
-    except OSError:
-        pass
     return daemon
 
 
@@ -144,17 +154,15 @@ def serve():
     signal.signal(signal.SIGINT, stop)
     try:
         with (
-            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as activation,
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as activation,
             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as observation,
         ):
             # Observation exposes one byte and accepts no client input.
             observation.bind(ACTIVITY)
             os.chmod(ACTIVITY, 0o666)
             observation.listen()
-            activation.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             activation.bind(ACTIVATION)
-            os.chown(ACTIVATION, 0, AGENT_ID)
-            os.chmod(ACTIVATION, 0o660)
+            activation.listen()
             with open(RUNTIME + "/ready", "x", encoding="utf-8"):
                 pass
             while not stopping:
@@ -178,8 +186,10 @@ def serve():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["start"]:
-        start()
+    if sys.argv[1:] == ["request"]:
+        request()
+    elif sys.argv[1:] == ["activate"] and os.geteuid() == 0:
+        activate_as_root()
     elif sys.argv[1:] == ["daemon"]:
         daemon_entry()
     elif not sys.argv[1:] and os.geteuid() == 0:
