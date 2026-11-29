@@ -1158,7 +1158,7 @@ async fn codex_routing_timeout_recovers_from_an_exact_turn_receipt() {
     use axum::{
         Json, Router,
         extract::Path,
-        http::StatusCode,
+        http::{StatusCode, Uri},
         routing::{get, post},
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1174,9 +1174,10 @@ async fn codex_routing_timeout_recovers_from_an_exact_turn_receipt() {
     let app = Router::new()
         .route(
             "/runs/{attempt}/turn/{turn}",
-            get(move |Path((attempt, turn)): Path<(String, String)>| {
+            get(move |uri: Uri, Path((attempt, turn)): Path<(String, String)>| {
                 let reads = observed_receipts.clone();
                 async move {
+                    assert_eq!(uri.query(), Some(crate::runner::CODEX_RECEIPT_QUERY));
                     if reads.fetch_add(1, Ordering::SeqCst) == 0 {
                         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
                     }

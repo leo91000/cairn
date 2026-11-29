@@ -342,19 +342,24 @@ impl Control {
             .all(|receipt| receipt.code == 0)
     }
 
+    pub(crate) async fn read_turn_receipt(&self, turn: &str) -> Result<Option<TurnReceipt>> {
+        let state = self.state.lock().await;
+        if let Some(receipt) = state.turns.get(turn) {
+            return Ok(Some(receipt.clone()));
+        }
+        if let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        Ok(None)
+    }
+
     pub async fn wait(&self, turn: &str) -> Result<TurnReceipt> {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            {
-                let state = self.state.lock().await;
-                if let Some(receipt) = state.turns.get(turn) {
-                    return Ok(receipt.clone());
-                }
-                if let Some(error) = &state.failure {
-                    return Err(error.clone());
-                }
+            if let Some(receipt) = self.read_turn_receipt(turn).await? {
+                return Ok(receipt);
             }
             changed.await;
         }

@@ -323,7 +323,8 @@ pub(super) async fn read_provider_failure_receipt(
     deadline: Option<i64>,
 ) -> Option<crate::background_jobs::controller::TurnReceipt> {
     let turn = saved.provider_receipt_to_observe()?;
-    let limit = if saved.needs_codex_close_recovery() {
+    let nonblocking = saved.needs_codex_close_recovery();
+    let limit = if nonblocking {
         CODEX_RECEIPT_TIMEOUT
     } else {
         RECEIPT_REQUEST_TIMEOUT
@@ -331,7 +332,7 @@ pub(super) async fn read_provider_failure_receipt(
     let budget = observation_budget(limit, deadline);
     tokio::time::timeout(budget, async {
         loop {
-            let request = super::held::turn_receipt(s, run_id, turn);
+            let request = super::held::turn_receipt(s, run_id, turn, nonblocking);
             match tokio::time::timeout(RECEIPT_REQUEST_TIMEOUT, request).await {
                 Ok(Ok(receipt)) => return (receipt.code == 1).then_some(receipt),
                 Ok(Err(error)) if !super::held::observation_ended(&error) => return None,

@@ -214,6 +214,7 @@ fn route(method: &str, path: &str) -> Result<()> {
                     crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY
                         | crate::runner::CODEX_CLOSE_WAIT_QUERY
                 ) => {}
+            ("GET", ["runs", _, "turn", _]) if query == crate::runner::CODEX_RECEIPT_QUERY => {}
             _ => return Err(Error::bad("Unsupported execution query.")),
         }
     }
@@ -252,6 +253,12 @@ fn route(method: &str, path: &str) -> Result<()> {
 
 /// How long the controller may take to answer, by operation.
 fn controller_timeout(method: &str, path: &str, native: bool) -> Duration {
+    if method == "GET"
+        && path.contains("/turn/")
+        && path.split_once('?').map(|(_, query)| query) == Some(crate::runner::CODEX_RECEIPT_QUERY)
+    {
+        return crate::runner::CODEX_RECEIPT_REQUEST_TIMEOUT;
+    }
     if native && crate::nodes::is_project_import_request(method, path) {
         return crate::nodes::PROJECT_OPEN_RELAY_TIMEOUT;
     }
@@ -671,10 +678,17 @@ mod tests {
 
     #[tokio::test]
     async fn remote_observation_wait_passes_the_exact_query_and_completes_the_response() {
-        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use axum::{
+            Json, Router,
+            extract::Path,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{get, post},
+        };
         use std::sync::atomic::{AtomicBool, Ordering};
         let pending = Arc::new(AtomicBool::new(false));
         let pending_result = pending.clone();
+        let pending_receipt = pending.clone();
         let (replies, mut received) = tokio::sync::mpsc::unbounded_channel();
         let controller = Router::new()
             .route(
@@ -710,6 +724,36 @@ mod tests {
                                 return StatusCode::ACCEPTED.into_response();
                             }
                             Json(json!({ "StatusCode": 0 })).into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/runs/{id}/turn/{turn}",
+                get(
+                    move |headers: axum::http::HeaderMap,
+                          uri: axum::http::Uri,
+                          Path((attempt, turn)): Path<(String, String)>| {
+                        let pending = pending_receipt.clone();
+                        async move {
+                            if headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                != Some("Bearer test-controller")
+                            {
+                                return StatusCode::UNAUTHORIZED.into_response();
+                            }
+                            if uri.query() != Some(crate::runner::CODEX_RECEIPT_QUERY) {
+                                return StatusCode::BAD_REQUEST.into_response();
+                            }
+                            if pending.load(Ordering::SeqCst) {
+                                return StatusCode::ACCEPTED.into_response();
+                            }
+                            Json(json!({
+                                "attemptId": attempt, "turnId": turn, "generation": "fixture",
+                                "code": 1, "logStart": 0, "logEnd": 1,
+                            }))
+                            .into_response()
                         }
                     },
                 ),
@@ -755,33 +799,73 @@ mod tests {
             assert!(route("POST", &format!("/runs/invalid/wait?{query}")).is_err());
             assert!(route("POST", &format!("/runs/{attempt}?{query}")).is_err());
         }
-        pending.store(true, Ordering::SeqCst);
-        let query = crate::runner::CODEX_CLOSE_WAIT_QUERY;
-        let path = format!("/runs/{attempt}/wait?{query}");
-        let commands = (0..MAX_CONCURRENT_COMMANDS).map(|_| {
-            json!({ "id": crate::config::id(), "method": "POST", "path": path, "body": "" })
-        }).collect::<Vec<_>>();
-        let replies = futures_util::future::try_join_all(
-            commands
-                .iter()
-                .map(|command| forward(&master, &url, "test-controller", command, &executor)),
+        let turn = crate::config::id();
+        let close_query = crate::runner::CODEX_CLOSE_WAIT_QUERY;
+        let receipt_query = crate::runner::CODEX_RECEIPT_QUERY;
+        let close = format!("/runs/{attempt}/wait?{close_query}");
+        let receipt = format!("/runs/{attempt}/turn/{turn}?{receipt_query}");
+        assert_eq!(
+            controller_timeout("GET", &receipt, false),
+            crate::runner::CODEX_RECEIPT_REQUEST_TIMEOUT,
         );
-        tokio::time::timeout(Duration::from_secs(5), replies)
-            .await
-            .unwrap()
-            .unwrap();
-        let mut completed = 0;
-        let mut pending_heads = 0;
-        while let Ok(frame) = received.try_recv() {
-            if frame["done"] == true {
-                completed += 1;
-            } else {
-                assert_eq!(frame["status"], 202);
-                pending_heads += 1;
+        assert!(route("POST", &receipt).is_err());
+        assert!(route("GET", &format!("{receipt}&extra=1")).is_err());
+        assert!(
+            route(
+                "GET",
+                &format!("/runs/{attempt}/turn/{turn}/start?{receipt_query}")
+            )
+            .is_err()
+        );
+        pending.store(true, Ordering::SeqCst);
+        for (method, path) in [("POST", &close), ("GET", &receipt)] {
+            let commands = (0..MAX_CONCURRENT_COMMANDS).map(|_| {
+                json!({ "id": crate::config::id(), "method": method, "path": path, "body": "" })
+            }).collect::<Vec<_>>();
+            let replies = futures_util::future::try_join_all(
+                commands
+                    .iter()
+                    .map(|command| forward(&master, &url, "test-controller", command, &executor)),
+            );
+            tokio::time::timeout(Duration::from_secs(5), replies)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut completed = 0;
+            let mut pending_heads = 0;
+            while let Ok(frame) = received.try_recv() {
+                if frame["done"] == true {
+                    completed += 1;
+                } else {
+                    assert_eq!(frame["status"], 202);
+                    pending_heads += 1;
+                }
             }
+            assert_eq!(completed, MAX_CONCURRENT_COMMANDS);
+            assert_eq!(pending_heads, MAX_CONCURRENT_COMMANDS);
         }
-        assert_eq!(completed, MAX_CONCURRENT_COMMANDS);
-        assert_eq!(pending_heads, MAX_CONCURRENT_COMMANDS);
+
+        pending.store(false, Ordering::SeqCst);
+        let command =
+            json!({ "id": crate::config::id(), "method": "GET", "path": receipt, "body": "" });
+        let denied = call_controller(&master, &url, "wrong-controller", &command, &executor)
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        forward(&master, &url, "test-controller", &command, &executor)
+            .await
+            .unwrap();
+        assert_eq!(received.try_recv().unwrap()["status"], 200);
+        let body = received.try_recv().unwrap();
+        let body = STANDARD.decode(body["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({
+                "attemptId": attempt, "turnId": turn, "generation": "fixture",
+                "code": 1, "logStart": 0, "logEnd": 1,
+            }),
+        );
+        assert_eq!(received.try_recv().unwrap()["done"], true);
         server.abort();
     }
 

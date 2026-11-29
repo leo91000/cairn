@@ -1041,7 +1041,7 @@ impl Execution<'_> {
                 Box::pin(self.supervise(workspace, launch, log_total, paid_retry)).await?;
             let receipt =
                 if workspace.env.contains_key("CAIRN_PROVIDER_TURN") && exit.code == Some(0) {
-                    let receipt = super::held::turn_receipt(s, &self.id, &self.turn).await?;
+                    let receipt = super::held::turn_receipt(s, &self.id, &self.turn, false).await?;
                     if receipt.code != 0 {
                         return Err(Error::unavailable(
                             "Provider turn failed despite successful client exit.",

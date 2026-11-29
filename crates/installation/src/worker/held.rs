@@ -690,6 +690,7 @@ pub(crate) async fn turn_receipt(
     s: &crate::service::Service,
     run_id: &str,
     turn: &str,
+    nonblocking: bool,
 ) -> crate::error::Result<crate::background_jobs::controller::TurnReceipt> {
     use crate::error::Error;
     use reqwest::StatusCode;
@@ -703,9 +704,14 @@ pub(crate) async fn turn_receipt(
         s,
         saved.node_id.as_ref().and_then(|value| value.as_deref()),
     );
+    let mut url = format!("{url}/runs/{attempt}/turn/{turn}");
+    if nonblocking {
+        url.push('?');
+        url.push_str(crate::runner::CODEX_RECEIPT_QUERY);
+    }
     let response = s
         .http
-        .get(format!("{url}/runs/{attempt}/turn/{turn}"))
+        .get(url)
         .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
         .timeout(std::time::Duration::from_secs(10))
         .send()

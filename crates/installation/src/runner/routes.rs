@@ -367,6 +367,11 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
                     )
                         .into_response()),
                 }
+            } else if request.uri().query() == Some(super::CODEX_RECEIPT_QUERY) {
+                match environment.read_turn_receipt(turn).await? {
+                    Some(receipt) => Ok(Json(receipt).into_response()),
+                    None => Ok(StatusCode::ACCEPTED.into_response()),
+                }
             } else {
                 let result =
                     tokio::time::timeout(Duration::from_secs(20), environment.wait(turn)).await;
