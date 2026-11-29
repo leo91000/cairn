@@ -454,8 +454,7 @@ fun RuleEditorScreen(
         else if (first.path.startsWith("/limits") || first.path.startsWith("/description"))
             picker = "settings"
         else if (
-            first.path.startsWith("/trigger") &&
-                definition.obj("trigger").text("type") == "clock"
+            first.path.startsWith("/trigger") && definition.obj("trigger").text("type") == "clock"
         )
             picker = "schedule"
         say(
@@ -828,7 +827,10 @@ fun RuleEditorScreen(
                             )
                         }
                     }
-                    TextButton(onClick = { picker = "" }, Modifier.align(androidx.compose.ui.Alignment.End)) {
+                    TextButton(
+                        onClick = { picker = "" },
+                        Modifier.align(androidx.compose.ui.Alignment.End),
+                    ) {
                         Text("Terminé")
                     }
                 }

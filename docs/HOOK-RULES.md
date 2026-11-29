@@ -417,8 +417,9 @@ On the web and Android the rule is drawn on a canvas, from its starting node thr
 its steps; the canvas fills the editor and is moved by dragging. A new rule starts from
 an empty starting node; touching it lists the events the person's agents may listen
 to, by plugin instance, with the plugin's mark and the hook's title, then asks whose
-rights to use when several agents hold the chosen hook. The starting node then shows
-the event, its instance and the execution agent. A plugin page that opens the editor
+rights to use when several agents hold the chosen hook. Choosing the Clock then asks
+when it runs; its starting node reopens that schedule. The starting node then shows
+the event, its instance (for the Clock, its schedule) and the execution agent. A plugin page that opens the editor
 for one of its instances starts from that instance's first hook. The « + » on each
 link adds a step; touching a step edits it in a panel. A rule being created is not
 judged before its first save attempt: until then its status reads Draft and its nodes

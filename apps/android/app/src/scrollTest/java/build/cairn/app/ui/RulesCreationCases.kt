@@ -829,7 +829,9 @@ abstract class RulesCreationCases {
                 if (sameDefinitionConflict) {
                     // The clock's schedule opens from its start node, in a sheet.
                     fun schedule() {
-                        compose.onNodeWithContentDescription("Modifier la programmation").performClick()
+                        compose
+                            .onNodeWithContentDescription("Modifier la programmation")
+                            .performClick()
                         waitFor {
                             compose
                                 .onAllNodesWithText("Cron (cinq champs)")

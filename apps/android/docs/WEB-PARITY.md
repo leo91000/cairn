@@ -149,8 +149,9 @@ invalidate earlier polling responses on both apps.
 Both editors draw the rule on a full canvas: a new rule starts from an empty
 starting node that opens an event picker (grouped by plugin instance with the
 plugin's mark, searchable), then an agent picker when several agents hold the
-hook; the node then shows the event, its instance and the agent. Description and
-limits move to a sheet. A new rule is not judged before its first save attempt
+hook, then the Clock's schedule (cron or date, time zone) when the Clock is chosen;
+the node then shows the event, its instance or schedule and the agent, and reopens
+the schedule. Description and limits move to a sheet. A new rule is not judged before its first save attempt
 (status Draft / Brouillon, no marks on its nodes), except in the editor of the step
 being edited, which lists that step's problems; saving too early shows a short message naming what is
 missing and shakes the node concerned, and an unnamed rule takes its event's

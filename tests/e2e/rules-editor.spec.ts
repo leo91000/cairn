@@ -534,6 +534,23 @@ test('a new rule starts from an empty node and points at what is missing', async
   await expect(page.getByRole('heading', { name: 'message', exact: true })).toBeVisible()
 })
 
+test('choosing the clock asks when it runs, from its start node', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}`))
+  await signIn(page)
+  await chooseStart(page, 'Clock')
+  // Whose rights were settled by the page the editor came from: the schedule comes next.
+  const schedule = page.getByRole('dialog', { name: 'When does it run?', exact: true })
+  await expect(schedule).toBeVisible()
+  await schedule.getByRole('textbox', { name: 'Cron (five fields)' }).fill('15 10 * * 1')
+  await schedule.getByRole('button', { name: 'Close dialog', exact: true }).click()
+  await expect(schedule).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Change what starts the rule: Clock', exact: true })).toContainText('15 10 * * 1')
+  // The start node reopens it.
+  await page.getByRole('button', { name: 'Change the schedule', exact: true }).click()
+  await expect(schedule.getByRole('textbox', { name: 'Cron (five fields)' })).toHaveValue('15 10 * * 1')
+})
+
 test('a catalog load failure explains disabled creation and can be retried', async ({ page, workspace }) => {
   await rulesFixture(workspace)
   await page.goto(workspacePath('/rules'))
