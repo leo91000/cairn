@@ -40,6 +40,14 @@ fn seed_link(target: PathBuf) -> Result<String> {
         .map_err(|_| Error::bad("Workspace link target is not UTF-8."))
 }
 
+fn count_seed_frame(entries: &mut u64, emitted: bool) -> Result<()> {
+    *entries += u64::from(emitted);
+    if *entries > MAX_ENTRIES {
+        return Err(Error::bad("Too many workspace entries."));
+    }
+    Ok(())
+}
+
 /// An upper bound on the logical bytes and entry creation debits for a seed.
 /// A mutable source can grow afterwards, so the receiver enforces its own cap.
 #[cfg(test)]
@@ -65,11 +73,12 @@ pub(super) fn staging_inventory_with(
         {
             continue;
         }
-        entries += 1;
-        if entries > MAX_ENTRIES {
-            return Err(Error::bad("Too many workspace entries."));
-        }
         let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_file() && !metadata.is_dir() && !metadata.is_symlink() {
+            continue;
+        }
+        // The synthetic root needs blocks and an inode, but has no wire frame.
+        count_seed_frame(&mut entries, !relative.as_os_str().is_empty())?;
         let length = if metadata.is_file() {
             metadata.len()
         } else {
@@ -87,7 +96,7 @@ pub(super) fn staging_inventory_with(
             seed_link(std::fs::read_link(path)?)?;
         }
     }
-    Ok((bytes, entries))
+    Ok((bytes, entries + 1))
 }
 
 /// The frame announcing one workspace entry. File contents follow as `data` frames.
@@ -276,10 +285,7 @@ where
             }
             return Ok(());
         }
-        entries += 1;
-        if entries > MAX_ENTRIES {
-            return Err(Error::bad("Too many workspace entries."));
-        }
+        count_seed_frame(&mut entries, true)?;
         let relative = relative_path(&entry)?;
         check_parents(root, relative).await?;
         let target = root.join(relative);
@@ -400,6 +406,20 @@ mod tests {
         task::{Context, Poll},
     };
     use tokio::{io::AsyncWrite, sync::oneshot};
+
+    #[test]
+    fn seed_root_is_budgeted_but_does_not_use_up_a_wire_entry() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            staging_inventory(root.path(), |_| true).unwrap(),
+            (ENTRY_ALLOCATION, 1)
+        );
+        let mut frames = MAX_ENTRIES - 1;
+        count_seed_frame(&mut frames, true).unwrap();
+        count_seed_frame(&mut frames, false).unwrap();
+        assert_eq!(frames, MAX_ENTRIES);
+        assert!(count_seed_frame(&mut frames, true).is_err());
+    }
 
     struct BufferedWriter {
         started: Option<oneshot::Sender<()>>,

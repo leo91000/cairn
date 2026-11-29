@@ -288,7 +288,7 @@ pub(super) fn reclaimable_bytes(root: &Path) -> Result<u64> {
     measure_with_seen(root, Measurement::Reclaimable, Some(&mut seen))
 }
 
-fn exclusive_extents(file: &std::fs::File) -> u64 {
+fn exclusive_extents(file: &std::fs::File) -> Result<u64> {
     use std::os::fd::AsRawFd;
 
     const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
@@ -317,9 +317,7 @@ fn exclusive_extents(file: &std::fs::File) -> u64 {
     }
 
     // Open the pinned regular inode, never the mutable path supplied by the agent.
-    let Ok(data) = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd())) else {
-        return 0;
-    };
+    let data = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     let mut start = 0;
     let mut total = 0u64;
     loop {
@@ -333,11 +331,12 @@ fn exclusive_extents(file: &std::fs::File) -> u64 {
             extents: [Extent::default(); EXTENTS],
         };
         if unsafe { libc::ioctl(data.as_raw_fd(), FS_IOC_FIEMAP, &mut map) } != 0 {
-            return 0;
+            return Err(std::io::Error::last_os_error().into());
         }
-        let Some(extents) = map.extents.get(..map.mapped as usize) else {
-            return 0;
-        };
+        let extents = map
+            .extents
+            .get(..map.mapped as usize)
+            .ok_or_else(|| Error::unavailable("Native filesystem returned invalid extent data."))?;
         let Some(last) = extents.last() else {
             break;
         };
@@ -353,7 +352,7 @@ fn exclusive_extents(file: &std::fs::File) -> u64 {
         }
         start = end;
     }
-    total
+    Ok(total)
 }
 
 fn measure_with_seen(
@@ -379,6 +378,7 @@ fn measure_with_seen(
         Ok(directory) => directory,
         Err(error)
             if (seen.is_some() || matches!(basis, Measurement::ExclusiveCredit))
+                && !matches!(basis, Measurement::Reclaimable)
                 && error.kind() == std::io::ErrorKind::NotFound =>
         {
             return Ok(0);
@@ -396,7 +396,12 @@ fn measure_with_seen(
         };
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !matches!(basis, Measurement::Reclaimable) =>
+            {
+                continue;
+            }
             Err(error) => return Err(Error::from(error)),
         };
         let name = CString::new(entry.file_name().as_bytes()).map_err(Error::internal)?;
@@ -411,7 +416,9 @@ fn measure_with_seen(
         };
         if fd < 0 {
             let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::NotFound {
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !matches!(basis, Measurement::Reclaimable)
+            {
                 continue;
             }
             return Err(error.into());
@@ -448,7 +455,7 @@ fn measure_with_seen(
                     metadata.len().min(allocated)
                 }
                 Measurement::Reclaimable if metadata.nlink() == 1 && allocated > 0 => {
-                    exclusive_extents(&file).min(allocated)
+                    exclusive_extents(&file)?.min(allocated)
                 }
                 Measurement::ExclusiveCredit | Measurement::Reclaimable => 0,
             };

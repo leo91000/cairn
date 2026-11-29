@@ -84,9 +84,10 @@ impl ReclamationScan {
                 // retained before publishing its result.
                 let footprints = targets
                     .into_iter()
-                    .map(|(run, (attempt_id, path, _))| {
-                        let bytes = super::workspace::reclaimable_bytes(&path).unwrap_or(0);
-                        (run, ReclaimableFootprint { bytes, attempt_id })
+                    .filter_map(|(run, (attempt_id, path, _))| {
+                        // An unreadable workload remains an unmeasured target.
+                        let bytes = super::workspace::reclaimable_bytes(&path).ok()?;
+                        Some((run, ReclaimableFootprint { bytes, attempt_id }))
                     })
                     .collect();
                 if let Ok(mut scan) = state.lock() {
@@ -573,6 +574,32 @@ fn retained_credits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_reclamation_scan_is_retried_without_zero_byte_proof() {
+        let root = tempfile::tempdir().unwrap();
+        let unreadable = root.path().join("not-a-directory");
+        let empty = root.path().join("empty");
+        std::fs::write(&unreadable, b"changed workload root").unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        let targets = HashMap::from([
+            ("oldest".into(), ("previous".into(), unreadable, 1024)),
+            ("newest".into(), ("other".into(), empty, 1024)),
+        ]);
+        let scan = Arc::new(Mutex::new(ReclamationScan::default()));
+        assert!(ReclamationScan::sample(&scan, targets.clone()).1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while scan.lock().unwrap().measuring {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (proofs, measuring) = ReclamationScan::sample(&scan, targets);
+        assert!(measuring);
+        assert!(!proofs.contains_key("oldest"));
+        assert_eq!(proofs["newest"].bytes, 0);
+    }
 
     #[test]
     fn an_active_deallocation_is_not_credited_as_new_growth_space() {
