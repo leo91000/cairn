@@ -1,12 +1,18 @@
 package build.cairn.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,6 +48,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.RunEvent
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
 
 /**
  * What the working indicator says: the step in progress, or the last one reached. [waiting] lists
@@ -54,6 +62,8 @@ internal data class WorkingStep(
     val waiting: List<String>? = null,
     /** The agent only waits for its subagents. */
     val subagents: Boolean = false,
+    /** Said only once the wait has lasted a few seconds: a short wait needs no explanation. */
+    val patience: String? = null,
 )
 
 /** The background tasks an idle agent waits for, and when it announced them. */
@@ -89,12 +99,31 @@ internal fun waitingStep(wait: BackgroundWait): WorkingStep {
 
 /**
  * The agent's current step since the latest user message: an in-progress action is named with its
- * command or files; otherwise the agent is simply working, with its last completed step.
+ * command or files; before its first step the agent is thinking, and between steps it is working.
+ * How the engine starts is not the person's concern: a message not delivered yet opens a turn of
+ * its own at [awaitingSince], and a turn still waiting for a free slot only says so once that wait
+ * lasts.
  */
-internal fun workingStep(events: List<RunEvent>, agent: String, fallbackStart: Long?): WorkingStep {
+internal fun workingStep(
+    events: List<RunEvent>,
+    agent: String,
+    fallbackStart: Long?,
+    cards: List<build.cairn.app.data.TimelineCard> = emptyList(),
+    awaitingSince: Long? = null,
+    queued: Boolean = false,
+): WorkingStep {
+    val name = agent.ifBlank { "L’agent" }
+    val patience = if (queued) "En attente d’une place libre" else null
+    if (awaitingSince != null)
+        return WorkingStep("$name réfléchit", "", awaitingSince, patience = patience)
     val turnStart = events.indexOfLast { it.type == "chat.user" }
     val turn = if (turnStart >= 0) events.drop(turnStart + 1) else events
-    val since = events.getOrNull(turnStart)?.createdAt?.takeIf { it > 0 } ?: fallbackStart
+    // Timed from when the person sent the message, as before its delivery.
+    val opening = events.getOrNull(turnStart)
+    val since =
+        (opening?.payload?.get("createdAt") as? JsonPrimitive)?.longOrNull?.takeIf { it > 0 }
+            ?: opening?.createdAt?.takeIf { it > 0 }
+            ?: fallbackStart
     // Subagent steps belong to their subagent; the agent's own latest step decides.
     val subagents = subagentTimeline(events)
     val latestEvent = turn.lastOrNull {
@@ -104,7 +133,6 @@ internal fun workingStep(events: List<RunEvent>, agent: String, fallbackStart: L
     }
     val working =
         turn.mapNotNull { subagents.anchors[it.id] }.filter { it.state == SubagentState.RUNNING }
-    val name = agent.ifBlank { "L’agent" }
     if (latestEvent != null && latestEvent.id in subagents.anchors && working.isNotEmpty())
         return WorkingStep(
             if (working.size == 1) "En attente d’un sous-agent"
@@ -116,10 +144,24 @@ internal fun workingStep(events: List<RunEvent>, agent: String, fallbackStart: L
 
     val latest = latestEvent?.let(::presentActivity)
     return when {
-        latest == null -> WorkingStep("$name travaille", "", since)
+        latest == null -> {
+            val request = cards.indexOfLast {
+                it.content is build.cairn.contracts.TimelineContent.A
+            }
+            val replied =
+                cards.drop(request + 1).any {
+                    it.content is build.cairn.contracts.TimelineContent.B
+                }
+            WorkingStep(
+                if (replied) "$name travaille" else "$name réfléchit",
+                "",
+                since,
+                patience = patience,
+            )
+        }
         latest.state == "En cours" && !latest.failed ->
             WorkingStep(latest.title, latest.command.ifBlank { latest.subtitle }, since)
-        else -> WorkingStep("$name travaille", "Dernière étape : ${latest.title}", since)
+        else -> WorkingStep("$name travaille", "", since)
     }
 }
 
@@ -156,6 +198,8 @@ internal fun rememberNow(key: Any?): Long {
 internal fun WorkingIndicator(
     step: WorkingStep,
     modifier: Modifier = Modifier,
+    /** The reply is being written: only the row's action stays visible. */
+    quiet: Boolean = false,
     action: (@Composable () -> Unit)? = null,
 ) {
     if (step.waiting != null) {
@@ -189,12 +233,20 @@ internal fun WorkingIndicator(
     val elapsed = liveElapsed(step.since, now)
     val base = MaterialTheme.colorScheme.onSurface
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        val presence by animateFloatAsState(if (quiet) 0f else 1f, tween(200), label = "presence")
         Row(
-            Modifier.weight(1f).testTag("agent-working").clearAndSetSemantics {
-                contentDescription =
-                    listOf(step.title, step.detail).filter { it.isNotBlank() }.joinToString(" : ")
-                liveRegion = LiveRegionMode.Polite
-            },
+            Modifier.weight(1f)
+                .graphicsLayer { alpha = presence }
+                .testTag("agent-working")
+                .clearAndSetSemantics {
+                    if (!quiet) {
+                        contentDescription =
+                            listOf(step.title, step.detail)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" : ")
+                        liveRegion = LiveRegionMode.Polite
+                    }
+                },
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
@@ -220,7 +272,12 @@ internal fun WorkingIndicator(
                 }
             }
             Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
+            // As tall as title and detail together: the title alone stays centred on the halo,
+            // and the detail line opens under it without changing the row's height.
+            Column(
+                Modifier.weight(1f).heightIn(min = 40.dp),
+                verticalArrangement = Arrangement.Center,
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         "${step.title}…",
@@ -251,17 +308,33 @@ internal fun WorkingIndicator(
                         )
                     }
                 }
-                if (step.detail.isNotBlank())
+                // A short wait needs no explanation: its reason appears once the wait lasts.
+                val patience = step.patience?.takeIf { step.detail.isBlank() }
+                var patient by remember(patience, step.since) { mutableStateOf(false) }
+                LaunchedEffect(patience, step.since) {
+                    if (patience != null) {
+                        delay(4000)
+                        patient = true
+                    }
+                }
+                val detail = step.detail.ifBlank { if (patient) patience.orEmpty() else "" }
+                // The last detail stays while its line closes.
+                val lastDetail = remember { arrayOf("") }
+                if (detail.isNotBlank()) lastDetail[0] = detail
+                AnimatedVisibility(
+                    detail.isNotBlank(),
+                    enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+                    exit = fadeOut(tween(140)) + shrinkVertically(tween(220)),
+                ) {
                     Text(
-                        step.detail,
+                        lastDetail[0],
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily =
-                            if (step.detail.startsWith("Dernière étape")) null
-                            else FontFamily.Monospace,
+                        fontFamily = if (step.detail.isNotBlank()) FontFamily.Monospace else null,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
             }
             if (action == null && elapsed.isNotBlank()) {
                 Spacer(Modifier.width(8.dp))

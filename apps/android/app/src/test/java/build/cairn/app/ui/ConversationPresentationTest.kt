@@ -462,11 +462,10 @@ class ConversationPresentationTest {
         )
         assertNull(chatWaitNotice(run.copy(status = "running")))
         assertEquals(
-            "Démarrage de l’agent…",
+            SendingMessage(first, ""),
             chatDelivery(chat.copy(run = run.copy(status = "running")), emptyList())
                 .sending
-                .single()
-                .label,
+                .single(),
         )
     }
 
@@ -482,12 +481,12 @@ class ConversationPresentationTest {
                 taskId = "",
             )
         assertEquals(ChatWaitNotice(reason), chatWaitNotice(run))
+        // The conversation's notice explains the wait; the message itself says nothing.
         assertEquals(
-            "En attente de l’agent…",
+            SendingMessage(first, "", held = true),
             chatDelivery(Chat(id = "chat", run = run, messages = listOf(first)), emptyList())
                 .sending
-                .single()
-                .label,
+                .single(),
         )
         assertNull(chatWaitNotice(run.copy(accountWaitReason = "")))
         assertNull(chatWaitNotice(run.copy(status = "succeeded")))
@@ -515,7 +514,7 @@ class ConversationPresentationTest {
                 Chat(id = "chat", run = run, messages = listOf(first, second)),
                 emptyList(),
             )
-        assertEquals("Démarrage de l’agent…", delivery.sending.single().label)
+        assertEquals("", delivery.sending.single().label)
         assertEquals("two", delivery.queued.single().id)
     }
 
@@ -763,8 +762,9 @@ class ConversationPresentationTest {
             ConversationState("En pause", working = false),
             conversationState(chat.copy(paused = true), "Cairn", null, "Site"),
         )
+        // A turn waiting to start names nothing: its indicator explains a lasting wait.
         assertEquals(
-            ConversationState("En attente", working = false),
+            ConversationState("Site", working = false),
             conversationState(chat.copy(run = run.copy(status = "queued")), "Cairn", null, "Site"),
         )
         assertEquals(

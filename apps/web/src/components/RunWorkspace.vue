@@ -230,6 +230,7 @@ async function copy() {
           :events="events"
           :timeline="timeline"
           :active="!!active && !waiting"
+          :queued="run.status === 'queued'"
           :wakeup="{ wakeup: run.wakeup ?? null, paused: pausedWait, settled: waiting, canPause: false }"
           :suspended="suspended"
           :agent-id="run.snapshot.agent.id"
