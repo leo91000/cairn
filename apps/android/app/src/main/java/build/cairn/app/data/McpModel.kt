@@ -97,7 +97,10 @@ fun agentsWithAccess(agents: List<Agent>, connection: Mcp): List<AgentAccess> {
         val granted = agent.access.mcps
         if (!fixed && granted != null && connection.id !in granted) return@mapNotNull null
         val selection = if (fixed) null else agent.access.mcpTools[connection.id]
-        val tools = selection?.filter { toolEnabled(connection.enabledTools, it) }
+        // Tools the server no longer lists do not count.
+        val tools = selection?.filter { name ->
+            toolEnabled(connection.enabledTools, name) && connection.tools.any { it.name == name }
+        }
         AgentAccess(agent, tools, fixed)
     }
 }
@@ -305,6 +308,28 @@ private val ENV_NAME = Regex("[A-Za-z_]\\w*")
  */
 fun McpPageDraft.missingValues(): List<String> =
     env.filter { !it.saved && it.key.isNotBlank() && it.value.isEmpty() }.map { it.key.trim() }
+
+/**
+ * Whether the edit changes the endpoint's identity (address, sign-in, client or scopes), for which
+ * the server drops the saved credentials (`same_endpoint`).
+ */
+fun McpPageDraft.endpointChanged(saved: Mcp): Boolean =
+    transport == "http" &&
+        saved.transport == "http" &&
+        (url.trim() != saved.url ||
+            auth != saved.auth ||
+            clientId.trim() != saved.clientId ||
+            scopes.trim() != saved.scopes)
+
+/** What an endpoint change removes, for the sign-in the draft uses. */
+fun McpPageDraft.endpointNotice(): String =
+    when (auth) {
+        "bearer" ->
+            "Cette modification retire le jeton enregistré : saisissez-le à nouveau avant d’enregistrer."
+        "oauth" ->
+            "Cette modification retire la connexion et le secret client enregistrés : reconnectez-vous après l’enregistrement."
+        else -> "Cette modification retire les identifiants enregistrés."
+    }
 
 /** The replacement sent with the connection's revision; refuses names agents could not read. */
 fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {

@@ -376,7 +376,13 @@ internal fun McpAddSheet(
                         clientSecret = clientSecret.takeIf { auth == "oauth" && it.isNotEmpty() },
                     )
             )
-        refresh()
+        // The connection exists from here: never offer to create it again, even if refreshing
+        // the list fails.
+        try {
+            refresh()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+        }
         if (http && auth == "oauth") {
             progress = "Ouverture de la connexion…"
             try {

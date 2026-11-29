@@ -64,7 +64,7 @@ it('lists the agents a connection serves and the tools each may call', () => {
   const agents = [
     agent(MAIN_AGENT_ID, []),
     agent('everything', null),
-    agent('reader', ['docs'], { docs: ['read', 'delete'] }),
+    agent('reader', ['docs'], { docs: ['read', 'delete', 'removed'] }),
     agent('elsewhere', ['other']),
   ]
   expect(agentsWithAccess(agents, connection).map(entry => [entry.agent.id, entry.tools, entry.fixed])).toEqual([
@@ -73,6 +73,8 @@ it('lists the agents a connection serves and the tools each may call', () => {
     ['reader', ['read'], false],
   ])
   expect(agentsWithAccess(agents, { ...connection, enabled: false })).toEqual([])
+  // With every tool enabled, a tool the server no longer lists is not counted.
+  expect(agentsWithAccess([agent('reader', ['docs'], { docs: ['read', 'removed'] })], { ...connection, enabledTools: null })[0]!.tools).toEqual(['read'])
   expect(enabledToolCount(connection)).toBe(2)
 })
 

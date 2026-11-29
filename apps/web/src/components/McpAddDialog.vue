@@ -406,7 +406,8 @@ async function addSingle() {
         ...(auth.value === 'oauth' ? { clientId: clientId.value.trim(), scopes: scopes.value.trim(), ...(clientSecret.value ? { clientSecret: clientSecret.value } : {}) } : {}),
       }
     : {}))
-  await refreshMcps()
+  // The connection exists from here: never offer to create it again, even if refreshing fails.
+  await refreshMcps().catch(() => {})
   if (http && auth.value === 'oauth') {
     busy.value = 'Opening sign-in…'
     try {

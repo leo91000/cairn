@@ -166,6 +166,7 @@ private fun McpPage(
     fun newest() = if (stale) baseline else connection
 
     val changes = draft.changes(baseline)
+    val endpointChanged = draft.endpointChanged(baseline)
     val dirty = changes.isNotEmpty()
     val current = McpSection.entries.find { it.name == section }
     val health = connectionHealth(connection)
@@ -293,7 +294,7 @@ private fun McpPage(
                         },
                         open = ::open,
                     )
-                McpSection.Server -> ServerSection(connection, draft) { draft = it }
+                McpSection.Server -> ServerSection(draft, endpointChanged) { draft = it }
                 McpSection.SignIn ->
                     SignInSection(
                         connection,
@@ -301,6 +302,7 @@ private fun McpPage(
                         accountState,
                         busy,
                         dirty,
+                        endpointChanged,
                         callbackUrl =
                             connection.callbackUrl.ifBlank { mcpCallbackUrl(vm).orEmpty() },
                         change = { draft = it },
@@ -773,7 +775,11 @@ private fun SectionLink(section: McpSection, summary: String, changed: Boolean, 
 }
 
 @Composable
-private fun ServerSection(connection: Mcp, draft: McpPageDraft, change: (McpPageDraft) -> Unit) {
+private fun ServerSection(
+    draft: McpPageDraft,
+    endpointChanged: Boolean,
+    change: (McpPageDraft) -> Unit,
+) {
     Field("Nom", draft.name, { change(draft.copy(name = it.take(100))) })
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
         listOf("http" to "URL distante", "stdio" to "Commande dans la VM de l’agent")
@@ -794,12 +800,7 @@ private fun ServerSection(connection: Mcp, draft: McpPageDraft, change: (McpPage
             { change(draft.copy(url = it)) },
             keyboardOptions = InputKeyboards.Uri,
         )
-        if (connection.transport == "http" && draft.url != connection.url)
-            Text(
-                "Changer l’URL retire la connexion enregistrée : reconnectez-vous après l’enregistrement.",
-                style = MaterialTheme.typography.bodySmall,
-                color = signal.warning,
-            )
+        if (endpointChanged) EndpointNotice(draft)
         return
     }
 
@@ -870,17 +871,30 @@ private fun ServerSection(connection: Mcp, draft: McpPageDraft, change: (McpPage
 }
 
 @Composable
+private fun EndpointNotice(draft: McpPageDraft) {
+    Text(
+        draft.endpointNotice(),
+        Modifier.testTag("mcp-endpoint-notice"),
+        style = MaterialTheme.typography.bodySmall,
+        color = signal.warning,
+    )
+}
+
+@Composable
 private fun SignInSection(
     connection: Mcp,
     draft: McpPageDraft,
     accountState: String,
     busy: Boolean,
     dirty: Boolean,
+    /** The saved credentials go once saved: nothing typed is « kept ». */
+    endpointChanged: Boolean,
     callbackUrl: String,
     change: (McpPageDraft) -> Unit,
     signIn: () -> Unit,
     removeCredentials: () -> Unit,
 ) {
+    if (endpointChanged) EndpointNotice(draft)
     Column(Modifier.semantics { contentDescription = "Comment Cairn se connecte" }) {
         listOf(
                 Triple(
@@ -897,7 +911,8 @@ private fun SignInSection(
     }
     if (draft.auth == "bearer")
         SecretField(
-            if (connection.hasToken) "Nouveau jeton (vide = conserver)" else "Jeton d’API",
+            if (connection.hasToken && !endpointChanged) "Nouveau jeton (vide = conserver)"
+            else "Jeton d’API",
             draft.token,
         ) {
             change(draft.copy(token = it))
@@ -935,7 +950,7 @@ private fun SignInSection(
             keyboardOptions = InputKeyboards.Literal,
         )
         SecretField(
-            if (connection.hasClientSecret) "Nouveau secret (vide = conserver)"
+            if (connection.hasClientSecret && !endpointChanged) "Nouveau secret (vide = conserver)"
             else "Secret du client (facultatif)",
             draft.clientSecret,
         ) {

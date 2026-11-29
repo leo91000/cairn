@@ -60,14 +60,17 @@ agents summaries) and the Server, Sign-in, Tools, Agents and Network sections. T
 explicit policy (every tool including new ones, or only those picked: at most 500, starting from
 every tool only when the catalogue has 500 or fewer, with a note and a refused save beyond), a search, enabled/off and
 effect filters, effect badges from MCP annotations and family groups with group toggles. Agents
-lists who reaches the connection and how many tools, with a link to each agent's MCP section;
+lists who reaches the connection and how many tools (only tools the server still lists count), with a link to each agent's MCP section;
 the main agent is shown as always having access. Edits stay in one draft saved with the
 connection's revision from an unsaved-changes bar, with the same validation. The draft keeps the
 version it started from: a refresh replaces it only while nothing is edited, and saving sends that
 version's revision, so a change made elsewhere meanwhile is refused (409) instead of reverted; a
 late refresh carrying an older revision is ignored. Tool selections compare as sets, so turning a
 tool off and on again leaves nothing to save. Leaving the page with unsaved edits, back or through
-a link to an agent, asks before discarding them. A saved variable removed and typed again is replaced, not deleted. Removing
+a link to an agent, asks before discarding them. A saved variable removed and typed again is replaced, not deleted. Changing the endpoint's
+identity (address, sign-in, OAuth client or scopes) says, in the Server and Sign-in sections,
+which saved credentials it removes, and the token and client secret fields then no longer offer
+to keep the saved value. Removing
 the credentials from the page moves unsaved edits onto the new revision it makes, dropping saved
 variables that no longer exist. A connection that was connected, or that received a new token,
 is tested again after saving, since saving resets its state.
@@ -102,7 +105,7 @@ allowing private access blocks again), after which slow servers are added
 without a detected sign-in (only a server's latest probe counts), and a server whose probe asks for a
 token needs one before it is added, then is saved with it. One button adds and
 signs in, adds and tests (then opens the page), or adds every chosen server. A retry never
-creates a server twice: a failed sign-in start opens the created connection's page with the
+creates a server twice: once created, a failed list refresh does not keep the form open; a failed sign-in start opens the created connection's page with the
 error, and an import drops each created server from the selection as it goes. The paste parser
 (`McpInput.kt`) and connection rules (`McpModel.kt`) mirror `mcp-input.ts` and `mcp-tools.ts`
 and are tested case for case, including the suggested names.

@@ -144,6 +144,14 @@ async fn probe_reads_an_anonymous_server_without_saving_it() {
         }
     );
     assert!(s.mcps.list(&s).await.unwrap().is_empty());
+    let audit = s
+        .store
+        .read(|db| db.json_rows("SELECT detail FROM audit WHERE action='mcp.probed'", []))
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["host"], "127.0.0.1", "{audit:?}");
+    assert!(!audit[0].to_string().contains("/open/mcp"));
 
     let modern = probe(&s, format!("{origin}/modern/mcp"), true).await;
     assert_eq!(

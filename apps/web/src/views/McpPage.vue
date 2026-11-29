@@ -197,6 +197,19 @@ const changed = computed(() => {
 })
 const dirty = computed(() => changed.value.length > 0)
 
+// The server forgets saved credentials when the endpoint's identity changes (same_endpoint).
+const endpointChanged = computed(() => {
+  const saved = base.value
+  const value = draft.value
+  return !!saved && value.transport === 'http' && saved.transport === 'http'
+    && (value.url.trim() !== saved.url || value.auth !== saved.auth || value.clientId.trim() !== saved.clientId || value.scopes.trim() !== saved.scopes)
+})
+const endpointNotice = computed(() => draft.value.auth === 'bearer'
+  ? 'This change removes the saved token: enter it again before saving.'
+  : draft.value.auth === 'oauth'
+    ? 'This change removes the saved sign-in and client secret: sign in again after saving.'
+    : 'This change removes the saved credentials.')
+
 /** Selections compare as sets: « all tools » (null) differs from any list. */
 function sameTools(a: string[] | null, b: string[] | null) {
   if (a === null || b === null)
@@ -307,6 +320,9 @@ function payload(): McpReplacementInput {
     throw new Error('Environment variable names must be unique.')
   if (overPicked.value)
     throw new Error(`Pick at most ${MAX_PICKED_TOOLS} tools, or choose « All tools, including new ones ».`)
+  const empty = rows.find(row => !row.saved && !row.value)
+  if (empty)
+    throw new Error(`Enter a value for ${empty.key.trim()}.`)
   if (rows.some(row => !/^[A-Z_]\w*$/i.test(row.key.trim())))
     throw new Error('Environment variable names use letters, digits and underscores, and cannot start with a digit.')
   const env = Object.fromEntries(rows.filter(row => !row.saved || row.value).map(row => [row.key.trim(), row.value]))
@@ -822,13 +838,16 @@ const accountState = computed(() => {
                 <Icon :name="Info" :size="15" class="mt-px shrink-0" />Commands run in the agent’s environment. Test starts the command in the manager’s home.
               </p>
             </template>
-            <p v-if="draft.transport === 'http' && connection.transport === 'http' && (draft.url !== connection.url)" class="text-xs text-warning">
-              Changing the URL removes the saved sign-in: sign in again after saving.
+            <p v-if="endpointChanged" class="text-xs text-warning">
+              {{ endpointNotice }}
             </p>
           </template>
 
           <!-- Sign-in -->
           <template v-else-if="section === 'sign-in'">
+            <p v-if="endpointChanged" class="text-xs text-warning">
+              {{ endpointNotice }}
+            </p>
             <div class="grid grid-cols-3 gap-2 phone:grid-cols-1" role="radiogroup" aria-label="How Cairn signs in">
               <button
                 v-for="choice in signInChoices"
@@ -848,7 +867,7 @@ const accountState = computed(() => {
               v-model="draft.token"
               type="password"
               autocomplete="new-password"
-              :placeholder="connection.hasToken ? 'Saved · leave blank to keep' : 'Paste the token'"
+              :placeholder="connection.hasToken && !endpointChanged ? 'Saved · leave blank to keep' : 'Paste the token'"
             ></label>
             <template v-if="draft.auth === 'oauth'">
               <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface px-5 py-4">
@@ -876,7 +895,7 @@ const accountState = computed(() => {
                     v-model="draft.clientSecret"
                     type="password"
                     autocomplete="new-password"
-                    :placeholder="connection.hasClientSecret ? 'Saved · leave blank to keep' : 'Only if your provider requires it'"
+                    :placeholder="connection.hasClientSecret && !endpointChanged ? 'Saved · leave blank to keep' : 'Only if your provider requires it'"
                   ></label>
                   <label>Scopes<input v-model="draft.scopes" placeholder="Optional, separated by spaces"></label>
                   <label>Callback URL

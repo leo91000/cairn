@@ -742,15 +742,24 @@ impl Mcps {
         authorize: crate::authorization::Authorization,
     ) -> Result<ProbeMcpOutput> {
         authorize.recheck().await?;
-        s.store
-            .read({
-                let authorize = authorize.clone();
-                move |db| authorize.authorize(db)
-            })
-            .await?;
         if input.url.trim().is_empty() || input.url.chars().count() > 2000 {
             return Err(Error::bad("Enter a URL of at most 2000 characters."));
         }
+        // Probes reach caller-chosen hosts: record which, never the URL, which may carry a secret.
+        let host = url::Url::parse(input.url.trim())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        let detail = json!({ "host": host, "allowPrivateNetwork": input.allow_private_network });
+        s.store
+            .transaction({
+                let authorize = authorize.clone();
+                move |db| {
+                    authorize.authorize(db)?;
+                    db.audit("mcp.probed", &detail)
+                }
+            })
+            .await?;
         let server = McpServer {
             url: input.url.trim().to_owned(),
             allow_private_network: input.allow_private_network,

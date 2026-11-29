@@ -96,7 +96,8 @@ export function agentsWithAccess(agents: Agent[], connection: Pick<McpView, 'id'
     if (!fixed && agent.access.mcps !== null && !agent.access.mcps.includes(connection.id))
       return []
     const selection = fixed ? undefined : agent.access.mcpTools[connection.id]
-    const tools = selection ? selection.filter(name => toolEnabled(connection, name)) : null
+    // Tools the server no longer lists do not count.
+    const tools = selection ? selection.filter(name => toolEnabled(connection, name) && connection.tools.some(tool => tool.name === name)) : null
     return [{ agent, tools, fixed }]
   })
 }

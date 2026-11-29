@@ -163,6 +163,9 @@ abstract class McpJourneyCases {
         val requests = CopyOnWriteArrayList<String>()
         /** Starting a browser sign-in fails, after the connection was created. */
         @Volatile var failConnect = false
+        /** After a creation, listing connections fails until a test clears it. */
+        @Volatile var failListAfterCreate = false
+        @Volatile var failList = false
         /** A list the server keeps answering, as a late refresh would. */
         @Volatile var frozenList: List<Mcp>? = null
         /** Probes that wait for their latch before answering, by URL. */
@@ -205,6 +208,12 @@ abstract class McpJourneyCases {
                         path == "/api/account/session" -> beaconAccountFixture("fixture-csrf")
                         path == "/api/installations/fixture/api/agents" ->
                             wireJson.encodeToString(build.cairn.contracts.ListAgentsOutput(agents))
+                        path == "/api/installations/fixture/api/mcps" &&
+                            request.method == "GET" &&
+                            fixture.failList ->
+                            return MockResponse()
+                                .setResponseCode(502)
+                                .setBody("""{"error":"Liste indisponible."}""")
                         path == "/api/installations/fixture/api/mcps" && request.method == "GET" ->
                             wireJson.encodeToString(
                                 ListMcpsOutput(fixture.frozenList ?: fixture.mcps.toList())
@@ -235,6 +244,7 @@ abstract class McpJourneyCases {
                                     revision = 1,
                                 )
                             fixture.mcps += created
+                            if (fixture.failListAfterCreate) fixture.failList = true
                             wireJson.encodeToString(created)
                         }
                         mcpPath == "/probe" -> {
@@ -1650,6 +1660,48 @@ abstract class McpJourneyCases {
             }
         }
     }
+
+    @Test
+    fun aCreatedConnectionIsNeverOfferedAgainWhenTheListFailsToRefresh() =
+        journey("mcps", mcps = listOf(files), prepare = { failListAfterCreate = true }) {
+            fixture,
+            opened ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput("npx -y @playwright/mcp@latest")
+            waitForText("Ajouter et tester")
+            compose.onNodeWithText("Ajouter et tester").performClick()
+
+            // The sheet closes on the created connection even though the list could not load.
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
+            }
+            assertEquals("mcps/00000000-0000-4000-8000-0000000c0001?section=&oauth=", opened.last())
+            assertEquals(1, fixture.bodies("POST /mcps").size)
+            fixture.failList = false
+            waitForTag("mcp-page")
+        }
+
+    @Test
+    fun changingTheEndpointSaysWhichSavedCredentialsGo() =
+        journey("mcps/00000000-0000-4000-8000-00000000b002?section=Server&oauth=") { _, _ ->
+            waitForText("Adresse du serveur")
+            compose.onNodeWithTag("mcp-endpoint-notice").assertDoesNotExist()
+            compose
+                .onNodeWithText("Adresse du serveur")
+                .performTextReplacement("https://docs.example.org/mcp")
+            val notice =
+                "Cette modification retire le jeton enregistré : saisissez-le à nouveau avant d’enregistrer."
+            waitForText(notice)
+
+            compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithTag("mcp-section-SignIn").performScrollTo().performClick()
+            waitForText(notice)
+            // The saved token goes: nothing typed is « kept ».
+            compose.onNodeWithText("Nouveau jeton (vide = conserver)").assertDoesNotExist()
+            compose.onNode(hasText("Jeton d’API") and hasSetTextAction()).assertExists()
+        }
 
     @Test
     fun editingTheCommandKeepsTypedAndAddedVariables() =

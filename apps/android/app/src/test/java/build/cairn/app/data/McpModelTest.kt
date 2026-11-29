@@ -132,7 +132,7 @@ class McpModelTest {
             listOf(
                 agent(MAIN_AGENT_ID, emptyList()),
                 agent(everything, null),
-                agent(reader, listOf("docs"), mapOf("docs" to listOf("read", "delete"))),
+                agent(reader, listOf("docs"), mapOf("docs" to listOf("read", "delete", "removed"))),
                 agent(elsewhere, listOf("other")),
             )
         assertEquals(
@@ -144,6 +144,18 @@ class McpModelTest {
             agentsWithAccess(agents, docs).map { Triple(it.agent.id, it.tools, it.fixed) },
         )
         assertEquals(emptyList<AgentAccess>(), agentsWithAccess(agents, docs.copy(enabled = false)))
+        // With every tool enabled, a tool the server no longer lists is not counted.
+        assertEquals(
+            listOf("read"),
+            agentsWithAccess(
+                    listOf(
+                        agent(reader, listOf("docs"), mapOf("docs" to listOf("read", "removed")))
+                    ),
+                    docs.copy(enabledTools = null),
+                )
+                .single()
+                .tools,
+        )
         assertEquals(2, docs.enabledToolCount())
     }
 
@@ -365,6 +377,40 @@ class McpModelTest {
         assertEquals(
             emptyList<String>(),
             McpPageDraft.of(saved.copy(envKeys = listOf("A"))).missingValues(),
+        )
+    }
+
+    @Test
+    fun anEndpointChangeSaysWhichSavedCredentialsGo() {
+        val saved =
+            connection(url = "https://a.example.com/mcp", auth = "oauth")
+                .copy(clientId = "cid", scopes = "read")
+        val draft = McpPageDraft.of(saved)
+        assertFalse(draft.endpointChanged(saved))
+        // Whitespace alone and other settings keep the endpoint.
+        assertFalse(
+            draft.copy(url = " https://a.example.com/mcp ", name = "Other").endpointChanged(saved)
+        )
+        assertTrue(draft.copy(url = "https://b.example.com/mcp").endpointChanged(saved))
+        assertTrue(draft.copy(scopes = "read write").endpointChanged(saved))
+        assertTrue(draft.copy(clientId = "other").endpointChanged(saved))
+        assertTrue(draft.copy(auth = "bearer").endpointChanged(saved))
+        assertFalse(
+            McpPageDraft.of(connection(transport = "stdio", command = "npx"))
+                .copy(command = "uvx")
+                .endpointChanged(connection(transport = "stdio", command = "npx"))
+        )
+        assertEquals(
+            "Cette modification retire le jeton enregistré : saisissez-le à nouveau avant d’enregistrer.",
+            draft.copy(auth = "bearer").endpointNotice(),
+        )
+        assertEquals(
+            "Cette modification retire la connexion et le secret client enregistrés : reconnectez-vous après l’enregistrement.",
+            draft.copy(scopes = "x").endpointNotice(),
+        )
+        assertEquals(
+            "Cette modification retire les identifiants enregistrés.",
+            draft.copy(auth = "none").endpointNotice(),
         )
     }
 
