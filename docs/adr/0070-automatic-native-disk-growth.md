@@ -108,7 +108,10 @@ before claiming another victim or placing the waiting work. An outstanding
 retirement still prevents another expiry when its node disconnects.
 A routine disk retirement or an explicit purge already in progress also
 defers early expiry until the controller acknowledges deletion and reports
-fresh capacity. A ready fallback can proceed after the reclaim wait expires.
+fresh capacity. While the controller is deleting files, ordinary admission
+can still use the unchanged pre-delete observation. Admission and growth use
+a newer sample after acknowledgment. A ready fallback can proceed after the
+reclaim wait expires.
 A permanent revocation clears the placement barrier, with no credit for
 unconfirmed disk erasure.
 [ADR-0083](0083-local-conversation-disks-without-s3.md) defines the expiration

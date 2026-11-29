@@ -41,6 +41,7 @@ const RETIREMENTS: &str = "environment-retirements";
 const RETRY_MS: i64 = 60_000;
 const PRESSURE_RECLAIMS: &str = "native-capacity-reclaims";
 const DISK_RELEASES: &str = "native-capacity-disk-releases";
+const DISK_DELETIONS: &str = "native-capacity-disk-deletions";
 const PURGE_RELEASES: &str = "native-capacity-purge-releases";
 
 pub(crate) enum ReclaimState {
@@ -58,6 +59,17 @@ pub(crate) struct BeforeRetirement {
 impl BeforeRetirement {
     pub(crate) fn belongs_to(&self, run: &Value) -> bool {
         pressure_requested_by(&self.requester, run)
+    }
+
+    pub(crate) fn holds_fallback(&self) -> bool {
+        self.requester["fallbackAfter"]
+            .as_i64()
+            .or_else(|| {
+                self.requester["before"]["capturedAt"]
+                    .as_i64()
+                    .map(|at| at.saturating_add(RETRY_MS))
+            })
+            .is_some_and(|deadline| now() < deadline)
     }
 }
 
@@ -77,8 +89,8 @@ pub(crate) fn abandon_revoked_reclaim(db: &Db<'_>, node: &str) -> Result<()> {
     db.remove(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))?;
     db.remove(DISK_RELEASES, &disk_release_key(node))?;
     db.0.execute(
-        "DELETE FROM records WHERE kind=?1 AND json_extract(data, '$.nodeId')=?2",
-        [PURGE_RELEASES, node],
+        "DELETE FROM records WHERE kind IN (?1,?2) AND json_extract(data, '$.nodeId')=?3",
+        [PURGE_RELEASES, DISK_DELETIONS, node],
     )?;
     Ok(())
 }
@@ -117,6 +129,83 @@ fn disk_release_key(node: &str) -> String {
     format!("{DISK_RELEASES}:{node}")
 }
 
+fn disk_deletion_key(run: &str, node: &str, retirement: Option<&str>) -> String {
+    format!(
+        "{DISK_DELETIONS}:{node}:{run}:{}",
+        retirement.unwrap_or("purge")
+    )
+}
+
+/// Preserve the last observation known to predate the physical request.
+pub(crate) fn begin_disk_deletion(
+    db: &Db<'_>,
+    run: &str,
+    node: &str,
+    retirement: Option<&str>,
+) -> Result<()> {
+    let id = disk_deletion_key(run, node, retirement);
+    if db.get(DISK_DELETIONS, &id)?.is_some()
+        || !db.node_boundary(node)?.as_ref().is_some_and(|record| {
+            record["revoked"] != true && crate::native::policy::node_native(record)
+        })
+    {
+        return Ok(());
+    }
+    let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
+    db.put(
+        DISK_DELETIONS,
+        &json!({ "id": id, "nodeId": node, "before": before }),
+    )?;
+    Ok(())
+}
+
+fn requires_post_delete_sample(
+    db: &Db<'_>,
+    node: &str,
+    stamp: Option<&PoolStamp>,
+    captured_at: i64,
+) -> Result<bool> {
+    Ok(db
+        .get(DISK_RELEASES, &disk_release_key(node))?
+        .is_some_and(|receipt| !observed_after_release(&receipt, stamp, captured_at)))
+}
+
+/// A later sample could already include a partial unlink. The unchanged
+/// pre-delete sample is available while the controller owns the operation.
+pub(crate) fn usable_capacity_sample(
+    db: &Db<'_>,
+    node: &str,
+    stamp: Option<&PoolStamp>,
+    captured_at: i64,
+) -> Result<bool> {
+    if requires_post_delete_sample(db, node, stamp, captured_at)? {
+        return Ok(false);
+    }
+    let deletions = db.json_rows(
+        "SELECT data FROM records WHERE kind=?1 AND json_extract(data, '$.nodeId')=?2",
+        [DISK_DELETIONS, node],
+    )?;
+    Ok(deletions.iter().all(|record| {
+        let before = &record["before"];
+        stamp.is_some_and(|stamp| {
+            before["capturedAt"] == captured_at
+                && serde_json::from_value::<PoolStamp>(before["stamp"].clone())
+                    .is_ok_and(|old| &old == stamp)
+        })
+    }))
+}
+
+pub(crate) fn finish_disk_deletion(
+    db: &Db<'_>,
+    run: &str,
+    node: &str,
+    retirement: Option<&str>,
+    stamp: Option<&PoolStamp>,
+) -> Result<()> {
+    confirm_pressure_release(db, run, node, stamp)?;
+    db.remove(DISK_DELETIONS, &disk_deletion_key(run, node, retirement))
+}
+
 fn purge_release_key(run: &str, node: &str) -> String {
     format!("{PURGE_RELEASES}:{run}:{node}")
 }
@@ -146,7 +235,7 @@ pub(crate) fn finish_purge_release(
     node: &str,
     stamp: Option<&PoolStamp>,
 ) -> Result<()> {
-    confirm_pressure_release(db, run, node, stamp)?;
+    finish_disk_deletion(db, run, node, None, stamp)?;
     forget_purge_release(db, run, node)
 }
 
@@ -192,9 +281,7 @@ pub(crate) fn scheduled_retirement(
     stamp: &PoolStamp,
     captured_at: i64,
 ) -> Result<ScheduledRetirement> {
-    if let Some(receipt) = db.get(DISK_RELEASES, &disk_release_key(node))?
-        && !observed_after_release(&receipt, Some(stamp), captured_at)
-    {
+    if requires_post_delete_sample(db, node, Some(stamp), captured_at)? {
         return Ok(ScheduledRetirement::Pending);
     }
     let next_retry: Option<i64> =
@@ -349,6 +436,7 @@ pub(crate) fn reclaim_under_pressure(
             "requestingRun": requester["id"],
             "requestingExecution": crate::waits::execution_id(requester),
             "requestingRevision": requester["environmentAdmissionRevision"],
+            "fallbackAfter": now().saturating_add(RETRY_MS),
             "before": before,
         }),
     )?;
@@ -1451,6 +1539,47 @@ fn save_progress(
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn ordinary_capacity_waits_for_deletion_ack_and_a_newer_sample() {
+        use crate::{node_fixture::DbNodeFixture, nodes::disk_capacity};
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let node = id();
+                let at = now();
+                let stamp = |ms| {
+                    serde_json::from_value::<PoolStamp>(json!({
+                        "bootId": "node", "bootMs": ms,
+                    }))
+                    .unwrap()
+                };
+                let mut record = json!({
+                    "id": node, "capabilities": {"backend": "native"}, "diskGrowthProtocol": 1,
+                });
+                let observation = json!({
+                    "protocol": 1, "capturedAt": at, "usedBytes": 10, "freeBytes": 20,
+                    "ownedBytes": {}, "retainedBytes": {}, "requests": [], "stamp": stamp(1),
+                });
+                disk_capacity::report(db, &mut record, &observation)?;
+                db.put_node_fixture(&record)?;
+
+                begin_disk_deletion(db, "purge", &node, None)?;
+                begin_disk_deletion(db, "expired", &node, Some("retirement"))?;
+                assert!(usable_capacity_sample(db, &node, Some(&stamp(1)), at)?);
+                assert!(!usable_capacity_sample(db, &node, Some(&stamp(2)), at + 1)?);
+                finish_purge_release(db, "purge", &node, Some(&stamp(3)))?;
+                assert!(!usable_capacity_sample(db, &node, Some(&stamp(4)), at + 2)?);
+                finish_disk_deletion(db, "expired", &node, Some("retirement"), Some(&stamp(5)))?;
+                assert!(!usable_capacity_sample(db, &node, Some(&stamp(1)), at)?);
+                assert!(!usable_capacity_sample(db, &node, Some(&stamp(5)), at + 3)?);
+                assert!(usable_capacity_sample(db, &node, Some(&stamp(6)), at + 4)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn scheduled_retirement_blocks_early_expiry_until_a_new_sample() {

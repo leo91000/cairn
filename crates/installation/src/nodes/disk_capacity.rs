@@ -313,6 +313,10 @@ pub(crate) fn confirm_stage(db: &Db<'_>, attempt: &str, stamp: &PoolStamp) -> Re
     Ok(())
 }
 
+pub(super) fn has_stage(db: &Db<'_>, attempt: &str) -> Result<bool> {
+    Ok(db.get(STAGE_RESERVATIONS, &stage_key(attempt))?.is_some())
+}
+
 pub(super) fn release_stage(db: &Db<'_>, attempt: &str) -> Result<()> {
     db.remove(STAGE_RESERVATIONS, &stage_key(attempt))
 }
@@ -1051,16 +1055,19 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
     let can_grow = if requests.is_empty() {
         true
     } else {
-        use crate::environment_expiration::ReclaimState;
-        match crate::environment_expiration::pressure_reclaim_state(
-            db,
-            text(node, "id"),
-            sample.stamp.as_ref(),
-            sample.captured_at,
-        )? {
-            ReclaimState::Available => true,
-            ReclaimState::Waiting(before) | ReclaimState::Failed(before) => before.same_observation,
-        }
+        use crate::environment_expiration::{
+            ReclaimState, pressure_reclaim_state, usable_capacity_sample,
+        };
+        let id = text(node, "id");
+        let stamp = sample.stamp.as_ref();
+        let captured_at = sample.captured_at;
+        usable_capacity_sample(db, id, stamp, captured_at)?
+            && match pressure_reclaim_state(db, id, stamp, captured_at)? {
+                ReclaimState::Available => true,
+                ReclaimState::Waiting(before) | ReclaimState::Failed(before) => {
+                    before.same_observation
+                }
+            }
     };
     let measurement = measurement_key(text(node, "id"));
     if sample.stamp.is_none()

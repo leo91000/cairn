@@ -822,6 +822,17 @@ impl Snapshot {
                 .transpose()?
                 .flatten();
             let current = pressure.as_ref().zip(sample.as_ref());
+            if crate::native::policy::node_native(node)
+                && !crate::environment_expiration::usable_capacity_sample(
+                    db,
+                    text(node, "id"),
+                    pressure.as_ref().map(|pressure| &pressure.stamp),
+                    sample.as_ref().map_or(0, |sample| sample.captured_at),
+                )?
+            {
+                full.push(fleet.describe(request, node)?);
+                continue;
+            }
             let model = current.map_or(DiskModel::Legacy, |(pressure, sample)| {
                 pressure.admission_model(node, &self.attempts, sample, request.run_id())
             });
@@ -1242,7 +1253,7 @@ impl Snapshot {
                 continue;
             }
             let still_preferred = node.is_some_and(|node| {
-                matches!(state, ReclaimState::Waiting(_))
+                matches!(&state, ReclaimState::Waiting(before) if before.holds_fallback())
                     && request.eligible(node, configured)
                     && !node["pressure"].is_string()
                     && !self.retiring.contains(&id)
@@ -1351,6 +1362,14 @@ impl Snapshot {
             let Some(pressure) = super::disk_capacity::pressure_sample(db, node, &sample)? else {
                 continue;
             };
+            if !crate::environment_expiration::usable_capacity_sample(
+                db,
+                id,
+                Some(&pressure.stamp),
+                sample.captured_at,
+            )? {
+                continue;
+            }
             let allowance = candidate
                 .resources
                 .disk_mi_b
@@ -1820,6 +1839,7 @@ fn admit(
     let automatic = policy(&run["snapshot"]["agent"])["backend"] == "auto";
     if automatic && !request.moving {
         volume["automaticAdmissionAttempt"] = attempt.into();
+        volume["automaticAdmissionRevision"] = run["environmentAdmissionRevision"].clone();
     }
     let record = Attempt {
         id: attempt.into(),
@@ -2055,8 +2075,9 @@ pub(crate) async fn renew_preparation(s: &Service, run: &str, attempt: &str) -> 
         .await
 }
 
-/// A reservation without disk materialization or an execution lease cannot have
-/// reached a controller. Release it after worker loss unless a checkpoint owns it.
+/// Release reservations that could not have reached a controller. At
+/// restart, the staging and automatic-admission records also identify newly
+/// prepared first environments whose checkpoint was provisionally bound.
 pub(crate) fn release_unclaimed(db: &Db<'_>, run: Option<&str>) -> Result<()> {
     for attempt in db.attempts()? {
         if attempt.released
@@ -2068,16 +2089,55 @@ pub(crate) fn release_unclaimed(db: &Db<'_>, run: Option<&str>) -> Result<()> {
         {
             continue;
         }
-        if run.is_none()
-            && db
-                .run(&attempt.run_id)?
-                .is_none_or(|owner| !owner["environmentExpiredAt"].is_number())
+        let checkpoint = crate::worker::checkpoint::RunCheckpoint::load_in(db, &attempt.run_id)?;
+        let claimed = checkpoint
+            .as_ref()
+            .is_some_and(|saved| saved.runner_id() == Some(attempt.id.as_str()));
+        if run.is_some() {
+            if !claimed {
+                release_in(db, &attempt.id)?;
+            }
+            continue;
+        }
+
+        let owner = db.run(&attempt.run_id)?.unwrap_or_default();
+        let first_environment = owner.is_object() && owner["nodeId"].is_null();
+        let volume = db.get(
+            "node-volumes",
+            &format!("{}:{}", attempt.run_id, attempt.node_id),
+        )?;
+        let automatic = volume.filter(|record| record["automaticAdmissionAttempt"] == attempt.id);
+        let provisional = automatic.is_some() || super::disk_capacity::has_stage(db, &attempt.id)?;
+        if claimed
+            && !(provisional
+                && first_environment
+                && checkpoint
+                    .as_ref()
+                    .is_some_and(|saved| saved.process().is_none() && !saved.launched()))
         {
             continue;
         }
-        let checkpoint = crate::worker::checkpoint::RunCheckpoint::load_in(db, &attempt.run_id)?;
-        if checkpoint.as_ref().and_then(|saved| saved.runner_id()) != Some(attempt.id.as_str()) {
-            release_in(db, &attempt.id)?;
+        if !provisional {
+            if owner["environmentExpiredAt"].is_number() {
+                release_in(db, &attempt.id)?;
+            }
+            continue;
+        }
+
+        let had_checkpoint = checkpoint.is_some();
+        let mut checkpoint = checkpoint.unwrap_or_default();
+        let revision = automatic
+            .as_ref()
+            .map_or(&Value::Null, |record| &record["automaticAdmissionRevision"]);
+        release_before_publication(db, &attempt.id, revision, &mut checkpoint)?;
+        if had_checkpoint {
+            if first_environment
+                && checkpoint.runner_id().is_none()
+                && let Some(Some(prepared)) = &mut checkpoint.prepared
+            {
+                prepared[crate::worker::checkpoint::PREPARED_BEFORE_PLACEMENT] = true.into();
+            }
+            checkpoint.store_in(db, &attempt.run_id)?;
         }
     }
     Ok(())
@@ -2389,6 +2449,80 @@ use crate::run_fixture::DbRunFixture;
 mod tests {
     use super::*;
     use crate::node_fixture::DbNodeFixture;
+
+    #[tokio::test]
+    async fn restart_releases_unowned_staging_for_first_environments() {
+        use crate::{config::id, worker::checkpoint::RunCheckpoint};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store.transaction(|db| {
+            let node = id();
+            db.put_node_fixture(&json!({"id": node, "capabilities": {"backend": "native"}}))?;
+            let mut cases = Vec::new();
+            for (automatic, claimed, materialized, changed) in [
+                (false, false, false, false),
+                (true, false, false, false),
+                (true, true, false, false),
+                (true, true, true, false),
+                (true, false, false, true),
+            ] {
+                let run = id();
+                let attempt = id();
+                let revision = id();
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": id(), "status": "running", "createdAt": 0,
+                        "executionBackend": "native",
+                        "environmentAdmissionRevision": if changed { id() } else { revision.clone() },
+                        "snapshot": {"agent": {"access": {"backend": "native"}}},
+                    }),
+                    None,
+                )?;
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "runId": run, "nodeId": node, "released": false,
+                    "diskMaterialized": materialized, "leaseRequired": false,
+                }))?;
+                let mut volume = json!({
+                    "id": format!("{run}:{node}"), "runId": run, "nodeId": node,
+                    "materialized": false, "diskMiB": 32 * 1024,
+                });
+                if automatic {
+                    volume["automaticAdmissionAttempt"] = attempt.clone().into();
+                    volume["automaticAdmissionRevision"] = revision.into();
+                }
+                db.put("node-volumes", &volume)?;
+                super::super::disk_capacity::reserve_stage(
+                    db, &attempt, &node, super::super::disk_capacity::StagingCharge {
+                        bytes: 1024, inodes: 1, work_inodes: 2, shares_pool: true,
+                    },
+                )?;
+                if claimed {
+                    RunCheckpoint::from_value(json!({
+                        "runnerId": attempt, "nodeId": node,
+                        "prepared": {"backend": "native", "isolated": true},
+                    }))?
+                        .store_in(db, &run)?;
+                }
+                cases.push((run, attempt, automatic && !materialized && !changed, claimed, materialized));
+            }
+
+            release_unclaimed(db, None)?;
+            for (run, attempt, rolls_back, claimed, materialized) in cases {
+                assert_eq!(db.attempt(&attempt)?.unwrap().released, !materialized);
+                assert_eq!(super::super::disk_capacity::has_stage(db, &attempt)?, materialized);
+                if claimed {
+                    let saved = RunCheckpoint::load_in(db, &run)?.unwrap();
+                    assert_eq!(saved.runner_id().is_some(), materialized);
+                    assert_eq!(saved.prepared_before_placement(), !materialized);
+                }
+                let current = db.run(&run)?.unwrap();
+                assert_eq!(current["snapshot"]["agent"]["access"]["backend"],
+                    if rolls_back { "auto" } else { "native" });
+            }
+            Ok(())
+        }).await.unwrap();
+    }
 
     #[tokio::test]
     async fn released_auto_startup_refusal_prefers_an_authorized_vm_on_the_next_queued_attempt() {
@@ -3335,8 +3469,20 @@ mod tests {
                 assert_eq!(
                     snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone())),
-                    "the initiating request always waits for its outstanding deletion",
+                    "the initiating request waits while its preferred node can reclaim",
                 );
+                let reclaim_id = format!("native-capacity-reclaims:{primary}");
+                let reclaim = db.get("native-capacity-reclaims", &reclaim_id)?.unwrap();
+                let mut overdue = reclaim.clone();
+                overdue["fallbackAfter"] = 0.into();
+                db.put("native-capacity-reclaims", &overdue)?;
+                assert!(snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?.is_none());
+                assert_eq!(snapshot.select(db, &unresolved, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &unresolved, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                );
+                db.put("native-capacity-reclaims", &reclaim)?;
                 snapshot.nodes[0]["pressure"] = "separate controller staging is full".into();
                 assert!(snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?.is_none());
                 snapshot.nodes[0]["pressure"] = Value::Null;

@@ -141,10 +141,19 @@ async fn disk_on(
         None => json!({}),
     };
     let purge = retirement.is_none() && action == "delete";
-    let tracked_purge = if purge {
-        let (run, node) = (run.to_owned(), node.to_owned());
+    let retirement_id = retirement.map(|(id, _)| id.to_owned());
+    let tracked_purge = if action == "delete" {
+        let (run, node, retirement) = (run.to_owned(), node.to_owned(), retirement_id.clone());
         s.store
-            .write(move |db| crate::environment_expiration::begin_purge_release(db, &run, &node))
+            .transaction(move |db| {
+                crate::environment_expiration::begin_disk_deletion(
+                    db,
+                    &run,
+                    &node,
+                    retirement.as_deref(),
+                )?;
+                Ok(purge && crate::environment_expiration::begin_purge_release(db, &run, &node)?)
+            })
             .await?
     } else {
         false
@@ -194,10 +203,11 @@ async fn disk_on(
                         stamp.as_ref(),
                     )
                 } else {
-                    crate::environment_expiration::confirm_pressure_release(
+                    crate::environment_expiration::finish_disk_deletion(
                         db,
                         &run,
                         &node,
+                        retirement_id.as_deref(),
                         stamp.as_ref(),
                     )
                 }
