@@ -156,8 +156,9 @@ impl Reads {
             let failed = matches!(status, Some("failed" | "interrupted")) || preparation_failed;
             let blocked = status == Some("succeeded") && chat["outcome"]["status"] == "blocked";
             let quiet_rule = !chat["originRule"].is_null() && chat["personParticipated"] != true;
-            let finished = matches!(status, Some("succeeded" | "failed" | "interrupted"))
-                && chat["paused"] != true;
+            // A successful turn can still be waiting to resume the conversation.
+            let finished =
+                status == Some("succeeded") && chat["wakeup"].is_null() && chat["paused"] != true;
             let standalone = chat["requestedBy"].is_null();
             let wants_attention = question
                 || blocked

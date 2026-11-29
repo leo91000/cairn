@@ -22,6 +22,13 @@ ouvrant la conversation conserve un rappel à venir. Les écrans de missions
 ont été retirés. Le journal permet de consulter une exécution et d’ouvrir sa
 conversation.
 
+Sur le web et Android, une conversation qui attend une reprise automatique,
+par exemple la fin d’un job en arrière-plan, reste dans **En cours** sans
+compter dans **À lire** au seul motif que le tour qui a programmé l’attente a
+réussi. Les questions, échecs, résultats bloqués et rappels restent visibles
+selon leurs règles habituelles. Le serveur applique le même calcul aux listes
+exposées par les deux interfaces MCP.
+
 Les deux interfaces utilisent les mêmes opérations que le MCP public et
 `cairn_installation` pour créer et déclencher une règle Horloge. Le MCP public
 reporte et marque lue une conversation pour le compte qui a autorisé son accès.
