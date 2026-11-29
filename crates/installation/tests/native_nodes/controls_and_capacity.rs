@@ -1269,7 +1269,7 @@ async fn native_disk_growth_stops_at_the_task_limit_and_preserves_older_allowanc
 }
 
 #[tokio::test]
-async fn storage_pressure_reserves_waiting_admission_before_another_growth_increment() {
+async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
     let f = Fixture::new().await;
     let gib = 1024 * 1024 * 1024u64;
     let mut node = f.node.clone();
@@ -1313,22 +1313,74 @@ async fn storage_pressure_reserves_waiting_admission_before_another_growth_incre
     waiting["isolated"] = true.into();
     common::add_run(&f.service.store, &waiting).await;
 
-    for (current, expected, retrying) in [
-        (32768, 40960, false),
-        (40960, 40960, false),
-        (40960, 49152, true),
+    let invalid = auth::token();
+    let body = Body::from_stream(futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+            panic!("An unauthenticated heartbeat must not read its body");
+        },
+    ));
+    let request = common::request("POST", "/internal/nodes/heartbeat")
+        .header("authorization", format!("Bearer {invalid}"))
+        .body(body)
+        .unwrap();
+    assert_eq!(
+        common::send(&f.router, request).await.status(),
+        StatusCode::UNAUTHORIZED,
+    );
+
+    let boot = id();
+    let victim = id();
+    let reclaim = format!("native-capacity-reclaims:{}", text(&node, "id"));
+    let mut allowance_release_epoch = None;
+    for (boot_ms, current, expected, scenario) in [
+        (1, 32768, 40960, "initial growth"),
+        (2, 40960, 40960, "queued legacy reservation"),
+        (3, 40960, 40960, "unacknowledged retirement"),
+        (4, 32768, 40960, "replay an allowance already issued"),
+        (
+            5,
+            40960,
+            40960,
+            "retirement receipt without a coherent observation",
+        ),
+        (
+            6,
+            40960,
+            49152,
+            "coherent observation after physical retirement",
+        ),
+        (7, 49152, 57344, "active-only reservations"),
+        (
+            8,
+            57344,
+            57344,
+            "basic upgrade handshake restarts reporting without admitting from an unstamped sample",
+        ),
+        (9, 57344, 65536, "extended observations resume growth"),
     ] {
-        if retrying {
-            common::set_checkpoint(
-                &f.service.store,
-                text(&waiting, "id"),
-                json!({
-                    "nodeId": node["id"], "capacityRetryAt": now() + 30_000
-                }),
-            )
-            .await;
+        if boot_ms == 3 || boot_ms == 5 {
+            let mut state = json!({"id": reclaim, "victim": victim});
+            if boot_ms == 5 {
+                state["releasedAt"] = now().into();
+                state["releaseStamp"] = json!({"bootId": boot, "bootMs": 4});
+                let finishing = id();
+                f.service
+                    .store
+                    .put_attempt_fixture(json!({
+                        "id":finishing,"runId":id(),"nodeId":node["id"],"diskMaterialized":true,
+                        "resources":{"cpu":1,"memoryMiB":128,"diskMiB":8192},
+                    }))
+                    .await
+                    .unwrap();
+                placement::release(&f.service, &finishing).await.unwrap();
+            }
+            f.service
+                .store
+                .put("native-capacity-reclaims", state)
+                .await
+                .unwrap();
         }
-        let body = json!({
+        let mut body = json!({
             "backend": "native", "nodeProtocol": 2, "executionReady": true,
             "dataRoot": "/fixture", "runtimeId": "development",
             "capabilities": node["capabilities"], "pool": { "capacity": 4 },
@@ -1341,6 +1393,44 @@ async fn storage_pressure_reserves_waiting_admission_before_another_growth_incre
                 "requests": [{ "attemptId": attempt, "currentMiB": current }]
             }
         });
+        body["nativeCapacityReport"] = true.into();
+        if boot_ms >= 3 && boot_ms != 8 {
+            body["nativeDiskCapacity"] = json!({ "stamp": {"bootId": boot, "bootMs": boot_ms} });
+            if boot_ms != 5 {
+                body["nativeDiskCapacity"]["independentStorageGeneration"] = "".into();
+            }
+            if let Some(epoch) = &allowance_release_epoch {
+                body["allowanceReleaseAck"] = json!({
+                    "epoch":epoch, "seenAt":{"bootId":boot,"bootMs":5},
+                });
+            }
+        }
+        if boot_ms == 7 {
+            let mut retained = serde_json::Map::new();
+            let mut quotas = serde_json::Map::new();
+            let mut footprints = serde_json::Map::new();
+            for _ in 0..1024 {
+                let run = id();
+                let attempt = id();
+                retained.insert(run.clone(), json!(10 * 1024 * 1024));
+                quotas.insert(
+                    run.clone(),
+                    json!({
+                        "attemptId": attempt, "bytes": 10 * 1024 * 1024, "inodes": 32
+                    }),
+                );
+                footprints.insert(
+                    run,
+                    json!({
+                        "attemptId": attempt, "bytes": 10 * 1024 * 1024
+                    }),
+                );
+            }
+            body["diskGrowth"]["retainedBytes"] = retained.into();
+            body["nativeDiskCapacity"]["retainedQuota"] = quotas.into();
+            body["nativeDiskCapacity"]["reclaimable"] = footprints.into();
+            assert!(body.to_string().len() > 150_000);
+        }
         let request = Request::builder()
             .method("POST")
             .uri("/internal/nodes/heartbeat")
@@ -1352,13 +1442,41 @@ async fn storage_pressure_reserves_waiting_admission_before_another_growth_incre
         let response = common::send(&f.router, request).await;
         assert_eq!(response.status(), StatusCode::OK);
         let reply = read_json(response).await;
+        assert_eq!(reply["nativeCapacityReport"], true);
+        if boot_ms == 5 {
+            allowance_release_epoch =
+                Some(reply["allowanceReleaseEpoch"].as_str().unwrap().to_owned());
+        }
+        if boot_ms == 8 {
+            assert_eq!(reply["diskGrowth"]["protocol"], 1);
+            assert_eq!(reply["diskGrowth"]["nativePoolActiveAllowancesOnly"], true);
+            assert_eq!(reply["diskGrowth"]["grants"], json!([]));
+            let stored = f
+                .service
+                .store
+                .node(text(&node, "id"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(stored.disk_capacity.is_none());
+            assert_eq!(
+                f.service
+                    .store
+                    .attempt(&attempt)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .resources
+                    .disk_mi_b,
+                expected
+            );
+            continue;
+        }
+        assert_eq!(reply["diskGrowth"]["nativePoolActiveAllowancesOnly"], true);
         assert_eq!(
             reply["diskGrowth"]["grants"][0]["allowanceMiB"], expected,
-            "Growth must leave room for the queued conversation: {reply}"
+            "{scenario}: {reply}"
         );
-        if current == 40960 && !retrying {
-            assert!(placement::check(&f.service, &waiting).await.is_ok());
-        }
     }
 }
 
@@ -1577,8 +1695,9 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
     };
     let plans = f.service.config.data_dir.join("runner-plans");
     std::fs::create_dir_all(&plans).unwrap();
+    let plan_file = plans.join(format!("{attempt}.json"));
     std::fs::write(
-        plans.join(format!("{attempt}.json")),
+        &plan_file,
         json!({ "runId": run["id"], "backend": "native" }).to_string(),
     )
     .unwrap();
@@ -1608,6 +1727,30 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
         "grant must retain the proof deadline: {first}"
     );
     assert_eq!(send(&workspace, json!({})).await.status(), StatusCode::OK);
+    std::fs::write(&plan_file, json!({
+        "runId": run["id"], "backend":"native", "requiresProjectArchives":true, "archiveOnly":true,
+    }).to_string()).unwrap();
+    let refused = send(&workspace, json!({})).await;
+    assert_eq!(refused.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(read_json(refused).await["code"], "native_ingress_capacity");
+    let credentials = read_json(send(&workspace, json!({"credentialsOnly":true})).await).await;
+    assert!(credentials["credentialFiles"].is_array());
+    assert!(credentials["plan"].is_null());
+
+    common::set_checkpoint(
+        &f.service.store,
+        text(&run, "id"),
+        json!({
+            "runnerId": attempt, "nodeId": f.node["id"],
+            "heldEnvironment":{"attempt":attempt,"generation":id(),"expiresAt":now()+60_000},
+        }),
+    )
+    .await;
+    let reused = send(&workspace, json!({})).await;
+    assert_eq!(reused.status(), StatusCode::OK);
+    let descriptor = read_json(reused).await;
+    assert!(descriptor["credentialFiles"].is_array());
+    assert!(descriptor["projectArchives"].is_null());
 
     let mut node = f
         .service
@@ -1621,6 +1764,12 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
     assert!(renewed["leases"].as_array().unwrap().is_empty());
     assert_eq!(
         send(&workspace, json!({})).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&workspace, json!({"credentialsOnly":true}))
+            .await
+            .status(),
         StatusCode::FORBIDDEN
     );
 }

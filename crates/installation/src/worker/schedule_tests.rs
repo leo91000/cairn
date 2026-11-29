@@ -122,12 +122,25 @@ async fn fixture_with_runner(
     String,
     std::path::PathBuf,
 ) {
+    fixture_with_urls("http://localhost:4310".into(), runner_url).await
+}
+
+async fn fixture_with_urls(
+    public_url: String,
+    runner_url: String,
+) -> (
+    tempfile::TempDir,
+    Arc<Service>,
+    String,
+    String,
+    std::path::PathBuf,
+) {
     let root = tempfile::tempdir().unwrap();
     let service = Service::new(crate::config::Config {
         data_dir: root.path().join("data"),
         home: root.path().join("home"),
         workspace_roots: vec![root.path().into()],
-        public_url: "http://localhost:4310".into(),
+        public_url,
         host: "127.0.0.1".into(),
         port: 0,
         codex_bin: "unused".into(),
@@ -1524,6 +1537,214 @@ async fn failed_fences_spend_the_same_durable_deadline() {
     assert_eq!(state.error.as_deref(), Some("Run exceeded its time limit."));
     service.shutdown.cancel();
     server.abort();
+}
+
+async fn record_refused_native_preparation(
+    service: &Service,
+    run: &str,
+    process: Option<recovery::ProcessIdentity>,
+) -> (String, RunCheckpoint) {
+    use crate::node_fixture::DbNodeFixture;
+    let node = crate::config::id();
+    let attempt = crate::config::id();
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.prepared = Some(Some(json!({"backend":"native","isolated":true})));
+    saved.runner_id = Some(Some(attempt.clone()));
+    saved.node_id = Some(Some(node.clone()));
+    saved.process = process.map(Some);
+    saved.start_rejected = Some(true);
+    saved.native_preparation_refused_at = Some(now());
+    saved.store(&service.store, run).await.unwrap();
+    let run_id = run.to_owned();
+    let testing_attempt = attempt.clone();
+    service
+        .store
+        .transaction(move |db| {
+            db.put_node_fixture(&json!({
+                "id": node, "executionReady": false, "capabilities": {"backend":"native"},
+            }))?;
+            db.put_attempt_fixture(&json!({
+                "id": testing_attempt, "runId": run_id, "nodeId": node, "released": false,
+                "diskMaterialized": true,
+            }))?;
+            db.change_run(
+                &run_id,
+                crate::runs::RunChanges {
+                    recovery_pending: Some(true),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    (attempt, saved)
+}
+
+#[tokio::test]
+async fn released_native_preparation_recovers_after_the_old_node_goes_offline() {
+    let (_root, service, _chat, run, _workspace) = fixture().await;
+    let (attempt, saved) = record_refused_native_preparation(&service, &run, None).await;
+    // Recovery must get as far as fencing when the node drops out before
+    // the first DELETE, but readiness alone does not grant a new attempt.
+    let queued_run = service.store.run(&run).await.unwrap();
+    assert!(
+        crate::nodes::moves::node_ready_for_attempt(&service, &queued_run, Some(&saved))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !service
+            .store
+            .attempt(&attempt)
+            .await
+            .unwrap()
+            .unwrap()
+            .released
+    );
+    crate::nodes::placement::release(&service, &attempt)
+        .await
+        .unwrap();
+    assert!(
+        !service
+            .store
+            .attempt(&attempt)
+            .await
+            .unwrap()
+            .unwrap()
+            .disk_materialized
+    );
+    service.worker.tick(&service).await.unwrap();
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert!(!state.recovery_pending);
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn refused_native_preparation_fences_its_saved_process_and_offline_lease() {
+    use axum::{Router, http::StatusCode, routing::delete};
+
+    let relay = Router::new().route(
+        "/internal/execution/{node}/runs/{attempt}",
+        delete(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+    let (_root, service, _chat, run, _workspace) =
+        fixture_with_urls(format!("http://{address}"), String::new()).await;
+    let mut client = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let process = recovery::process_identity(client.id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let (attempt, _) = record_refused_native_preparation(&service, &run, Some(process)).await;
+
+    let queued = service.store.run(&run).await.unwrap();
+    let error = recover(&service, &queued).await.unwrap_err();
+    assert!(error.message.contains("previous VM execution lease"));
+    assert!(client.try_wait().unwrap().is_some());
+    assert!(
+        !service
+            .store
+            .attempt(&attempt)
+            .await
+            .unwrap()
+            .unwrap()
+            .released
+    );
+
+    service.node_lease_deadlines.lock().await.insert(
+        attempt.clone(),
+        tokio::time::Instant::now() - Duration::from_secs(30),
+    );
+    assert!(recover(&service, &queued).await.unwrap());
+    let released = service.store.attempt(&attempt).await.unwrap().unwrap();
+    assert!(released.released);
+    assert!(!released.disk_materialized);
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert!(!state.recovery_pending);
+    service.shutdown.cancel();
+    server.abort();
+}
+
+#[tokio::test]
+async fn restart_recovers_manager_seed_before_native_placement_without_a_local_runner() {
+    let (_root, service, _chat, run, _workspace) = fixture().await;
+    assert!(service.config.runner_url.is_empty());
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": {"backend": "native", "isolated": true, "preparedBeforePlacement": true},
+    }))
+    .unwrap();
+    saved.store(&service.store, &run).await.unwrap();
+    service
+        .store
+        .change_run(
+            &run,
+            crate::runs::RunChanges {
+                status: Some(RunStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .store
+        .transaction(super::super::restore_after_restart)
+        .await
+        .unwrap();
+
+    let interrupted = service.store.run(&run).await.unwrap();
+    assert_eq!(interrupted["recoveryPending"], true);
+    assert!(super::recover(&service, &interrupted).await.unwrap());
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert!(!state.recovery_pending);
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn capacity_wait_before_reservation_does_not_recover_a_local_runner() {
+    let (_root, service, _chat, run, _workspace) = fixture().await;
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.prepared = Some(Some(json!({"backend":"native","isolated":true})));
+    let checkpoint =
+        super::super::checkpoint::Checkpoint::new(service.store.clone(), run.clone(), saved);
+    let cancel = CancellationToken::new();
+    let error = Error::unavailable(format!(
+        "{} has room to stage this workspace.",
+        crate::nodes::placement::NO_CAPACITY
+    ));
+    crate::worker::execution::record_failure_fixture(&service, &checkpoint, &cancel, &error, &[])
+        .await
+        .unwrap();
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert!(!state.recovery_pending);
+    assert!(
+        RunCheckpoint::load(&service.store, &run)
+            .await
+            .unwrap()
+            .unwrap()
+            .runner_id()
+            .is_none()
+    );
+    service.worker.tick(&service).await.unwrap();
+    assert!(
+        !service
+            .store
+            .run_state(&run)
+            .await
+            .unwrap()
+            .recovery_pending
+    );
+    service.shutdown.cancel();
 }
 
 #[tokio::test]

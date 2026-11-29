@@ -251,6 +251,9 @@ fn controller_timeout(method: &str, path: &str, native: bool) -> Duration {
     if native && crate::nodes::is_project_import_request(method, path) {
         return crate::nodes::PROJECT_OPEN_RELAY_TIMEOUT;
     }
+    if native && super::is_disk_delete_request(method, path) {
+        return super::NATIVE_DISK_DELETE_RELAY_TIMEOUT;
+    }
     let seconds = if (method == "GET" && path.contains("/turn/"))
         || (method == "POST" && path.ends_with("/environment"))
     {
@@ -288,15 +291,35 @@ async fn forward(
             executor.prepare(master.client, master.url, master.token, attempt),
         )
         .await;
-        let status = match prepared {
-            Ok(Ok(())) => 200,
+        let reply = match prepared {
+            Ok(Ok(())) => {
+                let data = executor
+                    .native()
+                    .then(super::disk_capacity::PoolStamp::capture)
+                    .flatten()
+                    .map(|stamp| serde_json::to_vec(&stamp))
+                    .transpose()?
+                    .map(|stamp| STANDARD.encode(stamp));
+                End {
+                    data,
+                    ..End::with_status(id, 200)
+                }
+            }
             Ok(Err(error)) => {
                 tracing::warn!(attempt, status = error.status, error = %error, "Node workspace preparation failed");
-                error.status
+                let proof = crate::native::ingress::CAPACITY_REFUSAL;
+                let data = (executor.native()
+                    && error.status == 507
+                    && error.code.as_deref() == Some(proof))
+                .then(|| STANDARD.encode(proof));
+                End {
+                    data,
+                    ..End::with_status(id, error.status)
+                }
             }
-            Err(_) => 504,
+            Err(_) => End::with_status(id, 504),
         };
-        return master.send(&End::with_status(id, status)).await;
+        return master.send(&reply).await;
     }
     let native = executor.native();
     let project_import = native && crate::nodes::is_project_import_request(method, path);
@@ -412,6 +435,95 @@ async fn call_controller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_plan_capacity_refusal_keeps_its_proof_through_the_native_relay() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "nodes::relay::tests::archive_capacity_relay_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("RUNNER_STATE_DIR", directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated native relay state; run by its parent"]
+    async fn archive_capacity_relay_child() {
+        use axum::{Json, Router, extract::Path, http::StatusCode, routing::post};
+        let directory = tempfile::tempdir().unwrap();
+        let typed = crate::config::id();
+        let bound = typed.clone();
+        let (replies, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/internal/node-workspace/{attempt}/{operation}",
+                post(move |Path((attempt, _)): Path<(String, String)>| {
+                    let capacity_refused = attempt == bound;
+                    async move {
+                        if capacity_refused {
+                            crate::native::ingress::capacity_refusal()
+                        } else {
+                            Error::new(507, "Unclassified storage failure")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/internal/nodes/reply",
+                post(move |Json(frame): Json<Value>| async move {
+                    replies.send(frame).unwrap();
+                    StatusCode::NO_CONTENT
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let master = Master {
+            client: &client,
+            controller: &client,
+            url: &url,
+            token: "fixture",
+        };
+        let executor = Arc::new(Executor::for_project_import(directory.path().into()));
+        let plain = crate::config::id();
+        for (attempt, expected) in [
+            (
+                &typed,
+                Some(STANDARD.encode(crate::native::ingress::CAPACITY_REFUSAL)),
+            ),
+            (&plain, None),
+        ] {
+            let command = json!({"id":crate::config::id(), "method":"POST", "body":"",
+                "path":format!("/prepare/{attempt}")});
+            forward(&master, &url, "fixture", &command, &executor)
+                .await
+                .unwrap();
+            let reply = received.recv().await.unwrap();
+            assert_eq!(reply["status"], 507);
+            assert_eq!(reply["data"].as_str(), expected.as_deref());
+        }
+        let refused =
+            super::super::workspace::fetch(&client, &url, "fixture", &typed, "seed", &json!({}))
+                .await
+                .unwrap_err();
+        assert_eq!(
+            refused.code.as_deref(),
+            Some(crate::native::ingress::CAPACITY_REFUSAL)
+        );
+        server.abort();
+    }
 
     #[test]
     fn exclusive_commands_cross_the_outbound_relay_with_their_acknowledgement_deadline() {
@@ -602,6 +714,24 @@ mod tests {
         assert!(route("POST", &format!("/runs/invalid/wait?{query}")).is_err());
         assert!(route("POST", &format!("/runs/{attempt}?{query}")).is_err());
         server.abort();
+    }
+
+    #[test]
+    fn disk_deletion_uses_the_extended_relay_budget_only_for_native_nodes() {
+        let run = crate::config::id();
+        let path = format!("/disks/{run}/delete");
+        assert_eq!(
+            controller_timeout("POST", &path, true),
+            super::super::NATIVE_DISK_DELETE_RELAY_TIMEOUT
+        );
+        assert_eq!(
+            controller_timeout("POST", &path, false),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            controller_timeout("POST", &format!("/disks/{run}/prune"), true),
+            Duration::from_secs(25)
+        );
     }
 
     #[test]

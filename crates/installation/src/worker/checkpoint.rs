@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod terminal_tests;
 
+pub(crate) const PREPARED_BEFORE_PLACEMENT: &str = "preparedBeforePlacement";
+
 use crate::{
     config::now,
     error::Result,
@@ -86,6 +88,14 @@ pub struct RunCheckpoint {
     /// Explicit controller rejection of this attempt; absent is not proof of rejection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_rejected: Option<bool>,
+    /// Canonical capacity refusal before the native attempt started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_preparation_refused_at: Option<i64>,
+    /// The first admission consumed an explicit target or movement reservation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_destination_admission: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic_backend_admission: Option<bool>,
     /// Output was truncated for this attempt; completion may be missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_interrupted: Option<bool>,
@@ -860,6 +870,32 @@ impl RunCheckpoint {
         self.prepared.as_ref()?.as_ref().filter(|p| p.is_object())
     }
 
+    pub(crate) fn prepared_before_placement(&self) -> bool {
+        self.prepared()
+            .is_some_and(|plan| plan[PREPARED_BEFORE_PLACEMENT] == true)
+    }
+
+    pub(crate) fn before_first_attempt(
+        &self,
+        db: &Db<'_>,
+        run: &crate::runs::RunRecord,
+    ) -> Result<bool> {
+        if self.runner_id().is_some()
+            || self.node_id.as_ref().and_then(Option::as_ref).is_some()
+            || self.process().is_some()
+            || self.launched()
+            || run.placement.node_id.is_some()
+            || run.state.session_id.is_some()
+        {
+            return Ok(false);
+        }
+        let environment_since = run.boundary["environmentExpiredAt"].as_i64().unwrap_or(0);
+        Ok(!db.run_attempts(&run.state.id)?.iter().any(|attempt| {
+            crate::nodes::is_active_attempt(attempt)
+                || attempt.disk_materialized && attempt.created_at >= environment_since
+        }))
+    }
+
     pub fn isolated(&self) -> bool {
         self.prepared().is_some_and(|p| p["isolated"] == true)
     }
@@ -912,6 +948,9 @@ impl RunCheckpoint {
     /// it to be reused until an explicit capacity rejection proves no start.
     pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::RunState) {
         if self.runner_id() != Some(runner) {
+            if self.native_preparation_refused_at.take().is_some() {
+                self.start_rejected = None;
+            }
             self.acknowledged_finalization_failure_attempt = None;
             let controller =
                 self.controller_recoveries() > 0 && self.has_controller_recovery_reservation();

@@ -571,9 +571,12 @@ impl Bases {
         let capacity = workspace::filesystem(&pool)?;
         let host_free = capacity.f_bavail.saturating_mul(capacity.f_frsize);
         if required > disk::available(limit, used)
-            || required
-                .saturating_add(policy.reserve(capacity.f_blocks.saturating_mul(capacity.f_frsize)))
-                > host_free
+            || required.saturating_add(disk::physical_reserve(
+                &self.state,
+                &workspace::data_root(&self.state),
+                policy,
+                capacity.f_blocks.saturating_mul(capacity.f_frsize),
+            )) > host_free
             || self.cached_bytes()?.saturating_add(estimated_base) > budget
         {
             return Ok(());

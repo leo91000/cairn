@@ -8,7 +8,9 @@ use crate::{
     store::Db,
     validation::text,
 };
-use cairn_contracts::{ChatExecution, EventKind, MessageStatus, ResumeExecutionSelection};
+use cairn_contracts::{
+    ChatExecution, EventKind, MessageStatus, ResumeExecutionSelection, RunState,
+};
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
@@ -507,6 +509,74 @@ fn request_cancel(db: &Db<'_>, id: &str, is_active: bool) -> Result<()> {
     db.audit("run.cancelled", &json!({ "id": id }))
 }
 
+struct ResumePaths {
+    before_launch: bool,
+    saved_session: bool,
+    failed_probe_started_at: Option<i64>,
+}
+
+fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint>) -> ResumePaths {
+    let status = state.status;
+    // The wrapper can start and record a launch before Antigravity's first CLI
+    // probe fails. Require evidence from that same attempt before retrying it.
+    let failed_probe_started_at = if status == RunStatus::Failed
+        && state.session_id.is_none()
+        && crate::provider::Provider::of_run(run).ok()
+            == Some(crate::provider::Provider::Antigravity)
+        && let Some(progress) = checkpoint.and_then(|saved| {
+            saved.progress.as_ref().filter(|progress| {
+                saved.launched()
+                    && saved.provider_failed()
+                    && (saved.antigravity_probe_failed == Some(true)
+                        || saved.last_error() == crate::antigravity::CLI_UNAVAILABLE)
+                    && state.error.as_deref() == Some(saved.last_error())
+                    && saved.launched_turn_before.is_none()
+                    && saved.prepared().is_some()
+                    && saved.output_interrupted != Some(true)
+                    && saved.finalization_error().is_none()
+                    && progress.complete
+                    && progress.advanced_at.is_none()
+                    && progress.runner_id.is_some()
+                    && progress.runner_id.as_deref() == saved.runner_id()
+                    && progress.turn_id.is_some()
+                    && progress.turn_id.as_deref() == saved.launched_turn.as_deref()
+                    && progress.turn_id.as_deref() == run["chatExecution"]["messageId"].as_str()
+            })
+        }) {
+        Some(progress.started_at)
+    } else {
+        None
+    };
+    // A chat that failed before its agent launched simply starts again.
+    let before_launch = run["chatExecution"].is_object()
+        && matches!(status, RunStatus::Failed | RunStatus::Cancelled)
+        && (checkpoint.is_none_or(|c| !c.launched()) || failed_probe_started_at.is_some());
+    let resumable = status.is_resumable()
+        && state.resume_available
+        && checkpoint.is_some_and(|c| c.prepared().is_some());
+    ResumePaths {
+        before_launch,
+        saved_session: resumable,
+        failed_probe_started_at,
+    }
+}
+
+/// A stopped run still offers a retry or session resume from its own work.
+pub(crate) fn has_saved_work_resume(db: &Db<'_>, run: &Value, state: &RunState) -> Result<bool> {
+    let checkpoint = RunCheckpoint::load_in(db, &state.id)?;
+    if checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.antigravity_replay_refused_for(run))
+    {
+        return Ok(false);
+    }
+    let paths = resume_paths(run, state, checkpoint.as_ref());
+    Ok(
+        (paths.before_launch || paths.saved_session)
+            && !crate::chats::turn_returned(db, &state.id)?,
+    )
+}
+
 /// Queues a stopped run to continue its saved conversation.
 pub(crate) fn requeue(
     db: &Db<'_>,
@@ -551,51 +621,19 @@ pub(crate) fn requeue(
         ));
     }
     let checkpoint = RunCheckpoint::load_in(db, id)?;
-    let status = state.status;
     if checkpoint
         .as_ref()
         .is_some_and(|saved| saved.antigravity_replay_refused_for(&run))
     {
         return Err(Error::conflict(crate::antigravity::FRESH_INPUT_MESSAGE));
     }
-    // The wrapper can start and record a launch before Antigravity's first CLI
-    // probe fails. Require evidence from that same attempt before retrying it.
-    let antigravity_retry = if status == RunStatus::Failed
-        && state.session_id.is_none()
-        && crate::provider::Provider::of_run(&run).ok()
-            == Some(crate::provider::Provider::Antigravity)
-        && let Some(progress) = checkpoint.as_ref().and_then(|saved| {
-            saved.progress.as_ref().filter(|progress| {
-                saved.launched()
-                    && saved.provider_failed()
-                    && (saved.antigravity_probe_failed == Some(true)
-                        || saved.last_error() == crate::antigravity::CLI_UNAVAILABLE)
-                    && state.error.as_deref() == Some(saved.last_error())
-                    && saved.launched_turn_before.is_none()
-                    && saved.prepared().is_some()
-                    && saved.output_interrupted != Some(true)
-                    && saved.finalization_error().is_none()
-                    && progress.complete
-                    && progress.advanced_at.is_none()
-                    && progress.runner_id.is_some()
-                    && progress.runner_id.as_deref() == saved.runner_id()
-                    && progress.turn_id.is_some()
-                    && progress.turn_id.as_deref() == saved.launched_turn.as_deref()
-                    && progress.turn_id.as_deref() == run["chatExecution"]["messageId"].as_str()
-            })
-        }) {
-        Some(antigravity_retry_input(db, &run, progress.started_at)?)
-    } else {
-        None
-    };
-    let antigravity_probe_failed = antigravity_retry.is_some();
-    // A chat that failed before its agent launched simply starts again.
-    let before_launch = run["chatExecution"].is_object()
-        && matches!(status, RunStatus::Failed | RunStatus::Cancelled)
-        && (checkpoint.as_ref().is_none_or(|c| !c.launched()) || antigravity_probe_failed);
-    let resumable = status.is_resumable()
-        && state.resume_available
-        && checkpoint.as_ref().is_some_and(|c| c.prepared().is_some());
+    let resume = resume_paths(&run, &state, checkpoint.as_ref());
+    let antigravity_retry = resume
+        .failed_probe_started_at
+        .map(|at| antigravity_retry_input(db, &run, at))
+        .transpose()?;
+    let before_launch = resume.before_launch;
+    let resumable = resume.saved_session;
     if !before_launch && !resumable {
         return Err(Error::conflict(
             "This run has no saved conversation available to resume.",

@@ -1,4 +1,6 @@
-> Statut : La mention des disques paired est obsolète : ce layout non déployé est supprimé. L’agrandissement natif reste applicable ; [ADR-0083](0083-local-conversation-disks-without-s3.md) retire la récupération des caches inactifs sous pression : une admission sans espace attend.
+> Statut : Le layout paired natif a été supprimé. L’agrandissement automatique
+> reste applicable. La récupération des environnements sous pression et les
+> réservations de capacité suivent [ADR-0083](0083-local-conversation-disks-without-s3.md).
 
 # Automatic bounded native disk growth
 
@@ -33,16 +35,15 @@ A fenced native mount records its logical usage beside its journal. Fresh health
 observations measure that stopped journal's current exclusive cache backing, bounded by the
 recorded usage and directory identity. Same-node admission reuses this credit;
 restored/rebuilt journals invalidate it. Missing observations remain conservative.
-Older clean caches can be reclaimed while their conversation queues for resumption.
-The node pool retains 5%, capped at 10 GiB, and the host filesystem retains
-its configured storage-policy reserve. Missing or older-than-30-second measurements
+Only the unused promises of active executions count towards admission on a
+negotiated native work volume. Missing or older-than-30-second measurements
 block further admission and growth. Negotiation is sticky so a missing report cannot
 silently discard existing promises. A lost grant reply returns the already recorded
 allowance rather than adding another increment. The grant is persisted on the
 attempt and run before the reply; an expired lease alone never frees the promise.
 
 New native conversations retain a 32 GiB default. On smaller pools their initial
-allowance leaves the pool reserve and 128 MiB journal preparation margin. This
+allowance leaves a 128 MiB journal preparation margin. This
 partially supersedes [shared node budgets](0012-shared-node-budgets.md): CPU and RAM
 remain pooled; negotiated native disk admission now protects unused allowances.
 It reduces overcommit in exchange for fewer admitted simultaneous conversations.
@@ -59,8 +60,7 @@ and save operations. Task agents may read or reduce the policy, but cannot incre
 their own installation's limit. Owner-authorized public management can change it.
 
 The heartbeat transaction reads the current policy before every new grant. Its
-last increment can be smaller than 8 GiB: 144 GiB grows to 150 GiB. Shared node and
-host reserves still apply to the actual increment. Reaching this task limit does
+last increment can be smaller than 8 GiB: 144 GiB grows to 150 GiB. The configured node budget and measured physical capacity still apply to the increment. Reaching this task limit does
 not request eviction of other conversations' caches. The configured maximum is
 included in the authenticated growth reply so the native controller stops further
 requests and gives the agent a specific cleanup notice. Owner changes update the
@@ -93,35 +93,80 @@ kernels advertising `UBLK_F_UPDATE_SIZE`. Firecracker paired disks retain their
 existing behavior. Old managers/controllers and unsupported kernels keep their
 existing allowance and hard stop. Already negotiated nodes with missing measurements
 wait for current observations rather than reverting to legacy admission.
+The original disk-growth report remains decodable by older managers. The
+controller's bounded native inventory travels in a heartbeat extension after
+the manager advertises that it can receive it.
 
-When admission or growth lacks disk headroom, the manager queues asynchronous
-reclamation of the oldest eligible inactive local cache. It reuses all existing
-publication, run-preparation, writer-release, grant and generation checks. Under
-pressure the one-hour idle age is waived, and a queued continuation's old cache
-can be reclaimed after its previous writer is positively released. Normal queued
-recovery does not authorize deleting dirty or unpublished work. The controller still requires a
-current acknowledged S3 generation and no dirty journal before eviction. One cache
-is reclaimed before remeasurement. Conversation history and unpublished work are
-never removed. If reclamation cannot establish safety or recover sufficient space,
-the new conversation remains queued; active workloads retain their recorded allowance.
+On a preferred eligible native node, an admission shortfall can trigger early
+expiration of the oldest inactive environment with measured reclaimable
+capacity. When admission needs a fresh seed, the manager can prepare it before
+choosing a backend or rebuilding an expired environment. It uses the measured seed
+to check the task quota and the temporary preparation peak before claiming a
+victim. The manager waits for the node's deletion receipt and a later capacity
+measurement before continuing. It rechecks the current seed and measured peak
+before claiming another victim or placing the waiting work. An outstanding
+retirement still prevents another expiry when its node disconnects.
+A routine disk retirement or an explicit purge already in progress also
+defers early expiry until the controller acknowledges deletion and reports
+fresh capacity. While the controller is deleting files, ordinary admission
+and growth can use the fresh pre-delete budget with current commitments and
+tighter observed limits applied. Independent cache, export, live staging and output log
+writes invalidate that budget because an unlink can mask the new allocation.
+Admission and growth can count reclaimed space after acknowledgment and a
+newer sample. A ready fallback can proceed after the reclaim wait expires,
+including when an already scheduled deletion stalls.
+The wait keeps its original deadline when a newer report is fenced or a
+physical receipt arrives before its confirming report.
+A permanent revocation clears the placement barrier, with no credit for
+unconfirmed disk erasure.
+[ADR-0083](0083-local-conversation-disks-without-s3.md) defines the expiration
+contract. Queued work takes no reservation. An active conversation's existing
+allowance is never reduced. Early expiry also preserves stopped turns that
+offer a retry or resume from their saved environment. Retained backing
+measurements age from the start of each individual scan, and the installation
+checks the age of their heartbeat before using them.
+The manager can request a reclamation measurement when its pending startup
+reservations are not yet visible to the controller. The quota and aggregate
+pool counters can change independently during a heartbeat. Without coherent
+attribution, admission keeps the full active allowance in its upper bound.
+Early expiry also requires a lower bound that assumes those allowances are
+already backed. It uses observed free blocks and excludes unmaterialized
+controller and manager preparation commitments. When the ext4 controller's
+distinct project-quota sample reconciles with aggregate usage, the manager
+charges matching live allowances against the rest of the pool, without
+charging their existing data twice.
+On reflink-enabled XFS, rewriting shared extents can allocate
+additional blocks without increasing the quota charge.
+Same-node resumes can reuse recently measured exclusive extents of the retained
+generation.
+Legacy journals stored on the controller filesystem are accounted separately
+until they have been copied into the work pool.
+Background template and spare preparation waits for active grants to finish on
+negotiated pools. A startup copy already covered by an active grant consumes
+that grant once. An attempt's temporary seed bytes and inodes are reserved
+alongside its workload allowance. The reservation remains through transfer
+until an authenticated acknowledgement and a later controller sample, or until
+the attempt is fenced. A full seed can use the preferred node when its
+optional archive path would exceed the preparation headroom. Opportunistic
+archive prefetch also waits for owned workloads. Work-copy inodes remain
+reserved until a controller sample observes
+that attempt after setup. Legacy journals can enter the existing conversion path
+with a full allowance. An unverified retained quota cannot justify expiry of
+another environment. Unrelated staging still reduces physical headroom.
+Early expiry requires a seed that can pass the transfer limit on a cache miss.
+Measured preparation reserves cache publication space when the frozen skills
+produce a cache key.
+When a full seed cannot fit, a measured archive-only transfer can try the
+preferred node. The controller checks the encoded bytes missing from its cache
+before downloading. This route cannot justify early expiry.
 
-Queued conversations with a free authorized slot take priority over further
-growth. Each heartbeat leaves enough unused capacity for the oldest eligible
-queued conversation, including its retained-backing credit; grants remain atomic
-with admission. The existing allowance of a running conversation is never reduced.
-Cancelled requests, migrations, deleted conversations, retry delays and workloads
-that already own an attempt do not reserve another admission allowance.
-
-Dirty terminal runs remain synchronization candidates after restart, even without
-an outstanding publication revision. Publication headers have a separate five-minute
-startup window through both ends of the node relay: opening a large stopped journal
-can exceed the ordinary 25–30 second control deadline. The streamed data keeps its
-existing idle deadlines and 32 MiB remote batches.
-
-Node inventory exposes fresh disk accounting through the existing UI and agent
-interfaces: local usage, unused grants, host free space and reserves, a conservative
-lower bound of reclaimable acknowledged backing, and last-reported unpublished
-journal bytes. Web and Android explain that these measurements overlap. Stale
+Node inventory exposes fresh local usage, unused grants, host free space and
+reserves, and last-reported unpublished journal bytes through the existing UI
+and agent interfaces. The scheduler uses a conservative lower bound of
+reclaimable acknowledged backing to decide whether it can retire environments.
+For negotiated native pools, reported free space accounts for
+in-flight preparation writes and the filesystem's 1 MiB preparation margin.
+Web and Android explain that these measurements overlap. Stale
 capacity observations omit the breakdown rather than presenting old headroom as current.
 
 Qualification extends the disposable native runtime fixture with live growth,

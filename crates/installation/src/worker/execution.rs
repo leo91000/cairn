@@ -406,11 +406,14 @@ async fn record_failure_for_revision(
                     }
                 }
                 saved.capacity_retry_at = Some(now() + CONTROLLER_CAPACITY_RETRY_MS);
+                // Capacity can fail before the first reservation. An
+                // isolated plan alone owns no runner to fence.
+                let before_first_attempt = capacity && saved.before_first_attempt(db, &run)?;
                 db.change_run(
                     &id,
                     crate::runs::RunChanges {
                         status: Some(RunStatus::Queued),
-                        recovery_pending: Some(true),
+                        recovery_pending: Some(!before_first_attempt),
                         finished_at: Some(None),
                         retry: restored_retry.map(Some),
                         ..Default::default()

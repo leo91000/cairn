@@ -148,6 +148,18 @@ impl Db<'_> {
         self.load_questions(chat)
     }
 
+    pub(crate) fn has_open_questions(&self, chat: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT 1 FROM chat_questions q
+             WHERE q.chat_id=?1 AND q.status IN ('pending','answering') AND NOT EXISTS(
+                 SELECT 1 FROM question_import_metadata m WHERE m.question_id=q.id AND m.expires<=?2
+             ) LIMIT 1",
+            )?
+            .exists(params![chat, crate::config::now()])?)
+    }
+
     /// Snooze activity survives answer or withdrawal of a question.
     pub(crate) fn latest_question_at(&self, chat: &str) -> Result<Option<i64>> {
         Ok(self

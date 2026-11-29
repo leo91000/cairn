@@ -1,16 +1,30 @@
 use super::*;
-use crate::nodes::workspace::{await_preparation, check_preparing};
+use crate::{
+    native::disk::Preparation,
+    nodes::workspace::{await_preparation, check_preparing},
+};
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
+
+const ARCHIVE_STAGING_OVERHEAD: u64 = 2 * 5120;
 
 async fn download(
     root: &Path,
     descriptor: &Archive,
     response: reqwest::Response,
     budget: u64,
+    reservation: Option<&Preparation>,
     stop: &CancellationToken,
 ) -> Result<std::fs::File> {
+    let _background_write = if crate::native::enabled() {
+        Some(
+            crate::native::disk::begin_independent_storage_write(&crate::native::state_dir())
+                .await?,
+        )
+    } else {
+        None
+    };
     let mut admission = None;
     download_admitted(
         root,
@@ -25,11 +39,16 @@ async fn download(
             // Capture accounting only after cleanup/pruning, against this download's
             // inode. Old cache removals cannot hide newly allocated payload bytes.
             if admission.is_none() {
-                admission = Some(crate::native::ingress::Admission::staging(
+                let budget = crate::native::ingress::Admission::staging(
                     root,
                     &crate::native::state_dir(),
                     target,
-                )?);
+                )?;
+                admission = Some(if let Some(reservation) = reservation {
+                    budget.with_reservation(reservation, true)?
+                } else {
+                    budget
+                });
             }
             admission.as_mut().unwrap().admit(bytes)
         },
@@ -54,15 +73,12 @@ async fn download_admitted(
     let budget = budget.saturating_add(freed);
     let reclaimed = reclaim(root, descriptor.bytes.saturating_sub(budget)).await?;
     if descriptor.bytes > budget.saturating_add(reclaimed) {
-        return Err(Error::new(
-            507,
-            "Project archive exceeds free node disk budget.",
-        ));
+        return Err(crate::native::ingress::capacity_refusal());
     }
     prune(root, descriptor.bytes).await?;
     let directory = root.join("project-archives");
     let temporary = tempfile::NamedTempFile::new_in(&directory)?;
-    admit(temporary.path(), 2 * 5120)?;
+    admit(temporary.path(), ARCHIVE_STAGING_OVERHEAD)?;
     let mut output = tokio::fs::File::from_std(temporary.reopen()?);
     let received = async {
         let mut stream = response.bytes_stream();
@@ -118,6 +134,18 @@ async fn budget() -> Result<u64> {
     }
 }
 
+fn archive_staging_bytes(archive: &Archive, cached: bool, active_allowances: bool) -> Result<u64> {
+    let download = if cached { 0 } else { archive.bytes };
+    let expansion = if active_allowances {
+        0
+    } else {
+        archive.logical_bytes
+    };
+    download
+        .checked_add(expansion)
+        .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))
+}
+
 /// Pins each immutable archive into this attempt's private staging directory.
 /// The controller extracts directly to the durable filesystem, without a
 /// second node-side expanded project tree.
@@ -126,6 +154,7 @@ pub(crate) async fn stage(
     root: &Path,
     descriptors: &[Archive],
     base_disk_mib: Option<u64>,
+    archive_only: bool,
     stop: &CancellationToken,
 ) -> Result<Option<String>> {
     check_preparing(stop)?;
@@ -194,6 +223,12 @@ pub(crate) async fn stage(
     clean_interrupted_downloads(&data).await?;
     let pins = root.join("project-archives");
     crate::skills::private_dir(&pins).await?;
+    let active_allowances =
+        crate::native::disk::active_allowances_only(&crate::native::state_dir());
+    // The ordinary placement already promised the peak archive path.
+    // Archive-only placement promises just its partial seed until the node
+    // knows which encoded objects are missing from the local cache.
+    let reserve_downloads = archive_only && active_allowances;
     let mut required = 0u64;
     for descriptor in descriptors {
         check_preparing(stop)?;
@@ -218,24 +253,40 @@ pub(crate) async fn stage(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
-            required = required
-                .checked_add(descriptor.bytes)
-                .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))?;
         }
+        let bytes = archive_staging_bytes(descriptor, verified, active_allowances)?;
+        let overhead = if reserve_downloads && !verified {
+            ARCHIVE_STAGING_OVERHEAD
+        } else {
+            0
+        };
         required = required
-            .checked_add(descriptor.logical_bytes)
+            .checked_add(bytes.saturating_add(overhead))
             .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))?;
     }
-    // Current inputs are pinned before reclamation. Reserve the final filesystem
-    // plus missing encoded objects; warm objects are already charged to the pool.
+    // Current inputs are pinned before reclamation. On negotiated pools the
+    // work allowance covers extraction. Controller staging needs room for
+    // missing encoded objects, while existing cached objects are already used.
     let available = await_preparation(stop, budget()).await?;
     let reclaimed = reclaim(&data, required.saturating_sub(available)).await?;
-    if required > available.saturating_add(reclaimed) {
-        return Err(Error::new(
-            507,
-            "Project archive preparation exceeds free node disk budget.",
-        ));
+    let available = available.saturating_add(reclaimed);
+    if required > available {
+        return Err(crate::native::ingress::capacity_refusal());
     }
+    let reservation = if reserve_downloads && required > 0 {
+        Some(
+            Preparation::reserve_on(
+                &crate::native::state_dir(),
+                &crate::config::id(),
+                required,
+                &data,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let mut published = 0u64;
     for descriptor in descriptors {
         check_preparing(stop)?;
         let target = pins.join(format!("{}.zip", descriptor.project_id));
@@ -254,14 +305,31 @@ pub(crate) async fn stage(
                 ),
             )
             .await?;
-            let available = await_preparation(stop, budget()).await?;
-            download(&data, descriptor, response, available, stop).await?;
+            let budget = if reservation.is_some() {
+                available.saturating_sub(published)
+            } else {
+                await_preparation(stop, budget()).await?
+            };
+            download(
+                &data,
+                descriptor,
+                response,
+                budget,
+                reservation.as_ref(),
+                stop,
+            )
+            .await?;
+            if let Some(reservation) = &reservation {
+                published = published.saturating_add(descriptor.bytes);
+                reservation.credit_completed(published)?;
+            }
             check_preparing(stop)?;
             tokio::fs::hard_link(descriptor.path(&data), target).await?;
         }
         crate::skills::private_dir(&root.join("workspace").join(&descriptor.project_id)).await?;
     }
     check_preparing(stop)?;
+    drop(reservation);
     drop(archive_guard);
     drop(storage_guard);
     if let Some(disk_mib) = base_disk_mib {
@@ -346,6 +414,9 @@ async fn prefetch_into(
         } else {
             None
         };
+        if crate::native::enabled() && !crate::native::disk::archive_prefetch_allowed(&state)? {
+            return Ok(());
+        }
         let Some(_guard) = lock().try_lock().ok() else {
             return Ok(());
         };
@@ -378,7 +449,15 @@ async fn prefetch_into(
                     .map_err(|_| Error::unavailable("Project archive preload interrupted."))
             })
             .await?;
-            download(&root, &descriptor, response, budget().await?, &transfer).await?;
+            download(
+                &root,
+                &descriptor,
+                response,
+                budget().await?,
+                None,
+                &transfer,
+            )
+            .await?;
             Ok::<_, Error>(())
         };
         tokio::pin!(fetch);
@@ -421,6 +500,25 @@ pub(crate) async fn foreground_waiter(state: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiated_archive_staging_only_charges_missing_encoded_bytes() {
+        let archive = Archive {
+            project_id: crate::config::id(),
+            revision: "a".repeat(40),
+            origin_hash: None,
+            key: "b".repeat(64),
+            hash: "c".repeat(64),
+            bytes: 512,
+            logical_bytes: 40 * 1024 * 1024,
+        };
+        assert_eq!(archive_staging_bytes(&archive, false, true).unwrap(), 512);
+        assert_eq!(archive_staging_bytes(&archive, true, true).unwrap(), 0);
+        assert_eq!(
+            archive_staging_bytes(&archive, false, false).unwrap(),
+            40 * 1024 * 1024 + 512,
+        );
+    }
 
     #[tokio::test]
     async fn failed_project_does_not_starve_later_background_downloads() {
@@ -766,6 +864,7 @@ mod tests {
                 &archive,
                 response,
                 CACHE_BYTES,
+                None,
                 &CancellationToken::new(),
             )
             .await;

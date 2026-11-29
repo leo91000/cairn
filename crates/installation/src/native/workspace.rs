@@ -103,23 +103,33 @@ pub(super) fn mount_path(path: &str) -> std::io::Result<PathBuf> {
     Ok(std::ffi::OsString::from_vec(bytes).into())
 }
 
-fn has_mount(root: &Path, mounts: &str) -> std::io::Result<bool> {
-    for line in mounts.lines() {
-        let path = line
-            .split_whitespace()
-            .nth(4)
-            .ok_or_else(|| std::io::Error::other("Invalid mount inventory"))?;
-        if mount_path(path)?.starts_with(root) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+fn parse_mount_points(mounts: &str) -> std::io::Result<Vec<PathBuf>> {
+    mounts
+        .lines()
+        .map(|line| {
+            let path = line
+                .split_whitespace()
+                .nth(4)
+                .ok_or_else(|| std::io::Error::other("Invalid mount inventory"))?;
+            mount_path(path)
+        })
+        .collect()
+}
+
+pub(super) fn mount_points() -> Result<Vec<PathBuf>> {
+    Ok(parse_mount_points(&std::fs::read_to_string(
+        "/proc/self/mountinfo",
+    )?)?)
+}
+
+pub(super) fn contains_mount(root: &Path, mounts: &[PathBuf]) -> bool {
+    mounts.iter().any(|mount| mount.starts_with(root))
 }
 
 /// An ordinary retained tree must contain no controller-visible submounts.
 /// Never recursively erase data supplied by an unrecognized bind or filesystem.
 pub(super) fn require_no_mounts(root: &Path) -> Result<()> {
-    if has_mount(root, &std::fs::read_to_string("/proc/self/mountinfo")?)? {
+    if contains_mount(root, &mount_points()?) {
         return Err(Error::conflict(
             "Native directory contains an unrecognized mount; ownership is retained without removing its contents.",
         ));
@@ -250,6 +260,7 @@ enum Measurement {
     Logical,
     Allocated,
     ExclusiveCredit,
+    Reclaimable,
 }
 
 pub(crate) fn measure(root: &Path, physical: bool) -> Result<u64> {
@@ -258,33 +269,134 @@ pub(crate) fn measure(root: &Path, physical: bool) -> Result<u64> {
     } else {
         Measurement::Logical
     };
-    measure_with_seen(root, basis, None)
+    measure_with_seen(root, basis, None, None, &|| Ok(()))
 }
 
 pub(crate) fn measure_unique(
     root: &Path,
     physical: bool,
     seen: &mut std::collections::HashSet<(u64, u64)>,
+    excluded_device: Option<u64>,
 ) -> Result<u64> {
     let basis = if physical {
         Measurement::Allocated
     } else {
         Measurement::Logical
     };
-    measure_with_seen(root, basis, Some(seen))
+    measure_with_seen(root, basis, Some(seen), excluded_device, &|| Ok(()))
 }
 
 /// Future-space credit uses pinned ancestry, unique inodes and allocated bytes
 /// capped by logical tmp usage. Unknown paths never create a reservation credit.
 pub(super) fn credit_bytes(root: &Path) -> Result<u64> {
     let mut seen = std::collections::HashSet::new();
-    measure_with_seen(root, Measurement::ExclusiveCredit, Some(&mut seen))
+    measure_with_seen(
+        root,
+        Measurement::ExclusiveCredit,
+        Some(&mut seen),
+        None,
+        &|| Ok(()),
+    )
+}
+
+/// Conservative physical bytes exclusively held by this workload on its pool.
+pub(super) fn reclaimable_bytes(root: &Path) -> Result<u64> {
+    reclaimable_bytes_checked(root, &|| Ok(()))
+}
+
+fn reclaimable_bytes_checked(root: &Path, check: &impl Fn() -> Result<()>) -> Result<u64> {
+    let mut seen = std::collections::HashSet::new();
+    measure_with_seen(root, Measurement::Reclaimable, Some(&mut seen), None, check)
+}
+
+/// Reclamation must be possible under the same mount fence used by erasure.
+pub(super) fn reclaimable_workload_bytes(
+    root: &Path,
+    check: impl Fn() -> Result<()>,
+) -> Result<u64> {
+    check()?;
+    require_no_mounts(root)?;
+    let bytes = reclaimable_bytes_checked(root, &check)?;
+    check()?;
+    require_no_mounts(root)?;
+    check()?;
+    Ok(bytes)
+}
+
+fn exclusive_extents(file: &std::fs::File, check: &impl Fn() -> Result<()>) -> Result<u64> {
+    use std::os::fd::AsRawFd;
+
+    const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
+    const EXTENTS: usize = 32;
+    const LAST: u32 = 0x01;
+    const UNWRITTEN: u32 = 0x800;
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    struct Extent {
+        logical: u64,
+        physical: u64,
+        len: u64,
+        reserved64: [u64; 2],
+        flags: u32,
+        reserved: [u32; 3],
+    }
+    #[repr(C)]
+    struct Map {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped: u32,
+        count: u32,
+        reserved: u32,
+        extents: [Extent; EXTENTS],
+    }
+
+    // Open the pinned regular inode, never the mutable path supplied by the agent.
+    let data = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    let mut start = 0;
+    let mut total = 0u64;
+    loop {
+        check()?;
+        let mut map = Map {
+            start,
+            length: u64::MAX - start,
+            flags: 0,
+            mapped: 0,
+            count: EXTENTS as u32,
+            reserved: 0,
+            extents: [Extent::default(); EXTENTS],
+        };
+        if unsafe { libc::ioctl(data.as_raw_fd(), FS_IOC_FIEMAP, &mut map) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let extents = map
+            .extents
+            .get(..map.mapped as usize)
+            .ok_or_else(|| Error::unavailable("Native filesystem returned invalid extent data."))?;
+        let Some(last) = extents.last() else {
+            break;
+        };
+        for extent in extents {
+            // Unknown, shared, inline and delayed extents do not attest freed space.
+            if extent.flags & !(LAST | UNWRITTEN) == 0 && extent.physical != 0 {
+                total = total.saturating_add(extent.len);
+            }
+        }
+        let end = last.logical.saturating_add(last.len);
+        if last.flags & LAST != 0 || end <= start || end == u64::MAX {
+            break;
+        }
+        start = end;
+    }
+    Ok(total)
 }
 
 fn measure_with_seen(
     root: &Path,
     basis: Measurement,
     mut seen: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    excluded_device: Option<u64>,
+    check: &impl Fn() -> Result<()>,
 ) -> Result<u64> {
     use std::{
         ffi::CString,
@@ -296,6 +408,7 @@ fn measure_with_seen(
             },
         },
     };
+    check()?;
     let directory = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -304,23 +417,31 @@ fn measure_with_seen(
         Ok(directory) => directory,
         Err(error)
             if (seen.is_some() || matches!(basis, Measurement::ExclusiveCredit))
+                && !matches!(basis, Measurement::Reclaimable)
                 && error.kind() == std::io::ErrorKind::NotFound =>
         {
             return Ok(0);
         }
         Err(error) => return Err(error.into()),
     };
+    let device = directory.metadata()?.dev();
     let entries = std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?;
     let mut stack = vec![(directory, entries)];
     let mut total = 0u64;
     while let Some((directory, entries)) = stack.last_mut() {
+        check()?;
         let Some(entry) = entries.next() else {
             stack.pop();
             continue;
         };
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !matches!(basis, Measurement::Reclaimable) =>
+            {
+                continue;
+            }
             Err(error) => return Err(Error::from(error)),
         };
         let name = CString::new(entry.file_name().as_bytes()).map_err(Error::internal)?;
@@ -335,24 +456,31 @@ fn measure_with_seen(
         };
         if fd < 0 {
             let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::NotFound {
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !matches!(basis, Measurement::Reclaimable)
+            {
                 continue;
             }
             return Err(error.into());
         }
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
         let metadata = file.metadata()?;
+        if matches!(basis, Measurement::Reclaimable) && metadata.dev() != device {
+            continue;
+        }
         if metadata.is_dir() {
-            if matches!(basis, Measurement::ExclusiveCredit)
-                && seen
-                    .as_mut()
-                    .is_some_and(|seen| !seen.insert((metadata.dev(), metadata.ino())))
+            if matches!(
+                basis,
+                Measurement::ExclusiveCredit | Measurement::Reclaimable
+            ) && seen
+                .as_mut()
+                .is_some_and(|seen| !seen.insert((metadata.dev(), metadata.ino())))
             {
                 continue;
             }
             let entries = std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
             stack.push((file, entries));
-        } else if metadata.is_file() {
+        } else if metadata.is_file() && Some(metadata.dev()) != excluded_device {
             if seen
                 .as_mut()
                 .is_some_and(|seen| !seen.insert((metadata.dev(), metadata.ino())))
@@ -366,7 +494,10 @@ fn measure_with_seen(
                 Measurement::ExclusiveCredit if metadata.nlink() == 1 => {
                     metadata.len().min(allocated)
                 }
-                Measurement::ExclusiveCredit => 0,
+                Measurement::Reclaimable if metadata.nlink() == 1 && allocated > 0 => {
+                    exclusive_extents(&file, check)?.min(allocated)
+                }
+                Measurement::ExclusiveCredit | Measurement::Reclaimable => 0,
             };
             total = total.saturating_add(size);
         }
@@ -390,13 +521,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reclaimable_space_excludes_hard_links_and_reflink_shared_extents() {
+        use std::os::fd::AsRawFd;
+
+        let data = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = data.path().join("retained");
+        let shared = data.path().join("shared");
+        std::fs::write(&path, vec![42u8; 32 * 1024]).unwrap();
+        let original = std::fs::File::open(&path).unwrap();
+        original.sync_all().unwrap();
+        let owned = reclaimable_bytes(data.path()).unwrap();
+        assert!(owned > 0);
+        std::fs::hard_link(&path, &shared).unwrap();
+        assert_eq!(reclaimable_bytes(data.path()).unwrap(), 0);
+        std::fs::remove_file(&shared).unwrap();
+
+        let clone = std::fs::File::create(&shared).unwrap();
+        if unsafe { libc::ioctl(clone.as_raw_fd(), libc::FICLONE, original.as_raw_fd()) } == 0 {
+            clone.sync_all().unwrap();
+            assert_eq!(reclaimable_bytes(data.path()).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn cancelled_reclamation_traversal_does_not_return_partial_credit() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..8 {
+            std::fs::create_dir(root.path().join(index.to_string())).unwrap();
+        }
+        let checks = std::cell::Cell::new(0);
+        let measured = reclaimable_workload_bytes(root.path(), || {
+            checks.set(checks.get() + 1);
+            if checks.get() >= 6 {
+                return Err(Error::timeout("Fixture cancelled the scan."));
+            }
+            Ok(())
+        });
+        assert_eq!(measured.unwrap_err().status, 408);
+        assert_eq!(checks.get(), 6);
+    }
+
+    #[test]
     fn cleanup_refuses_submounts_without_confusing_sibling_paths() {
         let line = |path: &str| format!("1 0 8:1 / {path} rw - ext4 /dev/test rw\n");
         let root = Path::new("/native/our work");
-        assert!(has_mount(root, &line("/native/our\\040work/data/foreign")).unwrap());
-        assert!(has_mount(root, &line("/native/our\\040work")).unwrap());
-        assert!(!has_mount(root, &line("/native/our\\040work-other/data")).unwrap());
-        assert!(!has_mount(root, &line("/native")).unwrap());
+        let has_mount = |path| contains_mount(root, &parse_mount_points(&line(path)).unwrap());
+        assert!(has_mount("/native/our\\040work/data/foreign"));
+        assert!(has_mount("/native/our\\040work"));
+        assert!(!has_mount("/native/our\\040work-other/data"));
+        assert!(!has_mount("/native"));
+        assert!(
+            reclaimable_workload_bytes(Path::new("/proc"), || Ok(()))
+                .unwrap_err()
+                .is_conflict()
+        );
     }
 
     #[test]

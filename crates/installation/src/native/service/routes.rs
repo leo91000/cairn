@@ -36,15 +36,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
     // taking that same lock here would deadlock the caller.
     if path == "/staging-budget" && method == "GET" {
         let started = std::time::Instant::now();
-        let sample = async {
-            let limit = controller.disk_limit().await?;
-            let used = disk::used(&controller.data, &controller.state).await?;
-            Ok::<_, Error>(disk::StagingSample {
-                available_bytes: disk::available(limit, used),
-                used_bytes: Some(used),
-            })
-        }
-        .await;
+        let sample = controller.staging_sample().await;
         let elapsed = started.elapsed();
         if elapsed >= Duration::from_secs(1) || sample.is_err() {
             tracing::info!(
@@ -67,11 +59,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
     let value = match (method.as_str(), parts.as_slice()) {
         ("POST", ["disk-growth"]) => {
             let value = input(request, 1_000_000).await?;
-            controller
-                .capacity
-                .lock()
-                .await
-                .apply(&value, controller.disk_limit().await?);
+            controller.apply_growth(&value).await?;
             json!({ "ready": true })
         }
         ("POST", ["native-bases", "lookup"]) => {
@@ -313,6 +301,8 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             } else {
                 "native_storage_prune"
             };
+            let _retirement = (*action == "delete")
+                .then(|| PendingDiskRetirement::begin(&controller.disk_retirements));
             let _disk = disk::observed_lock(&controller.state, operation, run).await?;
             let _staging = if *action == "delete" {
                 Some(disk::lock_staging(&controller.state, run).await?)
@@ -331,10 +321,12 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 && retirement.completed().await?
             {
                 erase_native_attempts(&controller, run, retirement.attempts(), true).await?;
-                return Ok(
-                    Json(json!({ "deleted": true, "retirementId": retirement.id() }))
-                        .into_response(),
-                );
+                return Ok(Json(json!({
+                    "deleted": true,
+                    "retirementId": retirement.id(),
+                    "poolStamp": crate::nodes::disk_capacity::PoolStamp::capture(),
+                }))
+                .into_response());
             }
             let root = workspace::directory(&controller.state, run)?;
             private_dir(&root).await?;
@@ -372,28 +364,30 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     "view.json",
                 ] {
                     let path = root.join(entry);
-                    if let Ok(meta) = tokio::fs::symlink_metadata(&path).await {
-                        if meta.is_dir() && !meta.file_type().is_symlink() {
-                            tokio::fs::remove_dir_all(path).await?;
-                        } else {
-                            tokio::fs::remove_file(path).await?;
-                        }
+                    match tokio::fs::symlink_metadata(&path).await {
+                        Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await?,
+                        Ok(_) => tokio::fs::remove_file(path).await?,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
                     }
                 }
             }
             if *action == "delete" {
                 controller.bootstrap.forget(run);
-                let stage = controller.data.join("runs").join(run);
-                if stage.exists()
-                    && !stage
-                        .join(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
-                        .exists()
+                let staging = controller.data.join("runs");
+                let stage = staging.join(run);
+                if tokio::fs::try_exists(&stage).await?
+                    && !tokio::fs::try_exists(
+                        stage.join(crate::conversation_deletion::retired::MANAGER_NAMESPACE),
+                    )
+                    .await?
                 {
                     tokio::fs::remove_dir_all(&stage).await?;
-                    tokio::fs::File::open(stage.parent().unwrap())
-                        .await?
-                        .sync_all()
-                        .await?;
+                }
+                // A previous delete may have removed the entry before its
+                // directory sync failed. A successful retry must sync it too.
+                if tokio::fs::try_exists(&staging).await? {
+                    tokio::fs::File::open(&staging).await?.sync_all().await?;
                 }
                 erase_native_attempts(
                     &controller,
@@ -413,12 +407,16 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             }
             if let Some(retirement) = &retirement {
                 retirement.commit(&root).await?;
+            } else if *action == "delete" {
+                // A permanent purge also returns a physical-capacity receipt.
+                tokio::fs::File::open(&root).await?.sync_all().await?;
             }
             json!({
                 "deleted": *action == "delete",
                 "pruned": *action == "prune",
                 "retiredGrants": retired_grants,
                 "retirementId": retirement.as_ref().map(crate::storage::retirement::Retirement::id),
+                "poolStamp": (*action == "delete").then(crate::nodes::disk_capacity::PoolStamp::capture).flatten(),
             })
         }
         ("POST", ["runs", id, "artifact"]) => {

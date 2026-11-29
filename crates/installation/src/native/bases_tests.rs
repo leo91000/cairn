@@ -473,7 +473,15 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
     )
     .await
     .unwrap();
-    let warmer = Arc::new(super::bases_warmer::Warmer::default());
+    super::disk::use_active_allowances(&bases.state)
+        .await
+        .unwrap();
+    let capacity = Arc::new(tokio::sync::Mutex::new(super::capacity::Capacity::default()));
+    capacity
+        .lock()
+        .await
+        .register("active", "run", 1024 * disk::MIB);
+    let warmer = Arc::new(super::bases_warmer::Warmer::new(capacity.clone()));
     let budget = Arc::new(tokio::sync::Mutex::new(
         json!({ "limits": { "diskMiB": 16384 } }),
     ));
@@ -487,6 +495,12 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
         )
         .await
         .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), entered.notified())
+            .await
+            .is_err()
+    );
+    capacity.lock().await.attempts.clear();
     tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();

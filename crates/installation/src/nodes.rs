@@ -40,7 +40,7 @@ use crate::{
 use axum::{
     Json,
     extract::{Request, State},
-    http::HeaderMap,
+    http::{HeaderMap, Method},
 };
 use cairn_contracts::{
     CreateNodeEnrollmentInput, ExecutionNode, NodeAgent, NodeBackend, NodeConfiguration,
@@ -58,6 +58,26 @@ const ENROLLMENT_TTL_MS: i64 = 600_000;
 
 pub(crate) const EXECUTION_RELAY_HEAD_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
+
+/// Includes the separate retirement-protocol probe and the native relay exchange.
+pub(crate) const NATIVE_DISK_DELETE_REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(90);
+
+/// Native disk deletion can hold storage through the pressure-reclamation window.
+pub(crate) const NATIVE_DISK_DELETE_RELAY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(65);
+
+/// The manager allows time for command delivery and the durable receipt frame.
+pub(crate) const NATIVE_DISK_DELETE_HEAD_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(75);
+
+pub(crate) fn is_disk_delete_request(method: &str, path: &str) -> bool {
+    method == "POST"
+        && path
+            .strip_prefix("/disks/")
+            .and_then(|path| path.strip_suffix("/delete"))
+            .is_some_and(|run| crate::validation::uuid(run).is_ok())
+}
 
 /// End-to-end ceiling for opening an on-demand project in a running execution.
 pub(crate) const PROJECT_OPEN_REQUEST_TIMEOUT: std::time::Duration =
@@ -1112,6 +1132,7 @@ pub(crate) async fn revoke_live(
                 }
             }
             db.save_node(&record)?;
+            crate::environment_expiration::abandon_revoked_reclaim(db, &node)?;
             // Agent revocation updates the authoritative grant relations in this transaction.
             record = db
                 .node(&node)?
@@ -1167,8 +1188,13 @@ fn release_placements(db: &Db<'_>, node: &str) -> Result<u64> {
 }
 
 pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<Value>> {
-    let input = Input::read(request).await?;
     let s = &app.service;
+    if request.method() == Method::POST && request.uri().path() == "/internal/nodes/heartbeat" {
+        let node = transport::authenticate(s, request.headers()).await?;
+        let input = Input::read_authenticated_node_heartbeat(request).await?;
+        return Ok(Json(heartbeat(s, &input, &node).await?));
+    }
+    let input = Input::read(request).await?;
     if input.method != "POST" {
         return Err(Error::method_not_allowed("Method not allowed."));
     }
@@ -1186,7 +1212,6 @@ pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<V
             s.node_transport.reply(&node, input.body).await?
         }
         "/internal/nodes/enroll" => enroll(s, input.body).await?,
-        "/internal/nodes/heartbeat" => heartbeat(s, &input).await?,
         "/internal/nodes/project-catalog" => {
             let node = transport::authenticate(s, &input.headers).await?;
             serde_json::to_value(crate::project_archives::catalog(s, &node).await?)?
@@ -1302,11 +1327,14 @@ struct HeartbeatReply {
     storage_policy: crate::storage::policy::Configuration,
     #[serde(skip_serializing_if = "Value::is_null")]
     disk_growth: Value,
+    native_capacity_report: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowance_release_epoch: Option<String>,
     heartbeat_interval_ms: i64,
     disconnect_timeout_ms: i64,
 }
 
-async fn heartbeat(s: &Service, input: &Input) -> Result<Value> {
+async fn heartbeat(s: &Service, input: &Input, node: &str) -> Result<Value> {
     let credential = bearer(&input.headers)
         .filter(|token| token.len() == 43)
         .ok_or_else(|| Error::unauthorized("Invalid node identity."))?;
@@ -1321,8 +1349,7 @@ async fn heartbeat(s: &Service, input: &Input) -> Result<Value> {
     } else {
         None
     };
-    let node = transport::authenticate(s, &input.headers).await?;
-    let native = native_policy::node_native(&s.node_boundary(&node).await?);
+    let native = native_policy::node_native(&s.node_boundary(node).await?);
     let authority = if matching_version && native {
         Some(native_policy::proof_for_heartbeat(s).await?)
     } else {
@@ -1411,17 +1438,42 @@ fn record_heartbeat(
     }
     node.execution_ready = execution_ready(&serde_json::to_value(&node)?, body, expected);
     let mut disk_boundary = serde_json::to_value(&node)?;
-    let disk_growth = disk_capacity::report(db, &mut disk_boundary, &body["diskGrowth"])?;
+    let report = disk_capacity::heartbeat_report(body);
+    if node.capabilities.backend == NodeBackend::Native {
+        disk_capacity::observe_initial_report_support(
+            db,
+            &node_id,
+            body["nativeCapacityReport"] == true,
+        )?;
+    }
+    let disk_growth = if disk_capacity::requires_extended_report(db, &disk_boundary, body, &report)?
+    {
+        disk_boundary["diskCapacity"] = Value::Null;
+        // An upgrade invalidates the controller's runtime-specific marker.
+        // Give it the negotiation response without granting from old capacity.
+        disk_capacity::request_extended_report(db, &node_id)?
+    } else {
+        disk_capacity::report(db, &mut disk_boundary, &report)?
+    };
     node.disk_growth_protocol = decode(disk_boundary["diskGrowthProtocol"].clone())?;
     node.disk_capacity = decode(disk_boundary["diskCapacity"].clone())?;
     db.save_node(&node)?;
     let leases = renew_leases(db, &node_id, expected.lease_ms, authority)?;
+    let allowance_release_epoch = if node.capabilities.backend == NodeBackend::Native
+        && body["nativeCapacityReport"] == true
+    {
+        disk_capacity::allowance_release_epoch(db, &node_id)?
+    } else {
+        None
+    };
     Ok(Ok(HeartbeatReply {
         storage_policy: db
             .node_storage_configuration(&node_id)?
             .ok_or_else(|| Error::not_found("Node missing."))?,
         native_mode: node.native_mode_request.clone().unwrap_or_default(),
         disk_growth,
+        native_capacity_report: node.capabilities.backend == NodeBackend::Native,
+        allowance_release_epoch,
         node_id,
         accepting: node.accepting,
         slots: u64::from(node.slots()),

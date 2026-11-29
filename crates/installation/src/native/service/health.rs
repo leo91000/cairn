@@ -1,14 +1,64 @@
 //! Expensive diagnostics never own the controller liveness path.
 use super::*;
-use std::time::Instant;
+use crate::nodes::disk_capacity::StagingCapacity;
+use std::{collections::HashMap, os::unix::fs::MetadataExt, time::Instant};
 
 const SAMPLE_PERIOD: Duration = Duration::from_secs(3);
 const MAX_SAMPLE_AGE: Duration = Duration::from_secs(15);
+
+const STAGING_PRESSURE: &str = "controller staging filesystem capacity";
+
+fn controller_staging_capacity(
+    state: &Path,
+    control: &Path,
+    pool: &Path,
+    applied: Option<&storage::policy::Configuration>,
+) -> Result<(StagingCapacity, HashMap<String, u64>)> {
+    let shares_pool = std::fs::metadata(control)?.dev() == std::fs::metadata(pool)?.dev();
+    let control_stats = crate::nodes::connector::filesystem(control)?;
+    let free_inodes = control_stats.f_favail;
+    let work_pool_free_inodes = if shares_pool {
+        free_inodes
+    } else {
+        crate::nodes::connector::filesystem(pool)?.f_favail
+    };
+    let (peers, attempts) = disk::control_preparations(state, control)?;
+    let (headroom_bytes, deficit, operating_reserve_bytes) = if let Some(applied) = applied {
+        disk::physical_headroom_for_policy(state, control, &applied.policy, peers)?
+    } else {
+        disk::physical_headroom_and_deficit(
+            state,
+            control,
+            &storage::policy::Policy::default(),
+            peers,
+        )?
+    };
+    let capacity = StagingCapacity {
+        storage_policy_generation: applied.map(|configuration| configuration.generation),
+        headroom_bytes,
+        headroom_deficit_bytes: Some(deficit),
+        operating_reserve_bytes: Some(operating_reserve_bytes),
+        allocation_unit: super::super::quota::observed_allocation_unit(control).unwrap_or(0),
+        free_inodes,
+        work_pool_free_inodes,
+        work_quota: super::super::quota::project_quota_geometry(pool)?,
+        shares_pool,
+    };
+    Ok((capacity, attempts))
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Telemetry(Arc<Mutex<Option<(Instant, Value)>>>);
 
 impl Controller {
+    pub(super) fn independent_storage_generation(&self) -> Option<String> {
+        // Logs grow on the controller filesystem and outside work quotas.
+        // Include this controller's log epoch alongside cross-process writers.
+        let log = self.log_lock.try_lock().ok()?;
+        let disk = disk::independent_storage_generation(&self.state)?;
+        Some(format!("{disk}/{log}"))
+    }
+
     pub(super) async fn health(&self) -> Value {
         let sample = self.telemetry.0.lock().await.clone();
         let (mut value, age) = match sample {
@@ -32,27 +82,94 @@ impl Controller {
     }
 
     async fn sample_health_once(&self) -> Result<Value> {
-        let state = self.state.clone();
-        let (capabilities, data_pool) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let capabilities = crate::nodes::connector::capabilities(&state)?;
-            systemd::tools(&crate::nodes::component_runtime())?;
-            // Filesystem, reflink support and quota enforcement of the pool;
-            // an unavailable pool is reported by the storage checks instead.
-            let data_pool = super::super::quota::describe(&state).ok();
-            Ok((capabilities, data_pool))
-        })
-        .await
-        .map_err(Error::internal)??;
-        let usage = self.usage().await?;
+        // The stamp must precede every input used to authorize a later expiry.
+        let started_at = crate::config::now();
+        let stamp = disk::active_allowances_only(&self.state)
+            .then(crate::nodes::disk_capacity::PoolStamp::capture)
+            .flatten();
+        let independent_generation = stamp
+            .as_ref()
+            .and_then(|_| self.independent_storage_generation());
+        // This phase is sampled before work-pool inode counts. A startup
+        // can only spend its reserved work inodes before marking started.
+        let prepared_work_attempts = if stamp.is_some() {
+            self.active
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, attempt)| attempt.started)
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        // The staging limits must name the precise applied policy used by
+        // this observation, even if the cached health outlives a policy edit.
+        let applied = self.storage_policy.current().await;
+        let (state, control) = (self.state.clone(), self.data.clone());
+        let (capabilities, data_pool, staging) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let capabilities = crate::nodes::connector::capabilities(&state)?;
+                systemd::tools(&crate::nodes::component_runtime())?;
+                // Filesystem, reflink support and quota enforcement of the pool;
+                // an unavailable pool is reported by the storage checks instead.
+                let data_pool = super::super::quota::describe(&state).ok();
+                let staging = disk::active_allowances_only(&state)
+                    .then(|| {
+                        controller_staging_capacity(
+                            &state,
+                            &control,
+                            &workspace::data_root(&state),
+                            applied.as_ref(),
+                        )
+                    })
+                    .transpose()?;
+                Ok((capabilities, data_pool, staging))
+            })
+            .await
+            .map_err(Error::internal)??;
         let budget = self.budget.lock().await.clone();
         let capacity = self.capacity.lock().await.clone();
-        let disk_growth = {
-            serde_json::to_value(
-                capacity
-                    .report(&self.state, usage["diskBytes"].as_u64().unwrap_or(0))
-                    .await?,
-            )?
-        };
+        let budget_bytes = budget["limits"]["diskMiB"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_mul(disk::MIB);
+        let (data, state) = (self.data.clone(), self.state.clone());
+        let mut observation = capacity
+            .report(&self.state, budget_bytes, move || {
+                disk::actual_usage_parts(&data, &state)
+            })
+            .await?;
+        observation.captured_at = started_at;
+        observation.stamp = stamp;
+        observation.prepared_work_attempts = prepared_work_attempts;
+        let (staging, staging_attempts) = staging.unzip();
+        if observation.stamp.is_some() {
+            observation.staging = staging;
+            observation.control_staging_attempts = staging_attempts.unwrap_or_default();
+            observation.independent_storage_generation = independent_generation
+                .filter(|before| self.independent_storage_generation().as_ref() == Some(before));
+        }
+        if observation.stamp.is_none() {
+            observation.reclaimable.clear();
+            observation.observed_free_bytes = None;
+            observation.retained_quota.clear();
+            observation.measuring_reclaimable = false;
+            observation.can_measure_reclaimable = false;
+            observation.reflink_pool = false;
+            observation.exclusive_pool_usage = None;
+            observation.retained_inventory_busy = false;
+            observation.preparation_bytes.clear();
+            observation.staging_attempts.clear();
+            observation.pool_staging_bytes = 0;
+            observation.other_preparation_bytes = 0;
+        }
+        let (disk_growth, native_disk_capacity) =
+            crate::nodes::disk_capacity::split_report(observation)?;
+        let used = disk_growth["usedBytes"].as_u64().unwrap_or(0);
+        let usage = json!({
+            "memoryMiB": 0, "diskMiB": used.div_ceil(disk::MIB), "diskBytes": used,
+        });
         Ok(json!({
             "capabilities": capabilities,
             "activeRuns": self.active.lock().await.len(),
@@ -62,8 +179,12 @@ impl Controller {
             "exclusiveReservations": true,
             "budget": budget,
             "usage": usage,
-            "pressure": null,
+            "pressure": staging.is_some_and(|capacity| {
+                !capacity.shares_pool
+                    && (capacity.headroom_bytes <= disk::METADATA_RESERVE || capacity.free_inodes == 0)
+            }).then_some(STAGING_PRESSURE),
             "diskGrowth": disk_growth,
+            "nativeDiskCapacity": native_disk_capacity,
             "storagePolicy": self.storage_policy.current().await,
             "dataPool": data_pool
         }))
@@ -92,6 +213,54 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_pool_reclamation_cannot_restore_headroom_to_a_separate_controller_disk() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let control = root.path();
+        let other = Path::new("/dev/shm");
+        let (total, _) = storage::policy::physical_space(control).unwrap();
+        let policy = storage::policy::Policy {
+            reserve_mi_b: total / disk::MIB + 1,
+            ..Default::default()
+        };
+        std::fs::write(
+            control.join("storage-policy.json"),
+            serde_json::to_vec(&policy).unwrap(),
+        )
+        .unwrap();
+
+        assert_ne!(
+            std::fs::metadata(control).unwrap().dev(),
+            std::fs::metadata(other).unwrap().dev()
+        );
+        let (separate, _) = controller_staging_capacity(control, control, other, None).unwrap();
+        let (shared, _) = controller_staging_capacity(control, control, control, None).unwrap();
+        assert_eq!(separate.headroom_bytes, 0);
+        assert!(separate.free_inodes > 0);
+        assert!(!separate.shares_pool);
+        assert!(separate.work_pool_free_inodes > 0);
+        assert!(shared.shares_pool);
+        assert_eq!(shared.headroom_bytes, 0);
+        assert!(shared.headroom_deficit_bytes.is_some_and(|bytes| bytes > 0));
+        assert_eq!(shared.work_pool_free_inodes, shared.free_inodes);
+
+        let applied = storage::policy::Configuration {
+            generation: 3,
+            policy: storage::policy::Policy {
+                reserve_mi_b: 64,
+                reserve_percent: 1,
+                ..Default::default()
+            },
+        };
+        let (fresh, _) =
+            controller_staging_capacity(control, control, other, Some(&applied)).unwrap();
+        assert_eq!(fresh.storage_policy_generation, Some(3));
+        assert_eq!(
+            fresh.operating_reserve_bytes,
+            Some(applied.policy.reserve(total))
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn stalled_physical_worker_does_not_delay_health_or_cancellation() {
@@ -171,7 +340,7 @@ mod tests {
             let state = controller.state.clone();
             let sampling = tokio::spawn(async move {
                 crate::native::capacity::Capacity::default()
-                    .report(&state, 0)
+                    .report(&state, u64::MAX, || Ok(0.into()))
                     .await
             });
             tokio::time::timeout(Duration::from_secs(5), observed_open)

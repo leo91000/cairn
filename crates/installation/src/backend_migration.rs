@@ -477,6 +477,7 @@ impl Service {
             cause: EnvironmentExpirationCause::NodeChange,
             destination: Some(node_id.clone()),
             continue_turn: matches!(&source, Origin::Run(id) if *id == run_id),
+            preserve_pins: false,
         };
         self.expire_environment(&run_id, expiration, move |db| {
             let (chat, proposed, node, tags) = prepare(db, false)?;

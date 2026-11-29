@@ -380,6 +380,7 @@ async fn requested(
         cause: EnvironmentExpirationCause::NodeChange,
         destination: Some(node.clone()),
         continue_turn,
+        preserve_pins: false,
     };
     let (owner, chosen) = (run_id.clone(), node.clone());
     let check = authorize.clone();
@@ -498,7 +499,15 @@ pub(crate) async fn node_ready_for_attempt(
             "Execution attempt changed during recovery.",
         ));
     }
-    if !run["cancelRequestedAt"].is_null() {
+    if !run["cancelRequestedAt"].is_null()
+        || super::placement::rejected_native_preparation_state(
+            s,
+            run_id,
+            current_checkpoint.as_ref(),
+        )
+        .await?
+        .is_some()
+    {
         return Ok(true);
     }
     let checkpoint = super::checkpoint(s, run_id).await?;

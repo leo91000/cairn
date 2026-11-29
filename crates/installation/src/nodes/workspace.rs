@@ -26,9 +26,337 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
 const MAX_RESULT_BYTES: usize = 1_000_000;
 const MAX_AUTH_REQUEST_BYTES: usize = 32768;
+const MAX_CAPACITY_REPLY_BYTES: usize = 4096;
 const SEED_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const SEED_ALLOCATION: &str = "x-cairn-seed-allocation";
 const SEED_OUTGREW_RESERVATION: &str = "Native seed outgrew its staging reservation.";
+
+fn charge_seed_allocation(remaining: &mut u64, allocation: u64, reserved: bool) -> Result<()> {
+    *remaining = remaining.checked_sub(allocation).ok_or_else(|| {
+        if reserved {
+            Error::new(507, SEED_OUTGREW_RESERVATION)
+        } else {
+            crate::native::ingress::capacity_refusal()
+        }
+    })?;
+    Ok(())
+}
+
+const ARCHIVES_REQUIRED: &str =
+    "Project archives are unavailable and the full native seed exceeds the transfer limit.";
+
+fn unavailable_required_archives(plan: &Value) -> Error {
+    if plan["archiveOnly"] == true {
+        crate::native::ingress::capacity_refusal()
+    } else {
+        Error::too_large(ARCHIVES_REQUIRED)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct WorkSeed {
+    pub payload_bytes: u64,
+    pub inodes: u64,
+}
+
+impl WorkSeed {
+    fn add_entry(&mut self, length: u64) {
+        self.payload_bytes = self.payload_bytes.saturating_add(length);
+        self.inodes += 1;
+    }
+
+    fn fits_transfer(self) -> bool {
+        self.payload_bytes <= SEED_BUDGET_BYTES
+            && self.inodes.saturating_sub(1) <= super::files::MAX_ENTRIES
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SeedTransfer {
+    staging_bytes: u64,
+    staging_inodes: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct InitialPreparationBound {
+    pub staging_bytes: u64,
+    pub staging_inodes: u64,
+    /// Payload that must materialize in staging, including cached skills.
+    pub required_staging_bytes: u64,
+    required_staging_full_blocks: u64,
+    /// The partial seed can fit but the full transfer exceeds its protocol limit.
+    pub requires_archives: bool,
+    cache_miss_fits: bool,
+    full_seed: Option<SeedTransfer>,
+    archive_seed: Option<SeedTransfer>,
+    home: WorkSeed,
+    project: WorkSeed,
+}
+
+impl InitialPreparationBound {
+    pub(super) fn can_justify_expiration(&self) -> bool {
+        !self.requires_archives && self.cache_miss_fits
+    }
+
+    /// A single complete transfer avoids an optional archive and its fallback peak.
+    pub(super) fn direct(self) -> Option<Self> {
+        self.full_seed.map(|full| Self {
+            staging_bytes: full.staging_bytes,
+            staging_inodes: full.staging_inodes,
+            full_seed: None,
+            archive_seed: None,
+            ..self
+        })
+    }
+
+    pub(super) fn mandatory_staging_bytes(self, shared: bool, allocation_unit: u64) -> u64 {
+        let block = super::files::DEFAULT_ENTRY_BLOCK;
+        if shared && allocation_unit >= block && allocation_unit.is_multiple_of(block) {
+            self.required_staging_bytes
+                .max(self.required_staging_full_blocks)
+        } else {
+            self.required_staging_bytes
+        }
+    }
+
+    /// The controller verifies and charges missing archive objects before
+    /// downloading. This smaller seed is never evidence for early expiration.
+    pub(super) fn archive_only(self) -> Option<Self> {
+        self.archive_seed.map(|partial| Self {
+            staging_bytes: partial.staging_bytes,
+            staging_inodes: partial.staging_inodes,
+            requires_archives: true,
+            full_seed: None,
+            archive_seed: None,
+            ..self
+        })
+    }
+
+    pub(super) fn workload(&self, initialized: bool) -> WorkSeed {
+        if initialized {
+            return self.home;
+        }
+        WorkSeed {
+            payload_bytes: self
+                .home
+                .payload_bytes
+                .saturating_add(self.project.payload_bytes),
+            inodes: self.home.inodes.saturating_add(self.project.inodes),
+        }
+    }
+}
+
+/// Admission can precede the frozen seed offer. Use the transfer bounds when
+/// deciding whether to discard a workspace to make room for this preparation.
+pub(super) fn initial_preparation_bound(run: &Value) -> InitialPreparationBound {
+    let archives = crate::service::run_projects(run)
+        .into_iter()
+        .filter(|project| project["sourceMode"] != "local")
+        .count() as u64;
+    let mut bound = preparation_bound(
+        SEED_BUDGET_BYTES,
+        super::files::MAX_ENTRIES,
+        archives,
+        false,
+        true,
+    );
+    bound.home.inodes += archives * (crate::project_archives::MAX_ARCHIVE_ENTRIES as u64 + 1);
+    bound
+}
+
+fn preparation_bound(
+    payload: u64,
+    seed_entries: u64,
+    archives: u64,
+    requires_archives: bool,
+    cache_write_possible: bool,
+) -> InitialPreparationBound {
+    let (cache_bytes, cache_entries) = if cache_write_possible {
+        (
+            skill_cache::CACHE_WRITE_MARGIN,
+            skill_cache::MAX_ENTRIES as u64,
+        )
+    } else {
+        (0, 0)
+    };
+    let seed = payload
+        + (seed_entries + 3) * super::files::ENTRY_ALLOCATION
+        + cache_bytes
+        + 2 * crate::native::disk::MIB;
+    let entries = seed_entries + cache_entries + 8;
+    // A full replacement can coexist with a partial seed and its archive cache.
+    let transfers = if archives > 0 && !requires_archives {
+        2
+    } else {
+        1
+    };
+    let archive_bytes = if archives > 0 {
+        crate::project_archives::CACHE_BYTES + crate::native::disk::MIB
+    } else {
+        0
+    };
+    InitialPreparationBound {
+        staging_bytes: transfers * seed + archive_bytes,
+        staging_inodes: transfers * entries + 2 * archives,
+        required_staging_bytes: 0,
+        required_staging_full_blocks: 0,
+        requires_archives,
+        cache_miss_fits: WorkSeed {
+            payload_bytes: payload,
+            inodes: seed_entries,
+        }
+        .fits_transfer(),
+        full_seed: None,
+        archive_seed: None,
+        home: WorkSeed {
+            payload_bytes: payload,
+            inodes: entries,
+        },
+        project: WorkSeed::default(),
+    }
+}
+
+pub(super) fn prepared_seed_bound(
+    root: &Path,
+    project: &Path,
+    archives: u64,
+) -> Result<InitialPreparationBound> {
+    let project_path = project
+        .strip_prefix(root)
+        .ok()
+        .filter(|path| path.components().count() == 1)
+        .ok_or_else(|| Error::bad("Prepared project is outside the run's seed."))?;
+    let mut home = WorkSeed::default();
+    let mut project = WorkSeed::default();
+    let mut partial = WorkSeed::default();
+    let mut full_without_cached_skills = WorkSeed::default();
+    let mut partial_without_cached_skills = WorkSeed::default();
+    let mut unavoidable_blocks = 0u64;
+    let scan_limit = super::files::MAX_ENTRIES
+        .saturating_add(
+            archives.saturating_mul(crate::project_archives::MAX_ARCHIVE_ENTRIES as u64),
+        )
+        .saturating_add(skill_cache::MAX_ENTRIES as u64);
+    let (bytes, entries) = super::files::staging_inventory_with(
+        root,
+        |path| initial_seed_path(path, Some(project_path), false),
+        scan_limit,
+        |path, length| {
+            let part_of_project = path.starts_with(project_path);
+            let block = super::files::DEFAULT_ENTRY_BLOCK;
+            // Regular files at least as large as a block cannot be inline in
+            // the supported quota filesystems. The seed writes their full
+            // contents, including holes from a sparse source.
+            if length >= block && (archives == 0 || !part_of_project) {
+                unavoidable_blocks =
+                    unavoidable_blocks.saturating_add(length.div_ceil(block).saturating_mul(block));
+            }
+            if !part_of_project {
+                partial.add_entry(length);
+            }
+            if !path.starts_with("home/.agents/skills") {
+                full_without_cached_skills.add_entry(length);
+                if !part_of_project {
+                    partial_without_cached_skills.add_entry(length);
+                }
+            }
+            if let Ok(relative) = path.strip_prefix("home") {
+                if crate::native::home::persists_target(relative) {
+                    home.inodes += 1;
+                }
+            } else if part_of_project {
+                project.add_entry(length);
+            }
+        },
+    )?;
+    let payload = bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION));
+    let full = WorkSeed {
+        payload_bytes: payload,
+        inodes: entries,
+    };
+    let mut bound = measured_preparation_bound(
+        full,
+        full_without_cached_skills,
+        partial,
+        partial_without_cached_skills,
+        archives,
+        skill_cache::key(&root.join("home")).is_some(),
+    )?;
+    // Project contents and empty home mount targets consume work quota.
+    // Generated mount directories can be absent from the transferred tree.
+    home.inodes += 8;
+    bound.home = home;
+    bound.project = project;
+    bound.required_staging_full_blocks = unavoidable_blocks;
+    Ok(bound)
+}
+
+fn measured_preparation_bound(
+    full: WorkSeed,
+    full_without_cached_skills: WorkSeed,
+    partial: WorkSeed,
+    partial_without_cached_skills: WorkSeed,
+    archives: u64,
+    cache_write_possible: bool,
+) -> Result<InitialPreparationBound> {
+    let full_cold_fits = full.fits_transfer();
+    // A cache-dependent full stream cannot be the automatic direct fallback.
+    // Prefer a complete cold-cache path through archives when available.
+    let requires_archives = !full_without_cached_skills.fits_transfer()
+        || archives > 0 && !full_cold_fits && partial.fits_transfer();
+    let mut bound = if requires_archives {
+        if archives == 0 || !partial_without_cached_skills.fits_transfer() {
+            return Err(Error::too_large(
+                "The native seed exceeds the transfer limit.",
+            ));
+        }
+        preparation_bound(
+            partial.payload_bytes,
+            partial.inodes,
+            archives,
+            true,
+            cache_write_possible,
+        )
+    } else {
+        preparation_bound(
+            full.payload_bytes,
+            full.inodes,
+            archives,
+            false,
+            cache_write_possible,
+        )
+    };
+    if archives > 0 && full_cold_fits {
+        let direct = preparation_bound(
+            full.payload_bytes,
+            full.inodes,
+            0,
+            false,
+            cache_write_possible,
+        );
+        bound.full_seed = Some(SeedTransfer {
+            staging_bytes: direct.staging_bytes,
+            staging_inodes: direct.staging_inodes,
+        });
+    }
+    if archives > 0 && partial.fits_transfer() {
+        let partial = preparation_bound(
+            partial.payload_bytes,
+            partial.inodes,
+            0,
+            false,
+            cache_write_possible,
+        );
+        bound.archive_seed = Some(SeedTransfer {
+            staging_bytes: partial.staging_bytes,
+            staging_inodes: partial.staging_inodes.saturating_add(2 * archives),
+        });
+    }
+    // Cached skills can be absent from the wire, but the receiver
+    // materializes them into both full and archive-backed seeds.
+    bound.required_staging_bytes = if archives == 0 { full } else { partial }.payload_bytes;
+    Ok(bound)
+}
 
 /// The provider's configuration directory inside the conversation home, where its
 /// credential broker listens. Each coding agent's adapter names it, as for microVMs.
@@ -41,7 +369,13 @@ pub(crate) fn provider_home(plan: &Value) -> &'static str {
         .state_directory()
 }
 
-async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<(Value, Value)> {
+struct AuthorizedWorkspace {
+    run: Value,
+    plan: Value,
+    held: bool,
+}
+
+async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedWorkspace> {
     crate::validation::uuid(attempt)?;
     let bytes = tokio::fs::read(
         s.config
@@ -79,7 +413,11 @@ async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<(Value, Val
     {
         return Err(Error::forbidden("Remote execution scope expired."));
     }
-    Ok((run, plan))
+    let held = checkpoint["heldEnvironment"]["attempt"] == attempt
+        && checkpoint["heldEnvironment"]["expiresAt"]
+            .as_i64()
+            .is_some_and(|expires| expires > crate::config::now());
+    Ok(AuthorizedWorkspace { run, plan, held })
 }
 
 pub async fn handle(State(app): State<App>, request: Request) -> Result<Response> {
@@ -107,7 +445,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         )
         .await;
     }
-    let (run, plan) = authorize(s, &node, attempt).await?;
+    let AuthorizedWorkspace { run, plan, held } = authorize(s, &node, attempt).await?;
     let root = s.config.data_dir.join("runs").join(text(&run, "id"));
     match *operation {
         "lease" => {
@@ -115,13 +453,24 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
             Ok(Json(json!({ "remainingMs": lease_ms })).into_response())
         }
         "plan" => {
+            let credential_files = crate::execution::credential_files(&root).await;
+            if input.body["credentialsOnly"] == true {
+                return Ok(Json(json!({ "credentialFiles": credential_files })).into_response());
+            }
             let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
-                "credentialFiles": crate::execution::credential_files(&root).await });
-            if plan["backend"] == "native"
-                && let Some(archives) =
-                    crate::project_archives::run_archives(s, &run, &root, &plan).await?
-            {
-                descriptor["projectArchives"] = serde_json::to_value(archives)?;
+                "credentialFiles": credential_files });
+            // Legacy connectors also request the plan during continuation.
+            // A retained same-attempt environment already has its files.
+            if !held && plan["backend"] == "native" && plan["fullNativeSeed"] != true {
+                match crate::project_archives::run_archives(s, &run, &root, &plan).await? {
+                    Some(archives) => {
+                        descriptor["projectArchives"] = serde_json::to_value(archives)?;
+                    }
+                    None if plan["requiresProjectArchives"] == true => {
+                        return Err(unavailable_required_archives(&plan));
+                    }
+                    None => {}
+                }
             }
             Ok(Json(descriptor).into_response())
         }
@@ -154,10 +503,17 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
             );
             timing.next("archive_selection");
             let archives = plan["backend"] == "native"
+                && plan["fullNativeSeed"] != true
                 && input.body["projectArchives"] == true
                 && crate::project_archives::run_archives(s, &run, &root, &plan)
                     .await?
                     .is_some();
+            if input.body["kind"] == "initial"
+                && plan["requiresProjectArchives"] == true
+                && (!archives || input.body["workspace"] != false)
+            {
+                return Err(unavailable_required_archives(&plan));
+            }
             timing.next("offer");
             let response = seed_source(&run, &plan, &root, &input.body, archives).await?;
             timing.finish();
@@ -207,20 +563,55 @@ async fn renew_lease(s: &Service, attempt: &str) -> Result<u64> {
     Ok(lease_ms)
 }
 
-/// Compute the manager's pre-response skill digest and staging estimate.
-/// The disposable native qualification measures this same work separately.
-#[doc(hidden)]
-pub fn native_seed_offer(
+fn initial_seed_path(path: &Path, current_project: Option<&Path>, skip_project: bool) -> bool {
+    if path == Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE) {
+        return false;
+    }
+    let Some(current) = current_project else {
+        return true;
+    };
+    if path == current {
+        return !skip_project;
+    }
+    // The manager can retain earlier generations while switching a
+    // provisional attempt's backend. Only the plan's workspace travels.
+    path.components().count() != 1
+        || !path
+            .to_str()
+            .is_some_and(crate::execution::is_workspace_generation)
+}
+
+#[derive(Default)]
+struct NativeSeedOffer {
+    key: Option<String>,
+    allocation: Option<u64>,
+    payload: Option<WorkSeed>,
+    cached_skills: WorkSeed,
+}
+
+fn native_seed_details(
     source: &Path,
-    skipped_project: Option<&Path>,
-) -> (Option<String>, Option<u64>) {
+    current_project: Option<&Path>,
+    skip_project: bool,
+) -> NativeSeedOffer {
     let key = skill_cache::key(&source.join("home"));
-    let allocation = super::files::staging_size(source, |path| {
-        skipped_project != Some(path)
-            && path != Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
-    })
-    .ok()
-    .map(|bytes| {
+    let mut cached_skills = WorkSeed::default();
+    let inventory = super::files::staging_inventory_with(
+        source,
+        |path| initial_seed_path(path, current_project, skip_project),
+        super::files::MAX_ENTRIES + skill_cache::MAX_ENTRIES as u64,
+        |path, length| {
+            if path.starts_with("home/.agents/skills") {
+                cached_skills.add_entry(length);
+            }
+        },
+    )
+    .ok();
+    let payload = inventory.map(|(bytes, entries)| WorkSeed {
+        payload_bytes: bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION)),
+        inodes: entries,
+    });
+    let allocation = inventory.map(|(bytes, _)| {
         let margin = if key.is_some() {
             skill_cache::CACHE_WRITE_MARGIN
         } else {
@@ -230,7 +621,24 @@ pub fn native_seed_offer(
             .saturating_add(margin)
             .saturating_add(crate::native::disk::MIB)
     });
-    (key, allocation)
+    NativeSeedOffer {
+        key,
+        allocation,
+        payload,
+        cached_skills,
+    }
+}
+
+/// Compute the manager's pre-response skill digest and staging estimate.
+/// The disposable native qualification measures this same work separately.
+#[doc(hidden)]
+pub fn native_seed_offer(
+    source: &Path,
+    skipped_project: Option<&Path>,
+) -> (Option<String>, Option<u64>) {
+    let current = skipped_project.unwrap_or_else(|| Path::new("workspace"));
+    let offer = native_seed_details(source, Some(current), skipped_project.is_some());
+    (offer.key, offer.allocation)
 }
 
 /// Streams the selected staging directory of the run to the node.
@@ -263,32 +671,39 @@ async fn seed_source(
     }
     // A node may omit projects only when its disk or verified archives supply them.
     let resumed_vm = plan["backend"] == "firecracker" && plan["resumeWorkspace"] == true;
-    let skip_projects = text(selection, "kind") == "initial"
-        && selection["workspace"] == false
-        && (resumed_vm || archives);
-    let project_root = if skip_projects {
-        plan["projectRoot"]
-            .as_str()
-            .and_then(|path| Path::new(path).strip_prefix(root).ok())
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-    } else {
-        None
-    };
+    let initial = text(selection, "kind") == "initial";
+    let skip_projects = initial && selection["workspace"] == false && (resumed_vm || archives);
+    let project_root = plan["projectRoot"]
+        .as_str()
+        .and_then(|path| Path::new(path).strip_prefix(root).ok())
+        .filter(|path| {
+            path.components().count() == 1
+                && path
+                    .to_str()
+                    .is_some_and(crate::execution::is_workspace_generation)
+        })
+        .map(Path::to_path_buf);
     let (mut writer, reader) = tokio::io::duplex(131072);
     let attempt = text(plan, "id").to_owned();
-    let initial = text(selection, "kind") == "initial";
     let runtime = text(selection, "kind") == "runtime";
-    let (skill_key, allocation) =
+    let offer =
         if initial && plan["backend"] == "native" && selection[skill_cache::NEGOTIATE].is_array() {
             let root = source.clone();
-            let skipped = project_root.clone();
-            tokio::task::spawn_blocking(move || native_seed_offer(&root, skipped.as_deref()))
-                .await
-                .map_err(Error::internal)?
+            let current = project_root.clone();
+            tokio::task::spawn_blocking(move || {
+                native_seed_details(&root, current.as_deref(), skip_projects)
+            })
+            .await
+            .map_err(Error::internal)?
         } else {
-            (None, None)
+            NativeSeedOffer::default()
         };
+    let NativeSeedOffer {
+        key: skill_key,
+        allocation,
+        payload,
+        cached_skills,
+    } = offer;
     let skill_hit = skill_key.as_ref().is_some_and(|key| {
         selection[skill_cache::NEGOTIATE]
             .as_array()
@@ -296,14 +711,28 @@ async fn seed_source(
             .flatten()
             .any(|offered| offered.as_str() == Some(key))
     });
+    if payload.is_some_and(|payload| {
+        let saved = if skill_hit {
+            cached_skills
+        } else {
+            WorkSeed::default()
+        };
+        let wire = WorkSeed {
+            payload_bytes: payload.payload_bytes.saturating_sub(saved.payload_bytes),
+            inodes: payload.inodes.saturating_sub(saved.inodes),
+        };
+        !wire.fits_transfer()
+    }) {
+        return Err(Error::too_large(
+            "The native seed exceeds the transfer limit.",
+        ));
+    }
     tokio::spawn(async move {
         // A failed transfer ends the stream early, which the receiver rejects.
         if let Err(error) = super::files::send_filtered(&source, &mut writer, |path| {
             (!runtime || path != Path::new(".agents/skills"))
                 && (!skill_hit || path != Path::new("home/.agents/skills"))
-                && project_root.as_deref() != Some(path)
-                && (!initial
-                    || path != Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE))
+                && (!initial || initial_seed_path(path, project_root.as_deref(), skip_projects))
         })
         .await
         {
@@ -369,13 +798,35 @@ pub async fn fetch(
         .send()
         .await
         .map_err(|_| Error::unavailable("Workspace connection interrupted."))?;
-    if !response.status().is_success() {
+    let status = response.status();
+    if !status.is_success() {
+        if status == reqwest::StatusCode::INSUFFICIENT_STORAGE
+            && matches!(operation, "plan" | "seed")
+            && is_capacity_reply(response).await
+        {
+            return Err(crate::native::ingress::capacity_refusal());
+        }
         return Err(Error::new(
-            response.status().as_u16(),
+            status.as_u16(),
             "Remote workspace access rejected.",
         ));
     }
     Ok(response)
+}
+
+async fn is_capacity_reply(mut response: reqwest::Response) -> bool {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_CAPACITY_REPLY_BYTES - body.len() => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return false,
+        }
+    }
+    serde_json::from_slice::<Value>(&body)
+        .is_ok_and(|error| error["code"].as_str() == Some(crate::native::ingress::CAPACITY_REFUSAL))
 }
 
 pub async fn seed(
@@ -555,11 +1006,23 @@ pub(super) async fn seed_with_stop(
     }
     // Initial preparation already owns its conversation fence. Live publishers
     // must acquire it and validate the attempt after the manager response.
-    let _live_staging = if crate::native::enabled() && !native_initial {
+    let native_live_seed = crate::native::enabled() && !native_initial;
+    let _live_staging = if native_live_seed {
         Some(
             await_preparation(
                 stop,
                 lock_live_staging(&super::node_data_dir(), target, attempt, stop),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let _independent_write = if native_live_seed {
+        Some(
+            await_preparation(
+                stop,
+                crate::native::disk::begin_independent_storage_write(&crate::native::state_dir()),
             )
             .await?,
         )
@@ -584,7 +1047,7 @@ pub(super) async fn seed_with_stop(
         None
     };
     timing.next("storage_admission");
-    let (budget, sample) = if crate::native::enabled() {
+    let (budget, committed_headroom, sample) = if crate::native::enabled() {
         let measured = std::time::Instant::now();
         let sample = await_preparation(stop, crate::native::disk::staging_sample()).await?;
         // Inbox refresh copies into an inode already mounted by the workload;
@@ -596,10 +1059,12 @@ pub(super) async fn seed_with_stop(
         };
         (
             SEED_BUDGET_BYTES.min(available),
+            crate::native::disk::active_allowances_only(&crate::native::state_dir())
+                .then_some(available),
             sample.used_bytes.map(|bytes| (bytes, measured)),
         )
     } else {
-        (SEED_BUDGET_BYTES, None)
+        (SEED_BUDGET_BYTES, None, None)
     };
     let allocation = response
         .headers()
@@ -643,6 +1108,7 @@ pub(super) async fn seed_with_stop(
                 bytes,
                 &super::node_data_dir(),
                 temp.path(),
+                Some(attempt),
             )
             .await?;
             (
@@ -660,6 +1126,7 @@ pub(super) async fn seed_with_stop(
                 0,
                 &super::node_data_dir(),
                 temp.path(),
+                Some(attempt),
             )
             .await?;
             (admission, Some(receipt), false)
@@ -669,7 +1136,8 @@ pub(super) async fn seed_with_stop(
     let mut remaining = reservation
         .as_ref()
         .filter(|_| reserved)
-        .map(|reserved| reserved.bytes.saturating_sub(entry_overhead));
+        .map(|reserved| reserved.bytes.saturating_sub(entry_overhead))
+        .or_else(|| committed_headroom.map(|bytes| bytes.saturating_sub(entry_overhead)));
     if reserved {
         drop(storage_guard.take());
     }
@@ -677,9 +1145,7 @@ pub(super) async fn seed_with_stop(
     timing.next("receive");
     let mut admit = |bytes| {
         if let Some(remaining) = &mut remaining {
-            *remaining = remaining
-                .checked_sub(bytes)
-                .ok_or_else(|| Error::new(507, SEED_OUTGREW_RESERVATION))?;
+            charge_seed_allocation(remaining, bytes, reserved)?;
         }
         admission
             .as_mut()
@@ -733,11 +1199,11 @@ pub(super) async fn seed_with_stop(
                 &mut reader,
                 temp.path(),
                 budget,
-                if reserved { budget } else { SEED_BUDGET_BYTES },
+                SEED_BUDGET_BYTES,
                 |needed| {
                     let (data, keep) = (data.clone(), keep.clone());
                     async move {
-                        if reserved {
+                        if reserved || committed_headroom.is_some() {
                             return Ok(0);
                         }
                         Ok(crate::project_archives::reclaim_for_foreground(
@@ -778,7 +1244,8 @@ pub(super) async fn seed_with_stop(
         ));
     }
     if let Err(error) = received {
-        if error.message == SEED_OUTGREW_RESERVATION && reserved {
+        let exhausted = error.code.as_deref() == Some(super::files::AVAILABLE_BUDGET_EXHAUSTED);
+        if reserved && (exhausted || error.message == SEED_OUTGREW_RESERVATION) {
             timing.next("reservation_retry");
             drop(temp);
             drop(reservation);
@@ -796,6 +1263,9 @@ pub(super) async fn seed_with_stop(
             ))
             .await;
         }
+        if native_initial && exhausted {
+            return Err(crate::native::ingress::capacity_refusal());
+        }
         return Err(error);
     }
     timing.next("apply_skills");
@@ -805,6 +1275,9 @@ pub(super) async fn seed_with_stop(
             let home = temp.path().join("home");
             if skill_hit {
                 if let Err(error) = skill_cache::install(&cache, &key, &home, &mut admit).await {
+                    if error.message == SEED_OUTGREW_RESERVATION {
+                        return Err(crate::native::ingress::capacity_refusal());
+                    }
                     if error.status == 507 {
                         return Err(error);
                     }
@@ -1305,6 +1778,270 @@ mod native_inbox_tests {
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn serialized_seed_allocation_exhaustion_retains_the_capacity_proof() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::File::create(source.path().join("first")).unwrap();
+        std::fs::File::create(source.path().join("second")).unwrap();
+        let mut encoded = Vec::new();
+        super::super::files::send(source.path(), &mut encoded)
+            .await
+            .unwrap();
+
+        for reserved in [false, true] {
+            let target = tempfile::tempdir().unwrap();
+            let budget = 2 * super::super::files::ENTRY_ALLOCATION;
+            let mut remaining = budget;
+            let mut reader = BufReader::new(encoded.as_slice());
+            let error = super::super::files::receive_admitted(
+                &mut reader,
+                target.path(),
+                budget,
+                budget,
+                |_| std::future::ready(Ok(0)),
+                super::super::files::Durability::StagedTree,
+                &mut |bytes| charge_seed_allocation(&mut remaining, bytes, reserved),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, 507);
+            if reserved {
+                assert_eq!(error.message, SEED_OUTGREW_RESERVATION);
+            } else {
+                assert_eq!(
+                    error.code.as_deref(),
+                    Some(crate::native::ingress::CAPACITY_REFUSAL)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn measured_staging_proves_rounded_file_blocks_on_a_shared_pool() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("workspace");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("payload"), [1; 4097]).unwrap();
+        let measured = prepared_seed_bound(root.path(), &project, 0).unwrap();
+        assert_eq!(measured.mandatory_staging_bytes(true, 4096), 8192);
+        assert_eq!(measured.mandatory_staging_bytes(true, 1024), 4097);
+        assert_eq!(measured.mandatory_staging_bytes(false, 4096), 4097);
+
+        let archived = prepared_seed_bound(root.path(), &project, 1).unwrap();
+        assert_eq!(archived.mandatory_staging_bytes(true, 4096), 0);
+    }
+
+    #[test]
+    fn archive_only_seed_checks_the_partial_stream_entry_limit() {
+        let full = WorkSeed {
+            payload_bytes: 32,
+            inodes: super::super::files::MAX_ENTRIES + 2,
+        };
+        let partial = WorkSeed {
+            payload_bytes: 16,
+            inodes: 12,
+        };
+        let archives = measured_preparation_bound(full, full, partial, partial, 3, false).unwrap();
+        assert!(archives.requires_archives);
+        assert!(!archives.can_justify_expiration());
+        assert!(measured_preparation_bound(full, full, partial, partial, 0, false).is_err());
+        assert!(measured_preparation_bound(full, full, full, full, 3, false).is_err());
+        assert_eq!(unavailable_required_archives(&Value::Null).status, 413);
+        let refused = unavailable_required_archives(&json!({"archiveOnly": true}));
+        assert_eq!(refused.status, 507);
+        assert_eq!(
+            refused.code.as_deref(),
+            Some(crate::native::ingress::CAPACITY_REFUSAL)
+        );
+    }
+
+    #[tokio::test]
+    async fn both_initial_transfers_skip_abandoned_workspace_generations() {
+        let root = tempfile::tempdir().unwrap();
+        let stale = root.path().join("workspace");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::File::create(stale.join("abandoned"))
+            .unwrap()
+            .set_len(SEED_BUDGET_BYTES + 1)
+            .unwrap();
+        let active = root
+            .path()
+            .join(format!("workspace-{}", crate::config::id()));
+        std::fs::create_dir(&active).unwrap();
+        std::fs::write(active.join("project"), b"current source").unwrap();
+        let bound = prepared_seed_bound(root.path(), &active, 0).unwrap();
+        assert!(bound.can_justify_expiration());
+
+        for backend in ["native", "firecracker"] {
+            let plan = json!({
+                "id": crate::config::id(),
+                "backend": backend,
+                "projectRoot": active,
+            });
+            let selection = json!({
+                "kind": "initial",
+                "workspace": true,
+                (skill_cache::NEGOTIATE): [],
+            });
+            let reply = seed_source(&Value::Null, &plan, root.path(), &selection, false)
+                .await
+                .unwrap();
+            let contents = axum::body::to_bytes(reply.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let target = tempfile::tempdir().unwrap();
+            let mut reader = contents.as_ref();
+            super::super::files::receive(&mut reader, target.path(), 64 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read(
+                    target
+                        .path()
+                        .join(active.file_name().unwrap())
+                        .join("project")
+                )
+                .unwrap(),
+                b"current source"
+            );
+            assert!(!target.path().join("workspace").exists());
+        }
+        assert!(stale.join("abandoned").exists());
+    }
+
+    #[tokio::test]
+    async fn a_seed_that_needs_a_skill_cache_hit_cannot_justify_expiration() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("workspace");
+        let skills = root.path().join("home/.agents/skills");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir_all(&skills).unwrap();
+        let mib = crate::native::disk::MIB;
+        std::fs::File::create(project.join("source"))
+            .unwrap()
+            .set_len(SEED_BUDGET_BYTES - mib)
+            .unwrap();
+        std::fs::File::create(skills.join("asset"))
+            .unwrap()
+            .set_len(2 * mib)
+            .unwrap();
+        let bound = prepared_seed_bound(root.path(), &project, 0).unwrap();
+        assert!(!bound.can_justify_expiration());
+
+        let plan =
+            json!({ "id": crate::config::id(), "backend": "native", "projectRoot": project });
+        let selection = |offer: Value, workspace| json!({ "kind": "initial", (skill_cache::NEGOTIATE): offer, "workspace": workspace });
+        let cold = seed_source(
+            &Value::Null,
+            &plan,
+            root.path(),
+            &selection(json!([]), true),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cold.status, 413);
+
+        let key = skill_cache::key(&root.path().join("home")).unwrap();
+        let warm = seed_source(
+            &Value::Null,
+            &plan,
+            root.path(),
+            &selection(json!([key]), true),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(warm.headers().contains_key(skill_cache::HIT));
+
+        let archive_bound = prepared_seed_bound(root.path(), &project, 1).unwrap();
+        assert!(archive_bound.requires_archives);
+        assert!(archive_bound.direct().is_none());
+        assert_eq!(archive_bound.required_staging_bytes, 2 * mib);
+        for (offer, hit) in [(json!([]), false), (json!([key]), true)] {
+            let archived = seed_source(
+                &Value::Null,
+                &plan,
+                root.path(),
+                &selection(offer, false),
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(archived.headers().contains_key(skill_cache::HIT), hit);
+        }
+    }
+
+    #[test]
+    fn archived_projects_and_partial_seed_have_separate_transfer_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("workspace");
+        let inbox = root.path().join("chat-input");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        let gib = 1024 * crate::native::disk::MIB;
+        for index in 0..31 {
+            std::fs::File::create(project.join(format!("source-{index}")))
+                .unwrap()
+                .set_len(gib)
+                .unwrap();
+        }
+        let attachment = std::fs::File::create(inbox.join("attachment")).unwrap();
+        attachment.set_len(2 * gib).unwrap();
+
+        assert!(prepared_seed_bound(root.path(), &project, 0).is_err());
+        let bound = prepared_seed_bound(root.path(), &project, 1).unwrap();
+        assert!(bound.requires_archives);
+        assert_eq!(bound.required_staging_bytes, 2 * gib);
+        assert_eq!(bound.workload(false).payload_bytes, 31 * gib);
+        assert!(bound.staging_bytes < 5 * gib);
+        attachment.set_len(33 * gib).unwrap();
+        assert!(prepared_seed_bound(root.path(), &project, 1).is_err());
+    }
+
+    #[test]
+    fn measured_staging_includes_attachments_but_uses_only_work_quota_for_project_and_home() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("workspace");
+        let home = root.path().join("home");
+        let inbox = root.path().join("chat-input");
+        for directory in [&project, &home, &inbox] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(project.join("source"), [0; 128]).unwrap();
+        std::fs::write(home.join("config"), [0; 64]).unwrap();
+        std::fs::create_dir_all(home.join(".agents/skills/example")).unwrap();
+        std::fs::write(
+            home.join(".agents/skills/example/SKILL.md"),
+            b"frozen skill",
+        )
+        .unwrap();
+        std::fs::create_dir(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/.credentials.json"), b"transient").unwrap();
+        std::fs::File::create(inbox.join("attachment"))
+            .unwrap()
+            .set_len(32 * 1024 * 1024)
+            .unwrap();
+        let bound = prepared_seed_bound(root.path(), &project, 0).unwrap();
+        assert!(bound.staging_bytes > 32 * 1024 * 1024);
+        let payload_without_project =
+            32 * 1024 * 1024 + 64 + b"frozen skill".len() as u64 + b"transient".len() as u64;
+        assert_eq!(bound.required_staging_bytes, payload_without_project + 128);
+        let archive_bound = prepared_seed_bound(root.path(), &project, 1).unwrap();
+        assert_eq!(
+            archive_bound.required_staging_bytes,
+            payload_without_project
+        );
+        assert_eq!(bound.workload(false).payload_bytes, 128);
+        assert_eq!(bound.workload(true).payload_bytes, 0);
+        // Five mount targets, plus the generated scaffold budget.
+        assert_eq!(bound.workload(true).inodes, 5 + 8);
+        assert_eq!(
+            bound.workload(false).inodes,
+            bound.workload(true).inodes + 2
+        );
+    }
 
     #[tokio::test]
     async fn initial_seed_never_marks_a_remote_stage_as_manager_owned() {
