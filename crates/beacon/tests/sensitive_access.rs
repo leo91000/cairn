@@ -364,10 +364,11 @@ async fn mcp_consent_requires_proof_for_approval_but_not_denial() {
         .unwrap();
     assert_eq!(denied.status(), StatusCode::OK);
     let denial: Value = denied.json().await.unwrap();
-    assert_eq!(
-        denial["redirect"],
-        "http://localhost:9999/callback?state=preserved-state&error=access_denied"
-    );
+    let mut expected =
+        url::Url::parse("http://localhost:9999/callback?state=preserved-state&error=access_denied")
+            .unwrap();
+    expected.query_pairs_mut().append_pair("iss", &app.url);
+    assert_eq!(denial["redirect"], expected.as_str());
     let grants: Value = app
         .authenticated(
             &relay.cookie,
