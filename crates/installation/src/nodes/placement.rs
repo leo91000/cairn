@@ -1211,7 +1211,8 @@ impl Snapshot {
         Some(PreparationCapacity {
             storage: capacity,
             bytes,
-            required_bytes: preparation.required_staging_bytes,
+            required_bytes: preparation
+                .mandatory_staging_bytes(capacity.shares_pool, capacity.allocation_unit),
             pending,
             work_inodes,
             verified_quota,
@@ -1263,7 +1264,6 @@ impl Snapshot {
                     && !node["pressure"].is_string()
                     && !self.retiring.contains(&id)
                     && self.fleet().free_slots(request, node) > 0
-                    && pressure.is_some()
                     && ready.is_some_and(|ready| {
                         ready.preference()
                             < (
@@ -1361,13 +1361,29 @@ impl Snapshot {
         for candidate in candidates {
             let node = &candidate.node;
             let id = text(node, "id");
-            let Some(sample) = super::disk_capacity::observation(node) else {
+            let sample = super::disk_capacity::observation(node);
+            let pressure = sample
+                .as_ref()
+                .map(|sample| super::disk_capacity::pressure_sample(db, node, sample))
+                .transpose()?
+                .flatten();
+            let scheduled = || {
+                scheduled_retirement(
+                    db,
+                    id,
+                    pressure.as_ref().map(|pressure| &pressure.stamp),
+                    sample.as_ref().map_or(0, |sample| sample.captured_at),
+                )
+            };
+            let preserve_cleanup_wait = ready
+                .is_none_or(|candidate| candidate.node["id"] != node["id"])
+                && !matches!(request.preparation, PreparationProof::Unavailable);
+            let Some((sample, pressure)) = sample.as_ref().zip(pressure.as_ref()) else {
+                if preserve_cleanup_wait && scheduled()? == ScheduledRetirement::Pending {
+                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                }
                 continue;
             };
-            let Some(pressure) = super::disk_capacity::pressure_sample(db, node, &sample)? else {
-                continue;
-            };
-            let scheduled = || scheduled_retirement(db, id, &pressure.stamp, sample.captured_at);
             if !crate::environment_expiration::usable_capacity_sample(
                 db,
                 id,
@@ -1377,10 +1393,7 @@ impl Snapshot {
                 // A raw report collected during deletion cannot justify a new
                 // reclamation. The already-started cleanup still gets its
                 // bounded window if ordinary admission did not fit.
-                if ready.is_none_or(|candidate| candidate.node["id"] != node["id"])
-                    && !matches!(request.preparation, PreparationProof::Unavailable)
-                    && scheduled()? == ScheduledRetirement::Pending
-                {
+                if preserve_cleanup_wait && scheduled()? == ScheduledRetirement::Pending {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
                 }
                 continue;
@@ -1390,13 +1403,13 @@ impl Snapshot {
                 .disk_mi_b
                 .saturating_mul(super::disk_capacity::MIB);
             let peak = preparation.direct().unwrap_or(preparation);
-            let staging = self.preparation_capacity(request, node, &pressure, allowance, peak);
-            let model = pressure.admission_model(node, &self.attempts, &sample, request.run_id());
+            let staging = self.preparation_capacity(request, node, pressure, allowance, peak);
+            let model = pressure.admission_model(node, &self.attempts, sample, request.run_id());
             let shortfall = |model| {
                 super::disk_capacity::admission_shortfall(
                     node,
                     &self.attempts,
-                    &sample,
+                    sample,
                     request.run_id(),
                     allowance,
                     true,
@@ -2916,6 +2929,12 @@ mod tests {
             assert_eq!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                 Some(Pressure::Waiting(primary.clone())));
 
+            let disk_report = snapshot.nodes[0]["diskCapacity"].take();
+            assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+            assert_eq!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                Some(Pressure::Waiting(primary.clone())));
+            snapshot.nodes[0]["diskCapacity"] = disk_report;
+
             retirement["expiredAt"] = (at - 60_001).into();
             db.put("environment-retirements", &retirement)?;
             assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
@@ -3742,6 +3761,14 @@ mod tests {
                     Some(Pressure::Waiting(primary.clone())),
                     "the initiating request waits while its preferred node can reclaim",
                 );
+                let disk_report = snapshot.nodes[0]["diskCapacity"].take();
+                assert_eq!(
+                    snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "renegotiation preserves the ongoing retirement's fallback window",
+                );
+                assert_eq!(snapshot.select(db, &unresolved, true)?.node["id"], fallback);
+                snapshot.nodes[0]["diskCapacity"] = disk_report;
                 let reclaim_id = format!("native-capacity-reclaims:{primary}");
                 let reclaim = db.get("native-capacity-reclaims", &reclaim_id)?.unwrap();
                 let mut overdue = reclaim.clone();

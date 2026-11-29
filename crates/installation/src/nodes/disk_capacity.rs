@@ -119,6 +119,8 @@ pub(crate) struct StagingCapacity {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StagingCommitment {
+    // Both already allocated blocks and the remaining reservation count
+    // toward the overlap for a manager attempt.
     pub pool_bytes: u64,
     pub other_bytes: u64,
 }
@@ -552,30 +554,20 @@ impl PressureSample {
     }
 
     fn retain_larger_staging_commitments(&mut self, latest: &Self) {
-        let pool_from_latest = latest.pool_staging_bytes >= self.pool_staging_bytes;
-        let other_from_latest = latest.other_preparation_bytes >= self.other_preparation_bytes;
         self.pool_staging_bytes = self.pool_staging_bytes.max(latest.pool_staging_bytes);
         self.other_preparation_bytes = self
             .other_preparation_bytes
             .max(latest.other_preparation_bytes);
-        // Each overlap must come from the observation that supplied its total.
-        for commitment in self.staging_attempts.values_mut() {
-            if pool_from_latest {
-                commitment.pool_bytes = 0;
-            }
-            if other_from_latest {
-                commitment.other_bytes = 0;
-            }
-        }
-        for (attempt, latest) in &latest.staging_attempts {
-            let entry = self.staging_attempts.entry(attempt.clone()).or_default();
-            if pool_from_latest {
-                entry.pool_bytes = latest.pool_bytes;
-            }
-            if other_from_latest {
-                entry.other_bytes = latest.other_bytes;
-            }
-        }
+        // A recent sample cannot establish that newly materialized blocks
+        // were visible in the pre-delete capacity. Keep only the coverage
+        // that both observations attest.
+        self.staging_attempts.retain(|attempt, coverage| {
+            latest.staging_attempts.get(attempt).is_some_and(|current| {
+                coverage.pool_bytes = coverage.pool_bytes.min(current.pool_bytes);
+                coverage.other_bytes = coverage.other_bytes.min(current.other_bytes);
+                coverage.pool_bytes != 0 || coverage.other_bytes != 0
+            })
+        });
     }
 
     fn limit_staging(&mut self, latest: &Self) -> bool {
@@ -1327,8 +1319,8 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             .copied()
             .fold(0, u64::saturating_add)
             > (1 << 60)
-        || staging.pool_bytes > sample.pool_staging_bytes
-        || staging.other_bytes > sample.other_preparation_bytes
+        || staging.pool_bytes > (1 << 60)
+        || staging.other_bytes > (1 << 60)
         || sample.pool_staging_bytes > (1 << 60)
         || sample.other_preparation_bytes > (1 << 60)
         || sample
@@ -1559,6 +1551,19 @@ mod tests {
                 let details = pressure_sample(db, &node, &observation(&node).unwrap())?.unwrap();
                 assert_eq!(details.pending_staging(), (4*gib, 1024, 2048));
                 assert!(fits(&node, &attempts, 32*gib, details.model(&node, &attempts)));
+
+                // Six GiB of the same seed have been physically written.
+                // The aggregate outstanding commitment falls from 15 to 9
+                // GiB, and actual usage now includes the completed blocks.
+                body["freeBytes"] = (74*gib).into();
+                body["usedBytes"] = (126*gib).into();
+                body[if shares_pool { "poolStagingBytes" } else { "otherPreparationBytes" }] = (9*gib).into();
+                body["controlStagingAttempts"] = json!({(&attempt): 10*gib});
+                report(db, &mut node, &body)?;
+                let details = pressure_sample(db, &node, &observation(&node).unwrap())?.unwrap();
+                assert_eq!(details.pending_staging(), (0, 1024, 2048));
+                assert!(fits(&node, &attempts, 32*gib, details.model(&node, &attempts)));
+                assert!(!fits(&node, &attempts, 34*gib, details.model(&node, &attempts)));
             }
             Ok(())
         }).await.unwrap();

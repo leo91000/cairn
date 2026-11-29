@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt};
 
 const CHUNK: usize = 65536;
 pub(super) const MAX_ENTRIES: u64 = 1_000_000;
-const DEFAULT_ENTRY_BLOCK: u64 = 4096;
+pub(super) const DEFAULT_ENTRY_BLOCK: u64 = 4096;
 const ENTRY_METADATA_BYTES: u64 = 1024;
 pub(super) const ENTRY_ALLOCATION: u64 = DEFAULT_ENTRY_BLOCK + ENTRY_METADATA_BYTES;
 pub(super) const AVAILABLE_BUDGET_EXHAUSTED: &str = "workspace_available_budget_exhausted";

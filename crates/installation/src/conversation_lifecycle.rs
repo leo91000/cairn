@@ -802,12 +802,12 @@ mod tests {
             let stamp = serde_json::from_value(json!({"bootId": "fixture", "bootMs": 1}))?;
             assert_eq!(mark_purging(db, &chat)?.unwrap().lifecycle, Lifecycle::Purging);
             for node in &nodes {
-                assert_eq!(scheduled_retirement(db, node, &stamp, now())?, ScheduledRetirement::Pending);
+                assert_eq!(scheduled_retirement(db, node, Some(&stamp), now())?, ScheduledRetirement::Pending);
                 let volume = db.get("node-volumes", &format!("{run}:{node}"))?.unwrap();
                 assert_eq!(volume["runId"], run);
                 assert_eq!(volume["materialized"], true);
             }
-            assert_eq!(scheduled_retirement(db, "unrelated", &stamp, now())?, ScheduledRetirement::Clear);
+            assert_eq!(scheduled_retirement(db, "unrelated", Some(&stamp), now())?, ScheduledRetirement::Clear);
             Ok((chat, run, nodes))
         }).await.unwrap();
         service
@@ -823,7 +823,7 @@ mod tests {
                 for node in &nodes {
                     assert!(pending.contains(node));
                     assert_eq!(
-                        scheduled_retirement(db, node, &stamp, now())?,
+                        scheduled_retirement(db, node, Some(&stamp), now())?,
                         ScheduledRetirement::Deferred
                     );
                 }

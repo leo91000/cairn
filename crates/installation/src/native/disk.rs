@@ -559,6 +559,18 @@ struct StagingReceipt {
     inode: u64,
 }
 
+impl PreparationRecord {
+    /// A matching receipt covers the outstanding commitment and, only while
+    /// it identifies the staged tree, the blocks already charged as usage.
+    fn staging_coverage(&self, claim: &PhysicalClaim, stage: &StagingReceipt) -> u64 {
+        if claim.remaining < self.bytes && stage.owns_path().unwrap_or(false) {
+            self.bytes
+        } else {
+            claim.remaining
+        }
+    }
+}
+
 impl StagingReceipt {
     fn open(&self) -> std::io::Result<std::fs::File> {
         std::fs::OpenOptions::new()
@@ -570,6 +582,14 @@ impl StagingReceipt {
     fn owns(&self, file: &std::fs::File) -> Result<bool> {
         Ok(file.metadata()?.ino() == self.inode
             && super::quota::pool_identity(file)? == self.filesystem)
+    }
+
+    fn owns_path(&self) -> Result<bool> {
+        match self.open() {
+            Ok(file) => self.owns(&file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn validate_location(&self, parent: &Path) -> Result<()> {
@@ -822,14 +842,18 @@ pub(super) fn control_preparations(
     let device = std::fs::metadata(filesystem)?.dev();
     let mut seeds = HashMap::<String, u64>::new();
     let total = sum_preparations(state, None, |record| {
-        let Some(claim) = record.physical.filter(|claim| claim.device == device) else {
+        let Some(claim) = record
+            .physical
+            .as_ref()
+            .filter(|claim| claim.device == device)
+        else {
             return 0;
         };
-        if record.staging.is_some()
-            && let Some(attempt) = record.workload_attempt
+        if let Some(stage) = &record.staging
+            && let Some(attempt) = &record.workload_attempt
         {
-            let bytes = seeds.entry(attempt).or_default();
-            *bytes = bytes.saturating_add(claim.remaining);
+            let bytes = seeds.entry(attempt.clone()).or_default();
+            *bytes = bytes.saturating_add(record.staging_coverage(claim, stage));
         }
         claim.remaining
     })?;
@@ -848,8 +872,8 @@ pub(super) fn preparation_claims(state: &Path, filesystem: &Path) -> Result<Prep
     let device = std::fs::metadata(filesystem)?.dev();
     let mut totals = PreparationClaims::default();
     for (path, record) in preparations(state)? {
-        match record.physical {
-            Some(claim) if record.staging.is_some() => {
+        match &record.physical {
+            Some(claim) if let Some(stage) = &record.staging => {
                 let shares_pool = claim.device == device;
                 let total = if shares_pool {
                     &mut totals.pool_staging_bytes
@@ -857,12 +881,12 @@ pub(super) fn preparation_claims(state: &Path, filesystem: &Path) -> Result<Prep
                     &mut totals.other_preparation_bytes
                 };
                 *total = total.saturating_add(claim.remaining);
-                if let Some(attempt) = record.workload_attempt {
+                if let Some(attempt) = &record.workload_attempt {
                     totals
                         .staging_attempts
-                        .entry(attempt)
+                        .entry(attempt.clone())
                         .or_default()
-                        .add(shares_pool, claim.remaining);
+                        .add(shares_pool, record.staging_coverage(claim, stage));
                 }
             }
             Some(claim) if claim.device == device => {
@@ -905,21 +929,14 @@ pub(super) fn reconciled_physical_preparations(
         let Some(claim) = record.physical.filter(|claim| claim.device == device) else {
             continue;
         };
-        let remaining = if let Some(staged) = record.staging {
-            let owned = match staged.open() {
-                Ok(file) => staged.owns(&file)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error.into()),
-            };
-            if owned {
-                claim.remaining.min(
-                    record
-                        .bytes
-                        .saturating_sub(super::workspace::credit_bytes(&staged.path)?),
-                )
-            } else {
-                claim.remaining
-            }
+        let remaining = if let Some(staged) = record.staging
+            && staged.owns_path()?
+        {
+            claim.remaining.min(
+                record
+                    .bytes
+                    .saturating_sub(super::workspace::credit_bytes(&staged.path)?),
+            )
         } else {
             claim.remaining
         };
@@ -1289,7 +1306,7 @@ mod tests {
             .unwrap();
         let staging = state.join("runs/.cairn-seed-owned");
         std::fs::create_dir_all(&staging).unwrap();
-        let _seed = Preparation::reserve_staging(
+        let seed = Preparation::reserve_staging(
             state,
             &crate::config::id(),
             4 * MIB,
@@ -1311,6 +1328,27 @@ mod tests {
         let (physical, seeds) = control_preparations(state, state).unwrap();
         assert_eq!(physical, 13 * MIB);
         assert_eq!(seeds[&attempt], 4 * MIB);
+
+        let mut materialized = std::fs::File::create(staging.join("written")).unwrap();
+        materialized
+            .write_all(&vec![12u8; 2 * MIB as usize])
+            .unwrap();
+        materialized.sync_all().unwrap();
+        seed.progress().unwrap().credit(2 * MIB).unwrap();
+        let totals = preparation_claims(state, state).unwrap();
+        assert_eq!(totals.pool_staging_bytes, 2 * MIB);
+        assert_eq!(totals.staging_attempts[&attempt].pool_bytes, 4 * MIB);
+        let (physical, seeds) = control_preparations(state, state).unwrap();
+        assert_eq!(physical, 11 * MIB);
+        assert_eq!(seeds[&attempt], 4 * MIB);
+
+        let prior = staging.with_extension("moved");
+        std::fs::rename(&staging, &prior).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        let (_, seeds) = control_preparations(state, state).unwrap();
+        assert_eq!(seeds[&attempt], 2 * MIB);
+        std::fs::remove_dir(&staging).unwrap();
+        std::fs::rename(prior, staging).unwrap();
     }
 
     #[tokio::test]

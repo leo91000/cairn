@@ -283,10 +283,10 @@ pub(crate) enum ScheduledRetirement {
 pub(crate) fn scheduled_retirement(
     db: &Db<'_>,
     node: &str,
-    stamp: &PoolStamp,
+    stamp: Option<&PoolStamp>,
     captured_at: i64,
 ) -> Result<ScheduledRetirement> {
-    let receipt = pending_disk_release(db, node, Some(stamp), captured_at)?;
+    let receipt = pending_disk_release(db, node, stamp, captured_at)?;
     let deadline = scheduled_fallback_deadline(db, node)?
         .into_iter()
         .chain(receipt.as_ref().map(release_fallback_deadline))
@@ -1626,7 +1626,8 @@ mod tests {
                     .unwrap()
                 };
                 let at = now();
-                let status = |node, boot_ms| scheduled_retirement(db, node, &stamp(boot_ms), at);
+                let status =
+                    |node, boot_ms| scheduled_retirement(db, node, Some(&stamp(boot_ms)), at);
                 let mut retirement = json!({ "id": "scheduled", "nodes": ["node"] });
                 for (fenced, detached) in [(false, false), (true, false), (true, true)] {
                     retirement["fenced"] = fenced.into();

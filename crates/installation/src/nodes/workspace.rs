@@ -83,6 +83,7 @@ pub(super) struct InitialPreparationBound {
     pub staging_inodes: u64,
     /// Payload that must materialize in staging, including cached skills.
     pub required_staging_bytes: u64,
+    required_staging_full_blocks: u64,
     /// The partial seed can fit but the full transfer exceeds its protocol limit.
     pub requires_archives: bool,
     cache_miss_fits: bool,
@@ -106,6 +107,16 @@ impl InitialPreparationBound {
             archive_seed: None,
             ..self
         })
+    }
+
+    pub(super) fn mandatory_staging_bytes(self, shared: bool, allocation_unit: u64) -> u64 {
+        let block = super::files::DEFAULT_ENTRY_BLOCK;
+        if shared && allocation_unit >= block && allocation_unit.is_multiple_of(block) {
+            self.required_staging_bytes
+                .max(self.required_staging_full_blocks)
+        } else {
+            self.required_staging_bytes
+        }
     }
 
     /// The controller verifies and charges missing archive objects before
@@ -188,6 +199,7 @@ fn preparation_bound(
         staging_bytes: transfers * seed + archive_bytes,
         staging_inodes: transfers * entries + 2 * archives,
         required_staging_bytes: 0,
+        required_staging_full_blocks: 0,
         requires_archives,
         cache_miss_fits: WorkSeed {
             payload_bytes: payload,
@@ -219,6 +231,7 @@ pub(super) fn prepared_seed_bound(
     let mut partial = WorkSeed::default();
     let mut full_without_cached_skills = WorkSeed::default();
     let mut partial_without_cached_skills = WorkSeed::default();
+    let mut unavoidable_blocks = 0u64;
     let scan_limit = super::files::MAX_ENTRIES
         .saturating_add(
             archives.saturating_mul(crate::project_archives::MAX_ARCHIVE_ENTRIES as u64),
@@ -230,6 +243,14 @@ pub(super) fn prepared_seed_bound(
         scan_limit,
         |path, length| {
             let part_of_project = path.starts_with(project_path);
+            let block = super::files::DEFAULT_ENTRY_BLOCK;
+            // Regular files at least as large as a block cannot be inline in
+            // the supported quota filesystems. The seed writes their full
+            // contents, including holes from a sparse source.
+            if length >= block && (archives == 0 || !part_of_project) {
+                unavoidable_blocks =
+                    unavoidable_blocks.saturating_add(length.div_ceil(block).saturating_mul(block));
+            }
             if !part_of_project {
                 partial.add_entry(length);
             }
@@ -266,6 +287,7 @@ pub(super) fn prepared_seed_bound(
     home.inodes += 8;
     bound.home = home;
     bound.project = project;
+    bound.required_staging_full_blocks = unavoidable_blocks;
     Ok(bound)
 }
 
@@ -1777,6 +1799,21 @@ mod seed_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn measured_staging_proves_rounded_file_blocks_on_a_shared_pool() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("workspace");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("payload"), [1; 4097]).unwrap();
+        let measured = prepared_seed_bound(root.path(), &project, 0).unwrap();
+        assert_eq!(measured.mandatory_staging_bytes(true, 4096), 8192);
+        assert_eq!(measured.mandatory_staging_bytes(true, 1024), 4097);
+        assert_eq!(measured.mandatory_staging_bytes(false, 4096), 4097);
+
+        let archived = prepared_seed_bound(root.path(), &project, 1).unwrap();
+        assert_eq!(archived.mandatory_staging_bytes(true, 4096), 0);
     }
 
     #[test]
