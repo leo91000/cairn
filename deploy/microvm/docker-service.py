@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Start the Firecracker guest's Docker daemon on demand from guest PID 1."""
 
+import base64
 import http.client
 import json
 import os
 import secrets
-import select
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 RUNTIME = "/run/cairn-guest-docker"
@@ -19,9 +20,10 @@ ACTIVITY = RUNTIME + "/activity.sock"
 LOG = RUNTIME + "/privileged/dockerd.log"
 DOCKER_SOCKET = "/var/run/docker.sock"
 AGENT_ID = 1000
-# Linux exec accepts up to six MiB of arguments and environment. JSON can
-# escape one byte into six bytes.
-MAX_ACTIVATION_BYTES = 40 * 1024 * 1024
+# Linux exec accepts up to six MiB of arguments and environment. Allow for
+# base64 expansion and the working directory.
+MAX_ACTIVATION_BYTES = 9 * 1024 * 1024
+ACTIVITY_WORKERS = 4
 CREDENTIALS = struct.Struct("3i")
 CALLER = struct.Struct("!H")
 SERVICE = "/oldroot/mnt/docker-service.py"
@@ -36,15 +38,11 @@ def peer_uid(stream):
 def caller_payload():
     # The kernel's exec environment precedes Python's locale coercion.
     with open("/proc/self/environ", "rb") as original:
-        entries = original.read().split(b"\0")
-    environment = {}
-    for entry in entries:
-        key, separator, value = entry.partition(b"=")
-        if separator:
-            environment[os.fsdecode(key)] = os.fsdecode(value)
+        environment = base64.b64encode(original.read()).decode("ascii")
     mask = os.umask(0)
     os.umask(mask)
-    payload = json.dumps({"cwd": os.getcwd(), "environment": environment, "umask": mask}).encode()
+    cwd = base64.b64encode(os.getcwdb()).decode("ascii")
+    payload = json.dumps({"cwd": cwd, "environment": environment, "umask": mask}).encode()
     if len(payload) > MAX_ACTIVATION_BYTES:
         raise SystemExit("Guest Docker activation request is too large")
     return payload
@@ -154,14 +152,19 @@ def daemon_entry():
     # This process has already dropped to the caller's UID. Resolve the working
     # directory there and let the original sudo command authorize startup.
     request = json.loads(sys.stdin.buffer.read(MAX_ACTIVATION_BYTES))
-    os.chdir(request["cwd"])
+    os.chdir(base64.b64decode(request["cwd"], validate=True))
     os.umask(request["umask"])
+    environment = {}
+    for entry in base64.b64decode(request["environment"], validate=True).split(b"\0"):
+        key, separator, value = entry.partition(b"=")
+        if separator:
+            environment[key] = value
     with open(os.devnull, "rb") as empty:
         os.dup2(empty.fileno(), sys.stdin.fileno())
     os.execve(
         "/usr/bin/sudo",
         ["/usr/bin/sudo", "-n", "dockerd", "--host=unix://" + DOCKER_SOCKET],
-        request["environment"],
+        environment,
     )
 
 
@@ -209,13 +212,27 @@ def activate(listener, daemon):
     return daemon
 
 
+def observe_activity(listener, stopping):
+    while not stopping.is_set():
+        try:
+            client, _ = listener.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        with client:
+            try:
+                client.sendall(activity())
+            except OSError:
+                pass
+
+
 def serve():
     daemon = None
-    stopping = False
+    stopping = threading.Event()
 
     def stop(_signal, _frame):
-        nonlocal stopping
-        stopping = True
+        stopping.set()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -228,22 +245,23 @@ def serve():
             observation.bind(ACTIVITY)
             os.chmod(ACTIVITY, 0o666)
             observation.listen()
+            observation.settimeout(0.25)
+            for _ in range(ACTIVITY_WORKERS):
+                threading.Thread(
+                    target=observe_activity, args=(observation, stopping), daemon=True
+                ).start()
             activation.bind(ACTIVATION)
             activation.listen()
+            activation.settimeout(1)
             with open(RUNTIME + "/ready", "x", encoding="utf-8"):
                 pass
-            while not stopping:
-                readable, _, _ = select.select([observation, activation], [], [], 1)
-                if activation in readable:
+            while not stopping.is_set():
+                try:
                     daemon = activate(activation, daemon)
-                if observation in readable:
-                    client, _ = observation.accept()
-                    with client:
-                        try:
-                            client.sendall(activity())
-                        except OSError:
-                            pass
+                except TimeoutError:
+                    continue
     finally:
+        stopping.set()
         if daemon is not None and daemon.poll() is None:
             daemon.terminate()
             try:

@@ -45,19 +45,27 @@ const sudoers = '/etc/sudoers.d/cairn'
 const sudoersBackup = `${sudoers}.probe-backup`
 const restoreRule = `/usr/bin/mv ${sudoersBackup} ${sudoers}`
 
-function restrictDockerSudo(legacy = false) {
-  const rules = legacy
-    ? [`node ALL=(root) NOPASSWD: /usr/bin/docker info, /usr/bin/docker ps, /usr/bin/dockerd --host=unix\\:///var/run/docker.sock, ${restoreRule}`]
-    : [
-        'Defaults:node secure_path="/opt/cairn-docker-probe:/usr/sbin:/usr/bin:/sbin:/bin"',
-        'Defaults!/opt/cairn-docker-probe/dockerd env_keep += "CAIRN_DOCKER_FIXTURE"',
-        'Defaults!/usr/bin/docker log_input, iolog_dir="/run/cairn-docker-audit"',
-        `node ALL=(root) NOPASSWD: /usr/bin/docker, /opt/cairn-docker-probe/dockerd, ${restoreRule}`,
-      ]
+function restrictDockerSudo(mode = 'managed') {
+  const rules = {
+    'legacy-allowlist': [
+      'Defaults:node listpw=always',
+      `node ALL=(root) NOPASSWD: /usr/bin/docker info, /usr/bin/docker ps, /usr/bin/dockerd --host=unix\\:///var/run/docker.sock, ${restoreRule}`,
+    ],
+    'legacy-terminal': [
+      'Defaults!/usr/bin/dockerd requiretty',
+      `node ALL=(root) NOPASSWD: /usr/bin/docker, /usr/bin/dockerd, ${restoreRule}`,
+    ],
+    'managed': [
+      'Defaults:node secure_path="/opt/cairn-docker-probe:/usr/sbin:/usr/bin:/sbin:/bin"',
+      'Defaults!/opt/cairn-docker-probe/dockerd env_keep += "CAIRN_DOCKER_FIXTURE"',
+      'Defaults!/usr/bin/docker log_input, iolog_dir="/run/cairn-docker-audit"',
+      `node ALL=(root) NOPASSWD: /usr/bin/docker, /opt/cairn-docker-probe/dockerd, ${restoreRule}`,
+    ],
+  }[mode]
 
   sudo(process.execPath, '-e', `
     const fs = require('node:fs')
-    if (!${legacy}) {
+    if (${mode === 'managed'}) {
       const directory = '/opt/cairn-docker-probe'
       fs.mkdirSync(directory, { recursive: true })
       fs.writeFileSync(directory + '/dockerd',
@@ -126,10 +134,13 @@ async function assertActivity(containers) {
 
 async function main() {
   const mode = process.argv[2]
-  if (mode === 'legacy-allowlist') {
-    restrictDockerSudo(true)
+  if (mode === 'legacy-allowlist' || mode === 'legacy-terminal') {
+    restrictDockerSudo(mode)
     try {
-      execFileSync('/usr/local/bin/docker', ['ps'], { timeout: 25000 })
+      if (mode === 'legacy-terminal')
+        execFileSync('/usr/bin/script', ['-q', '-e', '-c', '/usr/local/bin/docker ps', '/dev/null'], { timeout: 30000 })
+      else
+        execFileSync('/usr/local/bin/docker', ['ps'], { timeout: 25000 })
       assert.equal(existsSync('/var/run/docker.sock'), true)
     }
     finally {
@@ -147,7 +158,7 @@ async function main() {
       '--no-new-privs',
       '/usr/local/bin/docker',
       'info',
-    ], { timeout: 10000, stdio: 'pipe' }), error => error.status === 1)
+    ], { timeout: 35000, stdio: 'pipe' }), error => error.status === 1)
     assert.equal(existsSync('/var/run/docker.sock'), false, 'A caller that cannot elevate cannot start Docker')
   }
 

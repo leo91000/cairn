@@ -2,9 +2,10 @@
 # The guest owns dockerd even when the first client runs inside a managed turn.
 set -eu
 uid=$(/usr/bin/id -u)
-if [ "$uid" -ne 0 ] &&
-   { [ "$uid" -ne 1000 ] || [ "$(/usr/bin/id -g)" -ne 1000 ] || [ "$(/usr/bin/id -G)" != 1000 ]; }; then
-  # Manual identities outside Cairn's managed guest retain their stock launcher.
+if ( : </dev/tty ) 2>/dev/null ||
+   { [ "$uid" -ne 0 ] &&
+     { [ "$uid" -ne 1000 ] || [ "$(/usr/bin/id -g)" -ne 1000 ] || [ "$(/usr/bin/id -G)" != 1000 ]; }; }; then
+  # Manual terminals and identities retain the stock launcher.
   exec /oldroot/usr/local/bin/docker "$@"
 fi
 if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
@@ -28,8 +29,7 @@ if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
   if [ "$status" -ne 0 ]; then
     # A retained argument allowlist can reject the plugin before any request
     # was sent. Release the lock and leave the stock command to live sudo.
-    if [ "$status" -eq 75 ] &&
-       sudo -n -l -- dockerd --host=unix:///var/run/docker.sock >/dev/null 2>&1; then
+    if [ "$status" -eq 75 ]; then
       exec /oldroot/usr/local/bin/docker "$@"
     fi
     exit 1
