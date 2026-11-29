@@ -109,14 +109,16 @@ retirement still prevents another expiry when its node disconnects.
 A routine disk retirement or an explicit purge already in progress also
 defers early expiry until the controller acknowledges deletion and reports
 fresh capacity. While the controller is deleting files, ordinary admission
-can still use the unchanged pre-delete observation. Admission and growth use
-a newer sample after acknowledgment. A ready fallback can proceed after the
+and growth can use the fresh pre-delete budget with current commitments and
+tighter observed limits applied. They can count the reclaimed space after
+acknowledgment and a newer sample. A ready fallback can proceed after the
 reclaim wait expires.
 A permanent revocation clears the placement barrier, with no credit for
 unconfirmed disk erasure.
 [ADR-0083](0083-local-conversation-disks-without-s3.md) defines the expiration
 contract. Queued work takes no reservation. An active conversation's existing
-allowance is never reduced.
+allowance is never reduced. Early expiry also preserves stopped turns that
+offer a resume from their saved environment.
 The manager can request a reclamation measurement when its pending startup
 reservations are not yet visible to the controller. The quota and aggregate
 pool counters can change independently during a heartbeat. Without coherent
@@ -146,6 +148,8 @@ that attempt after setup. Legacy journals can enter the existing conversion path
 with a full allowance. An unverified retained quota cannot justify expiry of
 another environment. Unrelated staging still reduces physical headroom.
 Early expiry requires a seed that can pass the transfer limit on a cache miss.
+Measured preparation reserves cache publication space when the frozen skills
+produce a cache key.
 
 Node inventory exposes fresh local usage, unused grants, host free space and
 reserves, and last-reported unpublished journal bytes through the existing UI

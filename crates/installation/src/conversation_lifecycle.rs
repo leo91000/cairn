@@ -526,6 +526,14 @@ pub(crate) fn pressure_victim(
     {
         return Ok(None);
     }
+    // A stopped turn can still offer an explicit resume from its saved work.
+    if run.status.is_resumable()
+        && run.resume_available
+        && crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?
+            .is_some_and(|saved| saved.prepared().is_some())
+    {
+        return Ok(None);
+    }
     Ok(Some(activity).max(run.finished_at))
 }
 
@@ -897,6 +905,69 @@ mod tests {
             Some(100)
         ));
         assert!(!inactive_due(&json!({ "createdAt": 1 }), Some(100)));
+    }
+
+    #[tokio::test]
+    async fn pressure_preserves_a_stopped_turn_with_a_saved_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let node = crate::config::id();
+                let run = crate::config::id();
+                let chat = crate::config::id();
+                let sampled = now();
+                let activity = sampled - DAY;
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
+                        "resumeAvailable": true, "sessionId": "saved-session",
+                        "createdAt": activity, "finishedAt": activity,
+                    }),
+                    None,
+                )?;
+                db.update_run_placement(
+                    &run,
+                    crate::nodes::run_placement::PlacementChanges {
+                        node_id: Some(Some(node.clone())),
+                        ..Default::default()
+                    },
+                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": chat, "runId": run, "lastActivityAt": activity,
+                }))?;
+                assert_eq!(pressure_victim(db, &run, &node, sampled)?, Some(activity));
+
+                crate::worker::checkpoint::RunCheckpoint::from_value(json!({
+                    "prepared": {"backend": "native", "isolated": true},
+                }))?
+                .store_in(db, &run)?;
+                for status in [
+                    RunStatus::Failed,
+                    RunStatus::Interrupted,
+                    RunStatus::Cancelled,
+                ] {
+                    db.change_run(
+                        &run,
+                        crate::runs::RunChanges {
+                            status: Some(status),
+                            ..Default::default()
+                        },
+                    )?;
+                    assert_eq!(pressure_victim(db, &run, &node, sampled)?, None);
+                }
+                db.change_run(
+                    &run,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Succeeded),
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(pressure_victim(db, &run, &node, sampled)?, Some(activity));
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

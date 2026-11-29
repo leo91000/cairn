@@ -801,7 +801,7 @@ impl Snapshot {
 
     /// The best node for `request`, or why none can take it now.
     fn select(&self, db: &Db<'_>, request: &Request, configured: bool) -> Result<Candidate> {
-        use super::disk_capacity::{observation, pressure_sample};
+        use super::disk_capacity::{AdmissionCapacity, admission_capacity, observation};
         use crate::environment_expiration::{ReclaimState, pressure_reclaim_state};
 
         let fleet = self.fleet();
@@ -814,24 +814,16 @@ impl Snapshot {
             {
                 continue;
             }
-            let sample = observation(node);
-            let pressure = sample
-                .as_ref()
-                .map(|sample| pressure_sample(db, node, sample))
-                .transpose()?
-                .flatten();
-            let current = pressure.as_ref().zip(sample.as_ref());
-            if crate::native::policy::node_native(node)
-                && !crate::environment_expiration::usable_capacity_sample(
-                    db,
-                    text(node, "id"),
-                    pressure.as_ref().map(|pressure| &pressure.stamp),
-                    sample.as_ref().map_or(0, |sample| sample.captured_at),
-                )?
-            {
+            let Some(AdmissionCapacity {
+                node: admission_node,
+                pressure,
+            }) = admission_capacity(db, node)?
+            else {
                 full.push(fleet.describe(request, node)?);
                 continue;
-            }
+            };
+            let sample = observation(&admission_node);
+            let current = pressure.as_ref().zip(sample.as_ref());
             let model = current.map_or(DiskModel::Legacy, |(pressure, sample)| {
                 pressure.admission_model(node, &self.attempts, sample, request.run_id())
             });
@@ -850,22 +842,11 @@ impl Snapshot {
                     )
                 })
                 .transpose()?;
-            if let Some(ReclaimState::Waiting(before)) = &release
-                && before.belongs_to(request.run)
-            {
-                full.push(fleet.describe(request, node)?);
-                continue;
-            }
             if let Some(ReclaimState::Waiting(before) | ReclaimState::Failed(before)) = release {
-                // Only the original fresh observation is known to exclude a
-                // partial unlink. A later report can mix freed bytes and new writes.
-                if !before.same_observation {
-                    full.push(fleet.describe(request, node)?);
-                    continue;
-                }
                 reuse = request.run_id() != before.victim;
             }
-            let Some(headroom) = fleet.fit(request, node, &resources, model, reuse)? else {
+            let Some(headroom) = fleet.fit(request, &admission_node, &resources, model, reuse)?
+            else {
                 full.push(fleet.describe(request, node)?);
                 continue;
             };
@@ -3008,7 +2989,9 @@ mod tests {
                 );
                 observation.stamp = Some(pressure_sample.stamp.clone());
                 observation.staging = Some(super::super::disk_capacity::StagingCapacity {
-                    headroom_bytes: 512 * MIB, ..staging
+                    // This frozen seed has no cacheable skills. Its staging
+                    // is permitted with less than the optional cache margin.
+                    headroom_bytes: 12 * MIB, free_inodes: 16, ..staging
                 });
                 observation.reclaimable = pressure_sample.reclaimable.clone();
                 publish(&mut reporting, &mut observation)?;
@@ -3521,9 +3504,7 @@ mod tests {
                 assert_eq!(snapshot.select(db, &resuming, true)?.node["id"], primary);
 
                 // Unlink may restore space before the controller durably acknowledges
-                // deletion. After another writer uses some of that space, neither
-                // the old nor the new sample can show that the small request fits
-                // without the deletion.
+                // deletion. Work that already fits in the baseline can still proceed.
                 let mut retirement = db.list("environment-retirements")?.remove(0);
                 retirement["error"] = "The node did not acknowledge retirement.".into();
                 db.put("environment-retirements", &retirement)?;
@@ -3531,12 +3512,25 @@ mod tests {
                 let mut sample = super::super::disk_capacity::observation(&refreshed).unwrap();
                 sample.free_bytes = 18 * 1024 * MIB;
                 sample.used_bytes = 82 * 1024 * MIB;
+                sample.staging = Some(staging);
                 sample.stamp = Some(serde_json::from_value(json!({
                     "bootId": "fixture", "bootMs": 20,
                 }))?);
                 publish(&mut refreshed, &mut sample)?;
                 snapshot.nodes[0] = refreshed;
                 assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+                assert_eq!(snapshot.select(db, &small, true)?.node["id"], primary);
+
+                // A newer controller copy consumes part of the original budget.
+                let mut staging_copy = snapshot.nodes[0].clone();
+                let mut sample = super::super::disk_capacity::observation(&staging_copy).unwrap();
+                sample.staging = Some(staging);
+                sample.stamp = Some(serde_json::from_value(json!({
+                    "bootId": "fixture", "bootMs": 21,
+                }))?);
+                sample.pool_staging_bytes = 5 * 1024 * MIB;
+                publish(&mut staging_copy, &mut sample)?;
+                snapshot.nodes[0] = staging_copy;
                 assert_eq!(snapshot.select(db, &small, true)?.node["id"], fallback);
                 // An unstamped report during controller renegotiation still
                 // cannot admit work that depends on the unacknowledged deletion.

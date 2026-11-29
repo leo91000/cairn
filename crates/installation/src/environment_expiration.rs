@@ -88,6 +88,7 @@ fn pressure_reclaim_key(node: &str) -> String {
 pub(crate) fn abandon_revoked_reclaim(db: &Db<'_>, node: &str) -> Result<()> {
     db.remove(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))?;
     db.remove(DISK_RELEASES, &disk_release_key(node))?;
+    crate::nodes::disk_capacity::forget_retirement_baseline(db, node)?;
     db.0.execute(
         "DELETE FROM records WHERE kind IN (?1,?2) AND json_extract(data, '$.nodeId')=?3",
         [PURGE_RELEASES, DISK_DELETIONS, node],

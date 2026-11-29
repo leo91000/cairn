@@ -220,6 +220,7 @@ pub(crate) struct GrowthRequest {
 }
 
 const PRESSURE_SAMPLES: &str = "native-capacity-samples";
+const RETIREMENT_BASELINES: &str = "native-capacity-retirement-baselines";
 const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
 const STAGE_RESERVATIONS: &str = "native-stage-reservations";
 
@@ -492,6 +493,29 @@ impl Model {
 }
 
 impl PressureSample {
+    fn limit_staging(&mut self, latest: &Self) -> bool {
+        let (baseline, current) = match (&mut self.staging, latest.staging) {
+            (None, None) => return true,
+            (Some(baseline), Some(current)) => (baseline, current),
+            _ => return false,
+        };
+        if baseline.allocation_unit != current.allocation_unit
+            || baseline.work_quota != current.work_quota
+            || baseline.shares_pool != current.shares_pool
+        {
+            return false;
+        }
+        baseline.headroom_bytes = baseline.headroom_bytes.min(current.headroom_bytes);
+        baseline.headroom_deficit_bytes = baseline
+            .headroom_deficit_bytes
+            .max(current.headroom_deficit_bytes);
+        baseline.free_inodes = baseline.free_inodes.min(current.free_inodes);
+        baseline.work_pool_free_inodes = baseline
+            .work_pool_free_inodes
+            .min(current.work_pool_free_inodes);
+        true
+    }
+
     pub(super) fn pending_staging(&self) -> (u64, u64, u64) {
         (
             self.pending_staging.pending_bytes(),
@@ -679,18 +703,23 @@ pub(super) fn pressure_sample(
     let Some(value) = db.get(PRESSURE_SAMPLES, &key)? else {
         return Ok(None);
     };
+    load_pressure_sample(db, text(node, "id"), observation, value)
+}
+
+fn load_pressure_sample(
+    db: &Db<'_>,
+    node: &str,
+    observation: &Observation,
+    value: Value,
+) -> Result<Option<PressureSample>> {
     if value["capturedAt"] != observation.captured_at {
         return Ok(None);
     }
     let Ok(mut pressure) = serde_json::from_value::<PressureSample>(value) else {
         return Ok(None);
     };
-    pressure.pending_staging = pending_stages(
-        db,
-        text(node, "id"),
-        &pressure.stamp,
-        &pressure.prepared_work_attempts,
-    )?;
+    pressure.pending_staging =
+        pending_stages(db, node, &pressure.stamp, &pressure.prepared_work_attempts)?;
     Ok(Some(pressure))
 }
 
@@ -760,6 +789,33 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
     value.is_current().then_some(value)
 }
 
+fn retirement_baseline_key(node: &str) -> String {
+    format!("{RETIREMENT_BASELINES}:{node}")
+}
+
+pub(crate) fn forget_retirement_baseline(db: &Db<'_>, node: &str) -> Result<()> {
+    db.remove(RETIREMENT_BASELINES, &retirement_baseline_key(node))
+}
+
+fn usable_for_admission(
+    db: &Db<'_>,
+    node: &str,
+    sample: Option<&Observation>,
+    pressure: Option<&PressureSample>,
+) -> Result<bool> {
+    use crate::environment_expiration::{
+        ReclaimState, pressure_reclaim_state, usable_capacity_sample,
+    };
+
+    let stamp = pressure.map(|pressure| &pressure.stamp);
+    let captured_at = sample.map_or(0, |sample| sample.captured_at);
+    Ok(usable_capacity_sample(db, node, stamp, captured_at)?
+        && match pressure_reclaim_state(db, node, stamp, captured_at)? {
+            ReclaimState::Available => true,
+            ReclaimState::Waiting(before) | ReclaimState::Failed(before) => before.same_observation,
+        })
+}
+
 /// Remember the exact pre-delete observation so it can still admit independent
 /// work while it is current and before a partial unlink enters telemetry.
 pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Value>> {
@@ -772,9 +828,120 @@ pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Value>
     let Some(pressure) = pressure_sample(db, &node, &sample)? else {
         return Ok(None);
     };
-    Ok(Some(
-        json!({ "capturedAt": sample.captured_at, "stamp": pressure.stamp }),
-    ))
+    let key = retirement_baseline_key(id);
+    if !usable_for_admission(db, id, Some(&sample), Some(&pressure))? {
+        // An overlapping delete inherits the observation that preceded both
+        // operations. A report taken during the first delete is ineligible.
+        return Ok(db.get(RETIREMENT_BASELINES, &key)?.and_then(|baseline| {
+            observation(&baseline)?;
+            let old =
+                serde_json::from_value::<PoolStamp>(baseline["before"]["stamp"].clone()).ok()?;
+            (pressure.stamp.boot_id == old.boot_id).then(|| baseline["before"].clone())
+        }));
+    }
+    let before = json!({ "capturedAt": sample.captured_at, "stamp": pressure.stamp });
+    let details = db.get(PRESSURE_SAMPLES, &format!("{PRESSURE_SAMPLES}:{id}"))?;
+    db.put(
+        RETIREMENT_BASELINES,
+        &json!({
+            "id": key, "before": before, "diskCapacity": node["diskCapacity"], "details": details,
+        }),
+    )?;
+    Ok(Some(before))
+}
+
+/// Ordinary grants may use fresh capacity from before an in-flight deletion.
+/// Keep the latest report for diagnostics and receipts. It can tighten this
+/// budget, but an unacknowledged unlink can never enlarge it.
+pub(super) struct AdmissionCapacity<'a> {
+    pub node: std::borrow::Cow<'a, Value>,
+    pub pressure: Option<PressureSample>,
+}
+
+pub(super) fn admission_capacity<'a>(
+    db: &Db<'_>,
+    node: &'a Value,
+) -> Result<Option<AdmissionCapacity<'a>>> {
+    use std::borrow::Cow;
+
+    let id = text(node, "id");
+    let current = observation(node);
+    let details = current
+        .as_ref()
+        .map(|sample| pressure_sample(db, node, sample))
+        .transpose()?
+        .flatten();
+    if !crate::native::policy::node_native(node)
+        || usable_for_admission(db, id, current.as_ref(), details.as_ref())?
+    {
+        return Ok(Some(AdmissionCapacity {
+            node: Cow::Borrowed(node),
+            pressure: details,
+        }));
+    }
+    let Some((current, details)) = current.zip(details) else {
+        return Ok(None);
+    };
+    let Some(mut saved) = db.get(RETIREMENT_BASELINES, &retirement_baseline_key(id))? else {
+        return Ok(None);
+    };
+    let old_details = saved["details"].take();
+    let Some(mut baseline) = observation(&saved) else {
+        return Ok(None);
+    };
+    let Some(mut old) = load_pressure_sample(db, id, &baseline, old_details)? else {
+        return Ok(None);
+    };
+    if details.stamp.after(&old.stamp).is_none()
+        || current.captured_at < baseline.captured_at
+        || old.reflink_pool != details.reflink_pool
+        || !old.limit_staging(&details)
+    {
+        return Ok(None);
+    }
+
+    baseline.free_bytes = baseline.free_bytes.min(current.free_bytes);
+    baseline.used_bytes = baseline.used_bytes.max(current.used_bytes);
+    baseline.owned_bytes.retain(|attempt, owned| {
+        current.owned_bytes.get(attempt).is_some_and(|current| {
+            *owned = (*owned).min(*current);
+            true
+        })
+    });
+    baseline.retained_bytes.retain(|run, retained| {
+        current.retained_bytes.get(run).is_some_and(|current| {
+            *retained = (*retained).min(*current);
+            true
+        })
+    });
+    old.pool_staging_bytes = old.pool_staging_bytes.max(details.pool_staging_bytes);
+    old.other_preparation_bytes = old
+        .other_preparation_bytes
+        .max(details.other_preparation_bytes);
+    for (attempt, committed) in details.preparation_bytes {
+        let previous = old.preparation_bytes.entry(attempt).or_default();
+        *previous = (*previous).max(committed);
+    }
+    old.exclusive_pool_usage = old
+        .exclusive_pool_usage
+        .zip(details.exclusive_pool_usage)
+        .and_then(|(mut baseline, current)| {
+            if baseline.matched_attempts != current.matched_attempts {
+                return None;
+            }
+            baseline.unowned_pool_bytes =
+                baseline.unowned_pool_bytes.max(current.unowned_pool_bytes);
+            baseline.outside_pool_bytes =
+                baseline.outside_pool_bytes.max(current.outside_pool_bytes);
+            baseline.usable_pool_bytes = baseline.usable_pool_bytes.min(current.usable_pool_bytes);
+            Some(baseline)
+        });
+    let mut node = node.clone();
+    node["diskCapacity"] = serde_json::to_value(baseline)?;
+    Ok(Some(AdmissionCapacity {
+        node: Cow::Owned(node),
+        pressure: Some(old),
+    }))
 }
 
 impl Observation {
@@ -1052,23 +1219,6 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         return Ok(Value::Null);
     }
     let requests = std::mem::take(&mut sample.requests);
-    let can_grow = if requests.is_empty() {
-        true
-    } else {
-        use crate::environment_expiration::{
-            ReclaimState, pressure_reclaim_state, usable_capacity_sample,
-        };
-        let id = text(node, "id");
-        let stamp = sample.stamp.as_ref();
-        let captured_at = sample.captured_at;
-        usable_capacity_sample(db, id, stamp, captured_at)?
-            && match pressure_reclaim_state(db, id, stamp, captured_at)? {
-                ReclaimState::Available => true,
-                ReclaimState::Waiting(before) | ReclaimState::Failed(before) => {
-                    before.same_observation
-                }
-            }
-    };
     let measurement = measurement_key(text(node, "id"));
     if sample.stamp.is_none()
         || !(sample.measuring_reclaimable
@@ -1078,27 +1228,19 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         db.remove(PRESSURE_MEASUREMENTS, &measurement)?;
     }
     let mut attempts = db.attempts()?;
-    let model = if let Some(stamp) = &sample.stamp {
-        let preparations = PreparationCharges {
-            pool: sample.pool_staging_bytes,
-            other: sample.other_preparation_bytes,
-            ..pending_stages(db, text(node, "id"), stamp, &sample.prepared_work_attempts)?
-        };
-        model(
-            sample.reflink_pool,
-            &sample.preparation_bytes,
-            preparations,
-            node,
-            &attempts,
-        )
-        .with_distinct_usage(sample.exclusive_pool_usage.as_ref(), node, &attempts)
-    } else {
-        Model::Legacy
-    };
     let task_limit_mib = crate::task_storage::limit_mib(db)?;
     node["diskGrowthProtocol"] = 1.into();
     save_observation(db, node, &mut sample)?;
-    let waiting = if !model.negotiated() && !requests.is_empty() {
+    let admission = if requests.is_empty() {
+        None
+    } else {
+        admission_capacity(db, node)?
+    };
+    let model = admission
+        .as_ref()
+        .and_then(|capacity| capacity.pressure.as_ref())
+        .map_or(Model::Legacy, |pressure| pressure.model(node, &attempts));
+    let waiting = if admission.is_some() && !model.negotiated() {
         super::placement::waiting_disk_bytes(db, node, &attempts)?
     } else {
         0
@@ -1135,14 +1277,15 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         let allowance = if request.current_mi_b < current {
             current
         } else if request.current_mi_b == current
-            && can_grow
             && next.is_some()
-            && fits(
-                node,
-                &attempts,
-                (increment_mib * MIB).saturating_add(waiting),
-                model,
-            )
+            && admission.as_ref().is_some_and(|capacity| {
+                fits(
+                    &capacity.node,
+                    &attempts,
+                    (increment_mib * MIB).saturating_add(waiting),
+                    model,
+                )
+            })
         {
             let next = next.unwrap();
             persist_grant(db, &mut attempts[index], next)?;
@@ -1196,6 +1339,56 @@ fn persist_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deletion_keeps_the_verified_growth_budget_through_newer_heartbeats() {
+        use crate::{environment_expiration as expiration, node_fixture::DbNodeFixture};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store.transaction(|db| {
+            let gib = 1024 * MIB;
+            let id = crate::config::id();
+            let mut node = json!({
+                "id": id, "capabilities": {"backend":"native"}, "limits": {"diskMiB": 128 * 1024},
+            });
+            let stamp = |boot_ms| PoolStamp { boot_id: "node".into(), boot_ms };
+            let report_free = |node: &mut Value, boot_ms, free_gib, copying_gib| {
+                report(db, node, &json!({
+                    "protocol":1, "capturedAt":now(), "usedBytes":(128 - free_gib) * gib,
+                    "freeBytes":free_gib * gib, "ownedBytes":{}, "requests":[],
+                    "stamp":stamp(boot_ms), "poolStagingBytes":copying_gib * gib,
+                }))?;
+                db.put_node_fixture(node)?;
+                Ok::<_, crate::error::Error>(())
+            };
+            let admits = |node: &Value, additional_gib| {
+                let Some(capacity) = admission_capacity(db, node)? else {
+                    return Ok::<_, crate::error::Error>(false);
+                };
+                let attempts = [];
+                let model = capacity.pressure.as_ref().unwrap().model(node, &attempts);
+                Ok(fits(&capacity.node, &attempts, additional_gib * gib, model))
+            };
+            report_free(&mut node, 1, 24, 0)?;
+            expiration::begin_disk_deletion(db, "first", &id, None)?;
+            report_free(&mut node, 2, 80, 0)?;
+            expiration::begin_disk_deletion(db, "second", &id, Some("retirement"))?;
+            assert!(admits(&node, 16)?);
+            assert!(!admits(&node, 32)?);
+
+            expiration::finish_purge_release(db, "first", &id, Some(&stamp(3)))?;
+            report_free(&mut node, 4, 80, 12)?;
+            assert!(admits(&node, 8)?);
+            assert!(!admits(&node, 16)?);
+            expiration::finish_disk_deletion(db, "second", &id, Some("retirement"), Some(&stamp(5)))?;
+            report_free(&mut node, 5, 80, 0)?;
+            assert!(!admits(&node, 32)?);
+            report_free(&mut node, 6, 80, 0)?;
+            assert!(admits(&node, 64)?);
+            Ok(())
+        }).await.unwrap();
+    }
 
     #[test]
     fn a_negotiated_controller_keeps_protocol_one_disk_growth_compatible() {

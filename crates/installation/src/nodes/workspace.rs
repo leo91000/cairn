@@ -123,6 +123,7 @@ pub(super) fn initial_preparation_bound(run: &Value) -> InitialPreparationBound 
         super::files::MAX_ENTRIES,
         archives,
         false,
+        true,
     );
     bound.home.inodes += archives * (crate::project_archives::MAX_ARCHIVE_ENTRIES as u64 + 1);
     bound
@@ -133,12 +134,21 @@ fn preparation_bound(
     seed_entries: u64,
     archives: u64,
     requires_archives: bool,
+    cache_write_possible: bool,
 ) -> InitialPreparationBound {
+    let (cache_bytes, cache_entries) = if cache_write_possible {
+        (
+            skill_cache::CACHE_WRITE_MARGIN,
+            skill_cache::MAX_ENTRIES as u64,
+        )
+    } else {
+        (0, 0)
+    };
     let seed = payload
         + (seed_entries + 3) * super::files::ENTRY_ALLOCATION
-        + skill_cache::CACHE_WRITE_MARGIN
+        + cache_bytes
         + 2 * crate::native::disk::MIB;
-    let entries = seed_entries + skill_cache::MAX_ENTRIES as u64 + 8;
+    let entries = seed_entries + cache_entries + 8;
     // A full replacement can coexist with a partial seed and its archive cache.
     let transfers = if archives > 0 && !requires_archives {
         2
@@ -224,6 +234,7 @@ pub(super) fn prepared_seed_bound(
         partial,
         partial_without_cached_skills,
         archives,
+        skill_cache::key(&root.join("home")).is_some(),
     )?;
     // Project contents and empty home mount targets consume work quota.
     // Generated mount directories can be absent from the transferred tree.
@@ -239,6 +250,7 @@ fn measured_preparation_bound(
     partial: WorkSeed,
     partial_without_cached_skills: WorkSeed,
     archives: u64,
+    cache_write_possible: bool,
 ) -> Result<InitialPreparationBound> {
     let full_cold_fits = full.fits_transfer();
     // A cache-dependent full stream cannot be the automatic direct fallback.
@@ -251,12 +263,30 @@ fn measured_preparation_bound(
                 "The native seed exceeds the transfer limit.",
             ));
         }
-        preparation_bound(partial.payload_bytes, partial.inodes, archives, true)
+        preparation_bound(
+            partial.payload_bytes,
+            partial.inodes,
+            archives,
+            true,
+            cache_write_possible,
+        )
     } else {
-        preparation_bound(full.payload_bytes, full.inodes, archives, false)
+        preparation_bound(
+            full.payload_bytes,
+            full.inodes,
+            archives,
+            false,
+            cache_write_possible,
+        )
     };
     if archives > 0 && full_cold_fits {
-        let direct = preparation_bound(full.payload_bytes, full.inodes, 0, false);
+        let direct = preparation_bound(
+            full.payload_bytes,
+            full.inodes,
+            0,
+            false,
+            cache_write_possible,
+        );
         bound.full_seed = Some(FullSeed {
             staging_bytes: direct.staging_bytes,
             staging_inodes: direct.staging_inodes,
@@ -1669,11 +1699,11 @@ mod seed_tests {
             payload_bytes: 16,
             inodes: 12,
         };
-        let archives = measured_preparation_bound(full, full, partial, partial, 3).unwrap();
+        let archives = measured_preparation_bound(full, full, partial, partial, 3, false).unwrap();
         assert!(archives.requires_archives);
         assert!(!archives.can_justify_expiration());
-        assert!(measured_preparation_bound(full, full, partial, partial, 0).is_err());
-        assert!(measured_preparation_bound(full, full, full, full, 3).is_err());
+        assert!(measured_preparation_bound(full, full, partial, partial, 0, false).is_err());
+        assert!(measured_preparation_bound(full, full, full, full, 3, false).is_err());
     }
 
     #[tokio::test]
