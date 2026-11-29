@@ -729,13 +729,15 @@ mod tests {
         file.sync_all().unwrap();
         budget::invalidate_disk_usage(state.path()).unwrap();
         assert!(budget::committed_disk_bytes(state.path()).unwrap() >= 8 * MARGIN);
+        // Past the end too: XFS keeps speculative preallocation beyond the end of a
+        // file written to until it is closed, and those blocks count as used.
         assert_eq!(
             unsafe {
                 libc::fallocate(
                     file.as_raw_fd(),
                     libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
                     0,
-                    8 * MARGIN as i64,
+                    1 << 40,
                 )
             },
             0
