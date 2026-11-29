@@ -672,7 +672,7 @@ async fn a_pending_project_import_excludes_only_its_own_installation() {
     assert!(
         other
             .github
-            .api_calls()
+            .calls()
             .iter()
             .any(|call| call["path"] == "repos/fixture/repo")
     );
