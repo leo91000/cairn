@@ -110,8 +110,9 @@ A routine disk retirement or an explicit purge already in progress also
 defers early expiry until the controller acknowledges deletion and reports
 fresh capacity. While the controller is deleting files, ordinary admission
 and growth can use the fresh pre-delete budget with current commitments and
-tighter observed limits applied. They can count the reclaimed space after
-acknowledgment and a newer sample. A ready fallback can proceed after the
+tighter observed limits applied. An independent cache write invalidates that
+budget because an unlink can mask the new allocation. Admission and growth can
+count reclaimed space after acknowledgment and a newer sample. A ready fallback can proceed after the
 reclaim wait expires, including when an already scheduled deletion stalls.
 The wait keeps its original deadline when a newer report is fenced or a
 physical receipt arrives before its confirming report.
@@ -120,7 +121,9 @@ unconfirmed disk erasure.
 [ADR-0083](0083-local-conversation-disks-without-s3.md) defines the expiration
 contract. Queued work takes no reservation. An active conversation's existing
 allowance is never reduced. Early expiry also preserves stopped turns that
-offer a resume from their saved environment.
+offer a retry or resume from their saved environment. Retained backing
+measurements age from the start of each individual scan, and the installation
+checks the age of their heartbeat before using them.
 The manager can request a reclamation measurement when its pending startup
 reservations are not yet visible to the controller. The quota and aggregate
 pool counters can change independently during a heartbeat. Without coherent

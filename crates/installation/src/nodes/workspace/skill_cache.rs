@@ -186,6 +186,11 @@ pub(super) async fn remember(
         Err(error) => return Err(error.into()),
     }
     admit((bytes.len() as u64).saturating_add(10_240))?;
+    let _background_write = if crate::native::enabled() {
+        Some(crate::native::disk::begin_background_write(&crate::native::state_dir()).await?)
+    } else {
+        None
+    };
     crate::skills::private_dir(cache).await?;
     let mut candidates = std::fs::read_dir(cache)?
         .filter_map(|entry| {

@@ -73,6 +73,9 @@ impl Controller {
         let stamp = disk::active_allowances_only(&self.state)
             .then(crate::nodes::disk_capacity::PoolStamp::capture)
             .flatten();
+        let background_generation = stamp
+            .as_ref()
+            .and_then(|_| disk::background_storage_generation(&self.state));
         // This phase is sampled before work-pool inode counts. A startup
         // can only spend its reserved work inodes before marking started.
         let prepared_work_attempts = if stamp.is_some() {
@@ -122,6 +125,9 @@ impl Controller {
         if observation.stamp.is_some() {
             observation.staging = staging;
             observation.control_staging_attempts = staging_attempts.unwrap_or_default();
+            observation.background_storage_generation = background_generation.filter(|before| {
+                disk::background_storage_generation(&self.state).as_ref() == Some(before)
+            });
         }
         if observation.stamp.is_none() {
             observation.reclaimable.clear();

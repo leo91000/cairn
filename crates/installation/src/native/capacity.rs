@@ -1,7 +1,9 @@
 //! Native observations and manager-issued allowances; workloads cannot grant space.
 use crate::{
     error::Result,
-    nodes::disk_capacity::{GrowthRequest, MIB, Observation, ReclaimableFootprint, RetainedQuota},
+    nodes::disk_capacity::{
+        GrowthRequest, MIB, Observation, RECLAIMABLE_FRESH_MS, ReclaimableFootprint, RetainedQuota,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -47,9 +49,15 @@ impl Default for Capacity {
 #[derive(Default)]
 struct ReclamationScan {
     measuring: bool,
-    measured_at: Option<Instant>,
-    footprints: HashMap<String, ReclaimableFootprint>,
+    footprints: HashMap<String, MeasuredFootprint>,
 }
+
+struct MeasuredFootprint {
+    started: Instant,
+    proof: ReclaimableFootprint,
+}
+
+const FOOTPRINT_AGE: Duration = Duration::from_millis(RECLAIMABLE_FRESH_MS as u64);
 
 type Targets = HashMap<String, (String, PathBuf, u64)>;
 
@@ -61,39 +69,46 @@ impl ReclamationScan {
         let Ok(mut scan) = state.lock() else {
             return (HashMap::new(), false);
         };
-        let mut current: HashMap<_, _> = targets
-            .iter()
-            .filter_map(|(run, (attempt, _, _))| {
-                scan.footprints
+        scan.footprints.retain(|run, measured| {
+            measured.started.elapsed() < FOOTPRINT_AGE
+                && targets
                     .get(run)
-                    .filter(|proof| proof.attempt_id == *attempt)
-                    .map(|proof| (run.clone(), proof.clone()))
-            })
+                    .is_some_and(|(attempt, _, _)| measured.proof.attempt_id == *attempt)
+        });
+        let current: HashMap<_, _> = scan
+            .footprints
+            .iter()
+            .map(|(run, measured)| (run.clone(), measured.proof.clone()))
             .collect();
-        let stale = scan
-            .measured_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
-        if stale {
-            current.clear();
-        }
-        if !scan.measuring && !targets.is_empty() && (stale || current.len() < targets.len()) {
+        if !scan.measuring && current.len() < targets.len() {
+            let pending: Vec<_> = targets
+                .into_iter()
+                .filter(|(run, _)| !current.contains_key(run))
+                .collect();
             scan.measuring = true;
             let state = state.clone();
             tokio::task::spawn_blocking(move || {
                 // Do not hold the controller storage gate across tree traversal.
                 // The next health report attests that each generation is still
                 // retained before publishing its result.
-                let footprints = targets
-                    .into_iter()
-                    .filter_map(|(run, (attempt_id, path, _))| {
-                        // An unreadable workload remains an unmeasured target.
-                        let bytes = super::workspace::reclaimable_bytes(&path).ok()?;
-                        Some((run, ReclaimableFootprint { bytes, attempt_id }))
-                    })
-                    .collect();
+                for (run, (attempt_id, path, _)) in pending {
+                    let started = Instant::now();
+                    // Publish each result independently. A long scan cannot
+                    // make its earliest measurements appear new when it ends.
+                    if let Ok(bytes) = super::workspace::reclaimable_bytes(&path)
+                        && started.elapsed() < FOOTPRINT_AGE
+                        && let Ok(mut scan) = state.lock()
+                    {
+                        scan.footprints.insert(
+                            run,
+                            MeasuredFootprint {
+                                started,
+                                proof: ReclaimableFootprint { bytes, attempt_id },
+                            },
+                        );
+                    }
+                }
                 if let Ok(mut scan) = state.lock() {
-                    scan.footprints = footprints;
-                    scan.measured_at = Some(Instant::now());
                     scan.measuring = false;
                 }
             });
@@ -394,6 +409,7 @@ impl Capacity {
                 prepared_work_attempts: HashSet::new(),
                 staging: None,
                 stamp: None,
+                background_storage_generation: None,
                 requests,
             })
         })
@@ -587,6 +603,45 @@ fn retained_credits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reclamation_measurements_expire_individually_during_a_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let targets = HashMap::from([
+            ("older".into(), ("first".into(), temp.path().into(), 1024)),
+            ("newer".into(), ("last".into(), temp.path().into(), 1024)),
+        ]);
+        let stamp = Instant::now();
+        let scan = Arc::new(Mutex::new(ReclamationScan {
+            measuring: true,
+            footprints: HashMap::from([
+                (
+                    "older".into(),
+                    MeasuredFootprint {
+                        started: stamp - FOOTPRINT_AGE,
+                        proof: ReclaimableFootprint {
+                            bytes: 32,
+                            attempt_id: "first".into(),
+                        },
+                    },
+                ),
+                (
+                    "newer".into(),
+                    MeasuredFootprint {
+                        started: stamp,
+                        proof: ReclaimableFootprint {
+                            bytes: 64,
+                            attempt_id: "last".into(),
+                        },
+                    },
+                ),
+            ]),
+        }));
+        let (proofs, measuring) = ReclamationScan::sample(&scan, targets);
+        assert!(measuring);
+        assert!(!proofs.contains_key("older"));
+        assert_eq!(proofs["newer"].bytes, 64);
+    }
 
     #[tokio::test]
     async fn failed_reclamation_scan_is_retried_without_zero_byte_proof() {

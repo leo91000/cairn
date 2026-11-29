@@ -2887,6 +2887,7 @@ mod tests {
                 report(db, node, &json!({
                     "protocol":1,"capturedAt":at,"usedBytes":(128*1024-free_mib)*MIB,
                     "freeBytes":free_mib*MIB,"ownedBytes":{},"requests":[],"stamp":stamp(ms),
+                    "backgroundStorageGeneration":"",
                 }))?;
                 db.put_node_fixture(node)
             };
@@ -2951,6 +2952,7 @@ mod tests {
                 let publish = |node: &mut Value,
                                sample: &mut super::super::disk_capacity::Observation| {
                     sample.observed_free_bytes.get_or_insert(sample.free_bytes);
+                    sample.background_storage_generation.get_or_insert_with(String::new);
                     super::super::disk_capacity::save_observation(db, node, sample)
                 };
                 let stamp = now();

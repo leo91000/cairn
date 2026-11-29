@@ -109,6 +109,38 @@ pub(super) fn physical_headroom_and_deficit(
 }
 
 const ACTIVE_ALLOWANCES: &str = "native-active-allowances-only";
+const BACKGROUND_WRITES: &str = "native-background-storage.lock";
+const BACKGROUND_GENERATION: &str = "native-background-storage-generation";
+
+/// These writers can consume shared blocks without a manager-side allowance.
+/// The guard covers the entire write, including publication of its cache entry.
+pub(crate) async fn begin_background_write(state: &Path) -> Result<crate::file_lock::Guard> {
+    let guard = crate::file_lock::exclusive(
+        &state.join(BACKGROUND_WRITES),
+        "Native background storage is busy.",
+    )?;
+    super::atomic_write(
+        &state.join(BACKGROUND_GENERATION),
+        crate::config::id().as_bytes(),
+    )
+    .await?;
+    Ok(guard)
+}
+
+pub(super) fn background_storage_generation(state: &Path) -> Option<String> {
+    let _guard = crate::file_lock::shared(
+        &state.join(BACKGROUND_WRITES),
+        "Native background storage is busy.",
+    )
+    .ok()?;
+    match std::fs::read_to_string(state.join(BACKGROUND_GENERATION)) {
+        Ok(generation) => crate::validation::uuid(&generation)
+            .is_ok()
+            .then_some(generation),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    }
+}
 
 pub(super) async fn use_active_allowances(state: &Path) -> Result<()> {
     let runtime = crate::nodes::component_runtime();
@@ -1204,6 +1236,27 @@ async fn staging_sample_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn background_storage_observation_requires_a_quiescent_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let initial = background_storage_generation(state).unwrap();
+        let writing = begin_background_write(state).await.unwrap();
+        assert!(background_storage_generation(state).is_none());
+        drop(writing);
+        let first = background_storage_generation(state).unwrap();
+        assert_ne!(first, initial);
+        assert_eq!(
+            background_storage_generation(state).as_deref(),
+            Some(first.as_str())
+        );
+        drop(begin_background_write(state).await.unwrap());
+        assert_ne!(
+            background_storage_generation(state).as_deref(),
+            Some(first.as_str())
+        );
+    }
 
     #[tokio::test]
     async fn project_ingress_is_attributed_to_the_workload_instead_of_its_receipt_id() {

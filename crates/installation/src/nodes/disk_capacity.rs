@@ -6,6 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) const MIB: u64 = 1_048_576;
 pub(crate) const STEP_MIB: u64 = 8192;
+/// Bound both the controller measurement and the published sample to this
+/// age so a destructive claim uses retained evidence at most 30 seconds old.
+pub(crate) const RECLAIMABLE_FRESH_MS: u32 = 15_000;
 pub(crate) const NATIVE_SLOT_OCCUPIED: &str = "The native execution slot is occupied.";
 pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks preparation headroom.";
 
@@ -184,6 +187,8 @@ pub(crate) struct Observation {
     pub staging: Option<StagingCapacity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<PoolStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_storage_generation: Option<String>,
     pub requests: Vec<GrowthRequest>,
 }
 
@@ -192,6 +197,7 @@ pub(crate) struct Observation {
 // making admission decisions after this controller has negotiated once.
 const NATIVE_REPORT_FIELDS: &[&str] = &[
     "stamp",
+    "backgroundStorageGeneration",
     "observedFreeBytes",
     "retainedQuota",
     "reclaimable",
@@ -255,6 +261,8 @@ const STAGE_RESERVATIONS: &str = "native-stage-reservations";
 #[serde(rename_all = "camelCase")]
 pub(super) struct PressureSample {
     pub stamp: PoolStamp,
+    #[serde(default)]
+    background_storage_generation: Option<String>,
     #[serde(default)]
     pub observed_free_bytes: Option<u64>,
     #[serde(default)]
@@ -795,6 +803,9 @@ fn load_pressure_sample(
     let Ok(mut pressure) = serde_json::from_value::<PressureSample>(value) else {
         return Ok(None);
     };
+    if now().saturating_sub(observation.captured_at) >= i64::from(RECLAIMABLE_FRESH_MS) {
+        pressure.reclaimable.clear();
+    }
     pressure.reconcile_pending_staging(db, node)?;
     Ok(Some(pressure))
 }
@@ -825,6 +836,7 @@ pub(super) fn save_observation(
                 "id": id,
                 "capturedAt": sample.captured_at,
                 "stamp": stamp,
+                "backgroundStorageGeneration": sample.background_storage_generation.take(),
                 "observedFreeBytes": sample.observed_free_bytes.take(),
                 "retainedQuota": std::mem::take(&mut sample.retained_quota),
                 "reclaimable": std::mem::take(&mut sample.reclaimable),
@@ -860,6 +872,7 @@ pub(super) fn save_observation(
     sample.other_preparation_bytes = 0;
     sample.prepared_work_attempts.clear();
     sample.staging = None;
+    sample.background_storage_generation = None;
     node["diskCapacity"] = serde_json::to_value(sample)?;
     Ok(())
 }
@@ -908,6 +921,9 @@ pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Value>
     let Some(pressure) = pressure_sample(db, &node, &sample)? else {
         return Ok(None);
     };
+    if pressure.background_storage_generation.is_none() {
+        return Ok(None);
+    }
     let key = retirement_baseline_key(id);
     if !usable_for_admission(db, id, Some(&sample), Some(&pressure))? {
         // An overlapping delete inherits the observation that preceded both
@@ -974,6 +990,8 @@ pub(super) fn admission_capacity<'a>(
     };
     if details.stamp.after(&old.stamp).is_none()
         || current.captured_at < baseline.captured_at
+        || details.background_storage_generation.is_none()
+        || details.background_storage_generation != old.background_storage_generation
         || old.reflink_pool != details.reflink_pool
         || !old.limit_staging(&details)
     {
@@ -1285,6 +1303,10 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || sample.owned_bytes.len() > 4096
         || sample.prepared_work_attempts.len() > 4096
         || sample
+            .background_storage_generation
+            .as_ref()
+            .is_some_and(|value| !value.is_empty() && crate::validation::uuid(value).is_err())
+        || sample
             .exclusive_pool_usage
             .as_ref()
             .is_some_and(|basis| basis.matched_attempts.len() > 4096)
@@ -1447,6 +1469,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn aged_capacity_remains_usable_without_crediting_old_footprints() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let mut node = json!({"id":"node","capabilities":{"backend":"native"}});
+                let mut sample = json!({
+                    "protocol":1,"capturedAt":now(),"usedBytes":10,"freeBytes":20,
+                    "ownedBytes":{},"requests":[],"stamp":{"bootId":"fixture","bootMs":1},
+                    "reclaimable":{"retained":{"bytes":8,"attemptId":"finished"}},
+                });
+                report(db, &mut node, &sample)?;
+                assert_eq!(
+                    pressure_sample(db, &node, &observation(&node).unwrap())?
+                        .unwrap()
+                        .reclaimable["retained"]
+                        .bytes,
+                    8
+                );
+                let aged = now() - i64::from(RECLAIMABLE_FRESH_MS) - 1;
+                sample["capturedAt"] = aged.into();
+                // Persist a second node's older heartbeat without rolling back the first.
+                node["id"] = "older-node".into();
+                node["diskCapacity"] = Value::Null;
+                report(db, &mut node, &sample)?;
+                let observation = observation(&node).unwrap();
+                assert_eq!(observation.free_bytes, 20);
+                assert!(
+                    pressure_sample(db, &node, &observation)?
+                        .unwrap()
+                        .reclaimable
+                        .is_empty()
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn staging_receipts_count_once_without_hiding_unrelated_copies() {
         use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
         let directory = tempfile::tempdir().unwrap();
@@ -1515,6 +1577,7 @@ mod tests {
                     "protocol":1, "capturedAt":now(), "usedBytes":(128 - free_gib) * gib,
                     "freeBytes":free_gib * gib, "ownedBytes":{}, "requests":[],
                     "stamp":stamp(boot_ms), "poolStagingBytes":copying_gib * gib,
+                    "backgroundStorageGeneration":"",
                 }))?;
                 db.put_node_fixture(node)?;
                 Ok::<_, crate::error::Error>(())
@@ -1543,6 +1606,17 @@ mod tests {
             assert!(!admits(&node, 32)?);
             report_free(&mut node, 6, 80, 0)?;
             assert!(admits(&node, 64)?);
+
+            // Ten GiB of unacknowledged deletion can hide a new four GiB
+            // cache allocation in both the raw used and free counters.
+            report_free(&mut node, 7, 34, 0)?;
+            expiration::begin_disk_deletion(db, "masked", &id, None)?;
+            report(db, &mut node, &json!({
+                "protocol":1,"capturedAt":now(),"usedBytes":88*gib,"freeBytes":40*gib,
+                "ownedBytes":{},"requests":[],"stamp":stamp(8),
+                "backgroundStorageGeneration":crate::config::id(),
+            }))?;
+            assert!(!admits(&node, 32)?);
             Ok(())
         }).await.unwrap();
     }

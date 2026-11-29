@@ -528,9 +528,11 @@ pub(crate) fn pressure_victim(
     }
     // A stopped turn can still offer an explicit resume from its saved work.
     if run.status.is_resumable()
-        && run.resume_available
-        && crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?
-            .is_some_and(|saved| saved.prepared().is_some())
+        && run.workspace_cleaned_at.is_none()
+        && !chat.cancelled_by_deletion
+        && !chat.session_restart_requested
+        && let Some(current) = db.run(run_id)?
+        && crate::worker::control::has_saved_work_resume(db, &current, &run)?
     {
         return Ok(None);
     }
@@ -964,6 +966,34 @@ mod tests {
                     },
                 )?;
                 assert_eq!(pressure_victim(db, &run, &node, sampled)?, Some(activity));
+
+                // A provider restart can retain an initialized workspace while
+                // clearing the previous session and its resume flag.
+                db.change_run(
+                    &run,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Failed),
+                        resume_available: Some(false),
+                        session_id: Some(None),
+                        boundary: Some(json!({"chatExecution":{"messageId":crate::config::id()}})),
+                        ..Default::default()
+                    },
+                )?;
+                let mut checkpoint = crate::worker::checkpoint::RunCheckpoint::from_value(json!({
+                    "launched": false, "workspaceInitialized": true,
+                    "prepared": {"backend":"native","isolated":true},
+                }))?;
+                checkpoint.store_in(db, &run)?;
+                assert_eq!(pressure_victim(db, &run, &node, sampled)?, None);
+                checkpoint.launched = Some(true);
+                checkpoint.store_in(db, &run)?;
+                assert_eq!(pressure_victim(db, &run, &node, sampled)?, Some(activity));
+                checkpoint.launched = Some(false);
+                checkpoint.store_in(db, &run)?;
+                assert_eq!(
+                    crate::worker::control::requeue(db, &run, None, None, None, None)?["status"],
+                    "queued",
+                );
                 Ok(())
             })
             .await

@@ -11,6 +11,11 @@ async fn download(
     budget: u64,
     stop: &CancellationToken,
 ) -> Result<std::fs::File> {
+    let _background_write = if crate::native::enabled() {
+        Some(crate::native::disk::begin_background_write(&crate::native::state_dir()).await?)
+    } else {
+        None
+    };
     let mut admission = None;
     download_admitted(
         root,
