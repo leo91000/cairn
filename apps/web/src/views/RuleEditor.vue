@@ -217,7 +217,9 @@ function chooseTrigger(key: string) {
   const next = catalog.value?.hooks.find(entry => triggerKey(entry.trigger) === key)
   if (!next || !definition.value)
     return
-  const trigger: HookRuleTrigger = next.trigger
+  // The event already chosen keeps its own settings, such as the Clock's schedule.
+  const same = triggerChosen.value && key === triggerKey(definition.value.trigger)
+  const trigger: HookRuleTrigger = same ? definition.value.trigger : next.trigger
   const kept = next.agentIds.includes(definition.value.executionAgentId)
   const agent = kept ? definition.value.executionAgentId : next.agentIds[0] ?? definition.value.executionAgentId
   definition.value = { ...definition.value, trigger, executionAgentId: agent }
@@ -926,7 +928,7 @@ onBeforeUnmount(() => {
       v-if="picker === 'agent' && definition"
       title="With whose rights?"
       sheet
-      @close="picker = null"
+      @close="picker = null; scheduleNext = false"
     >
       <div class="grid gap-1 px-4 pt-3 pb-5">
         <button
@@ -961,11 +963,19 @@ onBeforeUnmount(() => {
       sheet
       @close="picker = null"
     >
-      <div class="px-6 py-5">
+      <div class="grid gap-3 px-6 py-5">
         <ClockScheduleFields
           :key="`${rule?.id ?? ''}:${clockFieldsGeneration}:${loadedDefinition}`"
           v-model="definition.trigger"
         />
+        <!-- Shown here too: the sheet covers the start node and the nudge. -->
+        <p
+          v-for="problem in general.filter(entry => entry.path.startsWith('/trigger'))"
+          :key="problem.path + problem.message"
+          class="m-0! flex items-start gap-1.5 text-xs font-semibold text-coral"
+        >
+          <Icon :name="CircleAlert" :size="14" class="mt-px shrink-0" />{{ problem.message }}
+        </p>
       </div>
     </Modal>
     <Modal

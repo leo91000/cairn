@@ -770,9 +770,15 @@ fun RuleEditorScreen(
                 val agent =
                     if (kept) definition.text("executionAgentId")
                     else next.agentIds.firstOrNull().orEmpty()
+                // The event already chosen keeps its own settings, such as the Clock's schedule.
+                val nextTrigger = wireJson.encodeToJsonElement(next.trigger)
+                val same =
+                    triggerChosen &&
+                        triggerKey(nextTrigger) == triggerKey(definition.obj("trigger"))
                 update(
                     definition.patch(
-                        "trigger" to wireJson.encodeToJsonElement(next.trigger),
+                        "trigger" to
+                            (if (same) definition.obj("trigger") ?: nextTrigger else nextTrigger),
                         "executionAgentId" to JsonPrimitive(agent),
                     )
                 )
@@ -791,7 +797,10 @@ fun RuleEditorScreen(
                 hook,
                 current = definition.text("executionAgentId"),
                 agentName = { ruleAgentName(state, it) },
-                dismiss = { picker = "" },
+                dismiss = {
+                    picker = ""
+                    scheduleNext = false
+                },
             ) {
                 update(definition.patch("executionAgentId" to JsonPrimitive(it)))
                 agentChosen = true
@@ -827,6 +836,17 @@ fun RuleEditorScreen(
                             )
                         }
                     }
+                    // Shown here too: the sheet covers the start node and the nudge.
+                    if (showProblems)
+                        problems
+                            .filter { it.path.startsWith("/trigger") }
+                            .forEach { problem ->
+                                Text(
+                                    problem.message,
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
                     TextButton(
                         onClick = { picker = "" },
                         Modifier.align(androidx.compose.ui.Alignment.End),

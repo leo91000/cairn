@@ -549,6 +549,11 @@ test('choosing the clock asks when it runs, from its start node', async ({ page,
   // The start node reopens it.
   await page.getByRole('button', { name: 'Change the schedule', exact: true }).click()
   await expect(schedule.getByRole('textbox', { name: 'Cron (five fields)' })).toHaveValue('15 10 * * 1')
+  await schedule.getByRole('button', { name: 'Close dialog', exact: true }).click()
+  // Choosing the Clock again keeps its schedule.
+  await page.getByRole('button', { name: 'Change what starts the rule: Clock', exact: true }).click()
+  await page.getByRole('dialog', { name: 'What starts the rule?', exact: true }).getByRole('button', { name: /^Clock/ }).click()
+  await expect(schedule.getByRole('textbox', { name: 'Cron (five fields)' })).toHaveValue('15 10 * * 1')
 })
 
 test('a catalog load failure explains disabled creation and can be retried', async ({ page, workspace }) => {
