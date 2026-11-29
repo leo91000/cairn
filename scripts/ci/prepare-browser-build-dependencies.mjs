@@ -5,42 +5,55 @@ import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 
 const sourceFile = '/etc/apt/sources.list.d/ubuntu.sources'
+const azureUbuntuHost = 'azure.archive.ubuntu.com'
+const mirrorLists = [
+  { file: '/etc/apt/cairn-browser-archive.mirrors', fallbackHost: 'archive.ubuntu.com' },
+  { file: '/etc/apt/cairn-browser-security.mirrors', fallbackHost: 'security.ubuntu.com' },
+]
 const dependencyCommand = [
   'apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update -qq',
   'apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=20 install -y --no-install-recommends build-essential curl libclang-dev libssl-dev pkg-config',
 ].join('\n')
 
-export function canonicalBrowserUbuntuSources(contents) {
-  if (/^URIs:[^\n]*\n(?:[ \t]*#[^\n]*\n)*[ \t]+\S/im.test(contents))
+function sourceMirrorList(value) {
+  const existing = mirrorLists.find(({ file }) => value === `mirror+file:${file}`)
+  if (existing)
+    return existing
+
+  let source
+  try {
+    source = new URL(value)
+  }
+  catch {
     throw new Error('CI_BROWSER_PACKAGES_UNSUPPORTED_SOURCES')
+  }
+
+  if (!['http:', 'https:'].includes(source.protocol)
+    || source.port || source.username || source.password || source.search || source.hash
+    || !['/ubuntu', '/ubuntu/'].includes(source.pathname)) {
+    throw new Error('CI_BROWSER_PACKAGES_UNSUPPORTED_SOURCES')
+  }
+
+  const host = source.hostname === azureUbuntuHost ? 'archive.ubuntu.com' : source.hostname
+  return mirrorLists.find(({ fallbackHost }) => host === fallbackHost)
+}
+
+export function browserUbuntuSources(contents) {
+  // Refuse source shapes outside the two signed Ubuntu entries in the pinned image.
+  if (contents.match(/^URIs:/gim)?.length !== mirrorLists.length
+    || /^URIs:[^\n]*\n(?:[ \t]*#[^\n]*\n)*[ \t]+\S/im.test(contents)) {
+    throw new Error('CI_BROWSER_PACKAGES_UNSUPPORTED_SOURCES')
+  }
+
   const seen = new Set()
   const normalized = contents.replace(/^URIs:[ \t]*(\S+)[ \t]*$/gim, (_line, value) => {
-    let source
-    try {
-      source = new URL(value)
-    }
-    catch {
+    const mirror = sourceMirrorList(value)
+    if (!mirror || seen.has(mirror))
       throw new Error('CI_BROWSER_PACKAGES_UNSUPPORTED_SOURCES')
-    }
-
-    if (!['http:', 'https:'].includes(source.protocol)
-      || source.port || source.username || source.password || source.search || source.hash
-      || !['/ubuntu', '/ubuntu/'].includes(source.pathname)) {
-      throw new Error('CI_BROWSER_PACKAGES_UNSUPPORTED_SOURCES')
-    }
-
-    const archive = ['azure.archive.ubuntu.com', 'archive.ubuntu.com'].includes(source.hostname)
-    if (!archive && source.hostname !== 'security.ubuntu.com')
-      throw new Error('CI_BROWSER_PACKAGES_UNSUPPORTED_SOURCES')
-    const host = archive ? 'archive.ubuntu.com' : 'security.ubuntu.com'
-    if (seen.has(host))
-      throw new Error('CI_BROWSER_PACKAGES_UNSUPPORTED_SOURCES')
-    seen.add(host)
-    return `URIs: https://${host}/ubuntu/`
+    seen.add(mirror)
+    return `URIs: mirror+file:${mirror.file}`
   })
-  // Refuse source shapes outside the two signed Ubuntu entries in the pinned image.
-  const remaining = normalized.replace(/^URIs: https:\/\/(?:archive|security)\.ubuntu\.com\/ubuntu\/$/gm, '')
-  if (seen.size !== 2 || /^URIs:/im.test(remaining))
+  if (seen.size !== mirrorLists.length)
     throw new Error('CI_BROWSER_PACKAGES_UNSUPPORTED_SOURCES')
   return normalized
 }
@@ -56,7 +69,12 @@ export function prepareBrowserBuildDependencies({
   const os = read('/etc/os-release', 'utf8')
   if (!/^ID=ubuntu$/m.test(os) || !/^VERSION_ID="?24\.04"?$/m.test(os))
     throw new Error('CI_BROWSER_PACKAGES_UNSUPPORTED_HOST')
-  const normalized = canonicalBrowserUbuntuSources(read(sourceFile, 'utf8'))
+  const normalized = browserUbuntuSources(read(sourceFile, 'utf8'))
+  // APT tries Azure for all Noble pockets, with the matching Ubuntu host as
+  // fallback. The local lists select transports; the original stanzas verify
+  // indexes and packages with the image's Ubuntu keyring.
+  for (const { file, fallbackHost } of mirrorLists)
+    write(file, `https://${azureUbuntuHost}/ubuntu/\tpriority:1\nhttps://${fallbackHost}/ubuntu/\tpriority:2\n`)
   write(sourceFile, normalized)
 
   // The cap covers package acquisition and configuration.

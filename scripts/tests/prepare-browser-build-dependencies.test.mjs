@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canonicalBrowserUbuntuSources, prepareBrowserBuildDependencies } from '../ci/prepare-browser-build-dependencies.mjs'
+import { browserUbuntuSources, prepareBrowserBuildDependencies } from '../ci/prepare-browser-build-dependencies.mjs'
 
 const sources = `# Preserve the Ubuntu signature configuration.
 Types: deb
@@ -14,6 +14,9 @@ Suites: noble-security
 Components: main universe restricted multiverse
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 `
+const mirrorSources = sources
+  .replace('http://azure.archive.ubuntu.com/ubuntu/', 'mirror+file:/etc/apt/cairn-browser-archive.mirrors')
+  .replace('http://security.ubuntu.com/ubuntu/', 'mirror+file:/etc/apt/cairn-browser-security.mirrors')
 
 function fixture({ status = 0, os = 'ID=ubuntu\nVERSION_ID="24.04"\n', input = sources } = {}) {
   const writes = []
@@ -34,12 +37,9 @@ function fixture({ status = 0, os = 'ID=ubuntu\nVERSION_ID="24.04"\n', input = s
 
 describe('browser Ubuntu dependency bootstrap', () => {
   it('changes only the known Ubuntu transport endpoints and keeps authenticated pockets intact', () => {
-    const normalized = canonicalBrowserUbuntuSources(sources)
-    expect(normalized).toBe(sources
-      .replace('http://azure.archive.ubuntu.com', 'https://archive.ubuntu.com')
-      .replace('http://security.ubuntu.com', 'https://security.ubuntu.com'))
-    expect(canonicalBrowserUbuntuSources(normalized)).toBe(normalized)
-    expect(canonicalBrowserUbuntuSources(sources.replace('azure.archive', 'archive'))).toBe(normalized)
+    expect(browserUbuntuSources(sources)).toBe(mirrorSources)
+    expect(browserUbuntuSources(mirrorSources)).toBe(mirrorSources)
+    expect(browserUbuntuSources(sources.replace('http://azure.archive', 'https://archive'))).toBe(mirrorSources)
   })
 
   it.each([
@@ -52,6 +52,7 @@ describe('browser Ubuntu dependency bootstrap', () => {
     ['unknown lowercase field', `${sources}\nuris: https://mirror.example.test/ubuntu/\n`],
     ['missing security source', sources.slice(0, sources.indexOf('\n\n'))],
     ['different path', sources.replace('/ubuntu/', '/other/')],
+    ['arbitrary mirror list', mirrorSources.replace('mirror+file:/etc/apt/cairn-browser-archive.mirrors', 'mirror+file:/tmp/untrusted.mirrors')],
   ])('refuses %s before any source write or package execution', (_name, input) => {
     const value = fixture({ input })
     expect(() => prepareBrowserBuildDependencies(value.options)).toThrow('CI_BROWSER_PACKAGES_UNSUPPORTED_SOURCES')
@@ -59,10 +60,22 @@ describe('browser Ubuntu dependency bootstrap', () => {
     expect(value.calls).toEqual([])
   })
 
-  it('retains the dependency set and puts update plus installation in one owned deadline', () => {
-    const value = fixture()
-    prepareBrowserBuildDependencies(value.options)
-    expect(value.writes).toEqual([['/etc/apt/sources.list.d/ubuntu.sources', canonicalBrowserUbuntuSources(sources)]])
+  it.each([
+    ['pinned image sources', sources],
+    ['previously configured sources', mirrorSources],
+  ])('writes both fixed mirror lists before one bounded APT run with %s', (_name, input) => {
+    const value = fixture({ input })
+    prepareBrowserBuildDependencies({
+      ...value.options,
+      run: (...args) => {
+        expect(value.writes).toEqual([
+          ['/etc/apt/cairn-browser-archive.mirrors', 'https://azure.archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://archive.ubuntu.com/ubuntu/\tpriority:2\n'],
+          ['/etc/apt/cairn-browser-security.mirrors', 'https://azure.archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://security.ubuntu.com/ubuntu/\tpriority:2\n'],
+          ['/etc/apt/sources.list.d/ubuntu.sources', mirrorSources],
+        ])
+        return value.options.run(...args)
+      },
+    })
     expect(value.calls).toHaveLength(1)
     const [command, args, options] = value.calls[0]
     expect(command).toBe('timeout')
@@ -72,6 +85,16 @@ describe('browser Ubuntu dependency bootstrap', () => {
     expect(args[5]).toContain('Acquire::Retries=0')
     expect(args[5]).not.toContain('allow-unauthenticated')
     expect(options).toEqual({ stdio: 'inherit' })
+  })
+
+  it('does not run APT after a mirror list write failure', () => {
+    const value = fixture()
+    const error = new Error('read-only filesystem')
+    expect(() => prepareBrowserBuildDependencies({
+      ...value.options,
+      write: () => { throw error },
+    })).toThrow(error)
+    expect(value.calls).toEqual([])
   })
 
   it.each([1, 100, 124, 137, null])('does not turn apt or supervisor status %s into success', (status) => {
