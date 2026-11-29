@@ -72,9 +72,14 @@ async function main() {
     assert.equal(receipt.exitCode, 0)
     assert.equal(receipt.timedOut, false)
     if (dockerTurn) {
-      const docker = (...args) => execFileSync('/usr/bin/sudo', ['-n', '/usr/bin/docker', ...args], { encoding: 'utf8', timeout: 15000 })
+      const sudo = (...args) => execFileSync('/usr/bin/sudo', ['-n', ...args], { encoding: 'utf8', timeout: 15000 })
+      const docker = (...args) => sudo('/usr/bin/docker', ...args)
       assert.equal(docker('inspect', '-f', '{{.State.Running}}', 'turn-supervision-probe').trim(), 'true')
       docker('rm', '-f', 'turn-supervision-probe')
+      const wrapper = '/usr/local/bin/docker'
+      const moved = `${wrapper}.probe`
+      sudo('mv', wrapper, moved)
+      sudo('mv', moved, wrapper)
       return
     }
 

@@ -42,10 +42,7 @@ export PATH=/usr/local/bin:/home/node/.local/share/mise/shims:/usr/local/share/m
 # pivot_root. Use its maintenance helpers with the retained bridge and data.
 control=/oldroot/mnt
 docker_pid=
-# Replace only the image's stock wrapper for this boot. Respect a wrapper that
-# was removed, replaced, or redirected in the writable overlay.
-if [ -x /usr/bin/dockerd ] && [ -f "$control/docker-service.py" ] && [ -x /usr/local/bin/docker ] &&
-   [ ! -L /usr/local/bin/docker ] && cmp -s /oldroot/usr/local/bin/docker /usr/local/bin/docker; then
+if [ -x /usr/bin/dockerd ] && [ -f "$control/docker-service.py" ]; then
   mkdir -m 0700 /run/cairn-docker
   /usr/bin/python3 -I -S "$control/docker-service.py" &
   docker_pid=$!
@@ -56,7 +53,19 @@ if [ -x /usr/bin/dockerd ] && [ -f "$control/docker-service.py" ] && [ -x /usr/l
     [ "$attempts" -le 50 ] || exit 1
     sleep 0.1
   done
-  mount --bind "$control/docker" /usr/local/bin/docker
+  # Upgrade only the stock wrapper and leave the path writable in the overlay.
+  docker=/usr/local/bin/docker
+  if [ -x "$docker" ] && [ ! -L "$docker" ] && cmp -s "/oldroot$docker" "$docker"; then
+    temporary=
+    if temporary=$(mktemp /usr/local/bin/.cairn-docker.XXXXXX) &&
+       install -m 0755 "$control/docker-dispatch" "$temporary" &&
+       mv -f "$temporary" "$docker"; then
+      :
+    else
+      [ -z "$temporary" ] || rm -f "$temporary"
+      echo "Could not install the guest Docker dispatcher" >&2
+    fi
+  fi
 fi
 trim_pid=
 if [ -f "$control/trim.py" ]; then

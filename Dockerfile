@@ -271,7 +271,7 @@ FROM debian:bookworm-slim AS guest-control
 RUN apt-get update && apt-get install -y --no-install-recommends squashfs-tools busybox-static && rm -rf /var/lib/apt/lists/*
 RUN mkdir /control && cp /bin/busybox /control/busybox
 COPY deploy/microvm/trim.py deploy/microvm/docker-service.py /control/
-COPY --chmod=755 deploy/microvm/docker /control/docker
+COPY --chmod=755 deploy/microvm/docker-client deploy/microvm/docker-dispatch /control/
 COPY --chmod=755 deploy/microvm/init /control/cairn-init
 RUN mksquashfs /control /control.squashfs -comp xz -processors 2 -noappend -all-root -no-progress
 
