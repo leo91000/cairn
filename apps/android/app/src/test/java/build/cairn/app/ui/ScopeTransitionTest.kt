@@ -12,7 +12,6 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.datastore.preferences.core.edit
-import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.testing.SynchronousExecutor
@@ -24,7 +23,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
-import okhttp3.mockwebserver.*
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -38,8 +41,8 @@ class ScopeTransitionTest {
     @get:Rule val compose = createComposeRule()
     private val application = ApplicationProvider.getApplicationContext<Application>()
     private lateinit var jobs: CoroutineScope
-    private val models = ViewModelStore()
-    private val server = MockWebServer()
+    private val fixtureUi = FixtureUi(compose)
+    private val origin = "https://scope-transition.invalid/"
     private val values = ConcurrentHashMap<String, String>()
     private val vault =
         object : SessionVault {
@@ -55,7 +58,7 @@ class ScopeTransitionTest {
         AtomicReference(
             Session(true, "csrf", CairnAccount("account", "a@example.test"), listOf(first, second))
         )
-    private var status = 200
+    @Volatile private var accountSessionStatus = 200
     @Volatile private var holdInstallations = false
     private val installationsReleased = CountDownLatch(1)
     private lateinit var vm: CairnViewModel
@@ -68,52 +71,13 @@ class ScopeTransitionTest {
             application,
             Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
         )
-        server.dispatcher =
-            object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse {
-                    val path = request.path!!.substringBefore('?')
-                    val result =
-                        when {
-                            path == "/api/account/session" ->
-                                return MockResponse()
-                                    .setResponseCode(status)
-                                    .setBody(wireJson.encodeToString(session.get()))
-                            path == "/api/installations" ->
-                                wireJson.encodeToString(session.get().installations).also {
-                                    if (holdInstallations) installationsReleased.await(30, SECONDS)
-                                }
-                            path == "/api/account/logout" ->
-                                return MockResponse().setResponseCode(503).setBody("{}")
-                            path == "/api/account/options" || path == "/api/account/methods" -> "{}"
-                            path.endsWith("/overview") -> installationOverviewFixture()
-                            path.endsWith("/models") -> "{}"
-                            else ->
-                                if (
-                                    request.requestUrl?.encodedPath?.endsWith("/api/projects") ==
-                                        true
-                                )
-                                    """{"projects":[]}"""
-                                else if (
-                                    request.requestUrl?.encodedPath?.endsWith("/api/agents") == true
-                                )
-                                    """{"agents":[]}"""
-                                else if (
-                                    request.requestUrl?.encodedPath?.endsWith("/api/tasks") == true
-                                )
-                                    """{"tasks":[]}"""
-                                else if (
-                                    request.requestUrl?.encodedPath?.endsWith("/api/mcps") == true
-                                )
-                                    """{"mcps":[]}"""
-                                else "[]"
-                        }
-                    return MockResponse().setBody(result)
-                }
+        // The fixture exercises scope changes and persistence with real CairnApi instances.
+        val client = OkHttpClient.Builder().addInterceptor(::respond).build()
+        vm =
+            CairnViewModel(application, vault, beaconOrigin = "") { url, installation ->
+                CairnApi(url, vault, client, installation)
             }
-        server.start()
-        vm = CairnViewModel(application, vault, beaconOrigin = "")
-        models.put("fixture", vm)
-        compose.setContent {
+        fixtureUi.setContent(vm) {
             jobs = rememberCoroutineScope()
             CairnTheme {
                 if (mounted) CairnApp(vm = vm) else Box(Modifier.fillMaxSize())
@@ -122,18 +86,63 @@ class ScopeTransitionTest {
         compose.waitUntil(20000) { vm.state.value.ready }
         action {
             application.dataStore.edit { it.clear() }
-            values[server.url("/").toString()] = "cairn_session=fixture; path=/"
-            vm.connect(server.url("/").toString())
+            values[origin] = "cairn_session=fixture; path=/"
+            vm.connect(origin)
+            assertEquals(
+                "Fixture connection must select an installation",
+                first,
+                vm.state.value.installation,
+            )
         }
+    }
+
+    private fun respond(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val path = request.url.encodedPath
+        val status =
+            when (path) {
+                "/api/account/session" -> accountSessionStatus
+                "/api/account/logout" -> 503
+                else -> 200
+            }
+        val body =
+            when (path) {
+                "/api/account/session" -> wireJson.encodeToString(session.get())
+                "/api/installations" ->
+                    wireJson.encodeToString(session.get().installations).also {
+                        if (holdInstallations) installationsReleased.await(30, SECONDS)
+                    }
+                "/api/account/logout",
+                "/api/account/options",
+                "/api/account/methods" -> "{}"
+                else ->
+                    when (path.substringAfterLast('/')) {
+                        "overview" -> installationOverviewFixture()
+                        "models" -> "{}"
+                        "projects" -> """{"projects":[]}"""
+                        "agents" -> """{"agents":[]}"""
+                        "tasks" -> """{"tasks":[]}"""
+                        "mcps" -> """{"mcps":[]}"""
+                        else -> "[]"
+                    }
+            }
+        return Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(status)
+            .message("Scope transition fixture")
+            .body(body.toResponseBody())
+            .build()
     }
 
     @After
     fun cleanup() {
         installationsReleased.countDown()
-        if (::jobs.isInitialized) jobs.cancel()
-        models.clear()
-        server.close()
-        WorkManagerTestInitHelper.closeWorkDatabase()
+        try {
+            fixtureUi.close()
+        } finally {
+            WorkManagerTestInitHelper.closeWorkDatabase()
+        }
     }
 
     private fun start(block: suspend () -> Unit): Pair<Job, AtomicReference<Throwable?>> {
@@ -328,9 +337,9 @@ class ScopeTransitionTest {
     @Test
     fun beaconFailurePreservesRestorableSessionAndCachedFiles() {
         val generation = seed()
-        values[server.url("/").toString()] = "cairn_session=fixture; path=/"
+        values[origin] = "cairn_session=fixture; path=/"
         val before = values.toMap()
-        status = 503
+        accountSessionStatus = 503
         action { vm.retrySession() }
         assertTrue(vm.state.value.restoringSession)
         assertEquals(before, values)
@@ -341,12 +350,16 @@ class ScopeTransitionTest {
     @Test
     fun mountedWorkspaceKeepsItsApiWhileSwitchAndLastAccessCleanupSuspend() {
         compose.runOnIdle { mounted = true }
+        compose.onNodeWithText("Installation hors ligne").assertIsDisplayed()
         suspendCleanup { vm.selectInstallation(second.id) }
         assertEquals(second.id, vm.state.value.installation?.id)
-        session.set(session.get().copy(installations = emptyList()))
-        suspendCleanup { vm.refreshInstallations() }
+        suspendCleanup {
+            session.set(session.get().copy(installations = emptyList()))
+            vm.refreshInstallations()
+        }
         assertNull(vm.state.value.installation)
         assertTrue(vm.state.value.session.authenticated)
+        compose.onNodeWithText("Aucune installation").assertIsDisplayed()
     }
 
     private fun suspendCleanup(block: suspend () -> Unit) {
@@ -359,19 +372,29 @@ class ScopeTransitionTest {
                 it
             }
         }
-        compose.waitUntil(20000) { entered.isCompleted }
-        val oldApi = vm.api
-        val pending = start(block)
-        try {
-            compose.waitForIdle()
-            compose.runOnIdle {
-                assertFalse(pending.first.isCompleted)
-                assertNotNull(vm.state.value.installation)
-                assertSame(oldApi, vm.api)
+        val pending =
+            try {
+                compose.waitUntil(20000) { entered.isCompleted }
+                val marker = "scope-transition"
+                val oldApi = compose.runOnIdle {
+                    vm.localReads[marker] = 1
+                    vm.api
+                }
+                val transition = start(block)
+                // Scope cleanup clears read markers before writing the new notification scope.
+                compose.waitUntil(20000) {
+                    ShadowLooper.idleMainLooper()
+                    !vm.localReads.containsKey(marker)
+                }
+                compose.runOnIdle {
+                    assertFalse(transition.first.isCompleted)
+                    assertEquals(oldApi.installationId, vm.state.value.installation?.id)
+                    assertSame(oldApi, vm.api)
+                }
+                transition
+            } finally {
+                release.complete(Unit)
             }
-        } finally {
-            release.complete(Unit)
-        }
         finish(lock)
         finish(pending)
     }

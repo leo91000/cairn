@@ -41,6 +41,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
 
 fun body(vararg pairs: Pair<String, String>) = buildJsonObject {
     pairs.forEach { put(it.first, it.second) }
@@ -82,12 +83,26 @@ data class Workspace(
 }
 
 class CairnViewModel
-@JvmOverloads
-constructor(
+internal constructor(
     application: Application,
-    private val vault: SessionVault = KeystoreSessionVault(application),
-    private val beaconOrigin: String = BuildConfig.BEACON_SERVICE_ORIGIN,
+    private val vault: SessionVault,
+    private val beaconOrigin: String,
+    private val createApi: (HttpUrl, String?) -> CairnApi,
 ) : AndroidViewModel(application) {
+    @JvmOverloads
+    constructor(
+        application: Application,
+        vault: SessionVault = KeystoreSessionVault(application),
+        beaconOrigin: String = BuildConfig.BEACON_SERVICE_ORIGIN,
+    ) : this(
+        application,
+        vault,
+        beaconOrigin,
+        { origin, installationId ->
+            CairnApi(origin, vault, installationId = installationId)
+        },
+    )
+
     val historyCache = HistoryCache.encrypted(application)
     val ruleDrafts by lazy { RuleDraftStore.encrypted(application) }
     private val retentionPreferences = application.getSharedPreferences("conversation-cache", 0)
@@ -427,7 +442,7 @@ constructor(
     // fixture.
     internal suspend fun connect(input: String) {
         val origin = serverOrigin(input, BuildConfig.DEBUG)
-        val next = withContext(Dispatchers.IO) { CairnApi(origin, vault) }
+        val next = withContext(Dispatchers.IO) { createApi(origin, null) }
         val wasBusy = state.value.busy
         connection?.closeStreams()
         accountConnection?.closeStreams()
@@ -681,9 +696,7 @@ constructor(
             val next =
                 withContext(Dispatchers.IO) {
                     ruleDrafts.sweep()
-                    CairnApi(account.origin, vault, installationId = installation.id).also {
-                        it.csrf = account.csrf
-                    }
+                    createApi(account.origin, installation.id).also { it.csrf = account.csrf }
                 }
             connection = next
             routeCollection = viewModelScope.launch {
