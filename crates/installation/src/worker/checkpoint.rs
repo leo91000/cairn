@@ -870,6 +870,32 @@ impl RunCheckpoint {
         self.prepared.as_ref()?.as_ref().filter(|p| p.is_object())
     }
 
+    pub(crate) fn prepared_before_placement(&self) -> bool {
+        self.prepared()
+            .is_some_and(|plan| plan[PREPARED_BEFORE_PLACEMENT] == true)
+    }
+
+    pub(crate) fn before_first_attempt(
+        &self,
+        db: &Db<'_>,
+        run: &crate::runs::RunRecord,
+    ) -> Result<bool> {
+        if self.runner_id().is_some()
+            || self.node_id.as_ref().and_then(Option::as_ref).is_some()
+            || self.process().is_some()
+            || self.launched()
+            || run.placement.node_id.is_some()
+            || run.state.session_id.is_some()
+        {
+            return Ok(false);
+        }
+        let environment_since = run.boundary["environmentExpiredAt"].as_i64().unwrap_or(0);
+        Ok(!db.run_attempts(&run.state.id)?.iter().any(|attempt| {
+            crate::nodes::is_active_attempt(attempt)
+                || attempt.disk_materialized && attempt.created_at >= environment_since
+        }))
+    }
+
     pub fn isolated(&self) -> bool {
         self.prepared().is_some_and(|p| p["isolated"] == true)
     }

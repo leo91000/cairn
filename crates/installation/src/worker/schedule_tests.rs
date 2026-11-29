@@ -1599,6 +1599,41 @@ async fn released_native_preparation_recovers_after_the_old_node_goes_offline() 
 }
 
 #[tokio::test]
+async fn restart_recovers_manager_seed_before_native_placement_without_a_local_runner() {
+    let (_root, service, _chat, run, _workspace) = fixture().await;
+    assert!(service.config.runner_url.is_empty());
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": {"backend": "native", "isolated": true, "preparedBeforePlacement": true},
+    }))
+    .unwrap();
+    saved.store(&service.store, &run).await.unwrap();
+    service
+        .store
+        .change_run(
+            &run,
+            crate::runs::RunChanges {
+                status: Some(RunStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .store
+        .transaction(super::super::restore_after_restart)
+        .await
+        .unwrap();
+
+    let interrupted = service.store.run(&run).await.unwrap();
+    assert_eq!(interrupted["recoveryPending"], true);
+    assert!(super::recover(&service, &interrupted).await.unwrap());
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert!(!state.recovery_pending);
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn capacity_wait_before_reservation_does_not_recover_a_local_runner() {
     let (_root, service, _chat, run, _workspace) = fixture().await;
     let mut saved = RunCheckpoint::fresh(None);

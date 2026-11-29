@@ -408,18 +408,7 @@ async fn record_failure_for_revision(
                 saved.capacity_retry_at = Some(now() + CONTROLLER_CAPACITY_RETRY_MS);
                 // Capacity can fail before the first reservation. An
                 // isolated plan alone owns no runner to fence.
-                let environment_since = run.boundary["environmentExpiredAt"].as_i64().unwrap_or(0);
-                let before_first_attempt = capacity
-                    && saved.runner_id().is_none()
-                    && saved.node_id.as_ref().and_then(Option::as_ref).is_none()
-                    && saved.process().is_none()
-                    && !saved.launched()
-                    && run.placement.node_id.is_none()
-                    && run.state.session_id.is_none()
-                    && !db.run_attempts(&id)?.iter().any(|attempt| {
-                        crate::nodes::is_active_attempt(attempt)
-                            || attempt.disk_materialized && attempt.created_at >= environment_since
-                    });
+                let before_first_attempt = capacity && saved.before_first_attempt(db, &run)?;
                 db.change_run(
                     &id,
                     crate::runs::RunChanges {

@@ -43,19 +43,30 @@ fn inactive_due(chat: &Conversation, cutoff: Option<i64>) -> bool {
             .is_some_and(|(cutoff, activity)| activity <= cutoff)
 }
 
-fn expiration_due(db: &Db<'_>, chat: &Conversation, cutoff: Option<i64>) -> Result<bool> {
+fn activity_for_retention(
+    db: &Db<'_>,
+    chat: &Conversation,
+    cutoff: Option<i64>,
+) -> Result<Option<i64>> {
     let Some(cutoff) = cutoff.filter(|_| inactive_due(chat, cutoff)) else {
-        return Ok(false);
+        return Ok(None);
     };
     // Missions were outside conversation retention in v38. Preserve their
     // activity timestamp and let retention start at the upgrade instead.
-    let migrated_recently: bool = db.0.query_row(
-        "SELECT EXISTS(SELECT 1 FROM hook_rule_conversations WHERE chat_id=?1
-         AND json_extract(origin,'$.retentionStartedAt')>?2)",
-        rusqlite::params![chat.id, cutoff],
+    let retention_started_at: Option<i64> = db.0.query_row(
+        "SELECT MAX(json_extract(origin,'$.retentionStartedAt'))
+         FROM hook_rule_conversations WHERE chat_id=?1",
+        [&chat.id],
         |row| row.get(0),
     )?;
-    Ok(!migrated_recently)
+    Ok(chat
+        .last_activity_at
+        .max(retention_started_at)
+        .filter(|at| *at <= cutoff))
+}
+
+fn expiration_due(db: &Db<'_>, chat: &Conversation, cutoff: Option<i64>) -> Result<bool> {
+    Ok(activity_for_retention(db, chat, cutoff)?.is_some())
 }
 
 pub use cairn_contracts::ConversationLifecycle as Lifecycle;
@@ -504,9 +515,9 @@ pub(crate) fn pressure_victim(
         return Ok(None);
     };
     let cutoff = Some(sampled_at);
-    if !expiration_due(db, &chat, cutoff)? {
+    let Some(activity) = activity_for_retention(db, &chat, cutoff)? else {
         return Ok(None);
-    }
+    };
     let Some(run) = db.run_state(run_id)? else {
         return Ok(None);
     };
@@ -515,7 +526,7 @@ pub(crate) fn pressure_victim(
     {
         return Ok(None);
     }
-    Ok(chat.last_activity_at.max(run.finished_at))
+    Ok(Some(activity).max(run.finished_at))
 }
 
 /// Expires an inactive environment in this transaction. Its physical retirement
@@ -858,6 +869,52 @@ mod tests {
             Some(100)
         ));
         assert!(!inactive_due(&json!({ "createdAt": 1 }), Some(100)));
+    }
+
+    #[tokio::test]
+    async fn pressure_ranks_a_migrated_mission_from_the_upgrade() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store.transaction(|db| {
+            let node = crate::config::id();
+            let upgrade = now();
+            let mut runs = Vec::new();
+            for days in [8, 2] {
+                let run = crate::config::id();
+                let chat = crate::config::id();
+                let activity = upgrade - days * DAY;
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": chat, "status": "succeeded",
+                        "createdAt": activity, "finishedAt": activity,
+                    }),
+                    None,
+                )?;
+                db.update_run_placement(
+                    &run,
+                    crate::nodes::run_placement::PlacementChanges {
+                        node_id: Some(Some(node.clone())),
+                        ..Default::default()
+                    },
+                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": chat, "runId": run, "lastActivityAt": activity,
+                }))?;
+                if days == 8 {
+                    db.0.execute(
+                        "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,created_at)
+                         VALUES(?1,'fixture-owner',?2,?3,?4,?5)",
+                        rusqlite::params![chat, crate::config::MAIN_AGENT_ID, crate::config::id(),
+                            json!({ "retentionStartedAt": upgrade }).to_string(), activity],
+                    )?;
+                }
+                runs.push(run);
+            }
+            assert_eq!(pressure_victim(db, &runs[0], &node, upgrade - 1)?, None);
+            assert_eq!(pressure_victim(db, &runs[0], &node, upgrade)?, Some(upgrade));
+            assert_eq!(pressure_victim(db, &runs[1], &node, upgrade)?, Some(upgrade - 2 * DAY));
+            Ok(())
+        }).await.unwrap();
     }
 
     #[tokio::test]

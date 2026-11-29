@@ -309,6 +309,35 @@ async fn fence_attempt_authorized(
     {
         return Ok(FenceDisposition::Fenced);
     }
+    if checkpoint
+        .as_ref()
+        .is_some_and(RunCheckpoint::prepared_before_placement)
+    {
+        let expected = checkpoint.clone();
+        let id = run_id.to_owned();
+        let only_prepared = s
+            .store
+            .read(move |db| {
+                let current = RunCheckpoint::load_in(db, &id)?;
+                if !same_execution(current.as_ref(), expected.as_ref()) {
+                    return Err(Error::conflict(
+                        "Execution attempt changed during recovery.",
+                    ));
+                }
+                let Some(saved) = current.filter(RunCheckpoint::prepared_before_placement) else {
+                    return Ok(false);
+                };
+                let Some(run) = db.run_record(&id)? else {
+                    return Ok(false);
+                };
+                saved.before_first_attempt(db, &run)
+            })
+            .await?;
+        authorize.recheck().await?;
+        if only_prepared {
+            return Ok(FenceDisposition::Fenced);
+        }
+    }
     if let Some(process) = &process {
         fence_process(process).await?;
     }

@@ -20,34 +20,22 @@ async fn remove(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Forgets disk grants a node reported retired, or every grant when the disk is gone.
-async fn forget_disk_grants(
-    s: &Service,
-    run: &str,
-    node: &str,
-    all: bool,
-    retired: Vec<Value>,
-) -> Result<()> {
-    let (run, node) = (run.to_owned(), node.to_owned());
-    s.store
-        .transaction(move |db| {
-            for grant in db.list("node-disk-grants")? {
-                let owned = grant["runId"] == run && grant["nodeId"] == node;
-                if owned && (all || retired.contains(&grant["id"])) {
-                    db.remove("node-disk-grants", text(&grant, "id"))?;
-                }
-            }
-            Ok(())
-        })
-        .await
+/// Forgets the grants named in a prune reply, or all grants after deletion.
+fn forget_disk_grants(db: &Db<'_>, run: &str, node: &str, retired: Option<&[Value]>) -> Result<()> {
+    for grant in db.list("node-disk-grants")? {
+        if grant["runId"] == run
+            && grant["nodeId"] == node
+            && retired.is_none_or(|ids| ids.contains(&grant["id"]))
+        {
+            db.remove("node-disk-grants", text(&grant, "id"))?;
+        }
+    }
+    Ok(())
 }
 
-async fn forget_deleted_disk(s: &Service, run: &str, node: &str) -> Result<()> {
-    forget_disk_grants(s, run, node, true, Vec::new()).await?;
-    let id = format!("{run}:{node}");
-    s.store
-        .write(move |db| db.remove("node-volumes", &id))
-        .await
+fn forget_deleted_disk(db: &Db<'_>, run: &str, node: &str) -> Result<()> {
+    forget_disk_grants(db, run, node, None)?;
+    db.remove("node-volumes", &format!("{run}:{node}"))
 }
 
 fn local_retirement_key(s: &Service) -> String {
@@ -189,36 +177,41 @@ async fn disk_on(
         ));
     }
     if action == "delete" {
-        forget_deleted_disk(s, run, node).await?;
-        if value["deleted"] == true {
-            let stamp = serde_json::from_value(value["poolStamp"].clone()).ok();
-            let (run, node) = (run.to_owned(), node.to_owned());
-            s.store
-                .transaction(move |db| {
-                    if purge {
-                        crate::environment_expiration::finish_purge_release(
-                            db,
-                            &run,
-                            &node,
-                            stamp.as_ref(),
-                        )
-                    } else {
-                        crate::environment_expiration::confirm_pressure_release(
-                            db,
-                            &run,
-                            &node,
-                            stamp.as_ref(),
-                        )
-                    }
-                })
-                .await?;
-        }
+        let acknowledged = value["deleted"] == true;
+        let stamp = serde_json::from_value(value["poolStamp"].clone()).ok();
+        let (run, node) = (run.to_owned(), node.to_owned());
+        s.store
+            .transaction(move |db| {
+                forget_deleted_disk(db, &run, &node)?;
+                if !acknowledged {
+                    return Ok(());
+                }
+                if purge {
+                    crate::environment_expiration::finish_purge_release(
+                        db,
+                        &run,
+                        &node,
+                        stamp.as_ref(),
+                    )
+                } else {
+                    crate::environment_expiration::confirm_pressure_release(
+                        db,
+                        &run,
+                        &node,
+                        stamp.as_ref(),
+                    )
+                }
+            })
+            .await?;
     } else if action == "prune" {
         let retired = value["retiredGrants"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        forget_disk_grants(s, run, node, false, retired).await?;
+        let (run, node) = (run.to_owned(), node.to_owned());
+        s.store
+            .transaction(move |db| forget_disk_grants(db, &run, &node, Some(&retired)))
+            .await?;
     }
     Ok(())
 }
@@ -254,7 +247,13 @@ async fn forget_revoked_disk(s: &Service, run: &str, node: &str) -> Result<bool>
             .await?
             .is_some_and(|record| record["revoked"] == true);
     if revoked {
-        forget_deleted_disk(s, run, node).await?;
+        let (run_id, node_id) = (run.to_owned(), node.to_owned());
+        s.store
+            .transaction(move |db| {
+                forget_deleted_disk(db, &run_id, &node_id)?;
+                crate::environment_expiration::forget_purge_release(db, &run_id, &node_id)
+            })
+            .await?;
         tracing::info!(
             run,
             node,
@@ -328,6 +327,11 @@ fn purge_nodes(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
         [run],
     )? {
         let node = text(&volume, "nodeId").to_owned();
+        if !nodes.contains(&node) {
+            nodes.push(node);
+        }
+    }
+    for node in crate::environment_expiration::pending_purge_nodes(db, run)? {
         if !nodes.contains(&node) {
             nodes.push(node);
         }
@@ -844,6 +848,75 @@ mod retirement_tests {
             );
         }
         service.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_purge_acknowledgement_and_disk_metadata_change_commit_together() {
+        use crate::{node_fixture::DbNodeFixture, run_fixture::DbRunFixture};
+
+        let app = axum::Router::new().fallback(|| async {
+            axum::Json(json!({
+                "deleted": true,
+                "poolStamp": {"bootId": "fixture", "bootMs": 4},
+            }))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut config = crate::common::config(root.path());
+        config.runner_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let service = Service::new(config).await.unwrap();
+        let run = crate::config::id();
+        let node = crate::nodes::LOCAL_NODE_ID;
+        let run_id = run.clone();
+        service.store.transaction(move |db| {
+            db.put_node_fixture(&json!({"id": node, "capabilities": {"backend": "native"}}))?;
+            db.add_run_fixture(&json!({
+                "id": run_id, "taskId": crate::config::id(), "status": "succeeded", "createdAt": 0,
+            }), None)?;
+            db.put("node-volumes", &json!({
+                "id": format!("{run_id}:{node}"), "runId": run_id, "nodeId": node, "materialized": true,
+            }))?;
+            db.0.execute_batch(
+                "CREATE TEMP TRIGGER fail_purge_release BEFORE DELETE ON records
+                 WHEN OLD.kind='native-capacity-purge-releases'
+                 BEGIN SELECT RAISE(ABORT,'synthetic persistence failure'); END;",
+            )?;
+            Ok(())
+        }).await.unwrap();
+
+        assert!(
+            disk_on(&service, &run, "delete", Some(node), false, None)
+                .await
+                .is_err()
+        );
+        let run_id = run.clone();
+        service
+            .store
+            .transaction(move |db| {
+                let volume = format!("{run_id}:{node}");
+                assert!(db.get("node-volumes", &volume)?.is_some());
+                assert_eq!(purge_nodes(db, &run_id)?, [node]);
+                db.0.execute_batch("DROP TRIGGER fail_purge_release")?;
+                db.remove("node-volumes", &volume)?;
+                assert_eq!(purge_nodes(db, &run_id)?, [node]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        delete_disks(&service, &run).await.unwrap();
+        service
+            .store
+            .read(move |db| {
+                assert!(purge_nodes(db, &run)?.is_empty());
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        service.shutdown.cancel();
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

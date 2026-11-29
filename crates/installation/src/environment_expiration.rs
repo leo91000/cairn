@@ -123,17 +123,16 @@ fn purge_release_key(run: &str, node: &str) -> String {
 
 /// Publish the purge fence before the controller can erase any files.
 pub(crate) fn begin_purge_release(db: &Db<'_>, run: &str, node: &str) -> Result<bool> {
-    if !db
-        .node_boundary(node)?
-        .as_ref()
-        .is_some_and(crate::native::policy::node_native)
-    {
+    if !db.node_boundary(node)?.as_ref().is_some_and(|record| {
+        record["revoked"] != true && crate::native::policy::node_native(record)
+    }) {
         return Ok(false);
     }
     db.put(
         PURGE_RELEASES,
         &json!({
             "id": purge_release_key(run, node),
+            "runId": run,
             "nodeId": node,
             "fallbackAfter": now().saturating_add(RETRY_MS),
         }),
@@ -148,7 +147,23 @@ pub(crate) fn finish_purge_release(
     stamp: Option<&PoolStamp>,
 ) -> Result<()> {
     confirm_pressure_release(db, run, node, stamp)?;
+    forget_purge_release(db, run, node)
+}
+
+pub(crate) fn forget_purge_release(db: &Db<'_>, run: &str, node: &str) -> Result<()> {
     db.remove(PURGE_RELEASES, &purge_release_key(run, node))
+}
+
+pub(crate) fn pending_purge_nodes(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
+    let rows =
+        db.0.prepare_cached(
+            "SELECT json_extract(data, '$.nodeId') FROM records
+         WHERE kind=?1 AND json_extract(data, '$.runId')=?2
+         ORDER BY updated_at DESC",
+        )?
+        .query_map([PURGE_RELEASES, run], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

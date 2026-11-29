@@ -54,10 +54,7 @@ async fn download_admitted(
     let budget = budget.saturating_add(freed);
     let reclaimed = reclaim(root, descriptor.bytes.saturating_sub(budget)).await?;
     if descriptor.bytes > budget.saturating_add(reclaimed) {
-        return Err(Error::new(
-            507,
-            "Project archive exceeds free node disk budget.",
-        ));
+        return Err(crate::native::ingress::capacity_refusal());
     }
     prune(root, descriptor.bytes).await?;
     let directory = root.join("project-archives");
@@ -116,6 +113,18 @@ async fn budget() -> Result<u64> {
     } else {
         Ok(CACHE_BYTES)
     }
+}
+
+fn archive_staging_bytes(archive: &Archive, cached: bool, active_allowances: bool) -> Result<u64> {
+    let download = if cached { 0 } else { archive.bytes };
+    let expansion = if active_allowances {
+        0
+    } else {
+        archive.logical_bytes
+    };
+    download
+        .checked_add(expansion)
+        .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))
 }
 
 /// Pins each immutable archive into this attempt's private staging directory.
@@ -194,6 +203,8 @@ pub(crate) async fn stage(
     clean_interrupted_downloads(&data).await?;
     let pins = root.join("project-archives");
     crate::skills::private_dir(&pins).await?;
+    let active_allowances =
+        crate::native::disk::active_allowances_only(&crate::native::state_dir());
     let mut required = 0u64;
     for descriptor in descriptors {
         check_preparing(stop)?;
@@ -218,23 +229,22 @@ pub(crate) async fn stage(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
-            required = required
-                .checked_add(descriptor.bytes)
-                .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))?;
         }
         required = required
-            .checked_add(descriptor.logical_bytes)
+            .checked_add(archive_staging_bytes(
+                descriptor,
+                verified,
+                active_allowances,
+            )?)
             .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))?;
     }
-    // Current inputs are pinned before reclamation. Reserve the final filesystem
-    // plus missing encoded objects; warm objects are already charged to the pool.
+    // Current inputs are pinned before reclamation. On negotiated pools the
+    // work allowance covers extraction. Controller staging needs room for
+    // missing encoded objects, while existing cached objects are already used.
     let available = await_preparation(stop, budget()).await?;
     let reclaimed = reclaim(&data, required.saturating_sub(available)).await?;
     if required > available.saturating_add(reclaimed) {
-        return Err(Error::new(
-            507,
-            "Project archive preparation exceeds free node disk budget.",
-        ));
+        return Err(crate::native::ingress::capacity_refusal());
     }
     for descriptor in descriptors {
         check_preparing(stop)?;
@@ -424,6 +434,25 @@ pub(crate) async fn foreground_waiter(state: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiated_archive_staging_only_charges_missing_encoded_bytes() {
+        let archive = Archive {
+            project_id: crate::config::id(),
+            revision: "a".repeat(40),
+            origin_hash: None,
+            key: "b".repeat(64),
+            hash: "c".repeat(64),
+            bytes: 512,
+            logical_bytes: 40 * 1024 * 1024,
+        };
+        assert_eq!(archive_staging_bytes(&archive, false, true).unwrap(), 512);
+        assert_eq!(archive_staging_bytes(&archive, true, true).unwrap(), 0);
+        assert_eq!(
+            archive_staging_bytes(&archive, false, false).unwrap(),
+            40 * 1024 * 1024 + 512,
+        );
+    }
 
     #[tokio::test]
     async fn failed_project_does_not_starve_later_background_downloads() {
