@@ -106,6 +106,8 @@ victim. The manager waits for the node's deletion receipt and a later capacity
 measurement before continuing. It rechecks the current seed and measured peak
 before claiming another victim or placing the waiting work. An outstanding
 retirement still prevents another expiry when its node disconnects.
+A permanent revocation clears the placement barrier, with no credit for
+unconfirmed disk erasure.
 [ADR-0083](0083-local-conversation-disks-without-s3.md) defines the expiration
 contract. Queued work takes no reservation. An active conversation's existing
 allowance is never reduced.
@@ -114,10 +116,11 @@ reservations are not yet visible to the controller. The quota and aggregate
 pool counters can change independently during a heartbeat. Without coherent
 attribution, admission keeps the full active allowance in its upper bound.
 Early expiry also requires a lower bound that assumes those allowances are
-already backed, so uncertain ownership can make placement wait but cannot
-cause a deletion. When the ext4 controller's distinct project-quota sample
-reconciles with aggregate usage, the manager charges matching live allowances
-against the rest of the pool, without charging their existing data twice.
+already backed. It uses observed free blocks and excludes unmaterialized
+controller and manager preparation commitments. When the ext4 controller's
+distinct project-quota sample reconciles with aggregate usage, the manager
+charges matching live allowances against the rest of the pool, without
+charging their existing data twice.
 On reflink-enabled XFS, rewriting shared extents can allocate
 additional blocks without increasing the quota charge.
 Same-node resumes can reuse recently measured exclusive extents of the retained
@@ -129,8 +132,10 @@ negotiated pools. A startup copy already covered by an active grant consumes
 that grant once. An attempt's temporary seed bytes and inodes are reserved
 alongside its workload allowance. The reservation remains through transfer
 until an authenticated acknowledgement and a later controller sample, or until
-the attempt is fenced. Opportunistic archive prefetch also waits for owned
-workloads. Work-copy inodes remain reserved until a controller sample observes
+the attempt is fenced. A full seed can use the preferred node when its
+optional archive path would exceed the preparation headroom. Opportunistic
+archive prefetch also waits for owned workloads. Work-copy inodes remain
+reserved until a controller sample observes
 that attempt after setup. Legacy journals can enter the existing conversion path
 with a full allowance. An unverified retained quota cannot justify expiry of
 another environment. Unrelated staging still reduces physical headroom.

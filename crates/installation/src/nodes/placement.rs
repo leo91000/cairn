@@ -71,6 +71,8 @@ struct Placement<'a> {
     fixed_destination: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     automatic_backend: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_native_seed: Option<bool>,
 }
 
 /// A run's placement constraints, resolved against its agent and checkpoint.
@@ -342,6 +344,7 @@ struct Candidate {
     resources: Resources,
     staging_required: bool,
     staging_charge: Option<super::disk_capacity::StagingCharge>,
+    full_native_seed: bool,
 }
 
 impl Candidate {
@@ -772,6 +775,7 @@ impl Snapshot {
             resources,
             staging_required: false,
             staging_charge: None,
+            full_native_seed: false,
         }
     }
 
@@ -868,8 +872,15 @@ impl Snapshot {
                     .saturating_mul(super::disk_capacity::MIB);
                 match request.preparation {
                     PreparationProof::Measured(preparation) => {
-                        let staging = self
-                            .preparation_capacity(request, node, pressure, allowance, preparation)
+                        let direct = preparation.direct();
+                        let fit = |preparation| {
+                            self.preparation_capacity(
+                                request,
+                                node,
+                                pressure,
+                                allowance,
+                                preparation,
+                            )
                             .filter(|staging| {
                                 staging.fits
                                     && staging.shortfall() == 0
@@ -884,8 +895,15 @@ impl Snapshot {
                                             && !request.replacing(text(node, "id")),
                                         staging.charge(model),
                                     ) == 0
-                            });
-                        let Some(staging) = staging else {
+                            })
+                        };
+                        let mut staging = fit(preparation).map(|staging| (staging, preparation));
+                        if staging.is_none() {
+                            staging = direct
+                                .and_then(|direct| fit(direct).map(|staging| (staging, direct)));
+                            candidate.full_native_seed = staging.is_some();
+                        }
+                        let Some((staging, preparation)) = staging else {
                             full.push(fleet.describe(request, node)?);
                             continue;
                         };
@@ -1057,11 +1075,6 @@ impl PreparationCapacity {
     fn shortfall(&self) -> u64 {
         self.bytes
             .saturating_sub(self.storage.headroom_bytes.saturating_sub(self.pending))
-    }
-
-    fn observed_shortfall(&self) -> u64 {
-        self.required_bytes
-            .saturating_sub(self.storage.headroom_bytes)
     }
 
     fn charge(&self, model: DiskModel) -> DiskModel {
@@ -1326,8 +1339,8 @@ impl Snapshot {
                 .resources
                 .disk_mi_b
                 .saturating_mul(super::disk_capacity::MIB);
-            let staging =
-                self.preparation_capacity(request, node, &pressure, allowance, preparation);
+            let peak = preparation.direct().unwrap_or(preparation);
+            let staging = self.preparation_capacity(request, node, &pressure, allowance, peak);
             let model = pressure.admission_model(node, &self.attempts, &sample, request.run_id());
             let shortfall = |model| {
                 super::disk_capacity::admission_shortfall(
@@ -1396,11 +1409,13 @@ impl Snapshot {
                 continue;
             }
             let peak_needed = shortfall(staging.charge(model)).max(staging.shortfall());
-            let floor = model.pressure_floor();
+            let Some(free_bytes) = pressure.observed_free_bytes else {
+                continue;
+            };
+            let floor = DiskModel::pressure_floor(free_bytes);
             let proven_shortfall = shortfall(
                 floor.with_initial_staging(staging.required_bytes, staging.storage.shares_pool),
-            )
-            .max(staging.observed_shortfall());
+            );
             if proven_shortfall == 0 && !inspect_source {
                 continue;
             }
@@ -1730,6 +1745,7 @@ fn claim_reservation(
         lease_expires_at: None,
         fixed_destination: Some(true),
         automatic_backend: None,
+        full_native_seed: None,
     };
     Ok(serde_json::to_value(placement)?)
 }
@@ -1837,6 +1853,7 @@ fn admit(
         lease_expires_at: Some(lease_expires_at),
         fixed_destination: request.fixed_destination(id).then_some(true),
         automatic_backend: automatic.then_some(true),
+        full_native_seed: best.full_native_seed.then_some(true),
     };
     Ok(serde_json::to_value(placement)?)
 }
@@ -2378,6 +2395,7 @@ mod tests {
                 resources: request.resources_for(&primary, false).unwrap(),
                 staging_required: false,
                 staging_charge: None,
+                full_native_seed: false,
             }, &[], &attempt_id)?;
             assert_eq!(bound["automaticBackend"], true);
             assert_eq!(db.run(&run_id)?.unwrap()["snapshot"]["agent"]["access"]["backend"], "native");
@@ -2594,6 +2612,11 @@ mod tests {
                 let old_attempt = id();
                 let new_attempt = id();
                 let busy_attempt = id();
+                let publish = |node: &mut Value,
+                               sample: &mut super::super::disk_capacity::Observation| {
+                    sample.observed_free_bytes.get_or_insert(sample.free_bytes);
+                    super::super::disk_capacity::save_observation(db, node, sample)
+                };
                 let stamp = now();
                 let node = |id: &str, free: u64, retained: Value| {
                     json!({
@@ -2636,9 +2659,7 @@ mod tests {
                     (&newer): { "bytes": 20 * 1024 * MIB, "attemptId": new_attempt },
                     (&busy): { "bytes": 56 * 1024 * MIB, "attemptId": busy_attempt },
                 });
-                super::super::disk_capacity::save_observation(
-                    db,
-                    &mut preferred,
+                publish(&mut preferred,
                     &mut serde_json::from_value(sample)?,
                 )?;
                 let backup = node(&fallback, 64 * 1024, json!({}));
@@ -2754,14 +2775,14 @@ mod tests {
                     observation.stamp = Some(pressure_sample.stamp.clone());
                     observation.reclaimable = pressure_sample.reclaimable.clone();
                     observation.staging = Some(blocked);
-                    super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                    publish(&mut reporting, &mut observation)?;
                     assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
                 }
                 let mut observation = measured.clone();
                 observation.stamp = Some(pressure_sample.stamp.clone());
                 observation.reclaimable = pressure_sample.reclaimable.clone();
                 observation.staging = Some(staging);
-                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                publish(&mut reporting, &mut observation)?;
                 let generous_budget = snapshot.nodes[0]["limits"]["diskMiB"].clone();
                 snapshot.nodes[0]["limits"]["diskMiB"] = 102400.into();
                 assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
@@ -2807,7 +2828,7 @@ mod tests {
                     headroom_bytes: 512 * MIB, ..staging
                 });
                 observation.reclaimable = pressure_sample.reclaimable.clone();
-                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                publish(&mut reporting, &mut observation)?;
                 assert_eq!(snapshot.select(db, &local, true)?.node["id"], primary);
                 let mut git_run = local_run.clone();
                 git_run["snapshot"]["projects"][0]["sourceMode"] = "git".into();
@@ -2816,7 +2837,9 @@ mod tests {
                 local.preparation = PreparationProof::Measured(
                     super::super::workspace::prepared_seed_bound(source.path(), &project, archives)?,
                 );
-                assert_eq!(snapshot.select(db, &local, true)?.node["id"], fallback);
+                let full_transfer = snapshot.select(db, &local, true)?;
+                assert_eq!(full_transfer.node["id"], primary);
+                assert!(full_transfer.full_native_seed);
 
                 git_run["resources"]["diskMiB"] = (11 * 1024).into();
                 let mut archive_overlap = Request::new(&git_run, &snapshot.access, &snapshot.checkpoint);
@@ -2828,11 +2851,12 @@ mod tests {
                     shares_pool: true, ..staging
                 });
                 observation.reclaimable = pressure_sample.reclaimable.clone();
-                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
-                let ready_without_archive_overlap = snapshot.select(db, &archive_overlap, true)?;
-                assert_eq!(ready_without_archive_overlap.node["id"], fallback);
-                assert!(snapshot.pressure(db, &archive_overlap, true, Some(&ready_without_archive_overlap), &HashSet::new())?.is_none(),
-                    "the possible archive overlap was the entire shortfall");
+                observation.pool_staging_bytes = 2 * 1024 * MIB;
+                publish(&mut reporting, &mut observation)?;
+                let ready_during_copy = snapshot.select(db, &archive_overlap, true)?;
+                assert_eq!(ready_during_copy.node["id"], fallback);
+                assert!(snapshot.pressure(db, &archive_overlap, true, Some(&ready_during_copy), &HashSet::new())?.is_none(),
+                    "an unmaterialized controller receipt was the entire shortfall");
                 git_run["resources"]["diskMiB"] = (23 * 1024 + 512).into();
                 let mut with_proven_pressure =
                     Request::new(&git_run, &snapshot.access, &snapshot.checkpoint);
@@ -2842,7 +2866,7 @@ mod tests {
                         db,
                         &with_proven_pressure,
                         true,
-                        Some(&ready_without_archive_overlap),
+                        Some(&ready_during_copy),
                         &HashSet::new(),
                     )?,
                     Some(Pressure::Reclaim {
@@ -2868,7 +2892,7 @@ mod tests {
                     work_pool_free_inodes: staging.work_quota.workload_inodes, ..staging
                 });
                 legacy_sample.reclaimable = pressure_sample.reclaimable.clone();
-                super::super::disk_capacity::save_observation(db, &mut reporting, &mut legacy_sample)?;
+                publish(&mut reporting, &mut legacy_sample)?;
                 let legacy_capacity = super::super::disk_capacity::pressure_sample(
                     db, &snapshot.nodes[0], &measured,
                 )?.unwrap();
@@ -2888,7 +2912,7 @@ mod tests {
                 observation.stamp = Some(pressure_sample.stamp.clone());
                 observation.staging = Some(staging);
                 observation.reclaimable = pressure_sample.reclaimable.clone();
-                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                publish(&mut reporting, &mut observation)?;
 
                 snapshot.nodes[0]["limits"]["diskMiB"] = generous_budget.clone();
                 measured_request.preparation = PreparationProof::InspectSource;
@@ -2943,7 +2967,7 @@ mod tests {
                 shared_sample.stamp = Some(pressure_sample.stamp.clone());
                 shared_sample.staging = Some(shared);
                 shared_sample.reclaimable = pressure_sample.reclaimable.clone();
-                super::super::disk_capacity::save_observation(db, &mut snapshot.nodes[0], &mut shared_sample)?;
+                publish(&mut snapshot.nodes[0], &mut shared_sample)?;
                 let ready_for_peak = snapshot.select(db, &peak_request, true)?;
                 assert_eq!(ready_for_peak.node["id"], fallback);
                 assert_eq!(
@@ -2955,7 +2979,7 @@ mod tests {
                 shared_sample.reclaimable = pressure_sample.reclaimable.clone();
                 shared_sample.reclaimable.remove(&newer);
                 shared_sample.can_measure_reclaimable = true;
-                super::super::disk_capacity::save_observation(db, &mut snapshot.nodes[0], &mut shared_sample)?;
+                publish(&mut snapshot.nodes[0], &mut shared_sample)?;
                 assert_eq!(
                     snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone())),
@@ -2973,7 +2997,7 @@ mod tests {
                 });
                 shared_sample.reclaimable = pressure_sample.reclaimable.clone();
                 shared_sample.reclaimable.remove(&oldest);
-                super::super::disk_capacity::save_observation(db, &mut snapshot.nodes[0], &mut shared_sample)?;
+                publish(&mut snapshot.nodes[0], &mut shared_sample)?;
                 let mut ordinary = Request::new(&peak_run, &snapshot.access, &snapshot.checkpoint);
                 let ordinary_ready = snapshot.select(db, &ordinary, true)?;
                 assert_eq!(ordinary_ready.node["id"], primary);
@@ -2992,7 +3016,7 @@ mod tests {
                 observation.stamp = Some(pressure_sample.stamp.clone());
                 observation.staging = Some(separate);
                 observation.reclaimable = pressure_sample.reclaimable.clone();
-                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                publish(&mut reporting, &mut observation)?;
 
                 // CoW uncertainty can keep the controller from reserving a
                 // second allowance, but it cannot justify deleting idle work
@@ -3013,7 +3037,7 @@ mod tests {
                 cow.staging = Some(staging);
                 let prior = snapshot.nodes[0].clone();
                 snapshot.nodes[0]["limits"]["diskMiB"] = generous_budget.clone();
-                super::super::disk_capacity::save_observation(db, &mut snapshot.nodes[0], &mut cow)?;
+                publish(&mut snapshot.nodes[0], &mut cow)?;
                 let mut cow_run = peak_run.clone();
                 cow_run["resources"]["diskMiB"] = (32 * 1024).into();
                 let mut cow_request = Request::new(&cow_run, &snapshot.access, &snapshot.checkpoint);
@@ -3027,7 +3051,7 @@ mod tests {
                 observation.stamp = Some(pressure_sample.stamp.clone());
                 observation.staging = Some(staging);
                 observation.reclaimable = pressure_sample.reclaimable.clone();
-                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                publish(&mut reporting, &mut observation)?;
 
                 // When the middle proof is pending, the much larger newest
                 // candidate could otherwise hide the actual oldest prefix.
@@ -3041,7 +3065,7 @@ mod tests {
                 observation.reclaimable = pressure_sample.reclaimable.clone();
                 observation.reclaimable.remove(&newer);
                 observation.can_measure_reclaimable = true;
-                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                publish(&mut reporting, &mut observation)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone()))
@@ -3049,7 +3073,7 @@ mod tests {
                 observation.stamp = Some(pressure_sample.stamp.clone());
                 observation.staging = Some(staging);
                 observation.reclaimable = pressure_sample.reclaimable.clone();
-                super::super::disk_capacity::save_observation(db, &mut reporting, &mut observation)?;
+                publish(&mut reporting, &mut observation)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Reclaim {
@@ -3107,7 +3131,7 @@ mod tests {
                 result.staging = Some(staging);
                 result.stamp = Some(pressure_sample.stamp.clone());
                 result.retained_inventory_busy = true;
-                super::super::disk_capacity::save_observation(db, &mut node, &mut result)?;
+                publish(&mut node, &mut result)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone()))
@@ -3117,7 +3141,7 @@ mod tests {
                 result.reclaimable = pressure_sample.reclaimable.clone();
                 let newer_proof = result.reclaimable.remove(&newer).unwrap();
                 result.can_measure_reclaimable = true;
-                super::super::disk_capacity::save_observation(db, &mut node, &mut result)?;
+                publish(&mut node, &mut result)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone()))
@@ -3140,7 +3164,7 @@ mod tests {
                 result.stamp = Some(pressure_sample.stamp.clone());
                 result.reflink_pool = true;
                 result.can_measure_reclaimable = true;
-                super::super::disk_capacity::save_observation(db, &mut node, &mut result)?;
+                publish(&mut node, &mut result)?;
                 assert_eq!(
                     snapshot.pressure(db, &resume, true, None, &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone()))
@@ -3151,7 +3175,7 @@ mod tests {
                 result.stamp = Some(pressure_sample.stamp);
                 result.reclaimable = pressure_sample.reclaimable;
                 result.reclaimable.insert(newer.clone(), newer_proof);
-                super::super::disk_capacity::save_observation(db, &mut node, &mut result)?;
+                publish(&mut node, &mut result)?;
 
                 db.change_run(
                     &oldest,
@@ -3279,7 +3303,7 @@ mod tests {
                 sample.stamp = Some(serde_json::from_value(json!({
                     "bootId": "fixture", "bootMs": 20,
                 }))?);
-                super::super::disk_capacity::save_observation(db, &mut refreshed, &mut sample)?;
+                publish(&mut refreshed, &mut sample)?;
                 snapshot.nodes[0] = refreshed;
                 assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
                 assert_eq!(snapshot.select(db, &small, true)?.node["id"], fallback);
@@ -3289,7 +3313,7 @@ mod tests {
                 let mut sample = super::super::disk_capacity::observation(&unstamped).unwrap();
                 sample.free_bytes = 40 * 1024 * MIB;
                 sample.used_bytes = 60 * 1024 * MIB;
-                super::super::disk_capacity::save_observation(db, &mut unstamped, &mut sample)?;
+                publish(&mut unstamped, &mut sample)?;
                 snapshot.nodes[0] = unstamped;
                 assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
 
@@ -3319,9 +3343,7 @@ mod tests {
                 last_sample.reclaimable = serde_json::from_value(json!({
                     (&newer): { "bytes": 32 * 1024 * MIB, "attemptId": fallback_attempt },
                 }))?;
-                super::super::disk_capacity::save_observation(
-                    db,
-                    &mut last_node,
+                publish(&mut last_node,
                     &mut last_sample,
                 )?;
                 snapshot.nodes[1] = last_node;

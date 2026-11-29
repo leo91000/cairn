@@ -318,11 +318,14 @@ impl Capacity {
             } else {
                 None
             };
-            let free_bytes = if active_only {
+            let observed_free_bytes = if active_only {
+                Some(crate::storage::policy::physical_space(filesystem)?.1)
+            } else {
+                None
+            };
+            let free_bytes = if let Some(free) = observed_free_bytes {
                 let pending = crate::storage::cache::pending_write_bytes();
-                crate::storage::policy::physical_space(filesystem)?
-                    .1
-                    .min(free_before)
+                free.min(free_before)
                     .saturating_sub(pending)
                     .saturating_sub(super::disk::METADATA_RESERVE)
             } else {
@@ -357,6 +360,7 @@ impl Capacity {
                 captured_at: crate::config::now(),
                 used_bytes,
                 free_bytes,
+                observed_free_bytes,
                 owned_bytes,
                 retained_bytes,
                 retained_quota,

@@ -124,6 +124,9 @@ pub(crate) struct Observation {
     pub captured_at: i64,
     pub used_bytes: u64,
     pub free_bytes: u64,
+    /// Available filesystem blocks before temporary controller commitments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_free_bytes: Option<u64>,
     pub owned_bytes: HashMap<String, u64>,
     #[serde(default)]
     pub retained_bytes: HashMap<String, u64>,
@@ -161,6 +164,7 @@ pub(crate) struct Observation {
 // making admission decisions after this controller has negotiated once.
 const NATIVE_REPORT_FIELDS: &[&str] = &[
     "stamp",
+    "observedFreeBytes",
     "retainedQuota",
     "reclaimable",
     "measuringReclaimable",
@@ -221,6 +225,8 @@ const STAGE_RESERVATIONS: &str = "native-stage-reservations";
 pub(super) struct PressureSample {
     pub stamp: PoolStamp,
     #[serde(default)]
+    pub observed_free_bytes: Option<u64>,
+    #[serde(default)]
     pub retained_quota: HashMap<String, RetainedQuota>,
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     pub measuring_reclaimable: bool,
@@ -258,16 +264,6 @@ pub(super) struct PreparationCharges {
 impl PreparationCharges {
     fn pending_bytes(self) -> u64 {
         self.pending_pool.saturating_add(self.pending_other)
-    }
-
-    fn without_pending(self) -> Self {
-        Self {
-            pending_pool: 0,
-            pending_other: 0,
-            pending_inodes: 0,
-            pending_work_inodes: 0,
-            ..self
-        }
     }
 }
 
@@ -364,7 +360,10 @@ pub(super) enum Model {
         outside: u64,
         usable: u64,
     },
-    VerifiedPressure(PreparationCharges),
+    VerifiedPressure {
+        preparations: PreparationCharges,
+        free_bytes: u64,
+    },
     Reflink {
         preparations: PreparationCharges,
         reusable_bytes: u64,
@@ -380,7 +379,10 @@ impl Model {
         match self {
             Self::Legacy => PreparationCharges::default(),
             Self::Exclusive(bytes)
-            | Self::VerifiedPressure(bytes)
+            | Self::VerifiedPressure {
+                preparations: bytes,
+                ..
+            }
             | Self::Partitioned {
                 preparations: bytes,
                 ..
@@ -418,7 +420,13 @@ impl Model {
                 outside,
                 usable,
             },
-            Self::VerifiedPressure(preparations) => Self::VerifiedPressure(charge(preparations)),
+            Self::VerifiedPressure {
+                preparations,
+                free_bytes,
+            } => Self::VerifiedPressure {
+                preparations: charge(preparations),
+                free_bytes,
+            },
             Self::Reflink {
                 preparations,
                 reusable_bytes,
@@ -429,17 +437,12 @@ impl Model {
         }
     }
 
-    /// Test the least pressure possible if all active promises are already
-    /// backed by measured usage. The tighter admission bound can wait, but
-    /// its uncertainty alone must not justify expiring an environment.
-    pub(super) fn pressure_floor(self) -> Self {
-        match self {
-            Self::Exclusive(preparations)
-            | Self::Reflink { preparations, .. }
-            | Self::Partitioned { preparations, .. } => {
-                Self::VerifiedPressure(preparations.without_pending())
-            }
-            model => model,
+    /// Use actual available blocks and assume active grants are already backed.
+    /// Controller receipts and pending preparations can overstate future writes.
+    pub(super) fn pressure_floor(free_bytes: u64) -> Self {
+        Self::VerifiedPressure {
+            preparations: PreparationCharges::default(),
+            free_bytes,
         }
     }
 
@@ -710,6 +713,7 @@ pub(super) fn save_observation(
                 "id": id,
                 "capturedAt": sample.captured_at,
                 "stamp": stamp,
+                "observedFreeBytes": sample.observed_free_bytes.take(),
                 "retainedQuota": std::mem::take(&mut sample.retained_quota),
                 "reclaimable": std::mem::take(&mut sample.reclaimable),
                 "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
@@ -728,6 +732,7 @@ pub(super) fn save_observation(
         db.remove(PRESSURE_SAMPLES, &id)?;
     }
     sample.reclaimable.clear();
+    sample.observed_free_bytes = None;
     sample.retained_quota.clear();
     sample.measuring_reclaimable = false;
     sample.can_measure_reclaimable = false;
@@ -916,8 +921,12 @@ fn shortfall(
         // sampled ownership can also subtract unrelated retained data.
         Model::Exclusive(_) => (sample.used_bytes, active().saturating_add(additional)),
         Model::Reflink { .. } => (sample.used_bytes, active().saturating_add(allowance)),
-        Model::VerifiedPressure(_) => (sample.used_bytes.max(active()), additional),
+        Model::VerifiedPressure { .. } => (sample.used_bytes.max(active()), additional),
         Model::Partitioned { .. } => unreachable!(),
+    };
+    let free_bytes = match model {
+        Model::VerifiedPressure { free_bytes, .. } => free_bytes,
+        _ => sample.free_bytes,
     };
     let preparations = model.preparations();
     let physical = physical
@@ -931,7 +940,7 @@ fn shortfall(
         .max(
             physical
                 .saturating_add(host_reserve)
-                .saturating_sub(sample.free_bytes),
+                .saturating_sub(free_bytes),
         )
 }
 
@@ -1001,6 +1010,9 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
     let age = now().saturating_sub(sample.captured_at);
     if sample.protocol != 1
         || !(0..=30_000).contains(&age)
+        || sample
+            .observed_free_bytes
+            .is_some_and(|bytes| bytes < sample.free_bytes)
         || sample.owned_bytes.len() > 4096
         || sample.prepared_work_attempts.len() > 4096
         || sample
@@ -1184,6 +1196,7 @@ mod tests {
         let report = Observation {
             protocol: 1,
             free_bytes: 1000,
+            observed_free_bytes: Some(1500),
             stamp: Some(stamp.clone()),
             ..Default::default()
         };
@@ -1236,7 +1249,7 @@ mod tests {
         let model = Model::Exclusive(PreparationCharges::default());
         assert!(!fits(&node, &attempts, 45 * gib, model));
         assert!(
-            fits(&node, &attempts, 45 * gib, model.pressure_floor()),
+            fits(&node, &attempts, 45 * gib, Model::pressure_floor(100 * gib)),
             "uncertain active ownership is not proof of pressure"
         );
         assert!(fits(&node, &attempts, 20 * gib, model));
@@ -1377,7 +1390,12 @@ mod tests {
                     1024
                 );
                 assert!(!fits(&node, &attempts, 32 * gib, pending));
-                assert!(fits(&node, &attempts, 32 * gib, pending.pressure_floor()));
+                assert!(fits(
+                    &node,
+                    &attempts,
+                    32 * gib,
+                    Model::pressure_floor(35 * gib)
+                ));
                 confirm_stage(db, &attempt, &stamp(6))?;
                 assert!(!fits(&node, &attempts, 32 * gib, estimate(6)?));
                 assert!(fits(&node, &attempts, 32 * gib, estimate(7)?));

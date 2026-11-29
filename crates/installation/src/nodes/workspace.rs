@@ -30,10 +30,19 @@ const SEED_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const SEED_ALLOCATION: &str = "x-cairn-seed-allocation";
 const SEED_OUTGREW_RESERVATION: &str = "Native seed outgrew its staging reservation.";
 
+const ARCHIVES_REQUIRED: &str =
+    "Project archives are unavailable and the full native seed exceeds the transfer limit.";
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct WorkSeed {
     pub payload_bytes: u64,
     pub inodes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FullSeed {
+    staging_bytes: u64,
+    staging_inodes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -44,11 +53,22 @@ pub(super) struct InitialPreparationBound {
     pub required_staging_bytes: u64,
     /// The partial seed can fit but the full transfer exceeds its protocol limit.
     pub requires_archives: bool,
+    full_seed: Option<FullSeed>,
     home: WorkSeed,
     project: WorkSeed,
 }
 
 impl InitialPreparationBound {
+    /// A single complete transfer avoids an optional archive and its fallback peak.
+    pub(super) fn direct(self) -> Option<Self> {
+        self.full_seed.map(|full| Self {
+            staging_bytes: full.staging_bytes,
+            staging_inodes: full.staging_inodes,
+            full_seed: None,
+            ..self
+        })
+    }
+
     pub(super) fn workload(&self, initialized: bool) -> WorkSeed {
         if initialized {
             return self.home;
@@ -107,6 +127,7 @@ fn preparation_bound(
         staging_inodes: transfers * entries + 2 * archives,
         required_staging_bytes: 0,
         requires_archives,
+        full_seed: None,
         home: WorkSeed {
             payload_bytes: payload,
             inodes: entries,
@@ -168,6 +189,13 @@ pub(super) fn prepared_seed_bound(
     } else {
         preparation_bound(payload, entries, archives, false)
     };
+    if archives > 0 && !requires_archives {
+        let direct = preparation_bound(payload, entries, 0, false);
+        bound.full_seed = Some(FullSeed {
+            staging_bytes: direct.staging_bytes,
+            staging_inodes: direct.staging_inodes,
+        });
+    }
     // The initial transfer includes attachments and prior staging generations.
     // Only the current project and the provider home are copied into the quota.
     home.inodes += skill_cache::MAX_ENTRIES as u64 + 8;
@@ -264,15 +292,13 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         "plan" => {
             let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
                 "credentialFiles": crate::execution::credential_files(&root).await });
-            if plan["backend"] == "native" {
+            if plan["backend"] == "native" && plan["fullNativeSeed"] != true {
                 match crate::project_archives::run_archives(s, &run, &root, &plan).await? {
                     Some(archives) => {
                         descriptor["projectArchives"] = serde_json::to_value(archives)?;
                     }
                     None if plan["requiresProjectArchives"] == true => {
-                        return Err(Error::too_large(
-                            "Project archives are unavailable and the full native seed exceeds the transfer limit.",
-                        ));
+                        return Err(Error::too_large(ARCHIVES_REQUIRED));
                     }
                     None => {}
                 }
@@ -308,10 +334,17 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
             );
             timing.next("archive_selection");
             let archives = plan["backend"] == "native"
+                && plan["fullNativeSeed"] != true
                 && input.body["projectArchives"] == true
                 && crate::project_archives::run_archives(s, &run, &root, &plan)
                     .await?
                     .is_some();
+            if input.body["kind"] == "initial"
+                && plan["requiresProjectArchives"] == true
+                && (!archives || input.body["workspace"] != false)
+            {
+                return Err(Error::too_large(ARCHIVES_REQUIRED));
+            }
             timing.next("offer");
             let response = seed_source(&run, &plan, &root, &input.body, archives).await?;
             timing.finish();

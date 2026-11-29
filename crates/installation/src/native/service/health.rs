@@ -115,6 +115,7 @@ impl Controller {
         }
         if observation.stamp.is_none() {
             observation.reclaimable.clear();
+            observation.observed_free_bytes = None;
             observation.retained_quota.clear();
             observation.measuring_reclaimable = false;
             observation.can_measure_reclaimable = false;
