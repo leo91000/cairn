@@ -52,6 +52,13 @@ fn validates_exact_identity_and_public_client_metadata() {
     ));
     value["redirect_uris"] = json!(["http://127.0.0.1/return"]);
     assert!(Document::parse(CLIENT_ID, &bytes(&value)).is_ok());
+    value["jwks"] = json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": "test-public-key" }] });
+    assert!(Document::parse(CLIENT_ID, &bytes(&value)).is_ok());
+    value["jwks"]["keys"][0]["d"] = json!("fixture-private-field");
+    assert!(matches!(
+        Document::parse(CLIENT_ID, &bytes(&value)),
+        Err(FetchError::InvalidMetadata { .. })
+    ));
 }
 
 #[test]
@@ -250,6 +257,30 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         )])
     );
     assert_eq!(published["token_endpoint_auth_method"], "none");
+    let owner = relay.session["account"]["id"].as_str().unwrap();
+    query("UPDATE installations SET owner_id = NULL WHERE id = $1")
+        .bind(installation)
+        .execute(&service.pool)
+        .await
+        .unwrap();
+    let withdrawn = relay
+        .app
+        .client
+        .get(format!(
+            "http://{address}/oauth/mcp-clients/{installation}.json"
+        ))
+        .header(header::HOST, "beacon.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(withdrawn.status(), StatusCode::GONE);
+    assert_eq!(withdrawn.headers()[header::CACHE_CONTROL], "no-store");
+    query("UPDATE installations SET owner_id = $1 WHERE id = $2")
+        .bind(owner)
+        .bind(installation)
+        .execute(&service.pool)
+        .await
+        .unwrap();
     let mut invalid_url = Url::parse(&format!("http://{address}/oauth/authorize")).unwrap();
     invalid_url.query_pairs_mut().extend_pairs([
         ("client_id", "https://127.0.0.1/client.json"),

@@ -45,6 +45,8 @@ const KNOWN_FAILURES: &[&str] = &[
 #[derive(Default)]
 pub struct Mcps {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    #[cfg(test)]
+    pub(crate) cimd_fixture_documents: Mutex<HashMap<String, Value>>,
     pub(super) gateway_catalogs: crate::mcp_server::gateway_catalog::Catalogs,
 }
 

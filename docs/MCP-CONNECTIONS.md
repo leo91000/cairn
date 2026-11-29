@@ -62,10 +62,10 @@ https://cairn.example/installations/INSTALLATION_ID/mcps/callback
 ```
 
 For a new authorization, Cairn uses a configured client ID first. Otherwise, when
-the provider advertises Client ID Metadata Documents (CIMD), Cairn uses the stable
-client document that Beacon publishes on HTTPS for this installation. The document
-declares the callback above. Cairn uses dynamic client registration when CIMD is
-unavailable. If the provider refuses Cairn's CIMD identity, enter its registered
+the provider advertises Client ID Metadata Documents (CIMD), Cairn verifies that
+Beacon serves the installation's document over public HTTPS and that it declares
+the callback above. Cairn uses dynamic client registration when CIMD is unavailable.
+If the provider refuses Cairn's CIMD identity, enter its registered
 client ID under **OAuth settings** and connect again. Refreshes use the same client
 identity that obtained the tokens.
 

@@ -22,6 +22,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::LazyLock};
 
+#[cfg(test)]
+mod tests;
+
 /// Pending authorizations expire after ten minutes.
 const PENDING_TTL_MS: i64 = 600_000;
 const EXPIRED: &str = "Authorization session expired. Start again from MCPs.";
@@ -346,7 +349,7 @@ impl OAuthClient {
 #[derive(Serialize)]
 struct ClientRegistration<'a> {
     client_name: &'static str,
-    redirect_uris: [String; 1],
+    redirect_uris: [&'a str; 1],
     grant_types: [&'static str; 2],
     response_types: [&'static str; 1],
     token_endpoint_auth_method: &'static str,
@@ -355,16 +358,16 @@ struct ClientRegistration<'a> {
 }
 
 async fn register(
-    s: &Service,
     server: &McpServer,
     endpoint: &str,
+    redirect_uri: &str,
     authorize: Authorization,
 ) -> Result<Value> {
     authorize.recheck().await?;
     valid_url(server, endpoint)?;
     let registration = ClientRegistration {
         client_name: "Cairn",
-        redirect_uris: [callback_url(s).await?],
+        redirect_uris: [redirect_uri],
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
         token_endpoint_auth_method: "none",
@@ -396,7 +399,7 @@ async fn client(
     server: &McpServer,
     discovery: &OAuthDiscovery,
     authorize: Authorization,
-    new_authorization: bool,
+    authorization_redirect: Option<&str>,
 ) -> Result<OAuthClient> {
     let secrets = s.mcps.server_secrets(s, &server.id).await?;
     let issuer = discovery.server("issuer");
@@ -429,18 +432,20 @@ async fn client(
     if let Some(id) = secrets.cimd_client_id {
         return Ok(OAuthClient::cimd(id));
     }
-    if new_authorization
+    if let Some(callback) = authorization_redirect
         && discovery.server_flag("client_id_metadata_document_supported")
         && let Some((origin, installation)) =
             crate::relay::beacon_address(&s.config.data_dir).await?
         && public_cimd_origin(&origin)
     {
-        return Ok(OAuthClient::cimd(
-            cairn_protocol::mcp_oauth::client_metadata_url(&origin, &installation),
-        ));
+        let id = cairn_protocol::mcp_oauth::client_metadata_url(&origin, &installation);
+        authorize.recheck().await?;
+        if has_cimd_document(s, &id, callback).await {
+            return Ok(OAuthClient::cimd(id));
+        }
     }
     let registration_matches = secrets.client_issuer.as_deref() == Some(issuer)
-        || (!new_authorization && secrets.client_issuer.is_none());
+        || (authorization_redirect.is_none() && secrets.client_issuer.is_none());
     if let Some(client) = secrets
         .client
         .as_ref()
@@ -448,7 +453,7 @@ async fn client(
     {
         return Ok(OAuthClient::from_registration(client));
     }
-    if !new_authorization && secrets.client.is_some() {
+    if authorization_redirect.is_none() && secrets.client.is_some() {
         return Err(Error::unauthorized(ISSUER_CHANGED));
     }
     let endpoint = discovery.server("registration_endpoint");
@@ -457,7 +462,11 @@ async fn client(
             "Enter an OAuth client ID registered with this provider.",
         ));
     }
-    let client = register(s, server, endpoint, authorize.clone()).await?;
+    let redirect_uri = match authorization_redirect {
+        Some(redirect) => redirect.to_owned(),
+        None => callback_url(s).await?,
+    };
+    let client = register(server, endpoint, &redirect_uri, authorize.clone()).await?;
     let registered = OAuthClient::from_registration(&client);
     authorize.recheck().await?;
     s.mcps
@@ -497,6 +506,39 @@ fn public_cimd_origin(origin: &str) -> bool {
                 url::Host::Ipv6(ip) => !network::private(ip.into()),
             })
     })
+}
+
+async fn has_cimd_document(_s: &Service, id: &str, callback: &str) -> bool {
+    let matches = |document: &Value| {
+        document["client_id"] == id
+            && !text(document, "client_name").is_empty()
+            && document["redirect_uris"]
+                .as_array()
+                .is_some_and(|uris| uris.iter().any(|uri| uri == callback))
+    };
+    #[cfg(test)]
+    if let Some(document) = _s.mcps.cimd_fixture_documents.lock().await.get(id) {
+        return matches(document);
+    }
+
+    // Check the public Beacon route before choosing CIMD. A claimed HTTPS
+    // origin by itself does not make its document reachable or deployed.
+    let mut headers = HeaderMap::new();
+    headers.insert("accept", HeaderValue::from_static("application/json"));
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        network::fetch_with_response_limit(
+            id,
+            Method::GET,
+            headers,
+            None,
+            false,
+            Some(16 * 1024),
+            |_, _| {},
+        ),
+    )
+    .await;
+    matches!(response, Ok(Ok(response)) if response.status == 200 && response.json().is_ok_and(|document| matches(&document)))
 }
 
 /// Applies the client's token endpoint authentication: HTTP Basic credentials
@@ -558,7 +600,7 @@ async fn exchange(
     discovery: &OAuthDiscovery,
     authorize: Authorization,
 ) -> Result<()> {
-    let client = client(s, server, discovery, authorize.clone(), false).await?;
+    let client = client(s, server, discovery, authorize.clone(), None).await?;
     parameters.insert("client_id".into(), client.id.clone());
     let authorization = authenticate_client(&client, discovery, &mut parameters)?;
     parameters.insert("resource".into(), discovery.resource().to_owned());
@@ -732,17 +774,17 @@ impl Mcps {
         native: bool,
     ) -> Result<Value> {
         let discovery = discover(s, server, Authorization::new(s, |_| Ok(()))).await?;
+        let redirect_uri = callback_url(s).await?;
         let client = client(
             s,
             server,
             &discovery,
             Authorization::new(s, |_| Ok(())),
-            true,
+            Some(&redirect_uri),
         )
         .await?;
         let verifier = token();
         let nonce = token();
-        let redirect_uri = callback_url(s).await?;
         let url = authorization_url(
             server,
             &discovery,

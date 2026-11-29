@@ -321,8 +321,9 @@ validates the document and the registered redirect before asking for consent. Th
 consent screen shows the document's domain and the redirect destination, which may
 use a different domain. Beacon revalidates the document when refreshing a token,
 using a bounded cache. A temporary retrieval failure can be retried. If the
-document's identity no longer matches or the approved redirect is removed, the
-affected authorization is revoked and the owner must consent again.
+document's identity no longer matches, the document is withdrawn, or the approved
+redirect is removed, Beacon revokes the affected authorization and requires new
+consent from the owner.
 
 | Scope | Operations |
 | --- | --- |

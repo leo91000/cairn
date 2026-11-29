@@ -106,6 +106,7 @@ impl Document {
         if value.get("client_secret").is_some()
             || value.get("client_secret_expires_at").is_some()
             || (value.get("jwks").is_some() && value.get("jwks_uri").is_some())
+            || value.get("jwks").is_some_and(|set| !public_keys(set))
         {
             return Err(invalid_metadata());
         }
@@ -144,6 +145,17 @@ impl Document {
                 types.iter().any(|kind| kind == grant_type)
             })
     }
+}
+
+fn public_keys(set: &Value) -> bool {
+    set["keys"].as_array().is_some_and(|keys| {
+        keys.iter().all(|key| {
+            key.is_object()
+                && ["d", "p", "q", "dp", "dq", "qi", "oth", "k"]
+                    .into_iter()
+                    .all(|property| key.get(property).is_none())
+        })
+    })
 }
 
 struct CachedDocument {
@@ -516,13 +528,20 @@ pub(crate) async fn published_document(
     if !service.origin.starts_with("https://") {
         return Err(not_found());
     }
-    let exists: Option<(String,)> =
-        query_as("SELECT id FROM installations WHERE id = $1 AND owner_id IS NOT NULL")
+    let installation_state: Option<(bool,)> =
+        query_as("SELECT owner_id IS NOT NULL FROM installations WHERE id = $1")
             .bind(installation)
             .fetch_optional(&service.pool)
             .await?;
-    if exists.is_none() {
-        return Err(not_found());
+    match installation_state {
+        Some((true,)) => {}
+        Some((false,)) => {
+            return Err(ApiError::Http(
+                StatusCode::GONE,
+                "Client metadata document withdrawn",
+            ));
+        }
+        None => return Err(not_found()),
     }
 
     let client_id = cairn_protocol::mcp_oauth::client_metadata_url(&service.origin, installation);
