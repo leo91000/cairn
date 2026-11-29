@@ -1,6 +1,8 @@
 //! Guest-side `runner` client: starts an attempt and relays its output and exit.
 use super::CONTROLLER_INTERRUPTED;
 use crate::{
+    background_jobs::controller::TURN_RECEIPT_TERMINAL,
+    background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME},
     error::{Error, Result},
     microvm::{protocol::Event, wire},
     run_output,
@@ -12,15 +14,24 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{future::Future, time::Duration};
 use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// Exit code reported when this client is asked to stop.
 const STOPPED: i32 = 143;
 const ERROR_BODY_LIMIT: usize = 10_000;
 const LOCAL_OUTPUT_FAILURE: &str = "Local output forwarding failed.";
+const OUTPUT_INTERRUPTED_EVENT: &[u8] = b"\n{\"type\":\"runner.output_interrupted\"}\n";
 // Native startup can spend two minutes waiting for disk ownership before it
 // initializes the filesystem and starts the provider.
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(180);
+const TURN_RECEIPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+const TURN_RECONNECT_GRACE: Duration = Duration::from_secs(30);
+const TURN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const TURN_LOG_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const INVALID_TURN_LOG_PACKET: &str = "invalid_turn_log_packet";
+const HEALTHY_OUTPUT_SPAN: Duration = Duration::from_secs(15);
+const TURN_RECEIPT_UNAVAILABLE: &str = "Provider turn completion is unavailable.";
 /// Terminal reconciliation after output EOF is bounded independently of execution.
 pub(crate) const RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const NATIVE_CLEANUP_RETIREMENT_QUERY: &str = "cleanupRetirement=1";
@@ -136,7 +147,10 @@ impl Controller {
             .map_err(|_| Error::unavailable("Execution output connection timed out."))?
             .map_err(|_| Error::unavailable("Could not read execution output."))?;
         if !logs.status().is_success() {
-            return Err(Error::unavailable("Could not read execution output."));
+            return Err(Error::new(
+                logs.status().as_u16(),
+                "Could not read execution output.",
+            ));
         }
         Ok(logs)
     }
@@ -166,9 +180,7 @@ impl Controller {
             // Report the missing output independently of the controller result.
             // A leading newline separates this marker from a truncated provider frame.
             let mut stdout = tokio::io::stdout();
-            stdout
-                .write_all(b"\n{\"type\":\"runner.output_interrupted\"}\n")
-                .await?;
+            stdout.write_all(OUTPUT_INTERRUPTED_EVENT).await?;
             stdout.flush().await?;
         }
         if let Ok(result) = &status
@@ -241,27 +253,78 @@ impl Controller {
         // Keep collecting output while completion is pending. A provider can
         // remain active arbitrarily long; waiting for its receipt first would
         // hide tool activity and progress from the conversation.
+        let output_ended = CancellationToken::new();
         let completion = async {
-            let response = loop {
-                let response = self
-                    .http
-                    .get(format!("{}/turn/{turn}", self.url))
-                    .bearer_auth(&self.token)
-                    .timeout(Duration::from_secs(25))
-                    .send()
-                    .await
-                    .map_err(Error::internal)?;
-                if response.status() != StatusCode::ACCEPTED {
-                    break response;
+            let receipt_url = format!("{}/turn/{turn}", self.url);
+            let receipt: crate::background_jobs::controller::TurnReceipt = loop {
+                let after_output_end = output_ended.is_cancelled();
+                let observe_receipt = async || {
+                    let response = self
+                        .http
+                        .get(&receipt_url)
+                        .bearer_auth(&self.token)
+                        .timeout(TURN_RECEIPT_REQUEST_TIMEOUT)
+                        .send()
+                        .await
+                        .map_err(|_| Error::unavailable(TURN_RECEIPT_UNAVAILABLE))?;
+                    let status = response.status();
+                    if matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+                    ) {
+                        return Err(Error::unavailable(TURN_RECEIPT_UNAVAILABLE));
+                    }
+                    if matches!(
+                        status,
+                        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+                    ) {
+                        let stream = response
+                            .bytes_stream()
+                            .map(|result| result.map_err(std::io::Error::other));
+                        let body = crate::process::read_bounded(
+                            tokio_util::io::StreamReader::new(stream),
+                            ERROR_BODY_LIMIT,
+                        )
+                        .await
+                        .map_err(|_| Error::unavailable(TURN_RECEIPT_UNAVAILABLE))?;
+                        let body = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+                        if !matches!(
+                            (status, body["code"].as_str()),
+                            (
+                                StatusCode::BAD_GATEWAY,
+                                Some(CONTROL_INTERRUPTED | INVALID_CONTROL_FRAME)
+                            ) | (StatusCode::SERVICE_UNAVAILABLE, Some(TURN_RECEIPT_TERMINAL))
+                        ) {
+                            return Err(Error::unavailable(TURN_RECEIPT_UNAVAILABLE));
+                        }
+                        // The controller reported a terminal control fault. Let
+                        // the worker reconcile the attempt without polling it again.
+                        return Ok((status, None));
+                    }
+                    let receipt = if status.is_success() && status != StatusCode::ACCEPTED {
+                        let body = response
+                            .bytes()
+                            .await
+                            .map_err(|_| Error::unavailable(TURN_RECEIPT_UNAVAILABLE))?;
+                        Some(serde_json::from_slice(&body).map_err(Error::internal)?)
+                    } else {
+                        None
+                    };
+                    Ok((status, receipt))
+                };
+                let mut reconnect_until = None;
+                let (status, receipt) = retry_turn_observation(
+                    &mut reconnect_until,
+                    || !output_ended.is_cancelled(),
+                    observe_receipt,
+                )
+                .await?;
+                // A pending response from before the end marker may be stale.
+                // After the marker, allow one more bounded receipt observation.
+                if status != StatusCode::ACCEPTED || after_output_end {
+                    break receipt.ok_or_else(|| Error::unavailable(TURN_RECEIPT_UNAVAILABLE))?;
                 }
             };
-            if !response.status().is_success() {
-                return Err(Error::unavailable(
-                    "Provider turn completion is unavailable.",
-                ));
-            }
-            let receipt: crate::background_jobs::controller::TurnReceipt =
-                response.json().await.map_err(Error::internal)?;
             if receipt.turn_id != turn
                 || self.url.rsplit('/').next() != Some(receipt.attempt_id.as_str())
                 || receipt.log_start != offset
@@ -275,6 +338,7 @@ impl Controller {
         self.relay_turn(
             offset,
             &mut completion,
+            &output_ended,
             &mut tokio::io::stdout(),
             &mut tokio::io::stderr(),
         )
@@ -287,85 +351,171 @@ impl Controller {
         completion: &mut (
                  impl Future<Output = Result<crate::background_jobs::controller::TurnReceipt>> + Unpin
              ),
+        output_ended: &CancellationToken,
         stdout: &mut (impl tokio::io::AsyncWrite + Unpin),
         stderr: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> Result<i32> {
-        let mut receipt = None;
-        let mut reconnects = 0u8;
+        let mut receipt: Option<crate::background_jobs::controller::TurnReceipt> = None;
+        let mut receipt_failure: Option<(Error, Instant)> = None;
+        let mut output_interrupted = false;
         let mut reader = None;
-        let code = 'relay: loop {
+        let mut reconnect_until = None;
+        let mut progress = OutputProgress::default();
+        let result = 'relay: loop {
             if let Some(receipt) = &receipt {
-                let receipt: &crate::background_jobs::controller::TurnReceipt = receipt;
                 if offset == receipt.log_end {
-                    break receipt.code;
+                    break Ok(receipt.code);
                 }
                 if offset > receipt.log_end {
-                    return Err(Error::bad("Output crossed the turn boundary."));
+                    break Err(Error::bad("Output crossed the turn boundary."));
                 }
             }
-            if reader.is_none() {
-                let response = self.logs(offset).await?;
-                let stream = response
-                    .bytes_stream()
-                    .map(|result| result.map_err(std::io::Error::other));
-                reader = Some(BufReader::new(tokio_util::io::StreamReader::new(stream)));
-            }
-            let received = {
-                let packet = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    wire::read(reader.as_mut().unwrap()),
+            let packet = {
+                let packet = retry_turn_observation(
+                    &mut reconnect_until,
+                    || true,
+                    async || {
+                        if reader.is_none() {
+                            let response = self.logs(offset).await?;
+                            let stream = response
+                                .bytes_stream()
+                                .map(|result| result.map_err(std::io::Error::other));
+                            reader =
+                                Some(BufReader::new(tokio_util::io::StreamReader::new(stream)));
+                        }
+                        let read = wire::read(reader.as_mut().unwrap());
+                        match tokio::time::timeout(TURN_LOG_READ_TIMEOUT, read).await {
+                            Ok(Ok(Some(packet))) => TurnLogPacket::decode(&packet, offset),
+                            Ok(Err(error))
+                                if error.code.as_deref() == Some(wire::INVALID_WIRE_FRAME) =>
+                            {
+                                Err(error)
+                            }
+                            _ => {
+                                reader = None;
+                                progress = OutputProgress::default();
+                                Err(Error::unavailable("Provider turn output was interrupted."))
+                            }
+                        }
+                    },
                 );
                 tokio::pin!(packet);
                 loop {
+                    let drain_until = receipt_failure.as_ref().map(|(_, deadline)| *deadline);
                     tokio::select! {
-                        result = &mut *completion, if receipt.is_none() => {
-                            let finished = result?;
-                            if offset == finished.log_end { break 'relay finished.code; }
-                            if offset > finished.log_end { return Err(Error::bad("Output crossed the turn boundary.")); }
-                            receipt = Some(finished);
+                        result = &mut *completion, if receipt.is_none() && receipt_failure.is_none() => {
+                            match result {
+                                Ok(finished) => {
+                                    if offset == finished.log_end {
+                                        break 'relay Ok(finished.code);
+                                    }
+                                    if offset > finished.log_end {
+                                        break 'relay Err(Error::bad("Output crossed the turn boundary."));
+                                    }
+                                    receipt = Some(finished);
+                                }
+                                Err(error) => {
+                                    // Let valid output drain through its terminal cursor while it advances.
+                                    receipt_failure = Some((error, Instant::now() + TURN_LOG_READ_TIMEOUT));
+                                }
+                            }
                         }
                         packet = &mut packet => break packet,
+                        () = tokio::time::sleep_until(drain_until.unwrap_or_else(Instant::now)), if drain_until.is_some() => {
+                            break 'relay Err(receipt_failure.take().unwrap().0);
+                        }
                     }
                 }
             };
-            let packet = match received {
-                Ok(Ok(Some(packet))) => packet,
-                _ if reconnects < 3 => {
-                    reconnects += 1;
-                    reader = None;
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    continue;
+            let packet = match packet {
+                Ok(packet) => packet,
+                Err(error) => {
+                    if let Some((failure, _)) = receipt_failure {
+                        break Err(failure);
+                    }
+                    // Preserve the intact receipt read. The failed output channel
+                    // can be ignored only if its full range was already forwarded.
+                    output_ended.cancel();
+                    let observed = match receipt {
+                        Some(receipt) => Some(receipt),
+                        None => (&mut *completion).await.ok(),
+                    };
+                    if let Some(receipt) = observed {
+                        if receipt.log_end < offset {
+                            break Err(Error::bad("Output crossed the turn boundary."));
+                        }
+                        if receipt.log_end == offset {
+                            break Ok(receipt.code);
+                        }
+                        output_interrupted = true;
+                    }
+                    if error.code.as_deref() == Some(INVALID_TURN_LOG_PACKET) {
+                        break Err(error);
+                    }
+                    break Err(Error::unavailable(error.message));
                 }
-                _ => return Err(Error::unavailable("Provider turn output was interrupted.")),
             };
-            if packet["type"] == "heartbeat" {
-                continue;
+            progress.received();
+            if progress.observed_span >= HEALTHY_OUTPUT_SPAN {
+                reconnect_until = None;
             }
-            let next = packet["offset"]
-                .as_u64()
-                .filter(|n| *n > offset)
-                .ok_or_else(|| Error::bad("Invalid turn log boundary."))?;
-            let event: Event = serde_json::from_value(packet["event"].clone())?;
-            if let Event::Output {
-                stderr: is_error,
-                data,
-            } = event
-            {
-                let bytes = STANDARD.decode(data).map_err(Error::internal)?;
-                if is_error {
-                    stderr.write_all(&bytes).await?;
-                } else {
-                    stdout.write_all(&bytes).await?;
+            match packet {
+                TurnLogPacket::Heartbeat => {}
+                TurnLogPacket::End => {
+                    if let Some((failure, _)) = receipt_failure {
+                        break Err(failure);
+                    }
+                    output_ended.cancel();
+                    let observed = match receipt {
+                        Some(receipt) => Ok(receipt),
+                        None => (&mut *completion).await,
+                    };
+                    break observed.and_then(|receipt| {
+                        if receipt.log_end != offset {
+                            output_interrupted = receipt.log_end > offset;
+                            return Err(Error::bad("Output ended outside the turn boundary."));
+                        }
+                        Ok(receipt.code)
+                    });
+                }
+                TurnLogPacket::Log { next, output } => {
+                    if receipt
+                        .as_ref()
+                        .is_some_and(|receipt| next > receipt.log_end)
+                    {
+                        output_interrupted = true;
+                        break Err(Error::bad("Output crossed the turn boundary."));
+                    }
+                    if let Some((is_error, bytes)) = output {
+                        let written = if is_error {
+                            stderr.write_all(&bytes).await
+                        } else {
+                            stdout.write_all(&bytes).await
+                        };
+                        if let Err(error) = written {
+                            break Err(error.into());
+                        }
+                    }
+                    offset = next;
+                    if let Some((_, deadline)) = &mut receipt_failure {
+                        *deadline = Instant::now() + TURN_LOG_READ_TIMEOUT;
+                    }
                 }
             }
-            offset = next;
         };
 
         // Tokio stdio can still have a pending write after write_all returns.
-        // Drain both streams before the runner exits with the receipt's status.
-        stdout.flush().await?;
-        stderr.flush().await?;
-        Ok(code)
+        // Drain both streams before leaving the attempt, including on failure.
+        if output_interrupted {
+            // The matching receipt proves the provider has ended. Tag the
+            // missing tail so the worker cannot replay the completed turn.
+            stdout.write_all(OUTPUT_INTERRUPTED_EVENT).await?;
+        }
+        let stdout_flushed = stdout.flush().await;
+        let stderr_flushed = stderr.flush().await;
+        stdout_flushed?;
+        stderr_flushed?;
+        result
     }
 
     async fn stop(&self) {
@@ -376,6 +526,78 @@ impl Controller {
             .timeout(Duration::from_secs(17))
             .send()
             .await;
+    }
+}
+
+enum TurnLogPacket {
+    Heartbeat,
+    End,
+    Log {
+        next: u64,
+        output: Option<(bool, Vec<u8>)>,
+    },
+}
+
+impl TurnLogPacket {
+    fn decode(packet: &Value, offset: u64) -> Result<Self> {
+        match packet["type"].as_str() {
+            Some("heartbeat") => return Ok(Self::Heartbeat),
+            Some("end") => {
+                if packet["offset"].as_u64() != Some(offset) {
+                    return Err(invalid_turn_log_packet("Invalid turn log boundary."));
+                }
+                return Ok(Self::End);
+            }
+            _ => {}
+        }
+        let next = packet["offset"]
+            .as_u64()
+            .filter(|next| *next > offset)
+            .ok_or_else(|| invalid_turn_log_packet("Invalid turn log boundary."))?;
+        let event: Event = serde_json::from_value(packet["event"].clone())
+            .map_err(|_| invalid_turn_log_packet("Invalid execution output."))?;
+        let output = match event {
+            Event::Output { stderr, data } => Some((
+                stderr,
+                STANDARD
+                    .decode(data)
+                    .map_err(|_| invalid_turn_log_packet("Invalid execution output."))?,
+            )),
+            _ => None,
+        };
+        Ok(Self::Log { next, output })
+    }
+}
+
+fn invalid_turn_log_packet(message: &'static str) -> Error {
+    Error::coded(400, INVALID_TURN_LOG_PACKET, message)
+}
+
+/// Admit retries during a bounded window and let each individually timed
+/// observation finish. A recovered controller can take a full long poll to
+/// report that the turn is still pending. Once opened, the window retains its
+/// deadline if the caller stops admitting new reconnects.
+async fn retry_turn_observation<T>(
+    reconnect_until: &mut Option<Instant>,
+    may_start_reconnect: impl Fn() -> bool,
+    mut observe: impl AsyncFnMut() -> Result<T>,
+) -> Result<T> {
+    let reconnectable = |error: &Error| matches!(error.status, 408 | 502..=504);
+    let error = match observe().await {
+        Err(error) if reconnectable(&error) && may_start_reconnect() => error,
+        result => return result,
+    };
+    let deadline = *reconnect_until.get_or_insert_with(|| Instant::now() + TURN_RECONNECT_GRACE);
+    loop {
+        let next = (Instant::now() + TURN_RECONNECT_DELAY).min(deadline);
+        tokio::time::sleep_until(next).await;
+        if Instant::now() >= deadline {
+            return Err(error);
+        }
+        let result = observe().await;
+        if !result.as_ref().is_err_and(reconnectable) {
+            return result;
+        }
     }
 }
 
@@ -432,7 +654,7 @@ where
         {
             return result;
         }
-        if progress.observed_span >= Duration::from_secs(15) {
+        if progress.observed_span >= HEALTHY_OUTPUT_SPAN {
             failures = 0;
         }
         if failures >= 3 {
@@ -1430,6 +1652,585 @@ mod physical_result_tests {
         assert_eq!(result.unwrap(), 0);
     }
 
+    #[tokio::test]
+    async fn provider_turn_keeps_running_after_receipt_connection_drops() {
+        for interrupted_response in [
+            "",
+            "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{\"attemptId\":",
+        ] {
+            let (result, receipt_reads) =
+                run_with_interrupted_receipt(interrupted_response, false).await;
+            assert_eq!(result.unwrap(), 0);
+            assert_eq!(receipt_reads, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_turn_hands_off_an_authenticated_control_failure_without_retrying() {
+        for (status, code) in [
+            ("502 Bad Gateway", CONTROL_INTERRUPTED),
+            ("502 Bad Gateway", INVALID_CONTROL_FRAME),
+            ("503 Service Unavailable", TURN_RECEIPT_TERMINAL),
+        ] {
+            let body = json!({ "code": code });
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (result, receipt_reads) = run_with_interrupted_receipt(&response, true).await;
+            assert!(result.unwrap_err().is_unavailable());
+            assert_eq!(receipt_reads, 1);
+        }
+    }
+
+    async fn run_with_interrupted_receipt(
+        interrupted_response: &str,
+        output_has_ended: bool,
+    ) -> (Result<i32>, usize) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::AsyncBufReadExt;
+
+        let attempt = crate::config::id();
+        let turn = crate::config::id();
+        let attempt_path = format!("/runs/{attempt}");
+        let receipt_path = format!("{attempt_path}/turn/{turn}");
+        let receipt = json!({
+            "attemptId": attempt,
+            "generation": "fixture",
+            "turnId": turn,
+            "code": 0,
+            "logStart": 0,
+            "logEnd": 0,
+        })
+        .to_string();
+        let receipt_reads = Arc::new(AtomicUsize::new(0));
+        let start_requests = Arc::new(AtomicUsize::new(0));
+        let interrupted_response: Arc<str> = interrupted_response.into();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let reads = receipt_reads.clone();
+        let starts = start_requests.clone();
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}{attempt_path}"),
+            token: "fixture".into(),
+        };
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let attempt_path = attempt_path.clone();
+                let receipt_path = receipt_path.clone();
+                let start_path = format!("{receipt_path}/start");
+                let logs_path = format!("{attempt_path}/logs?cursor=1&offset=0");
+                let receipt = receipt.clone();
+                let reads = reads.clone();
+                let starts = starts.clone();
+                let interrupted_response = interrupted_response.clone();
+                connections.spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    let mut header = String::new();
+                    loop {
+                        header.clear();
+                        assert_ne!(socket.read_line(&mut header).await.unwrap(), 0);
+                        if header == "\r\n" {
+                            break;
+                        }
+                    }
+                    let request = line.split_whitespace().take(2).collect::<Vec<_>>();
+                    let body = match request.as_slice() {
+                        ["POST", path] if *path == attempt_path => {
+                            starts.fetch_add(1, Ordering::SeqCst);
+                            ""
+                        }
+                        ["GET", path] if *path == start_path => r#"{"offset":0}"#,
+                        ["GET", path] if *path == receipt_path => {
+                            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                                socket
+                                    .write_all(interrupted_response.as_bytes())
+                                    .await
+                                    .unwrap();
+                                socket.shutdown().await.unwrap();
+                                return;
+                            }
+                            &receipt
+                        }
+                        ["GET", path] if *path == logs_path && output_has_ended => {
+                            "{\"type\":\"end\",\"offset\":0}\n"
+                        }
+                        ["GET", path] if *path == logs_path => {
+                            socket
+                                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                                .await
+                                .unwrap();
+                            std::future::pending::<()>().await;
+                            return;
+                        }
+                        _ => panic!("unexpected request: {line}"),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn)).await;
+        server.abort();
+
+        assert_eq!(start_requests.load(Ordering::SeqCst), 1);
+        (result.unwrap(), receipt_reads.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn provider_turn_reconnects_output_from_last_forwarded_cursor() {
+        use crate::background_jobs::controller::TurnReceipt;
+        use axum::{Router, body::Body, extract::RawQuery, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::sync::Notify;
+
+        let connected = Arc::new(Notify::new());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let logs_connected = connected.clone();
+        let log_reads = reads.clone();
+        let app = Router::new().route(
+            "/logs",
+            get(move |RawQuery(query): RawQuery| {
+                let connected = logs_connected.clone();
+                let reads = log_reads.clone();
+                async move {
+                    let (status, offset, text) = match reads.fetch_add(1, Ordering::SeqCst) {
+                        0 => (StatusCode::OK, 0, "first"),
+                        1 => (StatusCode::REQUEST_TIMEOUT, 7, ""),
+                        2 => {
+                            connected.notify_one();
+                            (StatusCode::OK, 7, "second")
+                        }
+                        _ => panic!("unexpected log reconnect"),
+                    };
+                    assert_eq!(query.unwrap(), format!("cursor=1&offset={offset}"));
+                    let frame = json!({
+                        "offset": offset + 7,
+                        "event": {"type": "output", "stderr": false, "data": STANDARD.encode(text)}
+                    });
+                    let mut body = format!("{frame}\n");
+                    if text == "second" {
+                        body.push_str("{\"type\":\"end\",\"offset\":14}\n");
+                    }
+                    (status, Body::from(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let output_ended = CancellationToken::new();
+        let completion = async {
+            connected.notified().await;
+            output_ended.cancelled().await;
+            // A receipt already in flight can arrive after the old EOF budget.
+            tokio::time::sleep(RECONCILE_TIMEOUT + Duration::from_secs(1)).await;
+            Ok(TurnReceipt {
+                attempt_id: "attempt".into(),
+                generation: "generation".into(),
+                turn_id: "turn".into(),
+                code: 0,
+                log_start: 0,
+                log_end: 14,
+            })
+        };
+        tokio::pin!(completion);
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            controller.relay_turn(0, &mut completion, &output_ended, &mut output, &mut errors),
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(result.unwrap().unwrap(), 0);
+        assert_eq!(output, b"firstsecond");
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn brief_log_reconnects_do_not_reset_the_turn_output_deadline() {
+        use axum::{Router, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let app = Router::new().route(
+            "/logs",
+            get(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { "{\"type\":\"heartbeat\"}\n" }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let output_ended = CancellationToken::new();
+        let completion = async {
+            output_ended.cancelled().await;
+            Err(Error::unavailable("No confirmed turn receipt."))
+        };
+        tokio::pin!(completion);
+        let result = tokio::time::timeout(
+            TURN_RECONNECT_GRACE + Duration::from_secs(5),
+            controller.relay_turn(
+                0,
+                &mut completion,
+                &output_ended,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            ),
+        )
+        .await;
+        server.abort();
+
+        let error = result.unwrap().unwrap_err();
+        assert!(error.is_unavailable());
+        assert_eq!(error.message, "Provider turn output was interrupted.");
+        assert!(reads.load(Ordering::SeqCst) > 1);
+    }
+
+    #[tokio::test]
+    async fn provider_turn_does_not_retry_a_definitive_log_failure() {
+        for (status, body, error, terminal) in [
+            (
+                StatusCode::BAD_REQUEST,
+                String::new(),
+                "Could not read execution output.",
+                false,
+            ),
+            (
+                StatusCode::OK,
+                "bad json\n".into(),
+                "Guest sent malformed JSON.",
+                false,
+            ),
+            (
+                StatusCode::OK,
+                "x".repeat(wire::MAX_MESSAGE + 1),
+                "VM message exceeds limit.",
+                false,
+            ),
+            (
+                StatusCode::OK,
+                "{}\n".into(),
+                "Invalid turn log boundary.",
+                true,
+            ),
+            (
+                StatusCode::OK,
+                "{\"offset\":1,\"event\":null}\n".into(),
+                "Invalid execution output.",
+                true,
+            ),
+            (
+                StatusCode::OK,
+                "{\"offset\":1,\"event\":{\"type\":\"output\",\"stderr\":false,\"data\":\"!\"}}\n"
+                    .into(),
+                "Invalid execution output.",
+                true,
+            ),
+        ] {
+            let (result, reads, output) =
+                relay_turn_with_definitive_log_failure(status, body, None).await;
+            let failure = result.unwrap_err();
+            assert_eq!(failure.is_unavailable(), !terminal);
+            assert_eq!(failure.message, error);
+            assert_eq!(reads, 1);
+            assert!(output.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn intact_receipt_can_confirm_all_output_after_a_definitive_log_failure() {
+        for (body, expected) in [
+            ("bad json\n", "Guest sent malformed JSON."),
+            ("{}\n", "Invalid turn log boundary."),
+        ] {
+            for log_end in [0, 1] {
+                let (result, reads, output) = relay_turn_with_definitive_log_failure(
+                    StatusCode::OK,
+                    body.into(),
+                    Some(log_end),
+                )
+                .await;
+                if log_end == 0 {
+                    assert_eq!(result.unwrap(), 0);
+                    assert!(output.is_empty());
+                } else {
+                    assert_eq!(result.unwrap_err().message, expected);
+                    assert_eq!(output, OUTPUT_INTERRUPTED_EVENT);
+                }
+                assert_eq!(reads, 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn intact_turn_output_drains_and_flushes_after_receipt_failure() {
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+        use tokio::{io::BufWriter, sync::Notify};
+
+        let receipt_failed = Arc::new(Notify::new());
+        let ready = receipt_failed.clone();
+        let app = Router::new().route(
+            "/logs",
+            get(move || {
+                let ready = ready.clone();
+                async move {
+                    ready.notified().await;
+                    let packet = json!({
+                        "type": "log",
+                        "offset": 7,
+                        "event": {
+                            "type": "output",
+                            "stderr": true,
+                            "data": STANDARD.encode(b"last diagnostic")
+                        }
+                    });
+                    format!("{packet}\n{{\"type\":\"end\",\"offset\":7}}\n")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let completion = async {
+            receipt_failed.notify_one();
+            Err(Error::unavailable("Receipt unavailable"))
+        };
+        tokio::pin!(completion);
+        let mut errors = BufWriter::new(Vec::new());
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            controller.relay_turn(
+                0,
+                &mut completion,
+                &CancellationToken::new(),
+                &mut Vec::new(),
+                &mut errors,
+            ),
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(result.unwrap().unwrap_err().message, "Receipt unavailable");
+        assert_eq!(errors.get_ref(), b"last diagnostic");
+    }
+
+    async fn relay_turn_with_definitive_log_failure(
+        status: StatusCode,
+        body: String,
+        log_end: Option<u64>,
+    ) -> (Result<i32>, usize, Vec<u8>) {
+        use axum::{Router, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let app = Router::new().route(
+            "/logs",
+            get(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone();
+                async move { (status, body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let output_ended = CancellationToken::new();
+        let completion = async {
+            output_ended.cancelled().await;
+            let log_end =
+                log_end.ok_or_else(|| Error::unavailable("No confirmed turn receipt."))?;
+            Ok(crate::background_jobs::controller::TurnReceipt {
+                attempt_id: "attempt".into(),
+                generation: "generation".into(),
+                turn_id: "turn".into(),
+                code: 0,
+                log_start: 0,
+                log_end,
+            })
+        };
+        tokio::pin!(completion);
+        let mut output = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            controller.relay_turn(
+                0,
+                &mut completion,
+                &output_ended,
+                &mut output,
+                &mut Vec::new(),
+            ),
+        )
+        .await;
+        server.abort();
+
+        (result.unwrap(), reads.load(Ordering::SeqCst), output)
+    }
+
+    #[tokio::test]
+    async fn provider_turn_stops_polling_pending_receipts_after_output_ends() {
+        for status in [StatusCode::ACCEPTED, StatusCode::SERVICE_UNAVAILABLE] {
+            assert_provider_turn_makes_only_one_receipt_read_after_output_ends(status).await;
+        }
+    }
+
+    async fn assert_provider_turn_makes_only_one_receipt_read_after_output_ends(
+        status: StatusCode,
+    ) {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let receipt_started = Arc::new(tokio::sync::Notify::new());
+        let pending = receipt_started.clone();
+        let app = Router::new()
+            .route("/runs/{attempt}", post(|| async { StatusCode::OK }))
+            .route(
+                "/runs/{attempt}/turn/{turn}/start",
+                get(|| async { Json(json!({"offset": 0})) }),
+            )
+            .route(
+                "/runs/{attempt}/turn/{turn}",
+                get(move || {
+                    let reads = count.fetch_add(1, Ordering::SeqCst);
+                    pending.notify_one();
+                    async move {
+                        if reads == 0 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            StatusCode::ACCEPTED
+                        } else {
+                            status
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/runs/{attempt}/logs",
+                get(move || {
+                    let receipt_started = receipt_started.clone();
+                    async move {
+                        receipt_started.notified().await;
+                        "{\"type\":\"end\",\"offset\":0}\n"
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}/runs/{}", crate::config::id()),
+            token: "fixture".into(),
+        };
+        let turn = crate::config::id();
+        let result = tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn)).await;
+        server.abort();
+
+        assert!(result.unwrap().unwrap_err().is_unavailable());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_turn_reconnect_allows_a_recovered_controller_to_report_pending() {
+        let started = Instant::now();
+        let result = retry_turn_observation(
+            &mut None,
+            || started.elapsed() < Duration::from_secs(2),
+            async || {
+                if started.elapsed() < Duration::from_secs(12) {
+                    return Err(Error::unavailable("fixture loss"));
+                }
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                Ok(StatusCode::ACCEPTED)
+            },
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), StatusCode::ACCEPTED);
+        assert_eq!(started.elapsed(), Duration::from_secs(32));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_turn_reconnect_deadline_is_bounded_across_requests() {
+        let mut calls = 0;
+        let started = Instant::now();
+        let result = retry_turn_observation(
+            &mut None,
+            || true,
+            async || -> Result<()> {
+                calls += 1;
+                if calls == 1 {
+                    return Err(Error::unavailable("fixture loss"));
+                }
+                tokio::time::timeout(TURN_RECEIPT_REQUEST_TIMEOUT, std::future::pending::<()>())
+                    .await
+                    .map_err(|_| Error::unavailable("fixture poll timeout"))
+            },
+        )
+        .await;
+
+        assert_eq!(result.unwrap_err().message, "fixture loss");
+        assert_eq!(calls, 3);
+        assert!(started.elapsed() < TURN_RECONNECT_GRACE + TURN_RECEIPT_REQUEST_TIMEOUT);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn completed_turn_does_not_wait_forever_for_missing_log_bytes() {
         use crate::background_jobs::controller::TurnReceipt;
@@ -1465,7 +2266,13 @@ mod physical_result_tests {
         tokio::pin!(completion);
         let result = tokio::time::timeout(
             Duration::from_secs(60),
-            controller.relay_turn(0, &mut completion, &mut Vec::new(), &mut Vec::new()),
+            controller.relay_turn(
+                0,
+                &mut completion,
+                &CancellationToken::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            ),
         )
         .await;
         assert!(result.unwrap().is_err());
@@ -1555,7 +2362,13 @@ mod physical_result_tests {
         let mut errors = BufWriter::new(Vec::new());
         let code = tokio::time::timeout(
             Duration::from_secs(3),
-            controller.relay_turn(0, &mut completion, &mut output, &mut errors),
+            controller.relay_turn(
+                0,
+                &mut completion,
+                &CancellationToken::new(),
+                &mut output,
+                &mut errors,
+            ),
         )
         .await
         .unwrap()

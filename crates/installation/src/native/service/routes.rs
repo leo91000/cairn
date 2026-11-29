@@ -458,7 +458,11 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 .await
                 .get(*id)
                 .cloned()
-                .ok_or_else(|| Error::unavailable("Execution environment is not active."))?;
+                .ok_or_else(|| {
+                    crate::background_jobs::controller::turn_receipt_unavailable(
+                        "Execution environment is not active.",
+                    )
+                })?;
             if parts.last() == Some(&"start") {
                 match tokio::time::timeout(Duration::from_secs(20), control.start_offset(turn))
                     .await

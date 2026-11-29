@@ -3,6 +3,7 @@ use super::broker::{Broker, ProjectImport, erase_attempt_content};
 use crate::runner::exclusive::Reservations;
 use crate::{
     auth::safe_equal,
+    background_jobs::controller::turn_receipt_unavailable,
     error::{Error, Result},
     execution::Backend,
     microvm::host,
@@ -355,7 +356,7 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
                 .await
                 .get(*id)
                 .map(|a| a.environment.clone())
-                .ok_or_else(|| Error::unavailable("Environment is not active."))?;
+                .ok_or_else(|| turn_receipt_unavailable("Environment is not active."))?;
             if segments.last() == Some(&"start") {
                 match tokio::time::timeout(Duration::from_secs(20), environment.start_offset(turn))
                     .await
