@@ -1121,6 +1121,7 @@ pub async fn action(state: &Path, run: &str, delete: bool) -> Result<Vec<String>
     super::cleanup::check(state, run)?;
     let lease = environment::lock(state, run, DISK_BUSY).await?;
     if delete {
+        cleanup_legacy_directories(state, run).await?;
         let root = workspace::directory(state, run)?;
         let workload = workspace::workload(state, run)?;
         if workload.exists()
@@ -1132,11 +1133,7 @@ pub async fn action(state: &Path, run: &str, delete: bool) -> Result<Vec<String>
         super::spares::settle_for_retirement(state, run).await?;
         quota::retire(&root).await?;
     }
-    let grants = block::action_locked(&lease.directory, delete).await?;
-    if delete {
-        cleanup_legacy_directories(state, run).await?;
-    }
-    Ok(grants)
+    block::action_locked(&lease.directory, delete).await
 }
 
 pub async fn usage(state: &Path, run: &str) -> Result<(u64, u64)> {
@@ -1190,18 +1187,29 @@ async fn cleanup_legacy_directories(state: &Path, run: &str) -> Result<()> {
             "Legacy attachment directory is not an owned directory.",
         ));
     }
-    for path in [directory.join("root"), directory] {
-        match tokio::fs::symlink_metadata(&path).await {
+    workspace::require_no_mounts(&directory)?;
+    let jail = directory.join("root");
+    for path in [&jail, &directory] {
+        match tokio::fs::symlink_metadata(path).await {
             Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
                 return Err(Error::conflict(
                     "Unrecognized legacy attachment alias; cleanup retained for recovery.",
                 ));
             }
-            Ok(_) => tokio::fs::remove_dir(path).await?,
+            Ok(_) => {
+                if path == &jail {
+                    block::retire_orphaned_attachment(state, run, &jail).await?;
+                }
+                tokio::fs::remove_dir(path).await.map_err(|error| {
+                    tracing::warn!(run, path = %path.display(), %error, "Native legacy directory could not be retired");
+                    error
+                })?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
+    tokio::fs::File::open(base).await?.sync_all().await?;
     Ok(())
 }
 
