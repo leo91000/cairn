@@ -144,9 +144,11 @@ the digest displayed during review; changes require reviewing again.
 For each enabled instance of a package that reacts to people, connections or timers,
 a supervisor starts the package's worker, a second worker driving its socket if it
 declares `socket`, and a pump. Each worker loads the source once and keeps
-its Luau state between events. Handlers run one at a time under a 35-second deadline
-and a 16 MiB memory limit; a stuck or misbehaving worker is killed and restarted with
-backoff. Workers inherit no environment, run in a private temporary directory, never
+its Luau state between events. Handlers run one at a time under a 35-second deadline,
+a 16 MiB memory limit and at most 99 host calls (every `cairn.*` call that reaches Cairn:
+requests, storage, timers, emits); a stuck or misbehaving worker, or one past either
+limit, is killed and restarted with backoff, so a handler with much to do leaves the
+rest to a timer. Workers inherit no environment, run in a private temporary directory, never
 load bytecode, and have no files, processes, `print` or other network access.
 
 Events, all durable until handled (retried up to five times):
@@ -189,9 +191,13 @@ later, for example after a platform rate limit. Capabilities exposed to scripts:
   `multipart` sends a JSON part and deliverables of the reply being handled (by
   artifact ID, 25 MB each); nothing else can be uploaded. HTTPS to declared
   hosts only, no redirects followed, 15-second timeout, 1 MB responses. Requests
-  carry `user-agent: Cairn` unless the script sets one. Responses include the
-  `content-type`, `retry-after`, `link` and `x-*` headers (rate limits, granted
-  scopes, pagination), never cookies.
+  carry `user-agent: Cairn` unless the script sets one. Scripts may set
+  `content-type`, `accept`, `user-agent`, `if-none-match`, `if-modified-since` and
+  `x-*` headers. Responses include the `content-type`, `retry-after`, `link`, `etag`,
+  `last-modified` and `x-*` headers (rate limits, granted scopes, pagination,
+  validators for conditional requests), never cookies. A poller sends back the
+  validators it received so an unchanged answer is a 304, which services such as
+  GitHub do not count against the rate limit.
 - `cairn.timers.after(seconds, name, payload)` / `cancel(id)`: 1 s to 7 days, 100 per
   connection.
 
@@ -253,6 +259,11 @@ Commands apply in order once the handler returns. Frames, ticks and connection
 changes run in the transport worker, separate from the worker handling queued events,
 so a slow reply never delays a heartbeat or a three-second acknowledgement. Transport
 handlers still run sequentially: avoid synchronous REST hydration in them.
+
+Hook IDs must identify the service's event, not the emission: replays after a
+resume, a retried timer or a restarted worker then deduplicate. Events without an ID of
+their own can use their position in a resumable stream (Discord's session and
+sequence), or the resource and its change time (`edit:<message>:<edited_at>`).
 
 `cairn.inbound.accept{ kind?, id, author: { id, name }, context?, body? }` (capability
 `inbound`) hands Cairn something a person wrote, from the transport worker or from a
@@ -942,6 +953,13 @@ The CLI expects an active conversation VM with the current Cairn binary and gues
 channel; VMs started by an earlier binary must restart to use it. Non-VM development
 commands do not acquire a new manager network route.
 
+1Password declares no [hooks](HOOK-RULES.md). The service-account token this package
+uses has no event feed: with it, the only way to notice a change would be to list vaults
+and items on a timer, and every such read counts against the daily quota the account's
+service accounts share with the agents that read secrets. 1Password's Events API (item
+usage and sign-in attempts, Business accounts) needs a separate Events Reporting token,
+which the package does not hold. Rules can still call its tool.
+
 ## GitHub
 
 The bundled GitHub package (`plugins/github/`) is an ordinary package built on the
@@ -970,6 +988,60 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   `repository` also accepts a `https://github.com/owner/name/tree/<ref>/<folder>`
   address. Large repositories need the folder: a recursive listing over 1 MB is
   reported as partial.
+
+- **Hooks for rules.** “Repositories rules watch” (chosen among the account's most
+  recently pushed repositories, at most 40 are polled) and “Notifications for rules”
+  turn GitHub activity into [hooks](HOOK-RULES.md). GitHub pushes only to webhooks
+  Cairn cannot receive, so one durable timer per account polls each repository's Events
+  API and its latest workflow runs, and the notifications, each on its own schedule:
+  a refused or slowed run listing only delays itself. A tick polls what is due, earliest
+  first, and leaves the rest for a second later: no poll starts after 10 seconds into the
+  handler and delivery stops after 15, or after 80 of the
+  99 host calls a handler may make, so a large backlog is delivered over several ticks
+  rather than cutting a handler short. GitHub lists runs by creation, so a run still
+  going when newer ones push it off the page of 20 is remembered and asked for alone,
+  five a minute in turn, until it ends; the notifications timer reads `/notifications`,
+  read ones included, so a review request read on a phone within the minute still fires;
+  it reads the 50 latest threads, so beyond 50 updated between two polls (after a long
+  back-off, say) the older ones are not delivered.
+  Each polls every minute or as `X-Poll-Interval` asks. Requests carry the previous `ETag` or `Last-Modified`, so a quiet repository
+  answers 304 and spends no rate limit; 403 and 429 back off. The first poll only
+  records where to start: nothing before the watch began becomes a hook. A repository
+  removed from the watch, or notifications turned off, forgets its position, so watching
+  again does not replay what happened meanwhile. A worker restart cancels and replaces
+  its timer. When more than a page (30) of new events
+  arrived since the last poll, it reads up to two more pages. When Cairn cannot take an
+  event (a full hook queue, a store error), a poller stops at the first event not
+  delivered and reads from there again 15 seconds later; an invalid payload is skipped.
+  Extra event pages are all read before any event is delivered: a page that fails, or
+  paging past ten seconds, leaves the position unchanged for the next poll. The next tick
+  is scheduled before any poll runs, so an error never ends the chain, and a refused
+  timer fails the handler visibly. 401 and 404 answers wait an hour; a rate-limited 403
+  waits for `retry-after` or `x-ratelimit-reset`, and with fewer than 1000 requests left
+  in the token's hour every poll waits for the reset, keeping the rest for agents' `git`,
+  `gh` and CI waits. `pull-request-closed` asks GitHub for
+  the pull request when the event omits whether it was merged, and leaves `merged` out
+  when GitHub cannot say. Only the first 40 watched repositories
+  are polled. The Events API reports with a delay of 30 seconds to several hours and
+  keeps 300 events; rules see what it shows, and an event that appears only after a newer
+  one was read is not delivered.
+
+  | Hook | From |
+  | --- | --- |
+  | `pushed` | `PushEvent`: ref, branch or tag, before/head, up to 20 commits |
+  | `branch-created`, `branch-deleted`, `tag-created`, `tag-deleted` | `CreateEvent`, `DeleteEvent` |
+  | `pull-request-opened`, `pull-request-closed` (`merged`), `pull-request-reopened` | `PullRequestEvent` |
+  | `pull-request-reviewed`, `pull-request-review-comment` | review and review comment events |
+  | `issue-opened`, `issue-closed`, `issue-reopened`, `issue-labeled`, `issue-commented` | `IssuesEvent`, `IssueCommentEvent` (`isPullRequest`) |
+  | `commit-commented`, `release-published`, `starred`, `forked` | the matching events |
+  | `workflow-run-completed` | completed runs: conclusion, branch, head SHA, pull requests |
+  | `notification` | every notification: review requests, mentions, assignments, CI and followed threads (`reason` says which; `type`, `number`, `url`) |
+
+  Every payload names `repository` (`owner/name`) and, but for notifications and a
+  workflow run whose actor GitHub omits, the `actorLogin`. Resources are `repository` (listed from the account, resolved with
+  GET `/repos`) and `person` (a login, searched and resolved through GitHub), so a
+  hook can be restricted to repositories and `authorIn` can name people. Bodies are
+  cut at 4000 bytes, on a character boundary.
 
 Plugin HTTP follows no redirects: a repository renamed or transferred on GitHub answers
 with a redirect, which the package reports as unavailable. Register the project again
@@ -1077,9 +1149,11 @@ access; authority unavailability postpones admission and delivery.
 
 A bot runs independently of conversation VMs while the installation worker is enabled.
 Its transport worker keeps Gateway heartbeats, acknowledgement checks and resumable
-sessions; the host paces reconnections. It uses guild and guild-message intents,
-ignores bots and webhooks, and Cairn checks people's grants before keeping message
-content. People approved,
+sessions; the host paces reconnections. It uses guild, guild-message and reaction
+intents (and Server Members when member hooks are on). For conversations it ignores
+bots and webhooks, and Cairn checks people's grants before keeping message content;
+[hooks](#discord-hooks) a rule listens to keep what anyone in the server does,
+including other bots, whatever their grants. People approved,
 denied or removed on the bot's page apply to the next message without restarting the
 Gateway session. Accepted messages enter the connection's durable event queue and
 deduplicate for 30 days. Submission and conversation binding are
@@ -1098,6 +1172,40 @@ reading channel history are deliberately out of scope. A bot runs one shard: bot
 2,500 servers or more stop with Discord's “sharding required” close. Transport
 compression and presence updates are not used. Button presses arrive over the Gateway
 only when the application has no Interactions Endpoint URL in the Developer Portal.
+
+### Discord hooks
+
+Besides the conversational bot, the transport emits what happens in the configured
+server as [hooks](HOOK-RULES.md), for rules of agents granted the bot (setup step
+“Agents for rules”; grants can be restricted to channels and threads):
+
+| Hook | Gateway event | Notes |
+| --- | --- | --- |
+| `message` | `MESSAGE_CREATE` | every channel and thread, other bots and webhooks included (`authorBot`), not the bot's own; text needs Message Content unless it mentions the bot, and is cut at 4000 bytes |
+| `message-edited`, `message-deleted` | `MESSAGE_UPDATE` with `edited_timestamp`, `MESSAGE_DELETE`, `MESSAGE_DELETE_BULK` | link previews are not edits, nor updates carrying an edit time over 15 minutes old (a pin, a thread started from it); a purge deletes each message, the first 50 of it (a handler makes at most 99 host calls) |
+| `reaction-added`, `reaction-removed` | `MESSAGE_REACTION_ADD/REMOVE` | `emoji` is the character or `name:id` |
+| `button-pressed` | component `INTERACTION_CREATE` on the bot's messages | acknowledged first, in any channel |
+| `thread-created`, `thread-deleted` | `THREAD_CREATE` (`newly_created`), `THREAD_DELETE` | |
+| `channel-created`, `channel-deleted` | `CHANNEL_CREATE/DELETE` | `kind`: text, voice, forum… |
+| `member-joined`, `member-left` | `GUILD_MEMBER_ADD/REMOVE` | only with “Members joining and leaving” |
+
+Payloads name `guildId`, `channelId` and, inside a thread, `threadId` with the
+thread's channel as `channelId`: the worker tracks every thread's parent from
+`GUILD_CREATE`, `THREAD_LIST_SYNC` and thread events. A thread archived before the
+session began has no known parent until it is unarchived: its events name the thread as
+`channelId`, without `threadId`, and grants restricted to channels refuse them. Messages have an ID of their own;
+reactions and members use the session and sequence of their dispatch, which a resume
+replays unchanged. Emissions never interrupt the session: an event refused because
+Cairn's hook queue is full is dropped, since the Gateway does not deliver it again. The
+bot identifies with the
+Guilds, Guild Messages and Guild Message Reactions intents, plus Message Content and
+Server Members (privileged, enabled in the Developer Portal first) when their settings
+are on.
+
+Resources are `server` (the configured one), its `channel`s (text, voice,
+announcement, stage, forum and media), their `thread`s (active ones are listed) and
+`person` (members, listed with Server Members Intent). Resolution reads Discord: a
+channel or thread of another server, or a thread named as a channel, is refused.
 
 ## Validation
 
@@ -1203,6 +1311,7 @@ parentType = "server"
 
 [[hooks]]
 name = "message"
+title = "A message is posted"
 description = "A message received"
 payloadSchema = { type = "object", required = [
   "channelId",
@@ -1213,8 +1322,10 @@ resourceFields = [ { path = "/channelId", resourceType = "channel" } ]
 
 `resources` declares at most 32 unique types, each with a description and optional
 `parentType` naming another declared type. Hierarchies must be acyclic. `hooks`
-declares at most 32 unique hooks, each with a name, description, object
-`payloadSchema` (JSON Schema, at most 16 KiB), and optional `resourceFields`.
+declares at most 32 unique hooks, each with a name (a lowercase kebab-case slug),
+description, object `payloadSchema` (JSON Schema, at most 16 KiB), optional
+`resourceFields`, and an optional `title`: one line, not blank, at most 100
+characters, which rule pickers show instead of the name.
 Declaring hooks requires the `hooks` capability, and requesting it requires hooks.
 Tool `inputSchema` and hook `payloadSchema` are compiled during registry admission.
 Approval covers all these declarations and annotations; changing any of them
@@ -1340,12 +1451,19 @@ finish protocol acknowledgements before emitting; asynchronous rules cannot meet
 service protocol deadlines.
 
 Admission is atomic and durable in SQLite: event plus receipt, per instance.
-`true` means queued; `false` means duplicate ID or full queue/receipt ledger. IDs
-are deduplicated across hook names for 30 days, even after acknowledgement and
-manager restart. A full queue does not record the ID, so a producer can retry it.
-The separate hook queue holds at most 50 events per instance. The receipt ledger
-holds at most 10000 IDs per instance; at capacity, new IDs are refused until receipts
-expire rather than evicting IDs still inside their deduplication window. Events
+`true` means queued; `false` means a duplicate ID, or that no enabled rule listens to
+this hook on the instance. In that last case nothing is recorded, not even the ID, and
+the call takes no write lock: a package can emit everything its service reports (every
+message of a busy server) without filling the queue or the ledger, and an ID emitted
+before a rule listened is admitted once one does. When the queue or the recent
+receipts are full, the call raises `rate_limited` and records nothing: the producer
+keeps its place and emits the same ID again later, as the bundled pollers do. IDs are
+deduplicated across hook names, even after acknowledgement and manager restart, for
+30 days while the ledger has room. The separate hook queue holds at most 50 events per
+instance. The receipt ledger holds 10000 IDs per instance; at capacity, the oldest
+receipt written more than a day ago makes room, so a busy service keeps flowing while
+replays of a resumed session or a retried poll, which arrive well within that day,
+stay deduplicated. A flood of more than 10000 new IDs in one day is refused. Events
 expire after 30 days, carry the instance revision and approved package digest, and
 are invalidated by revision/package changes. Instance deletion cascades to events
 and receipts. The existing script event pump never delivers hook events.
