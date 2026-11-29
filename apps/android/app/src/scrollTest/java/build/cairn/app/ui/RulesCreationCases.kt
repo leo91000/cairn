@@ -33,6 +33,10 @@ import org.junit.Test
 abstract class RulesCreationCases {
     @get:Rule val compose = createComposeRule()
 
+    // The editor keeps its save button enabled so assistive technologies can activate it
+    // and hear what is missing: a rule is ready once it no longer reads as incomplete.
+    private val ruleReady = !hasStateDescription("Règle incomplète")
+
     protected fun rootSchemaCatalog(composed: Boolean = false): HookRuleCatalog {
         val schema =
             wireJson.parseToJsonElement(
@@ -698,7 +702,8 @@ abstract class RulesCreationCases {
             if (sameDefinitionConflict)
                 """{"type":"clock","cron":"0 9 * * *","timezone":"Europe/Paris"}"""
             else """{"type":"cairn","hook":"replyReady"}"""
-        val triggerTitle = if (sameDefinitionConflict) "Horloge" else "Réponse prête"
+        // As the server names them; the editor shows Cairn's own events in French.
+        val triggerTitle = if (sameDefinitionConflict) "Clock" else "Reply ready"
         fun record(definition: JsonObject, version: Int) = buildJsonObject {
             put("id", id)
             put("revision", "revision-$version")
@@ -822,18 +827,31 @@ abstract class RulesCreationCases {
                     compose.onAllNodesWithText("Nom de la règle").fetchSemanticsNodes().isNotEmpty()
                 }
                 if (sameDefinitionConflict) {
-                    compose
-                        .onNodeWithText("Modifier le déclencheur et l’agent")
-                        .performScrollTo()
-                        .performClick()
+                    // The clock's schedule opens from its start node, in a sheet.
+                    fun schedule() {
+                        compose.onNodeWithContentDescription("Modifier la programmation").performClick()
+                        waitFor {
+                            compose
+                                .onAllNodesWithText("Cron (cinq champs)")
+                                .fetchSemanticsNodes()
+                                .isNotEmpty()
+                        }
+                    }
+                    fun done() = compose.onNodeWithText("Terminé").performScrollTo().performClick()
                     val cron = compose.onNodeWithText("Cron (cinq champs)")
-                    if (!delaySave) cron.performScrollTo().performTextReplacement("15 10 * * *")
-                    val save = hasText("Enregistrer") and isEnabled()
+                    val save = hasText("Enregistrer") and isEnabled() and ruleReady
+                    if (!delaySave) {
+                        schedule()
+                        cron.performScrollTo().performTextReplacement("15 10 * * *")
+                        done()
+                    }
                     waitFor { compose.onAllNodes(save).fetchSemanticsNodes().isNotEmpty() }
                     compose.onNode(save).performClick()
                     if (delaySave) {
                         waitFor { writes.isNotEmpty() }
+                        schedule()
                         cron.performScrollTo().performTextReplacement("15 10 * * *")
+                        done()
                         releaseSave.countDown()
                     }
                     val latest = "Utiliser la version enregistrée"
@@ -841,11 +859,13 @@ abstract class RulesCreationCases {
                         compose.onAllNodesWithText(latest).fetchSemanticsNodes().isNotEmpty()
                     }
                     compose.onNodeWithText(latest).performScrollTo().performClick()
+                    schedule()
                     cron.assertTextContains("0 9 * * *")
                     compose
                         .onNodeWithText("Fuseau horaire (IANA)")
                         .performScrollTo()
                         .performTextReplacement("UTC")
+                    done()
                     waitFor { compose.onAllNodes(save).fetchSemanticsNodes().isNotEmpty() }
                     compose.onNode(save).performClick()
                     waitFor { closed.get() }
@@ -859,7 +879,7 @@ abstract class RulesCreationCases {
                     compose.onNodeWithText("Nom de la règle").performTextReplacement("Latest draft")
                     waitFor {
                         compose
-                            .onAllNodes(hasText("Enregistrer") and isEnabled())
+                            .onAllNodes(hasText("Enregistrer") and isEnabled() and ruleReady)
                             .fetchSemanticsNodes()
                             .isNotEmpty()
                     }
@@ -879,12 +899,29 @@ abstract class RulesCreationCases {
                     return
                 }
                 compose.onNodeWithText("Nom de la règle").performTextReplacement("Original")
+                // A new rule starts from an empty node: saving first says what is missing.
+                compose
+                    .onNode(
+                        hasText("Créer") and isEnabled() and hasStateDescription("Règle incomplète")
+                    )
+                    .performClick()
+                waitFor {
+                    compose
+                        .onAllNodesWithText("Commencez par choisir ce qui déclenche la règle.")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                assertTrue(writes.isEmpty())
+                compose
+                    .onNodeWithContentDescription("Choisir ce qui déclenche la règle")
+                    .performClick()
+                compose.onNodeWithText("Réponse prête").performClick()
                 compose.onNodeWithText("Étape").performScrollTo().performClick()
                 compose.onNodeWithText("Mémoriser une valeur").performClick()
                 compose.onNodeWithText("Terminer cette étape").performScrollTo().performClick()
                 waitFor {
                     compose
-                        .onAllNodes(hasText("Créer") and isEnabled())
+                        .onAllNodes(hasText("Créer") and isEnabled() and ruleReady)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
@@ -899,7 +936,7 @@ abstract class RulesCreationCases {
                 unavailable.set(false)
                 waitFor {
                     compose
-                        .onAllNodes(hasText("Créer") and isEnabled())
+                        .onAllNodes(hasText("Créer") and isEnabled() and ruleReady)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
@@ -931,7 +968,7 @@ abstract class RulesCreationCases {
                     restoration.emulateSavedInstanceStateRestore()
                     waitFor {
                         compose
-                            .onAllNodes(hasText("Enregistrer") and isEnabled())
+                            .onAllNodes(hasText("Enregistrer") and isEnabled() and ruleReady)
                             .fetchSemanticsNodes()
                             .isNotEmpty()
                     }
