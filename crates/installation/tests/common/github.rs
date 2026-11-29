@@ -22,7 +22,7 @@ pub const USER_TOKEN: &str = "gho_fixture_device_token_1234567890";
 
 pub struct Github {
     pub origin: String,
-    pub calls: Arc<Mutex<Vec<Value>>>,
+    calls: Arc<Mutex<Vec<Value>>>,
     root: PathBuf,
     _server: JoinHandle<()>,
 }
@@ -63,12 +63,9 @@ impl Github {
         self.calls.lock().unwrap().clone()
     }
 
-    /// Calls other than the account checks instance forms make.
-    pub fn api_calls(&self) -> Vec<Value> {
-        self.calls()
-            .into_iter()
-            .filter(|call| call["path"] != "user")
-            .collect()
+    /// Discards setup traffic before observing the requests under test.
+    pub fn clear_calls(&self) {
+        self.calls.lock().unwrap().clear();
     }
 
     pub fn state(&self, value: &Value) {

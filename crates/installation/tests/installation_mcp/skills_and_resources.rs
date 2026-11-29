@@ -99,6 +99,7 @@ async fn resource_sources_require_the_calling_agents_existing_instance_grant() {
     github.attach(&s);
     let main = enabled_main(&s).await;
     let instance = github::instance(&s, "Private account", "synthetic-resource-secret", &[]).await;
+    github.clear_calls();
     let (_, configuration) = active_run(&s, &main).await;
     for (name, input) in [
         (
@@ -119,7 +120,7 @@ async fn resource_sources_require_the_calling_agents_existing_instance_grant() {
         assert!(!response.to_string().contains("synthetic-resource-secret"));
     }
     assert!(
-        github.api_calls().is_empty(),
+        github.calls().is_empty(),
         "Unapproved sources must not call the provider."
     );
     assert!(s.store.projects().await.unwrap().is_empty());
