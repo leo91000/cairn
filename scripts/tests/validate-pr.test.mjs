@@ -32,6 +32,7 @@ describe('pR validation', () => {
     expect(validationScope(['rust-toolchain.toml'])).toEqual({ android: false, contracts: true, browser: true })
     expect(validationScope(['scripts/dev/generate-contracts.mjs'])).toEqual({ android: true, contracts: true, browser: true })
     expect(validationScope(['tests/e2e/chats.spec.ts'])).toEqual({ android: false, contracts: false, browser: true })
+    expect(validationScope(['scripts/ci/prepare-browser-build-dependencies.mjs'])).toEqual({ android: false, contracts: false, browser: true })
     expect(validationScope(['docs/README.md'])).toEqual({ android: false, contracts: false, browser: false })
   })
 
