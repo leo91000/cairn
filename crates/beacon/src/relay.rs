@@ -9,7 +9,7 @@ mod session_expiry_tests;
 mod session_stream_tests;
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
-mod test_common;
+pub(crate) mod test_common;
 
 use super::{ApiError, Service, digest, installations};
 use axum::{

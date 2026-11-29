@@ -73,6 +73,7 @@ struct Service {
     origin: String,
     hosts: InstallationHosts,
     oauth: OAuthProviders,
+    mcp_clients: Arc<mcp::cimd::Clients>,
     relay: relay::Relay,
     push: Option<Arc<dyn PushSender>>,
     push_receipts: Arc<notifications::DeliveryReceipts>,
@@ -81,6 +82,7 @@ struct Service {
 
 enum ApiError {
     Http(StatusCode, &'static str),
+    McpClientMetadata(mcp::cimd::FetchError),
     Database(sqlx_core::error::Error),
 }
 
@@ -90,7 +92,7 @@ impl ApiError {
             Self::Database(error) => error
                 .as_database_error()
                 .is_some_and(|database| database.code().as_deref() == Some("40P01")),
-            Self::Http(..) => false,
+            Self::Http(..) | Self::McpClientMetadata(_) => false,
         }
     }
 }
@@ -99,6 +101,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             Self::Http(status, message) => (status, message),
+            Self::McpClientMetadata(error) => error.description(),
             Self::Database(_) => {
                 // Keep database details and bound parameters out of responses/logs.
                 tracing::error!("Beacon database operation failed");
@@ -176,6 +179,7 @@ pub async fn router_with_installation_hosts(
         origin,
         hosts: hosts.clone(),
         oauth,
+        mcp_clients: Arc::default(),
         relay,
         push,
         push_receipts: Arc::default(),
@@ -361,6 +365,7 @@ pub async fn router_with_installation_hosts(
                         .route("/api/public/installations/{installation}/conversations/{token}", get(relay::public_artifact))
                         .route("/api/public/installations/{installation}/conversations/{token}/artifacts/{artifact}", get(relay::public_artifact))
                         .route("/oauth/register", post(mcp::register))
+                        .route("/oauth/mcp-clients/{file}", get(mcp::cimd::published_document))
                         .route("/oauth/authorize", get(mcp::authorize))
                         .route("/oauth/token", post(mcp::exchange))
                         .route("/oauth/revoke", post(mcp::revoke_token))

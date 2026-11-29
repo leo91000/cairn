@@ -466,6 +466,7 @@ internal fun AuthorizeScreen(
                                         color = signal.warning,
                                     )
                                 }
+                                details.client.client_domain?.let { ClientDomain(it) }
                                 if (details.client.redirect_uri.isNotBlank()) {
                                     RedirectDestination(
                                         details.client.redirect_uri,
@@ -880,6 +881,31 @@ internal fun AuthorizeScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClientDomain(domain: String) {
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Text("Domaine du client", style = MaterialTheme.typography.labelMedium)
+            SelectionContainer {
+                Text(
+                    domain,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
     }

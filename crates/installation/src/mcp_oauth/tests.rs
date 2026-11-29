@@ -1,0 +1,196 @@
+use super::*;
+use crate::common::{
+    self, McpFixture,
+    mcp_oauth_fixture::{consent_callback, oauth_provider},
+};
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+
+async fn publish_fixture(s: &Service, origin: &str, installation: &str) -> String {
+    let id = cairn_protocol::mcp_oauth::client_metadata_url(origin, installation);
+    let callback = cairn_protocol::mcp_oauth::callback_url(origin, installation);
+    s.mcps.cimd_fixture_documents.lock().await.insert(
+        id.clone(),
+        json!({
+            "client_id": id,
+            "client_name": "Cairn",
+            "redirect_uris": [callback],
+        }),
+    );
+    id
+}
+
+#[tokio::test]
+async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_original_client() {
+    let (_provider, mut stdin, mut output) = oauth_provider("cimd");
+    let origin = output.next_line().await.unwrap().unwrap();
+    let root = TempDir::new().unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let path = s.config.data_dir.join("installation-relay/identity.json");
+    let mut identity: Value =
+        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    let installation = identity["installationId"].as_str().unwrap().to_owned();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let connection = s.mcp_fixture(json!({
+        "name": "CIMD provider", "url": format!("{origin}/mcp"), "auth": "oauth", "allowPrivateNetwork": true,
+    }), None).await.unwrap();
+    let id = connection["id"].as_str().unwrap();
+    let session = "owner-session";
+    for local in [
+        "https://cairn.localhost",
+        "https://192.168.0.23",
+        "https://[::1]",
+    ] {
+        identity["origin"] = local.into();
+        tokio::fs::write(&path, identity.to_string()).await.unwrap();
+        let consent = s.mcps.connect(&s, id, session).await.unwrap();
+        assert!(
+            consent["url"]
+                .as_str()
+                .unwrap()
+                .contains("client_id=fixture-client"),
+            "{local}"
+        );
+    }
+    let dcr = s.mcps.connect(&s, id, session).await.unwrap();
+    let callback = consent_callback(&http, &dcr).await;
+    assert_eq!(
+        s.mcps.callback(&s, &callback, session).await.unwrap(),
+        "connected"
+    );
+
+    let beacon = "https://beacon.example.com";
+    identity["origin"] = beacon.into();
+    tokio::fs::write(&path, identity.to_string()).await.unwrap();
+    stdin.write_all(b"expire\n").await.unwrap();
+    assert_eq!(output.next_line().await.unwrap().unwrap(), "expired");
+    let tested = s.mcps.test(&s, id).await.unwrap();
+    assert_eq!(
+        tested.server.state,
+        cairn_contracts::ConnectionState::Connected
+    );
+
+    let expected_id = cairn_protocol::mcp_oauth::client_metadata_url(beacon, &installation);
+    s.mcps
+        .cimd_fixture_documents
+        .lock()
+        .await
+        .insert(expected_id, Value::Null);
+    let old_beacon = s.mcps.connect(&s, id, session).await.unwrap();
+    assert!(
+        old_beacon["url"]
+            .as_str()
+            .unwrap()
+            .contains("client_id=fixture-client")
+    );
+    consent_callback(&http, &old_beacon).await;
+    let client_id = publish_fixture(&s, beacon, &installation).await;
+    let cimd = s.mcps.connect(&s, id, session).await.unwrap();
+    let consent = url::Url::parse(cimd["url"].as_str().unwrap()).unwrap();
+    let query: HashMap<_, _> = consent.query_pairs().collect();
+    assert_eq!(query["client_id"], client_id);
+    assert_eq!(
+        query["redirect_uri"],
+        format!("{beacon}/installations/{installation}/mcps/callback")
+    );
+    let callback = consent_callback(&http, &cimd).await;
+    assert_eq!(
+        s.mcps.callback(&s, &callback, session).await.unwrap(),
+        "connected"
+    );
+    let secrets = s.mcps.server_secrets(&s, id).await.unwrap();
+    assert_eq!(secrets.cimd_client_id.as_deref(), Some(client_id.as_str()));
+    identity["origin"] = "https://another-beacon.example.com".into();
+    tokio::fs::write(&path, identity.to_string()).await.unwrap();
+    let server = s.mcps.server(&s, id).await.unwrap();
+    refresh_authorized(&s, &server, Authorization::new(&s, |_| Ok(())))
+        .await
+        .unwrap();
+    stdin.write_all(b"stats\n").await.unwrap();
+    let stats: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(stats["refreshes"], 2);
+    assert_eq!(stats["registrations"], 4);
+    assert_eq!(stats["exchanges"], 2);
+
+    let manual = s
+        .mcp_fixture(
+            json!({
+                "name": "Manual client", "url": format!("{origin}/mcp"), "auth": "oauth",
+                "clientId": "configured-client", "allowPrivateNetwork": true,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let manual_id = manual["id"].as_str().unwrap();
+    let consent = s.mcps.connect(&s, manual_id, session).await.unwrap();
+    assert!(
+        consent["url"]
+            .as_str()
+            .unwrap()
+            .contains("client_id=configured-client")
+    );
+}
+
+#[tokio::test]
+async fn oauth_cimd_failures_explain_the_problem_without_dynamic_registration() {
+    for mode in ["cimd-refused", "cimd-token-refused", "cimd-no-pkce"] {
+        let (_provider, mut stdin, mut output) = oauth_provider(mode);
+        let origin = output.next_line().await.unwrap().unwrap();
+        let root = TempDir::new().unwrap();
+        let s = Service::new(common::config(root.path())).await.unwrap();
+        common::relay_fixture::claimed(&s).await.unwrap();
+        let path = s.config.data_dir.join("installation-relay/identity.json");
+        let mut identity: Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        let beacon = "https://beacon.example.com";
+        identity["origin"] = beacon.into();
+        tokio::fs::write(&path, identity.to_string()).await.unwrap();
+        publish_fixture(&s, beacon, identity["installationId"].as_str().unwrap()).await;
+
+        let connection = s.mcp_fixture(json!({
+        "name": "CIMD refusal", "url": format!("{origin}/mcp"), "auth": "oauth", "allowPrivateNetwork": true,
+    }), None).await.unwrap();
+        let id = connection["id"].as_str().unwrap();
+        let session = "owner-session";
+        let result = s.mcps.connect_native(&s, id, session).await;
+        if mode == "cimd-no-pkce" {
+            let error = result.unwrap_err();
+            assert!(
+                error.message.contains("advertise S256 PKCE for CIMD"),
+                "{error}"
+            );
+        } else {
+            let consent = result.unwrap();
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let callback = consent_callback(&http, &consent).await;
+            assert!(s.mcps.capture_native_callback(&s, &callback).await.unwrap());
+            assert_eq!(
+                s.mcps
+                    .finish_native_callback(&s, id, session)
+                    .await
+                    .unwrap()["result"],
+                "failed"
+            );
+            let items = s.mcps.list(&s).await.unwrap();
+            assert!(
+                items[0]
+                    .server
+                    .error
+                    .contains("Enter a registered client ID")
+            );
+        }
+        stdin.write_all(b"stats\n").await.unwrap();
+        let stats: Value =
+            serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(stats["exchanges"], 0);
+        assert_eq!(stats["registrations"], 0);
+    }
+}

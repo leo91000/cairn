@@ -5,7 +5,10 @@ use common::McpFixture;
 
 mod common;
 
-use common::relay_fixture::router;
+use common::{
+    mcp_oauth_fixture::{consent_callback, oauth_provider},
+    relay_fixture::router,
+};
 
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{
@@ -1482,42 +1485,42 @@ async fn official_clients_negotiate_modern_and_legacy_protocols_and_enforce_scop
     server.abort();
 }
 
-/// Runs the OAuth provider fixture and reports its counters on demand.
-const OAUTH_PROVIDER: &str = r"
-import { mcpProvider } from './tests/fixtures/mcp-provider.ts';
-import { createInterface } from 'node:readline';
-const mode = process.argv[1];
-const challengedDiscovery = mode.startsWith('401-');
-const defaultMetadata = mode === 'per-tool' || mode.endsWith('canonical-authority');
-const provider = await mcpProvider(mode === 'per-server' ? {} : {
-    perToolAuthorization: !challengedDiscovery,
-    dynamicRegistration: false,
-    resourceMetadata: defaultMetadata ? undefined : challengedDiscovery ? mode.slice(4) : mode,
-});
-console.log(provider.origin);
-for await (const line of createInterface({ input: process.stdin })) {
-    if (line === 'expire') {
-        provider.expire();
-        console.log('expired');
-    } else if (line === 'stats') {
-        console.log(JSON.stringify({ refreshes: provider.refreshes, exchanges: provider.exchanges }));
-    } else break;
-}
-await provider.close();
-";
-
-/// Follows a consent URL and returns the query of the callback it redirects to.
-async fn consent_callback(http: &reqwest::Client, consent: &Value) -> HashMap<String, String> {
-    let response = http
-        .get(consent["url"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    let callback = url::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
-    callback
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
+#[tokio::test]
+async fn oauth_does_not_send_manual_client_credentials_to_a_replacement_issuer() {
+    let (_provider, mut stdin, mut output) = oauth_provider("manual-issuer");
+    let origin = output.next_line().await.unwrap().unwrap();
+    let root = TempDir::new().unwrap();
+    let s = Service::new(config(&root)).await.unwrap();
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let connection = s.mcp_fixture(json!({
+        "name": "Manual client", "url": format!("{origin}/mcp"), "auth": "oauth",
+        "clientId": "configured-client", "clientSecret": "fixture-only", "allowPrivateNetwork": true,
+    }), None).await.unwrap();
+    let id = connection["id"].as_str().unwrap();
+    assert!(s.mcps.connect(&s, id, "owner-session").await.is_ok());
+    stdin.write_all(b"move-issuer\n").await.unwrap();
+    assert_eq!(output.next_line().await.unwrap().unwrap(), "moved");
+    let error = s.mcps.connect(&s, id, "owner-session").await.unwrap_err();
+    assert!(
+        error.to_string().contains("The OAuth issuer changed"),
+        "{error}"
+    );
+    assert_eq!(
+        s.mcps
+            .server_secrets(&s, id)
+            .await
+            .unwrap()
+            .client_issuer
+            .as_deref(),
+        Some(origin.as_str())
+    );
+    s.mcp_fixture(json!({
+        "name": "Manual client", "url": format!("{origin}/mcp"), "auth": "oauth",
+        "clientId": "configured-client", "clientSecret": "new-fixture-secret", "allowPrivateNetwork": true,
+    }), Some(id)).await.unwrap();
+    let consent = s.mcps.connect(&s, id, "owner-session").await.unwrap();
+    let consent = url::Url::parse(consent["url"].as_str().unwrap()).unwrap();
+    assert_ne!(consent.origin().ascii_serialization(), origin);
 }
 
 #[tokio::test]
@@ -1706,34 +1709,6 @@ async fn oauth_validates_advertised_and_well_known_resources() {
         }
         provider.kill().await.unwrap();
     }
-}
-
-fn oauth_provider(
-    mode: &str,
-) -> (
-    tokio::process::Child,
-    tokio::process::ChildStdin,
-    tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-) {
-    let mut provider = tokio::process::Command::new("node")
-        .args([
-            "--import",
-            "tsx",
-            "--input-type=module",
-            "-e",
-            OAUTH_PROVIDER,
-            mode,
-        ])
-        .current_dir(common::repository())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let stdin = provider.stdin.take().unwrap();
-    let output = BufReader::new(provider.stdout.take().unwrap()).lines();
-    (provider, stdin, output)
 }
 
 #[tokio::test]
