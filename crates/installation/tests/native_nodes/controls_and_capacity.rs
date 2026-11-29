@@ -1331,6 +1331,7 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
     let boot = id();
     let victim = id();
     let reclaim = format!("native-capacity-reclaims:{}", text(&node, "id"));
+    let mut allowance_release_epoch = None;
     for (boot_ms, current, expected, scenario) in [
         (1, 32768, 40960, "initial growth"),
         (2, 40960, 40960, "queued legacy reservation"),
@@ -1362,6 +1363,16 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
             if boot_ms == 5 {
                 state["releasedAt"] = now().into();
                 state["releaseStamp"] = json!({"bootId": boot, "bootMs": 4});
+                let finishing = id();
+                f.service
+                    .store
+                    .put_attempt_fixture(json!({
+                        "id":finishing,"runId":id(),"nodeId":node["id"],"diskMaterialized":true,
+                        "resources":{"cpu":1,"memoryMiB":128,"diskMiB":8192},
+                    }))
+                    .await
+                    .unwrap();
+                placement::release(&f.service, &finishing).await.unwrap();
             }
             f.service
                 .store
@@ -1387,6 +1398,11 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
             body["nativeDiskCapacity"] = json!({ "stamp": {"bootId": boot, "bootMs": boot_ms} });
             if boot_ms != 5 {
                 body["nativeDiskCapacity"]["independentStorageGeneration"] = "".into();
+            }
+            if let Some(epoch) = &allowance_release_epoch {
+                body["allowanceReleaseAck"] = json!({
+                    "epoch":epoch, "seenAt":{"bootId":boot,"bootMs":5},
+                });
             }
         }
         if boot_ms == 7 {
@@ -1427,6 +1443,10 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
         assert_eq!(response.status(), StatusCode::OK);
         let reply = read_json(response).await;
         assert_eq!(reply["nativeCapacityReport"], true);
+        if boot_ms == 5 {
+            allowance_release_epoch =
+                Some(reply["allowanceReleaseEpoch"].as_str().unwrap().to_owned());
+        }
         if boot_ms == 8 {
             assert!(reply["diskGrowth"].is_null());
             assert_eq!(

@@ -1,5 +1,5 @@
 //! Outbound node registration and presence. Credentials never enter process arguments.
-use super::Capabilities;
+use super::{Capabilities, disk_capacity::AllowanceReleaseAck};
 use crate::{
     error::{Error, Result},
     skills::private_dir,
@@ -58,6 +58,8 @@ struct HeartbeatRequest<'a> {
     native_capacity_report: bool,
     #[serde(skip_serializing_if = "Value::is_null")]
     native_disk_capacity: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowance_release_ack: Option<&'a AllowanceReleaseAck>,
 }
 
 pub(crate) fn master(input: &str) -> Result<url::Url> {
@@ -435,6 +437,7 @@ async fn heartbeat(
     ));
     let mut last_report = 0;
     let mut send_native_capacity = false;
+    let mut allowance_release_ack: Option<AllowanceReleaseAck> = None;
     loop {
         let started = super::boot_ms();
         let runner = std::env::var("RUNNER_URL").unwrap_or_default();
@@ -473,6 +476,9 @@ async fn heartbeat(
             } else {
                 &Value::Null
             },
+            allowance_release_ack: allowance_release_ack
+                .as_ref()
+                .filter(|_| send_native_capacity),
         };
         let request = client
             .post(
@@ -499,6 +505,12 @@ async fn heartbeat(
                     .await
                     .map_err(|_| Error::bad("Invalid master heartbeat."))?;
                 send_native_capacity = value["nativeCapacityReport"] == true;
+                let epoch = value["allowanceReleaseEpoch"].as_str();
+                if allowance_release_ack.as_ref().map(|ack| ack.epoch.as_str()) != epoch {
+                    // A controller report may already be cached. The manager
+                    // compares its start with this point on the same boot clock.
+                    allowance_release_ack = epoch.and_then(AllowanceReleaseAck::observe);
+                }
                 let master_ms = super::boot_ms()
                     .saturating_sub(started)
                     .saturating_sub(health_ms);

@@ -42,6 +42,22 @@ impl PoolStamp {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AllowanceReleaseAck {
+    pub(super) epoch: String,
+    seen_at: PoolStamp,
+}
+
+impl AllowanceReleaseAck {
+    pub(super) fn observe(epoch: &str) -> Option<Self> {
+        Some(Self {
+            epoch: epoch.to_owned(),
+            seen_at: PoolStamp::capture()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReclaimableFootprint {
@@ -204,6 +220,8 @@ pub(crate) struct Observation {
     pub stamp: Option<PoolStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent_storage_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance_release_ack: Option<AllowanceReleaseAck>,
     pub requests: Vec<GrowthRequest>,
 }
 
@@ -213,6 +231,7 @@ pub(crate) struct Observation {
 const NATIVE_REPORT_FIELDS: &[&str] = &[
     "stamp",
     "independentStorageGeneration",
+    "allowanceReleaseAck",
     "observedFreeBytes",
     "retainedQuota",
     "reclaimable",
@@ -256,6 +275,9 @@ pub(super) fn heartbeat_report(body: &Value) -> Value {
                 fields.insert((*key).to_owned(), value.clone());
             }
         }
+        if let Some(ack) = body.get("allowanceReleaseAck") {
+            fields.insert("allowanceReleaseAck".into(), ack.clone());
+        }
     }
     growth
 }
@@ -268,6 +290,7 @@ pub(crate) struct GrowthRequest {
 }
 
 const PRESSURE_SAMPLES: &str = "native-capacity-samples";
+const ALLOWANCE_RELEASES: &str = "native-capacity-allowance-releases";
 const INITIAL_CAPACITY_REPORTS: &str = "native-capacity-negotiations";
 const RETIREMENT_BASELINES: &str = "native-capacity-retirement-baselines";
 const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
@@ -291,9 +314,9 @@ pub(super) struct PressureSample {
     pub exclusive_pool_usage: Option<ExclusivePoolUsage>,
     pub retained_busy_since: Option<i64>,
     #[serde(default)]
-    last_reservation_release_at: Option<i64>,
-    #[serde(default)]
-    last_reservation_release: Option<String>,
+    observed_allowance_release: Option<String>,
+    #[serde(skip)]
+    current_allowance_release: Option<String>,
     pub preparation_bytes: HashMap<String, u64>,
     #[serde(default)]
     staging_attempts: HashMap<String, StagingCommitment>,
@@ -312,18 +335,6 @@ pub(super) struct PressureSample {
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
-}
-
-fn reservation_released_after(released_at: Option<i64>, captured_at: i64) -> bool {
-    released_at.is_some_and(|at| at >= captured_at)
-}
-
-fn retirement_sample_is_fresh(
-    independent_generation: Option<&str>,
-    released_at: Option<i64>,
-    captured_at: i64,
-) -> bool {
-    independent_generation.is_some() && !reservation_released_after(released_at, captured_at)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -571,12 +582,12 @@ impl Model {
 }
 
 impl PressureSample {
-    pub(super) fn supports_retirement(&self, captured_at: i64) -> bool {
-        retirement_sample_is_fresh(
-            self.independent_storage_generation.as_deref(),
-            self.last_reservation_release_at,
-            captured_at,
-        )
+    pub(super) fn supports_retirement(&self) -> bool {
+        self.independent_storage_generation.is_some() && self.allowance_release_is_current()
+    }
+
+    fn allowance_release_is_current(&self) -> bool {
+        self.observed_allowance_release == self.current_allowance_release
     }
 
     fn reconcile_pending_staging(&mut self, db: &Db<'_>, node: &str) -> Result<()> {
@@ -589,10 +600,6 @@ impl PressureSample {
             &self.control_staging_attempts,
         )?;
         Ok(())
-    }
-
-    fn released_after(&self, captured_at: i64) -> bool {
-        reservation_released_after(self.last_reservation_release_at, captured_at)
     }
 
     fn retain_larger_staging_commitments(&mut self, latest: &Self) {
@@ -862,17 +869,32 @@ pub(super) fn wait_for_fresh_report(db: &Db<'_>, node: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Releasing a promise does not erase files written under that promise.
-pub(super) fn note_reservation_release(db: &Db<'_>, node: &str, at: i64) -> Result<()> {
-    let key = format!("{PRESSURE_SAMPLES}:{node}");
-    if let Some(mut report) = db.get(PRESSURE_SAMPLES, &key)? {
-        report["lastReservationReleaseAt"] = report["lastReservationReleaseAt"]
-            .as_i64()
-            .map_or(at, |prior| prior.max(at))
-            .into();
-        report["lastReservationRelease"] = crate::config::id().into();
-        db.put(PRESSURE_SAMPLES, &report)?;
+fn allowance_release_key(node: &str) -> String {
+    format!("{ALLOWANCE_RELEASES}:{node}")
+}
+
+pub(super) fn allowance_release_epoch(db: &Db<'_>, node: &str) -> Result<Option<String>> {
+    Ok(db
+        .get(ALLOWANCE_RELEASES, &allowance_release_key(node))?
+        .and_then(|record| record["epoch"].as_str().map(str::to_owned)))
+}
+
+/// A report can be in flight before the first extended heartbeat arrives.
+/// Preserve allowance releases independently of any cached sample.
+pub(super) fn note_reservation_release(db: &Db<'_>, node: &str) -> Result<()> {
+    if !db
+        .node_boundary(node)?
+        .as_ref()
+        .is_some_and(crate::native::policy::node_native)
+    {
+        return Ok(());
     }
+    db.put(
+        ALLOWANCE_RELEASES,
+        &json!({
+            "id": allowance_release_key(node), "epoch": crate::config::id(),
+        }),
+    )?;
     Ok(())
 }
 
@@ -903,6 +925,7 @@ fn load_pressure_sample(
     if now().saturating_sub(observation.captured_at) >= i64::from(RECLAIMABLE_FRESH_MS) {
         pressure.reclaimable.clear();
     }
+    pressure.current_allowance_release = allowance_release_epoch(db, node)?;
     pressure.reconcile_pending_staging(db, node)?;
     Ok(Some(pressure))
 }
@@ -916,15 +939,17 @@ pub(super) fn save_observation(
     let id = format!("{PRESSURE_SAMPLES}:{node_id}");
     if let Some(stamp) = sample.stamp.take() {
         let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
+        let observed_allowance_release = sample
+            .allowance_release_ack
+            .take()
+            .and_then(|ack| (stamp.after(&ack.seen_at) == Some(true)).then_some(ack.epoch));
+        let current_allowance_release = allowance_release_epoch(db, node_id)?;
         let staging_policy_is_current = sample
             .staging
             .map_or(Ok(true), |staging| staging.uses_current_policy(db, node_id))?;
         if staging_policy_is_current
-            && retirement_sample_is_fresh(
-                sample.independent_storage_generation.as_deref(),
-                previous["lastReservationReleaseAt"].as_i64(),
-                sample.captured_at,
-            )
+            && sample.independent_storage_generation.is_some()
+            && observed_allowance_release == current_allowance_release
         {
             crate::environment_expiration::observe_pressure_release(
                 db,
@@ -961,8 +986,7 @@ pub(super) fn save_observation(
                 "exclusivePoolUsage": sample.exclusive_pool_usage.take(),
                 "retainedBusySince": retained_busy_since,
                 "waitForReportUntil": wait_for_report_until,
-                "lastReservationReleaseAt": previous["lastReservationReleaseAt"],
-                "lastReservationRelease": previous["lastReservationRelease"],
+                "observedAllowanceRelease": observed_allowance_release,
                 "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
                 "stagingAttempts": std::mem::take(&mut sample.staging_attempts),
                 "controlStagingAttempts": std::mem::take(&mut sample.control_staging_attempts),
@@ -997,6 +1021,7 @@ pub(super) fn save_observation(
     sample.prepared_work_attempts.clear();
     sample.staging = None;
     sample.independent_storage_generation = None;
+    sample.allowance_release_ack = None;
     node["diskCapacity"] = serde_json::to_value(sample)?;
     Ok(())
 }
@@ -1012,6 +1037,7 @@ fn retirement_baseline_key(node: &str) -> String {
 
 pub(crate) fn forget_retirement_baseline(db: &Db<'_>, node: &str) -> Result<()> {
     db.remove(RETIREMENT_BASELINES, &retirement_baseline_key(node))?;
+    db.remove(ALLOWANCE_RELEASES, &allowance_release_key(node))?;
     db.remove(
         INITIAL_CAPACITY_REPORTS,
         &format!("{INITIAL_CAPACITY_REPORTS}:{node}"),
@@ -1049,9 +1075,7 @@ pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Value>
     let Some(pressure) = pressure_sample(db, &node, &sample)? else {
         return Ok(None);
     };
-    if !pressure.supports_retirement(sample.captured_at)
-        || !pressure.staging_policy_is_current(db, id)?
-    {
+    if !pressure.supports_retirement() || !pressure.staging_policy_is_current(db, id)? {
         return Ok(None);
     }
     let key = retirement_baseline_key(id);
@@ -1113,9 +1137,7 @@ pub(super) fn admission_capacity<'a>(
             && saved["before"]["capturedAt"] == sample.captured_at
             && serde_json::from_value::<PoolStamp>(saved["before"]["stamp"].clone())
                 .is_ok_and(|stamp| stamp == pressure.stamp)
-            && (pressure.released_after(sample.captured_at)
-                || pressure.last_reservation_release.as_deref()
-                    != saved["details"]["lastReservationRelease"].as_str())
+            && !pressure.allowance_release_is_current()
         {
             return Ok(None);
         }
@@ -1139,8 +1161,8 @@ pub(super) fn admission_capacity<'a>(
     };
     if details.stamp.after(&old.stamp).is_none()
         || current.captured_at < baseline.captured_at
-        || details.released_after(baseline.captured_at)
-        || details.last_reservation_release != old.last_reservation_release
+        || !details.allowance_release_is_current()
+        || !old.allowance_release_is_current()
         || details.independent_storage_generation.is_none()
         || details.independent_storage_generation != old.independent_storage_generation
         || old.reflink_pool != details.reflink_pool
@@ -1453,6 +1475,10 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             .is_some_and(|bytes| bytes < sample.free_bytes)
         || sample.owned_bytes.len() > 4096
         || sample.prepared_work_attempts.len() > 4096
+        || sample
+            .allowance_release_ack
+            .as_ref()
+            .is_some_and(|ack| crate::validation::uuid(&ack.epoch).is_err())
         || sample
             .independent_storage_generation
             .as_ref()
@@ -1811,26 +1837,79 @@ mod tests {
                 "resources":{"cpu":1,"memoryMiB":128,"diskMiB":8192},
             }))?;
             let stamp = |boot_ms| PoolStamp { boot_id: "node".into(), boot_ms };
-            let report_free = |node: &mut Value, boot_ms, free| {
+            let report_free = |node: &mut Value, boot_ms, free, release_ack: Option<&AllowanceReleaseAck>| {
                 report(db, node, &json!({
                     "protocol":1,"capturedAt":now(),"usedBytes":(128 - free) * gib,"freeBytes":free * gib,
                     "ownedBytes":{},"requests":[],"stamp":stamp(boot_ms),"independentStorageGeneration":"",
+                    "allowanceReleaseAck":release_ack,
                 }))?;
                 db.put_node_fixture(node)?;
                 Ok::<_, crate::error::Error>(())
             };
-            report_free(&mut node, 1, 34)?;
+            report_free(&mut node, 1, 34, None)?;
             expiration::begin_disk_deletion(db, "old", &id, None)?;
             assert!(admission_capacity(db, &node)?.is_some());
             super::super::placement::release_in(db, &peer)?;
             assert!(admission_capacity(db, &node)?.is_none());
             // Six GiB were written by the now-retained peer, and a partial
             // ten GiB unlink disguises them in both aggregate counters.
-            report_free(&mut node, 2, 38)?;
+            report_free(&mut node, 2, 38, None)?;
             assert!(admission_capacity(db, &node)?.is_none());
             expiration::finish_purge_release(db, "old", &id, Some(&stamp(3)))?;
-            report_free(&mut node, 4, 38)?;
+            let release_ack = AllowanceReleaseAck {
+                epoch: allowance_release_epoch(db, &id)?.unwrap(),
+                seen_at: stamp(4),
+            };
+            report_free(&mut node, 4, 38, Some(&release_ack))?;
+            assert!(admission_capacity(db, &node)?.is_none());
+            report_free(&mut node, 5, 38, Some(&release_ack))?;
             assert!(admission_capacity(db, &node)?.is_some());
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cached_capacity_report_requires_a_causal_allowance_release_ack() {
+        use crate::{environment_expiration as expiration, node_fixture::DbNodeFixture};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store.transaction(|db| {
+            let at = now() - 5000;
+            let stamp = |boot_ms| PoolStamp { boot_id: "node".into(), boot_ms };
+            for previously_reported in [false, true] {
+                let id = crate::config::id();
+                let mut node = json!({"id":id, "capabilities":{"backend":"native"}});
+                db.put_node_fixture(&node)?;
+                let report_sample = |node: &mut Value, boot_ms, ack: Option<AllowanceReleaseAck>| {
+                    report(db, node, &json!({
+                        "protocol":1, "capturedAt":at + 2000, "usedBytes":1, "freeBytes":2,
+                        "ownedBytes":{}, "requests":[], "stamp":stamp(boot_ms),
+                        "independentStorageGeneration":"", "allowanceReleaseAck":ack,
+                    }))
+                };
+                if previously_reported {
+                    report_sample(&mut node, 1, None)?;
+                }
+                expiration::finish_purge_release(db, "old", &id, Some(&stamp(2)))?;
+                note_reservation_release(db, &id)?;
+                if !previously_reported {
+                    assert!(!requires_extended_report(db, &node, &json!({"nativeCapacityReport":true}), &Value::Null)?);
+                }
+                let epoch = allowance_release_epoch(db, &id)?.unwrap();
+                let current = AllowanceReleaseAck { epoch: epoch.clone(), seen_at: stamp(4) };
+                let old = AllowanceReleaseAck { epoch: crate::config::id(), seen_at: stamp(4) };
+                let other_boot = AllowanceReleaseAck {
+                    epoch,
+                    seen_at: PoolStamp { boot_id: "old-boot".into(), boot_ms: 4 },
+                };
+                for (boot_ms, ack) in [(3, None), (4, Some(current.clone())), (5, Some(old)), (6, Some(other_boot))] {
+                    report_sample(&mut node, boot_ms, ack)?;
+                    assert!(!expiration::usable_capacity_sample(db, &id, Some(&stamp(boot_ms)), at + 2000)?);
+                }
+                report_sample(&mut node, 7, Some(current))?;
+                assert!(expiration::usable_capacity_sample(db, &id, Some(&stamp(7)), at + 2000)?);
+            }
             Ok(())
         }).await.unwrap();
     }
@@ -1868,10 +1947,19 @@ mod tests {
                 "usedBytes"
             ]
         );
-        let merged =
-            heartbeat_report(&json!({ "diskGrowth": growth, "nativeDiskCapacity": details }));
+        let epoch = crate::config::id();
+        let ack = AllowanceReleaseAck {
+            epoch: epoch.clone(),
+            seen_at: stamp.clone(),
+        };
+        let legacy = heartbeat_report(&json!({ "diskGrowth": growth, "allowanceReleaseAck": ack }));
+        assert!(legacy.get("allowanceReleaseAck").is_none());
+        let merged = heartbeat_report(&json!({
+            "diskGrowth": growth, "nativeDiskCapacity": details, "allowanceReleaseAck": ack,
+        }));
         let current: Observation = serde_json::from_value(merged).unwrap();
         assert_eq!(current.stamp, Some(stamp));
+        assert_eq!(current.allowance_release_ack.unwrap().epoch, epoch);
     }
 
     fn node() -> Value {

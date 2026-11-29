@@ -1328,6 +1328,8 @@ struct HeartbeatReply {
     #[serde(skip_serializing_if = "Value::is_null")]
     disk_growth: Value,
     native_capacity_report: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowance_release_epoch: Option<String>,
     heartbeat_interval_ms: i64,
     disconnect_timeout_ms: i64,
 }
@@ -1455,6 +1457,13 @@ fn record_heartbeat(
     node.disk_capacity = decode(disk_boundary["diskCapacity"].clone())?;
     db.save_node(&node)?;
     let leases = renew_leases(db, &node_id, expected.lease_ms, authority)?;
+    let allowance_release_epoch = if node.capabilities.backend == NodeBackend::Native
+        && body["nativeCapacityReport"] == true
+    {
+        disk_capacity::allowance_release_epoch(db, &node_id)?
+    } else {
+        None
+    };
     Ok(Ok(HeartbeatReply {
         storage_policy: db
             .node_storage_configuration(&node_id)?
@@ -1462,6 +1471,7 @@ fn record_heartbeat(
         native_mode: node.native_mode_request.clone().unwrap_or_default(),
         disk_growth,
         native_capacity_report: node.capabilities.backend == NodeBackend::Native,
+        allowance_release_epoch,
         node_id,
         accepting: node.accepting,
         slots: u64::from(node.slots()),

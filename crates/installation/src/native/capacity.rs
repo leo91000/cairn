@@ -449,6 +449,7 @@ impl Capacity {
                 staging: None,
                 stamp: None,
                 independent_storage_generation: None,
+                allowance_release_ack: None,
                 requests,
             })
         })

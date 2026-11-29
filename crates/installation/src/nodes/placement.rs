@@ -1477,8 +1477,7 @@ impl Snapshot {
             }
             // An independent write can consume staging space, and a released
             // allowance can still occupy the work volume. Require a current sample.
-            let Some(staging) =
-                staging.filter(|_| can_expire && pressure.supports_retirement(sample.captured_at))
+            let Some(staging) = staging.filter(|_| can_expire && pressure.supports_retirement())
             else {
                 continue;
             };
@@ -2217,7 +2216,7 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     let released_at = now();
     record.released = true;
     record.released_at = Some(released_at);
-    super::disk_capacity::note_reservation_release(db, &record.node_id, released_at)?;
+    super::disk_capacity::note_reservation_release(db, &record.node_id)?;
     // Materialization was pessimistically recorded before contacting the
     // controller. A positive preflight rejection never replaces an old disk.
     if rejected.is_some() {
