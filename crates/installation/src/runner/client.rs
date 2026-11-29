@@ -363,13 +363,18 @@ impl Controller {
                         reader = Some(BufReader::new(tokio_util::io::StreamReader::new(stream)));
                     }
                     let read = wire::read(reader.as_mut().unwrap());
-                    if let Ok(Ok(Some(packet))) =
-                        tokio::time::timeout(Duration::from_secs(10), read).await
-                    {
-                        return Ok(packet);
+                    match tokio::time::timeout(Duration::from_secs(10), read).await {
+                        Ok(Ok(Some(packet))) => Ok(packet),
+                        Ok(Err(error))
+                            if error.code.as_deref() == Some(wire::INVALID_WIRE_FRAME) =>
+                        {
+                            Err(error)
+                        }
+                        _ => {
+                            reader = None;
+                            Err(Error::unavailable("Provider turn output was interrupted."))
+                        }
                     }
-                    reader = None;
-                    Err(Error::unavailable("Provider turn output was interrupted."))
                 });
                 tokio::pin!(packet);
                 loop {
@@ -1664,7 +1669,33 @@ mod physical_result_tests {
     }
 
     #[tokio::test]
-    async fn provider_turn_does_not_retry_a_rejected_log_cursor() {
+    async fn provider_turn_does_not_retry_a_definitive_log_failure() {
+        for (status, body, error) in [
+            (
+                StatusCode::BAD_REQUEST,
+                String::new(),
+                "Could not read execution output.",
+            ),
+            (
+                StatusCode::OK,
+                "bad json\n".into(),
+                "Guest sent malformed JSON.",
+            ),
+            (
+                StatusCode::OK,
+                "x".repeat(wire::MAX_MESSAGE + 1),
+                "VM message exceeds limit.",
+            ),
+        ] {
+            assert_provider_turn_log_failure(status, body, error).await;
+        }
+    }
+
+    async fn assert_provider_turn_log_failure(
+        status: StatusCode,
+        body: String,
+        expected_error: &str,
+    ) {
         use axum::{Router, routing::get};
         use std::sync::{
             Arc,
@@ -1677,7 +1708,8 @@ mod physical_result_tests {
             "/logs",
             get(move || {
                 count.fetch_add(1, Ordering::SeqCst);
-                async { StatusCode::BAD_REQUEST }
+                let body = body.clone();
+                async move { (status, body) }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1703,7 +1735,9 @@ mod physical_result_tests {
         .await;
         server.abort();
 
-        assert!(result.unwrap().unwrap_err().is_unavailable());
+        let error = result.unwrap().unwrap_err();
+        assert!(error.is_unavailable());
+        assert_eq!(error.message, expected_error);
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
