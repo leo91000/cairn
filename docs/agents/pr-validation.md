@@ -40,7 +40,7 @@ suites; the behavior map determines the additional qualification required.
 
 | Suite | Coverage and prerequisites |
 | --- | --- |
-| `quality` | Formatting, lint, JS/TS regression tests, type checking and web build. |
+| `quality` | Formatting, lint, JS/TS regression tests, type checking, web build and Python 3 guest Docker service tests. |
 | `contracts` | Regeneration without a diff, Kotlin contract corpus, generated API schemas. Requires the pinned Rust toolchain and JDK 21. |
 | `rust` | Workspace Clippy on every target, with warnings denied. Requires native build dependencies. |
 | `backend` | Workspace Rust tests and documentation examples through the isolated backend launcher. Use a disposable Postgres database for Beacon tests. |

@@ -146,15 +146,28 @@ class DockerActivityTests(unittest.TestCase):
 
     def test_activity_accepts_a_slow_successful_inventory(self):
         response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n[{}]"
-        self.assertEqual(self.observe_response(response, delay=0.75), b"1")
+        status, _ = self.observe_response((response,), delay=0.75)
+        self.assertEqual(status, b"1")
 
     def test_activity_rejects_a_truncated_inventory(self):
         response = b"HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\n[]"
-        self.assertEqual(self.observe_response(response), b"?")
+        status, _ = self.observe_response((response,))
+        self.assertEqual(status, b"?")
 
-    def observe_response(self, response, *, delay=0):
+    def test_activity_uses_one_deadline_for_headers_and_body(self):
+        response = (
+            b"HTTP/1.1 200 OK\r\n",
+            b"Connection: close\r\nContent-Length: 2\r\n\r\n",
+            b"[]",
+        )
+        status, last_chunk_started = self.observe_response(response, delay=0.2, timeout=0.5)
+        self.assertEqual(status, b"?")
+        self.assertFalse(last_chunk_started)
+
+    def observe_response(self, response, *, delay=0, timeout=GUEST_DOCKER.ACTIVITY_TIMEOUT_SECONDS):
         with tempfile.TemporaryDirectory() as root:
             path = str(Path(root) / "docker.sock")
+            last_chunk_started = threading.Event()
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
                 listener.bind(path)
                 listener.listen()
@@ -165,17 +178,21 @@ class DockerActivityTests(unittest.TestCase):
                     with client:
                         client.settimeout(3)
                         client.recv(4096)
-                        time.sleep(delay)
-                        try:
-                            client.sendall(response)
-                        except BrokenPipeError:
-                            pass
+                        for index, chunk in enumerate(response):
+                            time.sleep(delay)
+                            if index == len(response) - 1:
+                                last_chunk_started.set()
+                            try:
+                                client.sendall(chunk)
+                            except BrokenPipeError:
+                                return
 
                 server = threading.Thread(target=reply)
                 server.start()
                 try:
                     with patch.object(GUEST_DOCKER, "DOCKER_SOCKET", path):
-                        return GUEST_DOCKER.activity()
+                        result = GUEST_DOCKER.activity(timeout)
+                        return result, last_chunk_started.is_set()
                 finally:
                     server.join()
 

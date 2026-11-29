@@ -131,25 +131,47 @@ class DockerConnection(http.client.HTTPConnection):
         self.sock.connect(DOCKER_SOCKET)
 
 
+def interrupt_probe(probe_socket):
+    try:
+        probe_socket.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # The request may have completed as the deadline expired.
+
+
 def activity(timeout=ACTIVITY_TIMEOUT_SECONDS):
     """Return None for a missing socket, or an observed inventory status."""
     # Use Docker's socket directly so observing an idle guest cannot start it.
     if not os.path.exists(DOCKER_SOCKET):
         return None
     connection = DockerConnection("localhost", timeout=timeout)
+    deadline = time.monotonic() + timeout
+    watchdog = None
     try:
+        connection.connect()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return b"?"
+        # Socket timeouts bound individual reads. Interrupt the original
+        # socket at the overall deadline, including close-delimited responses.
+        watchdog = threading.Timer(remaining, interrupt_probe, args=(connection.sock,))
+        watchdog.daemon = True
+        watchdog.start()
         connection.request("GET", "/containers/json")
-        response = connection.getresponse()
-        if response.status == 200:
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return b"?"
             payload = response.read(1_000_001)
             # A sized read can end early without raising IncompleteRead.
-            if len(payload) <= 1_000_000 and response.length in (0, None):
-                containers = json.loads(payload)
-                if isinstance(containers, list):
-                    return b"1" if containers else b"0"
+            if len(payload) > 1_000_000 or response.length not in (0, None):
+                return b"?"
+        containers = json.loads(payload)
+        if isinstance(containers, list) and time.monotonic() < deadline:
+            return b"1" if containers else b"0"
     except (OSError, ValueError, http.client.HTTPException):
         pass
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         connection.close()
     return b"?"
 
@@ -170,13 +192,14 @@ class Daemon:
 
 def observe_docker(daemon, inventory_seen):
     if daemon is not None and daemon.starting():
+        deadline = time.monotonic() + ACTIVITY_TIMEOUT_SECONDS
         result = activity(STARTUP_PROBE_SECONDS)
         if result in (None, b"?"):
             # Docker binds its socket before it begins serving requests.
             if daemon.starting():
                 return b"1"
             # Startup ended during the short probe. Use the remaining budget.
-            result = activity(ACTIVITY_TIMEOUT_SECONDS - STARTUP_PROBE_SECONDS)
+            result = activity(max(0, deadline - time.monotonic()))
     else:
         result = activity()
 
