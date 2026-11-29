@@ -1049,8 +1049,7 @@ pub(super) async fn seed_with_stop(
     timing.next("storage_admission");
     let (budget, committed_headroom, sample) = if crate::native::enabled() {
         let measured = std::time::Instant::now();
-        let sample =
-            await_preparation(stop, crate::native::disk::staging_sample(!native_initial)).await?;
+        let sample = await_preparation(stop, crate::native::disk::staging_sample()).await?;
         // Inbox refresh copies into an inode already mounted by the workload;
         // its received temporary tree and the replacement can coexist briefly.
         let available = if selection["kind"] == "inbox" {
