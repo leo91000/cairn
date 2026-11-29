@@ -181,19 +181,38 @@ fn rejects_non_public_destinations_and_ambiguous_client_urls() {
 #[test]
 fn bounds_cache_freshness_and_honors_origin_cache_control() {
     let mut headers = HeaderMap::new();
-    assert_eq!(cache_age(&headers), Duration::from_secs(60));
+    assert_eq!(
+        remaining_freshness(&headers, Duration::ZERO),
+        Duration::from_secs(60)
+    );
     headers.insert(
         header::CACHE_CONTROL,
         "public, max-age=3600".parse().unwrap(),
     );
-    assert_eq!(cache_age(&headers), Duration::from_secs(300));
+    assert_eq!(
+        remaining_freshness(&headers, Duration::ZERO),
+        Duration::from_secs(300)
+    );
     headers.insert(header::CACHE_CONTROL, "max-age=20".parse().unwrap());
     headers.insert(header::AGE, "5".parse().unwrap());
-    assert_eq!(cache_age(&headers), Duration::from_secs(15));
+    assert_eq!(
+        remaining_freshness(&headers, Duration::from_secs(2)),
+        Duration::from_secs(13)
+    );
+    assert_eq!(
+        remaining_freshness(&headers, Duration::from_secs(16)),
+        Duration::ZERO
+    );
     headers.append(header::CACHE_CONTROL, "s-maxage=0".parse().unwrap());
-    assert_eq!(cache_age(&headers), Duration::ZERO);
+    assert_eq!(
+        remaining_freshness(&headers, Duration::ZERO),
+        Duration::ZERO
+    );
     headers.append(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    assert_eq!(cache_age(&headers), Duration::ZERO);
+    assert_eq!(
+        remaining_freshness(&headers, Duration::ZERO),
+        Duration::ZERO
+    );
 }
 
 async fn publish_fixture(service: &Service, value: Result<Value, FetchError>) {

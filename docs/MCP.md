@@ -316,6 +316,10 @@ audience-bound opaque tokens, rotating refresh tokens, reuse detection, and
 revocation. Authorization codes expire after five minutes, access tokens after one
 hour, and refresh tokens after 30 days. Browser sessions are separate credentials.
 
+Beacon returns its issuer in the OAuth response's `iss` parameter. If a legacy
+DCR registration used `iss` in its callback's own query, register a callback
+without that reserved parameter before starting a fresh authorization.
+
 A CIMD client sends the public HTTPS document URL as its `client_id`. Beacon
 validates the document and the registered redirect before asking for consent. The
 consent screen shows the document's domain and the redirect destination, which may

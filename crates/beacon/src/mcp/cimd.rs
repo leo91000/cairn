@@ -249,10 +249,10 @@ impl Clients {
         let fetched = tokio::time::timeout(FETCH_TIMEOUT, self.retrieve(id, url))
             .await
             .map_err(|_| FetchError::Unavailable)?;
-        let (document, max_age) = match fetched {
-            Ok((document, max_age)) => {
+        let (document, expires) = match fetched {
+            Ok((document, expires)) => {
                 super::revoke_cimd_bindings(service, id, Some(&document.redirect_uris)).await?;
-                (document, max_age)
+                (document, expires)
             }
             Err(error) => {
                 match &error {
@@ -271,7 +271,7 @@ impl Clients {
         let mut cache = self.cache.lock().await;
         let now = Instant::now();
         cache.retain(|_, entry| now < entry.expires);
-        if !max_age.is_zero() {
+        if now < expires {
             if cache.len() == MAX_CACHE_ENTRIES
                 && let Some(earliest) = cache
                     .iter()
@@ -284,20 +284,19 @@ impl Clients {
                 id.to_owned(),
                 CachedDocument {
                     document: document.clone(),
-                    expires: now + max_age,
+                    expires,
                 },
             );
         }
         Ok(document)
     }
 
-    async fn retrieve(&self, id: &str, url: Url) -> Result<(Document, Duration), FetchError> {
+    async fn retrieve(&self, id: &str, url: Url) -> Result<(Document, Instant), FetchError> {
         #[cfg(test)]
         if let Some(result) = self.fixture_documents.lock().await.get(id) {
             return match result {
-                Ok(bytes) => {
-                    Document::parse(id, bytes).map(|document| (document, Duration::from_secs(60)))
-                }
+                Ok(bytes) => Document::parse(id, bytes)
+                    .map(|document| (document, Instant::now() + Duration::from_secs(60))),
                 Err(error) => Err(error.clone()),
             };
         }
@@ -415,7 +414,7 @@ fn public_address(address: IpAddr) -> bool {
     !BLOCKED.iter().any(|network| network.contains(&address))
 }
 
-async fn fetch(id: &str, url: Url) -> Result<(Document, Duration), FetchError> {
+async fn fetch(id: &str, url: Url) -> Result<(Document, Instant), FetchError> {
     let host = url
         .host_str()
         .ok_or(FetchError::Invalid)?
@@ -446,12 +445,14 @@ async fn fetch(id: &str, url: Url) -> Result<(Document, Duration), FetchError> {
         .resolve_to_addrs(host, &addresses)
         .build()
         .map_err(|_| FetchError::Unavailable)?;
+    let request_time = Instant::now();
     let mut response = client
         .get(url)
         .header(header::ACCEPT, "application/json")
         .send()
         .await
         .map_err(|_| FetchError::Unavailable)?;
+    let response_time = Instant::now();
     document_status(response.status())?;
     if response
         .content_length()
@@ -459,7 +460,8 @@ async fn fetch(id: &str, url: Url) -> Result<(Document, Duration), FetchError> {
     {
         return Err(FetchError::Invalid);
     }
-    let max_age = cache_age(response.headers());
+    let expires =
+        response_time + remaining_freshness(response.headers(), response_time - request_time);
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -471,7 +473,7 @@ async fn fetch(id: &str, url: Url) -> Result<(Document, Duration), FetchError> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((Document::parse(id, &bytes)?, max_age))
+    Ok((Document::parse(id, &bytes)?, expires))
 }
 
 fn document_status(status: StatusCode) -> Result<(), FetchError> {
@@ -484,7 +486,7 @@ fn document_status(status: StatusCode) -> Result<(), FetchError> {
     }
 }
 
-fn cache_age(headers: &HeaderMap) -> Duration {
+fn remaining_freshness(headers: &HeaderMap, response_delay: Duration) -> Duration {
     let mut max_age = None;
     let mut shared_max_age = None;
     for directive in headers
@@ -519,13 +521,12 @@ fn cache_age(headers: &HeaderMap) -> Duration {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or_default();
-    Duration::from_secs(
-        shared_max_age
-            .or(max_age)
-            .unwrap_or(DEFAULT_MAX_AGE)
-            .saturating_sub(age)
-            .min(MAX_MAX_AGE),
-    )
+    // RFC 9111 §4.2.3 permits corrected age based on Age plus the request delay.
+    let initial_age = Duration::from_secs(age).saturating_add(response_delay);
+    let lifetime = Duration::from_secs(shared_max_age.or(max_age).unwrap_or(DEFAULT_MAX_AGE));
+    lifetime
+        .saturating_sub(initial_age)
+        .min(Duration::from_secs(MAX_MAX_AGE))
 }
 
 #[derive(Clone)]
