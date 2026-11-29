@@ -100,6 +100,9 @@ pub(crate) struct RetainedQuota {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StagingCapacity {
     pub headroom_bytes: u64,
+    /// Already-committed space below zero headroom on the control filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headroom_deficit_bytes: Option<u64>,
     pub allocation_unit: u64,
     pub free_inodes: u64,
     pub work_pool_free_inodes: u64,

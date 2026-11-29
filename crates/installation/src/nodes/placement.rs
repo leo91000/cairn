@@ -1074,8 +1074,18 @@ struct PreparationCapacity {
 
 impl PreparationCapacity {
     fn shortfall(&self) -> u64 {
+        let available = self.storage.headroom_bytes;
+        let deficit = match self.storage.headroom_deficit_bytes {
+            Some(bytes) => bytes,
+            // An old report with zero headroom cannot bound how many bytes
+            // the control filesystem needs before a preparation would fit.
+            None if available == 0 => return u64::MAX,
+            None => 0,
+        };
         self.bytes
-            .saturating_sub(self.storage.headroom_bytes.saturating_sub(self.pending))
+            .saturating_add(self.pending)
+            .saturating_add(deficit)
+            .saturating_sub(available)
     }
 
     fn charge(&self, model: DiskModel) -> DiskModel {
@@ -2660,6 +2670,7 @@ mod tests {
                 let preparation = super::super::workspace::initial_preparation_bound(&Value::Null);
                 let staging = super::super::disk_capacity::StagingCapacity {
                     headroom_bytes: preparation.staging_bytes,
+                    headroom_deficit_bytes: Some(0),
                     allocation_unit: 4096,
                     free_inodes: preparation.staging_inodes,
                     work_pool_free_inodes: preparation.workload(false).inodes,
@@ -3036,6 +3047,19 @@ mod tests {
                     snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
                     Some(Pressure::Reclaim { node: primary.clone(), name: primary.clone(), victim: oldest.clone() })
                 );
+                for deficit in [Some(25 * 1024 * MIB), None] {
+                    shared_sample.stamp = Some(pressure_sample.stamp.clone());
+                    shared_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
+                        headroom_bytes: 0, headroom_deficit_bytes: deficit, ..shared
+                    });
+                    shared_sample.reclaimable = pressure_sample.reclaimable.clone();
+                    publish(&mut snapshot.nodes[0], &mut shared_sample)?;
+                    assert_eq!(snapshot.select(db, &peak_request, true)?.node["id"], fallback);
+                    assert!(
+                        snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?.is_none(),
+                        "the known prefix cannot recover this control filesystem's deficit",
+                    );
+                }
                 shared_sample.stamp = Some(pressure_sample.stamp.clone());
                 shared_sample.staging = Some(shared);
                 shared_sample.reclaimable = pressure_sample.reclaimable.clone();

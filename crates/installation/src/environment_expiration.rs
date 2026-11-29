@@ -118,7 +118,7 @@ fn disk_release_key(node: &str) -> String {
 }
 
 fn purge_release_key(run: &str, node: &str) -> String {
-    format!("{run}:{node}")
+    format!("{PURGE_RELEASES}:{run}:{node}")
 }
 
 /// Publish the purge fence before the controller can erase any files.

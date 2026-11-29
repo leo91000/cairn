@@ -77,6 +77,15 @@ pub(super) fn physical_headroom_after_preparations(
     fallback: &crate::storage::policy::Policy,
     peers: u64,
 ) -> Result<u64> {
+    Ok(physical_headroom_and_deficit(state, filesystem, fallback, peers)?.0)
+}
+
+pub(super) fn physical_headroom_and_deficit(
+    state: &Path,
+    filesystem: &Path,
+    fallback: &crate::storage::policy::Policy,
+    peers: u64,
+) -> Result<(u64, u64)> {
     let policy = match std::fs::read(state.join("storage-policy.json")) {
         Ok(bytes) => crate::storage::policy::from_persisted(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
@@ -84,10 +93,13 @@ pub(super) fn physical_headroom_after_preparations(
     };
     policy.validate().map_err(Error::bad)?;
     let (total, free) = crate::storage::policy::physical_space(filesystem)?;
-    Ok(free
-        .saturating_sub(physical_reserve(state, filesystem, &policy, total))
-        .saturating_sub(crate::storage::cache::pending_write_bytes())
-        .saturating_sub(peers))
+    let committed = physical_reserve(state, filesystem, &policy, total)
+        .saturating_add(crate::storage::cache::pending_write_bytes())
+        .saturating_add(peers);
+    Ok((
+        free.saturating_sub(committed),
+        committed.saturating_sub(free),
+    ))
 }
 
 const ACTIVE_ALLOWANCES: &str = "native-active-allowances-only";

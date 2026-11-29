@@ -464,6 +464,9 @@ fn mark_purging(db: &Db<'_>, id: &str) -> Result<Option<Conversation>> {
         return Ok(None);
     }
     current.lifecycle = Lifecycle::Purging;
+    if let Some(run) = &run {
+        crate::conversation_deletion::fence_purge_nodes(db, run)?;
+    }
     Ok(Some(db.save_conversation(&current)?))
 }
 
@@ -743,6 +746,43 @@ mod tests {
         let mut value = value.clone();
         value["id"] = "fixture".into();
         super::inactive_due(&serde_json::from_value(value).unwrap(), cutoff)
+    }
+
+    #[tokio::test]
+    async fn claiming_a_purge_fences_every_known_node_before_cleanup() {
+        use crate::environment_expiration::{ScheduledRetirement, scheduled_retirement};
+        use crate::node_fixture::DbNodeFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store.transaction(|db| {
+            let run = crate::config::id();
+            let chat = crate::config::id();
+            db.add_run_fixture(
+                &json!({"id": run, "taskId": chat, "createdAt": 0, "status": "succeeded"}),
+                None,
+            )?;
+            db.save_conversation_boundary(&json!({
+                "id": chat, "runId": run, "lifecycle": "trash", "purgeAt": now() - 1,
+            }))?;
+            let nodes = [crate::config::id(), crate::config::id()];
+            for node in &nodes {
+                db.put_node_fixture(&json!({"id": node, "capabilities": {"backend": "native"}}))?;
+                db.put("node-volumes", &json!({
+                    "id": format!("{run}:{node}"), "runId": run, "nodeId": node, "materialized": true,
+                }))?;
+            }
+            let stamp = serde_json::from_value(json!({"bootId": "fixture", "bootMs": 1}))?;
+            assert_eq!(mark_purging(db, &chat)?.unwrap().lifecycle, Lifecycle::Purging);
+            for node in &nodes {
+                assert_eq!(scheduled_retirement(db, node, &stamp, now())?, ScheduledRetirement::Pending);
+                let volume = db.get("node-volumes", &format!("{run}:{node}"))?.unwrap();
+                assert_eq!(volume["runId"], run);
+                assert_eq!(volume["materialized"], true);
+            }
+            assert_eq!(scheduled_retirement(db, "unrelated", &stamp, now())?, ScheduledRetirement::Clear);
+            Ok(())
+        }).await.unwrap();
     }
 
     #[tokio::test]

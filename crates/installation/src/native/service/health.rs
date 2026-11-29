@@ -21,10 +21,16 @@ fn controller_staging_capacity(
     } else {
         crate::nodes::connector::filesystem(pool)?.f_favail
     };
-    let headroom_bytes =
-        disk::physical_headroom(state, control, &storage::policy::Policy::default(), None)?;
+    let peers = disk::physical_preparations(state, control, None)?;
+    let (headroom_bytes, deficit) = disk::physical_headroom_and_deficit(
+        state,
+        control,
+        &storage::policy::Policy::default(),
+        peers,
+    )?;
     Ok(StagingCapacity {
         headroom_bytes,
+        headroom_deficit_bytes: Some(deficit),
         allocation_unit: control_stats.f_frsize,
         free_inodes,
         work_pool_free_inodes,
@@ -204,6 +210,7 @@ mod tests {
         assert!(separate.work_pool_free_inodes > 0);
         assert!(shared.shares_pool);
         assert_eq!(shared.headroom_bytes, 0);
+        assert!(shared.headroom_deficit_bytes.is_some_and(|bytes| bytes > 0));
         assert_eq!(shared.work_pool_free_inodes, shared.free_inodes);
     }
 

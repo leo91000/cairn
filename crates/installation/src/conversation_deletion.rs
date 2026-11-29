@@ -320,27 +320,46 @@ pub(crate) async fn delete_retired_disk(
     Ok(())
 }
 
-async fn delete_disks(s: &Service, run: &str) -> Result<()> {
-    if run.is_empty() {
-        return Ok(());
-    }
-    let run_id = run.to_owned();
-    let mut nodes = s
-        .store
-        .read(move |db| crate::environment_expiration::retiring_nodes(db, &run_id))
-        .await?;
-    for volume in s
-        .store
-        .list("node-volumes")
-        .await?
-        .into_iter()
-        .filter(|v| v["runId"] == run)
-    {
+fn purge_nodes(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
+    let mut nodes = crate::environment_expiration::retiring_nodes(db, run)?;
+    for volume in db.json_rows(
+        "SELECT data FROM records
+         WHERE kind='node-volumes' AND json_extract(data, '$.runId')=?1 ORDER BY updated_at DESC",
+        [run],
+    )? {
         let node = text(&volume, "nodeId").to_owned();
         if !nodes.contains(&node) {
             nodes.push(node);
         }
     }
+    Ok(nodes)
+}
+
+/// Register all known native targets in the transaction that claims the purge.
+pub(crate) fn fence_purge_nodes(db: &Db<'_>, run: &Value) -> Result<()> {
+    let run_id = text(run, "id");
+    let mut nodes = purge_nodes(db, run_id)?;
+    if nodes.is_empty() && run["environmentState"] != "expired" {
+        let checkpoint = crate::nodes::db_checkpoint(db, run_id)?;
+        nodes.push(
+            checkpoint["nodeId"]
+                .as_str()
+                .unwrap_or(crate::nodes::LOCAL_NODE_ID)
+                .to_owned(),
+        );
+    }
+    for node in nodes {
+        crate::environment_expiration::begin_purge_release(db, run_id, &node)?;
+    }
+    Ok(())
+}
+
+async fn delete_disks(s: &Service, run: &str) -> Result<()> {
+    if run.is_empty() {
+        return Ok(());
+    }
+    let run_id = run.to_owned();
+    let nodes = s.store.read(move |db| purge_nodes(db, &run_id)).await?;
     if nodes.is_empty() {
         if s.store.run(run).await?["environmentState"] == "expired" {
             return Ok(());
