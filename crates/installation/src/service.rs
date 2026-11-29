@@ -55,6 +55,9 @@ impl Service {
             ));
         }
         let store = Store::open(&config.data_dir)?;
+        store
+            .transaction(crate::environment_expiration::restore_interrupted_deletion_fences)
+            .await?;
         let vault = Vault::new(store.clone(), &config.data_dir)?;
         let service = Arc::new(Self {
             accepted_jobs: Arc::default(),

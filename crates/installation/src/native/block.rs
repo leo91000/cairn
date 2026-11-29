@@ -333,23 +333,20 @@ pub(super) async fn recover_host_mounts(state: &Path, selected_run: &str) -> Res
             .await
             .map_err(Error::internal)??;
             if current_device == storage::ublk::HostDiskIdentity::PreviousBoot {
-                if target_has_mount(&mounted.path, &std::fs::read_to_string("/proc/self/mountinfo")?)? {
-                    return Err(Error::conflict("Previous-boot native attachment has a new host mount; ownership retained."));
+                if target_has_mount(
+                    &mounted.path,
+                    &std::fs::read_to_string("/proc/self/mountinfo")?,
+                )? {
+                    return Err(Error::conflict(
+                        "Previous-boot native attachment has a new host mount; ownership retained.",
+                    ));
                 }
                 retire_attachment(&attachment).await?;
                 return Ok(());
             }
             if current_device == storage::ublk::HostDiskIdentity::Absent {
-                // No current nonce-owned device survives. Never act on a reused
-                // numeric ID or inspect it as if it belonged to this run.
-                // No nonce authorizes a process signal. Refuse residual views
-                // rather than deleting a device or killing an unowned holder.
                 let address = std::fs::symlink_metadata(attachment.join("disk.blk"))?.rdev();
-                let holders = tokio::task::spawn_blocking(move || holders::scan(address, true)).await.map_err(Error::internal)??;
-                if !holders.is_empty() {
-                    return Err(Error::unavailable("Unowned native attachment still has filesystem holders; ownership retained."));
-                }
-                require_unmounted_registration(&attachment).await?;
+                require_unused_attachment(&attachment, address).await?;
                 retire_attachment(&attachment).await?;
                 return Ok(());
             }
@@ -362,10 +359,11 @@ pub(super) async fn recover_host_mounts(state: &Path, selected_run: &str) -> Res
                 let path = mounted.path.clone();
                 let attachment = attachment.clone();
                 let held = leases.clone();
-                let mut task = tokio::spawn(async move { unmount(&path, &attachment, Some(held)).await });
+                let mut task =
+                    tokio::spawn(async move { unmount(&path, &attachment, Some(held)).await });
                 match tokio::time::timeout(std::time::Duration::from_secs(3), &mut task).await {
                     Ok(Ok(Ok(()))) => return Ok::<(), Error>(()),
-                    Ok(_) => {},
+                    Ok(_) => {}
                     Err(_) => initial = Some(task),
                 }
             }
@@ -403,8 +401,13 @@ pub(super) async fn recover_host_mounts(state: &Path, selected_run: &str) -> Res
             if let Some(initial) = initial {
                 // STOP releases blocked I/O. The first operation still owns
                 // its leases and must settle before another unmount starts.
-                tokio::time::timeout(std::time::Duration::from_secs(5), initial).await
-                    .map_err(|_| Error::unavailable("Native unmount remains blocked after I/O stop; ownership retained."))?
+                tokio::time::timeout(std::time::Duration::from_secs(5), initial)
+                    .await
+                    .map_err(|_| {
+                        Error::unavailable(
+                            "Native unmount remains blocked after I/O stop; ownership retained.",
+                        )
+                    })?
                     .map_err(Error::internal)??;
                 return Ok(());
             }
@@ -961,6 +964,58 @@ impl closing::Operations for CloseOperations<'_> {
         })?;
         retire_attachment(self.jail).await
     }
+}
+
+/// A controller can lose the journal and device before unlinking its private
+/// attachment. Retirement holds both conversation leases and can retry the
+/// unlink without reopening the journal or touching a kernel device.
+pub(super) async fn retire_orphaned_attachment(state: &Path, run: &str, jail: &Path) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let attachment = match tokio::fs::symlink_metadata(jail.join("disk.blk")).await {
+        Ok(metadata) if metadata.file_type().is_block_device() => metadata,
+        Ok(_) => return Err(Error::conflict("Native block attachment path is occupied.")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let root = workspace::directory(state, run)?;
+    if !root.join("block-initialized").exists() && !root.join("block-seeding").exists() {
+        return Err(Error::conflict("Unrecognized native block attachment."));
+    }
+    workspace::require_no_mounts(&root)?;
+
+    let state = state.to_owned();
+    let run = run.to_owned();
+    let identity =
+        tokio::task::spawn_blocking(move || storage::ublk::verify_stale_host_disk(&state, &run))
+            .await
+            .map_err(Error::internal)??;
+    match identity {
+        storage::ublk::HostDiskIdentity::Current => {
+            return Err(Error::conflict(
+                "Native block device still requires recovery; ownership retained.",
+            ));
+        }
+        storage::ublk::HostDiskIdentity::Absent => {
+            require_unused_attachment(jail, attachment.rdev()).await?;
+        }
+        storage::ublk::HostDiskIdentity::PreviousBoot => {}
+    }
+    retire_attachment(jail).await
+}
+
+async fn require_unused_attachment(jail: &Path, device: u64) -> Result<()> {
+    // A numeric address alone never authorizes a process signal or a kernel
+    // device change. Leave ownership in place if any filesystem view survives.
+    let holders = tokio::task::spawn_blocking(move || holders::scan(device, true))
+        .await
+        .map_err(Error::internal)??;
+    if !holders.is_empty() {
+        return Err(Error::unavailable(
+            "Unowned native attachment still has filesystem holders; ownership retained.",
+        ));
+    }
+    require_unmounted_registration(jail).await
 }
 
 /// Removing the private path never retires a kernel device by its numeric ID.

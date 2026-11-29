@@ -105,13 +105,20 @@ async fn disk(s: &Service, run: &str, action: &str, destination: Option<&str>) -
     disk_on(s, run, action, destination, isolated, None).await
 }
 
+#[derive(Clone, Copy)]
+struct RetirementBatch<'a> {
+    id: &'a str,
+    attempts: &'a [String],
+    last: bool,
+}
+
 async fn disk_on(
     s: &Service,
     run: &str,
     action: &str,
     destination: Option<&str>,
     isolated: bool,
-    retirement: Option<(&str, &[String])>,
+    retirement: Option<RetirementBatch<'_>>,
 ) -> Result<()> {
     let base = match destination {
         Some(node) if node != crate::nodes::LOCAL_NODE_ID => format!(
@@ -136,12 +143,12 @@ async fn disk_on(
         require_retirement_protocol(s, node).await?;
     }
     let body = match retirement {
-        Some((id, attempts)) => json!({ "retirementId": id, "attempts": attempts }),
+        Some(batch) => json!({ "retirementId": batch.id, "attempts": batch.attempts }),
         None if action == "delete" => json!({ "permanentlyDeleted": true }),
         None => json!({}),
     };
     let purge = retirement.is_none() && action == "delete";
-    let retirement_id = retirement.map(|(id, _)| id.to_owned());
+    let retirement_id = retirement.map(|batch| batch.id.to_owned());
     let tracked_purge = if action == "delete" {
         let (run, node, retirement) = (run.to_owned(), node.to_owned(), retirement_id.clone());
         s.store
@@ -173,12 +180,17 @@ async fn disk_on(
         ));
     }
     let value: Value = response.json().await.map_err(Error::internal)?;
-    if let Some((retirement, _)) = retirement
-        && (value["retirementId"].as_str() != Some(retirement) || value["deleted"] != true)
-    {
-        return Err(Error::unavailable(
-            "The node did not acknowledge durable disk retirement. Upgrade the node before reusing this conversation's disk.",
-        ));
+    if let Some(batch) = retirement {
+        if value["retirementId"].as_str() != Some(batch.id) || value["deleted"] != true {
+            return Err(Error::unavailable(
+                "The node did not acknowledge durable disk retirement. Upgrade the node before reusing this conversation's disk.",
+            ));
+        }
+        // One fence covers the disk and all captured attempts. A report
+        // between controller requests could still include a partial unlink.
+        if !batch.last {
+            return Ok(());
+        }
     }
     if tracked_purge && value["deleted"] != true {
         return Err(Error::unavailable(
@@ -320,7 +332,8 @@ pub(crate) async fn delete_retired_disk(
             .chunks(crate::storage::retirement::MAX_ATTEMPTS)
             .collect()
     };
-    for batch in batches {
+    let batch_count = batches.len();
+    for (index, batch) in batches.into_iter().enumerate() {
         tokio::time::timeout(
             request_timeout,
             disk_on(
@@ -329,7 +342,11 @@ pub(crate) async fn delete_retired_disk(
                 "delete",
                 Some(node),
                 isolated,
-                Some((retirement, batch)),
+                Some(RetirementBatch {
+                    id: retirement,
+                    attempts: batch,
+                    last: index + 1 == batch_count,
+                }),
             ),
         )
         .await
@@ -1020,6 +1037,125 @@ mod retirement_tests {
                 .unwrap()
                 .is_none()
         );
+        service.shutdown.cancel();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupted_native_retirement_keeps_capacity_fenced_through_the_last_batch() {
+        use crate::{
+            environment_expiration::{observe_pressure_release, usable_capacity_sample},
+            node_fixture::DbNodeFixture,
+            nodes::disk_capacity::PoolStamp,
+        };
+
+        let node = crate::nodes::LOCAL_NODE_ID;
+        let run = crate::config::id();
+        let retirement = crate::config::id();
+        let attempts = (0..=crate::storage::retirement::MAX_ATTEMPTS)
+            .map(|_| crate::config::id())
+            .collect::<Vec<_>>();
+        let between_batches = Arc::new(tokio::sync::Notify::new());
+        let continue_retirement = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get({
+                    let checks = Arc::new(AtomicUsize::new(0));
+                    let between_batches = between_batches.clone();
+                    let continue_retirement = continue_retirement.clone();
+                    move || {
+                        let checks = checks.clone();
+                        let between_batches = between_batches.clone();
+                        let continue_retirement = continue_retirement.clone();
+                        async move {
+                            if checks.fetch_add(1, Ordering::SeqCst) == 2 {
+                                between_batches.notify_one();
+                                continue_retirement.notified().await;
+                            }
+                            axum::Json(json!({ "diskRetirementProtocol": 2 }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                &format!("/disks/{run}/delete"),
+                axum::routing::post({
+                    let posts = Arc::new(AtomicUsize::new(0));
+                    move |axum::Json(body): axum::Json<Value>| {
+                        let posts = posts.clone();
+                        async move {
+                            let post = posts.fetch_add(1, Ordering::SeqCst);
+                            if post == 0 {
+                                return (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    axum::Json(json!({})),
+                                );
+                            }
+                            let boot_ms = if post == 1 { 3 } else { 5 };
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(json!({
+                                    "deleted": true,
+                                    "retirementId": body["retirementId"],
+                                    "poolStamp": { "bootId": "fixture", "bootMs": boot_ms },
+                                })),
+                            )
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut config = crate::common::config(root.path());
+        config.runner_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let service = Service::new(config).await.unwrap();
+        service
+            .store
+            .write(move |db| {
+                db.put_node_fixture(&json!({ "id": node, "capabilities": { "backend": "native" } }))
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            delete_retired_disk(&service, &run, node, true, &retirement, &attempts)
+                .await
+                .is_err()
+        );
+        let sample_is_usable = |boot_ms| {
+            service.store.transaction(move |db| {
+                let stamp: PoolStamp =
+                    serde_json::from_value(json!({ "bootId": "fixture", "bootMs": boot_ms }))?;
+                let at = crate::config::now();
+                observe_pressure_release(db, node, Some(&stamp), at)?;
+                usable_capacity_sample(db, node, Some(&stamp), at)
+            })
+        };
+        assert!(!sample_is_usable(2).await.unwrap());
+
+        let mut pending = Box::pin(delete_retired_disk(
+            &service,
+            &run,
+            node,
+            true,
+            &retirement,
+            &attempts,
+        ));
+        tokio::select! {
+            result = &mut pending => panic!("Retirement finished before its second batch: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), between_batches.notified()) => result.unwrap(),
+        }
+        let usable_between_batches = sample_is_usable(4).await.unwrap();
+        continue_retirement.notify_one();
+        pending.await.unwrap();
+        assert!(
+            !usable_between_batches,
+            "A partial retirement was credited between batches"
+        );
+        assert!(!sample_is_usable(5).await.unwrap());
+        assert!(sample_is_usable(6).await.unwrap());
         service.shutdown.cancel();
         server.abort();
     }
