@@ -1044,8 +1044,12 @@ fn retirement_baseline_key(node: &str) -> String {
     format!("{RETIREMENT_BASELINES}:{node}")
 }
 
+pub(crate) fn invalidate_retirement_baseline(db: &Db<'_>, node: &str) -> Result<()> {
+    db.remove(RETIREMENT_BASELINES, &retirement_baseline_key(node))
+}
+
 pub(crate) fn forget_retirement_baseline(db: &Db<'_>, node: &str) -> Result<()> {
-    db.remove(RETIREMENT_BASELINES, &retirement_baseline_key(node))?;
+    invalidate_retirement_baseline(db, node)?;
     db.remove(ALLOWANCE_RELEASES, &allowance_release_key(node))?;
     db.remove(
         INITIAL_CAPACITY_REPORTS,
@@ -1832,6 +1836,93 @@ mod tests {
             assert!(!admits(&node, 32)?);
             Ok(())
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_quarantines_partial_legacy_batches_and_their_saved_baselines() {
+        use crate::{environment_expiration as expiration, node_fixture::DbNodeFixture};
+
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::common::config(root.path());
+        let store = crate::store::Store::open(&config.data_dir).unwrap();
+        let nodes = [crate::config::id(), crate::config::id()];
+        store.transaction({
+            let nodes = nodes.clone();
+            move |db| {
+                for (node_id, old_fence) in nodes.into_iter().zip([false, true]) {
+                    let mut node = json!({
+                        "id": node_id,
+                        "capabilities": { "backend": "native" },
+                        "limits": { "diskMiB": 128 * 1024 },
+                    });
+                    report(db, &mut node, &legacy_batch_report(2))?;
+                    db.put_node_fixture(&node)?;
+                    let before = retirement_baseline(db, &node_id)?.unwrap();
+                    let attempts = (0..=crate::storage::retirement::MAX_ATTEMPTS)
+                        .map(|_| json!({ "id": crate::config::id(), "nodeId": node_id }))
+                        .collect::<Vec<_>>();
+                    db.put("environment-retirements", &json!({
+                        "id": format!("retirement-{node_id}"), "runId": "retired-run", "expiredAt": now(),
+                        "nodes": [node_id], "diskAttempts": attempts, "fenced": true, "local": true,
+                        "isolated": true, "workspaces": [], "projects": [],
+                    }))?;
+                    if old_fence {
+                        db.put("native-capacity-disk-deletions", &json!({
+                            "id": format!("native-capacity-disk-deletions:{node_id}:retired-run:retirement-{node_id}"),
+                            "nodeId": node_id, "before": before,
+                        }))?;
+                    }
+                    assert!(admission_capacity(db, &node)?.is_some());
+                }
+                Ok(())
+            }
+        }).await.unwrap();
+        drop(store);
+
+        let service = crate::service::Service::new(config).await.unwrap();
+        service
+            .store
+            .transaction(move |db| {
+                for node_id in nodes {
+                    let mut node = db.node_boundary(&node_id)?.unwrap();
+                    assert!(
+                        admission_capacity(db, &node)?.is_none(),
+                        "A partial legacy batch was credited at startup"
+                    );
+                    report(db, &mut node, &legacy_batch_report(3))?;
+                    assert!(admission_capacity(db, &node)?.is_none());
+                    let stamp = PoolStamp {
+                        boot_id: "fixture".into(),
+                        boot_ms: 4,
+                    };
+                    expiration::finish_disk_deletion(
+                        db,
+                        "retired-run",
+                        &node_id,
+                        Some(&format!("retirement-{node_id}")),
+                        Some(&stamp),
+                    )?;
+                    report(db, &mut node, &legacy_batch_report(4))?;
+                    assert!(
+                        admission_capacity(db, &node)?.is_none(),
+                        "The release reused telemetry from a partial batch"
+                    );
+                    report(db, &mut node, &legacy_batch_report(5))?;
+                    assert!(admission_capacity(db, &node)?.is_some());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
+    }
+
+    fn legacy_batch_report(boot_ms: u64) -> Value {
+        json!({
+            "protocol": 1, "capturedAt": now(), "usedBytes": 48 * 1024 * MIB,
+            "freeBytes": 80 * 1024 * MIB, "ownedBytes": {}, "requests": [],
+            "stamp": { "bootId": "fixture", "bootMs": boot_ms }, "independentStorageGeneration": "",
+        })
     }
 
     #[tokio::test]

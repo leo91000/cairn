@@ -2921,12 +2921,22 @@ mod tests {
 
     #[tokio::test]
     async fn newer_telemetry_during_cleanup_honors_the_original_fallback_deadline() {
+        cleanup_fallback_until_measured(true).await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_cleanup_without_a_baseline_restores_the_preferred_node_after_measurement()
+    {
+        cleanup_fallback_until_measured(false).await;
+    }
+
+    async fn cleanup_fallback_until_measured(with_baseline: bool) {
         use super::super::disk_capacity::{MIB, PoolStamp, report};
         use crate::environment_expiration::{begin_disk_deletion, finish_disk_deletion};
 
         let directory = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(directory.path()).unwrap();
-        store.transaction(|db| {
+        store.transaction(move |db| {
             let at = now();
             let primary = crate::config::id();
             let fallback = crate::config::id();
@@ -2945,7 +2955,11 @@ mod tests {
                 db.put_node_fixture(node)
             };
             let mut preferred = node(&primary);
-            publish(&mut preferred, 1, 4*1024)?;
+            if with_baseline {
+                publish(&mut preferred, 1, 4*1024)?;
+            } else {
+                db.put_node_fixture(&preferred)?;
+            }
             let mut alternate = node(&fallback);
             publish(&mut alternate, 1, 64*1024)?;
             let mut retirement = json!({
@@ -2983,6 +2997,8 @@ mod tests {
             db.remove("environment-retirements", "routine")?;
             assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
             assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+            publish(&mut snapshot.nodes[0], 3, 64*1024)?;
+            assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
             publish(&mut snapshot.nodes[0], 4, 64*1024)?;
             assert_eq!(snapshot.select(db, &request, true)?.node["id"], primary);
             Ok(())

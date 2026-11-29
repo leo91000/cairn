@@ -3421,6 +3421,90 @@ async fn late_retirement_retry_preserves_the_next_native_environment() {
 }
 
 #[tokio::test]
+#[ignore = "requires privileged block-device and mount inventory access"]
+async fn native_retirement_recovers_an_orphaned_legacy_block_attachment() {
+    use std::{ffi::CString, os::unix::fs::FileTypeExt};
+
+    let (_fixture, controller) = fixture().await;
+    let run = crate::config::id();
+    let root = workspace::directory(&controller.state, &run).unwrap();
+    let jail = controller
+        .state
+        .join("native-block")
+        .join(&run)
+        .join("root");
+    private_dir(&root.join("data")).await.unwrap();
+    private_dir(&jail).await.unwrap();
+    tokio::fs::write(root.join("block-initialized"), b"1")
+        .await
+        .unwrap();
+    let attachment = jail.join("disk.blk");
+    let attachment_path = CString::new(attachment.as_os_str().as_encoded_bytes()).unwrap();
+    // Match a controller that lost its old device and journal before it
+    // could unlink the private attachment or write the retirement receipt.
+    let (major, minor) = (259, 1 << 19);
+    assert!(!Path::new(&format!("/sys/dev/block/{major}:{minor}")).exists());
+    assert_eq!(
+        unsafe {
+            libc::mknod(
+                attachment_path.as_ptr(),
+                libc::S_IFBLK | 0o600,
+                libc::makedev(major, minor),
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    assert!(
+        attachment
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_block_device()
+    );
+
+    let retirement = crate::config::id();
+    let path = format!("/disks/{run}/delete");
+    let body = json!({ "retirementId": retirement });
+    let owner = crate::file_lock::exclusive(&root.join("owner.lock"), "active").unwrap();
+    assert!(
+        route(controller.clone(), request(&path, &body))
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    assert!(attachment.symlink_metadata().is_ok());
+    assert!(
+        !controller
+            .state
+            .join("disk-retirements")
+            .join(&run)
+            .join(&retirement)
+            .exists()
+    );
+    drop(owner);
+
+    // A different receipt also exercises an interrupted unlink whose parent
+    // survives. The retry must synchronize it even though the run is gone.
+    let interrupted_after_unlink = crate::config::id();
+    for retirement in [&retirement, &retirement, &interrupted_after_unlink] {
+        let body = json!({ "retirementId": retirement });
+        let response = route(controller.clone(), request(&path, &body))
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt["deleted"], true);
+        assert_eq!(receipt["retirementId"], retirement.as_str());
+        assert!(receipt["poolStamp"].is_object());
+        assert!(!jail.parent().unwrap().exists());
+    }
+}
+
+#[tokio::test]
 async fn retirement_waits_for_the_conversations_staging_writer() {
     let (_root, controller) = fixture().await;
     let run = crate::config::id();

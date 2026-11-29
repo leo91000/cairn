@@ -130,11 +130,35 @@ fn disk_release_key(node: &str) -> String {
     format!("{DISK_RELEASES}:{node}")
 }
 
+fn disk_deletion_prefix(run: &str, node: &str) -> String {
+    format!("{DISK_DELETIONS}:{node}:{run}:")
+}
+
 fn disk_deletion_key(run: &str, node: &str, retirement: Option<&str>) -> String {
     format!(
-        "{DISK_DELETIONS}:{node}:{run}:{}",
+        "{}{}",
+        disk_deletion_prefix(run, node),
         retirement.unwrap_or("purge")
     )
+}
+
+fn save_disk_deletion(db: &Db<'_>, key: &str, node: &str, before: Option<&Value>) -> Result<()> {
+    db.put(
+        DISK_DELETIONS,
+        &json!({
+            "id": key,
+            "nodeId": node,
+            "before": before,
+            "wholeRetirement": true,
+        }),
+    )?;
+    Ok(())
+}
+
+fn tracks_native_disk_deletion(db: &Db<'_>, node: &str) -> Result<bool> {
+    Ok(db.node_boundary(node)?.as_ref().is_some_and(|record| {
+        record["revoked"] != true && crate::native::policy::node_native(record)
+    }))
 }
 
 /// Preserve the last observation known to predate the physical request.
@@ -145,19 +169,11 @@ pub(crate) fn begin_disk_deletion(
     retirement: Option<&str>,
 ) -> Result<()> {
     let id = disk_deletion_key(run, node, retirement);
-    if db.get(DISK_DELETIONS, &id)?.is_some()
-        || !db.node_boundary(node)?.as_ref().is_some_and(|record| {
-            record["revoked"] != true && crate::native::policy::node_native(record)
-        })
-    {
+    if db.get(DISK_DELETIONS, &id)?.is_some() || !tracks_native_disk_deletion(db, node)? {
         return Ok(());
     }
     let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
-    db.put(
-        DISK_DELETIONS,
-        &json!({ "id": id, "nodeId": node, "before": before }),
-    )?;
-    Ok(())
+    save_disk_deletion(db, &id, node, before.as_ref())
 }
 
 /// A later sample could already include a partial unlink. The unchanged
@@ -203,9 +219,7 @@ fn purge_release_key(run: &str, node: &str) -> String {
 
 /// Publish the purge fence before the controller can erase any files.
 pub(crate) fn begin_purge_release(db: &Db<'_>, run: &str, node: &str) -> Result<bool> {
-    if !db.node_boundary(node)?.as_ref().is_some_and(|record| {
-        record["revoked"] != true && crate::native::policy::node_native(record)
-    }) {
+    if !tracks_native_disk_deletion(db, node)? {
         return Ok(false);
     }
     let id = purge_release_key(run, node);
@@ -230,6 +244,14 @@ pub(crate) fn finish_purge_release(
     stamp: Option<&PoolStamp>,
 ) -> Result<()> {
     finish_disk_deletion(db, run, node, None, stamp)?;
+    // A confirmed whole-disk purge supersedes routine retirements for this disk.
+    // Their records may be forgotten before any cleanup worker can replay them.
+    let prefix = disk_deletion_prefix(run, node);
+    let upper = format!("{prefix}\u{10ffff}");
+    db.0.execute(
+        "DELETE FROM records WHERE kind=?1 AND id>=?2 AND id<?3",
+        [DISK_DELETIONS, &prefix, &upper],
+    )?;
     forget_purge_release(db, run, node)
 }
 
@@ -593,6 +615,81 @@ impl Retirement {
         ids.dedup();
         ids
     }
+}
+
+/// The old manager could persist a partial batch as the baseline for the next
+/// request, or stop between batches with no fence at all. Repair those states
+/// before the worker or incoming heartbeats can use them for admission.
+pub(crate) fn restore_interrupted_deletion_fences(db: &mut Db<'_>) -> Result<()> {
+    for data in db.json_rows(
+        "SELECT data FROM records WHERE kind=?1
+         AND json_extract(data, '$.local')=1 AND json_extract(data, '$.fenced')=1",
+        [RETIREMENTS],
+    )? {
+        let retirement: Retirement = serde_json::from_value(data)?;
+        for node in &retirement.nodes {
+            if retirement.attempts_on_node(node).len() <= crate::storage::retirement::MAX_ATTEMPTS
+                || !tracks_native_disk_deletion(db, node)?
+            {
+                continue;
+            }
+            let key = disk_deletion_key(&retirement.run_id, node, Some(&retirement.id));
+            if db
+                .get(DISK_DELETIONS, &key)?
+                .is_some_and(|existing| existing["wholeRetirement"] == true)
+            {
+                continue;
+            }
+            crate::nodes::disk_capacity::invalidate_retirement_baseline(db, node)?;
+            save_disk_deletion(db, &key, node, None)?;
+        }
+    }
+    reconcile_legacy_purge_fences(db)
+}
+
+fn reconcile_legacy_purge_fences(db: &Db<'_>) -> Result<()> {
+    for deletion in db.list(DISK_DELETIONS)? {
+        if deletion["wholeRetirement"] == true {
+            continue;
+        }
+        let node = text(&deletion, "nodeId");
+        let prefix = format!("{DISK_DELETIONS}:{node}:");
+        let Some((run, retirement)) = text(&deletion, "id")
+            .strip_prefix(&prefix)
+            .and_then(|key| key.split_once(':'))
+        else {
+            continue;
+        };
+        if crate::validation::uuid(run).is_err()
+            || crate::validation::uuid(retirement).is_err()
+            || !tracks_native_disk_deletion(db, node)?
+            || db.get(RETIREMENTS, retirement)?.is_some()
+            || db.run(run)?.is_some()
+            || db.conversation_for_run(run)?.is_some()
+            || db.checkpoint_boundary(run)?.is_some()
+            || db.get("node-volumes", &format!("{run}:{node}"))?.is_some()
+            || db
+                .get(PURGE_RELEASES, &purge_release_key(run, node))?
+                .is_some()
+        {
+            continue;
+        }
+        let active: bool = db.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM placements p JOIN attempts a ON a.id=p.id
+             WHERE p.run_id=?1 AND a.released=0)",
+            [run],
+            |row| row.get(0),
+        )?;
+        if active {
+            continue;
+        }
+        // A legacy permanent purge removed the run and its retirement only
+        // after the controller acknowledged the disk. Its per-run receipt
+        // is gone, so wait out any observation that could predate this check.
+        crate::nodes::disk_capacity::invalidate_retirement_baseline(db, node)?;
+        finish_disk_deletion(db, run, node, Some(retirement), None)?;
+    }
+    Ok(())
 }
 
 /// Why the next environment of `run` cannot start yet, if it cannot.
@@ -1559,6 +1656,123 @@ fn save_progress(
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn startup_reconciles_a_legacy_purge_whose_run_and_retirement_were_forgotten() {
+        use crate::node_fixture::DbNodeFixture;
+        let directory = tempfile::tempdir().unwrap();
+        let config = crate::common::config(directory.path());
+        let store = crate::store::Store::open(&config.data_dir).unwrap();
+        let node = id();
+        let other_node = id();
+        let purged_key = disk_deletion_key(&id(), &node, Some(&id()));
+        let volume_run = id();
+        let volume_key = disk_deletion_key(&volume_run, &other_node, Some(&id()));
+        let unfinished_purge = disk_deletion_key(&id(), &other_node, None);
+        store.transaction({
+            let (node, other_node, purged_key, volume_key, unfinished_purge) = (
+                node.clone(), other_node, purged_key.clone(), volume_key.clone(), unfinished_purge.clone(),
+            );
+            move |db| {
+                for target in [&node, &other_node] {
+                    db.put_node_fixture(&json!({ "id": target, "capabilities": { "backend": "native" } }))?;
+                }
+                for (key, target) in [(&purged_key, &node), (&volume_key, &other_node), (&unfinished_purge, &other_node)] {
+                    db.put(DISK_DELETIONS, &json!({ "id": key, "nodeId": target, "before": null }))?;
+                }
+                db.put("node-volumes", &json!({
+                    "id": format!("{volume_run}:{other_node}"), "runId": volume_run, "nodeId": other_node,
+                }))?;
+                Ok(())
+            }
+        }).await.unwrap();
+        drop(store);
+
+        let service = Service::new(config).await.unwrap();
+        service
+            .store
+            .transaction(move |db| {
+                assert!(db.get(DISK_DELETIONS, &purged_key)?.is_none());
+                assert!(db.get(DISK_DELETIONS, &volume_key)?.is_some());
+                assert!(db.get(DISK_DELETIONS, &unfinished_purge)?.is_some());
+                let release = db.get(DISK_RELEASES, &disk_release_key(&node))?.unwrap();
+                assert!(release["releaseStamp"].is_null());
+                let at = release["releasedAt"].as_i64().unwrap();
+                observe_pressure_release(db, &node, None, at + 30_000)?;
+                assert!(!usable_capacity_sample(db, &node, None, at + 30_000)?);
+                observe_pressure_release(db, &node, None, at + 30_001)?;
+                assert!(usable_capacity_sample(db, &node, None, at + 30_001)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn permanent_purge_settles_only_the_acknowledged_runs_deletions_on_that_node() {
+        use crate::node_fixture::DbNodeFixture;
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let node = id();
+                let other_node = id();
+                for target in [&node, &other_node] {
+                    db.put_node_fixture(
+                        &json!({ "id": target, "capabilities": { "backend": "native" } }),
+                    )?;
+                    begin_disk_deletion(db, "old-run", target, Some("interrupted"))?;
+                }
+                begin_disk_deletion(db, "other-run", &node, Some("interrupted"))?;
+                begin_disk_deletion(db, "old-run", &node, None)?;
+                assert!(begin_purge_release(db, "old-run", &node)?);
+                let stamp = |boot_ms| {
+                    serde_json::from_value::<PoolStamp>(json!({
+                        "bootId": "fixture", "bootMs": boot_ms,
+                    }))
+                };
+                let acknowledged = stamp(3)?;
+                finish_purge_release(db, "old-run", &node, Some(&acknowledged))?;
+
+                for retirement in [None, Some("interrupted")] {
+                    assert!(
+                        db.get(
+                            DISK_DELETIONS,
+                            &disk_deletion_key("old-run", &node, retirement)
+                        )?
+                        .is_none()
+                    );
+                }
+                assert!(
+                    db.get(
+                        DISK_DELETIONS,
+                        &disk_deletion_key("other-run", &node, Some("interrupted"))
+                    )?
+                    .is_some()
+                );
+                assert!(
+                    db.get(
+                        DISK_DELETIONS,
+                        &disk_deletion_key("old-run", &other_node, Some("interrupted"))
+                    )?
+                    .is_some()
+                );
+                db.remove(
+                    DISK_DELETIONS,
+                    &disk_deletion_key("other-run", &node, Some("interrupted")),
+                )?;
+                let at = now();
+                observe_pressure_release(db, &node, Some(&acknowledged), at)?;
+                assert!(!usable_capacity_sample(db, &node, Some(&acknowledged), at)?);
+                let fresh = stamp(4)?;
+                observe_pressure_release(db, &node, Some(&fresh), at)?;
+                assert!(usable_capacity_sample(db, &node, Some(&fresh), at)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn ordinary_capacity_waits_for_deletion_ack_and_a_newer_sample() {
