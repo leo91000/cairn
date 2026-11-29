@@ -142,7 +142,8 @@ def activity(timeout=ACTIVITY_TIMEOUT_SECONDS):
         response = connection.getresponse()
         if response.status == 200:
             payload = response.read(1_000_001)
-            if len(payload) <= 1_000_000:
+            # A sized read can end early without raising IncompleteRead.
+            if len(payload) <= 1_000_000 and response.length in (0, None):
                 containers = json.loads(payload)
                 if isinstance(containers, list):
                     return b"1" if containers else b"0"

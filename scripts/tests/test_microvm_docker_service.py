@@ -145,6 +145,14 @@ class DockerActivityTests(unittest.TestCase):
                 self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"?")
 
     def test_activity_accepts_a_slow_successful_inventory(self):
+        response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n[{}]"
+        self.assertEqual(self.observe_response(response, delay=0.75), b"1")
+
+    def test_activity_rejects_a_truncated_inventory(self):
+        response = b"HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\n[]"
+        self.assertEqual(self.observe_response(response), b"?")
+
+    def observe_response(self, response, *, delay=0):
         with tempfile.TemporaryDirectory() as root:
             path = str(Path(root) / "docker.sock")
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
@@ -157,9 +165,9 @@ class DockerActivityTests(unittest.TestCase):
                     with client:
                         client.settimeout(3)
                         client.recv(4096)
-                        time.sleep(0.75)
+                        time.sleep(delay)
                         try:
-                            client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n[{}]")
+                            client.sendall(response)
                         except BrokenPipeError:
                             pass
 
@@ -167,7 +175,7 @@ class DockerActivityTests(unittest.TestCase):
                 server.start()
                 try:
                     with patch.object(GUEST_DOCKER, "DOCKER_SOCKET", path):
-                        self.assertEqual(GUEST_DOCKER.activity(), b"1")
+                        return GUEST_DOCKER.activity()
                 finally:
                     server.join()
 
