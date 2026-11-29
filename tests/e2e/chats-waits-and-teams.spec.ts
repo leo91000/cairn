@@ -6,13 +6,15 @@ import {
   expect,
   expectChatReady,
   headerStatus,
+  isolatedWorkspaceTest,
   test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
 
-test('a durable scheduled wait survives restart and resumes without a user message', async ({ page, workspace }) => {
-  test.setTimeout(90000)
+isolatedWorkspaceTest('a durable scheduled wait stays out of À lire and resumes after restart', async ({ page, workspace }) => {
+  isolatedWorkspaceTest.setTimeout(90000)
+  await workspace.api('/api/chats')
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Check CI and finish the original task' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
@@ -28,8 +30,17 @@ test('a durable scheduled wait survives restart and resumes without a user messa
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
   workspace.service.store.event(detail.run.id, 'chat.sleep', wakeup.reason, wakeup)
   await workspace.restart()
-  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
+  const chatRow = page.locator(`[data-fil-key="chat:${chat.id}"]`)
+  await expect(page.getByRole('tab', { name: 'En cours 1', exact: true })).toBeVisible()
+  await expect(page.getByRole('tab', { name: 'À lire', exact: true })).toBeVisible()
+  await expect(chatRow).toHaveCount(0)
+  await page.getByRole('tab', { name: 'En cours 1', exact: true }).click()
+  await expect(chatRow).toHaveAttribute('data-fil-kind', 'waiting')
+  await expect(chatRow).not.toHaveAttribute('data-unread')
+
+  await chatRow.getByRole('button', { name: /^Open “/ }).click()
   // One card in the conversation tells what it waits for, why and how long.
   const card = page.locator('.chat-wait')
   await expect(card).toHaveCount(1)
@@ -38,7 +49,6 @@ test('a durable scheduled wait survives restart and resumes without a user messa
   await expect(page.getByRole('button', { name: 'Cancel scheduled wait', exact: true })).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveAttribute('placeholder', 'Reply now — this cancels the wait')
   // The Fil lists it apart, until it resumes.
-  await page.getByRole('tab', { name: /^En cours/ }).click()
   const waiting = page.getByRole('region', { name: 'En cours', exact: true })
   await expect(waiting.locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText(/Resumes at .+\d min/)
   await expect(page.locator('.agent-waiting')).toHaveCount(0)
