@@ -82,7 +82,7 @@ key = "watchNotifications"
 title = "Notifications for rules"
 type = "boolean"
 default = false
-description = "Review requests, mentions and assignments of this account reach rules. Needs a token with the repo or notifications scope."
+description = "Every notification of this account reaches rules: review requests, mentions, assignments and the activity it follows; a rule's conditions can keep only some reasons. Needs a token with the repo or notifications scope."
 
 [agentAccess]
 description = "Off by default, including for Main agent. Granted agents' runs push and use the GitHub CLI as this account, and can wait for its CI. Grant one account per agent; repository access follows the account or token, not the agent's projects."
@@ -732,8 +732,8 @@ completedAt = { type = "string", description = "When it finished (ISO 8601)." }
 
 [[hooks]]
 name = "notification"
-title = "You are asked for a review, mentioned or assigned"
-description = "A notification reaches this account: a review request, a mention, an assignment or activity it follows. Needs “Notifications for rules”."
+title = "A notification arrives"
+description = "Any notification of this account: a review request, a mention, an assignment or activity it follows, such as CI or a subscribed thread; its reason says which. Needs “Notifications for rules”."
 resourceFields = [ { path = "/repository", resourceType = "repository" }, ]
 
 [hooks.payloadSchema]

@@ -1033,7 +1033,7 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   | `issue-opened`, `issue-closed`, `issue-reopened`, `issue-labeled`, `issue-commented` | `IssuesEvent`, `IssueCommentEvent` (`isPullRequest`) |
   | `commit-commented`, `release-published`, `starred`, `forked` | the matching events |
   | `workflow-run-completed` | completed runs: conclusion, branch, head SHA, pull requests |
-  | `notification` | review requests, mentions, assignments… (`reason`, `type`, `number`, `url`) |
+  | `notification` | every notification: review requests, mentions, assignments, CI and followed threads (`reason` says which; `type`, `number`, `url`) |
 
   Every payload names `repository` (`owner/name`) and, but for notifications and a
   workflow run whose actor GitHub omits, the `actorLogin`. Resources are `repository` (listed from the account, resolved with

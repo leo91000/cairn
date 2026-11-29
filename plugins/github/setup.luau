@@ -81,6 +81,10 @@ local function watchable(chosen: any): any
     end
     for _, value in if type(chosen) == "table" then chosen else {} do
         local name = github.repository(value)
+        -- A form offers 200 choices at most.
+        if #options >= 200 then
+            break
+        end
         if name and #name <= 100 and not listed[name] then
             listed[name] = true
             table.insert(options, { value = name, label = name })
