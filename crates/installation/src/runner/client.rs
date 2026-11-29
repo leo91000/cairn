@@ -253,7 +253,7 @@ impl Controller {
             let receipt_url = format!("{}/turn/{turn}", self.url);
             let receipt: crate::background_jobs::controller::TurnReceipt = loop {
                 let after_output_end = output_ended.is_cancelled();
-                let (status, receipt) = retry_turn_observation(async || {
+                let observe_receipt = async || {
                     let response = self
                         .http
                         .get(&receipt_url)
@@ -303,8 +303,10 @@ impl Controller {
                         None
                     };
                     Ok((status, receipt))
-                })
-                .await?;
+                };
+                let (status, receipt) =
+                    retry_turn_observation(|| !output_ended.is_cancelled(), observe_receipt)
+                        .await?;
                 // A pending response from before the end marker may be stale.
                 // After the marker, allow one more bounded receipt observation.
                 if status != StatusCode::ACCEPTED || after_output_end {
@@ -354,7 +356,7 @@ impl Controller {
                 }
             }
             let packet = {
-                let packet = retry_turn_observation(async || {
+                let packet = retry_turn_observation(|| true, async || {
                     if reader.is_none() {
                         let response = self.logs(offset).await?;
                         let stream = response
@@ -447,11 +449,15 @@ impl Controller {
 
 /// Admit retries during a bounded window and let each individually timed
 /// observation finish. A recovered controller can take a full long poll to
-/// report that the turn is still pending.
-async fn retry_turn_observation<T>(mut observe: impl AsyncFnMut() -> Result<T>) -> Result<T> {
+/// report that the turn is still pending. Once opened, the window retains its
+/// deadline if the caller stops admitting new reconnects.
+async fn retry_turn_observation<T>(
+    may_start_reconnect: impl Fn() -> bool,
+    mut observe: impl AsyncFnMut() -> Result<T>,
+) -> Result<T> {
     let reconnectable = |error: &Error| matches!(error.status, 502..=504);
     let error = match observe().await {
-        Err(error) if reconnectable(&error) => error,
+        Err(error) if reconnectable(&error) && may_start_reconnect() => error,
         result => return result,
     };
     let deadline = Instant::now() + TURN_RECONNECT_GRACE;
@@ -1743,6 +1749,14 @@ mod physical_result_tests {
 
     #[tokio::test]
     async fn provider_turn_stops_polling_pending_receipts_after_output_ends() {
+        for status in [StatusCode::ACCEPTED, StatusCode::SERVICE_UNAVAILABLE] {
+            assert_provider_turn_makes_only_one_receipt_read_after_output_ends(status).await;
+        }
+    }
+
+    async fn assert_provider_turn_makes_only_one_receipt_read_after_output_ends(
+        status: StatusCode,
+    ) {
         use axum::{
             Json, Router,
             routing::{get, post},
@@ -1754,6 +1768,8 @@ mod physical_result_tests {
 
         let reads = Arc::new(AtomicUsize::new(0));
         let count = reads.clone();
+        let receipt_started = Arc::new(tokio::sync::Notify::new());
+        let pending = receipt_started.clone();
         let app = Router::new()
             .route("/runs/{attempt}", post(|| async { StatusCode::OK }))
             .route(
@@ -1763,16 +1779,27 @@ mod physical_result_tests {
             .route(
                 "/runs/{attempt}/turn/{turn}",
                 get(move || {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    async {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        StatusCode::ACCEPTED
+                    let reads = count.fetch_add(1, Ordering::SeqCst);
+                    pending.notify_one();
+                    async move {
+                        if reads == 0 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            StatusCode::ACCEPTED
+                        } else {
+                            status
+                        }
                     }
                 }),
             )
             .route(
                 "/runs/{attempt}/logs",
-                get(|| async { "{\"type\":\"end\",\"offset\":0}\n" }),
+                get(move || {
+                    let receipt_started = receipt_started.clone();
+                    async move {
+                        receipt_started.notified().await;
+                        "{\"type\":\"end\",\"offset\":0}\n"
+                    }
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1787,19 +1814,22 @@ mod physical_result_tests {
         server.abort();
 
         assert!(result.unwrap().unwrap_err().is_unavailable());
-        assert!((1..=2).contains(&reads.load(Ordering::SeqCst)));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]
     async fn provider_turn_reconnect_allows_a_recovered_controller_to_report_pending() {
         let started = Instant::now();
-        let result = retry_turn_observation(async || {
-            if started.elapsed() < Duration::from_secs(12) {
-                return Err(Error::unavailable("fixture loss"));
-            }
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            Ok(StatusCode::ACCEPTED)
-        })
+        let result = retry_turn_observation(
+            || started.elapsed() < Duration::from_secs(2),
+            async || {
+                if started.elapsed() < Duration::from_secs(12) {
+                    return Err(Error::unavailable("fixture loss"));
+                }
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                Ok(StatusCode::ACCEPTED)
+            },
+        )
         .await;
 
         assert_eq!(result.unwrap(), StatusCode::ACCEPTED);
@@ -1810,15 +1840,18 @@ mod physical_result_tests {
     async fn provider_turn_reconnect_deadline_is_bounded_across_requests() {
         let mut calls = 0;
         let started = Instant::now();
-        let result = retry_turn_observation(async || -> Result<()> {
-            calls += 1;
-            if calls == 1 {
-                return Err(Error::unavailable("fixture loss"));
-            }
-            tokio::time::timeout(TURN_RECEIPT_REQUEST_TIMEOUT, std::future::pending::<()>())
-                .await
-                .map_err(|_| Error::unavailable("fixture poll timeout"))
-        })
+        let result = retry_turn_observation(
+            || true,
+            async || -> Result<()> {
+                calls += 1;
+                if calls == 1 {
+                    return Err(Error::unavailable("fixture loss"));
+                }
+                tokio::time::timeout(TURN_RECEIPT_REQUEST_TIMEOUT, std::future::pending::<()>())
+                    .await
+                    .map_err(|_| Error::unavailable("fixture poll timeout"))
+            },
+        )
         .await;
 
         assert_eq!(result.unwrap_err().message, "fixture loss");
