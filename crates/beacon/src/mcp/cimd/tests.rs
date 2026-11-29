@@ -85,7 +85,7 @@ fn document_classifies_identity_and_callback_loss_even_when_invalid() {
 
 #[test]
 fn loopback_callbacks_only_vary_by_port_and_identity_operations_are_exclusive() {
-    for host in ["127.0.0.1", "[::1]"] {
+    for host in ["127.0.0.1", "[::1]", "[0:0:0:0:0:0:0:1]"] {
         let registered = format!("http://{host}:1234/return?q=1");
         assert!(redirect_matches(
             &registered,
@@ -100,6 +100,10 @@ fn loopback_callbacks_only_vary_by_port_and_identity_operations_are_exclusive() 
             &format!("http://{host}:5678/return?q=2")
         ));
     }
+    assert!(!redirect_matches(
+        "http://[::1]:1234/return",
+        "http://[0:0:0:0:0:0:0:1]:5678/return"
+    ));
     let clients = Clients::default();
     let reserved = clients.reserve(CLIENT_ID).unwrap();
     assert!(reserved.is_some());

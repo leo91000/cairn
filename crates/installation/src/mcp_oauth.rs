@@ -433,7 +433,7 @@ async fn client(
         && discovery.server_flag("client_id_metadata_document_supported")
         && let Some((origin, installation)) =
             crate::relay::beacon_address(&s.config.data_dir).await?
-        && origin.starts_with("https://")
+        && public_cimd_origin(&origin)
     {
         return Ok(OAuthClient::cimd(
             cairn_protocol::mcp_oauth::client_metadata_url(&origin, &installation),
@@ -472,6 +472,31 @@ async fn client(
         )
         .await?;
     Ok(registered)
+}
+
+fn public_cimd_origin(origin: &str) -> bool {
+    url::Url::parse(origin).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host().is_some_and(|host| match host {
+                url::Host::Domain(host) => {
+                    let host = host.trim_end_matches('.');
+                    host.contains('.')
+                        && ![
+                            ".localhost",
+                            ".local",
+                            ".home.arpa",
+                            ".invalid",
+                            ".test",
+                            ".example",
+                        ]
+                        .into_iter()
+                        .any(|suffix| host.ends_with(suffix))
+                        && host != "home.arpa"
+                }
+                url::Host::Ipv4(ip) => !network::private(ip.into()) && !ip.is_documentation(),
+                url::Host::Ipv6(ip) => !network::private(ip.into()),
+            })
+    })
 }
 
 /// Applies the client's token endpoint authentication: HTTP Basic credentials

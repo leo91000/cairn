@@ -292,21 +292,31 @@ pub(super) fn redirect_matches(registered: &str, requested: &str) -> bool {
             .is_some_and(|registered| Some(registered) == loopback_redirect(requested))
 }
 
-fn loopback_redirect(uri: &str) -> Option<(&str, &str)> {
-    let rest = uri.strip_prefix("http://")?;
+fn loopback_redirect(uri: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = uri.split_once("://")?;
+    let url = Url::parse(uri).ok()?;
+    let is_loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if url.scheme() != "http" || !is_loopback {
+        return None;
+    }
     let path = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, callback) = rest.split_at(path);
     // The dynamic-port exception keeps the original host, path and query bytes.
-    let host = ["127.0.0.1", "[::1]"].into_iter().find(|host| {
-        authority.strip_prefix(*host).is_some_and(|port| {
-            port.is_empty()
-                || port.strip_prefix(':').is_some_and(|digits| {
-                    digits.bytes().all(|byte| byte.is_ascii_digit())
-                        && digits.parse::<u16>().is_ok()
-                })
-        })
-    })?;
-    Some((host, callback))
+    let host_end = if authority.starts_with('[') {
+        authority.find(']')? + 1
+    } else {
+        authority.find(':').unwrap_or(authority.len())
+    };
+    let (host, port) = authority.split_at(host_end);
+    let valid_port = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            digits.bytes().all(|byte| byte.is_ascii_digit()) && digits.parse::<u16>().is_ok()
+        });
+    valid_port.then_some((scheme, host, callback))
 }
 
 fn identifier_url(id: &str, origin: &str) -> Result<Url, FetchError> {

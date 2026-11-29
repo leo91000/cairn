@@ -1554,20 +1554,30 @@ async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_orig
     }), None).await.unwrap();
     let id = connection["id"].as_str().unwrap();
     let session = "owner-session";
+    for local in [
+        "https://cairn.localhost",
+        "https://192.168.0.23",
+        "https://[::1]",
+    ] {
+        identity["origin"] = local.into();
+        tokio::fs::write(&path, identity.to_string()).await.unwrap();
+        let consent = s.mcps.connect(&s, id, session).await.unwrap();
+        assert!(
+            consent["url"]
+                .as_str()
+                .unwrap()
+                .contains("client_id=fixture-client"),
+            "{local}"
+        );
+    }
     let dcr = s.mcps.connect(&s, id, session).await.unwrap();
-    assert!(
-        dcr["url"]
-            .as_str()
-            .unwrap()
-            .contains("client_id=fixture-client")
-    );
     let callback = consent_callback(&http, &dcr).await;
     assert_eq!(
         s.mcps.callback(&s, &callback, session).await.unwrap(),
         "connected"
     );
 
-    let beacon = "https://beacon.example.test";
+    let beacon = "https://beacon.example.com";
     identity["origin"] = beacon.into();
     tokio::fs::write(&path, identity.to_string()).await.unwrap();
     stdin.write_all(b"expire\n").await.unwrap();
@@ -1631,7 +1641,7 @@ async fn oauth_explains_a_refused_cimd_client_without_registering_another_client
         let path = s.config.data_dir.join("installation-relay/identity.json");
         let mut identity: Value =
             serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
-        identity["origin"] = "https://beacon.example.test".into();
+        identity["origin"] = "https://beacon.example.com".into();
         tokio::fs::write(&path, identity.to_string()).await.unwrap();
 
         let connection = s.mcp_fixture(json!({
