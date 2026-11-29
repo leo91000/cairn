@@ -38,12 +38,13 @@ printf 'nameserver 1.1.1.1\noptions single-request-reopen\n' > /etc/resolv.conf
 # pivot_root. Use its maintenance helpers with the retained bridge and data.
 control=/oldroot/mnt
 docker_pid=
-if [ -x /usr/bin/dockerd ] && [ -f "$control/docker-service.py" ]; then
-  mkdir -m 0700 /run/cairn-docker
+if [ -x /usr/bin/docker ] && [ -f "$control/docker-service.py" ]; then
+  mkdir -m 0755 /run/cairn-guest-docker
+  mkdir -m 0700 /run/cairn-guest-docker/privileged
   /usr/bin/python3 -I -S "$control/docker-service.py" &
   docker_pid=$!
   attempts=0
-  while [ ! -S /run/cairn-docker/start.sock ]; do
+  while [ ! -S /run/cairn-guest-docker/privileged/start.sock ]; do
     kill -0 "$docker_pid" 2>/dev/null || exit 1
     attempts=$((attempts + 1))
     [ "$attempts" -le 50 ] || exit 1

@@ -10,6 +10,7 @@ import {
 import { tmpdir, uptime } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+import { createInterface } from 'node:readline'
 
 const provider = `
   const { spawn } = require('node:child_process')
@@ -39,9 +40,46 @@ const dockerProvider = `
   }
 `
 
+async function assertActivity(containers) {
+  const executable = process.argv[3] ?? '/usr/local/bin/cairn'
+  const environment = spawn(executable, ['environment-entry'], {
+    env: { ...process.env, CAIRN_ENVIRONMENT_FD: '3' },
+    stdio: ['ignore', 'ignore', 'inherit', 'pipe'],
+  })
+  const control = environment.stdio[3]
+  const records = createInterface({ input: control })
+  const messages = records[Symbol.asyncIterator]()
+  const read = async () => JSON.parse((await messages.next()).value)
+  const send = value => control.write(`${JSON.stringify(value)}\n`)
+  const exited = once(environment, 'close')
+  try {
+    assert.equal((await read()).event, 'ready')
+    send({ operation: 'activity', requestId: 'docker-activity' })
+    assert.deepEqual(await read(), {
+      event: 'activity',
+      requestId: 'docker-activity',
+      jobs: false,
+      containers,
+    })
+    send({ operation: 'close', requestId: 'close-activity' })
+    assert.equal((await read()).event, 'accepted')
+    assert.equal((await exited)[0], 0)
+  }
+  finally {
+    records.close()
+    control.destroy()
+    environment.kill()
+  }
+}
+
 async function main() {
   const mode = process.argv[2]
   const dockerTurn = mode === 'docker' || mode === 'docker-fallback'
+  if (dockerTurn) {
+    await assertActivity(false)
+    assert.equal(existsSync('/var/run/docker.sock'), false, 'Activity polling must not start Docker')
+  }
+
   const root = mkdtempSync(path.join(tmpdir(), 'cairn-child-'))
   const pidFile = path.join(root, 'child')
   const helper = spawn('/usr/local/bin/cairn', ['background-job-helper'], {
@@ -76,7 +114,10 @@ async function main() {
       const sudo = (...args) => execFileSync('/usr/bin/sudo', ['-n', ...args], { encoding: 'utf8', timeout: 15000 })
       const docker = (...args) => sudo('/usr/bin/docker', ...args)
       assert.equal(docker('inspect', '-f', '{{.State.Running}}', 'turn-supervision-probe').trim(), 'true')
-      docker('rm', '-f', 'turn-supervision-probe')
+      await assertActivity(true)
+      docker('kill', 'turn-supervision-probe')
+      await assertActivity(false)
+      docker('rm', 'turn-supervision-probe')
       if (mode === 'docker') {
         const wrapper = '/usr/local/bin/docker'
         const moved = `${wrapper}.probe`

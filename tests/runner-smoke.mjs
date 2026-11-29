@@ -3,6 +3,8 @@ import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
+  chmod,
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -95,6 +97,15 @@ async function main() {
     await writeFile(path.join(source, 'chat-input/messages.json'), '[]')
     await writeFile(path.join(source, 'workspace/nested-kvm.c'), await readFile(new URL('./fixtures/nested-kvm.c', import.meta.url)))
     await writeFile(path.join(source, 'workspace/guest-child-supervision.mjs'), await readFile(new URL('./fixtures/guest-child-supervision.mjs', import.meta.url)))
+    const activityBinary = process.env.CAIRN_SMOKE_VM_ACTIVITY_BINARY
+    const guestActivityBinary = activityBinary ? `${runRoot}/workspace/activity-cairn` : '/usr/local/bin/cairn'
+    if (activityBinary) {
+      // A retained-root qualification can supply the current entrypoint.
+      const target = path.join(source, 'workspace/activity-cairn')
+      await copyFile(activityBinary, target)
+      await chmod(target, 0o755)
+    }
+
     const networkProbe = await readFile(new URL('./fixtures/vm-network.mjs', import.meta.url))
     await writeFile(path.join(source, 'workspace/network-probe.mjs'), networkProbe)
     docker('network', 'create', '--internal', '--subnet', '93.184.216.0/29', networkName)
@@ -157,7 +168,7 @@ if(mode==='first') {
   while(!inboxContains('/run/cairn-chat/messages.json','reopened')){assert.ok(Date.now()<deadline,'reopen response');await new Promise(r=>setTimeout(r,100));}
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'guest edit','reopen must preserve edits');
   // First use from a managed provider must produce a turn receipt while the VM owns the daemon.
-  execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker'],{timeout:155000});
+  execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker',${JSON.stringify(guestActivityBinary)}],{timeout:155000});
   console.log('docker.turn.preserved');
   console.log(execFileSync('docker',['run','--rm','busybox:1.37','echo','nested-docker-ok'],{encoding:'utf8',timeout:120000}));
   fs.writeFileSync(root+'/workspace/compose.yaml',JSON.stringify({services:{probe:{image:'busybox:1.37',command:['echo','compose-ok']}}}));
@@ -174,7 +185,7 @@ if(mode==='first') {
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'guest edit','on-demand project survives restart');
   if(mode==='resume'){
     execFileSync('sudo',['-n','mv','/usr/bin/install.cairn-smoke','/usr/bin/install']);
-    execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker-fallback'],{timeout:155000});
+    execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker-fallback',${JSON.stringify(guestActivityBinary)}],{timeout:155000});
     console.log('docker.fallback.turn.preserved');
   }
   console.log(execFileSync('docker',['run','--rm','--pull=never','busybox:1.37','echo','cached-docker-ok'],{encoding:'utf8',timeout:30000}));
@@ -288,6 +299,7 @@ console.log('probe.done');
       const plan = {
         id,
         runId,
+        backend: 'firecracker',
         storage: { ...storage, owner: runId },
         resources: { cpu: 2, memoryMiB: 4096, diskMiB: mode === 'first' ? 1024 : 33792 },
         expires: Date.now() + 300000,

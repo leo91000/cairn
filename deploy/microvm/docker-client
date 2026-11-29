@@ -7,7 +7,7 @@ if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
   until sudo -n /usr/bin/docker info >/dev/null 2>&1; do
     count=$((count + 1))
     if [ "$count" -ge 200 ]; then
-      sudo -n /bin/cat /run/cairn-docker/dockerd.log >&2
+      sudo -n /bin/cat /run/cairn-guest-docker/privileged/dockerd.log >&2
       exit 1
     fi
     sleep 0.1
