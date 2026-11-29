@@ -7,28 +7,31 @@ import os
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 
 RUNTIME = "/run/cairn-guest-docker"
-ACTIVATION = RUNTIME + "/privileged/start.sock"
+ACTIVATION = RUNTIME + "/start.sock"
 ACTIVITY = RUNTIME + "/activity.sock"
 LOG = RUNTIME + "/privileged/dockerd.log"
 DOCKER_SOCKET = "/var/run/docker.sock"
 AGENT_ID = 1000
-MAX_ACTIVATION_BYTES = 256 * 1024
+MAX_ACTIVATION_BYTES = 128 * 1024
+CREDENTIALS = struct.Struct("3i")
+SERVICE = "/oldroot/mnt/docker-service.py"
 
 
 def start():
-    # This client already ran through guest sudo. Carry its approved environment
-    # to the launch under the original workload UID so daemon-specific sudo
-    # defaults are still applied.
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("SUDO_")}
-    request = (json.dumps({"cwd": os.getcwd(), "environment": environment}) + "\n").encode()
+    mask = os.umask(0)
+    os.umask(mask)
+    request = json.dumps({"cwd": os.getcwd(), "environment": dict(os.environ), "umask": mask}).encode()
     if len(request) > MAX_ACTIVATION_BYTES:
         raise SystemExit("Guest Docker activation request is too large")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
         client.settimeout(5)
+        # Linux assigns a private abstract reply address.
+        client.bind("")
         client.connect(ACTIVATION)
         client.sendall(request)
         if client.recv(1) != b"1":
@@ -64,32 +67,69 @@ def activity():
     return b"?"
 
 
-def activation_request(client):
-    client.settimeout(2)
-    with client.makefile("rb") as reader:
-        packet = reader.readline(MAX_ACTIVATION_BYTES + 1)
-    if not packet.endswith(b"\n") or len(packet) > MAX_ACTIVATION_BYTES:
-        raise ValueError("Invalid guest Docker activation request")
-    request = json.loads(packet)
-    cwd, environment = request["cwd"], request["environment"]
-    if not isinstance(cwd, str) or not isinstance(environment, dict):
-        raise ValueError("Invalid guest Docker activation settings")
-    return cwd, environment
+def daemon_entry():
+    # This process has already dropped to the caller's UID. Resolve the working
+    # directory there and let the original sudo command authorize startup.
+    request = json.loads(sys.stdin.buffer.read(MAX_ACTIVATION_BYTES))
+    os.chdir(request["cwd"])
+    os.umask(request["umask"])
+    with open(os.devnull, "rb") as empty:
+        os.dup2(empty.fileno(), sys.stdin.fileno())
+    os.execve(
+        "/usr/bin/sudo",
+        ["/usr/bin/sudo", "-n", "dockerd", "--host=unix://" + DOCKER_SOCKET],
+        request["environment"],
+    )
 
 
-def launch(cwd, environment):
-    with open(LOG, "w", encoding="utf-8") as log:
+def launch(packet, uid):
+    # Keep workload environment data in memory. The privileged process never
+    # evaluates it or uses it as its own environment.
+    with (
+        os.fdopen(os.memfd_create("cairn-docker-activation", os.MFD_CLOEXEC), "w+b") as request,
+        open(LOG, "w", encoding="utf-8") as log,
+    ):
+        request.write(packet)
+        request.seek(0)
         return subprocess.Popen(
-            ["/usr/bin/sudo", "-n", "dockerd", "--host=unix://" + DOCKER_SOCKET],
-            stdin=subprocess.DEVNULL,
+            ["/usr/bin/python3", "-I", "-S", SERVICE, "daemon"],
+            stdin=request,
             stdout=log,
             stderr=subprocess.STDOUT,
-            user=AGENT_ID,
-            group=AGENT_ID,
+            user=uid,
+            group=uid,
             extra_groups=(),
-            cwd=cwd,
-            env=environment,
+            env={},
         )
+
+
+def activate(listener, daemon):
+    packet, ancillary, flags, address = listener.recvmsg(
+        MAX_ACTIVATION_BYTES, socket.CMSG_SPACE(CREDENTIALS.size)
+    )
+    if not address or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+        return daemon
+    uid = next(
+        (
+            CREDENTIALS.unpack(data)[1]
+            for level, kind, data in ancillary
+            if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS
+        ),
+        None,
+    )
+    result = b"?"
+    if uid in (0, AGENT_ID):
+        try:
+            if daemon is None or daemon.poll() is not None:
+                daemon = launch(packet, uid)
+            result = b"1"
+        except OSError:
+            print("Could not launch guest Docker", file=sys.stderr)
+    try:
+        listener.sendto(result, socket.MSG_DONTWAIT, address)
+    except OSError:
+        pass
+    return daemon
 
 
 def serve():
@@ -104,34 +144,28 @@ def serve():
     signal.signal(signal.SIGINT, stop)
     try:
         with (
-            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as activation,
+            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as activation,
             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as observation,
         ):
-            # Observation exposes only one byte, with no Docker authority or
-            # client parameters. Starting the daemon requires the private path.
+            # Observation exposes one byte and accepts no client input.
             observation.bind(ACTIVITY)
             os.chmod(ACTIVITY, 0o666)
             observation.listen()
+            activation.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             activation.bind(ACTIVATION)
-            activation.listen()
+            os.chown(ACTIVATION, 0, AGENT_ID)
+            os.chmod(ACTIVATION, 0o660)
+            with open(RUNTIME + "/ready", "x", encoding="utf-8"):
+                pass
             while not stopping:
-                readable, _, _ = select.select([activation, observation], [], [], 1)
-                for listener in readable:
-                    client, _ = listener.accept()
+                readable, _, _ = select.select([observation, activation], [], [], 1)
+                if activation in readable:
+                    daemon = activate(activation, daemon)
+                if observation in readable:
+                    client, _ = observation.accept()
                     with client:
-                        if listener is activation:
-                            try:
-                                cwd, environment = activation_request(client)
-                                if daemon is None or daemon.poll() is not None:
-                                    daemon = launch(cwd, environment)
-                                result = b"1"
-                            except (KeyError, OSError, TypeError, ValueError):
-                                print("Could not launch guest Docker", file=sys.stderr)
-                                result = b"?"
-                        else:
-                            result = activity()
                         try:
-                            client.sendall(result)
+                            client.sendall(activity())
                         except OSError:
                             pass
     finally:
@@ -144,11 +178,11 @@ def serve():
 
 
 if __name__ == "__main__":
-    if os.geteuid() != 0:
-        raise SystemExit("Guest Docker service requires root")
     if sys.argv[1:] == ["start"]:
         start()
-    elif not sys.argv[1:]:
+    elif sys.argv[1:] == ["daemon"]:
+        daemon_entry()
+    elif not sys.argv[1:] and os.geteuid() == 0:
         serve()
     else:
         raise SystemExit("Unknown guest Docker service command")

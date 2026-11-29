@@ -44,7 +44,7 @@ if [ -x /usr/bin/docker ] && [ -f "$control/docker-service.py" ]; then
   /usr/bin/python3 -I -S "$control/docker-service.py" &
   docker_pid=$!
   attempts=0
-  while [ ! -S /run/cairn-guest-docker/privileged/start.sock ]; do
+  while [ ! -f /run/cairn-guest-docker/ready ]; do
     kill -0 "$docker_pid" 2>/dev/null || exit 1
     attempts=$((attempts + 1))
     [ "$attempts" -le 50 ] || exit 1
@@ -56,6 +56,7 @@ if [ -x /usr/bin/docker ] && [ -f "$control/docker-service.py" ]; then
     temporary=
     if temporary=$(mktemp /usr/local/bin/.cairn-docker.XXXXXX) &&
        install -m 0755 "$control/docker-dispatch" "$temporary" &&
+       cp --attributes-only --preserve=mode,ownership "$docker" "$temporary" &&
        mv -f "$temporary" "$docker"; then
       :
     else
@@ -63,7 +64,11 @@ if [ -x /usr/bin/docker ] && [ -f "$control/docker-service.py" ]; then
       # A full or read-only overlay can still run the guest. Use the current
       # dispatcher for this boot without falling back to a turn-owned daemon.
       echo "Using the guest Docker dispatcher for this boot only" >&2
-      mount --bind "$control/docker-dispatch" "$docker"
+      fallback=/run/cairn-guest-docker/privileged/docker-dispatch
+      cp "$control/docker-dispatch" "$fallback"
+      cp --attributes-only --preserve=mode,ownership "$docker" "$fallback"
+      mount --bind "$fallback" "$docker"
+      mount -o remount,bind,ro "$docker"
     fi
   fi
 fi

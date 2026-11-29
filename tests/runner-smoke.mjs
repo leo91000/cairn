@@ -178,11 +178,16 @@ if(mode==='first') {
   fs.writeFileSync('/home/node/.codex/archive-session-probe.json','preserved session state');
   // Restore the stock wrapper and force the next boot's atomic installation to fail.
   execFileSync('sudo',['-n','cp','/oldroot/usr/local/bin/docker','/usr/local/bin/docker']);
+  execFileSync('sudo',['-n','chgrp','1000','/usr/local/bin/docker']);
+  execFileSync('sudo',['-n','chmod','0750','/usr/local/bin/docker']);
   execFileSync('sudo',['-n','mv','/usr/bin/install','/usr/bin/install.cairn-smoke']);
 } else {
   assert.equal(fs.readFileSync(root+'/workspace/preserved','utf8'),'uncommitted work');
   assert.equal(fs.readFileSync('/home/node/.codex/archive-session-probe.json','utf8'),'preserved session state');
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'guest edit','on-demand project survives restart');
+  const wrapper=fs.statSync('/usr/local/bin/docker');
+  assert.equal(wrapper.gid,1000,'Docker launchers keep the retained group');
+  assert.equal(wrapper.mode&0o777,0o750,'Docker launchers keep the retained mode');
   if(mode==='resume'){
     execFileSync('sudo',['-n','mv','/usr/bin/install.cairn-smoke','/usr/bin/install']);
     execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker-fallback',${JSON.stringify(guestActivityBinary)}],{timeout:155000});

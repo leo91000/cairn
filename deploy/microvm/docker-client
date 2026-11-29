@@ -2,7 +2,7 @@
 # The guest owns dockerd even when the first client runs inside a managed turn.
 set -eu
 if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
-  sudo -n /usr/bin/python3 -I -S /oldroot/mnt/docker-service.py start
+  /usr/bin/python3 -I -S /oldroot/mnt/docker-service.py start
   count=0
   until sudo -n /usr/bin/docker info >/dev/null 2>&1; do
     count=$((count + 1))

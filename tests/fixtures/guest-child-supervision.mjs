@@ -40,6 +40,26 @@ const dockerProvider = `
   }
 `
 
+const sudo = (...args) => execFileSync('/usr/bin/sudo', ['-n', ...args], { encoding: 'utf8', timeout: 15000 })
+
+function restrictDockerSudo() {
+  sudo(process.execPath, '-e', `
+    const fs = require('node:fs')
+    const directory = '/opt/cairn-docker-probe'
+    fs.mkdirSync(directory)
+    fs.writeFileSync(directory + '/dockerd',
+      '#!/bin/sh\\n[ "$CAIRN_DOCKER_FIXTURE" = retained ] || exit 42\\nexec /usr/bin/dockerd "$@"\\n',
+      { mode: 0o755 })
+    const sudoers = '/etc/sudoers.d/cairn'
+    fs.renameSync(sudoers, sudoers + '.probe-backup')
+    fs.writeFileSync(sudoers, [
+      'Defaults:node secure_path="/opt/cairn-docker-probe:/usr/sbin:/usr/bin:/sbin:/bin"',
+      'Defaults!/opt/cairn-docker-probe/dockerd env_keep += "CAIRN_DOCKER_FIXTURE"',
+      'node ALL=(root) NOPASSWD: /usr/bin/docker, /opt/cairn-docker-probe/dockerd, /usr/bin/mv /etc/sudoers.d/cairn.probe-backup /etc/sudoers.d/cairn',
+    ].join('\\n') + '\\n', { mode: 0o440 })
+  `)
+}
+
 async function assertActivity(containers) {
   const executable = process.argv[3] ?? '/usr/local/bin/cairn'
   const environment = spawn(executable, ['environment-entry'], {
@@ -86,7 +106,13 @@ async function main() {
     stdio: ['ignore', 'ignore', 'inherit', 'pipe'],
   })
   const control = helper.stdio[3]
+  let restricted = false
   try {
+    if (mode === 'docker') {
+      restrictDockerSudo()
+      restricted = true
+    }
+
     let output = ''
     control.setEncoding('utf8')
     control.on('data', (chunk) => {
@@ -101,7 +127,9 @@ async function main() {
       program: dockerTurn
         ? [process.execPath, '-e', dockerProvider]
         : [process.execPath, '-e', provider, pidFile],
-      environment: dockerTurn ? { PATH: '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin' } : {},
+      environment: dockerTurn
+        ? { PATH: '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', CAIRN_DOCKER_FIXTURE: 'retained' }
+        : {},
       deadlineBootMs: Math.floor(uptime() * 1000) + (dockerTurn ? 140000 : 20000),
     })}\n`)
 
@@ -111,7 +139,6 @@ async function main() {
     assert.equal(receipt.exitCode, 0)
     assert.equal(receipt.timedOut, false)
     if (dockerTurn) {
-      const sudo = (...args) => execFileSync('/usr/bin/sudo', ['-n', ...args], { encoding: 'utf8', timeout: 15000 })
       const docker = (...args) => sudo('/usr/bin/docker', ...args)
       assert.equal(docker('inspect', '-f', '{{.State.Running}}', 'turn-supervision-probe').trim(), 'true')
       await assertActivity(true)
@@ -121,6 +148,8 @@ async function main() {
       await assertActivity(false)
       docker('rm', 'turn-supervision-probe')
       if (mode === 'docker') {
+        sudo('/usr/bin/mv', '/etc/sudoers.d/cairn.probe-backup', '/etc/sudoers.d/cairn')
+        restricted = false
         const wrapper = '/usr/local/bin/docker'
         const moved = `${wrapper}.probe`
         sudo('mv', wrapper, moved)
@@ -138,6 +167,8 @@ async function main() {
     control.destroy()
     helper.kill()
     rmSync(root, { recursive: true, force: true })
+    if (restricted)
+      sudo('/usr/bin/mv', '/etc/sudoers.d/cairn.probe-backup', '/etc/sudoers.d/cairn')
   }
 }
 
