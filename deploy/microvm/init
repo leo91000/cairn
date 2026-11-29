@@ -39,10 +39,28 @@ export CAIRN_TOOLKIT_DIR=/opt/cairn-toolkit PNPM_HOME=/pnpm
 export AGY_CLI_DISABLE_AUTO_UPDATE=true
 export PATH=/usr/local/bin:/home/node/.local/share/mise/shims:/usr/local/share/mise/shims:/pnpm/bin:/pnpm:/usr/bin:/bin:/usr/sbin:/sbin
 # /mnt is a separate read-only node control disk, preserved below oldroot by
-# pivot_root. Keep the retained image's bridge and tools; only trim is current.
+# pivot_root. Use its maintenance helpers with the retained bridge and data.
+control=/oldroot/mnt
+docker_pid=
+# Replace only the image's stock wrapper for this boot. Respect a wrapper that
+# was removed, replaced, or redirected in the writable overlay.
+if [ -x /usr/bin/dockerd ] && [ -f "$control/docker-service.py" ] && [ -x /usr/local/bin/docker ] &&
+   [ ! -L /usr/local/bin/docker ] && cmp -s /oldroot/usr/local/bin/docker /usr/local/bin/docker; then
+  mkdir -m 0700 /run/cairn-docker
+  /usr/bin/python3 -I -S "$control/docker-service.py" &
+  docker_pid=$!
+  attempts=0
+  while [ ! -S /run/cairn-docker/start.sock ]; do
+    kill -0 "$docker_pid" 2>/dev/null || exit 1
+    attempts=$((attempts + 1))
+    [ "$attempts" -le 50 ] || exit 1
+    sleep 0.1
+  done
+  mount --bind "$control/docker" /usr/local/bin/docker
+fi
 trim_pid=
-if [ -f /oldroot/mnt/trim.py ]; then
-  /usr/bin/python3 -I -S /oldroot/mnt/trim.py &
+if [ -f "$control/trim.py" ]; then
+  /usr/bin/python3 -I -S "$control/trim.py" &
   trim_pid=$!
   attempts=0
   while [ ! -f /run/cairn-trim.ready ]; do
@@ -53,6 +71,10 @@ if [ -f /oldroot/mnt/trim.py ]; then
   done
 fi
 /usr/local/bin/cairn guest
+if [ -n "$docker_pid" ]; then
+  kill "$docker_pid" 2>/dev/null || true
+  wait "$docker_pid" 2>/dev/null || true
+fi
 if [ -n "$trim_pid" ]; then
   kill "$trim_pid" 2>/dev/null || true
   wait "$trim_pid" 2>/dev/null || true

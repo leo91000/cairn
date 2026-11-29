@@ -156,6 +156,9 @@ if(mode==='first') {
   console.log('project.edited');
   while(!inboxContains('/run/cairn-chat/messages.json','reopened')){assert.ok(Date.now()<deadline,'reopen response');await new Promise(r=>setTimeout(r,100));}
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'guest edit','reopen must preserve edits');
+  // First use from a managed provider must produce a turn receipt while the VM owns the daemon.
+  execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker'],{timeout:155000});
+  console.log('docker.turn.preserved');
   console.log(execFileSync('docker',['run','--rm','busybox:1.37','echo','nested-docker-ok'],{encoding:'utf8',timeout:120000}));
   fs.writeFileSync(root+'/workspace/compose.yaml',JSON.stringify({services:{probe:{image:'busybox:1.37',command:['echo','compose-ok']}}}));
   assert.match(execFileSync('docker',['compose','-f',root+'/workspace/compose.yaml','run','--rm','probe'],{encoding:'utf8',timeout:30000}),/compose-ok/);

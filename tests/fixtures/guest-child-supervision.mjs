@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import {
   existsSync,
@@ -24,7 +24,23 @@ const provider = `
   })
 `
 
+const dockerProvider = `
+  const { execFileSync } = require('node:child_process')
+  const docker = (...args) => execFileSync('/usr/local/bin/docker', args, {
+    encoding: 'utf8', timeout: 120000,
+  })
+  docker('run', '-d', '--name', 'turn-supervision-probe', '--stop-timeout', '15',
+    'busybox:1.37', 'sh', '-c', 'trap "" TERM; echo ready; while :; do sleep 1; done')
+  const wait = new Int32Array(new SharedArrayBuffer(4))
+  const deadline = Date.now() + 10000
+  while (!docker('logs', 'turn-supervision-probe').includes('ready')) {
+    if (Date.now() >= deadline) throw new Error('Docker test container did not start')
+    Atomics.wait(wait, 0, 0, 100)
+  }
+`
+
 async function main() {
+  const dockerTurn = process.argv[2] === 'docker'
   const root = mkdtempSync(path.join(tmpdir(), 'cairn-child-'))
   const pidFile = path.join(root, 'child')
   const helper = spawn('/usr/local/bin/cairn', ['background-job-helper'], {
@@ -38,13 +54,16 @@ async function main() {
       output += chunk
     })
     const closed = Promise.race([
-      once(helper, 'close', { signal: AbortSignal.timeout(10000) }),
+      once(helper, 'close', { signal: AbortSignal.timeout(dockerTurn ? 150000 : 10000) }),
       new Promise((_, reject) => control.once('error', reject)),
     ])
     control.write(`${JSON.stringify({
       command: '',
-      program: [process.execPath, '-e', provider, pidFile],
-      deadlineBootMs: Math.floor(uptime() * 1000) + 20000,
+      program: dockerTurn
+        ? [process.execPath, '-e', dockerProvider]
+        : [process.execPath, '-e', provider, pidFile],
+      environment: dockerTurn ? { PATH: '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin' } : {},
+      deadlineBootMs: Math.floor(uptime() * 1000) + (dockerTurn ? 140000 : 20000),
     })}\n`)
 
     const [code] = await closed
@@ -52,6 +71,13 @@ async function main() {
     const receipt = JSON.parse(output)
     assert.equal(receipt.exitCode, 0)
     assert.equal(receipt.timedOut, false)
+    if (dockerTurn) {
+      const docker = (...args) => execFileSync('/usr/bin/sudo', ['-n', '/usr/bin/docker', ...args], { encoding: 'utf8', timeout: 15000 })
+      assert.equal(docker('inspect', '-f', '{{.State.Running}}', 'turn-supervision-probe').trim(), 'true')
+      docker('rm', '-f', 'turn-supervision-probe')
+      return
+    }
+
     const pid = readFileSync(pidFile, 'utf8')
     assert.match(pid, /^\d+$/)
     assert.equal(existsSync(`/proc/${pid}`), false, 'The helper must reap the adopted descendant before returning the turn receipt')
