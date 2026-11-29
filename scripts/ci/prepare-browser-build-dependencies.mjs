@@ -59,8 +59,8 @@ export function prepareBrowserBuildDependencies({
   const normalized = canonicalBrowserUbuntuSources(read(sourceFile, 'utf8'))
   write(sourceFile, normalized)
 
-  // Green acquisition took 17 seconds; include configuration while retaining the
-  // job's existing 25-minute budget. GNU timeout owns the apt/dpkg process group.
+  // The cap covers package acquisition and configuration.
+  // GNU timeout owns the apt/dpkg process group.
   const result = run('timeout', ['--signal=TERM', '--kill-after=5s', `${timeoutSeconds}s`, 'bash', '-euc', dependencyCommand], { stdio: 'inherit' })
   if (result.error || result.status !== 0)
     throw new Error(result.status === 124 || result.status === 137 ? 'CI_BROWSER_PACKAGES_TIMEOUT' : 'CI_BROWSER_PACKAGES_FAILED')

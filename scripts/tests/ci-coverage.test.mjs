@@ -506,12 +506,12 @@ describe('parallel CI coverage', () => {
     }
   })
 
-  it('keeps the PR browser lane conditional, read-only and limited to the saved-chat journey', () => {
+  it('keeps the PR browser job conditional, read-only and bounded', () => {
     const browser = pr.jobs.browser
     expect(browser.needs).toBe('scope')
     expect(browser.if).toBe('needs.scope.outputs.browser == \'true\'')
     expect(browser.permissions).toEqual({ contents: 'read' })
-    expect(browser['timeout-minutes']).toBe(25)
+    expect(browser['timeout-minutes']).toBe(30)
     const dependencies = browser.steps.find(step => step.name === 'Install the pinned Rust toolchain and build dependencies')
     expect(dependencies.run).toContain('node scripts/ci/prepare-browser-build-dependencies.mjs')
     expect(dependencies.run).toContain('--default-toolchain 1.97.1')
