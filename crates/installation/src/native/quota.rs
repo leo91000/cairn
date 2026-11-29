@@ -5,12 +5,14 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::File,
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::Path,
+    sync::{Mutex, OnceLock},
 };
 
 pub(super) mod migration;
@@ -193,15 +195,58 @@ fn inode_capacity(pool: &File, status: &libc::statfs) -> Result<u64> {
     Ok(xfs_inode_capacity(&geometry).max(status.f_files))
 }
 
-pub(super) fn project_quota_geometry(pool: &Path) -> Result<WorkQuotaGeometry> {
-    let pool = open(pool)?;
+/// Mount block sizes can understate an allocation cluster. Measure one
+/// anonymous extent on the actual filesystem and cache it for that mount.
+pub(super) fn observed_allocation_unit(path: &Path) -> Option<u64> {
+    type MountUnits = Mutex<HashMap<(u64, Vec<u8>), u64>>;
+    static UNITS: OnceLock<MountUnits> = OnceLock::new();
+
+    let directory = open(path).ok()?;
+    let mut status = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    if unsafe {
+        libc::statx(
+            directory.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_MNT_ID,
+            status.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return None;
+    }
+    let status = unsafe { status.assume_init() };
+    if status.stx_mask & libc::STATX_MNT_ID == 0 {
+        return None;
+    }
+    let mount = (status.stx_mnt_id, pool_identity(&directory).ok()?);
+    let mut units = UNITS.get_or_init(MountUnits::default).lock().ok()?;
+    if let Some(&unit) = units.get(&mount) {
+        return Some(unit);
+    }
+    let probe = tempfile::tempfile_in(path).ok()?;
+    if probe.metadata().ok()?.dev() != directory.metadata().ok()?.dev()
+        || unsafe { libc::fallocate(probe.as_raw_fd(), 0, 0, 1) } != 0
+    {
+        return None;
+    }
+    let unit = probe.metadata().ok()?.blocks().saturating_mul(512);
+    if unit == 0 {
+        return None;
+    }
+    units.insert(mount, unit);
+    Some(unit)
+}
+
+pub(super) fn project_quota_geometry(path: &Path) -> Result<WorkQuotaGeometry> {
+    let pool = open(path)?;
     let status = filesystem(&pool)?;
     let total_bytes = status.f_blocks.saturating_mul(status.f_bsize as u64).max(1);
     let inodes = inode_capacity(&pool, &status)?;
     Ok(WorkQuotaGeometry {
         total_bytes,
         workload_inodes: inodes.saturating_sub((inodes / 100).max(64)),
-        allocation_unit: status.f_bsize as u64,
+        allocation_unit: observed_allocation_unit(path).unwrap_or(0),
     })
 }
 
@@ -1068,6 +1113,10 @@ mod tests {
         {
             use super::super::disk;
             let pool = super::super::workspace::data_root(&state);
+            let geometry = project_quota_geometry(&pool).unwrap();
+            let stats = filesystem(&open(&pool).unwrap()).unwrap();
+            assert!(geometry.allocation_unit >= stats.f_bsize as u64);
+            println!("Native allocation unit: {} bytes", geometry.allocation_unit);
             let separate = tempfile::tempdir_in(&state).unwrap();
             let control = tempfile::tempdir_in(&pool).unwrap();
             let runs = control.path().join("runs");

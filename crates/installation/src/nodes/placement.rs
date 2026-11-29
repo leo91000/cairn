@@ -229,11 +229,19 @@ impl<'a> Request<'a> {
             };
             defaults().disk_mi_b.min(usable)
         });
-        Some(Resources {
+        let resources = Resources {
             cpu: limits.cpu.min(32),
             memory_mi_b: limits.memory_mi_b,
             disk_mi_b: disk,
-        })
+        };
+        // An allocation the native controller would reject cannot justify
+        // reserving the preferred node or retiring an existing environment.
+        if crate::native::policy::node_native(node)
+            && (resources.disk_mi_b > limits.disk_mi_b || resources.validate().is_err())
+        {
+            return None;
+        }
+        Some(resources)
     }
 }
 
@@ -1476,7 +1484,11 @@ impl Snapshot {
             let Some(staging) = staging.filter(|_| can_expire) else {
                 continue;
             };
-            if !staging.verified_quota || !inspect_source && !staging.fits_quota {
+            if !staging.verified_quota
+                || staging.storage.allocation_unit == 0
+                || staging.storage.work_quota.allocation_unit == 0
+                || !inspect_source && !staging.fits_quota
+            {
                 continue;
             }
             if !staging_fits
@@ -2204,8 +2216,10 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
         return Ok(());
     }
     let rejected = rejected_native_preparation(db, &record)?;
+    let released_at = now();
     record.released = true;
-    record.released_at = Some(now());
+    record.released_at = Some(released_at);
+    super::disk_capacity::note_reservation_release(db, &record.node_id, released_at)?;
     // Materialization was pessimistically recorded before contacting the
     // controller. A positive preflight rejection never replaces an old disk.
     if rejected.is_some() {
@@ -3146,6 +3160,7 @@ mod tests {
                 let mut reporting = snapshot.nodes[0].clone();
                 for blocked in [
                     super::super::disk_capacity::StagingCapacity { headroom_bytes: 64 * MIB, ..staging },
+                    super::super::disk_capacity::StagingCapacity { allocation_unit: 0, ..staging },
                     super::super::disk_capacity::StagingCapacity { free_inodes: 0, ..staging },
                     super::super::disk_capacity::StagingCapacity { work_pool_free_inodes: 0, ..staging },
                     super::super::disk_capacity::StagingCapacity {
@@ -3201,6 +3216,34 @@ mod tests {
                         victim: oldest.clone(),
                     })
                 );
+                // The owner's smaller budget would leave a derived 64 MiB
+                // request, below the native startup resource minimum.
+                let preferred = snapshot.nodes[0].clone();
+                let mut small_sample = measured.clone();
+                small_sample.stamp = Some(pressure_sample.stamp.clone());
+                small_sample.staging = Some(staging);
+                small_sample.used_bytes = 150 * MIB;
+                small_sample.free_bytes = 42 * MIB;
+                small_sample.retained_bytes.insert(oldest.clone(), 40 * MIB);
+                small_sample.reclaimable = pressure_sample.reclaimable.clone();
+                small_sample.reclaimable.get_mut(&oldest).unwrap().bytes = 40 * MIB;
+                snapshot.nodes[0]["limits"]["diskMiB"] = 192.into();
+                publish(&mut snapshot.nodes[0], &mut small_sample)?;
+                let mut auto_budget = run.clone();
+                auto_budget["resources"] = Value::Null;
+                let mut too_small = Request::new(&auto_budget, &snapshot.access, &snapshot.checkpoint);
+                too_small.preparation = measured_request.preparation;
+                assert!(too_small.resources_for(&snapshot.nodes[0], true).is_none());
+                let ready_elsewhere = snapshot.select(db, &too_small, true)?;
+                assert_eq!(ready_elsewhere.node["id"], fallback);
+                assert!(snapshot.pressure(db, &too_small, true, Some(&ready_elsewhere), &HashSet::new())?.is_none());
+                snapshot.nodes[0] = preferred;
+                let mut restored = measured.clone();
+                restored.stamp = Some(pressure_sample.stamp.clone());
+                restored.staging = Some(staging);
+                restored.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut reporting, &mut restored)?;
+
                 let refused_checkpoint = json!({
                     "nativePreparationRefusedAt": stamp - 1,
                     "nativePreparationRefusedNode": primary,

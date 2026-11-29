@@ -288,6 +288,10 @@ pub(super) struct PressureSample {
     #[serde(default)]
     pub exclusive_pool_usage: Option<ExclusivePoolUsage>,
     pub retained_busy_since: Option<i64>,
+    #[serde(default)]
+    last_reservation_release_at: Option<i64>,
+    #[serde(default)]
+    last_reservation_release: Option<String>,
     pub preparation_bytes: HashMap<String, u64>,
     #[serde(default)]
     staging_attempts: HashMap<String, StagingCommitment>,
@@ -565,6 +569,11 @@ impl PressureSample {
         Ok(())
     }
 
+    fn released_after(&self, captured_at: i64) -> bool {
+        self.last_reservation_release_at
+            .is_some_and(|at| at >= captured_at)
+    }
+
     fn retain_larger_staging_commitments(&mut self, latest: &Self) {
         self.pool_staging_bytes = self.pool_staging_bytes.max(latest.pool_staging_bytes);
         self.other_preparation_bytes = self
@@ -804,6 +813,20 @@ pub(super) fn wait_for_fresh_report(db: &Db<'_>, node: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Releasing a promise does not erase files written under that promise.
+pub(super) fn note_reservation_release(db: &Db<'_>, node: &str, at: i64) -> Result<()> {
+    let key = format!("{PRESSURE_SAMPLES}:{node}");
+    if let Some(mut report) = db.get(PRESSURE_SAMPLES, &key)? {
+        report["lastReservationReleaseAt"] = report["lastReservationReleaseAt"]
+            .as_i64()
+            .map_or(at, |prior| prior.max(at))
+            .into();
+        report["lastReservationRelease"] = crate::config::id().into();
+        db.put(PRESSURE_SAMPLES, &report)?;
+    }
+    Ok(())
+}
+
 pub(super) fn pressure_sample(
     db: &Db<'_>,
     node: &Value,
@@ -876,6 +899,8 @@ pub(super) fn save_observation(
                 "exclusivePoolUsage": sample.exclusive_pool_usage.take(),
                 "retainedBusySince": retained_busy_since,
                 "waitForReportUntil": wait_for_report_until,
+                "lastReservationReleaseAt": previous["lastReservationReleaseAt"],
+                "lastReservationRelease": previous["lastReservationRelease"],
                 "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
                 "stagingAttempts": std::mem::take(&mut sample.staging_attempts),
                 "controlStagingAttempts": std::mem::take(&mut sample.control_staging_attempts),
@@ -953,6 +978,7 @@ pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Value>
         return Ok(None);
     };
     if pressure.independent_storage_generation.is_none()
+        || pressure.released_after(sample.captured_at)
         || !pressure.staging_policy_is_current(db, id)?
     {
         return Ok(None);
@@ -1005,9 +1031,23 @@ pub(super) fn admission_capacity<'a>(
     {
         return Ok(None);
     }
-    if !crate::native::policy::node_native(node)
-        || usable_for_admission(db, id, current.as_ref(), details.as_ref())?
-    {
+    let native = crate::native::policy::node_native(node);
+    let saved = if native {
+        db.get(RETIREMENT_BASELINES, &retirement_baseline_key(id))?
+    } else {
+        None
+    };
+    if !native || usable_for_admission(db, id, current.as_ref(), details.as_ref())? {
+        if let (Some(saved), Some(sample), Some(pressure)) = (&saved, &current, &details)
+            && saved["before"]["capturedAt"] == sample.captured_at
+            && serde_json::from_value::<PoolStamp>(saved["before"]["stamp"].clone())
+                .is_ok_and(|stamp| stamp == pressure.stamp)
+            && (pressure.released_after(sample.captured_at)
+                || pressure.last_reservation_release.as_deref()
+                    != saved["details"]["lastReservationRelease"].as_str())
+        {
+            return Ok(None);
+        }
         return Ok(Some(AdmissionCapacity {
             node: Cow::Borrowed(node),
             pressure: details,
@@ -1016,7 +1056,7 @@ pub(super) fn admission_capacity<'a>(
     let Some((current, details)) = current.zip(details) else {
         return Ok(None);
     };
-    let Some(mut saved) = db.get(RETIREMENT_BASELINES, &retirement_baseline_key(id))? else {
+    let Some(mut saved) = saved else {
         return Ok(None);
     };
     let old_details = saved["details"].take();
@@ -1028,6 +1068,8 @@ pub(super) fn admission_capacity<'a>(
     };
     if details.stamp.after(&old.stamp).is_none()
         || current.captured_at < baseline.captured_at
+        || details.released_after(baseline.captured_at)
+        || details.last_reservation_release != old.last_reservation_release
         || details.independent_storage_generation.is_none()
         || details.independent_storage_generation != old.independent_storage_generation
         || old.reflink_pool != details.reflink_pool
@@ -1673,6 +1715,51 @@ mod tests {
                 "independentStorageGeneration":crate::config::id(),
             }))?;
             assert!(!admits(&node, 32)?);
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn releasing_an_active_grant_fences_the_pre_delete_budget() {
+        use crate::{
+            attempt_fixture::DbAttemptFixture, environment_expiration as expiration,
+            node_fixture::DbNodeFixture,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store.transaction(|db| {
+            let gib = 1024 * MIB;
+            let id = crate::config::id();
+            let peer = crate::config::id();
+            let mut node = json!({
+                "id": id, "capabilities": {"backend":"native"}, "limits": {"diskMiB":128*1024},
+            });
+            db.put_node_fixture(&node)?;
+            db.put_attempt_fixture(&json!({
+                "id":peer, "runId":crate::config::id(), "nodeId":id, "diskMaterialized":true,
+                "resources":{"cpu":1,"memoryMiB":128,"diskMiB":8192},
+            }))?;
+            let stamp = |boot_ms| PoolStamp { boot_id: "node".into(), boot_ms };
+            let report_free = |node: &mut Value, boot_ms, free| {
+                report(db, node, &json!({
+                    "protocol":1,"capturedAt":now(),"usedBytes":(128 - free) * gib,"freeBytes":free * gib,
+                    "ownedBytes":{},"requests":[],"stamp":stamp(boot_ms),"independentStorageGeneration":"",
+                }))?;
+                db.put_node_fixture(node)?;
+                Ok::<_, crate::error::Error>(())
+            };
+            report_free(&mut node, 1, 34)?;
+            expiration::begin_disk_deletion(db, "old", &id, None)?;
+            assert!(admission_capacity(db, &node)?.is_some());
+            super::super::placement::release_in(db, &peer)?;
+            assert!(admission_capacity(db, &node)?.is_none());
+            // Six GiB were written by the now-retained peer, and a partial
+            // ten GiB unlink disguises them in both aggregate counters.
+            report_free(&mut node, 2, 38)?;
+            assert!(admission_capacity(db, &node)?.is_none());
+            expiration::finish_purge_release(db, "old", &id, Some(&stamp(3)))?;
+            report_free(&mut node, 4, 38)?;
+            assert!(admission_capacity(db, &node)?.is_some());
             Ok(())
         }).await.unwrap();
     }

@@ -38,7 +38,7 @@ fn controller_staging_capacity(
         headroom_bytes,
         headroom_deficit_bytes: Some(deficit),
         operating_reserve_bytes: Some(operating_reserve_bytes),
-        allocation_unit: control_stats.f_frsize,
+        allocation_unit: super::super::quota::observed_allocation_unit(control).unwrap_or(0),
         free_inodes,
         work_pool_free_inodes,
         work_quota: super::super::quota::project_quota_geometry(pool)?,
