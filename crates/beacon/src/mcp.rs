@@ -476,28 +476,12 @@ async fn authorization(
         )
     };
     let (name, client_domain) = if let Some(client) = client {
-        let document = match client.document(&service.origin).await {
-            Err(cimd::FetchError::IdentityMismatch) => {
-                revoke_cimd_bindings(service, client_id, None).await?;
-                return Err(cimd::FetchError::IdentityMismatch.into());
-            }
-            Err(cimd::FetchError::InvalidMetadata { redirect_uris }) => {
-                if !redirect_uris
-                    .iter()
-                    .any(|uri| cimd::redirect_matches(uri, redirect))
-                {
-                    revoke_cimd_bindings(service, client_id, Some(&redirect_uris)).await?;
-                }
-                return Err(cimd::FetchError::InvalidMetadata { redirect_uris }.into());
-            }
-            result => result?,
-        };
+        let document = client.document(service).await?;
         if !document
             .redirect_uris
             .iter()
             .any(|uri| cimd::redirect_matches(uri, redirect))
         {
-            revoke_cimd_bindings(service, client_id, Some(&document.redirect_uris)).await?;
             return Err(invalid_redirect());
         }
         if !document.supports_grant("authorization_code") {
@@ -736,66 +720,12 @@ fn verifier_challenge(params: &Value) -> Option<String> {
     valid.then(|| URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())))
 }
 
-struct TokenClient {
-    document: Result<std::sync::Arc<cimd::Document>, cimd::FetchError>,
-    redirect_uri: String,
-}
-
-impl TokenClient {
-    fn redirect_uris(&self) -> Option<&[String]> {
-        match &self.document {
-            Ok(document) => Some(&document.redirect_uris),
-            Err(cimd::FetchError::InvalidMetadata { redirect_uris }) => Some(redirect_uris),
-            _ => None,
-        }
-    }
-
-    fn verify(&self, grant_type: &str) -> Result<&cimd::Document, TokenClientError> {
-        if let Some(uris) = self.redirect_uris()
-            && !uris
-                .iter()
-                .any(|uri| cimd::redirect_matches(uri, &self.redirect_uri))
-        {
-            return Err(TokenClientError::RedirectRemoved);
-        }
-        match &self.document {
-            Ok(document) if document.supports_grant(grant_type) => Ok(document),
-            Err(cimd::FetchError::IdentityMismatch) => Err(TokenClientError::IdentityMismatch),
-            Err(cimd::FetchError::Unavailable) => Err(TokenClientError::Unavailable),
-            _ => Err(TokenClientError::Invalid),
-        }
-    }
-}
-
-enum TokenClientError {
-    Invalid,
-    RedirectRemoved,
-    IdentityMismatch,
-    Unavailable,
-}
-
-impl IntoResponse for TokenClientError {
-    fn into_response(self) -> Response {
-        match self {
-            Self::Unavailable => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [("retry-after", "5")],
-                Json(json!({"error": "temporarily_unavailable"})),
-            )
-                .into_response(),
-            Self::Invalid | Self::RedirectRemoved | Self::IdentityMismatch => {
-                OAuthError("invalid_client").into_response()
-            }
-        }
-    }
-}
-
-async fn token_client(
+async fn token_document(
     service: &Service,
     params: &Value,
     challenge: Option<&str>,
     client: &cimd::Client<'_>,
-) -> Result<Option<TokenClient>, ApiError> {
+) -> Result<Option<std::sync::Arc<cimd::Document>>, ApiError> {
     let id = text(params, "client_id");
     if !resource_matches(service, params) {
         return Ok(None);
@@ -815,24 +745,16 @@ async fn token_client(
     let Some((redirect_uri,)) = redirect else {
         return Ok(None);
     };
-    let document = client.document(&service.origin).await;
-    Ok(Some(TokenClient {
-        document,
-        redirect_uri,
-    }))
-}
-
-async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, ApiError> {
-    let challenge = verifier_challenge(params);
-    let client = match service.mcp_clients.reserve(text(params, "client_id")) {
-        Ok(client) => client,
-        Err(error) => return Ok(error.authorization_response()),
-    };
-    let token_client = match client.as_ref() {
-        Some(client) => token_client(service, params, challenge.as_deref(), client).await?,
-        None => None,
-    };
-    exchange_validated_tokens(service, params, challenge.as_deref(), token_client).await
+    let document = client.document(service).await?;
+    if !document.supports_grant(text(params, "grant_type"))
+        || !document
+            .redirect_uris
+            .iter()
+            .any(|uri| cimd::redirect_matches(uri, &redirect_uri))
+    {
+        return Err(cimd::FetchError::Invalid.into());
+    }
+    Ok(Some(document))
 }
 
 /// Discard established grants and pending codes tied to an invalid identity or
@@ -863,14 +785,18 @@ async fn revoke_cimd_bindings(
                 }
             }
         }
-        query("DELETE FROM mcp_grants WHERE id = ANY($1)")
-            .bind(grants)
-            .execute(&mut *transaction)
-            .await?;
-        query("DELETE FROM mcp_codes WHERE digest = ANY($1)")
-            .bind(codes)
-            .execute(&mut *transaction)
-            .await?;
+        if !grants.is_empty() {
+            query("DELETE FROM mcp_grants WHERE id = ANY($1)")
+                .bind(grants)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if !codes.is_empty() {
+            query("DELETE FROM mcp_codes WHERE digest = ANY($1)")
+                .bind(codes)
+                .execute(&mut *transaction)
+                .await?;
+        }
     } else {
         query("DELETE FROM mcp_grants WHERE client_id = $1")
             .bind(id)
@@ -885,25 +811,21 @@ async fn revoke_cimd_bindings(
     Ok(())
 }
 
-async fn exchange_validated_tokens(
-    service: &Service,
-    params: &Value,
-    challenge: Option<&str>,
-    token_client: Option<TokenClient>,
-) -> Result<Response, ApiError> {
-    if let Some(client) = &token_client {
-        // Preflight proved possession of an unconsumed credential. If its
-        // binding is lost, revoke every affected credential before proceeding.
-        let revoked_redirects = match client.verify(text(params, "grant_type")) {
-            Err(TokenClientError::IdentityMismatch) => Some(None),
-            Err(TokenClientError::RedirectRemoved) => Some(client.redirect_uris()),
-            _ => None,
-        };
-        if let Some(redirects) = revoked_redirects {
-            revoke_cimd_bindings(service, text(params, "client_id"), redirects).await?;
-            return Ok(OAuthError("invalid_client").into_response());
+async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, ApiError> {
+    let challenge = verifier_challenge(params);
+    let client = match service.mcp_clients.reserve(text(params, "client_id")) {
+        Ok(client) => client,
+        Err(error) => return Ok(error.authorization_response()),
+    };
+    let document = if let Some(client) = &client {
+        match token_document(service, params, challenge.as_deref(), client).await {
+            Ok(document) => document,
+            Err(ApiError::McpClientMetadata(error)) => return Ok(error.authorization_response()),
+            Err(error) => return Err(error),
         }
-    }
+    } else {
+        None
+    };
     let mut transaction = service.pool.begin().await?;
     let (grant_id, scopes, issue_refresh_token) = match text(params, "grant_type") {
         "authorization_code" => {
@@ -923,7 +845,7 @@ async fn exchange_validated_tokens(
             };
             if text(params, "client_id") != code.client_id
                 || text(params, "redirect_uri") != code.redirect_uri
-                || challenge != Some(code.challenge.as_str())
+                || challenge.as_deref() != Some(code.challenge.as_str())
                 || !resource_matches(service, params)
             {
                 return Ok(OAuthError("invalid_grant").into_response());
@@ -937,13 +859,10 @@ async fn exchange_validated_tokens(
                 return Ok(OAuthError("invalid_grant").into_response());
             }
             let issue_refresh_token = if cimd::is_identifier(&code.client_id) {
-                let Some(client) = token_client else {
+                let Some(document) = document else {
                     return Ok(OAuthError("invalid_grant").into_response());
                 };
-                match client.verify("authorization_code") {
-                    Ok(document) => document.supports_grant("refresh_token"),
-                    Err(error) => return Ok(error.into_response()),
-                }
+                document.supports_grant("refresh_token")
             } else {
                 true
             };
@@ -974,13 +893,8 @@ async fn exchange_validated_tokens(
                 transaction.commit().await?;
                 return Ok(OAuthError("invalid_grant").into_response());
             }
-            if cimd::is_identifier(&client) {
-                let Some(client) = token_client else {
-                    return Ok(OAuthError("invalid_grant").into_response());
-                };
-                if let Err(error) = client.verify("refresh_token") {
-                    return Ok(error.into_response());
-                }
+            if cimd::is_identifier(&client) && document.is_none() {
+                return Ok(OAuthError("invalid_grant").into_response());
             }
             let requested = text(params, "scope");
             if !requested.is_empty() {

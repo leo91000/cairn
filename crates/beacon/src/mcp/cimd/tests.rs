@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    mcp::{self, Consent, TokenClient, TokenClientError},
+    mcp::{self, Consent},
     relay::test_common::RelayedInstallation,
 };
 use axum::{body::to_bytes, response::Response};
@@ -55,15 +55,8 @@ fn validates_exact_identity_and_public_client_metadata() {
 }
 
 #[test]
-fn refresh_revokes_lost_bindings_even_when_the_document_is_invalid() {
-    let verify = |value: Value| {
-        let client = TokenClient {
-            redirect_uri: CALLBACK.into(),
-            document: Document::parse(CLIENT_ID, &serde_json::to_vec(&value).unwrap())
-                .map(Arc::new),
-        };
-        client.verify("refresh_token").map(|_| ())
-    };
+fn document_classifies_identity_and_callback_loss_even_when_invalid() {
+    let parse = |value: Value| Document::parse(CLIENT_ID, &serde_json::to_vec(&value).unwrap());
     let mut missing_id = document(CLIENT_ID, CALLBACK);
     missing_id.as_object_mut().unwrap().remove("client_id");
     let mut empty_redirects = document(CLIENT_ID, CALLBACK);
@@ -72,16 +65,22 @@ fn refresh_revokes_lost_bindings_even_when_the_document_is_invalid() {
     malformed["client_name"] = json!(123);
     let mut refresh_only = document(CLIENT_ID, CALLBACK);
     refresh_only["grant_types"] = json!(["refresh_token"]);
-    assert!(matches!(
-        verify(missing_id),
-        Err(TokenClientError::IdentityMismatch)
-    ));
-    assert!(matches!(
-        verify(empty_redirects),
-        Err(TokenClientError::RedirectRemoved)
-    ));
-    assert!(matches!(verify(malformed), Err(TokenClientError::Invalid)));
-    assert!(verify(refresh_only).is_ok());
+    assert_eq!(parse(missing_id).err(), Some(FetchError::IdentityMismatch));
+    assert_eq!(
+        parse(empty_redirects).err(),
+        Some(FetchError::InvalidMetadata {
+            redirect_uris: vec![]
+        })
+    );
+    assert_eq!(
+        parse(malformed).err(),
+        Some(FetchError::InvalidMetadata {
+            redirect_uris: vec![CALLBACK.into()]
+        })
+    );
+    let refresh_only = parse(refresh_only).unwrap();
+    assert!(refresh_only.supports_grant("refresh_token"));
+    assert!(!refresh_only.supports_grant("authorization_code"));
 }
 
 #[test]
@@ -161,16 +160,12 @@ fn bounds_cache_freshness_and_honors_origin_cache_control() {
     assert_eq!(cache_age(&headers), Duration::ZERO);
 }
 
-async fn cache_document(service: &Service, callback: &str) {
-    let bytes = serde_json::to_vec(&document(CLIENT_ID, callback)).unwrap();
-    let document = Document::parse(CLIENT_ID, &bytes).unwrap();
-    service.mcp_clients.cache.lock().await.insert(
+async fn publish_fixture(service: &Service, value: Result<Value, FetchError>) {
+    service.mcp_clients.fixture_documents.lock().await.insert(
         CLIENT_ID.into(),
-        CachedDocument {
-            document: Arc::new(document),
-            expires: Instant::now() + Duration::from_secs(60),
-        },
+        value.map(|document| serde_json::to_vec(&document).unwrap()),
     );
+    service.mcp_clients.cache.lock().await.clear();
 }
 
 async fn response_body(response: Response) -> Value {
@@ -275,7 +270,7 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
     );
     server.abort();
 
-    cache_document(&service, CALLBACK).await;
+    publish_fixture(&service, Ok(document(CLIENT_ID, CALLBACK))).await;
     let verifier = "a".repeat(43);
     let challenge = mcp::verifier_challenge(&json!({ "code_verifier": verifier })).unwrap();
     let parameters = json!({
@@ -308,9 +303,9 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
 
     let Json(consent) = mcp::consent(
         State(service.clone()),
-        headers,
+        headers.clone(),
         Json(Consent {
-            parameters,
+            parameters: parameters.clone(),
             installation_id: installation.into(),
             approved: true,
         }),
@@ -344,13 +339,13 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         "refresh_token": token["refresh_token"],
     });
 
-    service.mcp_clients.cache.lock().await.clear();
+    publish_fixture(&service, Err(FetchError::Unavailable)).await;
     let retry = mcp::exchange_tokens(&service, &refresh)
         .await
         .map_err(|error| error.into_response().status())
         .unwrap();
     assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
-    cache_document(&service, CALLBACK).await;
+    publish_fixture(&service, Ok(document(CLIENT_ID, CALLBACK))).await;
     let refreshed = mcp::exchange_tokens(&service, &refresh)
         .await
         .map_err(|error| error.into_response().status())
@@ -381,12 +376,28 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         ) AS extra(digest, grant_id, callback)
         WHERE c.client_id = $1")
         .bind(CLIENT_ID).bind(CALLBACK).bind(new_callback).execute(&service.pool).await.unwrap();
-    cache_document(&service, new_callback).await;
-    let rejected = mcp::exchange_tokens(&service, &refresh)
-        .await
-        .map_err(|error| error.into_response().status())
-        .unwrap();
-    assert_eq!(response_body(rejected).await["error"], "invalid_client");
+    let other_token = "fixture-refresh-for-the-remaining-callback";
+    query(
+        "INSERT INTO mcp_tokens (digest, grant_id, kind, scopes, expires_at)
+        VALUES ($1, 'second-grant', 'refresh', ARRAY['read'], now() + interval '1 hour')",
+    )
+    .bind(crate::digest(other_token))
+    .execute(&service.pool)
+    .await
+    .unwrap();
+    publish_fixture(&service, Ok(document(CLIENT_ID, new_callback))).await;
+    let renewed = mcp::exchange_tokens(
+        &service,
+        &json!({
+            "grant_type": "refresh_token",
+            "client_id": CLIENT_ID,
+            "refresh_token": other_token,
+        }),
+    )
+    .await
+    .map_err(|error| error.into_response().status())
+    .unwrap();
+    assert_eq!(renewed.status(), StatusCode::OK);
     let (remaining,): (i64,) = query_as("SELECT count(*) FROM mcp_grants WHERE client_id = $1")
         .bind(CLIENT_ID)
         .fetch_one(&service.pool)
@@ -396,16 +407,28 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
     let (pending,): (Vec<String>,) = query_as("SELECT array_agg(digest ORDER BY digest) FROM mcp_codes WHERE client_id = $1 AND grant_id IS NULL")
         .bind(CLIENT_ID).fetch_one(&service.pool).await.unwrap();
     assert_eq!(pending, ["pending-kept"]);
-
-    let mismatched = TokenClient {
-        document: Err(FetchError::IdentityMismatch),
-        redirect_uri: CALLBACK.into(),
-    };
-    let rejected = mcp::exchange_validated_tokens(&service, &refresh, None, Some(mismatched))
+    let rejected = mcp::exchange_tokens(&service, &refresh)
         .await
         .map_err(|error| error.into_response().status())
         .unwrap();
-    assert_eq!(response_body(rejected).await["error"], "invalid_client");
+    assert_eq!(response_body(rejected).await["error"], "invalid_grant");
+
+    publish_fixture(
+        &service,
+        Ok(document(
+            "https://metadata.example.invalid/other.json",
+            new_callback,
+        )),
+    )
+    .await;
+    let rejected = mcp::preview(State(service.clone()), headers, Json(parameters))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        ApiError::McpClientMetadata(FetchError::IdentityMismatch)
+    ));
     let (grant_exists,): (bool,) =
         query_as("SELECT EXISTS (SELECT 1 FROM mcp_grants WHERE client_id = $1)")
             .bind(CLIENT_ID)

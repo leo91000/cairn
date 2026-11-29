@@ -28,6 +28,7 @@ const MAX_MAX_AGE: u64 = 300;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) enum FetchError {
     Invalid,
     InvalidMetadata { redirect_uris: Vec<String> },
@@ -153,6 +154,8 @@ pub(crate) struct Clients {
     cache: Mutex<HashMap<String, CachedDocument>>,
     fetch_slots: Semaphore,
     client_locks: [Mutex<()>; 64],
+    #[cfg(test)]
+    fixture_documents: Mutex<HashMap<String, Result<Vec<u8>, FetchError>>>,
 }
 
 impl Default for Clients {
@@ -161,6 +164,8 @@ impl Default for Clients {
             cache: Mutex::default(),
             fetch_slots: Semaphore::new(8),
             client_locks: std::array::from_fn(|_| Mutex::default()),
+            #[cfg(test)]
+            fixture_documents: Mutex::default(),
         }
     }
 }
@@ -174,8 +179,8 @@ pub(super) struct Client<'a> {
 }
 
 impl Client<'_> {
-    pub(super) async fn document(&self, origin: &str) -> Result<Arc<Document>, FetchError> {
-        self.clients.resolve(self.id, origin).await
+    pub(super) async fn document(&self, service: &Service) -> Result<Arc<Document>, ApiError> {
+        self.clients.resolve(self.id, service).await
     }
 }
 
@@ -206,8 +211,8 @@ impl Clients {
             .map(|entry| entry.document.clone())
     }
 
-    async fn resolve(&self, id: &str, origin: &str) -> Result<Arc<Document>, FetchError> {
-        let url = identifier_url(id, origin)?;
+    async fn resolve(&self, id: &str, service: &Service) -> Result<Arc<Document>, ApiError> {
+        let url = identifier_url(id, &service.origin)?;
         if let Some(document) = self.cached(id).await {
             return Ok(document);
         }
@@ -216,9 +221,27 @@ impl Clients {
             .fetch_slots
             .try_acquire()
             .map_err(|_| FetchError::Unavailable)?;
-        let (document, max_age) = tokio::time::timeout(FETCH_TIMEOUT, fetch(id, url))
+        let fetched = tokio::time::timeout(FETCH_TIMEOUT, self.retrieve(id, url))
             .await
-            .map_err(|_| FetchError::Unavailable)??;
+            .map_err(|_| FetchError::Unavailable)?;
+        let (document, max_age) = match fetched {
+            Ok((document, max_age)) => {
+                super::revoke_cimd_bindings(service, id, Some(&document.redirect_uris)).await?;
+                (document, max_age)
+            }
+            Err(error) => {
+                match &error {
+                    FetchError::IdentityMismatch => {
+                        super::revoke_cimd_bindings(service, id, None).await?
+                    }
+                    FetchError::InvalidMetadata { redirect_uris } => {
+                        super::revoke_cimd_bindings(service, id, Some(redirect_uris)).await?
+                    }
+                    _ => {}
+                }
+                return Err(error.into());
+            }
+        };
         let document = Arc::new(document);
         let mut cache = self.cache.lock().await;
         let now = Instant::now();
@@ -241,6 +264,19 @@ impl Clients {
             );
         }
         Ok(document)
+    }
+
+    async fn retrieve(&self, id: &str, url: Url) -> Result<(Document, Duration), FetchError> {
+        #[cfg(test)]
+        if let Some(result) = self.fixture_documents.lock().await.get(id) {
+            return match result {
+                Ok(bytes) => {
+                    Document::parse(id, bytes).map(|document| (document, Duration::from_secs(60)))
+                }
+                Err(error) => Err(error.clone()),
+            };
+        }
+        fetch(id, url).await
     }
 }
 
