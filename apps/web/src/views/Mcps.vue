@@ -189,6 +189,7 @@ async function action(item: McpView, kind: 'test' | 'connect') {
   try {
     if (kind === 'connect') {
       const result = await beginMcpConnection(api, { id: item.id, native: false })
+      item.state = 'needs-auth'
       redirect(result.url)
       return
     }

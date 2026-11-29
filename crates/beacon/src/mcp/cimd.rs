@@ -33,6 +33,7 @@ pub(crate) enum FetchError {
     Invalid,
     InvalidMetadata { redirect_uris: Vec<String> },
     IdentityMismatch,
+    Withdrawn,
     Unavailable,
 }
 
@@ -231,11 +232,11 @@ impl Clients {
             }
             Err(error) => {
                 match &error {
-                    FetchError::IdentityMismatch => {
-                        super::revoke_cimd_bindings(service, id, None).await?
+                    FetchError::IdentityMismatch | FetchError::Withdrawn => {
+                        super::revoke_cimd_bindings(service, id, None).await?;
                     }
                     FetchError::InvalidMetadata { redirect_uris } => {
-                        super::revoke_cimd_bindings(service, id, Some(redirect_uris)).await?
+                        super::revoke_cimd_bindings(service, id, Some(redirect_uris)).await?;
                     }
                     _ => {}
                 }
@@ -417,17 +418,10 @@ async fn fetch(id: &str, url: Url) -> Result<(Document, Duration), FetchError> {
         .send()
         .await
         .map_err(|_| FetchError::Unavailable)?;
-    let status = response.status();
-    if status.is_server_error()
-        || status == StatusCode::TOO_MANY_REQUESTS
-        || status == StatusCode::REQUEST_TIMEOUT
-    {
-        return Err(FetchError::Unavailable);
-    }
-    if status != StatusCode::OK
-        || response
-            .content_length()
-            .is_some_and(|length| length > MAX_DOCUMENT_BYTES as u64)
+    document_status(response.status())?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_DOCUMENT_BYTES as u64)
     {
         return Err(FetchError::Invalid);
     }
@@ -444,6 +438,16 @@ async fn fetch(id: &str, url: Url) -> Result<(Document, Duration), FetchError> {
         bytes.extend_from_slice(&chunk);
     }
     Ok((Document::parse(id, &bytes)?, max_age))
+}
+
+fn document_status(status: StatusCode) -> Result<(), FetchError> {
+    match status {
+        StatusCode::OK => Ok(()),
+        StatusCode::GONE => Err(FetchError::Withdrawn),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT => Err(FetchError::Unavailable),
+        status if status.is_server_error() => Err(FetchError::Unavailable),
+        _ => Err(FetchError::Invalid),
+    }
 }
 
 fn cache_age(headers: &HeaderMap) -> Duration {

@@ -14,7 +14,7 @@ export async function mcpProvider(options: {
   authorizationServer?: () => string | undefined
   refusal?: string
   tokenRefusal?: string
-  refuseWithoutCallback?: boolean
+  refuseWithoutCallback?: () => boolean
   resourceMetadata?:
     | 'advertised'
     | 'advertised-bare-origin'
@@ -109,7 +109,7 @@ export async function mcpProvider(options: {
 
   app.get('/authorize', async (request, reply) => {
     await options.beforeAuthorize?.()
-    if (options.refuseWithoutCallback)
+    if (options.refuseWithoutCallback?.())
       return reply.code(400).type('text/plain').send('Provider could not read the client metadata')
     const query = request.query as Record<string, string>
     selectedClient = query.client_id

@@ -110,8 +110,9 @@ test('a failed MCP OAuth callback explains the failure and returns to MCPs', asy
   await expect(page.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
 })
 
-test('offers manual settings when the OAuth provider stops before the callback', async ({ page }) => {
-  const provider = await mcpProvider({ clientMetadata: true, refuseWithoutCallback: true })
+test('offers manual settings when reconnect stops before the OAuth callback', async ({ page }) => {
+  let refuse = false
+  const provider = await mcpProvider({ clientMetadata: true, refuseWithoutCallback: () => refuse })
   try {
     await page.goto(workspacePath('/mcps'))
     await authenticateWorkspace(page)
@@ -124,8 +125,11 @@ test('offers manual settings when the OAuth provider stops before the callback',
     await dialog.getByLabel('Allow private network endpoints').check()
     await dialog.getByRole('button', { name: 'Save MCP' }).click()
     const card = page.locator('.mcp-card').filter({ hasText: 'Refusing provider' })
-    await expect(card.getByText(/If the provider stops sign-in/)).toBeVisible()
     await card.getByRole('button', { name: 'Connect', exact: true }).click()
+    await expect(card.getByText('Connected', { exact: true })).toBeVisible()
+    await expect(card.getByRole('button', { name: 'OAuth settings', exact: true })).toHaveCount(0)
+    refuse = true
+    await card.getByRole('button', { name: 'Reconnect', exact: true }).click()
     await expect(page.getByText('Provider could not read the client metadata')).toBeVisible()
     await page.goBack()
     await card.getByRole('button', { name: 'OAuth settings', exact: true }).click()

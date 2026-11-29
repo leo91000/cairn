@@ -413,6 +413,33 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         .unwrap();
     assert_eq!(response_body(rejected).await["error"], "invalid_grant");
 
+    let renewed = response_body(renewed).await;
+    let retained_refresh = json!({
+        "grant_type": "refresh_token",
+        "client_id": CLIENT_ID,
+        "refresh_token": renewed["refresh_token"],
+    });
+    for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
+        publish_fixture(&service, Err(document_status(status).unwrap_err())).await;
+        let rejected = mcp::exchange_tokens(&service, &retained_refresh)
+            .await
+            .map_err(|error| error.into_response().status())
+            .unwrap();
+        assert_eq!(response_body(rejected).await["error"], "invalid_client");
+        let (remaining,): (i64,) = query_as("SELECT count(*) FROM mcp_grants WHERE client_id = $1")
+            .bind(CLIENT_ID)
+            .fetch_one(&service.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, if status == StatusCode::GONE { 0 } else { 2 });
+    }
+    publish_fixture(&service, Ok(document(CLIENT_ID, new_callback))).await;
+    let rejected = mcp::exchange_tokens(&service, &retained_refresh)
+        .await
+        .map_err(|error| error.into_response().status())
+        .unwrap();
+    assert_eq!(response_body(rejected).await["error"], "invalid_grant");
+
     publish_fixture(
         &service,
         Ok(document(
