@@ -789,6 +789,15 @@ impl Preparation {
         })
     }
 
+    /// Credit a cumulative, durably published portion of a multi-file copy.
+    pub(crate) fn credit_completed(&self, bytes: u64) -> Result<()> {
+        PreparationProgress {
+            path: self.path.clone(),
+            initial: self.bytes,
+        }
+        .credit(bytes)
+    }
+
     pub(super) fn progress(&self) -> Result<PreparationProgress> {
         let record = read_preparation(&std::fs::read_to_string(&self.path)?)?;
         Ok(PreparationProgress {
@@ -1349,6 +1358,38 @@ mod tests {
         assert_eq!(seeds[&attempt], 2 * MIB);
         std::fs::remove_dir(&staging).unwrap();
         std::fs::rename(prior, staging).unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_download_batch_reserves_its_unwritten_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let id = crate::config::id();
+        let reservation = Preparation::reserve_on(state, &id, 10 * MIB, state)
+            .await
+            .unwrap();
+        assert_eq!(
+            preparation_claims(state, state).unwrap().workloads[&id],
+            10 * MIB
+        );
+        reservation.credit_completed(6 * MIB).unwrap();
+        assert_eq!(
+            preparation_claims(state, state).unwrap().workloads[&id],
+            4 * MIB
+        );
+        let (physical, matching_seeds) = control_preparations(state, state).unwrap();
+        assert_eq!(physical, 4 * MIB);
+        assert!(
+            matching_seeds.is_empty(),
+            "an archive does not cover a staged seed"
+        );
+        drop(reservation);
+        assert!(
+            preparation_claims(state, state)
+                .unwrap()
+                .workloads
+                .is_empty()
+        );
     }
 
     #[tokio::test]

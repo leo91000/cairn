@@ -258,7 +258,7 @@ impl Admission {
         Ok(bytes.saturating_add(disk::MIB) <= available)
     }
 
-    pub(super) fn with_reservation(
+    pub(crate) fn with_reservation(
         mut self,
         reservation: &disk::Preparation,
         credit_progress: bool,

@@ -1378,6 +1378,27 @@ impl Snapshot {
             let preserve_cleanup_wait = ready
                 .is_none_or(|candidate| candidate.node["id"] != node["id"])
                 && !matches!(request.preparation, PreparationProof::Unavailable);
+            match pressure_reclaim_state(
+                db,
+                id,
+                pressure.as_ref().map(|pressure| &pressure.stamp),
+                sample.as_ref().map_or(0, |sample| sample.captured_at),
+            )? {
+                ReclaimState::Waiting(before) => {
+                    let wait = || Pressure::Waiting(text(node, "name").to_owned());
+                    if before.belongs_to(request.run)
+                        || preserve_cleanup_wait && before.holds_fallback()
+                    {
+                        return Ok(Some(wait()));
+                    }
+                    if ready.is_none() {
+                        pending.get_or_insert_with(wait);
+                    }
+                    continue;
+                }
+                ReclaimState::Failed(_) => continue,
+                ReclaimState::Available => {}
+            }
             let Some((sample, pressure)) = sample.as_ref().zip(pressure.as_ref()) else {
                 if preserve_cleanup_wait && scheduled()? == ScheduledRetirement::Pending {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
@@ -1417,20 +1438,6 @@ impl Snapshot {
                 )
             };
             let needed = shortfall(model);
-            match pressure_reclaim_state(db, id, Some(&pressure.stamp), sample.captured_at)? {
-                ReclaimState::Waiting(before) => {
-                    let wait = || Pressure::Waiting(text(node, "name").to_owned());
-                    if before.belongs_to(request.run) {
-                        return Ok(Some(wait()));
-                    }
-                    if ready.is_none() {
-                        pending.get_or_insert_with(wait);
-                    }
-                    continue;
-                }
-                ReclaimState::Failed(_) => continue,
-                ReclaimState::Available => {}
-            }
             let staging_fits = staging.as_ref().is_some_and(|staging| staging.fits);
             if pressure.waiting_for_retained_inventory()
                 && (needed > 0 && can_expire && (staging_fits || inspect_source)
@@ -3798,12 +3805,34 @@ mod tests {
                 let mut next_turn = run.clone();
                 next_turn["chatExecution"] = json!({ "messageId": id() });
                 let next_turn = Request::new(&next_turn, &snapshot.access, &snapshot.checkpoint);
-                assert!(snapshot.pressure(db, &next_turn, true, Some(&ready), &HashSet::new())?.is_none());
+                assert_eq!(
+                    snapshot.pressure(db, &next_turn, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
                 let mut unrelated = run.clone();
                 unrelated["id"] = id().into();
                 let unrelated = Request::new(&unrelated, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(snapshot.select(db, &unrelated, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &unrelated, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "another request with the same preferred node gives existing cleanup its window"
+                );
+                let disk_report = snapshot.nodes[0]["diskCapacity"].take();
+                assert_eq!(
+                    snapshot.pressure(db, &unrelated, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                snapshot.nodes[0]["diskCapacity"] = disk_report;
+                db.put("native-capacity-reclaims", &overdue)?;
                 assert!(snapshot.pressure(db, &unrelated, true, Some(&ready), &HashSet::new())?.is_none());
+                db.put("native-capacity-reclaims", &reclaim)?;
+                let mut fallback_run = run.clone();
+                fallback_run["preferredNodeId"] = fallback.clone().into();
+                let fallback_request = Request::new(&fallback_run, &snapshot.access, &snapshot.checkpoint);
+                let solely_ready = snapshot.select(db, &fallback_request, true)?;
+                assert_eq!(solely_ready.node["id"], fallback);
+                assert!(snapshot.pressure(db, &fallback_request, true, Some(&solely_ready), &HashSet::new())?.is_none());
                 assert_eq!(
                     snapshot.pressure(db, &unrelated, true, None, &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone()))

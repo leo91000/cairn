@@ -565,7 +565,17 @@ async fn stage_plan(
     plan["workspaceSeeded"] = seed_workspace.into();
     if let Some(archives) = archives {
         let base_size = plan["resources"]["diskMiB"].as_u64();
-        match crate::project_archives::stage(session, &root, &archives, base_size, stop).await {
+        let archive_only = plan["archiveOnly"] == true;
+        match crate::project_archives::stage(
+            session,
+            &root,
+            &archives,
+            base_size,
+            archive_only,
+            stop,
+        )
+        .await
+        {
             Ok(base) => {
                 if let Some(key) = base {
                     plan["nativeProjectBase"] = key.into();
