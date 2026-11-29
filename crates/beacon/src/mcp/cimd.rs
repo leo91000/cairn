@@ -107,6 +107,14 @@ impl Document {
             || value.get("client_secret_expires_at").is_some()
             || (value.get("jwks").is_some() && value.get("jwks_uri").is_some())
             || value.get("jwks").is_some_and(|set| !public_keys(set))
+            || [
+                "grant_types",
+                "response_types",
+                "token_endpoint_auth_method",
+                "token_endpoint_auth_methods_supported",
+            ]
+            .into_iter()
+            .any(|property| value.get(property).is_some_and(Value::is_null))
         {
             return Err(invalid_metadata());
         }
@@ -525,7 +533,9 @@ pub(crate) async fn published_document(
 ) -> Result<impl IntoResponse, ApiError> {
     let not_found = || ApiError::Http(StatusCode::NOT_FOUND, "Client metadata document not found");
     let installation = file.strip_suffix(".json").ok_or_else(not_found)?;
-    if !service.origin.starts_with("https://") {
+    let canonical_id =
+        uuid::Uuid::parse_str(installation).is_ok_and(|id| id.to_string() == installation);
+    if !service.origin.starts_with("https://") || !canonical_id {
         return Err(not_found());
     }
     let installation_state: Option<(bool,)> =
@@ -535,13 +545,12 @@ pub(crate) async fn published_document(
             .await?;
     match installation_state {
         Some((true,)) => {}
-        Some((false,)) => {
+        Some((false,)) | None => {
             return Err(ApiError::Http(
                 StatusCode::GONE,
                 "Client metadata document withdrawn",
             ));
         }
-        None => return Err(not_found()),
     }
 
     let client_id = cairn_protocol::mcp_oauth::client_metadata_url(&service.origin, installation);

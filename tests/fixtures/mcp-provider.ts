@@ -46,6 +46,7 @@ export async function mcpProvider(options: {
   let refreshes = 0
   let exchanges = 0
   let registrations = 0
+  let registeredRedirects: string[] = []
   let selectedClient = ''
   const metadataRoot = '/.well-known/oauth-protected-resource'
   const rootSlash = options.resourceMetadata?.endsWith('root-slash')
@@ -103,6 +104,7 @@ export async function mcpProvider(options: {
   if (options.dynamicRegistration !== false) {
     app.post('/register', (request) => {
       registrations++
+      registeredRedirects = (request.body as { redirect_uris: string[] }).redirect_uris
       return { ...(request.body as object), client_id: 'fixture-client' }
     })
   }
@@ -112,6 +114,8 @@ export async function mcpProvider(options: {
     if (options.refuseWithoutCallback?.())
       return reply.code(400).type('text/plain').send('Provider could not read the client metadata')
     const query = request.query as Record<string, string>
+    if (options.clientMetadata && query.client_id === 'fixture-client' && !registeredRedirects.includes(query.redirect_uri))
+      return reply.code(400).send({ error: 'invalid_request' })
     selectedClient = query.client_id
     challenge = query.code_challenge
     const callback = new URL(query.redirect_uri)

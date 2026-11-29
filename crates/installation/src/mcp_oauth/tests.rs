@@ -4,7 +4,7 @@ use crate::common::{
     mcp_oauth_fixture::{consent_callback, oauth_provider},
 };
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 async fn publish_fixture(s: &Service, origin: &str, installation: &str) -> String {
     let id = cairn_protocol::mcp_oauth::client_metadata_url(origin, installation);
@@ -87,6 +87,7 @@ async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_orig
             .unwrap()
             .contains("client_id=fixture-client")
     );
+    consent_callback(&http, &old_beacon).await;
     let client_id = publish_fixture(&s, beacon, &installation).await;
     let cimd = s.mcps.connect(&s, id, session).await.unwrap();
     let consent = url::Url::parse(cimd["url"].as_str().unwrap()).unwrap();
@@ -112,7 +113,7 @@ async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_orig
     stdin.write_all(b"stats\n").await.unwrap();
     let stats: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(stats["refreshes"], 2);
-    assert_eq!(stats["registrations"], 1);
+    assert_eq!(stats["registrations"], 4);
     assert_eq!(stats["exchanges"], 2);
 
     let manual = s

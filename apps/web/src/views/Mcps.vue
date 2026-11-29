@@ -46,7 +46,6 @@ import {
 } from '../icons'
 import { iconButton } from '../ui'
 
-const callbackUrl = `${window.location.origin}/oauth/mcp/callback`
 const route = useRoute()
 const router = useRouter()
 const query = ref('')
@@ -56,6 +55,7 @@ const loading = ref(false)
 const busy = ref<Record<string, string>>({})
 const open = ref(false)
 const editing = ref<McpView>()
+const callbackUrl = computed(() => editing.value?.callbackUrl ?? '')
 const removing = ref<McpView>()
 const disconnecting = ref<McpView>()
 const inspecting = ref<McpView>()
@@ -280,7 +280,7 @@ async function saveTools() {
 
 async function copyCallback() {
   try {
-    await navigator.clipboard.writeText(editing.value?.callbackUrl || `${window.location.origin}/oauth/mcp/callback`)
+    await navigator.clipboard.writeText(callbackUrl.value)
     notify('Callback URL copied')
   }
   catch {
@@ -413,7 +413,7 @@ async function copyCallback() {
                 type="password"
                 autocomplete="new-password"
                 :placeholder="editing?.hasClientSecret ? 'Saved · leave blank to keep' : 'Only if your provider requires it'"
-              ></label><label>Scopes<input v-model="form.scopes" placeholder="Optional, separated by spaces"></label><label>Callback URL<div class="copy-field flex border border-line rounded-lg items-center pr-[5px]"><input readonly :value="editing?.callbackUrl || callbackUrl"><button
+              ></label><label>Scopes<input v-model="form.scopes" placeholder="Optional, separated by spaces"></label><label v-if="callbackUrl">Callback URL<div class="copy-field flex border border-line rounded-lg items-center pr-[5px]"><input readonly :value="callbackUrl"><button
                 type="button"
                 :class="twMerge(iconButton, 'icon-button')"
                 aria-label="Copy callback URL"

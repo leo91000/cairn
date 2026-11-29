@@ -52,6 +52,22 @@ fn validates_exact_identity_and_public_client_metadata() {
     ));
     value["redirect_uris"] = json!(["http://127.0.0.1/return"]);
     assert!(Document::parse(CLIENT_ID, &bytes(&value)).is_ok());
+    for property in [
+        "grant_types",
+        "response_types",
+        "token_endpoint_auth_method",
+        "token_endpoint_auth_methods_supported",
+    ] {
+        let mut malformed = value.clone();
+        malformed[property] = Value::Null;
+        assert!(
+            matches!(
+                Document::parse(CLIENT_ID, &bytes(&malformed)),
+                Err(FetchError::InvalidMetadata { .. })
+            ),
+            "{property}"
+        );
+    }
     value["jwks"] = json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": "test-public-key" }] });
     assert!(Document::parse(CLIENT_ID, &bytes(&value)).is_ok());
     value["jwks"]["keys"][0]["d"] = json!("fixture-private-field");
@@ -275,6 +291,18 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         .unwrap();
     assert_eq!(withdrawn.status(), StatusCode::GONE);
     assert_eq!(withdrawn.headers()[header::CACHE_CONTROL], "no-store");
+    let no_installation = uuid::Uuid::new_v4();
+    let missing = relay
+        .app
+        .client
+        .get(format!(
+            "http://{address}/oauth/mcp-clients/{no_installation}.json"
+        ))
+        .header(header::HOST, "beacon.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::GONE);
     query("UPDATE installations SET owner_id = $1 WHERE id = $2")
         .bind(owner)
         .bind(installation)

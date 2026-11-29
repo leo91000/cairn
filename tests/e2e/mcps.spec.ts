@@ -123,6 +123,8 @@ test('offers manual settings when reconnect stops before the OAuth callback', as
     await dialog.getByRole('combobox', { name: 'Authentication', exact: true }).click()
     await page.getByRole('option', { name: 'OAuth · sign in with your account', exact: true }).click()
     await dialog.getByLabel('Allow private network endpoints').check()
+    await dialog.locator('summary').filter({ hasText: 'OAuth settings' }).click()
+    await expect(dialog.getByLabel('Callback URL', { exact: true })).toHaveCount(0)
     await dialog.getByRole('button', { name: 'Save MCP' }).click()
     const card = page.locator('.mcp-card').filter({ hasText: 'Refusing provider' })
     await card.getByRole('button', { name: 'Connect', exact: true }).click()
@@ -134,6 +136,7 @@ test('offers manual settings when reconnect stops before the OAuth callback', as
     await page.goBack()
     await card.getByRole('button', { name: 'OAuth settings', exact: true }).click()
     await expect(dialog.getByLabel('Client ID', { exact: true })).toBeVisible()
+    await expect(dialog.getByLabel('Callback URL', { exact: true })).toHaveValue(/\/installations\/[0-9a-f-]+\/mcps\/callback$/)
   }
   finally { await provider.close() }
 })

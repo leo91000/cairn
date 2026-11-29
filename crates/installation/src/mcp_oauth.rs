@@ -391,6 +391,11 @@ async fn register(
             "OAuth server returned invalid client information.",
         ));
     }
+    if client.get("redirect_uris").is_some() && !includes_redirect(&client, redirect_uri) {
+        return Err(Error::bad(
+            "The OAuth provider did not register Cairn's callback URL.",
+        ));
+    }
     Ok(client)
 }
 
@@ -446,11 +451,16 @@ async fn client(
     }
     let registration_matches = secrets.client_issuer.as_deref() == Some(issuer)
         || (authorization_redirect.is_none() && secrets.client_issuer.is_none());
-    if let Some(client) = secrets
-        .client
-        .as_ref()
-        .filter(|c| registration_matches && !text(c, "client_id").is_empty())
-    {
+    if let Some(client) = secrets.client.as_ref().filter(|registration| {
+        registration_matches
+            && !text(registration, "client_id").is_empty()
+            && authorization_redirect.is_none_or(|callback| {
+                match secrets.registration_redirect_uri.as_deref() {
+                    Some(registered) => callback == registered,
+                    None => includes_redirect(registration, callback),
+                }
+            })
+    }) {
         return Ok(OAuthClient::from_registration(client));
     }
     if authorization_redirect.is_none() && secrets.client.is_some() {
@@ -476,6 +486,7 @@ async fn client(
             |secrets| {
                 secrets.client = Some(client);
                 secrets.client_issuer = Some(issuer.to_owned());
+                secrets.registration_redirect_uri = Some(redirect_uri);
             },
             authorize,
         )
@@ -512,9 +523,7 @@ async fn has_cimd_document(_s: &Service, id: &str, callback: &str) -> bool {
     let matches = |document: &Value| {
         document["client_id"] == id
             && !text(document, "client_name").is_empty()
-            && document["redirect_uris"]
-                .as_array()
-                .is_some_and(|uris| uris.iter().any(|uri| uri == callback))
+            && includes_redirect(document, callback)
     };
     #[cfg(test)]
     if let Some(document) = _s.mcps.cimd_fixture_documents.lock().await.get(id) {
@@ -539,6 +548,12 @@ async fn has_cimd_document(_s: &Service, id: &str, callback: &str) -> bool {
     )
     .await;
     matches!(response, Ok(Ok(response)) if response.status == 200 && response.json().is_ok_and(|document| matches(&document)))
+}
+
+fn includes_redirect(document: &Value, callback: &str) -> bool {
+    document["redirect_uris"]
+        .as_array()
+        .is_some_and(|uris| uris.iter().any(|uri| uri == callback))
 }
 
 /// Applies the client's token endpoint authentication: HTTP Basic credentials

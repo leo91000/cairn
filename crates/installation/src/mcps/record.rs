@@ -45,6 +45,9 @@ pub struct McpSecrets {
     /// Dynamic client registration response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<Value>,
+    /// Callback submitted when this installation registered the DCR client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_redirect_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_issuer: Option<String>,
     /// Stable identity selected for the current authorization and its refresh tokens.
