@@ -343,14 +343,17 @@ test('retained questions without a reply stay accessible after reopening', async
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const headerButton = page.locator('.chat-header').getByTestId('side-question-button')
-  await expect(headerButton).toHaveAccessibleName('Side question · Saved (1)')
-  await headerButton.focus()
+  // The agent is shown thinking from the moment the message leaves: the working row carries the
+  // trigger before the message is acknowledged.
+  const workingButton = page.locator('.activity-working').getByTestId('side-question-button')
+  await expect(workingButton).toHaveAccessibleName('Side question · Saved (1)')
+  await expect(headerButton).toHaveCount(0)
+  await workingButton.focus()
 
   // The hanging CLI fixture omits the user-message echo. Record the acknowledgement
-  // explicitly so the working row can replace the header button.
+  // explicitly: the row and its focused trigger stay where they are.
   const { run } = await workspace.api(`/api/chats/${chat.id}`)
   workspace.service.store.event(run.id, 'chat.user', text, { messageId, text })
-  const workingButton = page.locator('.activity-working').getByTestId('side-question-button')
   await expect(workingButton).toHaveAccessibleName('Side question · Saved (1)')
   await expect(workingButton).toBeFocused()
   await page.screenshot({ path: test.info().outputPath('side-question-working-row.png'), animations: 'disabled' })
@@ -411,7 +414,7 @@ test('keyboard focus returns to the chat menu when the ask icon disappears', asy
   }
 })
 
-test('moving the side-question icon respects whether the reader follows the latest message', async ({ page, workspace }) => {
+test('acknowledging a message keeps the side-question icon, focus and reading position in place', async ({ page, workspace }) => {
   for (const follow of [false, true]) {
     const chat = await workspace.api('/api/chats', 'POST', {})
     const messageId = randomUUID()
@@ -428,25 +431,29 @@ test('moving the side-question icon respects whether the reader follows the late
 
       const scroller = page.getByRole('region', { name: 'Activity output' })
       await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(500)
-      if (!follow) {
+      // The message is still on its way, and the agent already thinking about it.
+      const workingButton = page.locator('.activity-working').getByTestId('side-question-button')
+      await expect(workingButton).toHaveCount(1)
+      await expect(page.locator('.chat-header').getByTestId('side-question-button')).toHaveCount(0)
+      if (follow) {
+        await workingButton.focus()
+      }
+      else {
         await scroller.evaluate((element) => {
           element.scrollTop = 0
         })
         await expect(page.getByRole('button', { name: 'Latest messages' })).toBeVisible()
       }
 
-      await page.locator('.chat-header').getByTestId('side-question-button').focus()
-
       workspace.service.store.event(run.id, 'chat.user', text, { messageId, text })
-      const workingButton = page.locator('.activity-working').getByTestId('side-question-button')
+      await expect.poll(() => workspace.service.store.events(run.id, 0, 500).some((event: { type: string }) => event.type === 'chat.user')).toBe(true)
+      // Let the live stream deliver the acknowledgement; nothing on screen may move for it.
+      await page.waitForTimeout(500)
       await expect(workingButton).toHaveCount(1)
-      if (follow) {
+      if (follow)
         await expect(workingButton).toBeFocused()
-      }
-      else {
-        await expect(page.getByRole('button', { name: 'Chat details', exact: true })).toBeFocused()
+      else
         expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)
-      }
     }
     finally {
       await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')

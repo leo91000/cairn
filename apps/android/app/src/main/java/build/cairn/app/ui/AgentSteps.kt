@@ -87,7 +87,10 @@ internal fun actionSentence(items: List<ActivityPresentation>): String {
     val reads =
         items.filter { it.kind == ActivityKind.READ }.sumOf { it.paths.size.coerceAtLeast(1) }
     if (reads > 0) parts += count(reads, "lu 1 fichier", "lu # fichiers")
-    val searches = items.count { it.kind == ActivityKind.SEARCH || it.kind == ActivityKind.BROWSE }
+    val browses = items.count { it.kind == ActivityKind.BROWSE }
+    if (browses > 0)
+        parts += count(browses, "parcouru les fichiers", "parcouru les fichiers # fois")
+    val searches = items.count { it.kind == ActivityKind.SEARCH }
     if (searches > 0) parts += count(searches, "cherché 1 fois", "cherché # fois")
     val edits =
         items
@@ -233,19 +236,23 @@ internal fun AgentActions(
                             maxLines = if (expanded) 1 else 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (!expanded)
+                        // A single step is the sentence itself: only several steps or a failure
+                        // need a count.
+                        if (!expanded && (steps.size > 1 || failures > 0))
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    if (steps.size == 1) "1 étape" else "${steps.size} étapes",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                if (failures > 0) {
+                                if (steps.size > 1)
                                     Text(
-                                        "  ·  ",
+                                        "${steps.size} étapes",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                if (failures > 0) {
+                                    if (steps.size > 1)
+                                        Text(
+                                            "  ·  ",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     Box(
                                         Modifier.size(6.dp)
                                             .clip(CircleShape)
