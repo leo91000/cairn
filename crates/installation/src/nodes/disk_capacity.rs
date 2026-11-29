@@ -559,6 +559,10 @@ impl Model {
 }
 
 impl PressureSample {
+    pub(super) fn storage_sample_is_coherent(&self) -> bool {
+        self.independent_storage_generation.is_some()
+    }
+
     fn reconcile_pending_staging(&mut self, db: &Db<'_>, node: &str) -> Result<()> {
         self.pending_staging = pending_stages(
             db,
@@ -1018,7 +1022,7 @@ pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Value>
     let Some(pressure) = pressure_sample(db, &node, &sample)? else {
         return Ok(None);
     };
-    if pressure.independent_storage_generation.is_none()
+    if !pressure.storage_sample_is_coherent()
         || pressure.released_after(sample.captured_at)
         || !pressure.staging_policy_is_current(db, id)?
     {

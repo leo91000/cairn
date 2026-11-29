@@ -1482,7 +1482,11 @@ impl Snapshot {
                 }
                 continue;
             }
-            let Some(staging) = staging.filter(|_| can_expire) else {
+            // A write that overlapped the observation can consume staging
+            // space that releasing a workspace on the work volume cannot restore.
+            let Some(staging) =
+                staging.filter(|_| can_expire && pressure.storage_sample_is_coherent())
+            else {
                 continue;
             };
             if !staging.verified_quota
@@ -2858,6 +2862,7 @@ mod tests {
                 let mut sample = json!({
                     "protocol":1,"capturedAt":at,"usedBytes":64*gib,"freeBytes":free,
                     "observedFreeBytes":free,"ownedBytes":{},"requests":[],"stamp":{"bootId":"test","bootMs":10},
+                    "independentStorageGeneration":"",
                     "staging":{"storagePolicyGeneration":0,"headroomBytes":64*gib,
                         "allocationUnit":4096,"freeInodes":2_000_000,
                         "workPoolFreeInodes":2_000_000,"sharesPool":false,
@@ -3228,6 +3233,20 @@ mod tests {
                 measured_request.preparation = PreparationProof::Measured(
                     super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
                 );
+                let mut split_sample = measured.clone();
+                split_sample.stamp = Some(pressure_sample.stamp.clone());
+                split_sample.observed_free_bytes = Some(split_sample.free_bytes);
+                split_sample.independent_storage_generation = None;
+                split_sample.reclaimable = pressure_sample.reclaimable.clone();
+                split_sample.staging = Some(staging);
+                let mut coherent = split_sample.clone();
+                // An independent writer overlapped the observation. Its writes
+                // are missing from the reported headroom on the separate staging volume.
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut split_sample)?;
+                assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none());
+                assert!(snapshot.pressure(db, &measured_request, true, None, &HashSet::new())?.is_none());
+                publish(&mut reporting, &mut coherent)?;
                 assert_eq!(
                     snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Reclaim {

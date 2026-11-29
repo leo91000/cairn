@@ -16,7 +16,8 @@ subsequent capacity measurement, then checks placement again. The usual
 protections for active and pending work still apply. Setting the delay to 0
 also disables early expiration under disk pressure.
 Cairn checks staging headroom and free file entries on both filesystems before expiring a
-workspace. The oldest environments needed for ordinary admission must also
+workspace. It requires a sample taken without overlapping independent writes.
+The oldest environments needed for ordinary admission must also
 cover the peak shared budget while the staged source and its workspace copy
 coexist. Cairn measures an already prepared source when its size can change
 that decision and verifies the conversation's own disk and inode allowances.
