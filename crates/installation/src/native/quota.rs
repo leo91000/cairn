@@ -9,7 +9,7 @@ use std::{
     fs::File,
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
     sync::{Mutex, OnceLock},
@@ -195,10 +195,105 @@ fn inode_capacity(pool: &File, status: &libc::statfs) -> Result<u64> {
     Ok(xfs_inode_capacity(&geometry).max(status.f_files))
 }
 
-/// Mount block sizes can understate an allocation cluster. Measure one
-/// anonymous extent on the actual filesystem and cache it for that mount.
+fn ext4_superblock_allocation_unit(
+    superblock: &[u8; 1024],
+    block_size: u64,
+    filesystem_id: &[u8],
+) -> Option<u64> {
+    const BIGALLOC: u32 = 0x200;
+    let read_u32 = |offset| u32::from_le_bytes(superblock[offset..offset + 4].try_into().unwrap());
+    let unit_at = |offset| 1u64.checked_shl(10u32.checked_add(read_u32(offset))?);
+    let magic = u16::from_le_bytes(superblock[0x38..0x3a].try_into().unwrap());
+    let unit = unit_at(0x1c)?;
+    let uuid_left = u64::from_le_bytes(superblock[0x68..0x70].try_into().unwrap());
+    let uuid_right = u64::from_le_bytes(superblock[0x70..0x78].try_into().unwrap());
+    // The kernel folds the ext4 UUID to two native-endian words in f_fsid.
+    let folded = uuid_left ^ uuid_right;
+    let mut expected_id = [0; 8];
+    expected_id[..4].copy_from_slice(&(folded as u32).to_ne_bytes());
+    expected_id[4..].copy_from_slice(&((folded >> 32) as u32).to_ne_bytes());
+    if i64::from(magic) != EXT4_MAGIC
+        || filesystem_id != expected_id
+        || unit_at(0x18)? != block_size
+        || unit < block_size
+        || unit >= 1 << 31
+        || (read_u32(0x64) & BIGALLOC == 0 && unit != block_size)
+    {
+        return None;
+    }
+    let clusters = u64::from(read_u32(0x24));
+    (clusters > 0 && clusters * (unit / block_size) == u64::from(read_u32(0x20))).then_some(unit)
+}
+
+fn read_allocation_unit(directory: &File, device: u64, filesystem_id: &[u8]) -> Option<u64> {
+    match Pool::of(directory).ok()?? {
+        Pool::Ext4 => {
+            // Resolve only the mounted filesystem's kernel device number and
+            // read its verified primary superblock without allocating locally.
+            let major = libc::major(device);
+            let minor = libc::minor(device);
+            let event =
+                std::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/uevent")).ok()?;
+            let name = Path::new(
+                event
+                    .lines()
+                    .find_map(|line| line.strip_prefix("DEVNAME="))?,
+            );
+            if name.as_os_str().is_empty()
+                || !name
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            let block = open(&Path::new("/dev").join(name)).ok()?;
+            let metadata = block.metadata().ok()?;
+            if !metadata.file_type().is_block_device() || metadata.rdev() != device {
+                return None;
+            }
+            let mut superblock = [0; 1024];
+            block.read_exact_at(&mut superblock, 1024).ok()?;
+            let block_size = u64::try_from(filesystem(directory).ok()?.f_bsize).ok()?;
+            ext4_superblock_allocation_unit(&superblock, block_size, filesystem_id)
+        }
+        Pool::Xfs => {
+            const RTINHERIT: u32 = 0x100;
+            const EXTSZINHERIT: u32 = 0x1000;
+            let geometry = xfs_geometry(directory).ok()?;
+            let attrs = attributes(directory).ok()?;
+            let block_size = u64::from(geometry.block_size);
+            let unit = if attrs.flags & RTINHERIT != 0 {
+                block_size.checked_mul(u64::from(geometry.realtime_extent_size))?
+            } else {
+                block_size
+            };
+            if unit == 0 {
+                return None;
+            }
+            if attrs.flags & EXTSZINHERIT == 0 {
+                return Some(unit);
+            }
+            let hint = u64::from(attrs.extent_size);
+            (hint >= unit && hint.is_multiple_of(unit)).then_some(hint)
+        }
+    }
+}
+
+fn probe_allocation_unit(path: &Path, device: u64) -> Option<u64> {
+    let probe = tempfile::tempfile_in(path).ok()?;
+    if probe.metadata().ok()?.dev() != device
+        || unsafe { libc::fallocate(probe.as_raw_fd(), 0, 0, 1) } != 0
+    {
+        return None;
+    }
+    let unit = probe.metadata().ok()?.blocks().saturating_mul(512);
+    (unit > 0).then_some(unit)
+}
+
+/// Ordinary block size can understate an allocation cluster. Measure an extent
+/// when possible and recover geometry from the actual mount when it cannot allocate.
 pub(super) fn observed_allocation_unit(path: &Path) -> Option<u64> {
-    type MountUnits = Mutex<HashMap<(u64, Vec<u8>), u64>>;
+    type MountUnits = Mutex<HashMap<(u64, Vec<u8>, u64), u64>>;
     static UNITS: OnceLock<MountUnits> = OnceLock::new();
 
     let directory = open(path).ok()?;
@@ -219,21 +314,19 @@ pub(super) fn observed_allocation_unit(path: &Path) -> Option<u64> {
     if status.stx_mask & libc::STATX_MNT_ID == 0 {
         return None;
     }
-    let mount = (status.stx_mnt_id, pool_identity(&directory).ok()?);
+    let metadata = directory.metadata().ok()?;
+    // XFS allocation hints may differ between directories on the same mount.
+    let mount = (
+        status.stx_mnt_id,
+        pool_identity(&directory).ok()?,
+        metadata.ino(),
+    );
     let mut units = UNITS.get_or_init(MountUnits::default).lock().ok()?;
     if let Some(&unit) = units.get(&mount) {
         return Some(unit);
     }
-    let probe = tempfile::tempfile_in(path).ok()?;
-    if probe.metadata().ok()?.dev() != directory.metadata().ok()?.dev()
-        || unsafe { libc::fallocate(probe.as_raw_fd(), 0, 0, 1) } != 0
-    {
-        return None;
-    }
-    let unit = probe.metadata().ok()?.blocks().saturating_mul(512);
-    if unit == 0 {
-        return None;
-    }
+    let unit = probe_allocation_unit(path, metadata.dev())
+        .or_else(|| read_allocation_unit(&directory, metadata.dev(), &mount.1))?;
     units.insert(mount, unit);
     Some(unit)
 }
@@ -973,6 +1066,34 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     #[test]
+    fn ext4_readonly_geometry_requires_the_mounted_volume_identity() {
+        let mut sb = [0; 1024];
+        sb[0x38..0x3a].copy_from_slice(&(EXT4_MAGIC as u16).to_le_bytes());
+        sb[0x18..0x1c].copy_from_slice(&2u32.to_le_bytes());
+        sb[0x1c..0x20].copy_from_slice(&6u32.to_le_bytes());
+        sb[0x20..0x24].copy_from_slice(&32_768u32.to_le_bytes());
+        sb[0x24..0x28].copy_from_slice(&2_048u32.to_le_bytes());
+        sb[0x64..0x68].copy_from_slice(&0x200u32.to_le_bytes());
+        sb[0x68..0x70].copy_from_slice(&123u64.to_le_bytes());
+        let mut identity = [0; 8];
+        identity[..4].copy_from_slice(&123u32.to_ne_bytes());
+        assert_eq!(
+            ext4_superblock_allocation_unit(&sb, 4096, &identity),
+            Some(65_536)
+        );
+        assert_eq!(ext4_superblock_allocation_unit(&sb, 4096, &[0; 8]), None);
+        assert_eq!(ext4_superblock_allocation_unit(&sb, 1024, &identity), None);
+        sb[0x64..0x68].fill(0);
+        assert_eq!(ext4_superblock_allocation_unit(&sb, 4096, &identity), None);
+        sb[0x1c..0x20].copy_from_slice(&2u32.to_le_bytes());
+        sb[0x24..0x28].copy_from_slice(&32_768u32.to_le_bytes());
+        assert_eq!(
+            ext4_superblock_allocation_unit(&sb, 4096, &identity),
+            Some(4096)
+        );
+    }
+
+    #[test]
     fn xfs_zero_maxpct_uses_geometry_instead_of_current_free_space() {
         let mut geometry = XfsGeometry {
             data_blocks: 8_192,
@@ -1098,6 +1219,23 @@ mod tests {
         child
     }
 
+    #[test]
+    #[ignore = "requires a fresh process and a filled disposable native data mount"]
+    fn cold_full_pool_reads_allocation_geometry() {
+        assert_eq!(
+            std::env::var("CAIRN_NATIVE_DISPOSABLE_HOST").as_deref(),
+            Ok("1")
+        );
+        let state = std::path::PathBuf::from(
+            std::env::var_os("CAIRN_NATIVE_QUOTA_TEST_STATE").expect("dedicated fixture state"),
+        );
+        let pool = super::super::workspace::data_root(&state);
+        let directory = open(&pool).unwrap();
+        assert!(probe_allocation_unit(&pool, directory.metadata().unwrap().dev()).is_none());
+        let unit = observed_allocation_unit(&pool).expect("geometry on a full cold native pool");
+        println!("Cold full native allocation unit: {unit} bytes");
+    }
+
     #[tokio::test]
     #[ignore = "requires the dedicated disposable ext4 quota fixture; scripts/ci/qualify-native-quota.mjs"]
     async fn kernel_quota_lifecycle_qualification() {
@@ -1114,8 +1252,15 @@ mod tests {
             use super::super::disk;
             let pool = super::super::workspace::data_root(&state);
             let geometry = project_quota_geometry(&pool).unwrap();
-            let stats = filesystem(&open(&pool).unwrap()).unwrap();
+            let directory = open(&pool).unwrap();
+            let stats = filesystem(&directory).unwrap();
             assert!(geometry.allocation_unit >= stats.f_bsize as u64);
+            let device = directory.metadata().unwrap().dev();
+            let identity = pool_identity(&directory).unwrap();
+            assert_eq!(
+                read_allocation_unit(&directory, device, &identity),
+                Some(geometry.allocation_unit)
+            );
             println!("Native allocation unit: {} bytes", geometry.allocation_unit);
             let separate = tempfile::tempdir_in(&state).unwrap();
             let control = tempfile::tempdir_in(&pool).unwrap();
