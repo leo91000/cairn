@@ -10,13 +10,18 @@ mod routes;
 pub(crate) use broker::validate as validate_plan;
 pub(crate) use client::cleanup_result as client_cleanup_result;
 pub(crate) use client::{
-    ControllerResult, NATIVE_CLEANUP_RETIREMENT_QUERY, observe_cleanup_retirement,
+    CODEX_CLOSE_WAIT_QUERY, ControllerResult, MANAGED_CODEX_RECOVERY_DIR_ENV,
+    MANAGED_CODEX_RUN_ENV, NATIVE_CLEANUP_RETIREMENT_QUERY, observe_cleanup_retirement,
     observe_plain_finalization_failure, plain_finalization_failure, read_cleanup_retirement,
-    wait_for_exit,
+    read_codex_close, wait_for_exit,
 };
 pub use client::{TerminalReason, client};
 
 pub(crate) const NATIVE_CLEANUP_STATUS_PROTOCOL: u64 = 1;
+pub(crate) const CODEX_RECEIPT_QUERY: &str = "observe=codex-receipt";
+
+pub(crate) const CODEX_RECEIPT_REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
 use crate::{
     error::{Error, Result},
@@ -326,6 +331,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_codex_recovery_grant_can_extend_an_existing_controller_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = fixture_broker(root.path()).await;
+        let id = crate::config::id();
+        let app = router(broker.clone());
+        let renew = async |grant: Value| {
+            let response = app
+                .clone()
+                .oneshot(authorized_post(
+                    format!("/runs/{id}/lease"),
+                    Body::from(grant.to_string()),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            broker.leases.lock().await[&id]
+        };
+        let original = renew(json!({ "remainingMs": 60_000 })).await;
+        let capped = renew(json!({ "remainingMs": 1_000, "preserveExisting": true })).await;
+        assert_eq!(capped, original);
+        let extended = renew(json!({ "remainingMs": 90_000, "preserveExisting": true })).await;
+        assert!(extended > original);
+        let replaced = renew(json!({ "remainingMs": 1_000 })).await;
+        assert!(replaced < original);
+    }
+
+    #[tokio::test]
     async fn quarantined_pool_preserves_liveness_without_advertising_execution_readiness() {
         let root = tempfile::tempdir().unwrap();
         let broker = fixture_broker(root.path()).await;
@@ -342,6 +374,144 @@ mod tests {
         let health: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(health["status"], "quarantined");
         assert_eq!(health["pool"]["quarantined"], true);
+    }
+
+    #[tokio::test]
+    async fn pending_codex_close_observations_release_their_response_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = fixture_broker(root.path()).await;
+        let id = crate::config::id();
+        let (_done, attempt) = starting_attempt(&id);
+        broker.active.lock().await.insert(id.clone(), attempt);
+        std::fs::write(broker.state_file(&id, "exit"), "0").unwrap();
+        let app = router(broker.clone());
+        let observe = || {
+            app.clone().oneshot(authorized_post(
+                format!("/runs/{id}/wait?{CODEX_CLOSE_WAIT_QUERY}"),
+                Body::empty(),
+            ))
+        };
+
+        // A full complement of observations must leave no unfinished bodies
+        // occupying the transport while the node still needs to deliver Close.
+        let pending = tokio::time::timeout(Duration::from_secs(2), async {
+            futures_util::future::join_all((0..64).map(|_| async {
+                let response = observe().await.unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+                assert!(
+                    axum::body::to_bytes(response.into_body(), 1024)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }))
+            .await
+        });
+        pending.await.unwrap();
+
+        broker.active.lock().await.remove(&id);
+        let response = observe().await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({ "StatusCode": 0 })
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_codex_receipts_release_response_slots_and_preserve_the_exact_turn() {
+        use axum::http::{Request, StatusCode};
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let broker = fixture_broker(root.path()).await;
+        let attempt_id = crate::config::id();
+        let turn = crate::config::id();
+        let generation = crate::config::id();
+        let (_done, attempt) = starting_attempt(&attempt_id);
+        let environment = attempt.environment.clone();
+        environment
+            .attach_guest(root.path().join("unused.sock"), generation.clone())
+            .await
+            .unwrap();
+        environment.begin(&turn, 4).await.unwrap();
+        broker
+            .active
+            .lock()
+            .await
+            .insert(attempt_id.clone(), attempt);
+        let app = router(broker);
+        let query = format!("?{CODEX_RECEIPT_QUERY}");
+        let request = |id: &str, query: &str, secret: &str| {
+            Request::builder()
+                .uri(format!("/runs/{attempt_id}/turn/{id}{query}"))
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let unauthorized = app
+            .clone()
+            .oneshot(request(&turn, &query, "invalid"))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            futures_util::future::join_all((0..64).map(|_| async {
+                let pending = app
+                    .clone()
+                    .oneshot(request(&turn, &query, SECRET))
+                    .await
+                    .unwrap();
+                assert_eq!(pending.status(), StatusCode::ACCEPTED);
+                assert!(
+                    axum::body::to_bytes(pending.into_body(), 1024)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }))
+            .await;
+        })
+        .await
+        .unwrap();
+
+        let wait = app.clone().oneshot(request(&turn, "", SECRET));
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut wait)
+                .await
+                .is_err()
+        );
+        environment
+            .finished(&attempt_id, &turn, 1, 9)
+            .await
+            .unwrap();
+        let unrelated = app
+            .clone()
+            .oneshot(request(&crate::config::id(), &query, SECRET))
+            .await
+            .unwrap();
+        assert_eq!(unrelated.status(), StatusCode::ACCEPTED);
+
+        let observed = app.oneshot(request(&turn, &query, SECRET)).await.unwrap();
+        for response in [observed, wait.await.unwrap()] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({
+                    "attemptId": attempt_id, "turnId": turn, "generation": generation,
+                    "code": 1, "logStart": 4, "logEnd": 9,
+                })
+            );
+        }
     }
 
     #[tokio::test]

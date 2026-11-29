@@ -1,9 +1,9 @@
 //! Commit an agent retry once; admission waits without retaining an account.
-use super::checkpoint::Checkpoint;
+use super::checkpoint::{Checkpoint, RunCheckpoint};
 use crate::{
     config::now,
     error::{Error, Result},
-    run_retry::Retry,
+    run_retry::{Cause, Retry},
     run_status::RunStatus,
     service::Service,
     store::Db,
@@ -11,6 +11,13 @@ use crate::{
 use cairn_contracts::EventKind;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
+
+fn unconfirmed_managed_failure(saved: &RunCheckpoint, cause: &Cause) -> bool {
+    saved.managed()
+        && saved.provider_failed()
+        && (!cause.startup || saved.controller_turn_id.is_some())
+        && saved.confirmed_provider_failure() != Some(cause)
+}
 
 pub(super) async fn schedule(
     s: &Service,
@@ -26,10 +33,7 @@ pub(super) async fn schedule(
         return Ok(false);
     };
     if saved.completed()
-        || (saved.managed()
-            && saved.provider_failed()
-            && !cause.startup
-            && saved.confirmed_provider_failure() != Some(cause))
+        || unconfirmed_managed_failure(&saved, cause)
         || saved.finalization_error().is_some()
         || (cause.message != error.message && saved.confirmed_provider_failure() != Some(cause))
     {
@@ -50,10 +54,7 @@ pub(super) async fn schedule(
                 || matches!(current.remaining_ms, Some(Some(i64::MIN..=0)))
                 || current.completed()
                 || current.finalization_error().is_some()
-                || (current.managed()
-                    && current.provider_failed()
-                    && !cause.startup
-                    && current.confirmed_provider_failure() != Some(&cause))
+                || unconfirmed_managed_failure(current, &cause)
                 || current.retry_cause.as_ref().and_then(Option::as_ref) != Some(&cause)
                 || (cause.message != error_message
                     && current.confirmed_provider_failure() != Some(&cause))

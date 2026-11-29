@@ -5,6 +5,70 @@ use crate::{
 };
 
 #[tokio::test]
+async fn remote_codex_close_recovery_caps_the_lease_even_with_a_held_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let node = id();
+            let run = id();
+            let attempt = id();
+            db.put_node_fixture(&json!({
+                "id": node, "capabilities": { "backend": "firecracker" },
+            }))?;
+            let agent = agent_fixture::profile(json!({
+                "id": id(), "access": { "backend": "firecracker", "nodes": [node] },
+            }))?;
+            db.save_agent(&agent)?;
+            db.add_run_fixture(&json!({
+                "id": run, "status": "queued", "recoveryPending": true, "taskId": id(),
+                "snapshot": { "agent": agent },
+            }), None)?;
+            db.put_attempt_fixture(&json!({ "id": attempt, "runId": run, "nodeId": node }))?;
+            let mut checkpoint = json!({
+                "runnerId": attempt, "nodeId": node,
+                "prepared": { "backend": "firecracker", "isolated": true },
+                "controllerTurnId": id(), "providerFailureAttempt": attempt, "providerFailed": true,
+                "retryCause": crate::run_retry::Cause::classify(&json!({
+                    "codexErrorInfo": "other", "message": "workspace routing discovery timed out",
+                })).unwrap(),
+                "heldEnvironment": { "attempt": attempt, "generation": id(), "expiresAt": now() + 300_000 },
+            });
+            db.save_checkpoint_boundary(&run, &checkpoint)?;
+            assert!(renew_leases(db, &node, 60_000, None)?.is_empty());
+
+            let mut owner = db.attempt(&attempt)?.unwrap();
+            let old_expiry = now() + 40_000;
+            owner.lease_expires_at = Some(old_expiry);
+            owner.lease_duration_ms = Some(60_000);
+            db.save_attempt(&owner)?;
+            let deadline = now() + 15_000;
+            checkpoint["codexCloseLeaseUntil"] = json!(deadline);
+            checkpoint["recoveryDeadlineMs"] = json!(now() + 1_000);
+            db.save_checkpoint_boundary(&run, &checkpoint)?;
+            let leases = renew_leases(db, &node, 60_000, None)?;
+            assert_eq!(leases.len(), 1);
+            assert_eq!(leases[0].id, attempt);
+            assert!((1..=1_000).contains(&leases[0].grant.remaining_ms));
+            assert!(leases[0].grant.preserve_existing);
+            assert_eq!(serde_json::to_value(&leases[0])?["preserveExisting"], true);
+            let expiry = db.attempt(&attempt)?.unwrap().lease_expires_at.unwrap();
+            assert_eq!(expiry, old_expiry);
+            checkpoint["recoveryDeadlineMs"] = json!(now() + 30_000);
+            db.save_checkpoint_boundary(&run, &checkpoint)?;
+            let leases = renew_leases(db, &node, 60_000, None)?;
+            assert!((1_001..=15_000).contains(&leases[0].grant.remaining_ms));
+
+            checkpoint["codexCloseLeaseUntil"] = json!(now() - 1);
+            db.save_checkpoint_boundary(&run, &checkpoint)?;
+            assert!(renew_leases(db, &node, 60_000, None)?.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn native_lease_uses_the_proof_captured_before_refresh_published() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
@@ -72,7 +136,8 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
             let first = record_heartbeat(db, key, &body, None, &expected, Some(&previous))??;
             assert_eq!(first.leases.len(), 1);
             assert_eq!(first.leases[0].id, attempt);
-            assert!((1..=30_000).contains(&first.leases[0].remaining_ms));
+            assert!((1..=30_000).contains(&first.leases[0].grant.remaining_ms));
+            assert!(!first.leases[0].grant.preserve_existing);
             assert_eq!(
                 db.attempt(&attempt)?.unwrap().lease_expires_at,
                 Some(observed_at + 60_000),

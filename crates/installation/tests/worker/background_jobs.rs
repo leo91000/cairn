@@ -5,10 +5,12 @@ use cairn_installation::background_jobs::{
     controller::TurnReceipt,
     protocol::{Event, Request as JobRequest},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const QUOTA_FAILURE: &str =
     "Usage limit reached for Antigravity. Check this account's quota or connect another account.";
+
+const CODEX_ROUTING_FAILURE: &str = "workspace routing discovery timed out";
 
 struct JobsController {
     legacy: Arc<Controller>,
@@ -23,7 +25,10 @@ struct JobsController {
     hold_close: Option<tokio_util::sync::CancellationToken>,
     deadline: Option<DeadlineCase>,
     closed: AtomicBool,
+    delete_requested: AtomicBool,
     deleted: AtomicBool,
+    leases: AtomicUsize,
+    receipt_requested: tokio::sync::Notify,
 }
 
 fn invalid_control_response() -> Response {
@@ -38,6 +43,14 @@ fn invalid_control_response() -> Response {
 }
 
 impl JobsController {
+    fn turn_failure(&self, index: usize) -> Option<Value> {
+        if self.root.join("fail-provider-quota").exists() {
+            return Some(json!({ "message": QUOTA_FAILURE }));
+        }
+        (index == 0 && self.root.join("fail-codex-routing").exists())
+            .then(|| json!({ "message": CODEX_ROUTING_FAILURE, "codexErrorInfo": "other" }))
+    }
+
     async fn start(self: &Arc<Self>, plan: Value) {
         let turn = text(&plan, "turnId").to_owned();
         let mut turns = self.turns.lock().await;
@@ -67,11 +80,8 @@ impl JobsController {
             } else {
                 json!({"id":"answer","type":"agent_message","text":if index == 0 {"Background work started"} else {"Background completion observed"}})
             };
-            let output = if state.root.join("fail-provider-quota").exists() {
-                format!(
-                    "{}\n",
-                    json!({"type":"turn.failed","error":{"message":QUOTA_FAILURE}})
-                )
+            let output = if let Some(error) = state.turn_failure(index) {
+                format!("{}\n", json!({"type":"turn.failed","error":error}))
             } else {
                 format!(
                     "{}\n{}\n",
@@ -126,6 +136,11 @@ async fn serve_jobs_controller(
                 job_id: state.jobs.lock().await.lookup(&call_id),
             },
             JobRequest::JobStatus { request_id, job_id } => {
+                if state.root.join("fail-codex-routing").exists() {
+                    // No observation is available before the manager fences this attempt.
+                    state.activity.notify_one();
+                    return std::future::pending().await;
+                }
                 let outcome = state.jobs.lock().await.status(&job_id).unwrap();
                 Event::JobStatus {
                     request_id,
@@ -211,10 +226,17 @@ async fn serve_jobs_controller(
         let response = async {
             loop {
                 let completed = state.turn_completed.notified();
+                if !starting && state.root.join("hold-codex-receipt").exists() {
+                    state.receipt_requested.notify_one();
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    continue;
+                }
                 {
                     let turns = state.turns.lock().await;
-                    let Some((plan, _, done)) =
-                        turns.iter().find(|(plan, _, _)| plan["turnId"] == turn)
+                    let Some((index, (plan, _, done))) = turns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (plan, _, _))| plan["turnId"] == turn)
                     else {
                         return StatusCode::ACCEPTED.into_response();
                     };
@@ -226,7 +248,7 @@ async fn serve_jobs_controller(
                             attempt_id: text(plan, "id").into(),
                             generation: "fixture-generation".into(),
                             turn_id: turn.into(),
-                            code: i32::from(state.root.join("fail-provider-quota").exists()),
+                            code: i32::from(state.turn_failure(index).is_some()),
                             log_start: 0,
                             log_end: 2,
                         })
@@ -270,12 +292,18 @@ async fn serve_jobs_controller(
     }
     if request.method() == "POST" && path.starts_with("/runs/") && path.split('/').count() == 3 {
         let attempt = path.split('/').nth(2).unwrap();
-        if let Some((original, _, _)) = state.turns.lock().await.first() {
-            assert_eq!(
-                original["id"], attempt,
-                "Managed job continuation replaced its environment"
+        if let Some((latest, _, _)) = state.turns.lock().await.last() {
+            if latest["id"] == attempt {
+                return Json(json!({})).into_response();
+            }
+            assert!(
+                state.root.join("fail-codex-routing").exists(),
+                "Managed job continuation replaced its environment",
             );
-            return Json(json!({})).into_response();
+            assert!(
+                state.deleted.load(Ordering::SeqCst),
+                "Provider retry admitted before fencing the previous environment",
+            );
         }
         {
             let plan: Value = serde_json::from_slice(
@@ -296,6 +324,7 @@ async fn serve_jobs_controller(
         return Json(json!({})).into_response();
     }
     if request.method() == "DELETE" && path.starts_with("/runs/") {
+        state.delete_requested.store(true, Ordering::SeqCst);
         state.jobs.lock().await.close().await.unwrap();
         state.deleted.store(true, Ordering::SeqCst);
         if matches!(
@@ -309,14 +338,34 @@ async fn serve_jobs_controller(
         }
         return Json(json!({})).into_response();
     }
-    if path.ends_with("/wait") && state.root.join("fail-provider-quota").exists() {
-        // The provider turn has a receipt, while its environment is still
-        // alive. A full execution wait can only finish after manager cleanup.
-        state.quota_wait_started.notify_one();
-        while !state.deleted.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+    if path.ends_with("/wait") {
+        let attempt = path.split('/').nth(2);
+        let failed_attempt = state
+            .turns
+            .lock()
+            .await
+            .first()
+            .is_some_and(|(plan, _, _)| {
+                plan["id"].as_str() == attempt && state.turn_failure(0).is_some()
+            });
+        if failed_attempt {
+            // The provider turn has a receipt, while its environment is still
+            // alive. The full wait only finishes when the environment is closed.
+            state.quota_wait_started.notify_one();
+            while !state.deleted.load(Ordering::SeqCst) {
+                if state.root.join("fail-codex-routing").exists()
+                    && state.closed.load(Ordering::SeqCst)
+                    && !state.root.join("hold-codex-close-exit").exists()
+                {
+                    let code = tokio::fs::read_to_string(state.root.join("codex-environment-exit"))
+                        .await
+                        .map_or(0, |text| text.parse::<i32>().unwrap());
+                    return Json(json!({ "StatusCode": code })).into_response();
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            return Json(json!({ "StatusCode": 143, "PhysicalFinalized": true })).into_response();
         }
-        return Json(json!({ "StatusCode": 143, "PhysicalFinalized": true })).into_response();
     }
     if path.ends_with("/wait")
         && matches!(
@@ -341,6 +390,9 @@ async fn serve_jobs_controller(
             },
         }))
         .into_response();
+    }
+    if request.method() == "POST" && path.ends_with("/lease") {
+        state.leases.fetch_add(1, Ordering::SeqCst);
     }
     serve_controller(State(state.legacy.clone()), request).await
 }
@@ -455,7 +507,10 @@ async fn jobs_fixture(
         .then(tokio_util::sync::CancellationToken::new),
         deadline,
         closed: AtomicBool::new(false),
+        delete_requested: AtomicBool::new(false),
         deleted: AtomicBool::new(false),
+        leases: AtomicUsize::new(0),
+        receipt_requested: tokio::sync::Notify::new(),
     });
     let (listener, address) = common::bind().await;
     drop(service);
@@ -584,6 +639,284 @@ async fn verify_managed_turn_quota_failure(restart: bool) {
         .await
         .unwrap_err();
     assert!(next.is_conflict(), "{next:?}");
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn managed_codex_routing_retry_fences_jobs_and_reuses_the_session() {
+    verify_managed_codex_routing_retry(None).await;
+}
+
+#[tokio::test]
+async fn managed_codex_routing_retry_observes_close_after_graceful_restart() {
+    verify_managed_codex_routing_retry(Some(ManagedRetryRestart::Graceful)).await;
+}
+
+#[tokio::test]
+async fn managed_codex_routing_retry_observes_close_after_manager_crash() {
+    verify_managed_codex_routing_retry(Some(ManagedRetryRestart::Crash)).await;
+}
+
+#[tokio::test]
+async fn managed_codex_routing_retry_reads_a_pending_receipt_after_restart() {
+    verify_managed_codex_routing_retry(Some(ManagedRetryRestart::BeforeReceipt)).await;
+}
+
+#[tokio::test]
+async fn managed_codex_routing_retry_reads_a_pending_receipt_after_manager_crash() {
+    verify_managed_codex_routing_retry(Some(ManagedRetryRestart::CrashBeforeReceipt)).await;
+}
+
+#[tokio::test]
+async fn a_live_codex_failure_fences_the_guest_when_no_turn_receipt_arrives() {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    tokio::fs::write(state.root.join("hold-codex-receipt"), "")
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("fail-codex-routing"), "")
+        .await
+        .unwrap();
+    let chat = fixture.start_chat(message("Start the managed turn")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    let running = fixture
+        .until(&run, |run| run["sessionId"].is_string())
+        .await;
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+
+    let failed = tokio::time::timeout(Duration::from_secs(40), fixture.until_finished(&run))
+        .await
+        .unwrap();
+    assert_eq!(failed["status"], RunStatus::Failed);
+    assert_eq!(failed["error"], CODEX_ROUTING_FAILURE);
+    assert_eq!(failed["sessionId"], running["sessionId"]);
+    assert_eq!(failed["workspace"], running["workspace"]);
+    assert!(failed["retry"].is_null());
+    assert!(state.deleted.load(Ordering::SeqCst));
+    assert_eq!(state.turns.lock().await.len(), 1);
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_manager_crash_stops_a_managed_codex_turn_without_a_recorded_failure() {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    tokio::fs::write(state.root.join("hold-codex-receipt"), "")
+        .await
+        .unwrap();
+    let chat = fixture.start_chat(message("Start the managed turn")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"].is_string())
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), state.receipt_requested.notified())
+        .await
+        .unwrap();
+    assert_ne!(fixture.checkpoint(&run).await["providerFailed"], true);
+
+    fixture.stop(true).await;
+    eventually(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        async || state.deleted.load(Ordering::SeqCst).then_some(()),
+    )
+    .await;
+    server.abort();
+}
+
+enum ManagedRetryRestart {
+    Graceful,
+    Crash,
+    BeforeReceipt,
+    CrashBeforeReceipt,
+}
+
+async fn verify_managed_codex_routing_retry(restart: Option<ManagedRetryRestart>) {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    let service = fixture.service.clone();
+    let held_exit = state.root.join("hold-codex-close-exit");
+    let held_receipt = state.root.join("hold-codex-receipt");
+    let before_receipt = matches!(
+        restart,
+        Some(ManagedRetryRestart::BeforeReceipt | ManagedRetryRestart::CrashBeforeReceipt)
+    );
+    if restart.is_some() {
+        tokio::fs::write(&held_exit, "").await.unwrap();
+    }
+    if before_receipt {
+        tokio::fs::write(&held_receipt, "").await.unwrap();
+    }
+    let chat = fixture.start_chat(message("Start a managed job")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    let running = fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    let plan = state.turns.lock().await[0].0.clone();
+    assert_eq!(plan["environmentProtocol"], 1);
+    tokio::fs::write(state.root.join("fail-codex-routing"), "")
+        .await
+        .unwrap();
+    let job = workspace_call(
+        &plan,
+        "start_job",
+        json!({"name":"unfinished","command":"while true; do sleep 0.05; done"}),
+        71,
+    )
+    .await;
+    let job = text(&job, "jobId").to_owned();
+    tokio::time::timeout(Duration::from_secs(5), state.activity.notified())
+        .await
+        .unwrap();
+    if before_receipt {
+        tokio::time::timeout(Duration::from_secs(5), state.receipt_requested.notified())
+            .await
+            .unwrap();
+    }
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+
+    if let Some(restart) = restart {
+        eventually(
+            Duration::from_secs(15),
+            Duration::from_millis(20),
+            async || {
+                if before_receipt {
+                    (fixture.checkpoint(&run).await["providerFailed"] == true).then_some(())
+                } else {
+                    state.closed.load(Ordering::SeqCst).then_some(())
+                }
+            },
+        )
+        .await;
+        fixture
+            .stop(matches!(
+                restart,
+                ManagedRetryRestart::Crash | ManagedRetryRestart::CrashBeforeReceipt
+            ))
+            .await;
+        assert!(!state.delete_requested.load(Ordering::SeqCst));
+        if before_receipt {
+            tokio::fs::remove_file(held_receipt).await.unwrap();
+        }
+        let previous_leases = state.leases.load(Ordering::SeqCst);
+        fixture.start().await;
+        eventually(
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+            async || (state.leases.load(Ordering::SeqCst) > previous_leases).then_some(()),
+        )
+        .await;
+        assert!(!state.delete_requested.load(Ordering::SeqCst));
+        tokio::fs::remove_file(held_exit).await.unwrap();
+    }
+
+    let retry = fixture
+        .until(&run, |run| run["retry"]["attempt"] == 1)
+        .await;
+    assert_eq!(retry["retry"]["cause"]["message"], CODEX_ROUTING_FAILURE);
+    eventually(
+        Duration::from_secs(3),
+        Duration::from_millis(20),
+        async || {
+            let job = job.clone();
+            let outcome: Option<String> = service
+                .store
+                .read(move |db| {
+                    let outcome = db.0.query_row(
+                        "SELECT json_extract(outcome,'$.state') FROM background_jobs WHERE job_id=?",
+                        [job],
+                        |row| row.get(0),
+                    )?;
+                    Ok(outcome)
+                })
+                .await
+                .unwrap();
+            (state.deleted.load(Ordering::SeqCst) && outcome.as_deref() == Some("unknown"))
+                .then_some(())
+        },
+    )
+    .await;
+    let completed = fixture
+        .until(&run, |run| {
+            run["summary"] == "Background completion observed"
+        })
+        .await;
+    assert_eq!(completed["status"], RunStatus::Succeeded);
+    assert_eq!(completed["sessionId"], running["sessionId"]);
+    assert_eq!(completed["workspace"], running["workspace"]);
+    let turns = state.turns.lock().await;
+    assert_eq!(turns.len(), 2);
+    assert_ne!(turns[0].0["id"], turns[1].0["id"]);
+    let replacement = &turns[1].0;
+    assert_eq!(replacement["chat"]["sessionId"], running["sessionId"]);
+    assert_eq!(replacement["resumeWorkspace"], true);
+    assert_eq!(replacement["runId"], run);
+    assert_eq!(replacement["storage"]["owner"], run);
+    assert_eq!(replacement["cwd"], turns[0].0["cwd"]);
+    drop(turns);
+
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_failed_workspace_close_withdraws_the_scheduled_codex_retry() {
+    verify_codex_close_failure(
+        Some(DeadlineCase::FlushFailedOnDelete),
+        None,
+        "filesystem",
+        Some(1),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_unclean_environment_exit_prevents_the_codex_retry() {
+    for exit in [1, 143] {
+        verify_codex_close_failure(None, Some(exit), CODEX_ROUTING_FAILURE, None).await;
+    }
+}
+
+async fn verify_codex_close_failure(
+    deadline: Option<DeadlineCase>,
+    exit: Option<i32>,
+    expected_error: &str,
+    reserved_retry: Option<u64>,
+) {
+    let (mut fixture, state, server) = jobs_fixture(deadline).await;
+    let chat = fixture.start_chat(message("Start a managed turn")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    tokio::fs::write(state.root.join("fail-codex-routing"), "")
+        .await
+        .unwrap();
+    if let Some(code) = exit {
+        tokio::fs::write(state.root.join("codex-environment-exit"), code.to_string())
+            .await
+            .unwrap();
+    }
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+
+    let failed = fixture.until_finished(&run).await;
+    assert_eq!(failed["status"], RunStatus::Failed);
+    assert!(text(&failed, "error").contains(expected_error), "{failed}");
+    assert_eq!(failed["retry"]["attempt"].as_u64(), reserved_retry);
+    assert!(failed["retry"]["nextAttemptAt"].is_null());
+    assert!(state.deleted.load(Ordering::SeqCst));
+    assert!(state.closed.load(Ordering::SeqCst));
+    assert_eq!(state.turns.lock().await.len(), 1);
+
     fixture.stop(false).await;
     server.abort();
 }
