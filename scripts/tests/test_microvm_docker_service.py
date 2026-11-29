@@ -100,17 +100,31 @@ class DockerActivityTests(unittest.TestCase):
                 daemon = GUEST_DOCKER.Daemon(process)
                 self.assertEqual(daemon.observe(), b"0")
                 self.assertEqual(daemon.observe(), b"?")
-                probe.assert_called_with()
+                probe.assert_called_with(GUEST_DOCKER.ACTIVITY_TIMEOUT_SECONDS, require_socket=True)
 
                 daemon = GUEST_DOCKER.Daemon(process)
                 clock.return_value = GUEST_DOCKER.DAEMON_STARTUP_SECONDS
                 self.assertEqual(daemon.observe(), b"?")
-                probe.assert_called_with()
+                probe.assert_called_with(GUEST_DOCKER.ACTIVITY_TIMEOUT_SECONDS, require_socket=True)
 
                 daemon = GUEST_DOCKER.Daemon(process)
                 process.poll.return_value = 1
                 self.assertEqual(daemon.observe(), b"?")
-                probe.assert_called_with()
+                probe.assert_called_with(GUEST_DOCKER.ACTIVITY_TIMEOUT_SECONDS, require_socket=False)
+
+    def test_missing_socket_after_readiness_is_unknown(self):
+        process = Mock(poll=Mock(return_value=None))
+        daemon = GUEST_DOCKER.Daemon(process)
+        with patch.object(GUEST_DOCKER, "activity", return_value=b"1"):
+            self.assertEqual(daemon.observe(), b"1")
+
+        with tempfile.TemporaryDirectory() as root:
+            path = str(Path(root) / "lost.sock")
+            with patch.object(GUEST_DOCKER, "DOCKER_SOCKET", path):
+                self.assertEqual(GUEST_DOCKER.activity(), b"0")
+                self.assertEqual(daemon.observe(), b"?")
+                process.poll.return_value = 1
+                self.assertEqual(daemon.observe(), b"?")
 
     def test_activity_accepts_a_slow_successful_inventory(self):
         with tempfile.TemporaryDirectory() as root:

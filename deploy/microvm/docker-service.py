@@ -24,6 +24,8 @@ AGENT_ID = 1000
 # base64 expansion and the working directory.
 MAX_ACTIVATION_BYTES = 9 * 1024 * 1024
 ACTIVITY_WORKERS = 4
+# Leave headroom within the environment supervisor's two-second budget.
+ACTIVITY_TIMEOUT_SECONDS = 1.9
 # Cover the wrapper's 200 readiness polls with room for command startup.
 DAEMON_STARTUP_SECONDS = 25
 STARTUP_PROBE_SECONDS = 0.25
@@ -129,11 +131,10 @@ class DockerConnection(http.client.HTTPConnection):
         self.sock.connect(DOCKER_SOCKET)
 
 
-def activity(timeout=1.9, *, starting=False):
+def activity(timeout=ACTIVITY_TIMEOUT_SECONDS, *, require_socket=False):
     # Use Docker's socket directly so observing an idle guest cannot start it.
     if not os.path.exists(DOCKER_SOCKET):
-        return b"?" if starting else b"0"
-    # Leave headroom within the environment supervisor's two-second budget.
+        return b"?" if require_socket else b"0"
     connection = DockerConnection("localhost", timeout=timeout)
     try:
         connection.request("GET", "/containers/json")
@@ -165,22 +166,25 @@ class Daemon:
         )
 
     def observe(self):
-        if not self.starting():
-            return activity()
-
-        result = activity(STARTUP_PROBE_SECONDS, starting=True)
-        if result != b"?":
-            self.ready.set()
-            return result
-
-        # Docker binds its socket before it begins serving requests. Preserve
-        # the held environment while the managed daemon is still starting.
+        timeout = ACTIVITY_TIMEOUT_SECONDS
         if self.starting():
-            return b"1"
+            result = activity(STARTUP_PROBE_SECONDS, require_socket=True)
+            if result != b"?":
+                self.ready.set()
+                return result
 
-        # Another observer may have confirmed readiness, or startup may have
-        # ended while this probe was in flight. Stay within the probe budget.
-        return activity(1.9 - STARTUP_PROBE_SECONDS)
+            # Docker binds its socket before it begins serving requests. Preserve
+            # the held environment while the managed daemon is still starting.
+            if self.starting():
+                return b"1"
+
+            # Another observer may have confirmed readiness, or startup may have
+            # ended while this probe was in flight. Stay within the probe budget.
+            timeout -= STARTUP_PROBE_SECONDS
+
+        # A lost endpoint cannot establish that containers have stopped.
+        require_socket = self.ready.is_set() or self.process.poll() is None
+        return activity(timeout, require_socket=require_socket)
 
 
 def daemon_entry():

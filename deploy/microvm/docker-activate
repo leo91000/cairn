@@ -5,5 +5,5 @@ if [ "${1:-}" = docker-cli-plugin-metadata ]; then
   exit
 fi
 [ "$#" -eq 4 ] && [ "$1" = --config ] &&
-  [ "$2" = /oldroot/mnt/docker-config ] && [ "$3" = cairngueststart ]
+  [ "$2" = /oldroot/mnt/docker-config ] && [ "$3" = cairngueststart ] || exit 1
 exec /usr/bin/python3 -I -S /oldroot/mnt/docker-service.py activate "$4"
