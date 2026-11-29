@@ -131,7 +131,8 @@ jobs:
         timeout-minutes: 10
         run: pnpm test:e2e --project=journeys-chats tests/e2e/chats.spec.ts --grep 'same-provider quota resume' --workers=1 --fail-on-flaky-tests
       - name: Run rule editor and history journeys
-        timeout-minutes: 5
+        # On slower runners the final WebKit history case needs more than five minutes of suite time.
+        timeout-minutes: 7
         run: pnpm test:e2e --project=journeys-rules --project=layout-webkit-rules --workers=1 --retries=0 --fail-on-flaky-tests --output=test-results/rules-pages
       - name: Run existing rule editor journeys
         # The serial Chromium and WebKit selection can exceed five minutes.
