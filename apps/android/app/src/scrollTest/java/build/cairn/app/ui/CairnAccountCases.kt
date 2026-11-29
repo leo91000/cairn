@@ -236,7 +236,7 @@ abstract class CairnAccountCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty() && !model.value.state.value.busy
             }
-            compose.onNodeWithContentDescription("Atelier").performClick()
+            compose.onNodeWithContentDescription("Réglages").performClick()
             compose.onNodeWithText("Agents").performClick()
             compose.onNodeWithText("Agent selection-home").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Créer un agent").performScrollTo().assertIsDisplayed()
@@ -261,11 +261,12 @@ abstract class CairnAccountCases {
             compose.onNodeWithContentDescription("Fermer Connexion").performClick()
             assertFalse(homeFile.exists())
             compose.onNodeWithText("Agent selection-home").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Atelier").performClick()
+            compose.onNodeWithContentDescription("Réglages").performClick()
             compose.onNodeWithText("Connexions").assertDoesNotExist()
-            compose.onNodeWithText("Nodes et ressources").assertDoesNotExist()
+            compose.onNodeWithText("Plugins").assertDoesNotExist()
+            compose.onNodeWithText("Nœuds").assertDoesNotExist()
             compose.onNodeWithText("Serveurs MCP").assertDoesNotExist()
-            compose.onNodeWithText("Paramètres").performScrollTo().performClick()
+            compose.onNodeWithText("Paramètres et accès").performScrollTo().performClick()
             compose.waitUntil(30000) { compose.onNodeWithText("Apparence").isDisplayed() }
             compose.onNodeWithText("Apparence").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Mises à jour").performScrollTo().assertIsDisplayed()
@@ -330,8 +331,8 @@ abstract class CairnAccountCases {
             assertFalse(workFile.exists())
             compose.onNode(installationHeader("Maison", "En ligne")).assertIsDisplayed()
             compose.onNodeWithText("Agent selection-work").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Atelier").performClick()
-            compose.onNodeWithContentDescription("Paramètres").assertExists()
+            compose.onNodeWithContentDescription("Réglages").performClick()
+            compose.onNodeWithText("Paramètres et accès").assertExists()
 
             accessibleInstallations.set(
                 """[{"id":"selection-home","name":"Maison","role":"member","online":true}]"""
@@ -345,10 +346,11 @@ abstract class CairnAccountCases {
                     model.value.state.value.installation?.role == InstallationRole.Member &&
                     !model.value.state.value.busy
             }
-            compose.onNodeWithContentDescription("Atelier").performClick()
-            compose.onNodeWithText("Paramètres").assertExists()
+            compose.onNodeWithContentDescription("Réglages").performClick()
+            compose.onNodeWithText("Paramètres et accès").assertExists()
             compose.onNodeWithText("Connexions").assertDoesNotExist()
-            compose.onNodeWithText("Nodes et ressources").assertDoesNotExist()
+            compose.onNodeWithText("Plugins").assertDoesNotExist()
+            compose.onNodeWithText("Nœuds").assertDoesNotExist()
 
             accessibleInstallations.set("[]")
             compose.runOnIdle { model.value.perform { refreshInstallations() } }
@@ -358,7 +360,7 @@ abstract class CairnAccountCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty() && !model.value.state.value.busy
             }
-            compose.onNodeWithContentDescription("Atelier").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Réglages").assertDoesNotExist()
             compose.onNodeWithText("Ajouter une installation").assertIsDisplayed()
             assertTrue(model.value.state.value.session.authenticated)
         }
@@ -527,7 +529,7 @@ abstract class CairnAccountCases {
                     .isNotEmpty() &&
                     !vm.state.value.busy &&
                     compose
-                        .onAllNodesWithContentDescription("Atelier")
+                        .onAllNodesWithContentDescription("Réglages")
                         .fetchSemanticsNodes()
                         .isNotEmpty()
             }
@@ -544,7 +546,7 @@ abstract class CairnAccountCases {
             compose.onNodeWithContentDescription("Fermer Connexion").performClick()
             assertTrue(vault.read(server.url("/").toString()).orEmpty().contains("account-fixture"))
             assertTrue(paths.contains("/api/installations/home/api/agents"))
-            compose.onNodeWithContentDescription("Atelier").performClick()
+            compose.onNodeWithContentDescription("Réglages").performClick()
             compose.onNodeWithText("Se déconnecter").performScrollTo().performClick()
             compose.onNodeWithText("Se déconnecter ?").assertIsDisplayed()
             compose.onNodeWithText("Confirmer").performClick()

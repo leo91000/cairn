@@ -186,8 +186,6 @@ class FilPagerDeviceTest {
                 CairnTheme("light") { CairnApp(vm = vm) }
             }
             try {
-                waitText("Tout")
-                compose.onNodeWithText("Tout").performClick()
                 waitText("Revue quotidienne")
                 compose.onNodeWithText("Revue quotidienne").performClick()
                 waitPage("chat-page:a05f5991-ec1e-57a2-a8e5-ec314581a110")

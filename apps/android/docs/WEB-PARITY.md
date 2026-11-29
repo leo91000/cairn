@@ -1,5 +1,25 @@
 # Android 0.6.0 / web parity
 
+## Navigation, Fil et Réglages (2026-11-29)
+
+Le Fil affiche une liste de conversations actives en sections repliables
+**Besoin de vous**, **À lire**, **En cours**, **En attente** et **Récent**.
+Les sections vides sont masquées. **Récent** est repliée par défaut et Android
+mémorise l’état des sections sur l’appareil. **Tout marquer lu** agit sur la
+section **À lire** en réutilisant les marques de lecture du compte. Une
+conversation déléguée reste sous la conversation qui
+l’a lancée lorsque les deux figurent dans la même section. La recherche du Fil
+trouve aussi les conversations des sections repliées.
+
+**Atelier** devient **Réglages**, avec les groupes **Espace de travail**,
+**Activité** et **Installation et compte**. Les destinations existantes
+restent accessibles selon le rôle dans l’installation.
+
+Le web passe à une barre latérale unique, retire sa barre supérieure et
+affiche les réglages dans un mode de la barre latérale. Android conserve son
+dock sur téléphone et son rail sur grand écran. Ses destinations principales
+s’affichent sans barre supérieure et les réglages s’ouvrent sur leur propre écran.
+
 ## Programmations et Fil (ADR-0094)
 
 Web et Android ouvrent **Programmer un agent** depuis les Règles. Le formulaire

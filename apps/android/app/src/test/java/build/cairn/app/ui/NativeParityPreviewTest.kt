@@ -297,8 +297,7 @@ class NativeParityPreviewTest {
                 }
             }
             try {
-                waitText("Tout")
-                compose.onNodeWithText("Tout").performClick()
+                compose.openRecentFilSection()
                 waitText(chat.title)
                 if (!wide) {
                     compose.onNodeWithText(chat.title).performClick()
