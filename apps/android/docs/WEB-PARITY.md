@@ -47,6 +47,13 @@ Public MCP and `cairn_installation` use the same stop and cancellation actions.
 
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
 
+For clients using CIMD, both consent screens show the client document's domain
+alongside the redirect destination. Android labels it « Domaine du client » and
+web labels it “Client domain”. External MCP connections select CIMD automatically
+on both platforms through the shared installation OAuth service. The public MCP
+and `cairn_installation` already use the same connection settings operations;
+OAuth consent stays with the signed-in person.
+
 Web and Android share the Signal Pur presentation for account sign-in and MCP OAuth
 authorization: a calm beacon backdrop, unified provider order (passkey first, then
 Google and GitHub with brand marks, then email code), an 8-digit segmented code

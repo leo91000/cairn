@@ -6,7 +6,7 @@ use crate::{
     mcp_client::{Client, MODERN, modern_meta},
     mcps::{
         Mcps, callback_url, cancel_pending,
-        record::{ConnectionState, McpSecrets, McpServer, OAuthDiscovery, PendingAuthorization},
+        record::{ConnectionState, McpServer, OAuthDiscovery, PendingAuthorization},
     },
     network,
     rpc::jsonrpc::{Frame, Message},
@@ -22,9 +22,14 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::LazyLock};
 
+#[cfg(test)]
+mod tests;
+
 /// Pending authorizations expire after ten minutes.
 const PENDING_TTL_MS: i64 = 600_000;
 const EXPIRED: &str = "Authorization session expired. Start again from MCPs.";
+pub(crate) const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
+pub(crate) const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider, then replace its OAuth client credentials or remove the saved credentials before connecting again.";
 
 static RESOURCE_METADATA: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
     // An absolute metadata URL requires quotes in an auth parameter. Read the
@@ -313,11 +318,12 @@ async fn authorization_metadata(
     Ok(metadata)
 }
 
-/// OAuth client credentials: configured on the connection or dynamically registered.
+/// Credentials for a configured, dynamically registered or CIMD client.
 struct OAuthClient {
     id: String,
     secret: String,
     auth_method: String,
+    cimd: bool,
 }
 
 impl OAuthClient {
@@ -326,6 +332,16 @@ impl OAuthClient {
             id: text(client, "client_id").to_owned(),
             secret: text(client, "client_secret").to_owned(),
             auth_method: text(client, "token_endpoint_auth_method").to_owned(),
+            cimd: false,
+        }
+    }
+
+    fn cimd(id: String) -> Self {
+        Self {
+            id,
+            secret: String::new(),
+            auth_method: "none".into(),
+            cimd: true,
         }
     }
 }
@@ -333,7 +349,7 @@ impl OAuthClient {
 #[derive(Serialize)]
 struct ClientRegistration<'a> {
     client_name: &'static str,
-    redirect_uris: [String; 1],
+    redirect_uris: [&'a str; 1],
     grant_types: [&'static str; 2],
     response_types: [&'static str; 1],
     token_endpoint_auth_method: &'static str,
@@ -342,16 +358,16 @@ struct ClientRegistration<'a> {
 }
 
 async fn register(
-    s: &Service,
     server: &McpServer,
     endpoint: &str,
+    redirect_uri: &str,
     authorize: Authorization,
 ) -> Result<Value> {
     authorize.recheck().await?;
     valid_url(server, endpoint)?;
     let registration = ClientRegistration {
         client_name: "Cairn",
-        redirect_uris: [callback_url(s).await?],
+        redirect_uris: [redirect_uri],
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
         token_endpoint_auth_method: "none",
@@ -375,6 +391,11 @@ async fn register(
             "OAuth server returned invalid client information.",
         ));
     }
+    if client.get("redirect_uris").is_some() && !includes_redirect(&client, redirect_uri) {
+        return Err(Error::bad(
+            "The OAuth provider did not register Cairn's callback URL.",
+        ));
+    }
     Ok(client)
 }
 
@@ -383,21 +404,77 @@ async fn client(
     server: &McpServer,
     discovery: &OAuthDiscovery,
     authorize: Authorization,
+    authorization_redirect: Option<&str>,
 ) -> Result<OAuthClient> {
     let secrets = s.mcps.server_secrets(s, &server.id).await?;
+    let issuer = discovery.server("issuer");
     if !server.client_id.is_empty() {
+        match secrets.client_issuer.as_deref() {
+            Some(previous) if previous != issuer => {
+                return Err(Error::unauthorized(ISSUER_CHANGED));
+            }
+            None if authorization_redirect.is_some() => {
+                s.mcps
+                    .update_secrets_live(
+                        s,
+                        &server.id,
+                        |secrets| {
+                            secrets.client_issuer = Some(issuer.to_owned());
+                        },
+                        authorize,
+                    )
+                    .await?;
+            }
+            // A legacy refresh can use its stored discovery without writing
+            // credentials before the token exchange is complete.
+            _ => {}
+        }
         return Ok(OAuthClient {
             id: server.client_id.clone(),
             secret: secrets.client_secret().to_owned(),
             auth_method: String::new(),
+            cimd: false,
         });
     }
-    if let Some(client) = secrets
-        .client
-        .as_ref()
-        .filter(|c| !text(c, "client_id").is_empty())
+    if let Some(id) = secrets.cimd_client_id {
+        return Ok(OAuthClient::cimd(id));
+    }
+    if let Some(callback) = authorization_redirect
+        && discovery.server_flag("client_id_metadata_document_supported")
+        && let Some((origin, installation)) =
+            crate::relay::beacon_address(&s.config.data_dir).await?
+        && public_cimd_origin(&origin)
     {
+        let id = cairn_protocol::mcp_oauth::client_metadata_url(&origin, &installation);
+        authorize.recheck().await?;
+        if has_cimd_document(s, &id, callback).await {
+            if !discovery.authorization_server_metadata["code_challenge_methods_supported"]
+                .as_array()
+                .is_some_and(|methods| methods.iter().any(|method| method == "S256"))
+            {
+                return Err(Error::bad(
+                    "The OAuth provider must advertise S256 PKCE for CIMD.",
+                ));
+            }
+            return Ok(OAuthClient::cimd(id));
+        }
+    }
+    let registration_matches = secrets.client_issuer.as_deref() == Some(issuer)
+        || (authorization_redirect.is_none() && secrets.client_issuer.is_none());
+    if let Some(client) = secrets.client.as_ref().filter(|registration| {
+        registration_matches
+            && !text(registration, "client_id").is_empty()
+            && authorization_redirect.is_none_or(|callback| {
+                match secrets.registration_redirect_uri.as_deref() {
+                    Some(registered) => callback == registered,
+                    None => includes_redirect(registration, callback),
+                }
+            })
+    }) {
         return Ok(OAuthClient::from_registration(client));
+    }
+    if authorization_redirect.is_none() && secrets.client.is_some() {
+        return Err(Error::unauthorized(ISSUER_CHANGED));
     }
     let endpoint = discovery.server("registration_endpoint");
     if endpoint.is_empty() {
@@ -405,18 +482,88 @@ async fn client(
             "Enter an OAuth client ID registered with this provider.",
         ));
     }
-    let client = register(s, server, endpoint, authorize.clone()).await?;
+    let redirect_uri = match authorization_redirect {
+        Some(redirect) => redirect.to_owned(),
+        None => callback_url(s).await?,
+    };
+    let client = register(server, endpoint, &redirect_uri, authorize.clone()).await?;
     let registered = OAuthClient::from_registration(&client);
     authorize.recheck().await?;
     s.mcps
         .update_secrets_live(
             s,
             &server.id,
-            |secrets| secrets.client = Some(client),
+            |secrets| {
+                secrets.client = Some(client);
+                secrets.client_issuer = Some(issuer.to_owned());
+                secrets.registration_redirect_uri = Some(redirect_uri);
+            },
             authorize,
         )
         .await?;
     Ok(registered)
+}
+
+fn public_cimd_origin(origin: &str) -> bool {
+    url::Url::parse(origin).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host().is_some_and(|host| match host {
+                url::Host::Domain(host) => {
+                    let host = host.trim_end_matches('.');
+                    host.contains('.')
+                        && ![
+                            ".localhost",
+                            ".local",
+                            ".home.arpa",
+                            ".invalid",
+                            ".test",
+                            ".example",
+                        ]
+                        .into_iter()
+                        .any(|suffix| host.ends_with(suffix))
+                        && host != "home.arpa"
+                }
+                url::Host::Ipv4(ip) => !network::private(ip.into()) && !ip.is_documentation(),
+                url::Host::Ipv6(ip) => !network::private(ip.into()),
+            })
+    })
+}
+
+async fn has_cimd_document(_s: &Service, id: &str, callback: &str) -> bool {
+    let matches = |document: &Value| {
+        document["client_id"] == id
+            && !text(document, "client_name").is_empty()
+            && includes_redirect(document, callback)
+    };
+    #[cfg(test)]
+    if let Some(document) = _s.mcps.cimd_fixture_documents.lock().await.get(id) {
+        return matches(document);
+    }
+
+    // Check the public Beacon route before choosing CIMD. A claimed HTTPS
+    // origin by itself does not make its document reachable or deployed.
+    let mut headers = HeaderMap::new();
+    headers.insert("accept", HeaderValue::from_static("application/json"));
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        network::fetch_with_response_limit(
+            id,
+            Method::GET,
+            headers,
+            None,
+            false,
+            Some(16 * 1024),
+            |_, _| {},
+        ),
+    )
+    .await;
+    matches!(response, Ok(Ok(response)) if response.status == 200 && response.json().is_ok_and(|document| matches(&document)))
+}
+
+fn includes_redirect(document: &Value, callback: &str) -> bool {
+    document["redirect_uris"]
+        .as_array()
+        .is_some_and(|uris| uris.iter().any(|uri| uri == callback))
 }
 
 /// Applies the client's token endpoint authentication: HTTP Basic credentials
@@ -478,7 +625,7 @@ async fn exchange(
     discovery: &OAuthDiscovery,
     authorize: Authorization,
 ) -> Result<()> {
-    let client = client(s, server, discovery, authorize.clone()).await?;
+    let client = client(s, server, discovery, authorize.clone(), None).await?;
     parameters.insert("client_id".into(), client.id.clone());
     let authorization = authenticate_client(&client, discovery, &mut parameters)?;
     parameters.insert("resource".into(), discovery.resource().to_owned());
@@ -501,6 +648,18 @@ async fn exchange(
     )
     .await?;
     if !(200..300).contains(&response.status) {
+        if client.cimd && response.status == 503 {
+            return Err(Error::bad_gateway(
+                "The OAuth provider is temporarily unavailable. Try again.",
+            ));
+        }
+        if client.cimd
+            && response
+                .json()
+                .is_ok_and(|body| cimd_refused(text(&body, "error")))
+        {
+            return Err(Error::unauthorized(CIMD_REFUSED));
+        }
         return Err(Error::unauthorized("Sign in to connect this server."));
     }
     let mut tokens = response.json()?;
@@ -542,6 +701,11 @@ pub(crate) async fn refresh_authorized(
     }
     let discovery = match secrets.discovery.clone() {
         Some(discovery) => discovery,
+        None if !server.client_id.is_empty() => {
+            return Err(Error::unauthorized(
+                "The OAuth issuer is unknown. Connect this server again.",
+            ));
+        }
         None => discover(s, server, authorize.clone()).await?,
     };
     let parameters = HashMap::from([
@@ -552,20 +716,19 @@ pub(crate) async fn refresh_authorized(
 }
 
 /// The authorization endpoint URL with PKCE, state, resource and scope parameters.
-async fn authorization_url(
-    s: &Service,
+fn authorization_url(
     server: &McpServer,
     discovery: &OAuthDiscovery,
     client: &OAuthClient,
     verifier: &str,
     nonce: &str,
+    redirect_uri: &str,
 ) -> Result<url::Url> {
-    let redirect_uri = callback_url(s).await?;
     let mut url = valid_url(server, discovery.server("authorization_endpoint"))?;
     url.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
         ("client_id", &client.id),
-        ("redirect_uri", &redirect_uri),
+        ("redirect_uri", redirect_uri),
         ("code_challenge", &digest(verifier)),
         ("code_challenge_method", "S256"),
         ("state", nonce),
@@ -615,7 +778,8 @@ impl Mcps {
         s.store
             .write(move |db| cancel_pending(db, &connection_id))
             .await?;
-        self.update_secrets(s, id, McpSecrets::clear_authorization)
+        let manual_client = !server.client_id.is_empty();
+        self.update_secrets(s, id, |secrets| secrets.clear_authorization(manual_client))
             .await?;
         server.reset_state(ConnectionState::NeedsAuth);
         self.put_server(s, &server).await?;
@@ -635,12 +799,31 @@ impl Mcps {
         native: bool,
     ) -> Result<Value> {
         let discovery = discover(s, server, Authorization::new(s, |_| Ok(()))).await?;
-        let client = client(s, server, &discovery, Authorization::new(s, |_| Ok(()))).await?;
+        let redirect_uri = callback_url(s).await?;
+        let client = client(
+            s,
+            server,
+            &discovery,
+            Authorization::new(s, |_| Ok(())),
+            Some(&redirect_uri),
+        )
+        .await?;
         let verifier = token();
         let nonce = token();
-        let url = authorization_url(s, server, &discovery, &client, &verifier, &nonce).await?;
-        self.update_secrets(s, &server.id, |secrets| secrets.verifier = Some(verifier))
-            .await?;
+        let url = authorization_url(
+            server,
+            &discovery,
+            &client,
+            &verifier,
+            &nonce,
+            &redirect_uri,
+        )?;
+        self.update_secrets(s, &server.id, |secrets| {
+            secrets.verifier = Some(verifier);
+            secrets.cimd_client_id = client.cimd.then_some(client.id);
+            secrets.oauth_redirect_uri = Some(redirect_uri);
+        })
+        .await?;
         let expires = now() + PENDING_TTL_MS;
         let pending = PendingAuthorization {
             connection_id: server.id.clone(),
@@ -769,7 +952,21 @@ impl Mcps {
                 "Connection settings changed. Start authorization again.",
             ));
         }
-        if parameters.contains_key("error") {
+        if let Some(error) = parameters.get("error") {
+            let secrets = self.server_secrets(s, &server.id).await?;
+            if secrets.cimd_client_id.is_some() {
+                let discovery = required(secrets.discovery, EXPIRED)?;
+                verify_callback_issuer(&discovery, parameters)?;
+                if cimd_refused(error) {
+                    self.failure(s, server, &Error::unauthorized(CIMD_REFUSED))
+                        .await?;
+                    return Ok("failed".into());
+                }
+                if error != "access_denied" {
+                    self.failure(s, server, &Error::unauthorized("The OAuth provider could not authorize this connection. Try again from MCPs.")).await?;
+                    return Ok("failed".into());
+                }
+            }
             return Ok("denied".into());
         }
         let code = parameters
@@ -796,18 +993,8 @@ impl Mcps {
             Some(discovery) if !secrets.verifier().is_empty() => discovery,
             _ => return Err(Error::bad("Authorization session expired.")),
         };
+        verify_callback_issuer(discovery, parameters)?;
         let expected = discovery.server("issuer");
-        let issuer_required =
-            discovery.server_flag("authorization_response_iss_parameter_supported");
-        let issuer_mismatch = parameters
-            .get("iss")
-            .is_some_and(|issuer| issuer != expected)
-            || (issuer_required && !parameters.contains_key("iss"));
-        if issuer_mismatch {
-            return Err(Error::bad(
-                "OAuth callback issuer does not match the authorization server.",
-            ));
-        }
         // Re-discover the issuer metadata before exchanging the code, binding it to
         // the issuer recorded at redirect time instead of trusting callback input.
         let metadata =
@@ -817,10 +1004,14 @@ impl Mcps {
                 "OAuth authorization server changed during sign-in.",
             ));
         }
+        let redirect_uri = match secrets.oauth_redirect_uri {
+            Some(ref redirect) => redirect.clone(),
+            None => callback_url(s).await?,
+        };
         let parameters = HashMap::from([
             ("grant_type".into(), "authorization_code".into()),
             ("code".into(), code.to_owned()),
-            ("redirect_uri".into(), callback_url(s).await?),
+            ("redirect_uri".into(), redirect_uri),
             ("code_verifier".into(), secrets.verifier().to_owned()),
         ]);
         exchange(
@@ -831,8 +1022,34 @@ impl Mcps {
             Authorization::new(s, |_| Ok(())),
         )
         .await?;
-        self.update_secrets(s, &server.id, |secrets| secrets.verifier = None)
-            .await?;
+        self.update_secrets(s, &server.id, |secrets| {
+            secrets.verifier = None;
+            secrets.oauth_redirect_uri = None;
+        })
+        .await?;
         Client::list_tools_live(s, server, Authorization::new(s, |_| Ok(()))).await
     }
+}
+
+fn cimd_refused(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_client" | "unauthorized_client" | "invalid_client_metadata"
+    )
+}
+
+fn verify_callback_issuer(
+    discovery: &OAuthDiscovery,
+    parameters: &HashMap<String, String>,
+) -> Result<()> {
+    let mismatch = match parameters.get("iss") {
+        Some(issuer) => issuer != discovery.server("issuer"),
+        None => discovery.server_flag("authorization_response_iss_parameter_supported"),
+    };
+    if mismatch {
+        return Err(Error::bad(
+            "OAuth callback issuer does not match the authorization server.",
+        ));
+    }
+    Ok(())
 }

@@ -291,6 +291,19 @@ test('Google and GitHub reuse an account, manage sign-in methods and preserve cl
     await expect(page.getByText('Elevated access', { exact: true })).toBeVisible()
     await expect(page.getByText(/edit, and delete installation data/)).toBeVisible()
 
+    await page.route('**/api/mcp/oauth/preview', async (route) => {
+      const response = await route.fetch()
+      const preview = await response.json()
+      await route.fulfill({
+        response,
+        json: { ...preview, client: { ...preview.client, client_domain: 'metadata.assistant.example' } },
+      })
+    })
+    await page.reload()
+    await expect(page.getByText('metadata.assistant.example', { exact: true })).toBeVisible()
+    await expect(page.getByText('https://evil.example/cb', { exact: true })).toBeVisible()
+    await page.unroute('**/api/mcp/oauth/preview')
+
     // A separate initiator receives the URL and polling secret, but opening it
     // in the victim's browser must not silently give that initiator a session.
     const native = await (await request.post(`${url}/api/account/oauth/github/start`, {

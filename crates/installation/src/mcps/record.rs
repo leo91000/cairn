@@ -45,6 +45,16 @@ pub struct McpSecrets {
     /// Dynamic client registration response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<Value>,
+    /// Callback submitted when this installation registered the DCR client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_issuer: Option<String>,
+    /// Stable identity selected for the current authorization and its refresh tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cimd_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_redirect_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery: Option<OAuthDiscovery>,
     /// Token endpoint response.
@@ -89,11 +99,21 @@ impl McpSecrets {
     }
 
     /// Forgets any OAuth sign-in so a new authorization starts from scratch.
-    pub fn clear_authorization(&mut self) {
+    pub fn clear_authorization(&mut self, manual_client: bool) {
+        if (manual_client || self.client.is_some()) && self.client_issuer.is_none() {
+            self.client_issuer = self
+                .discovery
+                .as_ref()
+                .map(|discovery| discovery.server("issuer"))
+                .filter(|issuer| !issuer.is_empty())
+                .map(str::to_owned);
+        }
         self.tokens = None;
         self.verifier = None;
         self.discovery = None;
         self.token_expires_at = None;
+        self.cimd_client_id = None;
+        self.oauth_redirect_uri = None;
     }
 }
 
