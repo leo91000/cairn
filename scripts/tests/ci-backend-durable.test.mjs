@@ -53,7 +53,9 @@ function fixture(t, mode = 'success', periodicDelayMs = 0) {
       if(${periodicDelayMs}>0&&JSON.parse(data).acquisition==='periodic') await new Promise(resolve=>setTimeout(resolve,${periodicDelayMs}));
       if(mode==='periodic-failure'&&JSON.parse(data).acquisition==='periodic'){console.error(process.env.ACTIONS_RUNTIME_TOKEN);process.exit(7)}
       if(mode===JSON.parse(data).acquisition+'-hang'){hang();await new Promise(()=>{})}
-      fs.writeFileSync(${JSON.stringify(sink)}+'/'+process.env.INPUT_NAME+'.json', data, {flag:'wx'});
+      // The publisher closes the immutable snapshot before starting this uploader.
+      // Link it into the sink atomically while rejecting duplicate names.
+      fs.linkSync(file, ${JSON.stringify(sink)}+'/'+process.env.INPUT_NAME+'.json');
       fs.appendFileSync(process.env.GITHUB_OUTPUT,'artifact-id<<receipt\\n123\\nreceipt\\nartifact-digest<<digest\\n'+'a'.repeat(64)+'\\ndigest\\n');
     }
   `)
