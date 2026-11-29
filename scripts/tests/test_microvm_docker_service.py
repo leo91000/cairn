@@ -85,46 +85,55 @@ class DockerActivityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = str(Path(root) / "docker.sock")
             daemon = GUEST_DOCKER.Daemon(Mock(poll=Mock(return_value=None)))
+            inventory_seen = threading.Event()
             with patch.object(GUEST_DOCKER, "DOCKER_SOCKET", path):
-                self.assertEqual(daemon.observe(), b"1")
+                self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"1")
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
                     listener.bind(path)
                     listener.listen()
                     # Moby listens on this socket before it serves HTTP.
-                    self.assertEqual(daemon.observe(), b"1")
+                    self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"1")
 
     def test_startup_preserves_real_inventory_and_has_a_deadline(self):
         process = Mock(poll=Mock(return_value=None))
+        inventory_seen = threading.Event()
         with patch.object(GUEST_DOCKER.time, "monotonic", return_value=0) as clock:
             with patch.object(GUEST_DOCKER, "activity", side_effect=[b"0", b"?", b"?", b"?"]) as probe:
                 daemon = GUEST_DOCKER.Daemon(process)
-                self.assertEqual(daemon.observe(), b"0")
-                self.assertEqual(daemon.observe(), b"?")
-                probe.assert_called_with(GUEST_DOCKER.ACTIVITY_TIMEOUT_SECONDS, require_socket=True)
+                self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"0")
+                self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"?")
+                probe.assert_called_with()
 
                 daemon = GUEST_DOCKER.Daemon(process)
                 clock.return_value = GUEST_DOCKER.DAEMON_STARTUP_SECONDS
-                self.assertEqual(daemon.observe(), b"?")
-                probe.assert_called_with(GUEST_DOCKER.ACTIVITY_TIMEOUT_SECONDS, require_socket=True)
+                self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"?")
+                probe.assert_called_with()
 
                 daemon = GUEST_DOCKER.Daemon(process)
                 process.poll.return_value = 1
-                self.assertEqual(daemon.observe(), b"?")
-                probe.assert_called_with(GUEST_DOCKER.ACTIVITY_TIMEOUT_SECONDS, require_socket=False)
+                self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"?")
+                probe.assert_called_with()
 
     def test_missing_socket_after_readiness_is_unknown(self):
-        process = Mock(poll=Mock(return_value=None))
-        daemon = GUEST_DOCKER.Daemon(process)
-        with patch.object(GUEST_DOCKER, "activity", return_value=b"1"):
-            self.assertEqual(daemon.observe(), b"1")
-
         with tempfile.TemporaryDirectory() as root:
             path = str(Path(root) / "lost.sock")
             with patch.object(GUEST_DOCKER, "DOCKER_SOCKET", path):
-                self.assertEqual(GUEST_DOCKER.activity(), b"0")
-                self.assertEqual(daemon.observe(), b"?")
-                process.poll.return_value = 1
-                self.assertEqual(daemon.observe(), b"?")
+                for startup_expired in (False, True):
+                    with self.subTest(startup_expired=startup_expired):
+                        inventory_seen = threading.Event()
+                        self.assertEqual(GUEST_DOCKER.observe_docker(None, inventory_seen), b"0")
+                        process = Mock(poll=Mock(return_value=None))
+                        daemon = GUEST_DOCKER.Daemon(process)
+                        if startup_expired:
+                            daemon.startup_deadline = 0
+                        with patch.object(GUEST_DOCKER, "activity", return_value=b"1"):
+                            self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"1")
+
+                        self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"?")
+                        process.poll.return_value = 1
+                        self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"?")
+                        replacement = GUEST_DOCKER.Daemon(process)
+                        self.assertEqual(GUEST_DOCKER.observe_docker(replacement, inventory_seen), b"?")
 
     def test_activity_accepts_a_slow_successful_inventory(self):
         with tempfile.TemporaryDirectory() as root:

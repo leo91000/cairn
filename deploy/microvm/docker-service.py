@@ -131,10 +131,11 @@ class DockerConnection(http.client.HTTPConnection):
         self.sock.connect(DOCKER_SOCKET)
 
 
-def activity(timeout=ACTIVITY_TIMEOUT_SECONDS, *, require_socket=False):
+def activity(timeout=ACTIVITY_TIMEOUT_SECONDS):
+    """Return None for a missing socket, or an observed inventory status."""
     # Use Docker's socket directly so observing an idle guest cannot start it.
     if not os.path.exists(DOCKER_SOCKET):
-        return b"?" if require_socket else b"0"
+        return None
     connection = DockerConnection("localhost", timeout=timeout)
     try:
         connection.request("GET", "/containers/json")
@@ -165,26 +166,31 @@ class Daemon:
             and self.process.poll() is None
         )
 
-    def observe(self):
-        timeout = ACTIVITY_TIMEOUT_SECONDS
-        if self.starting():
-            result = activity(STARTUP_PROBE_SECONDS, require_socket=True)
-            if result != b"?":
-                self.ready.set()
-                return result
 
-            # Docker binds its socket before it begins serving requests. Preserve
-            # the held environment while the managed daemon is still starting.
-            if self.starting():
+def observe_docker(daemon, inventory_seen):
+    if daemon is not None and daemon.starting():
+        result = activity(STARTUP_PROBE_SECONDS)
+        if result in (None, b"?"):
+            # Docker binds its socket before it begins serving requests.
+            if daemon.starting():
                 return b"1"
+            # Startup ended during the short probe. Use the remaining budget.
+            result = activity(ACTIVITY_TIMEOUT_SECONDS - STARTUP_PROBE_SECONDS)
+    else:
+        result = activity()
 
-            # Another observer may have confirmed readiness, or startup may have
-            # ended while this probe was in flight. Stay within the probe budget.
-            timeout -= STARTUP_PROBE_SECONDS
+    if result in (b"0", b"1"):
+        inventory_seen.set()
+        if daemon is not None:
+            daemon.ready.set()
+        return result
 
-        # A lost endpoint cannot establish that containers have stopped.
-        require_socket = self.ready.is_set() or self.process.poll() is None
-        return activity(timeout, require_socket=require_socket)
+    # A lost endpoint cannot establish that containers have stopped, even
+    # when a replacement daemon tries to start and fails.
+    daemon_alive = daemon is not None and daemon.process.poll() is None
+    if result is None and not inventory_seen.is_set() and not daemon_alive:
+        return b"0"
+    return b"?"
 
 
 def daemon_entry():
@@ -269,13 +275,13 @@ def observe_activity(listener, stopping, read_activity):
 def serve():
     daemon = None
     stopping = threading.Event()
+    inventory_seen = threading.Event()
 
     def stop(_signal, _frame):
         stopping.set()
 
     def read_activity():
-        current = daemon
-        return activity() if current is None else current.observe()
+        return observe_docker(daemon, inventory_seen)
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
