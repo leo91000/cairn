@@ -39,6 +39,29 @@ async fn concurrent_copy_reservations_never_spend_the_same_pool_capacity() {
     assert!(second_bytes < requested);
     drop((first, second));
     assert_eq!(controller.disk_growth().await.unwrap(), budget);
+
+    disk::use_active_allowances(&controller.state)
+        .await
+        .unwrap();
+    let active_budget = controller.disk_growth().await.unwrap();
+    let remaining = 128 * disk::MIB;
+    let active = crate::config::id();
+    controller.capacity.lock().await.register(
+        &active,
+        &crate::config::id(),
+        active_budget - remaining,
+    );
+    let (copy, independent) = controller
+        .reserve_copy(512 * disk::MIB, &controller.state, &policy, None)
+        .await
+        .unwrap();
+    assert_eq!(independent, remaining);
+    drop(copy);
+    let (_, within_grant) = controller
+        .reserve_copy(512 * disk::MIB, &controller.state, &policy, Some(&active))
+        .await
+        .unwrap();
+    assert_eq!(within_grant, 512 * disk::MIB);
 }
 
 #[test]

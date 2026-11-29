@@ -172,15 +172,14 @@ pub(super) fn prepared_seed_bound(
                     required_staging_bytes = required_staging_bytes.saturating_add(length);
                 }
             }
-            let work = if path.starts_with("home") {
-                &mut home
+            if let Ok(relative) = path.strip_prefix("home") {
+                if crate::native::home::persists_target(relative) {
+                    home.inodes += 1;
+                }
             } else if part_of_project {
-                &mut project
-            } else {
-                return;
-            };
-            work.payload_bytes = work.payload_bytes.saturating_add(length);
-            work.inodes += 1;
+                project.payload_bytes = project.payload_bytes.saturating_add(length);
+                project.inodes += 1;
+            }
         },
     )?;
     let payload = bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION));
@@ -203,8 +202,9 @@ pub(super) fn prepared_seed_bound(
         });
     }
     // The initial transfer includes attachments and prior staging generations.
-    // Only the current project and the provider home are copied into the quota.
-    home.inodes += skill_cache::MAX_ENTRIES as u64 + 8;
+    // Project contents and empty home mount targets consume work quota.
+    // Generated mount directories can be absent from the transferred tree.
+    home.inodes += 8;
     bound.required_staging_bytes = required_staging_bytes;
     bound.home = home;
     bound.project = project;
@@ -823,9 +823,10 @@ pub(super) async fn seed_with_stop(
         None
     };
     timing.next("storage_admission");
-    let (budget, sample) = if crate::native::enabled() {
+    let (budget, live_headroom, sample) = if crate::native::enabled() {
         let measured = std::time::Instant::now();
-        let sample = await_preparation(stop, crate::native::disk::staging_sample()).await?;
+        let sample =
+            await_preparation(stop, crate::native::disk::staging_sample(!native_initial)).await?;
         // Inbox refresh copies into an inode already mounted by the workload;
         // its received temporary tree and the replacement can coexist briefly.
         let available = if selection["kind"] == "inbox" {
@@ -835,10 +836,13 @@ pub(super) async fn seed_with_stop(
         };
         (
             SEED_BUDGET_BYTES.min(available),
+            (!native_initial
+                && crate::native::disk::active_allowances_only(&crate::native::state_dir()))
+            .then_some(available),
             sample.used_bytes.map(|bytes| (bytes, measured)),
         )
     } else {
-        (SEED_BUDGET_BYTES, None)
+        (SEED_BUDGET_BYTES, None, None)
     };
     let allocation = response
         .headers()
@@ -908,7 +912,8 @@ pub(super) async fn seed_with_stop(
     let mut remaining = reservation
         .as_ref()
         .filter(|_| reserved)
-        .map(|reserved| reserved.bytes.saturating_sub(entry_overhead));
+        .map(|reserved| reserved.bytes.saturating_sub(entry_overhead))
+        .or_else(|| live_headroom.map(|bytes| bytes.saturating_sub(entry_overhead)));
     if reserved {
         drop(storage_guard.take());
     }
@@ -1633,14 +1638,24 @@ mod seed_tests {
         }
         std::fs::write(project.join("source"), [0; 128]).unwrap();
         std::fs::write(home.join("config"), [0; 64]).unwrap();
+        std::fs::create_dir_all(home.join(".agents/skills/example")).unwrap();
+        std::fs::write(
+            home.join(".agents/skills/example/SKILL.md"),
+            b"frozen skill",
+        )
+        .unwrap();
+        std::fs::create_dir(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/.credentials.json"), b"transient").unwrap();
         std::fs::File::create(inbox.join("attachment"))
             .unwrap()
             .set_len(32 * 1024 * 1024)
             .unwrap();
         let bound = prepared_seed_bound(root.path(), &project, 0).unwrap();
         assert!(bound.staging_bytes > 32 * 1024 * 1024);
-        assert_eq!(bound.workload(false).payload_bytes, 192);
-        assert_eq!(bound.workload(true).payload_bytes, 64);
+        assert_eq!(bound.workload(false).payload_bytes, 128);
+        assert_eq!(bound.workload(true).payload_bytes, 0);
+        // Five mount targets, plus the generated scaffold budget.
+        assert_eq!(bound.workload(true).inodes, 5 + 8);
         assert_eq!(
             bound.workload(false).inodes,
             bound.workload(true).inodes + 2

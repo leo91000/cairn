@@ -36,11 +36,27 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
     // taking that same lock here would deadlock the caller.
     if path == "/staging-budget" && method == "GET" {
         let started = std::time::Instant::now();
+        let live = request.uri().query() == Some("scope=live");
         let sample = async {
             let limit = controller.disk_limit().await?;
             let used = disk::used(&controller.data, &controller.state).await?;
+            let available = disk::available(limit, used);
+            let available_bytes = if live && disk::active_allowances_only(&controller.state) {
+                let physical = disk::physical_headroom(
+                    &controller.state,
+                    &controller.data,
+                    &storage::policy::Policy::default(),
+                    None,
+                )?;
+                let (budget, physical) = controller
+                    .independent_copy_limits(&controller.data, available, physical)
+                    .await?;
+                budget.min(physical.saturating_sub(disk::MIB))
+            } else {
+                available
+            };
             Ok::<_, Error>(disk::StagingSample {
-                available_bytes: disk::available(limit, used),
+                available_bytes,
                 used_bytes: Some(used),
             })
         }

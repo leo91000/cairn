@@ -110,7 +110,7 @@ pub(super) fn physical_reserve(
     }
 }
 
-pub(super) fn active_allowances_only(state: &Path) -> bool {
+pub(crate) fn active_allowances_only(state: &Path) -> bool {
     std::fs::read_to_string(state.join(ACTIVE_ALLOWANCES))
         .is_ok_and(|saved| saved == crate::nodes::component_runtime())
 }
@@ -948,7 +948,7 @@ pub(crate) async fn observed_lock(
 /// Called with the storage lock held, before receiving a temporary seed. A
 /// missing or incompatible controller cannot authorize unbounded staging.
 pub(crate) async fn staging_budget() -> Result<u64> {
-    Ok(staging_sample().await?.available_bytes)
+    Ok(staging_sample(false).await?.available_bytes)
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -958,19 +958,26 @@ pub(crate) struct StagingSample {
     pub used_bytes: Option<u64>,
 }
 
-pub(crate) async fn staging_sample() -> Result<StagingSample> {
-    staging_sample_from(&crate::nodes::local_client()?, "http://localhost").await
+pub(crate) async fn staging_sample(live: bool) -> Result<StagingSample> {
+    staging_sample_from(&crate::nodes::local_client()?, "http://localhost", live).await
 }
 
 #[cfg(test)]
 pub(super) async fn staging_budget_from(client: &reqwest::Client, origin: &str) -> Result<u64> {
-    Ok(staging_sample_from(client, origin).await?.available_bytes)
+    Ok(staging_sample_from(client, origin, false)
+        .await?
+        .available_bytes)
 }
 
-async fn staging_sample_from(client: &reqwest::Client, origin: &str) -> Result<StagingSample> {
+async fn staging_sample_from(
+    client: &reqwest::Client,
+    origin: &str,
+    live: bool,
+) -> Result<StagingSample> {
     let started = std::time::Instant::now();
+    let suffix = if live { "?scope=live" } else { "" };
     let response = client
-        .get(format!("{origin}/staging-budget"))
+        .get(format!("{origin}/staging-budget{suffix}"))
         .timeout(Duration::from_secs(30))
         .send()
         .await

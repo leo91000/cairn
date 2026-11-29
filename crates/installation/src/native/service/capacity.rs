@@ -89,6 +89,35 @@ impl Controller {
         ))
     }
 
+    /// An independent copy cannot borrow the capacity already promised to
+    /// active workloads. Without a joint observation, charge their whole grants.
+    pub(super) async fn independent_copy_limits(
+        &self,
+        filesystem: &Path,
+        budget: u64,
+        physical: u64,
+    ) -> Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        if !disk::active_allowances_only(&self.state) {
+            return Ok((budget, physical));
+        }
+        let pool = workspace::data_root(&self.state);
+        let pool = if pool.try_exists()? {
+            &pool
+        } else {
+            &self.state
+        };
+        let capacity = self.capacity.lock().await;
+        let reserved = capacity.promised_bytes();
+        let shares_pool = std::fs::metadata(filesystem)?.dev() == std::fs::metadata(pool)?.dev();
+        let physical = if shares_pool {
+            physical.saturating_sub(reserved)
+        } else {
+            physical
+        };
+        Ok((budget.saturating_sub(reserved), physical))
+    }
+
     #[cfg(test)]
     pub(super) async fn usage(&self) -> Result<Value> {
         let used = disk::actual_used(&self.data, &self.state).await?;
@@ -159,11 +188,13 @@ impl Controller {
         } else {
             0
         };
-        let home = disk::bytes_if_present(&self.data.join("runs").join(run).join("home")).await?;
-        let incoming = seed.saturating_add(home);
-        let private_bytes = current
-            .saturating_add(project_bytes.unwrap_or(seed))
-            .saturating_add(home);
+        let home = self.data.join("runs").join(run).join("home");
+        let targets =
+            tokio::task::spawn_blocking(move || super::super::home::preparation_bytes(&home))
+                .await
+                .map_err(Error::internal)??;
+        let incoming = seed.saturating_add(targets).saturating_add(2 * 5120);
+        let private_bytes = current.saturating_add(project_bytes.unwrap_or(seed));
         if private_bytes > self.disk_budget(plan) {
             return Err(Error::conflict(
                 "Retained native work leaves insufficient disk allowance for this preparation.",
@@ -301,9 +332,14 @@ impl Controller {
     ) -> Result<(disk::Preparation, u64)> {
         let _pool = disk::observed_lock(&self.state, "native_storage_reserve_copy", "").await?;
         let physical = disk::physical_headroom(&self.state, filesystem, policy, None)?;
-        let budget = maximum
-            .min(self.disk_growth().await?)
-            .min(physical.saturating_sub(disk::MIB));
+        let growth = self.disk_growth().await?;
+        let (growth, physical) = if workload_attempt.is_some() {
+            (growth, physical)
+        } else {
+            self.independent_copy_limits(filesystem, growth, physical)
+                .await?
+        };
+        let budget = maximum.min(growth).min(physical.saturating_sub(disk::MIB));
         let reservation = if let Some(attempt) = workload_attempt {
             disk::Preparation::reserve_work_copy(&self.state, attempt, budget, filesystem).await?
         } else {

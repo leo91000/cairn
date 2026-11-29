@@ -129,7 +129,6 @@ pub(crate) fn waiting_for_scheduled_retirement(
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM records, json_each(records.data, '$.nodes') AS n
          WHERE records.kind=?1 AND n.value=?2
-         AND json_extract(records.data, '$.fenced')=1 AND json_extract(records.data, '$.local')=1
          AND coalesce(json_extract(records.data, '$.retryAfter'), 0)<=?3)",
         )?
         .query_row(rusqlite::params![RETIREMENTS, node, now()], |row| {
@@ -1380,21 +1379,29 @@ mod tests {
                     .unwrap()
                 };
                 let at = now();
-                db.put(
-                    RETIREMENTS,
-                    &json!({
-                        "id": "scheduled", "nodes": ["node"], "fenced": true, "local": true,
-                    }),
-                )?;
-                assert!(waiting_for_scheduled_retirement(
-                    db,
-                    "node",
-                    &stamp(10),
-                    at
-                )?);
+                let mut retirement = json!({ "id": "scheduled", "nodes": ["node"] });
+                for (fenced, detached) in [(false, false), (true, false), (true, true)] {
+                    retirement["fenced"] = fenced.into();
+                    retirement["local"] = detached.into();
+                    db.put(RETIREMENTS, &retirement)?;
+                    assert!(waiting_for_scheduled_retirement(
+                        db,
+                        "node",
+                        &stamp(10),
+                        at
+                    )?);
+                }
                 assert!(!waiting_for_scheduled_retirement(
                     db,
                     "other",
+                    &stamp(10),
+                    at
+                )?);
+                retirement["retryAfter"] = (at + RETRY_MS).into();
+                db.put(RETIREMENTS, &retirement)?;
+                assert!(!waiting_for_scheduled_retirement(
+                    db,
+                    "node",
                     &stamp(10),
                     at
                 )?);

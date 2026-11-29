@@ -1068,6 +1068,7 @@ struct PreparationCapacity {
     pending: u64,
     work_inodes: u64,
     verified_quota: bool,
+    fits_quota: bool,
     fits: bool,
 }
 
@@ -1188,7 +1189,10 @@ impl Snapshot {
             pending,
             work_inodes,
             verified_quota,
-            fits: inodes_fit && quota_fits,
+            fits_quota: quota_fits,
+            // Existing home targets may already be present. Let the
+            // controller measure their actual cost on a normal resume.
+            fits: inodes_fit && (resume || quota_fits),
         })
     }
 
@@ -1395,7 +1399,7 @@ impl Snapshot {
             let Some(staging) = staging.filter(|_| can_expire) else {
                 continue;
             };
-            if !staging.verified_quota {
+            if !staging.verified_quota || !inspect_source && !staging.fits_quota {
                 continue;
             }
             if !staging_fits
@@ -2916,6 +2920,29 @@ mod tests {
                     legacy_plan.work_inodes,
                     staging.work_quota.inode_limit(8 * 1024 * MIB)
                 );
+                assert_eq!(snapshot.select(db, &legacy, true)?.node["id"], primary);
+                legacy_sample.stamp = Some(pressure_sample.stamp.clone());
+                legacy_sample.staging = Some(staging);
+                legacy_sample.retained_quota.insert(
+                    oldest.clone(),
+                    super::super::disk_capacity::RetainedQuota {
+                        attempt_id: old_attempt.clone(),
+                        bytes: 8 * 1024 * MIB - 5120,
+                        inodes: staging.work_quota.inode_limit(8 * 1024 * MIB),
+                        initialized: true,
+                        migrated_inode_limit: None,
+                    },
+                );
+                publish(&mut reporting, &mut legacy_sample)?;
+                let close_to_quota = super::super::disk_capacity::pressure_sample(
+                    db, &snapshot.nodes[0], &measured,
+                )?.unwrap();
+                let refresh = snapshot.preparation_capacity(
+                    &legacy, &snapshot.nodes[0], &close_to_quota, 8 * 1024 * MIB, seed_bound,
+                ).unwrap();
+                assert!(refresh.verified_quota);
+                assert!(refresh.fits);
+                assert!(!refresh.fits_quota, "an assumed refresh cost is not proof");
                 assert_eq!(snapshot.select(db, &legacy, true)?.node["id"], primary);
                 observation.stamp = Some(pressure_sample.stamp.clone());
                 observation.staging = Some(staging);

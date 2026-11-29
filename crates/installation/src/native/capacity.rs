@@ -101,6 +101,13 @@ impl ReclamationScan {
 }
 
 impl Capacity {
+    pub(super) fn promised_bytes(&self) -> u64 {
+        self.attempts
+            .values()
+            .map(|attempt| attempt.bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
     pub fn register(&mut self, attempt: &str, run: &str, bytes: u64) {
         self.attempts.insert(
             attempt.into(),
@@ -254,10 +261,7 @@ impl Capacity {
         let reclamation = self.reclamation.clone();
         let max_task_bytes = self.max_task_bytes;
         let measure_reclaimable = self.measure_reclaimable;
-        let active_allowances = attempts
-            .values()
-            .map(|attempt| attempt.bytes)
-            .fold(0u64, u64::saturating_add);
+        let active_allowances = self.promised_bytes();
         tokio::task::spawn_blocking(move || {
             let active_only = super::disk::active_allowances_only(&state);
             let active = attempts
