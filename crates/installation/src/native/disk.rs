@@ -95,9 +95,18 @@ pub(super) fn physical_headroom_and_deficit(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
         Err(error) => return Err(error.into()),
     };
+    physical_headroom_for_policy(state, filesystem, &policy, peers)
+}
+
+pub(super) fn physical_headroom_for_policy(
+    state: &Path,
+    filesystem: &Path,
+    policy: &crate::storage::policy::Policy,
+    peers: u64,
+) -> Result<(u64, u64, u64)> {
     policy.validate().map_err(Error::bad)?;
     let (total, free) = crate::storage::policy::physical_space(filesystem)?;
-    let reserve = physical_reserve(state, filesystem, &policy, total);
+    let reserve = physical_reserve(state, filesystem, policy, total);
     let committed = reserve
         .saturating_add(crate::storage::cache::pending_write_bytes())
         .saturating_add(peers);

@@ -12,6 +12,7 @@ fn controller_staging_capacity(
     state: &Path,
     control: &Path,
     pool: &Path,
+    applied: Option<&storage::policy::Configuration>,
 ) -> Result<(StagingCapacity, HashMap<String, u64>)> {
     let shares_pool = std::fs::metadata(control)?.dev() == std::fs::metadata(pool)?.dev();
     let control_stats = crate::nodes::connector::filesystem(control)?;
@@ -22,13 +23,18 @@ fn controller_staging_capacity(
         crate::nodes::connector::filesystem(pool)?.f_favail
     };
     let (peers, attempts) = disk::control_preparations(state, control)?;
-    let (headroom_bytes, deficit, operating_reserve_bytes) = disk::physical_headroom_and_deficit(
-        state,
-        control,
-        &storage::policy::Policy::default(),
-        peers,
-    )?;
+    let (headroom_bytes, deficit, operating_reserve_bytes) = if let Some(applied) = applied {
+        disk::physical_headroom_for_policy(state, control, &applied.policy, peers)?
+    } else {
+        disk::physical_headroom_and_deficit(
+            state,
+            control,
+            &storage::policy::Policy::default(),
+            peers,
+        )?
+    };
     let capacity = StagingCapacity {
+        storage_policy_generation: applied.map(|configuration| configuration.generation),
         headroom_bytes,
         headroom_deficit_bytes: Some(deficit),
         operating_reserve_bytes: Some(operating_reserve_bytes),
@@ -97,6 +103,9 @@ impl Controller {
         } else {
             std::collections::HashSet::new()
         };
+        // The staging limits must name the precise applied policy used by
+        // this observation, even if the cached health outlives a policy edit.
+        let applied = self.storage_policy.current().await;
         let (state, control) = (self.state.clone(), self.data.clone());
         let (capabilities, data_pool, staging) =
             tokio::task::spawn_blocking(move || -> Result<_> {
@@ -107,7 +116,12 @@ impl Controller {
                 let data_pool = super::super::quota::describe(&state).ok();
                 let staging = disk::active_allowances_only(&state)
                     .then(|| {
-                        controller_staging_capacity(&state, &control, &workspace::data_root(&state))
+                        controller_staging_capacity(
+                            &state,
+                            &control,
+                            &workspace::data_root(&state),
+                            applied.as_ref(),
+                        )
                     })
                     .transpose()?;
                 Ok((capabilities, data_pool, staging))
@@ -220,8 +234,8 @@ mod tests {
             std::fs::metadata(control).unwrap().dev(),
             std::fs::metadata(other).unwrap().dev()
         );
-        let (separate, _) = controller_staging_capacity(control, control, other).unwrap();
-        let (shared, _) = controller_staging_capacity(control, control, control).unwrap();
+        let (separate, _) = controller_staging_capacity(control, control, other, None).unwrap();
+        let (shared, _) = controller_staging_capacity(control, control, control, None).unwrap();
         assert_eq!(separate.headroom_bytes, 0);
         assert!(separate.free_inodes > 0);
         assert!(!separate.shares_pool);
@@ -230,6 +244,20 @@ mod tests {
         assert_eq!(shared.headroom_bytes, 0);
         assert!(shared.headroom_deficit_bytes.is_some_and(|bytes| bytes > 0));
         assert_eq!(shared.work_pool_free_inodes, shared.free_inodes);
+
+        let applied = storage::policy::Configuration {
+            generation: 3,
+            policy: storage::policy::Policy {
+                reserve_mi_b: 0,
+                reserve_percent: 0,
+                ..Default::default()
+            },
+        };
+        let (fresh, _) =
+            controller_staging_capacity(control, control, other, Some(&applied)).unwrap();
+        assert_eq!(fresh.storage_policy_generation, Some(3));
+        assert_eq!(fresh.operating_reserve_bytes, Some(0));
+        assert!(fresh.headroom_bytes > 0);
     }
 
     #[tokio::test(flavor = "current_thread")]

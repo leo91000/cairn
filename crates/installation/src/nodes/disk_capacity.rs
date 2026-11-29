@@ -102,6 +102,8 @@ pub(crate) struct RetainedQuota {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StagingCapacity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_policy_generation: Option<u64>,
     pub headroom_bytes: u64,
     /// Already-committed space below zero headroom on the control filesystem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -570,13 +572,25 @@ impl PressureSample {
         });
     }
 
+    pub(super) fn staging_policy_is_current(&self, db: &Db<'_>, node: &str) -> Result<bool> {
+        let Some(staging) = self.staging else {
+            return Ok(true);
+        };
+        Ok(db
+            .node_storage_configuration(node)?
+            .is_some_and(|configuration| {
+                staging.storage_policy_generation == Some(configuration.generation)
+            }))
+    }
+
     fn limit_staging(&mut self, latest: &Self) -> bool {
         let (baseline, current) = match (&mut self.staging, latest.staging) {
             (None, None) => return true,
             (Some(baseline), Some(current)) => (baseline, current),
             _ => return false,
         };
-        if baseline.allocation_unit != current.allocation_unit
+        if baseline.storage_policy_generation != current.storage_policy_generation
+            || baseline.allocation_unit != current.allocation_unit
             || baseline.work_quota != current.work_quota
             || baseline.shares_pool != current.shares_pool
         {
@@ -771,6 +785,21 @@ pub(super) fn wait_for_measurement(db: &Db<'_>, node: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// A negotiated node can briefly omit the extended report on reconnect.
+pub(super) fn wait_for_fresh_report(db: &Db<'_>, node: &str) -> Result<bool> {
+    let key = format!("{PRESSURE_SAMPLES}:{node}");
+    let Some(mut last_sample) = db.get(PRESSURE_SAMPLES, &key)? else {
+        return Ok(false);
+    };
+    let at = now();
+    if let Some(until) = last_sample["waitForReportUntil"].as_i64() {
+        return Ok(until > at);
+    }
+    last_sample["waitForReportUntil"] = (at + 2 * super::HEARTBEAT_INTERVAL_MS).into();
+    db.put(PRESSURE_SAMPLES, &last_sample)?;
+    Ok(true)
+}
+
 pub(super) fn pressure_sample(
     db: &Db<'_>,
     node: &Value,
@@ -913,7 +942,9 @@ pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Value>
     let Some(pressure) = pressure_sample(db, &node, &sample)? else {
         return Ok(None);
     };
-    if pressure.independent_storage_generation.is_none() {
+    if pressure.independent_storage_generation.is_none()
+        || !pressure.staging_policy_is_current(db, id)?
+    {
         return Ok(None);
     }
     let key = retirement_baseline_key(id);
@@ -959,6 +990,11 @@ pub(super) fn admission_capacity<'a>(
         .map(|sample| pressure_sample(db, node, sample))
         .transpose()?
         .flatten();
+    if let Some(details) = &details
+        && !details.staging_policy_is_current(db, id)?
+    {
+        return Ok(None);
+    }
     if !crate::native::policy::node_native(node)
         || usable_for_admission(db, id, current.as_ref(), details.as_ref())?
     {

@@ -1362,11 +1362,16 @@ impl Snapshot {
             let node = &candidate.node;
             let id = text(node, "id");
             let sample = super::disk_capacity::observation(node);
-            let pressure = sample
+            let mut pressure = sample
                 .as_ref()
                 .map(|sample| super::disk_capacity::pressure_sample(db, node, sample))
                 .transpose()?
                 .flatten();
+            if let Some(details) = &pressure
+                && !details.staging_policy_is_current(db, id)?
+            {
+                pressure = None;
+            }
             let scheduled = || {
                 scheduled_retirement(
                     db,
@@ -1400,7 +1405,10 @@ impl Snapshot {
                 ReclaimState::Available => {}
             }
             let Some((sample, pressure)) = sample.as_ref().zip(pressure.as_ref()) else {
-                if preserve_cleanup_wait && scheduled()? == ScheduledRetirement::Pending {
+                if preserve_cleanup_wait
+                    && (scheduled()? == ScheduledRetirement::Pending
+                        || ready.is_some() && super::disk_capacity::wait_for_fresh_report(db, id)?)
+                {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
                 }
                 continue;
@@ -3004,6 +3012,7 @@ mod tests {
                 let mut preferred = node(&primary, 12 * 1024, retained);
                 let preparation = super::super::workspace::initial_preparation_bound(&Value::Null);
                 let staging = super::super::disk_capacity::StagingCapacity {
+                    storage_policy_generation: Some(0),
                     headroom_bytes: preparation.staging_bytes,
                     headroom_deficit_bytes: Some(0),
                     operating_reserve_bytes: Some(0),
@@ -3111,6 +3120,20 @@ mod tests {
                 let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
                 let ready = snapshot.select(db, &request, true)?;
                 assert_eq!(ready.node["id"], fallback);
+                let capacity_report = snapshot.nodes[0]["diskCapacity"].take();
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "a healthy preferred node gets a bounded wait to send extended capacity",
+                );
+                let report_key = format!("native-capacity-samples:{primary}");
+                let mut last_sample = db.get("native-capacity-samples", &report_key)?.unwrap();
+                last_sample["waitForReportUntil"] = 0.into();
+                db.put("native-capacity-samples", &last_sample)?;
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                snapshot.nodes[0]["diskCapacity"] = capacity_report;
                 snapshot.nodes[0]["pressure"] = "free space on the controller staging filesystem".into();
                 assert!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none()
@@ -3174,6 +3197,33 @@ mod tests {
                         victim: oldest.clone(),
                     })
                 );
+                // A change to the separately mounted staging reserve takes
+                // effect before its fresh controller telemetry arrives.
+                db.0.execute_batch("SAVEPOINT staging_policy_change")?;
+                let mut updated_policy = db.node(&primary)?.unwrap();
+                updated_policy.storage.reserve_mi_b += 4096;
+                db.save_node(&updated_policy)?;
+                let generation = db.node_storage_configuration(&primary)?.unwrap().generation;
+                assert_eq!(generation, 1);
+                assert!(super::super::disk_capacity::retirement_baseline(db, &primary)?.is_none());
+                assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "the old staging policy cannot justify expiring this workspace"
+                );
+                let mut updated_sample = measured.clone();
+                updated_sample.stamp = Some(pressure_sample.stamp.clone());
+                updated_sample.reclaimable = pressure_sample.reclaimable.clone();
+                updated_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
+                    storage_policy_generation: Some(generation),
+                    headroom_bytes: 0,
+                    ..staging
+                });
+                publish(&mut reporting, &mut updated_sample)?;
+                assert!(snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none());
+                db.0.execute_batch("ROLLBACK TO staging_policy_change; RELEASE staging_policy_change")?;
+
                 // The controller keeps the usage of a mounted workspace
                 // but reports that this generation cannot release any blocks.
                 let mut mount_sample = measured.clone();
