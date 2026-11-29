@@ -52,7 +52,12 @@ import {
   Wrench,
   X,
 } from '../icons'
-import { oauthMessages, signIn, testConnection } from '../mcp-actions'
+import {
+  mcpCallbackUrl,
+  oauthMessages,
+  signIn,
+  testConnection,
+} from '../mcp-actions'
 import {
   agentsWithAccess,
   checkedLabel,
@@ -102,7 +107,7 @@ const heading = ref<HTMLElement>()
 const toolQuery = ref('')
 const toolFilter = ref<'all' | 'on' | 'off'>('all')
 const effectFilter = ref<ToolEffect | 'any'>('any')
-const callbackUrl = computed(() => connection.value?.callbackUrl || `${window.location.origin}/oauth/mcp/callback`)
+const callbackUrl = computed(() => connection.value?.callbackUrl || mcpCallbackUrl())
 
 const titles: Record<Section, string> = {
   'server': 'Server',
@@ -281,6 +286,8 @@ function payload(): McpReplacementInput {
   const rows = value.env.filter(row => row.key.trim())
   if (new Set(rows.map(row => row.key.trim())).size !== rows.length)
     throw new Error('Environment variable names must be unique.')
+  if (rows.some(row => !/^[A-Z_]\w*$/i.test(row.key.trim())))
+    throw new Error('Environment variable names use letters, digits and underscores, and cannot start with a digit.')
   const env = Object.fromEntries(rows.filter(row => !row.saved || row.value).map(row => [row.key.trim(), row.value]))
   return {
     name: value.name.trim(),

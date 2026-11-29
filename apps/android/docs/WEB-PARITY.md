@@ -77,7 +77,9 @@ typed and the rows added by hand. Configurations become a checklist that disable
 already added or carrying headers other than `Authorization: Bearer` (« En-têtes non pris en
 charge »), asks for missing secrets, and never grants private network access silently: servers
 are probed without it, and those on a private address or reported private need their own
-« Autoriser le réseau privé » switch before adding. One button adds and
+« Autoriser le réseau privé » switch before adding. Adding waits until every selected server's
+probe has answered (only a server's latest probe counts), and a server whose probe asks for a
+token needs one before it is added, then is saved with it. One button adds and
 signs in, adds and tests (then opens the page), or adds every chosen server. A retry never
 creates a server twice: a failed sign-in start opens the created connection's page with the
 error, and an import drops each created server from the selection as it goes. The paste parser

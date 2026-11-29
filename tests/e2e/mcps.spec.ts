@@ -305,6 +305,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await dialog.getByRole('switch', { name: 'Allow private network' }).check()
     await expect(dialog.getByTestId('mcp-detection')).toContainText('asks for OAuth sign-in')
     await expect(dialog.getByRole('radio', { name: /Sign in.*Detected/ })).toHaveAttribute('aria-checked', 'true')
+    await expect(dialog.getByText('opens to approve access, then you come back here.')).toBeVisible()
     await dialog.getByLabel('Name', { exact: true }).fill('Design workspace')
     for (const theme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme: theme })

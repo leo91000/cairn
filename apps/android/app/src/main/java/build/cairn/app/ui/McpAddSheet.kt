@@ -79,8 +79,13 @@ private fun McpDraft.input(
 private fun McpDraft.endpoint() =
     if (transport == "http") url else (listOf(command) + args).joinToString(" ")
 
-private fun McpDraft.missing() =
-    env.count { it.missing && it.value.isEmpty() } + if (tokenMissing && token.isEmpty()) 1 else 0
+/** A token is needed: the configuration left a placeholder, or the server's probe asks for one. */
+private fun McpDraft.needsToken(detection: ProbeMcpOutput?) =
+    tokenMissing || (detection?.reachable == true && detection.auth == "bearer")
+
+private fun McpDraft.missing(detection: ProbeMcpOutput?) =
+    env.count { it.missing && it.value.isEmpty() } +
+        if (needsToken(detection) && token.isEmpty()) 1 else 0
 
 /**
  * Adding an MCP starts from one field that accepts a URL, a command line or an mcpServers
@@ -124,6 +129,8 @@ internal fun McpAddSheet(
     // Private network access each pasted server was explicitly granted, by key: never implied.
     var privateAllowed by remember { mutableStateOf(emptyMap<String, Boolean>()) }
     var generation by remember { mutableIntStateOf(0) }
+    // The latest probe of each pasted server: only it may set the server's detection.
+    val probeSequences = remember { mutableMapOf<String, Int>() }
     val scope = rememberCoroutineScope()
 
     var progress by remember { mutableStateOf("") }
@@ -181,15 +188,18 @@ internal fun McpAddSheet(
         )
             return
         val current = generation
+        val sequence = (probeSequences[server.key] ?: 0) + 1
+        probeSequences[server.key] = sequence
+        fun latest() = current == generation && probeSequences[server.key] == sequence
         detected = detected + (server.key to null)
         scope.launch {
             try {
                 val result =
                     vm.api.probeMcp(ProbeMcpInput(url = server.url, allowPrivateNetwork = allowed))
-                if (current == generation) detected = detected + (server.key to result)
+                if (latest()) detected = detected + (server.key to result)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                if (current == generation) detected = detected - server.key
+                if (latest()) detected = detected - server.key
             }
         }
     }
@@ -226,11 +236,14 @@ internal fun McpAddSheet(
         single?.transport == "http" && (looksPrivate(single.url) || probe?.privateNetwork == true)
     val selected = drafts.filter { it.key in chosen }
     val missingSingle = env.count { it.key.isNotBlank() && it.value.isEmpty() }
-    val missingConfig = selected.sumOf { it.missing() }
+    val missingConfig = selected.sumOf { it.missing(detected[it.key]) }
+    // The detected sign-in decides what is saved for each server: wait for it.
+    val probingConfig = selected.any { detected.containsKey(it.key) && detected[it.key] == null }
     val privateConfig = selected.count { needsPrivate(it) && privateAllowed[it.key] != true }
     val blocked =
         when (parsed) {
-            is McpPaste.Config -> selected.isEmpty() || missingConfig > 0 || privateConfig > 0
+            is McpPaste.Config ->
+                selected.isEmpty() || missingConfig > 0 || privateConfig > 0 || probingConfig
             is McpPaste.Url ->
                 name.isBlank() ||
                     (auth == "bearer" && token.isEmpty()) ||
@@ -257,6 +270,7 @@ internal fun McpAddSheet(
                         "Renseignez ${plural(missingConfig, "valeur")} pour continuer."
                     privateConfig > 0 ->
                         "Autorisez le réseau privé pour les serveurs qui en ont besoin, ou retirez-les."
+                    probingConfig -> "Vérification de la connexion de chaque serveur…"
                     else -> "Chaque serveur est testé juste après son ajout."
                 }
             signsIn ->
@@ -809,7 +823,7 @@ private fun ImportRow(
                 )
             }
             Spacer(Modifier.width(8.dp))
-            val missing = server.missing()
+            val missing = server.missing(detection)
             when {
                 unavailable != null ->
                     Pill(
@@ -867,7 +881,7 @@ private fun ImportRow(
                         }
                     }
             }
-            if (server.tokenMissing)
+            if (server.needsToken(detection))
                 SecretField("Jeton pour ${server.name}", server.token) { value ->
                     edit { it.copy(token = value) }
                 }

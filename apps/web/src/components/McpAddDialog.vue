@@ -32,7 +32,7 @@ import {
   TriangleAlert,
   X,
 } from '../icons'
-import { signIn, testConnection } from '../mcp-actions'
+import { mcpCallbackUrl, signIn, testConnection } from '../mcp-actions'
 import { looksPrivate, parseMcpInput } from '../mcp-input'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
@@ -46,7 +46,7 @@ type Auth = McpInput['auth']
 
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
-const callbackUrl = `${window.location.origin}/oauth/mcp/callback`
+const callbackUrl = mcpCallbackUrl()
 
 const text = ref('')
 const parsed = computed(() => parseMcpInput(text.value))
@@ -72,6 +72,7 @@ let probeSequence = 0
 const drafts = ref<McpDraft[]>([])
 const chosen = ref<string[]>([])
 const detected = ref<Record<string, ProbeMcpOutput | 'probing'>>({})
+const configProbes: Record<string, number> = {}
 // Private network access each pasted server was explicitly granted, by key.
 const privateAllowed = ref<Record<string, boolean>>({})
 
@@ -160,9 +161,24 @@ function detectConfig(server: McpDraft) {
   if (server.token || server.tokenMissing || server.unsupportedHeaders.length)
     return
   detected.value[server.key] = 'probing'
+  // Only the latest probe of a server counts, e.g. after private access was allowed.
+  const sequence = (configProbes[server.key] ?? 0) + 1
+  configProbes[server.key] = sequence
   void inspect(server.url, !!privateAllowed.value[server.key])
-    .then(result => detected.value[server.key] = result)
-    .catch(() => delete detected.value[server.key])
+    .then((result) => {
+      if (configProbes[server.key] === sequence)
+        detected.value[server.key] = result
+    })
+    .catch(() => {
+      if (configProbes[server.key] === sequence)
+        delete detected.value[server.key]
+    })
+}
+
+/** A token is needed: the configuration left a placeholder, or the server asks for one. */
+function needsToken(server: McpDraft) {
+  const detection = detected.value[server.key]
+  return server.tokenMissing || (typeof detection === 'object' && detection.reachable && detection.auth === 'bearer')
 }
 
 function needsPrivate(server: McpDraft) {
@@ -262,13 +278,15 @@ const choices = computed(() => [
 
 const missingSingle = computed(() => env.value.filter(variable => variable.key.trim() && !variable.value).length)
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key)))
-const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (server.tokenMissing && !server.token ? 1 : 0), 0))
+const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0), 0))
+// The detected sign-in decides what is saved for each server: wait for it.
+const probingConfig = computed(() => selectedDrafts.value.some(server => detected.value[server.key] === 'probing'))
 const privateConfig = computed(() => selectedDrafts.value.filter(server => needsPrivate(server) && !privateAllowed.value[server.key]).length)
 
 const blocked = computed(() => {
   const kind = parsed.value.kind
   if (kind === 'config')
-    return selectedDrafts.value.length === 0 || missingConfig.value > 0 || privateConfig.value > 0
+    return selectedDrafts.value.length === 0 || missingConfig.value > 0 || privateConfig.value > 0 || probingConfig.value
   if (kind !== 'url' && kind !== 'command')
     return true
   if (!name.value.trim())
@@ -294,9 +312,11 @@ const footerHint = computed(() => {
   if (kind === 'config') {
     if (missingConfig.value)
       return `Fill in ${missingConfig.value} ${missingConfig.value === 1 ? 'value' : 'values'} to continue.`
+    if (privateConfig.value)
+      return 'Allow private network access for the servers that need it, or leave them out.'
+    return probingConfig.value ? 'Checking how each server signs in…' : 'Each server is tested right after it is added.'
   }
 
-  return privateConfig.value ? 'Allow private network access for the servers that need it, or leave them out.' : 'Each server is tested right after it is added.'
   if (kind === 'url' && auth.value === 'oauth')
     return `${name.value || 'The provider'} opens to approve access, then you come back here.`
   if (kind === 'url' || kind === 'command')
@@ -632,7 +652,7 @@ function endpoint(server: McpDraft) {
             <span class="text-2xs font-semibold">
               <span v-if="existing(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
               <span v-else-if="server.unsupportedHeaders.length" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
-              <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (server.tokenMissing && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (server.tokenMissing && !server.token ? 1 : 0) }} to fill</span>
+              <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
               <span v-else-if="detected[server.key] === 'probing'" class="text-muted">Checking…</span>
               <span v-else-if="typeof detected[server.key] === 'object' && (detected[server.key] as ProbeMcpOutput).auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
@@ -648,7 +668,7 @@ function endpoint(server: McpDraft) {
                 placeholder="Paste the value · stored encrypted"
               >
             </div>
-            <div v-if="server.tokenMissing" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
+            <div v-if="needsToken(server) && !existing(server)" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
               <span class="shrink-0 font-mono text-2xs">Bearer token</span>
               <input
                 v-model="server.token"

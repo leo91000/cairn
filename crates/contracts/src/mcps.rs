@@ -200,7 +200,7 @@ pub struct McpInput {
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default)]
-    #[schemars(length(max = 500), inner(length(min = 1, max = 200)))]
+    #[schemars(length(max = 1000), inner(length(min = 1, max = 200)))]
     pub enabled_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 10000))]
@@ -239,7 +239,7 @@ pub struct McpReplacementInput {
     pub scopes: String,
     pub allow_private_network: bool,
     pub enabled: bool,
-    #[schemars(length(max = 500), inner(length(min = 1, max = 200)))]
+    #[schemars(length(max = 1000), inner(length(min = 1, max = 200)))]
     #[serde(deserialize_with = "explicit_tools")]
     #[schemars(required, extend("type" = ["array", "null"]))]
     pub enabled_tools: Option<Vec<String>>,
