@@ -1449,7 +1449,9 @@ fn record_heartbeat(
     let disk_growth = if disk_capacity::requires_extended_report(db, &disk_boundary, body, &report)?
     {
         disk_boundary["diskCapacity"] = Value::Null;
-        Value::Null
+        // An upgrade invalidates the controller's runtime-specific marker.
+        // Give it the negotiation response without granting from old capacity.
+        disk_capacity::request_extended_report(db, &node_id)?
     } else {
         disk_capacity::report(db, &mut disk_boundary, &report)?
     };

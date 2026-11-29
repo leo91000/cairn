@@ -1,6 +1,26 @@
 use super::*;
 
 #[tokio::test]
+async fn an_empty_negotiation_reply_replaces_a_previous_runtime_marker() {
+    let (_root, controller) = fixture().await;
+    let marker = controller.state.join("native-active-allowances-only");
+    tokio::fs::write(
+        &marker,
+        format!("{}-previous", crate::nodes::component_runtime()),
+    )
+    .await
+    .unwrap();
+    assert!(!disk::active_allowances_only(&controller.state));
+    controller
+        .apply_growth(&json!({
+            "protocol": 1, "nativePoolActiveAllowancesOnly": true, "grants": [],
+        }))
+        .await
+        .unwrap();
+    assert!(disk::active_allowances_only(&controller.state));
+}
+
+#[tokio::test]
 async fn inherited_output_writer_cannot_hold_finalization_open() {
     let (mut input, mut output) = tokio::io::duplex(16);
     let mut reader = tokio::spawn(async move {

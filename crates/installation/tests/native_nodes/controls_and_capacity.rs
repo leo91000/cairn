@@ -1354,7 +1354,7 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
             8,
             57344,
             57344,
-            "basic reconnect keeps negotiated capacity closed",
+            "basic upgrade handshake restarts reporting without admitting from an unstamped sample",
         ),
         (9, 57344, 65536, "extended observations resume growth"),
     ] {
@@ -1448,7 +1448,17 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
                 Some(reply["allowanceReleaseEpoch"].as_str().unwrap().to_owned());
         }
         if boot_ms == 8 {
-            assert!(reply["diskGrowth"].is_null());
+            assert_eq!(reply["diskGrowth"]["protocol"], 1);
+            assert_eq!(reply["diskGrowth"]["nativePoolActiveAllowancesOnly"], true);
+            assert_eq!(reply["diskGrowth"]["grants"], json!([]));
+            let stored = f
+                .service
+                .store
+                .node(text(&node, "id"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(stored.disk_capacity.is_none());
             assert_eq!(
                 f.service
                     .store

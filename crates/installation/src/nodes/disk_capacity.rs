@@ -810,6 +810,15 @@ fn measurement_key(node: &str) -> String {
     format!("{PRESSURE_MEASUREMENTS}:{node}")
 }
 
+pub(super) fn request_extended_report(db: &Db<'_>, node: &str) -> Result<Value> {
+    disk_growth_reply(
+        db,
+        &measurement_key(node),
+        crate::task_storage::limit_mib(db)?,
+        &[],
+    )
+}
+
 /// Keep a requested scan running after the admission wait expires. Its result
 /// can still help later requests without making them wait on the entire scan.
 pub(super) fn wait_for_measurement(db: &Db<'_>, node: &str) -> Result<bool> {
@@ -1619,10 +1628,19 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             },
         }));
     }
+    disk_growth_reply(db, &measurement, task_limit_mib, &grants)
+}
+
+fn disk_growth_reply(
+    db: &Db<'_>,
+    measurement: &str,
+    task_limit_mib: u64,
+    grants: &[Value],
+) -> Result<Value> {
     Ok(json!({
         "protocol": 1,
         "nativePoolActiveAllowancesOnly": true,
-        "measureReclaimable": db.get(PRESSURE_MEASUREMENTS, &measurement)?.is_some(),
+        "measureReclaimable": db.get(PRESSURE_MEASUREMENTS, measurement)?.is_some(),
         "maxTaskDiskMiB": task_limit_mib,
         "grants": grants,
     }))
