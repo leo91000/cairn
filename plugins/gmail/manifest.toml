@@ -251,7 +251,7 @@ kind = "agents"
 title = "Agents"
 
 [agentAccess]
-description = "Off by default. Grant each mailbox explicitly; an agent can use several accounts. Permissions also follow the selected Google OAuth scopes."
+description = "Off by default. Grant each mailbox explicitly; an agent can use several accounts, and its rules can react to the mail of those it holds. Permissions also follow the selected Google OAuth scopes."
 
 [[tools]]
 name = "gmail"

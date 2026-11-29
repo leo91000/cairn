@@ -82,10 +82,10 @@ key = "watchNotifications"
 title = "Notifications for rules"
 type = "boolean"
 default = false
-description = "Every notification of this account reaches rules: review requests, mentions, assignments and the activity it follows; a rule's conditions can keep only some reasons. Needs a token with the repo or notifications scope."
+description = "Every notification of this account reaches rules: review requests, mentions, assignments and the activity it follows; a rule's conditions can keep only some reasons. The 50 latest are read each poll. Needs a token with the repo or notifications scope."
 
 [agentAccess]
-description = "Off by default, including for Main agent. Granted agents' runs push and use the GitHub CLI as this account, and can wait for its CI. Grant one account per agent; repository access follows the account or token, not the agent's projects."
+description = "Off by default, including for Main agent. Granted agents' runs push and use the GitHub CLI as this account, wait for its CI, and their rules react to its events. Grant one account per agent; repository access follows the account or token, not the agent's projects."
 
 [runCredentials]
 files = [ { path = ".config/gh/hosts.yml", content = "github.com:\n    oauth_token: {{credential}}\n    git_protocol: https\n" }, ]

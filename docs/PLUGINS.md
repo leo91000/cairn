@@ -1001,7 +1001,9 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   rather than cutting a handler short. GitHub lists runs by creation, so a run still
   going when newer ones push it off the page of 20 is remembered and asked for alone,
   five a minute in turn, until it ends; the notifications timer reads `/notifications`,
-  read ones included, so a review request read on a phone within the minute still fires.
+  read ones included, so a review request read on a phone within the minute still fires;
+  it reads the 50 latest threads, so beyond 50 updated between two polls (after a long
+  back-off, say) the older ones are not delivered.
   Each polls every minute or as `X-Poll-Interval` asks. Requests carry the previous `ETag` or `Last-Modified`, so a quiet repository
   answers 304 and spends no rate limit; 403 and 429 back off. The first poll only
   records where to start: nothing before the watch began becomes a hook. A repository
