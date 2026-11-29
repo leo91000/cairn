@@ -149,8 +149,12 @@ pub(crate) async fn bytes_if_present(path: &Path) -> Result<u64> {
 }
 
 pub(crate) async fn used(data: &Path, state: &Path) -> Result<u64> {
+    Ok(committed_usage_async(data, state).await?.total)
+}
+
+pub(super) async fn committed_usage_async(data: &Path, state: &Path) -> Result<Usage> {
     let (data, state) = (data.to_owned(), state.to_owned());
-    tokio::task::spawn_blocking(move || usage_sync(&data, &state))
+    tokio::task::spawn_blocking(move || committed_usage(&data, &state))
         .await
         .map_err(Error::internal)?
 }
@@ -162,7 +166,7 @@ pub(crate) async fn actual_used(data: &Path, state: &Path) -> Result<u64> {
         .map_err(Error::internal)?
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Usage {
     pub total: u64,
     pub dedicated_pool: Option<u64>,
@@ -188,7 +192,11 @@ pub(super) fn actual_usage_sync(data: &Path, state: &Path) -> Result<u64> {
 /// Admission includes reserved incoming bytes; supervision uses only bytes
 /// already materialized, so a copy cannot be charged twice and stop a peer.
 pub(crate) fn usage_sync(data: &Path, state: &Path) -> Result<u64> {
-    measure_usage(data, state, true, None).map(|usage| usage.total)
+    committed_usage(data, state).map(|usage| usage.total)
+}
+
+pub(super) fn committed_usage(data: &Path, state: &Path) -> Result<Usage> {
+    measure_usage(data, state, true, None)
 }
 
 pub(super) fn usage_except(data: &Path, state: &Path, preparation: &Path) -> Result<u64> {

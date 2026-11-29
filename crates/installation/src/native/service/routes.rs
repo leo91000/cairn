@@ -36,31 +36,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
     // taking that same lock here would deadlock the caller.
     if path == "/staging-budget" && method == "GET" {
         let started = std::time::Instant::now();
-        let live = request.uri().query() == Some("scope=live");
-        let sample = async {
-            let limit = controller.disk_limit().await?;
-            let used = disk::used(&controller.data, &controller.state).await?;
-            let available = disk::available(limit, used);
-            let available_bytes = if live && disk::active_allowances_only(&controller.state) {
-                let physical = disk::physical_headroom(
-                    &controller.state,
-                    &controller.data,
-                    &storage::policy::Policy::default(),
-                    None,
-                )?;
-                let (budget, physical) = controller
-                    .independent_copy_limits(&controller.data, available, physical)
-                    .await?;
-                budget.min(physical.saturating_sub(disk::MIB))
-            } else {
-                available
-            };
-            Ok::<_, Error>(disk::StagingSample {
-                available_bytes,
-                used_bytes: Some(used),
-            })
-        }
-        .await;
+        let sample = controller.staging_sample().await;
         let elapsed = started.elapsed();
         if elapsed >= Duration::from_secs(1) || sample.is_err() {
             tracing::info!(
@@ -83,14 +59,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
     let value = match (method.as_str(), parts.as_slice()) {
         ("POST", ["disk-growth"]) => {
             let value = input(request, 1_000_000).await?;
-            if value["protocol"] == 1 && value["nativePoolActiveAllowancesOnly"] == true {
-                disk::use_active_allowances(&controller.state).await?;
-            }
-            controller
-                .capacity
-                .lock()
-                .await
-                .apply(&value, controller.disk_limit().await?);
+            controller.apply_growth(&value).await?;
             json!({ "ready": true })
         }
         ("POST", ["native-bases", "lookup"]) => {

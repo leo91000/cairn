@@ -159,7 +159,7 @@ struct Attempt {
 struct PreparationSpace {
     incoming: u64,
     spare: bool,
-    usage_sample: (u64, std::time::Instant),
+    usage_sample: (disk::Usage, std::time::Instant),
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -693,6 +693,8 @@ impl Controller {
         let disk = self.start_storage(id, &plan).await?;
         trace.phase(Phase::PoolAccounting);
         let space = self.check_preparation_space(&plan).await?;
+        self.check_start_allowance(&plan, space.incoming, space.usage_sample.0)
+            .await?;
         let pool = workspace::data_root(&self.state);
         let filesystem = if pool.try_exists()? {
             &pool
@@ -730,10 +732,10 @@ impl Controller {
         // are both visible. An admitted spare also keeps the gate until its
         // claim is recorded so a peer cannot claim or retire it.
         let spare_guard = space.spare.then_some(disk);
-        let (used, observed) = space.usage_sample;
+        let (usage, observed) = space.usage_sample;
         let ready_usage = space
             .spare
-            .then_some((used.saturating_add(space.incoming), observed));
+            .then_some((usage.total.saturating_add(space.incoming), observed));
         let (controller, id) = (self.clone(), id.to_owned());
         let observation = Arc::new(std::mem::take(observation));
         let (lease_controller, lease_id, lease_stop) =

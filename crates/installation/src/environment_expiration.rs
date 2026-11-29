@@ -111,29 +111,38 @@ fn disk_release_key(node: &str) -> String {
     format!("{DISK_RELEASES}:{node}")
 }
 
-/// A disk already being retired can satisfy this admission. Wait until the
-/// controller acknowledges it and the pool reports that physical release.
-pub(crate) fn waiting_for_scheduled_retirement(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScheduledRetirement {
+    Clear,
+    Pending,
+    Deferred,
+}
+
+/// A disk already scheduled for retirement can satisfy this admission.
+/// Backoff allows placement elsewhere while preserving this node's fence.
+pub(crate) fn scheduled_retirement(
     db: &Db<'_>,
     node: &str,
     stamp: &PoolStamp,
     captured_at: i64,
-) -> Result<bool> {
+) -> Result<ScheduledRetirement> {
     if let Some(receipt) = db.get(DISK_RELEASES, &disk_release_key(node))?
         && !observed_after_release(&receipt, Some(stamp), captured_at)
     {
-        return Ok(true);
+        return Ok(ScheduledRetirement::Pending);
     }
-    Ok(db
-        .0
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM records, json_each(records.data, '$.nodes') AS n
-         WHERE records.kind=?1 AND n.value=?2
-         AND coalesce(json_extract(records.data, '$.retryAfter'), 0)<=?3)",
+    let next_retry: Option<i64> =
+        db.0.prepare_cached(
+            "SELECT MIN(coalesce(json_extract(records.data, '$.retryAfter'), 0))
+             FROM records, json_each(records.data, '$.nodes') AS n
+             WHERE records.kind=?1 AND n.value=?2",
         )?
-        .query_row(rusqlite::params![RETIREMENTS, node, now()], |row| {
-            row.get(0)
-        })?)
+        .query_row(rusqlite::params![RETIREMENTS, node], |row| row.get(0))?;
+    Ok(match next_retry {
+        None => ScheduledRetirement::Clear,
+        Some(at) if at > now() => ScheduledRetirement::Deferred,
+        Some(_) => ScheduledRetirement::Pending,
+    })
 }
 
 /// Remember a positive observation once, even if the node later disconnects.
@@ -1379,52 +1388,23 @@ mod tests {
                     .unwrap()
                 };
                 let at = now();
+                let status = |node, boot_ms| scheduled_retirement(db, node, &stamp(boot_ms), at);
                 let mut retirement = json!({ "id": "scheduled", "nodes": ["node"] });
                 for (fenced, detached) in [(false, false), (true, false), (true, true)] {
                     retirement["fenced"] = fenced.into();
                     retirement["local"] = detached.into();
                     db.put(RETIREMENTS, &retirement)?;
-                    assert!(waiting_for_scheduled_retirement(
-                        db,
-                        "node",
-                        &stamp(10),
-                        at
-                    )?);
+                    assert_eq!(status("node", 10)?, ScheduledRetirement::Pending);
                 }
-                assert!(!waiting_for_scheduled_retirement(
-                    db,
-                    "other",
-                    &stamp(10),
-                    at
-                )?);
+                assert_eq!(status("other", 10)?, ScheduledRetirement::Clear);
                 retirement["retryAfter"] = (at + RETRY_MS).into();
                 db.put(RETIREMENTS, &retirement)?;
-                assert!(!waiting_for_scheduled_retirement(
-                    db,
-                    "node",
-                    &stamp(10),
-                    at
-                )?);
+                assert_eq!(status("node", 10)?, ScheduledRetirement::Deferred);
                 confirm_pressure_release(db, "scheduled-run", "node", Some(&stamp(12)))?;
                 db.remove(RETIREMENTS, "scheduled")?;
-                assert!(waiting_for_scheduled_retirement(
-                    db,
-                    "node",
-                    &stamp(11),
-                    at
-                )?);
-                assert!(waiting_for_scheduled_retirement(
-                    db,
-                    "node",
-                    &stamp(12),
-                    at
-                )?);
-                assert!(!waiting_for_scheduled_retirement(
-                    db,
-                    "node",
-                    &stamp(13),
-                    at
-                )?);
+                assert_eq!(status("node", 11)?, ScheduledRetirement::Pending);
+                assert_eq!(status("node", 12)?, ScheduledRetirement::Pending);
+                assert_eq!(status("node", 13)?, ScheduledRetirement::Clear);
                 observe_pressure_release(db, "node", Some(&stamp(13)), at)?;
                 assert!(db.get(DISK_RELEASES, &disk_release_key("node"))?.is_none());
                 Ok(())

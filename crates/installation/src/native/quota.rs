@@ -386,6 +386,21 @@ pub(super) fn exclusive_usage(
     active: impl Iterator<Item = (String, String)>,
     sampled_pool_bytes: u64,
 ) -> Result<Option<crate::nodes::disk_capacity::ExclusivePoolUsage>> {
+    let _guard = super::disk::try_storage_lock(
+        state,
+        "native_storage_distinct_quota_sample",
+        "",
+        "Native storage is busy.",
+    )?;
+    exclusive_usage_with_storage(state, active, sampled_pool_bytes)
+}
+
+/// The caller holds the storage gate throughout this sample.
+pub(super) fn exclusive_usage_with_storage(
+    state: &Path,
+    active: impl Iterator<Item = (String, String)>,
+    sampled_pool_bytes: u64,
+) -> Result<Option<crate::nodes::disk_capacity::ExclusivePoolUsage>> {
     use crate::nodes::disk_capacity::ExclusivePoolUsage;
     use std::collections::{HashMap, HashSet};
 
@@ -394,12 +409,6 @@ pub(super) fn exclusive_usage(
     if Pool::of(&pool)? != Some(Pool::Ext4) || !project_enforced(&pool) {
         return Ok(None);
     }
-    let _guard = super::disk::try_storage_lock(
-        state,
-        "native_storage_distinct_quota_sample",
-        "",
-        "Native storage is busy.",
-    )?;
     let pool_device = pool.metadata()?.dev();
     let mut owners = HashMap::new();
     for (attempt, run) in active {

@@ -1204,7 +1204,9 @@ impl Snapshot {
         ready: Option<&Candidate>,
         excluded: &HashSet<String>,
     ) -> Result<Option<Pressure>> {
-        use crate::environment_expiration::{ReclaimState, pressure_reclaim_state};
+        use crate::environment_expiration::{
+            ReclaimState, ScheduledRetirement, pressure_reclaim_state, scheduled_retirement,
+        };
 
         if request.moving {
             return Ok(None);
@@ -1423,13 +1425,18 @@ impl Snapshot {
             if proven_shortfall == 0 && !inspect_source {
                 continue;
             }
-            if crate::environment_expiration::waiting_for_scheduled_retirement(
-                db,
-                id,
-                &pressure.stamp,
-                sample.captured_at,
-            )? {
-                return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+            if !inspect_source {
+                let waiting = || Pressure::Waiting(text(node, "name").to_owned());
+                match scheduled_retirement(db, id, &pressure.stamp, sample.captured_at)? {
+                    ScheduledRetirement::Clear => {}
+                    ScheduledRetirement::Pending => return Ok(Some(waiting())),
+                    ScheduledRetirement::Deferred => {
+                        if ready.is_none() {
+                            pending.get_or_insert_with(waiting);
+                        }
+                        continue;
+                    }
+                }
             }
             let required_prefix = peak_needed.max(proven_shortfall);
 
@@ -2820,6 +2827,26 @@ mod tests {
                         victim: oldest.clone(),
                     })
                 );
+                db.put("environment-retirements", &json!({
+                    "id": "routine-on-primary", "runId": id(), "nodes": [primary],
+                    "retryAfter": now() + 60_000,
+                }))?;
+                assert!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none(),
+                    "a ready fallback is available while the routine erasure is unconfirmed",
+                );
+                assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                db.put("environment-retirements", &json!({
+                    "id": "routine-on-primary", "runId": id(), "nodes": [primary],
+                }))?;
+                let mut inspect_request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+                inspect_request.preparation = PreparationProof::InspectSource;
+                assert_eq!(
+                    snapshot.pressure(db, &inspect_request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::InspectPreparation),
+                    "a pending routine erasure does not block source inspection",
+                );
+                db.remove("environment-retirements", "routine-on-primary")?;
 
                 // Small local projects need one transfer, even with catalog
                 // and revision metadata. Archiveable projects can take the

@@ -39,6 +39,18 @@ pub(super) struct WorkSeed {
     pub inodes: u64,
 }
 
+impl WorkSeed {
+    fn add_entry(&mut self, length: u64) {
+        self.payload_bytes = self.payload_bytes.saturating_add(length);
+        self.inodes += 1;
+    }
+
+    fn fits_transfer(self) -> bool {
+        self.payload_bytes <= SEED_BUDGET_BYTES
+            && self.inodes.saturating_sub(1) <= super::files::MAX_ENTRIES
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FullSeed {
     staging_bytes: u64,
@@ -132,7 +144,11 @@ fn preparation_bound(
         staging_inodes: transfers * entries + 2 * archives,
         required_staging_bytes: 0,
         requires_archives,
-        cache_miss_fits: payload <= SEED_BUDGET_BYTES,
+        cache_miss_fits: WorkSeed {
+            payload_bytes: payload,
+            inodes: seed_entries,
+        }
+        .fits_transfer(),
         full_seed: None,
         home: WorkSeed {
             payload_bytes: payload,
@@ -155,21 +171,26 @@ pub(super) fn prepared_seed_bound(
     let mut home = WorkSeed::default();
     let mut project = WorkSeed::default();
     let mut partial = WorkSeed::default();
-    let mut full_required_bytes = 0u64;
-    let mut required_staging_bytes = 0u64;
+    let mut full_required = WorkSeed::default();
+    let mut partial_required = WorkSeed::default();
+    let scan_limit = super::files::MAX_ENTRIES
+        .saturating_add(
+            archives.saturating_mul(crate::project_archives::MAX_ARCHIVE_ENTRIES as u64),
+        )
+        .saturating_add(skill_cache::MAX_ENTRIES as u64);
     let (bytes, entries) = super::files::staging_inventory_with(
         root,
         |path| initial_seed_path(path, None),
+        scan_limit,
         |path, length| {
             let part_of_project = path.starts_with(project_path);
             if !part_of_project {
-                partial.payload_bytes = partial.payload_bytes.saturating_add(length);
-                partial.inodes += 1;
+                partial.add_entry(length);
             }
             if !path.starts_with("home/.agents/skills") {
-                full_required_bytes = full_required_bytes.saturating_add(length);
-                if !part_of_project || archives == 0 {
-                    required_staging_bytes = required_staging_bytes.saturating_add(length);
+                full_required.add_entry(length);
+                if !part_of_project {
+                    partial_required.add_entry(length);
                 }
             }
             if let Ok(relative) = path.strip_prefix("home") {
@@ -177,37 +198,56 @@ pub(super) fn prepared_seed_bound(
                     home.inodes += 1;
                 }
             } else if part_of_project {
-                project.payload_bytes = project.payload_bytes.saturating_add(length);
-                project.inodes += 1;
+                project.add_entry(length);
             }
         },
     )?;
     let payload = bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION));
-    let requires_archives = full_required_bytes > SEED_BUDGET_BYTES;
+    let full = WorkSeed {
+        payload_bytes: payload,
+        inodes: entries,
+    };
+    let mut bound =
+        measured_preparation_bound(full, full_required, partial, partial_required, archives)?;
+    // Project contents and empty home mount targets consume work quota.
+    // Generated mount directories can be absent from the transferred tree.
+    home.inodes += 8;
+    bound.home = home;
+    bound.project = project;
+    Ok(bound)
+}
+
+fn measured_preparation_bound(
+    full: WorkSeed,
+    full_required: WorkSeed,
+    partial: WorkSeed,
+    partial_required: WorkSeed,
+    archives: u64,
+) -> Result<InitialPreparationBound> {
+    let requires_archives = !full_required.fits_transfer();
     let mut bound = if requires_archives {
-        if archives == 0 || required_staging_bytes > SEED_BUDGET_BYTES {
+        if archives == 0 || !partial_required.fits_transfer() {
             return Err(Error::too_large(
                 "The native seed exceeds the transfer limit.",
             ));
         }
         preparation_bound(partial.payload_bytes, partial.inodes, archives, true)
     } else {
-        preparation_bound(payload, entries, archives, false)
+        preparation_bound(full.payload_bytes, full.inodes, archives, false)
     };
     if archives > 0 && !requires_archives {
-        let direct = preparation_bound(payload, entries, 0, false);
+        let direct = preparation_bound(full.payload_bytes, full.inodes, 0, false);
         bound.full_seed = Some(FullSeed {
             staging_bytes: direct.staging_bytes,
             staging_inodes: direct.staging_inodes,
         });
     }
-    // The initial transfer includes attachments and prior staging generations.
-    // Project contents and empty home mount targets consume work quota.
-    // Generated mount directories can be absent from the transferred tree.
-    home.inodes += 8;
-    bound.required_staging_bytes = required_staging_bytes;
-    bound.home = home;
-    bound.project = project;
+    bound.required_staging_bytes = if archives == 0 {
+        full_required
+    } else {
+        partial_required
+    }
+    .payload_bytes;
     Ok(bound)
 }
 
@@ -409,25 +449,27 @@ fn initial_seed_path(path: &Path, skipped_project: Option<&Path>) -> bool {
 struct NativeSeedOffer {
     key: Option<String>,
     allocation: Option<u64>,
-    payload: Option<u64>,
-    cached_skills: u64,
+    payload: Option<WorkSeed>,
+    cached_skills: WorkSeed,
 }
 
 fn native_seed_details(source: &Path, skipped_project: Option<&Path>) -> NativeSeedOffer {
     let key = skill_cache::key(&source.join("home"));
-    let mut cached_skills = 0u64;
+    let mut cached_skills = WorkSeed::default();
     let inventory = super::files::staging_inventory_with(
         source,
         |path| initial_seed_path(path, skipped_project),
+        super::files::MAX_ENTRIES + skill_cache::MAX_ENTRIES as u64,
         |path, length| {
             if path.starts_with("home/.agents/skills") {
-                cached_skills = cached_skills.saturating_add(length);
+                cached_skills.add_entry(length);
             }
         },
     )
     .ok();
-    let payload = inventory.map(|(bytes, entries)| {
-        bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION))
+    let payload = inventory.map(|(bytes, entries)| WorkSeed {
+        payload_bytes: bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION)),
+        inodes: entries,
     });
     let allocation = inventory.map(|(bytes, _)| {
         let margin = if key.is_some() {
@@ -528,8 +570,16 @@ async fn seed_source(
             .any(|offered| offered.as_str() == Some(key))
     });
     if payload.is_some_and(|payload| {
-        let saved = if skill_hit { cached_skills } else { 0 };
-        payload.saturating_sub(saved) > SEED_BUDGET_BYTES
+        let saved = if skill_hit {
+            cached_skills
+        } else {
+            WorkSeed::default()
+        };
+        let wire = WorkSeed {
+            payload_bytes: payload.payload_bytes.saturating_sub(saved.payload_bytes),
+            inodes: payload.inodes.saturating_sub(saved.inodes),
+        };
+        !wire.fits_transfer()
     }) {
         return Err(Error::too_large(
             "The native seed exceeds the transfer limit.",
@@ -823,7 +873,7 @@ pub(super) async fn seed_with_stop(
         None
     };
     timing.next("storage_admission");
-    let (budget, live_headroom, sample) = if crate::native::enabled() {
+    let (budget, committed_headroom, sample) = if crate::native::enabled() {
         let measured = std::time::Instant::now();
         let sample =
             await_preparation(stop, crate::native::disk::staging_sample(!native_initial)).await?;
@@ -836,9 +886,8 @@ pub(super) async fn seed_with_stop(
         };
         (
             SEED_BUDGET_BYTES.min(available),
-            (!native_initial
-                && crate::native::disk::active_allowances_only(&crate::native::state_dir()))
-            .then_some(available),
+            crate::native::disk::active_allowances_only(&crate::native::state_dir())
+                .then_some(available),
             sample.used_bytes.map(|bytes| (bytes, measured)),
         )
     } else {
@@ -913,7 +962,7 @@ pub(super) async fn seed_with_stop(
         .as_ref()
         .filter(|_| reserved)
         .map(|reserved| reserved.bytes.saturating_sub(entry_overhead))
-        .or_else(|| live_headroom.map(|bytes| bytes.saturating_sub(entry_overhead)));
+        .or_else(|| committed_headroom.map(|bytes| bytes.saturating_sub(entry_overhead)));
     if reserved {
         drop(storage_guard.take());
     }
@@ -981,7 +1030,7 @@ pub(super) async fn seed_with_stop(
                 |needed| {
                     let (data, keep) = (data.clone(), keep.clone());
                     async move {
-                        if reserved {
+                        if reserved || committed_headroom.is_some() {
                             return Ok(0);
                         }
                         Ok(crate::project_archives::reclaim_for_foreground(
@@ -1553,6 +1602,23 @@ mod native_inbox_tests {
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[test]
+    fn archive_only_seed_checks_the_partial_stream_entry_limit() {
+        let full = WorkSeed {
+            payload_bytes: 32,
+            inodes: super::super::files::MAX_ENTRIES + 2,
+        };
+        let partial = WorkSeed {
+            payload_bytes: 16,
+            inodes: 12,
+        };
+        let archives = measured_preparation_bound(full, full, partial, partial, 3).unwrap();
+        assert!(archives.requires_archives);
+        assert!(!archives.can_justify_expiration());
+        assert!(measured_preparation_bound(full, full, partial, partial, 0).is_err());
+        assert!(measured_preparation_bound(full, full, full, full, 3).is_err());
+    }
 
     #[tokio::test]
     async fn a_seed_that_needs_a_skill_cache_hit_cannot_justify_expiration() {

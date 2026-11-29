@@ -64,6 +64,79 @@ async fn concurrent_copy_reservations_never_spend_the_same_pool_capacity() {
     assert_eq!(within_grant, 512 * disk::MIB);
 }
 
+#[tokio::test]
+async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
+    let (_root, controller) = fixture().await;
+    let active = crate::config::id();
+    let run = crate::config::id();
+    let reply = json!({
+        "protocol": 1,
+        "nativePoolActiveAllowancesOnly": true,
+        "grants": [{ "attemptId": active, "allowanceMiB": 768, "reason": "granted" }],
+    });
+    controller
+        .apply_growth(&json!({
+            "protocol": 1, "nativePoolActiveAllowancesOnly": true,
+        }))
+        .await
+        .unwrap();
+    {
+        let mut capacity = controller.capacity.lock().await;
+        capacity.register(&active, &run, 384 * disk::MIB);
+        capacity.observe(&active, 350 * disk::MIB, 0, 384 * disk::MIB);
+    }
+    let plan = json!({ "runId": crate::config::id(), "resources": { "diskMiB": 384 } });
+    let (copy, bytes) = controller
+        .reserve_copy(
+            320 * disk::MIB,
+            &controller.state,
+            &storage::policy::Policy::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, 320 * disk::MIB);
+    {
+        let _storage = disk::lock(&controller.state).await.unwrap();
+        let usage = disk::committed_usage_async(&controller.data, &controller.state)
+            .await
+            .unwrap();
+        let error = controller
+            .check_start_allowance(&plan, disk::MIB, usage)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 507);
+        assert_eq!(
+            error.message,
+            crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
+        );
+        assert!(controller.staging_sample().await.unwrap().available_bytes < 320 * disk::MIB);
+        controller.apply_growth(&reply).await.unwrap();
+    }
+    controller.apply_growth(&reply).await.unwrap();
+    {
+        let capacity = controller.capacity.lock().await;
+        assert_eq!(capacity.attempts[&active].bytes, 384 * disk::MIB);
+        assert!(capacity.attempts[&active].requested);
+    }
+    drop(copy);
+
+    {
+        let _storage = disk::lock(&controller.state).await.unwrap();
+        let usage = disk::committed_usage_async(&controller.data, &controller.state)
+            .await
+            .unwrap();
+        controller
+            .check_start_allowance(&plan, disk::MIB, usage)
+            .await
+            .unwrap();
+    }
+    controller.apply_growth(&reply).await.unwrap();
+    let capacity = controller.capacity.lock().await;
+    assert_eq!(capacity.attempts[&active].bytes, 768 * disk::MIB);
+    assert!(!capacity.attempts[&active].requested);
+}
+
 #[test]
 fn interrupted_admission_recovers_without_workspace_attempt_and_preserves_quarantine() {
     let run = crate::config::id();

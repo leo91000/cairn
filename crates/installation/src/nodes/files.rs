@@ -40,9 +40,9 @@ fn seed_link(target: PathBuf) -> Result<String> {
         .map_err(|_| Error::bad("Workspace link target is not UTF-8."))
 }
 
-fn count_seed_frame(entries: &mut u64, emitted: bool) -> Result<()> {
+fn count_seed_frame(entries: &mut u64, emitted: bool, limit: u64) -> Result<()> {
     *entries += u64::from(emitted);
-    if *entries > MAX_ENTRIES {
+    if *entries > limit {
         return Err(Error::bad("Too many workspace entries."));
     }
     Ok(())
@@ -55,12 +55,13 @@ pub(super) fn staging_inventory(
     root: &Path,
     include: impl Fn(&Path) -> bool,
 ) -> Result<(u64, u64)> {
-    staging_inventory_with(root, include, |_, _| {})
+    staging_inventory_with(root, include, MAX_ENTRIES, |_, _| {})
 }
 
 pub(super) fn staging_inventory_with(
     root: &Path,
     include: impl Fn(&Path) -> bool,
+    scanned_limit: u64,
     mut visit: impl FnMut(&Path, u64),
 ) -> Result<(u64, u64)> {
     let mut pending = vec![root.to_owned()];
@@ -78,7 +79,11 @@ pub(super) fn staging_inventory_with(
             continue;
         }
         // The synthetic root needs blocks and an inode, but has no wire frame.
-        count_seed_frame(&mut entries, !relative.as_os_str().is_empty())?;
+        count_seed_frame(
+            &mut entries,
+            !relative.as_os_str().is_empty(),
+            scanned_limit,
+        )?;
         let length = if metadata.is_file() {
             metadata.len()
         } else {
@@ -285,7 +290,7 @@ where
             }
             return Ok(());
         }
-        count_seed_frame(&mut entries, true)?;
+        count_seed_frame(&mut entries, true, MAX_ENTRIES)?;
         let relative = relative_path(&entry)?;
         check_parents(root, relative).await?;
         let target = root.join(relative);
@@ -415,10 +420,10 @@ mod tests {
             (ENTRY_ALLOCATION, 1)
         );
         let mut frames = MAX_ENTRIES - 1;
-        count_seed_frame(&mut frames, true).unwrap();
-        count_seed_frame(&mut frames, false).unwrap();
+        count_seed_frame(&mut frames, true, MAX_ENTRIES).unwrap();
+        count_seed_frame(&mut frames, false, MAX_ENTRIES).unwrap();
         assert_eq!(frames, MAX_ENTRIES);
-        assert!(count_seed_frame(&mut frames, true).is_err());
+        assert!(count_seed_frame(&mut frames, true, MAX_ENTRIES).is_err());
     }
 
     struct BufferedWriter {

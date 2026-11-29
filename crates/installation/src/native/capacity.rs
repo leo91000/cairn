@@ -16,6 +16,7 @@ pub(super) struct Allowance {
     pub run: String,
     pub bytes: u64,
     pub requested: bool,
+    deferred_grant: bool,
     pub reason: String,
     notice: Option<(u64, u8, String)>,
     last_notice_at: i64,
@@ -116,6 +117,7 @@ impl Capacity {
                 run: run.into(),
                 bytes,
                 requested: false,
+                deferred_grant: false,
                 reason: String::new(),
                 notice: None,
                 last_notice_at: 0,
@@ -125,6 +127,10 @@ impl Capacity {
     }
 
     pub fn apply(&mut self, reply: &Value, limit: u64) {
+        self.apply_checked(reply, limit, true);
+    }
+
+    pub fn apply_checked(&mut self, reply: &Value, limit: u64, allow_increases: bool) {
         if reply["protocol"] != 1 {
             return;
         }
@@ -160,6 +166,11 @@ impl Capacity {
             {
                 continue;
             }
+            if bytes > attempt.bytes && !allow_increases {
+                attempt.deferred_grant = true;
+                continue;
+            }
+            attempt.deferred_grant = false;
             attempt.requested = false;
             attempt.bytes = bytes;
             attempt.reason = grant["reason"].as_str().unwrap_or("shared-capacity").into();
@@ -289,7 +300,7 @@ impl Capacity {
             let mut requests = Vec::new();
             for (id, attempt) in &attempts {
                 owned_bytes.insert(id.clone(), owned_backing(&state, attempt, active_only)?);
-                if attempt.requested {
+                if attempt.requested || attempt.deferred_grant {
                     requests.push(GrowthRequest {
                         attempt_id: id.clone(),
                         current_mi_b: attempt.bytes / MIB,
