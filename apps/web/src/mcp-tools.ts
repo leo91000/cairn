@@ -68,6 +68,9 @@ export function groupTools(tools: McpTool[]): ToolGroup[] {
   return result
 }
 
+/** The most tools a connection can enable one by one; « all tools » has no limit. */
+export const MAX_PICKED_TOOLS = 500
+
 /** Whether agents may call this tool, given the connection's selection. */
 export function toolEnabled(connection: Pick<McpView, 'enabledTools'>, name: string) {
   return connection.enabledTools === null || connection.enabledTools.includes(name)
@@ -125,7 +128,8 @@ export type ConnectionFix = 'sign-in' | 'replace-token' | 'choose-sign-in'
 /** The action that repairs a connection's sign-in, besides testing it again. */
 export function connectionFix(connection: HealthFields & Pick<McpView, 'transport'>): ConnectionFix | null {
   const health = connectionHealth(connection)
-  if (connection.transport === 'stdio' || !['sign-in', 'credentials', 'error'].includes(health))
+  // A plain error is a network or server failure: signing in again would not fix it.
+  if (connection.transport === 'stdio' || !['sign-in', 'credentials'].includes(health))
     return null
   if (connection.auth === 'oauth')
     return 'sign-in'

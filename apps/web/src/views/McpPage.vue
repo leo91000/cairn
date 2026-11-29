@@ -66,6 +66,7 @@ import {
   enabledToolCount,
   endpointLabel,
   groupTools,
+  MAX_PICKED_TOOLS,
   toolEffect,
   toolEnabled,
 } from '../mcp-tools'
@@ -266,8 +267,12 @@ const effectTones: Record<ToolEffect, string> = {
 }
 
 function setPolicy(all: boolean) {
-  draft.value.enabledTools = all ? null : (connection.value?.tools.map(tool => tool.name) ?? [])
+  const names = connection.value?.tools.map(tool => tool.name) ?? []
+  // A large catalogue starts from nothing: a connection picks at most MAX_PICKED_TOOLS.
+  draft.value.enabledTools = all ? null : names.length <= MAX_PICKED_TOOLS ? names : []
 }
+
+const overPicked = computed(() => (draft.value.enabledTools?.length ?? 0) > MAX_PICKED_TOOLS)
 
 function setTools(names: string[], on: boolean) {
   const current = draft.value.enabledTools ?? connection.value?.tools.map(tool => tool.name) ?? []
@@ -286,6 +291,8 @@ function payload(): McpReplacementInput {
   const rows = value.env.filter(row => row.key.trim())
   if (new Set(rows.map(row => row.key.trim())).size !== rows.length)
     throw new Error('Environment variable names must be unique.')
+  if (overPicked.value)
+    throw new Error(`Pick at most ${MAX_PICKED_TOOLS} tools, or choose « All tools, including new ones ».`)
   if (rows.some(row => !/^[A-Z_]\w*$/i.test(row.key.trim())))
     throw new Error('Environment variable names use letters, digits and underscores, and cannot start with a digit.')
   const env = Object.fromEntries(rows.filter(row => !row.saved || row.value).map(row => [row.key.trim(), row.value]))
@@ -888,6 +895,14 @@ const accountState = computed(() => {
               </button>
             </div>
 
+            <p
+              v-if="draft.enabledTools !== null && connection.tools.length > MAX_PICKED_TOOLS"
+              class="rounded-xl px-4 py-3 text-xs leading-relaxed"
+              :class="overPicked ? 'bg-coral-soft text-coral' : 'bg-soft text-accent'"
+              role="status"
+            >
+              {{ draft.enabledTools.length }} of at most {{ MAX_PICKED_TOOLS }} tools picked. To give agents more, choose « All tools, including new ones ».
+            </p>
             <div v-if="connection.tools.length" class="flex flex-wrap items-center gap-2">
               <label class="search-field flex h-9 min-w-50 flex-1 flex-row items-center gap-2 rounded-lg border border-line bg-raised px-3 text-subtle">
                 <Icon :name="Search" :size="15" /><input
@@ -937,7 +952,7 @@ const accountState = computed(() => {
               <component
                 :is="groups.length > 1 ? 'details' : 'div'"
                 v-for="group in groups"
-                :key="group.label"
+                :key="`${group.key}:${group.label}`"
                 :open="groups.length > 1 ? true : undefined"
                 class="mcp-tool-group border-b border-line last:border-b-0"
               >

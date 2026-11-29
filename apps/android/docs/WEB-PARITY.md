@@ -56,7 +56,8 @@ Off filters narrow it. Each connection opens on its own page: header with health
 Test, availability switch and a menu (sign in again, remove credentials, delete), an overview
 (status banner and its action, enabled tools and agents tiles, endpoint with copy, sign-in and
 agents summaries) and the Server, Sign-in, Tools, Agents and Network sections. Tools carry an
-explicit policy (every tool including new ones, or only those picked), a search, enabled/off and
+explicit policy (every tool including new ones, or only those picked: at most 500, starting from
+every tool only when the catalogue has 500 or fewer, with a note and a refused save beyond), a search, enabled/off and
 effect filters, effect badges from MCP annotations and family groups with group toggles. Agents
 lists who reaches the connection and how many tools, with a link to each agent's MCP section;
 the main agent is shown as always having access. Edits stay in one draft saved with the
@@ -67,7 +68,10 @@ connection that was connected is tested again after saving, since saving resets 
 Health follows the same rules on both platforms: OAuth connections without stored tokens
 (`signedIn`) or asked to sign in again need a sign-in; any other `needs-auth` connection shows
 « Identifiants refusés » and is fixed in the Connexion section (« Remplacer le jeton » for a
-token, « Choisir la connexion » without sign-in), never by an OAuth sign-in. Adding starts from
+token, « Choisir la connexion » without sign-in), never by an OAuth sign-in; a plain connection
+error is only retried, since neither fixes a network or server failure. The OAuth callback URL is
+the connection's, or the installation's (`{beacon}/installations/{id}/mcps/callback`) before any
+connection exists. Adding starts from
 one field that accepts a URL, a command line or an `mcpServers` / `servers` / `mcp.servers`
 configuration: URLs are probed with `POST /mcps/probe` to prefill the name and pre-select the
 detected sign-in, the private-network switch appears only for private addresses and blocks
@@ -76,7 +80,8 @@ saved. Commands get their environment rows, and editing the command keeps the va
 typed and the rows added by hand. Configurations become a checklist that disables servers
 already added or carrying headers other than `Authorization: Bearer` (« En-têtes non pris en
 charge »), asks for missing secrets, and never grants private network access silently: servers
-are probed without it, and those on a private address or reported private need their own
+are probed without it, even when they carry a token (probes never send credentials), and those on
+a private address or reported private need their own
 « Autoriser le réseau privé » switch before adding. Adding waits until every selected server's
 probe has answered (only a server's latest probe counts), and a server whose probe asks for a
 token needs one before it is added, then is saved with it. One button adds and

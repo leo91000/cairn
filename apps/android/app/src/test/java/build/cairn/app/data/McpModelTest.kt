@@ -174,7 +174,9 @@ class McpModelTest {
         assertEquals(McpFix.REPLACE_TOKEN, fix(auth = "bearer"))
         assertEquals(McpFix.CHOOSE_SIGN_IN, fix(auth = "none"))
         assertEquals(McpFix.SIGN_IN, fix(auth = "oauth"))
-        assertEquals(McpFix.SIGN_IN, fix(auth = "oauth", state = "error"))
+        // A plain error is a network or server failure: no sign-in fixes it.
+        assertNull(fix(auth = "oauth", state = "error"))
+        assertNull(fix(auth = "bearer", state = "error"))
         assertNull(fix(auth = "none", state = "error"))
         assertNull(fix(transport = "stdio"))
         assertNull(fix(auth = "oauth", state = "connected"))
@@ -204,6 +206,47 @@ class McpModelTest {
         assertEquals("Pas encore connecté.", account("error", false))
         assertEquals("Connecté, mais le dernier test a échoué.", account("error", true))
         assertEquals("Connecté. Testez pour vérifier la connexion.", account("untested", true))
+    }
+
+    @Test
+    fun aConnectionPicksAtMost500ToolsOneByOne() {
+        val large = (0 until 600).map { tool("tool_$it") }
+        val saved = connection(tools = large)
+        val draft = McpPageDraft.of(saved)
+        // A large catalogue starts from nothing; a small one from every tool.
+        assertEquals(emptyList<String>(), draft.withPolicy(false, large).enabledTools)
+        assertEquals(500, draft.withPolicy(false, large.take(500)).enabledTools?.size)
+
+        val tooMany = draft.withPolicy(false, large).withTools(large.map { it.name }, true, large)
+        assertEquals(
+            "Choisissez au plus 500 outils, ou « Tous les outils, y compris les nouveaux ».",
+            runCatching { tooMany.payload(saved) }.exceptionOrNull()?.message,
+        )
+        val enough =
+            draft.withPolicy(false, large).withTools(large.take(500).map { it.name }, true, large)
+        assertEquals(500, enough.payload(saved).enabledTools?.size)
+        assertNull(draft.withPolicy(true, large).payload(saved).enabledTools)
+    }
+
+    @Test
+    fun aFamilyNamedOtherKeepsItsOwnKey() {
+        val names =
+            listOf(
+                "x_autres_a",
+                "x_autres_b",
+                "x_blog_a",
+                "x_blog_b",
+                "x_faq",
+                "x_files_a",
+                "x_files_b",
+                "x_misc",
+            )
+        val groups = groupTools(names.map { tool(it) })
+        assertEquals(
+            listOf("autres" to "Autres", "blog" to "Blog", "files" to "Files", "" to "Autres"),
+            groups.map { it.key to it.label },
+        )
+        assertEquals(groups.size, groups.map { "${it.key}:${it.label}" }.toSet().size)
     }
 
     @Test

@@ -28,7 +28,7 @@ data class McpInput(
     init {
         require(args.size <= 100)
         require(Regex("^(none|bearer|oauth)\$").containsMatchIn(auth))
-        enabledTools?.let { require(it.size <= 1000) }
+        enabledTools?.let { require(it.size <= 500) }
         require(removeEnv.size <= 100)
         require(Regex("^(http|stdio)\$").containsMatchIn(transport))
     }

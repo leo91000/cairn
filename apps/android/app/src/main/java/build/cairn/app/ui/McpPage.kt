@@ -186,7 +186,7 @@ private fun McpPage(
         val base = baseline
         val payload = draft.payload(base)
         // Saving resets the state to « Non testé »: check again a connection that worked.
-        val retest = connection.state == "connected" && draft.enabled
+        val retest = base.state == "connected" && draft.enabled
         val saved =
             api.updateMcp(
                 UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
@@ -274,6 +274,8 @@ private fun McpPage(
                         accountState,
                         busy,
                         dirty,
+                        callbackUrl =
+                            connection.callbackUrl.ifBlank { mcpCallbackUrl(vm).orEmpty() },
                         change = { draft = it },
                         signIn = ::signIn,
                         removeCredentials = { removing = "credentials" },
@@ -822,6 +824,7 @@ private fun SignInSection(
     accountState: String,
     busy: Boolean,
     dirty: Boolean,
+    callbackUrl: String,
     change: (McpPageDraft) -> Unit,
     signIn: () -> Unit,
     removeCredentials: () -> Unit,
@@ -892,10 +895,10 @@ private fun SignInSection(
             { change(draft.copy(scopes = it)) },
             keyboardOptions = InputKeyboards.Literal,
         )
-        if (connection.callbackUrl.isNotBlank()) {
+        if (callbackUrl.isNotBlank()) {
             Text("Adresse de retour", style = MaterialTheme.typography.labelLarge)
-            Code(connection.callbackUrl)
-            CopyButton("Copier l’adresse de retour", connection.callbackUrl)
+            Code(callbackUrl)
+            CopyButton("Copier l’adresse de retour", callbackUrl)
         }
     }
     Column(
@@ -951,6 +954,22 @@ private fun ToolsSection(
         ) {
             if (draft.enabledTools == null) change(draft.withPolicy(false, tools))
         }
+    }
+    val picked = draft.enabledTools
+    if (picked != null && tools.size > MAX_PICKED_TOOLS) {
+        val over = picked.size > MAX_PICKED_TOOLS
+        Text(
+            "${picked.size} sur $MAX_PICKED_TOOLS outils au plus. Pour en donner davantage aux agents, choisissez « Tous les outils, y compris les nouveaux ».",
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(
+                    if (over) signal.attentionSoft else MaterialTheme.colorScheme.secondaryContainer
+                )
+                .testTag("mcp-tool-limit")
+                .padding(14.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (over) signal.attention else MaterialTheme.colorScheme.onSecondaryContainer,
+        )
     }
     if (tools.isEmpty()) {
         Column(
@@ -1014,58 +1033,61 @@ private fun ToolsSection(
     }
     val groups = groupTools(shown)
     SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
+        // The internal key tells a family literally named « Autres » from the leftover group.
         groups.forEachIndexed { index, group ->
-            if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            var open by rememberSaveable(group.label) { mutableStateOf(true) }
-            val names = group.tools.map { it.name }
-            if (groups.size > 1) {
-                val on = names.count { toolEnabled(draft.enabledTools, it) }
-                Row(
-                    Modifier.fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                        .clickable(onClickLabel = if (open) "Replier" else "Déplier") {
-                            open = !open
-                        }
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TriStateCheckbox(
-                        when (on) {
-                            names.size -> ToggleableState.On
-                            0 -> ToggleableState.Off
-                            else -> ToggleableState.Indeterminate
-                        },
-                        onClick = { change(draft.withTools(names, on < names.size, tools)) },
-                        Modifier.semantics {
-                            contentDescription = "Tous les outils ${group.label}"
-                        },
-                    )
-                    Text(
-                        group.label,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "$on sur ${names.size}",
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Icon(
-                        if (open) CairnIcons.Up else CairnIcons.Down,
-                        null,
-                        Modifier.padding(end = 10.dp).size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            if (open || groups.size == 1)
-                group.tools.forEach { tool ->
-                    ToolRow(tool, toolEnabled(draft.enabledTools, tool.name)) { on ->
-                        change(draft.withTools(listOf(tool.name), on, tools))
+            key("${group.key}:${group.label}") {
+                if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                var open by rememberSaveable { mutableStateOf(true) }
+                val names = group.tools.map { it.name }
+                if (groups.size > 1) {
+                    val on = names.count { toolEnabled(draft.enabledTools, it) }
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                            .clickable(onClickLabel = if (open) "Replier" else "Déplier") {
+                                open = !open
+                            }
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TriStateCheckbox(
+                            when (on) {
+                                names.size -> ToggleableState.On
+                                0 -> ToggleableState.Off
+                                else -> ToggleableState.Indeterminate
+                            },
+                            onClick = { change(draft.withTools(names, on < names.size, tools)) },
+                            Modifier.semantics {
+                                contentDescription = "Tous les outils ${group.label}"
+                            },
+                        )
+                        Text(
+                            group.label,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "$on sur ${names.size}",
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Icon(
+                            if (open) CairnIcons.Up else CairnIcons.Down,
+                            null,
+                            Modifier.padding(end = 10.dp).size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
+                if (open || groups.size == 1)
+                    group.tools.forEach { tool ->
+                        ToolRow(tool, toolEnabled(draft.enabledTools, tool.name)) { on ->
+                            change(draft.withTools(listOf(tool.name), on, tools))
+                        }
+                    }
+            }
         }
     }
 }

@@ -59,6 +59,15 @@ internal fun SecretField(label: String, value: String, change: (String) -> Unit)
     )
 }
 
+/**
+ * The installation's OAuth callback, as providers must know it (`{beacon}/installations/{id}/mcps/
+ * callback`); null outside an installation.
+ */
+internal fun mcpCallbackUrl(vm: CairnViewModel): String? = runCatching {
+    vm.api.takeIf { it.installationId != null }?.let { webPage(it, "/mcps/callback") }
+}
+    .getOrNull()
+
 /** The route of a connection page, opened on [section] or waiting for a browser sign-in. */
 internal fun mcpRoute(id: String, section: McpSection? = null, signingIn: Boolean = false) =
     "mcps/${segment(id)}?section=${section?.name.orEmpty()}&oauth=${if (signingIn) "1" else ""}"

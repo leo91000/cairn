@@ -27,6 +27,9 @@ fun toolEffect(tool: McpTool): ToolEffect? {
 
 data class ToolGroup(val key: String, val label: String, val tools: List<McpTool>)
 
+/** The most tools a connection can enable one by one; « all tools » has no limit. */
+const val MAX_PICKED_TOOLS = 500
+
 /** The label of the group that holds a whole catalogue, or the tools left out of every family. */
 const val ALL_TOOLS_GROUP = "Outils"
 const val OTHER_TOOLS_GROUP = "Autres"
@@ -135,9 +138,10 @@ enum class McpFix(val label: String) {
 
 fun connectionFix(connection: Mcp): McpFix? {
     val health = connectionHealth(connection)
+    // A plain error is a network or server failure: signing in again would not fix it.
     if (
         connection.transport == "stdio" ||
-            health !in setOf(McpHealth.SIGN_IN, McpHealth.CREDENTIALS, McpHealth.ERROR)
+            health !in setOf(McpHealth.SIGN_IN, McpHealth.CREDENTIALS)
     )
         return null
     return when {
@@ -271,6 +275,9 @@ private val ENV_NAME = Regex("[A-Za-z_]\\w*")
 
 /** The replacement sent with the connection's revision; refuses names agents could not read. */
 fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
+    require((enabledTools?.size ?: 0) <= MAX_PICKED_TOOLS) {
+        "Choisissez au plus $MAX_PICKED_TOOLS outils, ou « Tous les outils, y compris les nouveaux »."
+    }
     val rows = env.filter { it.key.isNotBlank() }
     require(rows.map { it.key.trim() }.toSet().size == rows.size) {
         "Les noms des variables doivent être uniques."
@@ -301,7 +308,16 @@ fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
 
 /** « Tous les outils, y compris les nouveaux » or an explicit list starting from every tool. */
 fun McpPageDraft.withPolicy(all: Boolean, tools: List<McpTool>) =
-    copy(enabledTools = if (all) null else tools.map { it.name })
+    copy(
+        enabledTools =
+            when {
+                all -> null
+                // A large catalogue starts from nothing: a connection picks at most
+                // MAX_PICKED_TOOLS.
+                tools.size <= MAX_PICKED_TOOLS -> tools.map { it.name }
+                else -> emptyList()
+            }
+    )
 
 /** Turns [names] on or off; an open policy becomes the explicit list of what stays on. */
 fun McpPageDraft.withTools(names: List<String>, on: Boolean, tools: List<McpTool>): McpPageDraft {

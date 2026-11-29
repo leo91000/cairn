@@ -949,7 +949,7 @@ fn validate_input(input: &mut McpInput) -> Result<()> {
         || input.args.len() > 100
         || input.args.iter().any(|a| !bounded(a, 4000))
         || input.enabled_tools.as_ref().is_some_and(|tools| {
-            tools.len() > 1000 || tools.iter().any(|t| t.is_empty() || !bounded(t, 200))
+            tools.len() > 500 || tools.iter().any(|t| t.is_empty() || !bounded(t, 200))
         })
         || input.token.as_ref().is_some_and(|t| !bounded(t, 10000))
         || input

@@ -55,7 +55,7 @@
             "minLength": 1,
             "type": "string"
           },
-          "maxItems": 1000,
+          "maxItems": 500,
           "type": [
             "array",
             "null"

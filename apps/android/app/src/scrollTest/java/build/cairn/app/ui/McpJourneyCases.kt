@@ -458,7 +458,8 @@ abstract class McpJourneyCases {
                 .assertExists()
             compose.onNodeWithText("401 Unauthorized · il y a 3 h").assertExists()
             compose.onNodeWithText("Testez la connexion pour découvrir ses outils.").assertExists()
-            compose.onNodeWithText("Remplacer le jeton").assertExists()
+            // A plain error is retried, not fixed by replacing the token.
+            compose.onNodeWithText("Remplacer le jeton").assertDoesNotExist()
             compose.onNodeWithText("3/3 outils").assertExists()
             // The main agent, the agent granted every connection and the one granted Fichiers.
             compose.onNodeWithText("3 agents").assertExists()
@@ -487,12 +488,10 @@ abstract class McpJourneyCases {
                     .isNotEmpty()
             }
 
-            click("Remplacer le jeton")
-            assertEquals(
-                "mcps/00000000-0000-4000-8000-00000000b002?section=SignIn&oauth=",
-                opened.last(),
-            )
-            waitForText("Nouveau jeton (vide = conserver)")
+            compose.onNodeWithTag("mcp-00000000-0000-4000-8000-00000000b002").performClick()
+            assertEquals("mcps/00000000-0000-4000-8000-00000000b002?section=&oauth=", opened.last())
+            waitForTag("mcp-page")
+            compose.onNodeWithText("401 Unauthorized").assertExists()
         }
 
     @Test
@@ -698,6 +697,41 @@ abstract class McpJourneyCases {
             // Saving resets the state: a connection that worked is tested again.
             waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-00000000b004/test")
         }
+
+    @Test
+    fun aLargeCatalogueIsPickedFromNothingAndAtMost500Tools() {
+        val large =
+            files.copy(
+                tools =
+                    (0 until 300).map { tool("fam_alpha_$it") } +
+                        (0 until 300).map { tool("fam_beta_$it") }
+            )
+        journey(
+            "mcps/00000000-0000-4000-8000-00000000b004?section=Tools&oauth=",
+            mcps = listOf(large),
+        ) { fixture, _ ->
+            waitForText("Seulement ceux que je choisis")
+            click("Seulement ceux que je choisis")
+            waitForText(
+                "0 sur 500 outils au plus. Pour en donner davantage aux agents, choisissez « Tous les outils, y compris les nouveaux »."
+            )
+            // Fold both families, then pick them whole: 600 tools.
+            compose.onNodeWithText("Alpha").performScrollTo().performClick()
+            compose.onNodeWithText("Beta").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Tous les outils Alpha").performClick()
+            compose.onNodeWithContentDescription("Tous les outils Beta").performClick()
+            waitForText(
+                "600 sur 500 outils au plus. Pour en donner davantage aux agents, choisissez « Tous les outils, y compris les nouveaux »."
+            )
+            compose.onNodeWithText("Enregistrer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                model.state.value.error ==
+                    "Choisissez au plus 500 outils, ou « Tous les outils, y compris les nouveaux »."
+            }
+            assertFalse(fixture.writes.any { it.first.startsWith("PUT ") })
+        }
+    }
 
     @Test
     fun aChangeMadeElsewhereWhileEditingIsAConflictNotARevert() =

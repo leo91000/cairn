@@ -158,7 +158,8 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
 
 /** Probes a pasted server, without private network access until the person grants it. */
 function detectConfig(server: McpDraft) {
-  if (server.token || server.tokenMissing || server.unsupportedHeaders.length)
+  // Probes never send credentials: a server with a token is still checked for private access.
+  if (server.unsupportedHeaders.length)
     return
   detected.value[server.key] = 'probing'
   // Only the latest probe of a server counts, e.g. after private access was allowed.

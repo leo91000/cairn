@@ -180,13 +180,9 @@ internal fun McpAddSheet(
 
     /** Probes a pasted server, without private network access until the person grants it. */
     fun detectConfig(server: McpDraft, allowed: Boolean) {
-        if (
-            server.transport != "http" ||
-                server.token.isNotEmpty() ||
-                server.tokenMissing ||
-                server.unsupportedHeaders.isNotEmpty()
-        )
-            return
+        // Probes never send credentials: a server with a token is still checked for private
+        // access. Only headers Cairn cannot send keep a server out.
+        if (server.transport != "http" || server.unsupportedHeaders.isNotEmpty()) return
         val current = generation
         val sequence = (probeSequences[server.key] ?: 0) + 1
         probeSequences[server.key] = sequence
@@ -278,7 +274,8 @@ internal fun McpAddSheet(
             single != null -> "Cairn teste la connexion juste après l’ajout."
             else -> "Les agents n’ont aucun accès tant que vous ne l’accordez pas sur leur page."
         }
-    val callbackUrl = state.mcps.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } }
+    val callbackUrl =
+        state.mcps.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } } ?: mcpCallbackUrl(vm)
 
     suspend fun CairnViewModel.addSingle() {
         val server = single!!.copy(name = name, env = env)
