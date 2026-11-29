@@ -301,6 +301,8 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             } else {
                 "native_storage_prune"
             };
+            let _retirement = (*action == "delete")
+                .then(|| PendingDiskRetirement::begin(&controller.disk_retirements));
             let _disk = disk::observed_lock(&controller.state, operation, run).await?;
             let _staging = if *action == "delete" {
                 Some(disk::lock_staging(&controller.state, run).await?)

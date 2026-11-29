@@ -10,6 +10,7 @@ pub(crate) const STEP_MIB: u64 = 8192;
 /// age so a destructive claim uses retained evidence at most 30 seconds old.
 pub(crate) const RECLAIMABLE_FRESH_MS: u32 = 15_000;
 pub(crate) const NATIVE_SLOT_OCCUPIED: &str = "The native execution slot is occupied.";
+pub(crate) const NATIVE_DISK_RETIRING: &str = "native_disk_retiring";
 pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks preparation headroom.";
 
 pub(crate) const NATIVE_PREPARATION_SHARED_BUDGET: &str =

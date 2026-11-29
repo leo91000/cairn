@@ -31,9 +31,14 @@ struct Controller {
     token: String,
 }
 
-fn native_preparation_refused(status: StatusCode, reason: Option<&str>) -> bool {
+fn native_preparation_refused(
+    status: StatusCode,
+    reason: Option<&str>,
+    code: Option<&str>,
+) -> bool {
     (status == StatusCode::SERVICE_UNAVAILABLE
-        && reason == Some(crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED))
+        && (reason == Some(crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED)
+            || code == Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)))
         || status == StatusCode::INSUFFICIENT_STORAGE
             && matches!(
                 reason,
@@ -45,7 +50,11 @@ fn native_preparation_refused(status: StatusCode, reason: Option<&str>) -> bool 
 }
 
 /// Normalize explicit controller capacity refusals into the manager's wait contract.
-fn startup_rejection(status: StatusCode, reason: Option<&str>) -> (String, bool) {
+fn startup_rejection(
+    status: StatusCode,
+    reason: Option<&str>,
+    native_refusal: bool,
+) -> (String, bool) {
     let mut message = format!("Execution controller rejected startup (HTTP {status}).");
     if let Some(reason) = reason {
         message.push(' ');
@@ -56,7 +65,7 @@ fn startup_rejection(status: StatusCode, reason: Option<&str>) -> (String, bool)
             reason,
             Some("All VM slots are occupied." | "Shared node resources are under pressure.")
         )
-        || native_preparation_refused(status, reason);
+        || native_refusal;
     if capacity {
         return (
             format!(
@@ -92,7 +101,8 @@ impl Controller {
 
             let error = serde_json::from_slice::<Value>(&body).unwrap_or_default();
             let reason = error["error"].as_str();
-            let (message, capacity_rejection) = startup_rejection(status, reason);
+            let native_refusal = native_preparation_refused(status, reason, error["code"].as_str());
+            let (message, capacity_rejection) = startup_rejection(status, reason, native_refusal);
             let message = run_output::redact(&message, std::slice::from_ref(&self.token));
 
             // Only an explicit rejection proves that the native agent never started.
@@ -101,7 +111,7 @@ impl Controller {
                 "type": "runner.start_rejected",
                 "message": message,
                 "capacityRejection": capacity_rejection,
-                "nativePreparationRefusal": native_preparation_refused(status, reason),
+                "nativePreparationRefusal": native_refusal,
             });
 
             let mut stdout = tokio::io::stdout();
@@ -956,6 +966,7 @@ mod tests {
         let (message, capacity) = startup_rejection(
             StatusCode::CONFLICT,
             Some("Native workspace is still active."),
+            false,
         );
         assert!(message.starts_with("Execution controller rejected startup"));
         assert!(message.ends_with("Native workspace is still active."));
@@ -963,35 +974,52 @@ mod tests {
         for reason in [
             "All VM slots are occupied.",
             "The native execution slot is occupied.",
+            "Shared node resources are under pressure.",
         ] {
-            let (message, capacity) =
-                startup_rejection(StatusCode::SERVICE_UNAVAILABLE, Some(reason));
+            let native_refusal =
+                native_preparation_refused(StatusCode::SERVICE_UNAVAILABLE, Some(reason), None);
+            let (message, capacity) = startup_rejection(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(reason),
+                native_refusal,
+            );
             assert!(message.starts_with(crate::nodes::placement::NO_CAPACITY));
             assert!(capacity);
         }
         assert!(native_preparation_refused(
             StatusCode::SERVICE_UNAVAILABLE,
             Some(crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED),
+            None,
+        ));
+        assert!(native_preparation_refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("Shared node resources are under pressure."),
+            Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING),
         ));
         assert!(!native_preparation_refused(
             StatusCode::SERVICE_UNAVAILABLE,
             Some("All VM slots are occupied."),
+            None,
         ));
         let (_, capacity) = startup_rejection(
             StatusCode::SERVICE_UNAVAILABLE,
             Some("VM controller unavailable"),
+            false,
         );
         assert!(!capacity);
         for reason in [
             crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM,
             crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET,
         ] {
-            let (message, capacity) =
-                startup_rejection(StatusCode::INSUFFICIENT_STORAGE, Some(reason));
+            let (message, capacity) = startup_rejection(
+                StatusCode::INSUFFICIENT_STORAGE,
+                Some(reason),
+                native_preparation_refused(StatusCode::INSUFFICIENT_STORAGE, Some(reason), None),
+            );
             assert!(message.starts_with(crate::nodes::placement::NO_CAPACITY));
             assert!(capacity);
         }
-        assert!(!startup_rejection(StatusCode::INSUFFICIENT_STORAGE, None).1);
+        assert!(!startup_rejection(StatusCode::INSUFFICIENT_STORAGE, None, false).1);
     }
 }
 

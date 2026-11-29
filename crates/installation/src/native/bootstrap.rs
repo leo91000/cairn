@@ -451,6 +451,7 @@ impl Scope {
         self.finish(Status::AlreadyRunning);
     }
 
+    #[cfg(test)]
     pub(super) fn disabled(&self) -> bool {
         self.0.0.is_none()
     }

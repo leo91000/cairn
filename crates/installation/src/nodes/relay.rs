@@ -251,6 +251,9 @@ fn controller_timeout(method: &str, path: &str, native: bool) -> Duration {
     if native && crate::nodes::is_project_import_request(method, path) {
         return crate::nodes::PROJECT_OPEN_RELAY_TIMEOUT;
     }
+    if native && super::is_disk_delete_request(method, path) {
+        return super::NATIVE_DISK_DELETE_RELAY_TIMEOUT;
+    }
     let seconds = if (method == "GET" && path.contains("/turn/"))
         || (method == "POST" && path.ends_with("/environment"))
     {
@@ -711,6 +714,24 @@ mod tests {
         assert!(route("POST", &format!("/runs/invalid/wait?{query}")).is_err());
         assert!(route("POST", &format!("/runs/{attempt}?{query}")).is_err());
         server.abort();
+    }
+
+    #[test]
+    fn disk_deletion_uses_the_extended_relay_budget_only_for_native_nodes() {
+        let run = crate::config::id();
+        let path = format!("/disks/{run}/delete");
+        assert_eq!(
+            controller_timeout("POST", &path, true),
+            super::super::NATIVE_DISK_DELETE_RELAY_TIMEOUT
+        );
+        assert_eq!(
+            controller_timeout("POST", &path, false),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            controller_timeout("POST", &format!("/disks/{run}/prune"), true),
+            Duration::from_secs(25)
+        );
     }
 
     #[test]

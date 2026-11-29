@@ -298,6 +298,9 @@ fn head_timeout(method: &str, path: &str, native: bool) -> Duration {
     if native && crate::nodes::is_project_import_request(method, path) {
         return crate::nodes::PROJECT_OPEN_HEAD_TIMEOUT;
     }
+    if native && super::is_disk_delete_request(method, path) {
+        return super::NATIVE_DISK_DELETE_HEAD_TIMEOUT;
+    }
     let seconds = if method == "POST" && matches!(path, "/exclusive/acquire" | "/exclusive/release")
     {
         150
@@ -446,6 +449,43 @@ mod tests {
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
         assert_eq!(request.await.unwrap().unwrap_err().status, 503);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_disk_deletion_can_acknowledge_after_the_default_head_deadline() {
+        let hub = Arc::new(Transport::default());
+        let node = crate::config::id();
+        let path = format!("/disks/{}/delete", crate::config::id());
+        assert_eq!(head_timeout("POST", &path, false), Duration::from_secs(30));
+        let (request_hub, request_node) = (hub.clone(), node.clone());
+        let pending = tokio::spawn(async move {
+            request_hub
+                .request_for_backend(&request_node, "POST", &path, vec![], true)
+                .await
+        });
+        let command = hub.poll(&node).await.unwrap();
+        tokio::time::advance(Duration::from_secs(50)).await;
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished());
+        let receipt = br#"{"deleted":true}"#;
+        hub.reply(
+            &node,
+            json!({
+                "id": command["id"],
+                "sequence": 0,
+                "status": 200,
+                "length": receipt.len(),
+                "data": STANDARD.encode(receipt),
+                "done": true,
+            }),
+        )
+        .await
+        .unwrap();
+        let response = pending.await.unwrap().unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), receipt);
     }
 
     #[tokio::test(start_paused = true)]

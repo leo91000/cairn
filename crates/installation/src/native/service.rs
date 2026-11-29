@@ -37,7 +37,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -66,6 +66,34 @@ const DISK_RELEASE_WAIT: Duration = Duration::from_secs(120);
 
 const DISK_WAIT_TIMEOUT: &str =
     "Native disk ownership was not released before the preparation deadline.";
+
+fn disk_retirement_busy() -> Error {
+    Error::coded(
+        503,
+        crate::nodes::disk_capacity::NATIVE_DISK_RETIRING,
+        "Shared node resources are under pressure.",
+    )
+}
+
+async fn wait_for_disk_retirement(retirements: &mut watch::Receiver<usize>) {
+    drop(retirements.wait_for(|pending| *pending > 0).await);
+}
+
+/// Publish the intent before waiting for disk ownership and clear it on every exit.
+struct PendingDiskRetirement<'a>(&'a watch::Sender<usize>);
+
+impl<'a> PendingDiskRetirement<'a> {
+    fn begin(pending: &'a watch::Sender<usize>) -> Self {
+        pending.send_modify(|count| *count += 1);
+        Self(pending)
+    }
+}
+
+impl Drop for PendingDiskRetirement<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
 
 fn disk_admission_deadline(plan: &Value, wait: Duration) -> (tokio::time::Instant, bool) {
     let execution_wait = plan["expires"].as_i64().map(|until| {
@@ -298,6 +326,8 @@ struct Controller {
     mounted: Arc<Mutex<HashMap<String, Arc<block::Handle>>>>,
     leases: Arc<Mutex<HashMap<String, u64>>>,
     admission: Arc<Mutex<()>>,
+    starting: Arc<crate::nodes::coordination::Coordination>,
+    disk_retirements: watch::Sender<usize>,
     exclusive: Arc<Mutex<Ledger>>,
     base_warmer: Arc<super::bases_warmer::Warmer>,
     budget: Arc<Mutex<Value>>,
@@ -584,6 +614,7 @@ impl Controller {
     async fn start_storage(&self, id: &str, plan: &Value) -> Result<disk::StorageGuard> {
         let (deadline, time_limited) = disk_admission_deadline(plan, DISK_RELEASE_WAIT);
         let waiting = disk::observed_lock(&self.state, "native_storage_admission", id);
+        let mut retirements = self.disk_retirements.subscribe();
         tokio::pin!(waiting);
         let mut acquired = None;
         loop {
@@ -627,6 +658,9 @@ impl Controller {
                 () = tokio::time::sleep_until(deadline) => {
                     return Err(self.disk_admission_timeout(id, time_limited).await);
                 }
+                () = wait_for_disk_retirement(&mut retirements) => {
+                    return Err(disk_retirement_busy());
+                }
                 result = &mut waiting => acquired = Some(result?),
                 () = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
@@ -635,14 +669,20 @@ impl Controller {
 
     async fn start(&self, id: &str) -> Result<()> {
         uuid(id)?;
-        let waiting = self.bootstrap.begin(id);
-        let _admission = self.admission.lock().await;
-        // Drop this scope before releasing admission, including on cancellation.
-        // A queued duplicate may then observe the preceding rejected invocation.
-        let mut observation = waiting;
-        if observation.disabled() {
-            observation = self.bootstrap.begin(id);
-        }
+        // A duplicate must never receive a no-start proof while its predecessor
+        // may still activate this same attempt.
+        let _attempt = self.starting.lock(id).await;
+        let mut observation = self.bootstrap.begin(id);
+        let active = self.active.lock().await.contains_key(id);
+        let mut retirements = self.disk_retirements.subscribe();
+        let _admission = tokio::select! {
+            biased;
+            () = wait_for_disk_retirement(&mut retirements), if !active => {
+                observation.rejected();
+                return Err(disk_retirement_busy());
+            }
+            admission = self.admission.lock() => admission,
+        };
         let result = self.start_observed(id, &mut observation).await;
         if result.is_err() {
             observation.rejected();
@@ -2169,6 +2209,8 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         mounted: Arc::default(),
         leases: Arc::default(),
         admission: Arc::default(),
+        starting: Arc::default(),
+        disk_retirements: watch::channel(0).0,
         exclusive: Arc::default(),
         base_warmer: Arc::new(super::bases_warmer::Warmer::new(capacity)),
         budget: Arc::new(Mutex::new(budget)),

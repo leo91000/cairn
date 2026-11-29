@@ -302,6 +302,17 @@ pub(crate) async fn delete_retired_disk(
     if forget_revoked_disk(s, run, node).await? {
         return Ok(());
     }
+    let native = s
+        .store
+        .node_boundary(node)
+        .await?
+        .as_ref()
+        .is_some_and(crate::native::policy::node_native);
+    let request_timeout = if native {
+        crate::nodes::NATIVE_DISK_DELETE_REQUEST_TIMEOUT
+    } else {
+        std::time::Duration::from_secs(10)
+    };
     let batches: Vec<&[String]> = if attempts.is_empty() {
         vec![&[]]
     } else {
@@ -311,7 +322,7 @@ pub(crate) async fn delete_retired_disk(
     };
     for batch in batches {
         tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            request_timeout,
             disk_on(
                 s,
                 run,
@@ -927,6 +938,90 @@ mod retirement_tests {
         service.shutdown.cancel();
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn native_retired_disk_accepts_a_slow_durable_acknowledgement() {
+        use std::time::Duration;
+
+        let node = crate::config::id();
+        let run = crate::config::id();
+        let retirement = crate::config::id();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (request_seen, release_response) = (entered.clone(), release.clone());
+        let app = axum::Router::new()
+            .route(
+                &format!("/internal/execution/{node}/health"),
+                axum::routing::get(|| async { axum::Json(json!({ "diskRetirementProtocol": 2 })) }),
+            )
+            .route(
+                &format!("/internal/execution/{node}/disks/{run}/delete"),
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let (entered, release) = (request_seen.clone(), release_response.clone());
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        axum::Json(json!({ "deleted": true, "retirementId": body["retirementId"] }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut config = crate::common::config(root.path());
+        config.public_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let service = Service::new(config).await.unwrap();
+        let fixture_node = cairn_contracts::ExecutionNode {
+            id: cairn_contracts::NodeId(uuid::Uuid::parse_str(&node).unwrap()),
+            name: "Native fixture".into(),
+            revision: crate::config::id(),
+            capabilities: cairn_contracts::NodeCapabilities {
+                backend: cairn_contracts::NodeBackend::Native,
+                ..Default::default()
+            },
+            limits: cairn_contracts::NodeResources {
+                cpu: 1,
+                memory_mi_b: 1024,
+                disk_mi_b: 1024,
+            },
+            ..Default::default()
+        };
+        service
+            .store
+            .save_node_boundary(serde_json::to_value(fixture_node).unwrap())
+            .await
+            .unwrap();
+        let volume = json!({ "id": format!("{run}:{node}"), "runId": run, "nodeId": node });
+        let volume_id = text(&volume, "id").to_owned();
+        service
+            .store
+            .write(move |db| db.put("node-volumes", &volume))
+            .await
+            .unwrap();
+
+        let worker = service.clone();
+        let pending = tokio::spawn(async move {
+            delete_retired_disk(&worker, &run, &node, true, &retirement, &[]).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(45)).await;
+        tokio::time::resume();
+        release.notify_one();
+        pending.await.unwrap().unwrap();
+        assert!(
+            service
+                .store
+                .get("node-volumes", &volume_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        service.shutdown.cancel();
+        server.abort();
     }
 
     #[tokio::test]

@@ -833,6 +833,8 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
         mounted: Arc::default(),
         leases: Arc::default(),
         admission: Arc::default(),
+        starting: Arc::default(),
+        disk_retirements: watch::channel(0).0,
         exclusive: Arc::default(),
         base_warmer: Arc::default(),
         mode: Arc::new(Mutex::new(
@@ -3061,6 +3063,107 @@ async fn expired_or_stopped_attempts_cannot_start_or_regain_a_lease() {
     .unwrap_err();
     assert_eq!(error.status, 409);
     assert!(!controller.leased(&attempt).await);
+}
+
+#[tokio::test]
+async fn pending_disk_retirement_refuses_startup_before_activation() {
+    let (_fixture, controller) = fixture().await;
+    let (run, attempt, _) = busy_disk_fixture(&controller).await;
+    let stage = controller.data.join("runs").join(&run);
+    let workspace = stage.join("workspace");
+    let home = stage.join("home");
+    let plans = controller.data.join("runner-plans");
+    for directory in [&workspace, &home, &plans] {
+        private_dir(directory).await.unwrap();
+    }
+    let plan = json!({
+        "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true,
+        "cwd": workspace, "projectRoot": workspace, "sandbox": "workspace-write",
+        "args": [], "prompt": "fixture", "expires": null,
+        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
+        "imports": [
+            { "source": workspace, "target": workspace },
+            { "source": home, "target": "/home/node" },
+        ],
+    });
+    atomic_write(
+        &plans.join(format!("{attempt}.json")),
+        &serde_json::to_vec(&plan).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let victim = crate::config::id();
+    let retirement = crate::config::id();
+    let held = crate::file_lock::exclusive(&controller.state.join("storage.lock"), "fixture owner")
+        .unwrap();
+    let starting = tokio::spawn(route(
+        controller.clone(),
+        request(&format!("/runs/{attempt}"), &Value::Null),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while crate::file_lock::exclusive(
+            &controller.state.join("storage-foreground.lock"),
+            "fixture admission probe",
+        )
+        .is_ok()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let deleting = tokio::spawn(route(
+        controller.clone(),
+        request(
+            &format!("/disks/{victim}/delete"),
+            &json!({ "retirementId": retirement }),
+        ),
+    ));
+    let error = tokio::time::timeout(Duration::from_secs(2), starting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.status, 503);
+    assert_eq!(
+        error.code.as_deref(),
+        Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)
+    );
+
+    // A new start queued behind the serialization mutex still receives proof
+    // from the retirement intent, before it can take either lock.
+    let admission = controller.admission.lock().await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        route(
+            controller.clone(),
+            request(&format!("/runs/{attempt}"), &Value::Null),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.status, 503);
+    assert_eq!(
+        error.code.as_deref(),
+        Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)
+    );
+    assert!(!controller.active.lock().await.contains_key(&attempt));
+    assert!(!controller.file(&attempt, "active").exists());
+    assert!(!deleting.is_finished());
+
+    drop(admission);
+    drop(held);
+    let response = deleting.await.unwrap().unwrap();
+    assert_eq!(response.status(), 200);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(receipt["retirementId"], retirement);
+    assert_eq!(receipt["deleted"], true);
+    assert_eq!(*controller.disk_retirements.borrow(), 0);
 }
 
 #[tokio::test]

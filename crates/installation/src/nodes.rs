@@ -59,6 +59,26 @@ const ENROLLMENT_TTL_MS: i64 = 600_000;
 pub(crate) const EXECUTION_RELAY_HEAD_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
+/// Includes the separate retirement-protocol probe and the native relay exchange.
+pub(crate) const NATIVE_DISK_DELETE_REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(90);
+
+/// Native disk deletion can hold storage through the pressure-reclamation window.
+pub(crate) const NATIVE_DISK_DELETE_RELAY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(65);
+
+/// The manager allows time for command delivery and the durable receipt frame.
+pub(crate) const NATIVE_DISK_DELETE_HEAD_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(75);
+
+pub(crate) fn is_disk_delete_request(method: &str, path: &str) -> bool {
+    method == "POST"
+        && path
+            .strip_prefix("/disks/")
+            .and_then(|path| path.strip_suffix("/delete"))
+            .is_some_and(|run| crate::validation::uuid(run).is_ok())
+}
+
 /// End-to-end ceiling for opening an on-demand project in a running execution.
 pub(crate) const PROJECT_OPEN_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(300);
