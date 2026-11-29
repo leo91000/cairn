@@ -40,6 +40,7 @@ pub(crate) const PENDING: &str = "environment-expirations";
 const RETIREMENTS: &str = "environment-retirements";
 const RETRY_MS: i64 = 60_000;
 const PRESSURE_RECLAIMS: &str = "native-capacity-reclaims";
+const DISK_RELEASES: &str = "native-capacity-disk-releases";
 
 pub(crate) enum ReclaimState {
     Available,
@@ -72,7 +73,8 @@ fn pressure_reclaim_key(node: &str) -> String {
 /// A revoked node cannot return to this fleet or confirm erasure. Release
 /// the requester's placement barrier without recording any reclaimed bytes.
 pub(crate) fn abandon_revoked_reclaim(db: &Db<'_>, node: &str) -> Result<()> {
-    db.remove(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))
+    db.remove(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))?;
+    db.remove(DISK_RELEASES, &disk_release_key(node))
 }
 
 /// A request must give its existing retirement time to settle before
@@ -105,6 +107,36 @@ fn observed_after_release(record: &Value, stamp: Option<&PoolStamp>, captured_at
         .unwrap_or_else(|| captured_at > at.saturating_add(30_000))
 }
 
+fn disk_release_key(node: &str) -> String {
+    format!("{DISK_RELEASES}:{node}")
+}
+
+/// A disk already being retired can satisfy this admission. Wait until the
+/// controller acknowledges it and the pool reports that physical release.
+pub(crate) fn waiting_for_scheduled_retirement(
+    db: &Db<'_>,
+    node: &str,
+    stamp: &PoolStamp,
+    captured_at: i64,
+) -> Result<bool> {
+    if let Some(receipt) = db.get(DISK_RELEASES, &disk_release_key(node))?
+        && !observed_after_release(&receipt, Some(stamp), captured_at)
+    {
+        return Ok(true);
+    }
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM records, json_each(records.data, '$.nodes') AS n
+         WHERE records.kind=?1 AND n.value=?2
+         AND json_extract(records.data, '$.fenced')=1 AND json_extract(records.data, '$.local')=1
+         AND coalesce(json_extract(records.data, '$.retryAfter'), 0)<=?3)",
+        )?
+        .query_row(rusqlite::params![RETIREMENTS, node, now()], |row| {
+            row.get(0)
+        })?)
+}
+
 /// Remember a positive observation once, even if the node later disconnects.
 pub(crate) fn observe_pressure_release(
     db: &Db<'_>,
@@ -112,6 +144,12 @@ pub(crate) fn observe_pressure_release(
     stamp: Option<&PoolStamp>,
     captured_at: i64,
 ) -> Result<()> {
+    let release = disk_release_key(node);
+    if let Some(receipt) = db.get(DISK_RELEASES, &release)?
+        && observed_after_release(&receipt, stamp, captured_at)
+    {
+        db.remove(DISK_RELEASES, &release)?;
+    }
     let Some(mut record) = db.get(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))? else {
         return Ok(());
     };
@@ -171,6 +209,30 @@ pub(crate) fn confirm_pressure_release(
     node: &str,
     stamp: Option<&PoolStamp>,
 ) -> Result<()> {
+    if stamp.is_some()
+        || db
+            .node_boundary(node)?
+            .as_ref()
+            .is_some_and(crate::native::policy::node_native)
+    {
+        let key = disk_release_key(node);
+        let latest = db.get(DISK_RELEASES, &key)?.unwrap_or_default();
+        let previous = serde_json::from_value::<PoolStamp>(latest["releaseStamp"].clone()).ok();
+        if stamp
+            .zip(previous.as_ref())
+            .and_then(|(new, previous)| new.after(previous))
+            != Some(false)
+        {
+            db.put(
+                DISK_RELEASES,
+                &json!({
+                    "id": key,
+                    "releasedAt": now(),
+                    "releaseStamp": stamp,
+                }),
+            )?;
+        }
+    }
     if let Some(mut reclaim) = db.get(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))?
         && reclaim["victim"] == run
         && reclaim["releasedAt"].is_null()
@@ -1304,6 +1366,65 @@ fn save_progress(
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn scheduled_retirement_blocks_early_expiry_until_a_new_sample() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let stamp = |boot_ms| {
+                    serde_json::from_value::<PoolStamp>(
+                        json!({ "bootId": "controller", "bootMs": boot_ms }),
+                    )
+                    .unwrap()
+                };
+                let at = now();
+                db.put(
+                    RETIREMENTS,
+                    &json!({
+                        "id": "scheduled", "nodes": ["node"], "fenced": true, "local": true,
+                    }),
+                )?;
+                assert!(waiting_for_scheduled_retirement(
+                    db,
+                    "node",
+                    &stamp(10),
+                    at
+                )?);
+                assert!(!waiting_for_scheduled_retirement(
+                    db,
+                    "other",
+                    &stamp(10),
+                    at
+                )?);
+                confirm_pressure_release(db, "scheduled-run", "node", Some(&stamp(12)))?;
+                db.remove(RETIREMENTS, "scheduled")?;
+                assert!(waiting_for_scheduled_retirement(
+                    db,
+                    "node",
+                    &stamp(11),
+                    at
+                )?);
+                assert!(waiting_for_scheduled_retirement(
+                    db,
+                    "node",
+                    &stamp(12),
+                    at
+                )?);
+                assert!(!waiting_for_scheduled_retirement(
+                    db,
+                    "node",
+                    &stamp(13),
+                    at
+                )?);
+                observe_pressure_release(db, "node", Some(&stamp(13)), at)?;
+                assert!(db.get(DISK_RELEASES, &disk_release_key("node"))?.is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn pressure_waits_for_a_pool_sample_started_after_physical_retirement() {

@@ -42,6 +42,7 @@ fn seed_link(target: PathBuf) -> Result<String> {
 
 /// An upper bound on the logical bytes and entry creation debits for a seed.
 /// A mutable source can grow afterwards, so the receiver enforces its own cap.
+#[cfg(test)]
 pub(super) fn staging_inventory(
     root: &Path,
     include: impl Fn(&Path) -> bool,

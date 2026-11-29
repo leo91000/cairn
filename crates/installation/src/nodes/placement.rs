@@ -1249,7 +1249,7 @@ impl Snapshot {
         let can_expire = db.conversation_retention()?.inactivity_days != 0
             && match request.preparation {
                 PreparationProof::Unavailable => false,
-                PreparationProof::Measured(bound) => !bound.requires_archives,
+                PreparationProof::Measured(bound) => bound.can_justify_expiration(),
                 _ => true,
             };
         let inspect_source = matches!(request.preparation, PreparationProof::InspectSource);
@@ -1418,6 +1418,14 @@ impl Snapshot {
             );
             if proven_shortfall == 0 && !inspect_source {
                 continue;
+            }
+            if crate::environment_expiration::waiting_for_scheduled_retirement(
+                db,
+                id,
+                &pressure.stamp,
+                sample.captured_at,
+            )? {
+                return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
             }
             let required_prefix = peak_needed.max(proven_shortfall);
 

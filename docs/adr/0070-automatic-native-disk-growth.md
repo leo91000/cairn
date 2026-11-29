@@ -106,6 +106,8 @@ victim. The manager waits for the node's deletion receipt and a later capacity
 measurement before continuing. It rechecks the current seed and measured peak
 before claiming another victim or placing the waiting work. An outstanding
 retirement still prevents another expiry when its node disconnects.
+A routine disk retirement already in progress also defers early expiry
+until the controller acknowledges the deletion and reports fresh capacity.
 A permanent revocation clears the placement barrier, with no credit for
 unconfirmed disk erasure.
 [ADR-0083](0083-local-conversation-disks-without-s3.md) defines the expiration
@@ -139,6 +141,7 @@ reserved until a controller sample observes
 that attempt after setup. Legacy journals can enter the existing conversion path
 with a full allowance. An unverified retained quota cannot justify expiry of
 another environment. Unrelated staging still reduces physical headroom.
+Early expiry requires a seed that can pass the transfer limit on a cache miss.
 
 Node inventory exposes fresh disk accounting through the existing UI and agent
 interfaces: local usage, unused grants, host free space and reserves, a conservative

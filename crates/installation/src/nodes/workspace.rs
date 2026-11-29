@@ -53,12 +53,17 @@ pub(super) struct InitialPreparationBound {
     pub required_staging_bytes: u64,
     /// The partial seed can fit but the full transfer exceeds its protocol limit.
     pub requires_archives: bool,
+    cache_miss_fits: bool,
     full_seed: Option<FullSeed>,
     home: WorkSeed,
     project: WorkSeed,
 }
 
 impl InitialPreparationBound {
+    pub(super) fn can_justify_expiration(&self) -> bool {
+        !self.requires_archives && self.cache_miss_fits
+    }
+
     /// A single complete transfer avoids an optional archive and its fallback peak.
     pub(super) fn direct(self) -> Option<Self> {
         self.full_seed.map(|full| Self {
@@ -127,6 +132,7 @@ fn preparation_bound(
         staging_inodes: transfers * entries + 2 * archives,
         required_staging_bytes: 0,
         requires_archives,
+        cache_miss_fits: payload <= SEED_BUDGET_BYTES,
         full_seed: None,
         home: WorkSeed {
             payload_bytes: payload,
@@ -399,8 +405,46 @@ fn initial_seed_path(path: &Path, skipped_project: Option<&Path>) -> bool {
         && path != Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
 }
 
-fn initial_seed_inventory(source: &Path, skipped_project: Option<&Path>) -> Result<(u64, u64)> {
-    super::files::staging_inventory(source, |path| initial_seed_path(path, skipped_project))
+#[derive(Default)]
+struct NativeSeedOffer {
+    key: Option<String>,
+    allocation: Option<u64>,
+    payload: Option<u64>,
+    cached_skills: u64,
+}
+
+fn native_seed_details(source: &Path, skipped_project: Option<&Path>) -> NativeSeedOffer {
+    let key = skill_cache::key(&source.join("home"));
+    let mut cached_skills = 0u64;
+    let inventory = super::files::staging_inventory_with(
+        source,
+        |path| initial_seed_path(path, skipped_project),
+        |path, length| {
+            if path.starts_with("home/.agents/skills") {
+                cached_skills = cached_skills.saturating_add(length);
+            }
+        },
+    )
+    .ok();
+    let payload = inventory.map(|(bytes, entries)| {
+        bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION))
+    });
+    let allocation = inventory.map(|(bytes, _)| {
+        let margin = if key.is_some() {
+            skill_cache::CACHE_WRITE_MARGIN
+        } else {
+            0
+        };
+        bytes
+            .saturating_add(margin)
+            .saturating_add(crate::native::disk::MIB)
+    });
+    NativeSeedOffer {
+        key,
+        allocation,
+        payload,
+        cached_skills,
+    }
 }
 
 /// Compute the manager's pre-response skill digest and staging estimate.
@@ -410,20 +454,8 @@ pub fn native_seed_offer(
     source: &Path,
     skipped_project: Option<&Path>,
 ) -> (Option<String>, Option<u64>) {
-    let key = skill_cache::key(&source.join("home"));
-    let allocation = initial_seed_inventory(source, skipped_project)
-        .ok()
-        .map(|(bytes, _)| {
-            let margin = if key.is_some() {
-                skill_cache::CACHE_WRITE_MARGIN
-            } else {
-                0
-            };
-            bytes
-                .saturating_add(margin)
-                .saturating_add(crate::native::disk::MIB)
-        });
-    (key, allocation)
+    let offer = native_seed_details(source, skipped_project);
+    (offer.key, offer.allocation)
 }
 
 /// Streams the selected staging directory of the run to the node.
@@ -472,16 +504,22 @@ async fn seed_source(
     let attempt = text(plan, "id").to_owned();
     let initial = text(selection, "kind") == "initial";
     let runtime = text(selection, "kind") == "runtime";
-    let (skill_key, allocation) =
+    let offer =
         if initial && plan["backend"] == "native" && selection[skill_cache::NEGOTIATE].is_array() {
             let root = source.clone();
             let skipped = project_root.clone();
-            tokio::task::spawn_blocking(move || native_seed_offer(&root, skipped.as_deref()))
+            tokio::task::spawn_blocking(move || native_seed_details(&root, skipped.as_deref()))
                 .await
                 .map_err(Error::internal)?
         } else {
-            (None, None)
+            NativeSeedOffer::default()
         };
+    let NativeSeedOffer {
+        key: skill_key,
+        allocation,
+        payload,
+        cached_skills,
+    } = offer;
     let skill_hit = skill_key.as_ref().is_some_and(|key| {
         selection[skill_cache::NEGOTIATE]
             .as_array()
@@ -489,6 +527,14 @@ async fn seed_source(
             .flatten()
             .any(|offered| offered.as_str() == Some(key))
     });
+    if payload.is_some_and(|payload| {
+        let saved = if skill_hit { cached_skills } else { 0 };
+        payload.saturating_sub(saved) > SEED_BUDGET_BYTES
+    }) {
+        return Err(Error::too_large(
+            "The native seed exceeds the transfer limit.",
+        ));
+    }
     tokio::spawn(async move {
         // A failed transfer ends the stream early, which the receiver rejects.
         if let Err(error) = super::files::send_filtered(&source, &mut writer, |path| {
@@ -1502,6 +1548,52 @@ mod native_inbox_tests {
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_seed_that_needs_a_skill_cache_hit_cannot_justify_expiration() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("workspace");
+        let skills = root.path().join("home/.agents/skills");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir_all(&skills).unwrap();
+        let mib = crate::native::disk::MIB;
+        std::fs::File::create(project.join("source"))
+            .unwrap()
+            .set_len(SEED_BUDGET_BYTES - mib)
+            .unwrap();
+        std::fs::File::create(skills.join("asset"))
+            .unwrap()
+            .set_len(2 * mib)
+            .unwrap();
+        let bound = prepared_seed_bound(root.path(), &project, 0).unwrap();
+        assert!(!bound.can_justify_expiration());
+
+        let plan = json!({ "id": crate::config::id(), "backend": "native" });
+        let selection =
+            |offer: Value| json!({ "kind": "initial", (skill_cache::NEGOTIATE): offer });
+        let cold = seed_source(
+            &Value::Null,
+            &plan,
+            root.path(),
+            &selection(json!([])),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cold.status, 413);
+
+        let key = skill_cache::key(&root.path().join("home")).unwrap();
+        let warm = seed_source(
+            &Value::Null,
+            &plan,
+            root.path(),
+            &selection(json!([key])),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(warm.headers().contains_key(skill_cache::HIT));
+    }
 
     #[test]
     fn archived_projects_and_partial_seed_have_separate_transfer_limits() {
