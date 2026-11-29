@@ -185,10 +185,9 @@ def observe_docker(daemon, inventory_seen):
             daemon.ready.set()
         return result
 
-    # A lost endpoint cannot establish that containers have stopped, even
-    # when a replacement daemon tries to start and fails.
-    daemon_alive = daemon is not None and daemon.process.poll() is None
-    if result is None and not inventory_seen.is_set() and not daemon_alive:
+    # After activation the daemon may have served clients before the first
+    # inventory. An exited process and a missing socket cannot prove inactivity.
+    if result is None and daemon is None and not inventory_seen.is_set():
         return b"0"
     return b"?"
 

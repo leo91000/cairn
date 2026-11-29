@@ -135,6 +135,15 @@ class DockerActivityTests(unittest.TestCase):
                         replacement = GUEST_DOCKER.Daemon(process)
                         self.assertEqual(GUEST_DOCKER.observe_docker(replacement, inventory_seen), b"?")
 
+    def test_missing_socket_after_unobserved_daemon_exit_is_unknown(self):
+        inventory_seen = threading.Event()
+        daemon = GUEST_DOCKER.Daemon(Mock(poll=Mock(return_value=1)))
+        with tempfile.TemporaryDirectory() as root:
+            path = str(Path(root) / "lost.sock")
+            with patch.object(GUEST_DOCKER, "DOCKER_SOCKET", path):
+                self.assertEqual(GUEST_DOCKER.observe_docker(None, inventory_seen), b"0")
+                self.assertEqual(GUEST_DOCKER.observe_docker(daemon, inventory_seen), b"?")
+
     def test_activity_accepts_a_slow_successful_inventory(self):
         with tempfile.TemporaryDirectory() as root:
             path = str(Path(root) / "docker.sock")
