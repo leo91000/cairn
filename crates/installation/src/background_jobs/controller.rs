@@ -333,6 +333,15 @@ impl Control {
         Ok(())
     }
 
+    pub(crate) async fn all_turns_succeeded(&self) -> bool {
+        self.state
+            .lock()
+            .await
+            .turns
+            .values()
+            .all(|receipt| receipt.code == 0)
+    }
+
     pub async fn wait(&self, turn: &str) -> Result<TurnReceipt> {
         loop {
             let changed = self.changed.notified();

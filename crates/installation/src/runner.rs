@@ -10,9 +10,10 @@ mod routes;
 pub(crate) use broker::validate as validate_plan;
 pub(crate) use client::cleanup_result as client_cleanup_result;
 pub(crate) use client::{
-    ControllerResult, NATIVE_CLEANUP_RETIREMENT_QUERY, observe_cleanup_retirement,
+    CODEX_CLOSE_WAIT_QUERY, ControllerResult, MANAGED_CODEX_RECOVERY_DIR_ENV,
+    MANAGED_CODEX_RUN_ENV, NATIVE_CLEANUP_RETIREMENT_QUERY, observe_cleanup_retirement,
     observe_plain_finalization_failure, plain_finalization_failure, read_cleanup_retirement,
-    wait_for_exit,
+    wait_for_codex_close, wait_for_exit,
 };
 pub use client::{TerminalReason, client};
 
@@ -323,6 +324,33 @@ mod tests {
             .header("authorization", format!("Bearer {SECRET}"))
             .body(body)
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_codex_recovery_grant_can_extend_an_existing_controller_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = fixture_broker(root.path()).await;
+        let id = crate::config::id();
+        let app = router(broker.clone());
+        let renew = async |grant: Value| {
+            let response = app
+                .clone()
+                .oneshot(authorized_post(
+                    format!("/runs/{id}/lease"),
+                    Body::from(grant.to_string()),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            broker.leases.lock().await[&id]
+        };
+        let original = renew(json!({ "remainingMs": 60_000 })).await;
+        let capped = renew(json!({ "remainingMs": 1_000, "preserveExisting": true })).await;
+        assert_eq!(capped, original);
+        let extended = renew(json!({ "remainingMs": 90_000, "preserveExisting": true })).await;
+        assert!(extended > original);
+        let replaced = renew(json!({ "remainingMs": 1_000 })).await;
+        assert!(replaced < original);
     }
 
     #[tokio::test]

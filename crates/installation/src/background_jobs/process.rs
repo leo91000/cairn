@@ -632,8 +632,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("pid");
         let command = format!(
-            "setsid sh -c 'echo $$ > {}; exec sleep 30' </dev/null >/dev/null 2>&1 & sleep 0.1",
-            marker.display()
+            "setsid sh -c 'echo $$ > {marker}; exec sleep 30' </dev/null >/dev/null 2>&1 & \
+             while [ ! -s {marker} ]; do sleep 0.01; done",
+            marker = marker.display(),
         );
         let (child, control) = launch(&command, 5000);
         let result = receipt(child, control);

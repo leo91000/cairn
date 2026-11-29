@@ -2,6 +2,54 @@ use super::*;
 use crate::run_fixture::DbRunFixture;
 use serde_json::json;
 
+#[test]
+fn a_codex_turn_receipt_requires_a_healthy_environment_close() {
+    let mut saved = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "firecracker", "isolated": true },
+        "runnerId": "attempt",
+        "providerFailureAttempt": "attempt",
+        "controllerTurnId": "turn",
+        "providerFailed": true,
+        "retryCause": crate::run_retry::Cause::classify(&json!({
+            "codexErrorInfo": "other",
+            "message": "workspace routing discovery timed out",
+        })).unwrap(),
+    }))
+    .unwrap();
+    let receipt = crate::background_jobs::controller::TurnReceipt {
+        attempt_id: "attempt".into(),
+        generation: "generation".into(),
+        turn_id: "turn".into(),
+        code: 1,
+        log_start: 0,
+        log_end: 1,
+    };
+
+    saved.terminal_code = Some(None);
+    assert!(saved.record_provider_retry_receipt(&receipt));
+    assert!(saved.confirmed_provider_failure().is_none());
+    assert_eq!(saved.codex_failure_close_attempt(), Some("attempt"));
+
+    saved.terminal_code = Some(Some(0));
+    saved.record_relay_exit(Some(143), false);
+    assert_eq!(saved.terminal_code(), Some(0));
+    assert!(saved.confirmed_provider_failure().is_some());
+    assert!(saved.codex_failure_close_attempt().is_none());
+
+    saved.terminal_code = Some(Some(143));
+    saved.record_relay_exit(Some(0), false);
+    assert_eq!(saved.terminal_code(), Some(143));
+    assert!(saved.confirmed_provider_failure().is_none());
+    saved.turn_failure_confirmed = None;
+    assert!(saved.provider_receipt_to_observe().is_none());
+    assert!(!saved.record_provider_retry_receipt(&receipt));
+
+    saved.terminal_code = Some(Some(1));
+    assert!(saved.confirmed_provider_failure().is_none());
+    saved.controller_turn_id = None;
+    assert!(saved.confirmed_provider_failure().is_some());
+}
+
 #[tokio::test]
 async fn native_cleanup_cause_survives_checkpoint_roundtrip_without_claiming_physical_release() {
     let root = tempfile::tempdir().unwrap();

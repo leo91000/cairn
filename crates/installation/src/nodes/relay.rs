@@ -209,7 +209,11 @@ fn route(method: &str, path: &str) -> Result<()> {
                 crate::runner::logs::offset(Some(query))?;
             }
             ("POST", ["runs", _, "wait"])
-                if query == crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY => {}
+                if matches!(
+                    query,
+                    crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY
+                        | crate::runner::CODEX_CLOSE_WAIT_QUERY
+                ) => {}
             _ => return Err(Error::bad("Unsupported execution query.")),
         }
     }
@@ -374,6 +378,7 @@ async fn forward(
             sequence += 1;
         }
     }
+    // Observation-only waits send a terminal frame without exporting a chat result.
     if let Some(attempt) = path
         .strip_prefix("/runs/")
         .and_then(|v| v.strip_suffix("/wait"))
@@ -665,26 +670,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_native_retirement_wait_passes_the_exact_query_and_controller_authorization() {
-        use axum::{Router, http::StatusCode, routing::post};
-        let controller = Router::new().route(
-            "/runs/{id}/wait",
-            post(
-                |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
-                    if headers
-                        .get("authorization")
-                        .and_then(|value| value.to_str().ok())
-                        != Some("Bearer test-controller")
-                    {
-                        return StatusCode::UNAUTHORIZED;
-                    }
-                    if uri.query() != Some(crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY) {
-                        return StatusCode::BAD_REQUEST;
-                    }
+    async fn remote_observation_wait_passes_the_exact_query_and_completes_the_response() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        let (replies, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let controller = Router::new()
+            .route(
+                "/internal/nodes/reply",
+                post(move |Json(frame): Json<Value>| async move {
+                    replies.send(frame).unwrap();
                     StatusCode::NO_CONTENT
-                },
-            ),
-        );
+                }),
+            )
+            .route(
+                "/runs/{id}/wait",
+                post(
+                    |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
+                        if headers
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok())
+                            != Some("Bearer test-controller")
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        if !matches!(
+                            uri.query(),
+                            Some(
+                                crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY
+                                    | crate::runner::CODEX_CLOSE_WAIT_QUERY
+                            )
+                        ) {
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
+                        Json(json!({ "StatusCode": 0 })).into_response()
+                    },
+                ),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, controller).await.unwrap() });
@@ -695,24 +715,37 @@ mod tests {
             url: &url,
             token: "test-node",
         };
-        let executor = Executor::default();
+        let executor = Arc::new(Executor::default());
         let attempt = crate::config::id();
-        let query = crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY;
-        let path = format!("/runs/{attempt}/wait?{query}");
-        let command = json!({ "method": "POST", "path": path, "body": "" });
-        for (credential, expected) in [
-            ("test-controller", StatusCode::NO_CONTENT),
-            ("wrong-controller", StatusCode::UNAUTHORIZED),
+        for query in [
+            crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY,
+            crate::runner::CODEX_CLOSE_WAIT_QUERY,
         ] {
-            let response = call_controller(&master, &url, credential, &command, &executor)
+            let path = format!("/runs/{attempt}/wait?{query}");
+            let command =
+                json!({ "id": crate::config::id(), "method": "POST", "path": path, "body": "" });
+            let response = call_controller(&master, &url, "wrong-controller", &command, &executor)
                 .await
                 .unwrap();
-            assert_eq!(response.status(), expected);
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            forward(&master, &url, "test-controller", &command, &executor)
+                .await
+                .unwrap();
+            let head = received.try_recv().unwrap();
+            let body = received.try_recv().unwrap();
+            let end = received.try_recv().unwrap();
+            let body = STANDARD.decode(body["data"].as_str().unwrap()).unwrap();
+            assert_eq!(head["status"], 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({ "StatusCode": 0 })
+            );
+            assert_eq!(end["done"], true);
+            assert!(route("GET", &path).is_err());
+            assert!(route("POST", &format!("{path}&extra=1")).is_err());
+            assert!(route("POST", &format!("/runs/invalid/wait?{query}")).is_err());
+            assert!(route("POST", &format!("/runs/{attempt}?{query}")).is_err());
         }
-        assert!(route("GET", &path).is_err());
-        assert!(route("POST", &format!("{path}&extra=1")).is_err());
-        assert!(route("POST", &format!("/runs/invalid/wait?{query}")).is_err());
-        assert!(route("POST", &format!("/runs/{attempt}?{query}")).is_err());
         server.abort();
     }
 

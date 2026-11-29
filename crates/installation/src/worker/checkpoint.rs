@@ -105,6 +105,9 @@ pub struct RunCheckpoint {
     /// Absolute deadline while fencing an interrupted attempt, retained across crashes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_deadline_ms: Option<i64>,
+    /// Absolute limit for keeping the previous Codex guest alive during close recovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_close_lease_until: Option<i64>,
     /// `null` means the run has no time limit; absent means its budget is spent.
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
     pub remaining_ms: Nullable<i64>,
@@ -162,12 +165,18 @@ pub struct RunCheckpoint {
     /// The execution observed when the adapter authorized replay of its input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_retry_execution: Option<String>,
+    /// The managed Firecracker Codex turn whose receipt can authorize closure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) controller_turn_id: Option<String>,
     /// The controller's unique turn id, distinct from the Cairn message id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_controller_turn: Option<String>,
     /// Per-turn failure proof from the controller. The environment may still live.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) antigravity_receipt_confirmed: Option<bool>,
+    #[serde(
+        alias = "antigravityReceiptConfirmed",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) turn_failure_confirmed: Option<bool>,
     /// A classified turn.failed durably recorded for this exact managed attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_failure_attempt: Option<String>,
@@ -387,6 +396,33 @@ impl RunCheckpoint {
         Ok(Some(saved))
     }
 
+    /// A relay stopping independently of its manager uses only committed recovery
+    /// evidence for its exact turn. It never opens the database for writing.
+    pub(crate) fn pending_codex_close_on_disk(
+        directory: &std::path::Path,
+        run: &str,
+        attempt: &str,
+        turn: &str,
+    ) -> Result<bool> {
+        let connection = rusqlite::Connection::open_with_flags(
+            directory.join("manager.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        connection.busy_timeout(std::time::Duration::from_millis(250))?;
+        let db = Db(&connection);
+        let active = db
+            .run_state(run)?
+            .is_some_and(|state| state.status.is_active() && state.cancel_requested_at.is_none());
+        if !active {
+            return Ok(false);
+        }
+        Ok(Self::load_in(&db, run)?.is_some_and(|saved| {
+            saved.runner_id() == Some(attempt)
+                && saved.controller_turn_id.as_deref() == Some(turn)
+                && saved.needs_codex_close_recovery()
+        }))
+    }
+
     /// A display decision must not decode the retained workspace, tool sources,
     /// process identity and recovery state merely to inspect this flag.
     pub(crate) fn compaction_flags_in(db: &Db<'_>, run_id: &str) -> Result<(bool, bool)> {
@@ -522,6 +558,14 @@ impl RunCheckpoint {
         self.terminal_code.flatten()
     }
 
+    /// A relay status can infer success only for a completed environment.
+    /// Preserve any authenticated whole-attempt result already observed.
+    pub(super) fn record_relay_exit(&mut self, code: Option<i32>, retained_turn: bool) {
+        if code == Some(0) && !retained_turn && self.terminal_code().is_none() {
+            self.terminal_code = Some(Some(0));
+        }
+    }
+
     /// A healthy controller exit cannot prove that the provider finished its turn.
     pub fn output_error(&self) -> Option<&'static str> {
         if !self.managed() || self.completed() || self.provider_failed() {
@@ -538,15 +582,21 @@ impl RunCheckpoint {
         (self.terminal_code() == Some(0)).then_some("Execution ended before the agent's completion was recorded. The response may be incomplete; automatic replay was stopped.")
     }
 
-    /// A classified provider ending is authoritative only for its own attempt
-    /// and a confirmed ordinary failure, never a controller/finalization fault.
+    /// A classified provider ending needs proof of failure from its own
+    /// execution. A Codex turn receipt also needs a healthy environment close.
     pub fn confirmed_provider_failure(&self) -> Option<&crate::run_retry::Cause> {
+        let receipt_confirmed =
+            self.turn_failure_confirmed == Some(true) && self.retry_receipt_turn().is_some();
+        let managed_proof = if self.controller_turn_id.is_some() {
+            // Exit 1 from a managed helper can denote a cleanup error.
+            receipt_confirmed && self.terminal_code() == Some(0)
+        } else {
+            self.terminal_code() == Some(1) || receipt_confirmed
+        };
         let managed_failure = self.managed()
             && self.runner_id().is_some()
             && self.runner_id() == self.provider_failure_attempt.as_deref()
-            && (self.terminal_code() == Some(1)
-                || (self.antigravity_receipt_confirmed == Some(true)
-                    && self.matches_antigravity_retry_execution()));
+            && managed_proof;
         let local_failure = !self.isolated()
             && self.runner_id().is_none()
             && self.matches_antigravity_retry_execution();
@@ -563,27 +613,93 @@ impl RunCheckpoint {
             })
     }
 
-    pub(super) fn antigravity_receipt_to_observe(&self) -> Option<&str> {
-        (self.managed()
-            && !self.completed()
-            && self.confirmed_provider_failure().is_none()
-            && self.matches_antigravity_retry_execution())
-        .then_some(self.antigravity_controller_turn.as_deref())
-        .flatten()
+    fn retry_receipt_turn(&self) -> Option<&str> {
+        if !self.provider_failed() || self.output_interrupted == Some(true) {
+            return None;
+        }
+        self.controller_turn_id.as_deref().or_else(|| {
+            self.antigravity_controller_turn
+                .as_deref()
+                .filter(|_| self.matches_antigravity_retry_execution())
+        })
     }
 
-    pub(super) fn record_antigravity_retry_receipt(
+    pub(super) fn provider_receipt_to_observe(&self) -> Option<&str> {
+        self.retry_receipt_attempt()?;
+        if self.turn_failure_confirmed == Some(true)
+            || (self.controller_turn_id.is_some() && self.terminal_code().is_some())
+            || self.confirmed_provider_failure().is_some()
+        {
+            return None;
+        }
+        self.retry_receipt_turn()
+    }
+
+    pub(super) fn record_provider_retry_receipt(
         &mut self,
         receipt: &crate::background_jobs::controller::TurnReceipt,
     ) -> bool {
         if receipt.code != 1
             || self.runner_id() != Some(receipt.attempt_id.as_str())
-            || self.antigravity_receipt_to_observe() != Some(receipt.turn_id.as_str())
+            || self.provider_receipt_to_observe() != Some(receipt.turn_id.as_str())
         {
             return false;
         }
-        self.antigravity_receipt_confirmed = Some(true);
+        self.turn_failure_confirmed = Some(true);
         true
+    }
+
+    fn retry_receipt_attempt(&self) -> Option<&str> {
+        let attempt = self.runner_id()?;
+        (self.managed()
+            && !self.completed()
+            && self.settled().is_none()
+            && self.turn_pending != Some(true)
+            && self.provider_failure_attempt.as_deref() == Some(attempt)
+            && self.retry_cause.as_ref().and_then(Option::as_ref).is_some())
+        .then_some(attempt)
+    }
+
+    pub(super) fn codex_failure_close_attempt(&self) -> Option<&str> {
+        let attempt = self.retry_receipt_attempt()?;
+        (self.controller_turn_id.is_some()
+            && self.turn_failure_confirmed == Some(true)
+            && self.terminal_code().is_none()
+            && self.retry_receipt_turn().is_some())
+        .then_some(attempt)
+    }
+
+    pub(super) fn needs_codex_close_recovery(&self) -> bool {
+        self.controller_turn_id.is_some()
+            && self
+                .prepared()
+                .is_some_and(|plan| plan["backend"] == "firecracker")
+            && (self.codex_failure_close_attempt().is_some()
+                || self.provider_receipt_to_observe().is_some())
+    }
+
+    pub(super) fn recovery_deadline_at(&self, at: i64) -> Option<i64> {
+        self.recovery_deadline_ms.or_else(|| {
+            self.remaining_ms
+                .flatten()
+                .map(|remaining| at.saturating_add(remaining))
+        })
+    }
+
+    pub(super) fn record_manager_startup_failure(
+        &mut self,
+        error: &crate::error::Error,
+        cause: Option<crate::run_retry::Cause>,
+    ) {
+        if self.controller_turn_id.take().is_some() {
+            self.provider_failure_attempt = None;
+            self.turn_failure_confirmed = None;
+        }
+        self.completed = Some(false);
+        self.provider_failed = Some(true);
+        self.terminal_code = Some(None);
+        self.last_error = Some(Some(error.message.clone()));
+        self.retry_cause = Some(cause);
     }
 
     pub(super) fn native_cleanup_failure(&self) -> bool {

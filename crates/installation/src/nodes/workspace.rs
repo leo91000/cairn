@@ -559,7 +559,7 @@ async fn renew_lease(s: &Service, attempt: &str) -> Result<u64> {
             Ok(())
         })
         .await?;
-    super::record_lease(s, attempt, lease_ms).await;
+    super::record_lease(s, attempt, lease_ms).await?;
     Ok(lease_ms)
 }
 

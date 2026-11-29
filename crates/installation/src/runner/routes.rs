@@ -432,6 +432,8 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
 #[serde(rename_all = "camelCase")]
 struct Lease {
     remaining_ms: Option<u64>,
+    #[serde(default)]
+    preserve_existing: bool,
 }
 
 async fn renew_lease(broker: &Broker, request: Request, id: &str) -> Result<Response> {
@@ -444,11 +446,18 @@ async fn renew_lease(broker: &Broker, request: Request, id: &str) -> Result<Resp
     if broker.has_stopped(id) {
         return Err(Error::conflict("Attempt stopped."));
     }
-    broker
-        .leases
-        .lock()
-        .await
-        .insert(id.to_owned(), crate::nodes::boot_ms() + remaining);
+    let until = crate::nodes::boot_ms() + remaining;
+    let mut leases = broker.leases.lock().await;
+    if lease.preserve_existing {
+        // A Codex recovery cap can use the run budget before pause credit is
+        // refreshed. It must never revoke time previously granted to this guest.
+        leases
+            .entry(id.to_owned())
+            .and_modify(|previous| *previous = (*previous).max(until))
+            .or_insert(until);
+    } else {
+        leases.insert(id.to_owned(), until);
+    }
     json_response(json!({ "ok": true }))
 }
 

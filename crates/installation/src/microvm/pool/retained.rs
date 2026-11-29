@@ -47,12 +47,21 @@ pub(super) fn lifetime() -> Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
-pub(super) fn eligible(plan: &Plan) -> bool {
-    plan.command().is_none()
+pub(super) async fn eligible(plan: &Plan) -> bool {
+    let codex = plan.command().is_none()
         && plan.as_value()["chat"].is_object()
         && plan
             .chat_provider()
-            .is_ok_and(|provider| provider == Some(crate::provider::Provider::Codex))
+            .is_ok_and(|provider| provider == Some(crate::provider::Provider::Codex));
+    if !codex {
+        return false;
+    }
+    // The helper can close gracefully after a provider failure. Retire the
+    // guest so detached workloads cannot resume with the replacement turn.
+    match plan.environment() {
+        Some(control) => control.all_turns_succeeded().await,
+        None => true,
+    }
 }
 
 /// Filesystem mounts, privileges and disk geometry cannot change on a live VM.
@@ -85,6 +94,24 @@ pub(super) fn within_budget(count: usize, bytes: u64, budget: &Budget) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_managed_turn_disqualifies_the_guest_from_retention() {
+        let control = crate::background_jobs::controller::Control::default();
+        control
+            .attach_guest("unused.sock".into(), "generation".into())
+            .await
+            .unwrap();
+        let plan =
+            Plan::new(json!({ "chat": { "provider": "codex" } })).with_environment(control.clone());
+
+        control.begin("first", 0).await.unwrap();
+        control.finished("attempt", "first", 0, 10).await.unwrap();
+        assert!(eligible(&plan).await);
+        control.begin("failed", 10).await.unwrap();
+        control.finished("attempt", "failed", 1, 20).await.unwrap();
+        assert!(!eligible(&plan).await);
+    }
 
     #[test]
     fn idle_ram_is_bounded_independently_of_virtual_guest_size() {

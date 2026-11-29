@@ -465,7 +465,7 @@ async fn fence_attempt_authorized(
                                 saved.pending_native_cleanup = Some(pending);
                                 saved.process = None;
                                 saved.store_in(db, &id)?;
-                                crate::nodes::placement::release_in(db, &attempt)?;
+                                release_fenced_attempt(db, &id, &attempt)?;
                                 // A following turn can retain the fence as workspace evidence.
                                 // Its launch or cancellation still belongs to ordinary recovery.
                                 let disposition = if settles_completed_turn {
@@ -533,11 +533,21 @@ async fn fence_attempt_authorized(
                 saved.store_in(db, &id)?;
             }
             if let Some(attempt) = release {
-                crate::nodes::placement::release_in(db, &attempt)?;
+                release_fenced_attempt(db, &id, &attempt)?;
             }
             Ok(FenceDisposition::Fenced)
         })
         .await
+}
+
+fn release_fenced_attempt(db: &crate::store::Db<'_>, run: &str, attempt: &str) -> Result<()> {
+    crate::worker::jobs::unknown(
+        db,
+        run,
+        attempt,
+        "Background supervision ended before job completion was confirmed.",
+    )?;
+    crate::nodes::placement::release_in(db, attempt)
 }
 
 /// Fences the last execution of a detached environment. Its checkpoint has been reset,
@@ -901,14 +911,13 @@ async fn node_lease_expired(s: &Service, attempt: &str) -> Result<bool> {
     if !leased {
         return Ok(false);
     }
-    let lease_ms = owned.lease_duration_ms.unwrap_or(60000).min(300000);
     let deadline = s
         .node_lease_deadlines
         .lock()
         .await
         .get(attempt)
         .copied()
-        .unwrap_or_else(|| s.started + Duration::from_millis(lease_ms + 3000));
+        .unwrap_or_else(|| crate::nodes::restart_lease_deadline(s, &owned));
     Ok(tokio::time::Instant::now() >= deadline + Duration::from_secs(20))
 }
 

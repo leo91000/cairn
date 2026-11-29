@@ -295,6 +295,7 @@ impl Execution<'_> {
                     c.bind_paid_admission(&runner, &state);
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
+                    c.codex_close_lease_until = None;
                     c.terminal_code = None;
                     c.provider_failed = None;
                     c.node_id = Some(node_id);
@@ -579,18 +580,27 @@ impl Execution<'_> {
             // adapter's normalized events for Antigravity executions.
             antigravity_adapter: self.provider == Provider::Antigravity,
         };
-        let antigravity_controller_turn = attempt
-            .antigravity_adapter
-            .then(|| workspace.env.get("CAIRN_PROVIDER_TURN").cloned())
-            .flatten();
+        let controller_turn = workspace.env.get("CAIRN_PROVIDER_TURN");
+        let (codex_turn, antigravity_turn) = match self.provider {
+            Provider::Codex if workspace.prepared["backend"] == "firecracker" => {
+                (controller_turn.cloned(), None)
+            }
+            Provider::Antigravity => (None, controller_turn.cloned()),
+            _ => (None, None),
+        };
         workspace.authorization.recheck().await?;
-        let mut child = Supervised::spawn(
-            &launch.binary,
-            &launch.args,
-            &workspace.env,
-            workspace.cwd(),
-        )
-        .await?;
+        let mut relay_env = workspace.env.clone();
+        relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
+        relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
+        if codex_turn.is_some() {
+            relay_env.insert(crate::runner::MANAGED_CODEX_RUN_ENV.into(), self.id.clone());
+            relay_env.insert(
+                crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV.into(),
+                self.s.config.data_dir.to_string_lossy().into_owned(),
+            );
+        }
+        let mut child =
+            Supervised::spawn(&launch.binary, &launch.args, &relay_env, workspace.cwd()).await?;
         let identity = recovery::process_identity(child.child.id().unwrap()).await?;
         let launched_turn = launched_turn(self.run);
         let observed_turn = crate::waits::execution_id(self.run)
@@ -615,14 +625,16 @@ impl Execution<'_> {
                     c.retained_completion = None;
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
+                    c.codex_close_lease_until = None;
                     c.record_launch(launched_turn.clone());
                     c.start_rejected = Some(false);
                     c.native_preparation_refused_at = None;
                     c.output_interrupted = None;
                     c.provider_failure_attempt = None;
                     c.antigravity_retry_execution = None;
-                    c.antigravity_controller_turn = antigravity_controller_turn;
-                    c.antigravity_receipt_confirmed = None;
+                    c.controller_turn_id = codex_turn;
+                    c.antigravity_controller_turn = antigravity_turn;
+                    c.turn_failure_confirmed = None;
                     c.reset_finalization_observation();
                     c.retry_cause = Some(None);
                     c.completed = Some(false);
@@ -772,6 +784,11 @@ impl Execution<'_> {
         let mut heartbeat = crate::performance::heartbeat();
         let mut timeout = tokio::time::interval(Duration::from_millis(250));
         timeout.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let managed_codex = self
+            .checkpoint
+            .read(|saved| saved.controller_turn_id.is_some())
+            .await;
+        let mut receipt_wait_started = None;
         while exit.code.is_none() || open || reports.is_some() {
             let running = exit.code.is_none();
             tokio::select! {
@@ -784,7 +801,9 @@ impl Execution<'_> {
                     // The controller retains the exact-turn receipt until its
                     // relay stops. Give buffered provider output a bounded drain
                     // before confirming that receipt and retiring the environment.
-                    if self.checkpoint.read(|saved| saved.antigravity_controller_turn.is_some()).await {
+                    if self.checkpoint.read(|saved| {
+                        saved.controller_turn_id.is_some() || saved.antigravity_controller_turn.is_some()
+                    }).await {
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                         while open && !self.checkpoint.read(RunCheckpoint::provider_failed).await {
                             let next = tokio::select! {
@@ -811,7 +830,7 @@ impl Execution<'_> {
                                 &output, attempt, log_total, &mut activity,
                             ).await?;
                         }
-                        let _ = super::super::execution::confirm_antigravity_refusal(
+                        let _ = super::super::execution::confirm_provider_failure(
                             s, self.checkpoint, cancel,
                         ).await;
                     }
@@ -830,6 +849,17 @@ impl Execution<'_> {
                         self.revoke_output_scope();
                         child.stop().await;
                         exit.code = Some(STOPPED);
+                    } else if managed_codex
+                        && self.checkpoint.read(RunCheckpoint::needs_codex_close_recovery).await
+                        && receipt_wait_started
+                            .get_or_insert_with(tokio::time::Instant::now)
+                            .elapsed() >= super::super::execution::CODEX_RECEIPT_TIMEOUT
+                    {
+                        // Stop the relay after the bounded drain. The durable
+                        // failure leaves the guest available for reconciliation.
+                        self.revoke_output_scope();
+                        child.stop().await;
+                        exit.code = Some(crate::runner::CONTROLLER_INTERRUPTED);
                     }
                 }
                 code = child.child.wait(), if running => {
