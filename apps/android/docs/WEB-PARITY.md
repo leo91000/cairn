@@ -67,7 +67,7 @@ version it started from: a refresh replaces it only while nothing is edited, and
 version's revision, so a change made elsewhere meanwhile is refused (409) instead of reverted; a
 late refresh carrying an older revision is ignored. Tool selections compare as sets, so turning a
 tool off and on again leaves nothing to save. Leaving the page with unsaved edits, back or through
-a link to an agent, asks before discarding them. Removing
+a link to an agent, asks before discarding them. A saved variable removed and typed again is replaced, not deleted. Removing
 the credentials from the page moves unsaved edits onto the new revision it makes, dropping saved
 variables that no longer exist. A connection that was connected, or that received a new token,
 is tested again after saving, since saving resets its state.
@@ -97,7 +97,8 @@ are probed without it, even when they carry a token (probes never send credentia
 a private address or reported private need their own
 « Autoriser le réseau privé » switch before adding; a server's last answer keeps that switch in
 place while it is probed again. Adding waits until every selected server's
-probe has answered, for at most 8 seconds after the paste, after which slow servers are added
+probe has answered, for at most 8 seconds after the latest probe started (a probe started by
+allowing private access blocks again), after which slow servers are added
 without a detected sign-in (only a server's latest probe counts), and a server whose probe asks for a
 token needs one before it is added, then is saved with it. One button adds and
 signs in, adds and tests (then opens the page), or adds every chosen server. A retry never
@@ -116,16 +117,21 @@ redirecting the whole page; after « Ajouter et se connecter » Android opens th
 page already waiting for that sign-in. Command arguments are edited one field per argument, so
 arguments containing line breaks are kept as they are, where the web edits one argument per
 line. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through
-an optional `section` route argument. Android keeps the page's draft across process death without
-the tool catalogue and without typed secrets (token, client secret, variable values), which must
-be typed again after a restore. The add sheet never keeps its typed tokens, secrets or variable
-values, and keeps its pasted text only when a heuristic finds no credential in it: no
-`Authorization` token or other header, no non-placeholder environment value or leading
+an optional `section` route argument. Android keeps the page's draft and the add sheet's choices (name, chosen sign-in, client
+ID, scopes, private-network grants, a pasted configuration's selection and names) in saved
+state, so they survive process death; that saved state never holds the tool catalogue or typed
+secrets (token, client secret, variable values). Typed secrets are kept in memory only: they
+survive a configuration change such as a rotation, not process death, after which they must be
+typed again, and a new variable left without its value blocks saving (« À renseigner ») rather
+than being saved empty. The add sheet's pasted text follows the same rule: it is kept in memory
+across a configuration change, and in saved state only when a heuristic finds no credential in
+it: no `Authorization` token or other header, no non-placeholder environment value or leading
 `NAME=value`, no value after or attached to a flag whose name mentions a token, key, secret,
-password, auth, API or credential, no argument or URL path segment shaped like a generated key
-(20 or more letters, digits, `-` or `_`, mixing letters and digits), and no URL query or user
-info; unreadable text is not kept. A secret of another shape, such as a short positional
-argument, is not recognised and may be kept. The web keeps no draft
+password, auth, API or credential or to `--header`/`-H`, no argument holding `Authorization:` or
+starting with `Bearer `, no argument or URL path segment shaped like a generated key (20 or more
+letters, digits, `-` or `_`, mixing letters and digits), and no URL query or user info, whether
+pasted or given as an argument; unreadable text is not kept. A secret of another shape, such as
+a short positional argument, is not recognised and may be kept. The web keeps no draft
 across a reload. Public MCP and `cairn_installation` operations and
 authorization are unchanged: `probe_mcp` and the tool annotations were added with the backend
 change.

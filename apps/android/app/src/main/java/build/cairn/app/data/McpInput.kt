@@ -360,10 +360,11 @@ fun parseMcpInput(text: String): McpPaste {
 /**
  * Whether pasted text may hold a credential, so it must not be kept in saved instance state: an
  * `Authorization` token or another header value, an environment value or a leading `NAME=value`
- * that is not a placeholder, an argument following or attached to a credential-named flag, an
- * argument or URL path segment shaped like a generated key, or a URL carrying a query or user info.
- * Text that cannot be read is treated as holding one. This is a heuristic: a secret of another
- * shape (a short positional argument, say) is not recognised.
+ * that is not a placeholder, an argument following or attached to a credential-named flag or to
+ * `--header`/`-H`, an argument holding `Authorization:` or starting with `Bearer `, an argument or
+ * URL path segment shaped like a generated key, or a URL (pasted or as an argument) carrying a
+ * query or user info. Text that cannot be read is treated as holding one. This is a heuristic: a
+ * secret of another shape (a short positional argument, say) is not recognised.
  */
 fun pasteHoldsSecret(text: String): Boolean {
     fun McpDraft.holdsSecret(): Boolean {
@@ -389,6 +390,7 @@ fun pasteHoldsSecret(text: String): Boolean {
 
 private val SECRET_FLAG =
     Regex("token|key|secret|passw|auth|api|credential|bearer", RegexOption.IGNORE_CASE)
+private val AUTHORIZATION = Regex("authorization:|^bearer\\s", RegexOption.IGNORE_CASE)
 private val FLAG = Regex("^--?([A-Za-z0-9_.-]+)(?:=(.*))?$", RegexOption.DOT_MATCHES_ALL)
 
 /**
@@ -413,8 +415,17 @@ private fun argumentsHoldSecret(args: List<String>): Boolean =
         val name = flag?.groupValues?.get(1).orEmpty()
         val inline = flag?.groups?.get(2)?.value
         val next = args.getOrNull(index + 1)
+        val header = name.equals("header", ignoreCase = true) || name == "H"
         when {
             looksLikeKey(argument) -> true
+            // An `Authorization: Bearer …` header in any form.
+            AUTHORIZATION.containsMatchIn(argument) -> true
+            // An address argument carrying credentials in its query or user info.
+            argument.toHttpUrlOrNull()?.let {
+                it.query != null || it.username.isNotEmpty() || it.password.isNotEmpty()
+            } == true -> true
+            header && inline != null -> !isPlaceholder(inline)
+            header -> next != null && !isPlaceholder(next)
             flag == null || !SECRET_FLAG.containsMatchIn(name) -> false
             inline != null -> !isPlaceholder(inline)
             else -> next != null && !next.startsWith("-") && !isPlaceholder(next)

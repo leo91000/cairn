@@ -179,9 +179,6 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
   // A new parse invalidates every probe still running for the previous one.
   for (const key of Object.keys(configProbes))
     configProbes[key]! += 1
-  slowConfig.value = false
-  clearTimeout(slowConfigTimer)
-  slowConfigTimer = setTimeout(() => slowConfig.value = true, SLOW_PROBE_MS)
   for (const server of drafts.value.filter(item => item.transport === 'http'))
     detectConfig(server)
 })
@@ -192,6 +189,10 @@ function detectConfig(server: McpDraft) {
   if (unsupported(server))
     return
   detected.value[server.key] = 'probing'
+  // The 8 s window counts from the latest probe, e.g. one started by allowing private access.
+  slowConfig.value = false
+  clearTimeout(slowConfigTimer)
+  slowConfigTimer = setTimeout(() => slowConfig.value = true, SLOW_PROBE_MS)
   // Only the latest probe of a server counts, e.g. after private access was allowed.
   const sequence = (configProbes[server.key] ?? 0) + 1
   configProbes[server.key] = sequence

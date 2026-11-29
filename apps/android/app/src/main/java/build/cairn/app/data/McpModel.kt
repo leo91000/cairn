@@ -299,11 +299,20 @@ fun McpPageDraft.changes(saved: Mcp): List<McpChange> {
 
 private val ENV_NAME = Regex("[A-Za-z_]\\w*")
 
+/**
+ * New variables without a value: after a restore the typed values are gone (they are never kept in
+ * saved state), and an empty value would be stored instead of the one typed.
+ */
+fun McpPageDraft.missingValues(): List<String> =
+    env.filter { !it.saved && it.key.isNotBlank() && it.value.isEmpty() }.map { it.key.trim() }
+
 /** The replacement sent with the connection's revision; refuses names agents could not read. */
 fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
     require((enabledTools?.size ?: 0) <= MAX_PICKED_TOOLS) {
         "Choisissez au plus $MAX_PICKED_TOOLS outils, ou « Tous les outils, y compris les nouveaux »."
     }
+    val missing = missingValues()
+    require(missing.isEmpty()) { "Renseignez la valeur de ${missing.joinToString(", ")}." }
     val rows = env.filter { it.key.isNotBlank() }
     require(rows.map { it.key.trim() }.toSet().size == rows.size) {
         "Les noms des variables doivent être uniques."
@@ -325,7 +334,8 @@ fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
         allowPrivateNetwork = allowPrivateNetwork,
         enabled = enabled,
         enabledTools = enabledTools,
-        removeEnv = saved.envKeys.filter { key -> rows.none { it.saved && it.key == key } },
+        // A saved key removed and typed again is replaced, not removed after being set.
+        removeEnv = saved.envKeys.filter { key -> rows.none { it.key.trim() == key } },
         env = values.takeIf { it.isNotEmpty() }?.let(::McpEnvironment),
         token = token.ifEmpty { null },
         clientSecret = clientSecret.ifEmpty { null },

@@ -154,6 +154,8 @@ class McpInputTest {
                 "uvx mcp-server-time --local-timezone Europe/Paris",
                 "npx -y @upstash/context7-mcp --api-key <YOUR_API_KEY>",
                 "https://mcp.example.com/v1/mcp",
+                "npx -y mcp-remote https://x.example.com/sse",
+                "npx -y mcp-remote https://x.example.com/sse --transport http-only",
             )) assertFalse(text, pasteHoldsSecret(text))
         for (text in
             listOf(
@@ -170,6 +172,12 @@ class McpInputTest {
                 "npx server -p ghp_abcdefghijklmnop1234",
                 """{"mcpServers":{"a":{"command":"npx","args":["srv","--api-key","abc"]}}}""",
                 "https://mcp.example.com/mcp/a1b2c3d4e5f6g7h8i9j0k1",
+                // Headers and addresses given as arguments.
+                "npx -y mcp-remote https://x.example.com/sse --header \"Authorization: Bearer sk_live_x\"",
+                "npx mcp-remote \"https://x.example.com/mcp?api_key=abc\"",
+                "npx mcp-remote https://x.example.com/mcp -H X-Team:abc",
+                "npx mcp-remote https://x.example.com/mcp --header=X-Team:abc",
+                "npx srv \"Bearer abc\"",
             )) assertTrue(text, pasteHoldsSecret(text))
     }
 

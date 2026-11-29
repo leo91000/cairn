@@ -68,6 +68,48 @@ internal fun mcpCallbackUrl(vm: CairnViewModel): String? = runCatching {
 }
     .getOrNull()
 
+/**
+ * Values of the MCP screens kept in memory across configuration changes (rotation, theme…) but
+ * never in saved instance state: typed secrets survive a recreated activity, not process death.
+ */
+class McpRetained : androidx.lifecycle.ViewModel() {
+    internal val states = mutableMapOf<String, MutableState<Any?>>()
+
+    fun forget(prefix: String) {
+        states.keys.removeAll { it.startsWith(prefix) }
+    }
+}
+
+@Composable
+internal fun mcpRetained(): McpRetained = androidx.lifecycle.viewmodel.compose.viewModel()
+
+/** A value kept in memory across configuration changes only: lost with the process. */
+@Composable
+internal fun <T> rememberInMemory(key: String, init: () -> T): MutableState<T> {
+    val holder = mcpRetained()
+    @Suppress("UNCHECKED_CAST")
+    return remember(holder, key) {
+        holder.states.getOrPut(key) { mutableStateOf<Any?>(init()) } as MutableState<T>
+    }
+}
+
+/**
+ * A value kept in memory across configuration changes, and copied to [saved] (a saveable state
+ * whose saver decides what survives process death, e.g. without secrets).
+ */
+@Composable
+internal fun <T> rememberInMemory(key: String, saved: MutableState<T>): MutableState<T> {
+    val state = rememberInMemory(key) { saved.value }
+    SideEffect { saved.value = state.value }
+    return state
+}
+
+internal fun <T> jsonStateSaver(serializer: kotlinx.serialization.KSerializer<T>) =
+    androidx.compose.runtime.saveable.Saver<MutableState<T>, String>(
+        save = { wireJson.encodeToString(serializer, it.value) },
+        restore = { mutableStateOf(wireJson.decodeFromString(serializer, it)) },
+    )
+
 /** The route of a connection page, opened on [section] or waiting for a browser sign-in. */
 internal fun mcpRoute(id: String, section: McpSection? = null, signingIn: Boolean = false) =
     "mcps/${segment(id)}?section=${section?.name.orEmpty()}&oauth=${if (signingIn) "1" else ""}"
@@ -240,6 +282,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(McpFilter.All) }
     var adding by rememberSaveable { mutableStateOf(false) }
+    val retained = mcpRetained()
     var oauth by rememberSaveable { mutableStateOf<String?>(null) }
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
     val context = LocalContext.current
@@ -310,6 +353,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
         ) {
             SignalButton("Ajouter", icon = CairnIcons.Plus, height = 40.dp) {
                 vm.clearMessage()
+                retained.forget(SHEET_STATE)
                 adding = true
             }
         }
@@ -340,6 +384,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
                         icon = CairnIcons.Plus,
                         height = 40.dp,
                     ) {
+                        retained.forget(SHEET_STATE)
                         adding = true
                     }
                 }
@@ -380,8 +425,17 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
         }
     }
     if (adding)
-        McpAddSheet(vm, state, items, close = { adding = false }) { route ->
+        McpAddSheet(
+            vm,
+            state,
+            items,
+            close = {
+                adding = false
+                retained.forget(SHEET_STATE)
+            },
+        ) { route ->
             adding = false
+            retained.forget(SHEET_STATE)
             open(route)
         }
 }

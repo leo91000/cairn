@@ -41,7 +41,13 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.SetSerializer
+import kotlinx.serialization.builtins.serializer
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+/** Keys of the sheet's in-memory state, forgotten when it closes or opens again. */
+internal const val SHEET_STATE = "mcp-add-sheet-"
 
 /** Detection waits at most this long before the person may add with the sign-in they chose. */
 internal const val SLOW_PROBE_MS = 8_000L
@@ -115,23 +121,24 @@ internal fun McpAddSheet(
     opened: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    // The paste survives process death only when it holds no credential; every typed token,
-    // secret and variable value below stays in plain `remember`.
-    var text by rememberSaveable(saver = pasteSaver) { mutableStateOf("") }
+    // Choices survive process death; typed secrets (and a paste holding one) only survive a
+    // configuration change, in memory.
+    val savedText = rememberSaveable(saver = pasteSaver) { mutableStateOf("") }
+    var text by rememberInMemory("${SHEET_STATE}text", savedText)
     val parsed = remember(text) { parseMcpInput(text) }
     val single = (parsed as? McpPaste.Url)?.draft ?: (parsed as? McpPaste.Command)?.draft
 
-    var name by remember { mutableStateOf("") }
-    var nameEdited by remember { mutableStateOf(false) }
-    var auth by remember { mutableStateOf("none") }
-    var authChosen by remember { mutableStateOf(false) }
-    var token by remember { mutableStateOf("") }
-    var clientId by remember { mutableStateOf("") }
-    var clientSecret by remember { mutableStateOf("") }
-    var scopes by remember { mutableStateOf("") }
-    var oauthDetails by remember { mutableStateOf(false) }
-    var allowPrivate by remember { mutableStateOf(false) }
-    var env by remember { mutableStateOf(emptyList<McpVariable>()) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var nameEdited by rememberSaveable { mutableStateOf(false) }
+    var auth by rememberSaveable { mutableStateOf("none") }
+    var authChosen by rememberSaveable { mutableStateOf(false) }
+    var token by rememberInMemory("${SHEET_STATE}token") { "" }
+    var clientId by rememberSaveable { mutableStateOf("") }
+    var clientSecret by rememberInMemory("${SHEET_STATE}clientSecret") { "" }
+    var scopes by rememberSaveable { mutableStateOf("") }
+    var oauthDetails by rememberSaveable { mutableStateOf(false) }
+    var allowPrivate by rememberSaveable { mutableStateOf(false) }
+    var env by rememberInMemory("${SHEET_STATE}env") { emptyList<McpVariable>() }
 
     var probe by remember { mutableStateOf<ProbeMcpOutput?>(null) }
     var probing by remember { mutableStateOf(false) }
@@ -145,11 +152,29 @@ internal fun McpAddSheet(
 
     // A pasted configuration: each server keeps its own values and detected sign-in; a key mapped
     // to null is still being checked.
-    var drafts by remember { mutableStateOf(emptyList<McpDraft>()) }
-    var chosen by remember { mutableStateOf(emptySet<String>()) }
+    var drafts by rememberInMemory("${SHEET_STATE}drafts") { emptyList<McpDraft>() }
+    var chosen by
+        rememberSaveable(saver = jsonStateSaver(SetSerializer(String.serializer()))) {
+            mutableStateOf(emptySet())
+        }
     var detected by remember { mutableStateOf(emptyMap<String, ProbeMcpOutput?>()) }
     // Private network access each pasted server was explicitly granted, by key: never implied.
-    var privateAllowed by remember { mutableStateOf(emptyMap<String, Boolean>()) }
+    var privateAllowed by
+        rememberSaveable(
+            saver = jsonStateSaver(MapSerializer(String.serializer(), Boolean.serializer()))
+        ) {
+            mutableStateOf(emptyMap())
+        }
+    // The names given to pasted servers, and which paste the choices belong to.
+    var configNames by
+        rememberSaveable(
+            saver = jsonStateSaver(MapSerializer(String.serializer(), String.serializer()))
+        ) {
+            mutableStateOf(emptyMap())
+        }
+    var appliedConfig by rememberSaveable { mutableStateOf<Int?>(null) }
+    // Bumped whenever a pasted server's probe starts: the 8 s window counts from the latest.
+    var configWindow by remember { mutableIntStateOf(0) }
     // The last answer about private access of each pasted server, kept while it is probed again.
     var knownConfigPrivate by remember { mutableStateOf(emptyMap<String, Boolean>()) }
     var generation by remember { mutableIntStateOf(0) }
@@ -215,6 +240,7 @@ internal fun McpAddSheet(
         probeSequences[server.key] = sequence
         fun latest() = current == generation && probeSequences[server.key] == sequence
         detected = detected + (server.key to null)
+        configWindow++
         scope.launch {
             try {
                 val result =
@@ -240,14 +266,29 @@ internal fun McpAddSheet(
     LaunchedEffect(configured) {
         val list = configured ?: return@LaunchedEffect
         generation++
-        drafts = list
-        chosen = list.filter { existing(it) == null && !it.unsupported() }.map { it.key }.toSet()
         detected = emptyMap()
-        privateAllowed = emptyMap()
         knownConfigPrivate = emptyMap()
+        if (appliedConfig == list.hashCode()) {
+            // The same paste on a recreated screen: its choices stay. After process death only
+            // the names were saved; typed secrets must be filled in again.
+            if (drafts.map { it.key } != list.map { it.key })
+                drafts = list.map { it.copy(name = configNames[it.key] ?: it.name) }
+        } else {
+            appliedConfig = list.hashCode()
+            drafts = list
+            configNames = emptyMap()
+            chosen =
+                list.filter { existing(it) == null && !it.unsupported() }.map { it.key }.toSet()
+            privateAllowed = emptyMap()
+        }
+        list.forEach { detectConfig(it, allowed = privateAllowed[it.key] == true) }
+    }
+
+    // Pending probes stop blocking 8 s after the latest one started; a late answer still updates
+    // its row.
+    LaunchedEffect(configWindow) {
         slowConfig = false
-        list.forEach { detectConfig(it, allowed = false) }
-        // Pending probes stop blocking after a while; a late answer still updates its row.
+        if (configWindow == 0) return@LaunchedEffect
         delay(SLOW_PROBE_MS)
         slowConfig = true
     }
@@ -692,7 +733,9 @@ internal fun McpAddSheet(
                                     chosen = if (on) chosen + server.key else chosen - server.key
                                 },
                             ) { change ->
-                                drafts = drafts.toMutableList().also { it[index] = change(server) }
+                                val next = change(server)
+                                drafts = drafts.toMutableList().also { it[index] = next }
+                                configNames = configNames + (server.key to next.name)
                             }
                         }
                     }

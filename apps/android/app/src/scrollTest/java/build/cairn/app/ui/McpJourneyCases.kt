@@ -4,10 +4,12 @@ import android.app.Application
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -350,7 +352,7 @@ abstract class McpJourneyCases {
         start: String,
         opened: MutableList<String>,
     ) {
-        var route by remember { mutableStateOf(start) }
+        var route by rememberSaveable { mutableStateOf(start) }
         val go: (String) -> Unit = {
             opened += it
             if (it.startsWith("mcps")) route = it
@@ -390,18 +392,28 @@ abstract class McpJourneyCases {
                     )
                 model = vm
                 val opened = CopyOnWriteArrayList<String>()
-                fixtureUi.setContent(vm) {
+                val connected = java.util.concurrent.atomic.AtomicBoolean(false)
+                val owner = RetainedOwner()
+                retainedOwner = owner
+                restoration = StateRestorationTester(compose)
+                fixtureUi.setContent(vm, restoration) {
                     val state by vm.state.collectAsStateWithLifecycle()
                     var loaded by remember { mutableStateOf(false) }
                     if (state.agents.isNotEmpty()) loaded = true
                     LaunchedEffect(Unit) {
+                        if (connected.getAndSet(true)) return@LaunchedEffect
                         vm.state.first { it.ready }
                         vm.connect(server.url("/").toString())
                     }
-                    CairnTheme {
-                        Surface(Modifier.fillMaxSize()) {
-                            Box(Modifier.systemBarsPadding()) {
-                                if (loaded) McpHost(vm, state, start, opened)
+                    // Like a navigation entry: kept across configuration changes.
+                    CompositionLocalProvider(
+                        androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner provides owner
+                    ) {
+                        CairnTheme {
+                            Surface(Modifier.fillMaxSize()) {
+                                Box(Modifier.systemBarsPadding()) {
+                                    if (loaded) McpHost(vm, state, start, opened)
+                                }
                             }
                         }
                     }
@@ -422,6 +434,30 @@ abstract class McpJourneyCases {
         }
 
     private lateinit var model: CairnViewModel
+    private lateinit var restoration: StateRestorationTester
+    private lateinit var retainedOwner: RetainedOwner
+
+    private class RetainedOwner : androidx.lifecycle.ViewModelStoreOwner {
+        override val viewModelStore = androidx.lifecycle.ViewModelStore()
+    }
+
+    /** A configuration change: saved state is restored and memory is kept. */
+    private fun rotate() {
+        restoration.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+    }
+
+    /** The process is killed in the background: only saved state comes back. */
+    private fun restartProcess() {
+        compose.runOnUiThread {
+            androidx.lifecycle
+                .ViewModelProvider(retainedOwner)[McpRetained::class.java]
+                .states
+                .clear()
+        }
+        restoration.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+    }
 
     private fun waitForWrite(fixture: Fixture, write: String) =
         try {
@@ -1446,6 +1482,174 @@ abstract class McpJourneyCases {
             waitForText("Commande · s’exécute dans la VM de l’agent")
             assertTrue(fixture.bodies("POST /mcps/probe").isEmpty())
         }
+
+    @Test
+    fun typedSecretsSurviveARotationButNotTheProcess() {
+        val tool =
+            Mcp(
+                id = "00000000-0000-4000-8000-00000000b006",
+                checkedAt = null,
+                name = "Mon outil",
+                transport = "stdio",
+                command = "node",
+                envKeys = listOf("TOKEN"),
+                enabled = true,
+                state = "connected",
+                enabledTools = null,
+            )
+        journey("mcps/${tool.id}?section=Server&oauth=", mcps = listOf(tool)) { fixture, _ ->
+            waitForText("Valeur (vide = conserver)")
+            compose
+                .onNodeWithText("Valeur (vide = conserver)")
+                .performScrollTo()
+                .performTextInput("kept-secret")
+            click("Ajouter une variable")
+            compose.onNodeWithText("Nom de la variable 2").performScrollTo().performTextInput("NEW")
+            compose
+                .onNodeWithText("Valeur à renseigner")
+                .performScrollTo()
+                .performTextInput("new-value")
+
+            rotate()
+            waitForTag("mcp-save-bar")
+            compose.onNodeWithText("Enregistrer").assertIsEnabled().performClick()
+            waitForWrite(fixture, "PUT /mcps/${tool.id}")
+            assertEquals(
+                buildJsonObject {
+                    put("TOKEN", "kept-secret")
+                    put("NEW", "new-value")
+                },
+                fixture.bodies("PUT /mcps/${tool.id}").single()["connection"]!!.jsonObject["env"],
+            )
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy &&
+                    compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
+            }
+
+            // After process death, a new variable comes back without its value: it must be typed
+            // again instead of being saved empty.
+            click("Ajouter une variable")
+            compose
+                .onAllNodesWithText("Nom de la variable", substring = true)
+                .onLast()
+                .performScrollTo()
+                .performTextInput("OTHER")
+            compose
+                .onNodeWithText("Valeur à renseigner")
+                .performScrollTo()
+                .performTextInput("other-value")
+            restartProcess()
+            waitForText("À renseigner : OTHER")
+            compose.onNodeWithText("Enregistrer").assertIsNotEnabled()
+            assertEquals(1, fixture.bodies("PUT /mcps/${tool.id}").size)
+        }
+    }
+
+    @Test
+    fun theAddSheetKeepsItsChoicesAndSecretsAcrossARotation() =
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput("https://api.example.com/mcp")
+            waitForText("Jeton d’API")
+            compose.onNodeWithText("Jeton d’API").performScrollTo().performClick()
+            compose
+                .onNode(hasText("Jeton d’API") and hasSetTextAction())
+                .performScrollTo()
+                .performTextInput("tok-secret")
+            compose.onNodeWithText("Nom").performTextReplacement("Mon API")
+
+            rotate()
+            waitForTag("mcp-add-sheet")
+            compose.onNodeWithText("Mon API").assertExists()
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForWrite(fixture, "POST /mcps")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals("Mon API", created["name"]?.jsonPrimitive?.content)
+            assertEquals("bearer", created["auth"]?.jsonPrimitive?.content)
+            assertEquals("tok-secret", created["token"]?.jsonPrimitive?.content)
+        }
+
+    @Test
+    fun anImportKeepsItsSelectionAndNamesAfterTheProcessIsKilled() =
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput(
+                    """{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp@latest"]},""" +
+                        """"time":{"command":"uvx","args":["mcp-server-time"]}}}"""
+                )
+            waitForText("Ajouter 2 MCP")
+            compose.onNodeWithContentDescription("Ajouter Time").performScrollTo().performClick()
+            compose
+                .onNodeWithText("Nom de playwright")
+                .performScrollTo()
+                .performTextReplacement("PW")
+
+            restartProcess()
+            waitForTag("mcp-add-sheet")
+            compose.onNodeWithText("Ajouter le MCP").assertIsEnabled().performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
+            }
+            assertEquals(
+                listOf("PW"),
+                fixture.bodies("POST /mcps").map { it["name"]!!.jsonPrimitive.content },
+            )
+        }
+
+    @Test
+    fun aProbeStartedLaterBlocksAnImportAgainForItsOwnWindow() {
+        val url = "http://192.168.1.50/mcp"
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            try {
+                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+                compose.onNodeWithText("Ajouter").performClick()
+                waitForTag("mcp-paste")
+                compose
+                    .onNodeWithTag("mcp-paste")
+                    .performTextInput("""{"mcpServers":{"nas":{"url":"$url"}}}""")
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    fixture.bodies("POST /mcps/probe").size == 1
+                }
+                waitForText("Prêt")
+                // Well past the window of the paste.
+                compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 1_000)
+
+                // Allowing private access starts a new probe: adding waits for it again.
+                fixture.heldProbes[url] = release
+                compose
+                    .onNodeWithContentDescription("Autoriser le réseau privé pour Nas")
+                    .performScrollTo()
+                    .performClick()
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    fixture.bodies("POST /mcps/probe").size == 2
+                }
+                compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
+                compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 100)
+                waitForText(
+                    "Certains serveurs répondent lentement : ils sont ajoutés sans connexion détectée."
+                )
+                compose.onNodeWithText("Ajouter le MCP").assertIsEnabled()
+            } finally {
+                release.countDown()
+            }
+        }
+    }
 
     @Test
     fun editingTheCommandKeepsTypedAndAddedVariables() =

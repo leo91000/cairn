@@ -341,6 +341,34 @@ class McpModelTest {
     }
 
     @Test
+    fun aSavedVariableTypedAgainIsReplacedNotRemoved() {
+        val saved = connection(transport = "stdio", envKeys = listOf("TOKEN", "LOG"))
+        // The saved TOKEN row was removed, then a new TOKEN row typed.
+        val draft =
+            McpPageDraft.of(saved)
+                .copy(env = listOf(McpEnvRow("LOG", saved = true), McpEnvRow("TOKEN", "new")))
+        val payload = draft.payload(saved)
+        assertEquals(McpEnvironment(mapOf("TOKEN" to "new")), payload.env)
+        assertEquals(emptyList<String>(), payload.removeEnv)
+    }
+
+    @Test
+    fun aNewVariableWithoutItsValueCannotBeSaved() {
+        val saved = connection(transport = "stdio")
+        val draft = McpPageDraft.of(saved).copy(env = listOf(McpEnvRow("NEW"), McpEnvRow(" ")))
+        assertEquals(listOf("NEW"), draft.missingValues())
+        assertEquals(
+            "Renseignez la valeur de NEW.",
+            runCatching { draft.payload(saved) }.exceptionOrNull()?.message,
+        )
+        // A saved variable left empty is kept as it is.
+        assertEquals(
+            emptyList<String>(),
+            McpPageDraft.of(saved.copy(envKeys = listOf("A"))).missingValues(),
+        )
+    }
+
+    @Test
     fun saysWhenAConnectionWasLastChecked() {
         val now = 1_800_000_000_000
         assertEquals("Vérifié à l’instant", checkedLabel(now - 5_000, now))

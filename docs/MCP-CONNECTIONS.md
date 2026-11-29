@@ -3,8 +3,9 @@
 Open **MCPs → Add MCP** to connect an external server. Its single field accepts a
 server URL, a command line (`npx -y @playwright/mcp@latest`, with optional leading
 `NAME=value` variables) or an `mcpServers` block copied from Claude, Cursor or
-VS Code. A pasted configuration lists its servers: those already added, or that
-need headers other than `Authorization: Bearer`, are left out, and placeholders
+VS Code. A pasted configuration lists its servers: those already added, that
+need headers other than `Authorization: Bearer`, or that use the legacy HTTP+SSE
+transport are left out, and placeholders
 such as `<YOUR_TOKEN>` must be filled in before adding. This is separate from the
 manager’s inbound `/mcp` endpoint described in [MCP.md](MCP.md).
 

@@ -131,10 +131,11 @@ private fun McpPage(
 ) {
     val context = LocalContext.current
     var baseline by rememberSaveable(saver = baselineSaver) { mutableStateOf(connection) }
-    var draft by
-        rememberSaveable(saver = draftSaver) {
-            mutableStateOf(McpPageDraft.of(connection))
-        }
+    // Saved state keeps the draft without typed secrets; memory keeps them across rotation.
+    val savedDraftState =
+        rememberSaveable(saver = draftSaver) { mutableStateOf(McpPageDraft.of(connection)) }
+    var draft by rememberInMemory("mcp-page-draft-${connection.id}", savedDraftState)
+    val missing = draft.missingValues()
     var section by rememberSaveable {
         mutableStateOf(McpSection.entries.find { it.name == initialSection }?.name)
     }
@@ -331,19 +332,29 @@ private fun McpPage(
                     Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        "● ${changesLabel(changes.size)}",
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "● ${changesLabel(changes.size)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (missing.isNotEmpty())
+                            Text(
+                                "À renseigner : ${missing.joinToString(", ")}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                    }
                     TextButton(
                         onClick = { reset(newest()) },
                         enabled = !state.busy,
                     ) {
                         Text("Annuler")
                     }
-                    Button(onClick = ::save, enabled = !state.busy && draft.name.isNotBlank()) {
+                    Button(
+                        onClick = ::save,
+                        enabled = !state.busy && draft.name.isNotBlank() && missing.isEmpty(),
+                    ) {
                         Text("Enregistrer")
                     }
                 }
@@ -831,7 +842,14 @@ private fun ServerSection(connection: Mcp, draft: McpPageDraft, change: (McpPage
             enabled = !row.saved,
             keyboardOptions = InputKeyboards.Literal,
         )
-        SecretField(if (row.saved) "Valeur (vide = conserver)" else "Valeur", row.value) {
+        SecretField(
+            when {
+                row.saved -> "Valeur (vide = conserver)"
+                row.value.isEmpty() && row.key.isNotBlank() -> "Valeur à renseigner"
+                else -> "Valeur"
+            },
+            row.value,
+        ) {
             edit(row.copy(value = it))
         }
         TextButton(

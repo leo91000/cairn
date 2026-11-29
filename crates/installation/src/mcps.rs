@@ -755,6 +755,8 @@ impl Mcps {
             url: input.url.trim().to_owned(),
             allow_private_network: input.allow_private_network,
             enabled: true,
+            // Never a command: probing only ever opens an HTTP connection.
+            transport: record::Transport::Http,
             ..McpServer::default()
         };
         let mut output = ProbeMcpOutput::default();

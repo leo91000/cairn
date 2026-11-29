@@ -322,7 +322,8 @@ function payload(): McpReplacementInput {
     allowPrivateNetwork: value.allowPrivateNetwork,
     enabled: value.enabled,
     enabledTools: value.enabledTools,
-    removeEnv: saved.envKeys.filter(key => !rows.some(row => row.saved && row.key === key)),
+    // A saved key removed and typed again is replaced, not removed after being set.
+    removeEnv: saved.envKeys.filter(key => !rows.some(row => row.key.trim() === key)),
     ...(Object.keys(env).length ? { env } : {}),
     ...(value.token ? { token: value.token } : {}),
     ...(value.clientSecret ? { clientSecret: value.clientSecret } : {}),

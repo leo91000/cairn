@@ -400,6 +400,16 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
       envKeys: ['API_TOKEN'],
     })
 
+    // A saved variable removed and typed again under the same name is replaced, not deleted.
+    await page.getByRole('button', { name: /^Server/ }).click()
+    await page.getByRole('button', { name: 'Remove variable 1' }).click()
+    await page.getByRole('button', { name: 'Add variable' }).click()
+    await page.getByLabel('Variable 1 name').fill('API_TOKEN')
+    await page.getByLabel('Variable 1 value').fill('synthetic-replacement-token')
+    await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeHidden()
+    expect((await workspace.api('/api/mcps')).find((item: { name: string }) => item.name === 'Local tooling').envKeys).toEqual(['API_TOKEN'])
+
     // A failing connection comes first, with its reason and the action that fixes it.
     await page.goto(workspacePath('/mcps'))
     await expect(page.locator('.mcp-row').filter({ hasText: 'Local tooling' })).not.toHaveAttribute('data-health', 'connected')
