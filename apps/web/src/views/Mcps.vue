@@ -106,8 +106,11 @@ onMounted(() => {
   }
 })
 
-function edit(item?: McpView) {
+const oauthSettingsOpen = ref(false)
+
+function edit(item?: McpView, showOAuthSettings = false) {
   editing.value = item
+  oauthSettingsOpen.value = showOAuthSettings
   formError.value = ''
   form.value = item
     ? {
@@ -328,6 +331,12 @@ async function copyCallback() {
       <p v-if="item.error" class="mcp-error text-2xs leading-[1.7] mt-3.5 mb-0 text-[light-dark(#a24538,_#efac9b)] mx-0">
         {{ item.error }}
       </p>
+      <p v-if="item.auth === 'oauth' && !item.clientId && item.state !== 'connected'" class="text-2xs leading-[1.7] mt-3.5 text-muted">
+        If the provider stops sign-in, return here and enter its registered client ID in
+        <button type="button" class="text-button" @click="edit(item, true)">
+          OAuth settings
+        </button>.
+      </p>
       <div class="mcp-tool-summary flex items-center gap-2 mt-[23px] border-t border-line text-muted text-2xs px-0 py-3.5">
         <Icon :name="Wrench" :size="16" /><strong>{{ item.tools.length }}</strong><span>tools discovered</span><button class="text-button" :aria-label="`Browse tools for ${item.name}`" @click="inspect(item)">
           Browse <Icon :name="ArrowUpRight" :size="14" />
@@ -397,7 +406,7 @@ async function copyCallback() {
           ></label><template v-if="form.auth === 'oauth'">
             <div class="mcp-oauth-note flex gap-2.5 items-center bg-soft border border-line text-accent rounded-[10px] text-xs p-3.5">
               <Icon :name="KeyRound" :size="19" /><span>Save, then Connect to sign in with your provider.</span>
-            </div><details class="mcp-advanced border border-line rounded-[10px] p-3.5">
+            </div><details class="mcp-advanced border border-line rounded-[10px] p-3.5" :open="oauthSettingsOpen">
               <summary>OAuth settings</summary><label>Client ID<input v-model="form.clientId" placeholder="Automatic when supported"></label><small>If the provider refuses the automatic client, enter the client ID it issued.</small><label>Client secret<input
                 v-model="form.clientSecret"
                 type="password"

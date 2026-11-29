@@ -46,7 +46,7 @@ pub struct McpSecrets {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registration_issuer: Option<String>,
+    pub client_issuer: Option<String>,
     /// Stable identity selected for the current authorization and its refresh tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cimd_client_id: Option<String>,
@@ -96,9 +96,9 @@ impl McpSecrets {
     }
 
     /// Forgets any OAuth sign-in so a new authorization starts from scratch.
-    pub fn clear_authorization(&mut self) {
-        if self.client.is_some() && self.registration_issuer.is_none() {
-            self.registration_issuer = self
+    pub fn clear_authorization(&mut self, manual_client: bool) {
+        if (manual_client || self.client.is_some()) && self.client_issuer.is_none() {
+            self.client_issuer = self
                 .discovery
                 .as_ref()
                 .map(|discovery| discovery.server("issuer"))

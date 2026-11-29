@@ -1,7 +1,7 @@
 use super::{Service, valid_client_name, valid_redirects};
 use crate::ApiError;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
@@ -28,24 +28,48 @@ const MAX_MAX_AGE: u64 = 300;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum FetchError {
+pub(crate) enum FetchError {
     Invalid,
+    InvalidMetadata { redirect_uris: Vec<String> },
     IdentityMismatch,
     Unavailable,
 }
 
 impl From<FetchError> for ApiError {
     fn from(error: FetchError) -> Self {
-        match error {
-            FetchError::Unavailable => Self::Http(
+        Self::McpClientMetadata(error)
+    }
+}
+
+impl FetchError {
+    pub(crate) fn description(&self) -> (StatusCode, &'static str) {
+        match self {
+            Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "The OAuth client metadata document is temporarily unavailable",
             ),
-            FetchError::Invalid | FetchError::IdentityMismatch => Self::Http(
+            _ => (
                 StatusCode::BAD_REQUEST,
                 "Invalid OAuth client metadata document",
             ),
         }
+    }
+
+    pub(super) fn authorization_response(&self) -> axum::response::Response {
+        let (status, description) = self.description();
+        let error = if matches!(self, Self::Unavailable) {
+            "temporarily_unavailable"
+        } else {
+            "invalid_client"
+        };
+        (
+            status,
+            Json(json!({
+                "error": error,
+                "error_description": description,
+            })),
+        )
+            .into_response()
     }
 }
 
@@ -62,18 +86,28 @@ pub(super) struct Document {
 impl Document {
     fn parse(client_id: &str, bytes: &[u8]) -> Result<Self, FetchError> {
         let value: Value = serde_json::from_slice(bytes).map_err(|_| FetchError::Invalid)?;
-        match value.get("client_id").and_then(Value::as_str) {
-            Some(id) if id != client_id => return Err(FetchError::IdentityMismatch),
-            None => return Err(FetchError::Invalid),
-            _ => {}
+        if !value.is_object() {
+            return Err(FetchError::Invalid);
         }
+        if value.get("client_id").and_then(Value::as_str) != Some(client_id) {
+            return Err(FetchError::IdentityMismatch);
+        }
+        let invalid_metadata = || FetchError::InvalidMetadata {
+            redirect_uris: value["redirect_uris"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        };
         if value.get("client_secret").is_some()
             || value.get("client_secret_expires_at").is_some()
             || (value.get("jwks").is_some() && value.get("jwks_uri").is_some())
         {
-            return Err(FetchError::Invalid);
+            return Err(invalid_metadata());
         }
-        let document: Self = serde_json::from_slice(bytes).map_err(|_| FetchError::Invalid)?;
+        let document: Self = serde_json::from_slice(bytes).map_err(|_| invalid_metadata())?;
         let singular = document.token_endpoint_auth_method.as_deref();
         let supported = document.token_endpoint_auth_methods_supported.as_deref();
         let shared_secret = |method: &str| method.starts_with("client_secret_");
@@ -94,7 +128,7 @@ impl Document {
                 .as_ref()
                 .is_some_and(|types| !types.iter().any(|kind| kind == "code"))
         {
-            return Err(FetchError::Invalid);
+            return Err(invalid_metadata());
         }
         Ok(document)
     }
@@ -369,6 +403,9 @@ fn cache_age(headers: &HeaderMap) -> Duration {
     )
 }
 
+#[derive(Clone)]
+pub(super) struct PublicDocument;
+
 pub(crate) async fn published_document(
     State(service): State<Service>,
     Path(file): Path<String>,
@@ -390,6 +427,7 @@ pub(crate) async fn published_document(
     let client_id = cairn_protocol::mcp_oauth::client_metadata_url(&service.origin, installation);
     let callback = cairn_protocol::mcp_oauth::callback_url(&service.origin, installation);
     Ok((
+        Extension(PublicDocument),
         [(header::CACHE_CONTROL, "public, max-age=60")],
         Json(json!({
             "client_id": client_id,

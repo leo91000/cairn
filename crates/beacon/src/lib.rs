@@ -82,6 +82,7 @@ struct Service {
 
 enum ApiError {
     Http(StatusCode, &'static str),
+    McpClientMetadata(mcp::cimd::FetchError),
     Database(sqlx_core::error::Error),
 }
 
@@ -91,7 +92,7 @@ impl ApiError {
             Self::Database(error) => error
                 .as_database_error()
                 .is_some_and(|database| database.code().as_deref() == Some("40P01")),
-            Self::Http(..) => false,
+            Self::Http(..) | Self::McpClientMetadata(_) => false,
         }
     }
 }
@@ -100,6 +101,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             Self::Http(status, message) => (status, message),
+            Self::McpClientMetadata(error) => error.description(),
             Self::Database(_) => {
                 // Keep database details and bound parameters out of responses/logs.
                 tracing::error!("Beacon database operation failed");

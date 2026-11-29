@@ -514,7 +514,7 @@ pub(super) async fn authorize(
     State(service): State<Service>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Result<axum::response::Redirect, ApiError> {
+) -> Result<Response, ApiError> {
     if params
         .get("client_id")
         .is_some_and(|id| cimd::is_identifier(id))
@@ -526,10 +526,14 @@ pub(super) async fn authorize(
         )
         .await?;
     }
-    authorization(&service, &json!(params)).await?;
+    match authorization(&service, &json!(params)).await {
+        Ok(_) => {}
+        Err(ApiError::McpClientMetadata(error)) => return Ok(error.authorization_response()),
+        Err(error) => return Err(error),
+    }
     let mut destination = url::Url::parse(&format!("{}/authorize", service.origin)).unwrap();
     destination.query_pairs_mut().extend_pairs(params);
-    Ok(axum::response::Redirect::temporary(destination.as_str()))
+    Ok(axum::response::Redirect::temporary(destination.as_str()).into_response())
 }
 
 pub(super) async fn preview(
@@ -708,19 +712,21 @@ struct TokenClient {
 
 impl TokenClient {
     fn verify(&self, grant_type: &str) -> Result<&cimd::Document, TokenClientError> {
+        let has_redirect = |uris: &[String]| {
+            uris.iter()
+                .any(|uri| redirect_matches(uri, &self.redirect_uri))
+        };
         match &self.document {
-            Ok(document)
-                if !document
-                    .redirect_uris
-                    .iter()
-                    .any(|uri| redirect_matches(uri, &self.redirect_uri)) =>
+            Ok(document) if !has_redirect(&document.redirect_uris) => Err(TokenClientError::Revoke),
+            Ok(document) if document.supports_grant(grant_type) => Ok(document),
+            Err(cimd::FetchError::IdentityMismatch) => Err(TokenClientError::Revoke),
+            Err(cimd::FetchError::InvalidMetadata { redirect_uris })
+                if !has_redirect(redirect_uris) =>
             {
                 Err(TokenClientError::Revoke)
             }
-            Ok(document) if document.supports_grant(grant_type) => Ok(document),
-            Ok(_) | Err(cimd::FetchError::Invalid) => Err(TokenClientError::Invalid),
-            Err(cimd::FetchError::IdentityMismatch) => Err(TokenClientError::Revoke),
             Err(cimd::FetchError::Unavailable) => Err(TokenClientError::Unavailable),
+            _ => Err(TokenClientError::Invalid),
         }
     }
 }
@@ -958,9 +964,15 @@ pub(super) async fn public_security(request: Request, next: axum::middleware::Ne
         .extensions()
         .get::<relay::PublicOfflinePage>()
         .is_some();
+    let client_document = response
+        .extensions()
+        .get::<cimd::PublicDocument>()
+        .is_some();
     let headers = response.headers_mut();
+    if !client_document {
+        headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    }
     for (name, value) in [
-        ("cache-control", "no-store"),
         ("x-content-type-options", "nosniff"),
         ("content-security-policy", "default-src 'none'; sandbox"),
         ("referrer-policy", "no-referrer"),

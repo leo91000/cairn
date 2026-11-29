@@ -102,6 +102,12 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace) {
                         )
                     }
                 }
+                if (items.any { it.id == oauth && it.clientId.isBlank() }) {
+                    Text(
+                        "Si le fournisseur bloque la connexion, revenez ici et saisissez l’identifiant client qu’il vous a fourni.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 OutlinedButton(
                     onClick = {
                         vm.perform {
@@ -135,6 +141,12 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace) {
                     )
                     if (mcp.error.isNotBlank())
                         Text(mcp.error, color = MaterialTheme.colorScheme.error)
+                    if (mcp.auth == "oauth" && mcp.clientId.isBlank() && mcp.state != "connected") {
+                        Text(
+                            "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Modifier.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                     Text(
                         "${mcp.tools.size} outils · ${if (mcp.enabled) "Disponible" else "Désactivé"}"
                     )

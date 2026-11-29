@@ -6,7 +6,7 @@ use crate::{
     mcp_client::{Client, MODERN, modern_meta},
     mcps::{
         Mcps, callback_url, cancel_pending,
-        record::{ConnectionState, McpSecrets, McpServer, OAuthDiscovery, PendingAuthorization},
+        record::{ConnectionState, McpServer, OAuthDiscovery, PendingAuthorization},
     },
     network,
     rpc::jsonrpc::{Frame, Message},
@@ -26,6 +26,7 @@ use std::{collections::HashMap, sync::LazyLock};
 const PENDING_TTL_MS: i64 = 600_000;
 const EXPIRED: &str = "Authorization session expired. Start again from MCPs.";
 const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
+const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider and update its OAuth client settings before connecting again.";
 
 static RESOURCE_METADATA: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
     // An absolute metadata URL requires quotes in an auth parameter. Read the
@@ -398,7 +399,26 @@ async fn client(
     new_authorization: bool,
 ) -> Result<OAuthClient> {
     let secrets = s.mcps.server_secrets(s, &server.id).await?;
+    let issuer = discovery.server("issuer");
     if !server.client_id.is_empty() {
+        match secrets.client_issuer.as_deref() {
+            Some(previous) if previous != issuer => {
+                return Err(Error::unauthorized(ISSUER_CHANGED));
+            }
+            None => {
+                s.mcps
+                    .update_secrets_live(
+                        s,
+                        &server.id,
+                        |secrets| {
+                            secrets.client_issuer = Some(issuer.to_owned());
+                        },
+                        authorize,
+                    )
+                    .await?;
+            }
+            _ => {}
+        }
         return Ok(OAuthClient {
             id: server.client_id.clone(),
             secret: secrets.client_secret().to_owned(),
@@ -419,9 +439,8 @@ async fn client(
             cairn_protocol::mcp_oauth::client_metadata_url(&origin, &installation),
         ));
     }
-    let issuer = discovery.server("issuer");
-    let registration_matches = secrets.registration_issuer.as_deref() == Some(issuer)
-        || (!new_authorization && secrets.registration_issuer.is_none());
+    let registration_matches = secrets.client_issuer.as_deref() == Some(issuer)
+        || (!new_authorization && secrets.client_issuer.is_none());
     if let Some(client) = secrets
         .client
         .as_ref()
@@ -430,9 +449,7 @@ async fn client(
         return Ok(OAuthClient::from_registration(client));
     }
     if !new_authorization && secrets.client.is_some() {
-        return Err(Error::unauthorized(
-            "The OAuth issuer changed. Connect this server again.",
-        ));
+        return Err(Error::unauthorized(ISSUER_CHANGED));
     }
     let endpoint = discovery.server("registration_endpoint");
     if endpoint.is_empty() {
@@ -449,7 +466,7 @@ async fn client(
             &server.id,
             |secrets| {
                 secrets.client = Some(client);
-                secrets.registration_issuer = Some(issuer.to_owned());
+                secrets.client_issuer = Some(issuer.to_owned());
             },
             authorize,
         )
@@ -592,6 +609,11 @@ pub(crate) async fn refresh_authorized(
     }
     let discovery = match secrets.discovery.clone() {
         Some(discovery) => discovery,
+        None if !server.client_id.is_empty() => {
+            return Err(Error::unauthorized(
+                "The OAuth issuer is unknown. Connect this server again.",
+            ));
+        }
         None => discover(s, server, authorize.clone()).await?,
     };
     let parameters = HashMap::from([
@@ -664,7 +686,8 @@ impl Mcps {
         s.store
             .write(move |db| cancel_pending(db, &connection_id))
             .await?;
-        self.update_secrets(s, id, McpSecrets::clear_authorization)
+        let manual_client = !server.client_id.is_empty();
+        self.update_secrets(s, id, |secrets| secrets.clear_authorization(manual_client))
             .await?;
         server.reset_state(ConnectionState::NeedsAuth);
         self.put_server(s, &server).await?;

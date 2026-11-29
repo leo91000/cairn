@@ -1489,9 +1489,13 @@ import { createInterface } from 'node:readline';
 const mode = process.argv[1];
 const challengedDiscovery = mode.startsWith('401-');
 const defaultMetadata = mode === 'per-tool' || mode.endsWith('canonical-authority');
+const replacement = mode === 'manual-issuer' ? await mcpProvider() : null;
+let issuerChanged = false;
 const provider = await mcpProvider(mode.startsWith('cimd') ? {
     clientMetadata: true,
     refusal: mode === 'cimd-refused' ? 'invalid_client' : undefined,
+} : mode === 'manual-issuer' ? {
+    authorizationServer: () => issuerChanged ? replacement.origin : undefined,
 } : mode === 'per-server' ? {} : {
     perToolAuthorization: !challengedDiscovery,
     dynamicRegistration: false,
@@ -1502,6 +1506,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (line === 'expire') {
         provider.expire();
         console.log('expired');
+    } else if (line === 'move-issuer') {
+        issuerChanged = true;
+        console.log('moved');
     } else if (line === 'stats') {
         const stats = { refreshes: provider.refreshes, exchanges: provider.exchanges };
         if (mode.startsWith('cimd')) stats.registrations = provider.registrations;
@@ -1509,6 +1516,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else break;
 }
 await provider.close();
+await replacement?.close();
 ";
 
 /// Follows a consent URL and returns the query of the callback it redirects to.
@@ -1654,6 +1662,37 @@ async fn oauth_explains_a_refused_cimd_client_without_registering_another_client
     let stats: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(stats["exchanges"], 0);
     assert_eq!(stats["registrations"], 0);
+}
+
+#[tokio::test]
+async fn oauth_does_not_send_manual_client_credentials_to_a_replacement_issuer() {
+    let (_provider, mut stdin, mut output) = oauth_provider("manual-issuer");
+    let origin = output.next_line().await.unwrap().unwrap();
+    let root = TempDir::new().unwrap();
+    let s = Service::new(config(&root)).await.unwrap();
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let connection = s.mcp_fixture(json!({
+        "name": "Manual client", "url": format!("{origin}/mcp"), "auth": "oauth",
+        "clientId": "configured-client", "clientSecret": "fixture-only", "allowPrivateNetwork": true,
+    }), None).await.unwrap();
+    let id = connection["id"].as_str().unwrap();
+    assert!(s.mcps.connect(&s, id, "owner-session").await.is_ok());
+    stdin.write_all(b"move-issuer\n").await.unwrap();
+    assert_eq!(output.next_line().await.unwrap().unwrap(), "moved");
+    let error = s.mcps.connect(&s, id, "owner-session").await.unwrap_err();
+    assert!(
+        error.to_string().contains("The OAuth issuer changed"),
+        "{error}"
+    );
+    assert_eq!(
+        s.mcps
+            .server_secrets(&s, id)
+            .await
+            .unwrap()
+            .client_issuer
+            .as_deref(),
+        Some(origin.as_str())
+    );
 }
 
 #[tokio::test]

@@ -11,7 +11,9 @@ export async function mcpProvider(options: {
   perToolAuthorization?: boolean
   dynamicRegistration?: boolean
   clientMetadata?: boolean
+  authorizationServer?: () => string | undefined
   refusal?: string
+  refuseWithoutCallback?: boolean
   resourceMetadata?:
     | 'advertised'
     | 'advertised-bare-origin'
@@ -75,7 +77,7 @@ export async function mcpProvider(options: {
   const resourceQuery = options.resourceMetadata === 'query' || options.resourceMetadata === 'unadvertised-query' || rootQuery ? '?tenant=fixture' : ''
   const metadata = () => {
     const resourceOrigin = options.resourceMetadata === 'different-authority' ? origin.replace('127.0.0.1', '127.1') : origin
-    return { resource: `${resourceOrigin}${resourcePath}${resourceQuery}`, authorization_servers: [origin], scopes_supported: ['tools:read'] }
+    return { resource: `${resourceOrigin}${resourcePath}${resourceQuery}`, authorization_servers: [options.authorizationServer?.() ?? origin], scopes_supported: ['tools:read'] }
   }
 
   app.get(metadataPath, (request, reply) => {
@@ -106,6 +108,8 @@ export async function mcpProvider(options: {
 
   app.get('/authorize', async (request, reply) => {
     await options.beforeAuthorize?.()
+    if (options.refuseWithoutCallback)
+      return reply.code(400).type('text/plain').send('Provider could not read the client metadata')
     const query = request.query as Record<string, string>
     selectedClient = query.client_id
     challenge = query.code_challenge

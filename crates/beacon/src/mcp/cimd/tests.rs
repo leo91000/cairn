@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    mcp::{self, Consent},
+    mcp::{self, Consent, TokenClient, TokenClientError},
     relay::test_common::RelayedInstallation,
 };
 use axum::{body::to_bytes, response::Response};
@@ -33,25 +33,49 @@ fn validates_exact_identity_and_public_client_metadata() {
         Some(FetchError::IdentityMismatch),
     );
     value["token_endpoint_auth_methods_supported"] = json!(["private_key_jwt"]);
-    assert_eq!(
-        Document::parse(CLIENT_ID, &bytes(&value)).err(),
-        Some(FetchError::Invalid)
-    );
+    assert!(matches!(
+        Document::parse(CLIENT_ID, &bytes(&value)),
+        Err(FetchError::InvalidMetadata { .. })
+    ));
     value["token_endpoint_auth_methods_supported"] = json!(["none", "private_key_jwt"]);
     assert!(Document::parse(CLIENT_ID, &bytes(&value)).is_ok());
     value["token_endpoint_auth_methods_supported"] = json!(["none", "client_secret_post"]);
-    assert_eq!(
-        Document::parse(CLIENT_ID, &bytes(&value)).err(),
-        Some(FetchError::Invalid)
-    );
+    assert!(matches!(
+        Document::parse(CLIENT_ID, &bytes(&value)),
+        Err(FetchError::InvalidMetadata { .. })
+    ));
     value["token_endpoint_auth_methods_supported"] = json!(["none"]);
     value["redirect_uris"] = json!(["http://ordinary.example/return"]);
-    assert_eq!(
-        Document::parse(CLIENT_ID, &bytes(&value)).err(),
-        Some(FetchError::Invalid)
-    );
+    assert!(matches!(
+        Document::parse(CLIENT_ID, &bytes(&value)),
+        Err(FetchError::InvalidMetadata { .. })
+    ));
     value["redirect_uris"] = json!(["http://127.0.0.1/return"]);
     assert!(Document::parse(CLIENT_ID, &bytes(&value)).is_ok());
+}
+
+#[test]
+fn refresh_revokes_lost_bindings_even_when_the_document_is_invalid() {
+    let verify = |value: Value| {
+        let client = TokenClient {
+            redirect_uri: CALLBACK.into(),
+            document: Document::parse(CLIENT_ID, &serde_json::to_vec(&value).unwrap())
+                .map(Arc::new),
+        };
+        client.verify("refresh_token").map(|_| ())
+    };
+    let mut missing_id = document(CLIENT_ID, CALLBACK);
+    missing_id.as_object_mut().unwrap().remove("client_id");
+    let mut empty_redirects = document(CLIENT_ID, CALLBACK);
+    empty_redirects["redirect_uris"] = json!([]);
+    let mut malformed = document(CLIENT_ID, CALLBACK);
+    malformed["client_name"] = json!(123);
+    assert!(matches!(verify(missing_id), Err(TokenClientError::Revoke)));
+    assert!(matches!(
+        verify(empty_redirects),
+        Err(TokenClientError::Revoke)
+    ));
+    assert!(matches!(verify(malformed), Err(TokenClientError::Invalid)));
 }
 
 #[test]
@@ -121,7 +145,7 @@ async fn response_body(response: Response) -> Value {
 async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirect() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let origin = relay.app.url.clone();
-    let mut service = Service {
+    let service = Service {
         pool: relay.app.pool.clone(),
         sender: relay.app.mail.clone(),
         origin: origin.clone(),
@@ -147,14 +171,38 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         .headers()
         .clone();
 
-    service.origin = "https://beacon.example".into();
-    let published =
-        published_document(State(service.clone()), Path(format!("{installation}.json")))
-            .await
-            .map_err(|error| error.into_response().status())
-            .unwrap()
-            .into_response();
-    let published = response_body(published).await;
+    let router = crate::router(
+        service.pool.clone(),
+        service.sender.clone(),
+        "https://beacon.example".into(),
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let published = relay
+        .app
+        .client
+        .get(format!(
+            "http://{address}/oauth/mcp-clients/{installation}.json"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(published.status(), StatusCode::OK);
+    assert_eq!(
+        published.headers()[header::CACHE_CONTROL],
+        "public, max-age=60"
+    );
+    let published: Value = published.json().await.unwrap();
     assert_eq!(
         published["client_id"],
         format!("https://beacon.example/oauth/mcp-clients/{installation}.json")
@@ -166,7 +214,22 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         )])
     );
     assert_eq!(published["token_endpoint_auth_method"], "none");
-    service.origin = origin.clone();
+    let mut invalid_url = Url::parse(&format!("http://{address}/oauth/authorize")).unwrap();
+    invalid_url.query_pairs_mut().extend_pairs([
+        ("client_id", "https://127.0.0.1/client.json"),
+        ("redirect_uri", CALLBACK),
+        ("response_type", "code"),
+        ("code_challenge_method", "S256"),
+        ("code_challenge", &"a".repeat(43)),
+    ]);
+    let invalid = relay.app.client.get(invalid_url).send().await.unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert!(!invalid.headers().contains_key(header::LOCATION));
+    assert_eq!(
+        invalid.json::<Value>().await.unwrap()["error"],
+        "invalid_client"
+    );
+    server.abort();
 
     cache_document(&service, CALLBACK).await;
     let verifier = "a".repeat(43);
