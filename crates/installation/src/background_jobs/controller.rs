@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{Mutex, Notify};
 
+pub(crate) const TURN_RECEIPT_TERMINAL: &str = "environment_turn_receipt_terminal";
+
+pub(crate) fn turn_receipt_unavailable(message: impl Into<String>) -> Error {
+    Error::coded(503, TURN_RECEIPT_TERMINAL, message)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TurnReceipt {
@@ -344,6 +350,9 @@ impl Control {
                     return Ok(receipt.clone());
                 }
                 if let Some(error) = &state.failure {
+                    if error.is_unavailable() && error.code.is_none() {
+                        return Err(turn_receipt_unavailable(error.message.clone()));
+                    }
                     return Err(error.clone());
                 }
             }
@@ -604,6 +613,10 @@ mod tests {
         }
         control.fail("lost".into()).await;
         assert!(control.start_offset("missing").await.is_err());
+        let receipt_error = control.wait("missing").await.unwrap_err();
+        assert_eq!(receipt_error.status, 503);
+        assert_eq!(receipt_error.code.as_deref(), Some(TURN_RECEIPT_TERMINAL));
+        assert!(control.wait("turn").await.is_ok());
         assert!(
             control
                 .attach_guest("replacement.sock".into(), "generation".into())
