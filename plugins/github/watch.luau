@@ -776,6 +776,11 @@ return {
             if os.clock() - began > START_BUDGET or not spare(20) then
                 break
             end
+            -- Near the token's limit, nothing polls before its reset.
+            if slowUntil > now then
+                schedule.due[key] = math.min(slowUntil, now + MAX_INTERVAL)
+                continue
+            end
             local ok, delay = pcall(work, key)
             delay = if ok then delay else INTERVAL
             schedule.due[key] = now + math.max(delay, math.min(slowUntil - now, MAX_INTERVAL), 1)

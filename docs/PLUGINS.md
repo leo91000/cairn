@@ -1309,6 +1309,7 @@ parentType = "server"
 
 [[hooks]]
 name = "message"
+title = "A message is posted"
 description = "A message received"
 payloadSchema = { type = "object", required = [
   "channelId",
@@ -1319,8 +1320,10 @@ resourceFields = [ { path = "/channelId", resourceType = "channel" } ]
 
 `resources` declares at most 32 unique types, each with a description and optional
 `parentType` naming another declared type. Hierarchies must be acyclic. `hooks`
-declares at most 32 unique hooks, each with a name, description, object
-`payloadSchema` (JSON Schema, at most 16 KiB), and optional `resourceFields`.
+declares at most 32 unique hooks, each with a name (a lowercase kebab-case slug),
+description, object `payloadSchema` (JSON Schema, at most 16 KiB), optional
+`resourceFields`, and an optional `title`: one line, not blank, at most 100
+characters, which rule pickers show instead of the name.
 Declaring hooks requires the `hooks` capability, and requesting it requires hooks.
 Tool `inputSchema` and hook `payloadSchema` are compiled during registry admission.
 Approval covers all these declarations and annotations; changing any of them
