@@ -24,6 +24,9 @@ AGENT_ID = 1000
 # base64 expansion and the working directory.
 MAX_ACTIVATION_BYTES = 9 * 1024 * 1024
 ACTIVITY_WORKERS = 4
+# Cover the wrapper's 200 readiness polls with room for command startup.
+DAEMON_STARTUP_SECONDS = 25
+STARTUP_PROBE_SECONDS = 0.25
 CREDENTIALS = struct.Struct("3i")
 CALLER = struct.Struct("!H")
 SERVICE = "/oldroot/mnt/docker-service.py"
@@ -126,12 +129,12 @@ class DockerConnection(http.client.HTTPConnection):
         self.sock.connect(DOCKER_SOCKET)
 
 
-def activity():
+def activity(timeout=1.9, *, starting=False):
     # Use Docker's socket directly so observing an idle guest cannot start it.
     if not os.path.exists(DOCKER_SOCKET):
-        return b"0"
+        return b"?" if starting else b"0"
     # Leave headroom within the environment supervisor's two-second budget.
-    connection = DockerConnection("localhost", timeout=1.9)
+    connection = DockerConnection("localhost", timeout=timeout)
     try:
         connection.request("GET", "/containers/json")
         response = connection.getresponse()
@@ -146,6 +149,38 @@ def activity():
     finally:
         connection.close()
     return b"?"
+
+
+class Daemon:
+    def __init__(self, process):
+        self.process = process
+        self.startup_deadline = time.monotonic() + DAEMON_STARTUP_SECONDS
+        self.ready = threading.Event()
+
+    def starting(self):
+        return (
+            not self.ready.is_set()
+            and time.monotonic() < self.startup_deadline
+            and self.process.poll() is None
+        )
+
+    def observe(self):
+        if not self.starting():
+            return activity()
+
+        result = activity(STARTUP_PROBE_SECONDS, starting=True)
+        if result != b"?":
+            self.ready.set()
+            return result
+
+        # Docker binds its socket before it begins serving requests. Preserve
+        # the held environment while the managed daemon is still starting.
+        if self.starting():
+            return b"1"
+
+        # Another observer may have confirmed readiness, or startup may have
+        # ended while this probe was in flight. Stay within the probe budget.
+        return activity(1.9 - STARTUP_PROBE_SECONDS)
 
 
 def daemon_entry():
@@ -204,15 +239,15 @@ def activate(listener, daemon):
             uid, = CALLER.unpack(caller)
             if uid not in (0, AGENT_ID):
                 return daemon
-            if daemon is None or daemon.poll() is not None:
-                daemon = launch(packet, uid)
+            if daemon is None or daemon.process.poll() is not None:
+                daemon = Daemon(launch(packet, uid))
             client.sendall(b"1")
         except OSError:
             print("Could not launch guest Docker", file=sys.stderr)
     return daemon
 
 
-def observe_activity(listener, stopping):
+def observe_activity(listener, stopping, read_activity):
     while not stopping.is_set():
         try:
             client, _ = listener.accept()
@@ -222,7 +257,7 @@ def observe_activity(listener, stopping):
             return
         with client:
             try:
-                client.sendall(activity())
+                client.sendall(read_activity())
             except OSError:
                 pass
 
@@ -233,6 +268,10 @@ def serve():
 
     def stop(_signal, _frame):
         stopping.set()
+
+    def read_activity():
+        current = daemon
+        return activity() if current is None else current.observe()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -248,7 +287,7 @@ def serve():
             observation.settimeout(0.25)
             for _ in range(ACTIVITY_WORKERS):
                 threading.Thread(
-                    target=observe_activity, args=(observation, stopping), daemon=True
+                    target=observe_activity, args=(observation, stopping, read_activity), daemon=True
                 ).start()
             activation.bind(ACTIVATION)
             activation.listen()
@@ -262,12 +301,12 @@ def serve():
                     continue
     finally:
         stopping.set()
-        if daemon is not None and daemon.poll() is None:
-            daemon.terminate()
+        if daemon is not None and daemon.process.poll() is None:
+            daemon.process.terminate()
             try:
-                daemon.wait(timeout=2)
+                daemon.process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                daemon.kill()
+                daemon.process.kill()
 
 
 if __name__ == "__main__":

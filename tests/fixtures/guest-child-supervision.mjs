@@ -135,6 +135,12 @@ async function assertActivity(containers) {
 async function main() {
   const mode = process.argv[2]
   if (mode === 'legacy-allowlist' || mode === 'legacy-terminal') {
+    if (mode === 'legacy-terminal') {
+      // The disposable guest needs an explicit devpts mount to model a terminal.
+      sudo('/usr/bin/mkdir', '-p', '/dev/pts')
+      sudo('/usr/bin/mount', '-t', 'devpts', '-o', 'mode=0620,ptmxmode=0666', 'devpts', '/dev/pts')
+    }
+
     restrictDockerSudo(mode)
     try {
       if (mode === 'legacy-terminal')

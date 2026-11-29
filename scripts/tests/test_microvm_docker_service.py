@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SERVICE = Path(__file__).resolve().parents[2] / "deploy/microvm/docker-service.py"
@@ -60,13 +60,12 @@ class DockerActivityTests(unittest.TestCase):
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as first,
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as second,
-                patch.object(GUEST_DOCKER, "activity", activity),
             ):
                 listener.bind(path)
                 listener.listen()
                 listener.settimeout(0.25)
                 workers = [
-                    threading.Thread(target=GUEST_DOCKER.observe_activity, args=(listener, stopping))
+                    threading.Thread(target=GUEST_DOCKER.observe_activity, args=(listener, stopping, activity))
                     for _ in range(GUEST_DOCKER.ACTIVITY_WORKERS)
                 ]
                 for worker in workers:
@@ -81,6 +80,37 @@ class DockerActivityTests(unittest.TestCase):
                     stopping.set()
                     for worker in workers:
                         worker.join()
+
+    def test_starting_daemon_holds_environment_before_http_is_ready(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = str(Path(root) / "docker.sock")
+            daemon = GUEST_DOCKER.Daemon(Mock(poll=Mock(return_value=None)))
+            with patch.object(GUEST_DOCKER, "DOCKER_SOCKET", path):
+                self.assertEqual(daemon.observe(), b"1")
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(path)
+                    listener.listen()
+                    # Moby listens on this socket before it serves HTTP.
+                    self.assertEqual(daemon.observe(), b"1")
+
+    def test_startup_preserves_real_inventory_and_has_a_deadline(self):
+        process = Mock(poll=Mock(return_value=None))
+        with patch.object(GUEST_DOCKER.time, "monotonic", return_value=0) as clock:
+            with patch.object(GUEST_DOCKER, "activity", side_effect=[b"0", b"?", b"?", b"?"]) as probe:
+                daemon = GUEST_DOCKER.Daemon(process)
+                self.assertEqual(daemon.observe(), b"0")
+                self.assertEqual(daemon.observe(), b"?")
+                probe.assert_called_with()
+
+                daemon = GUEST_DOCKER.Daemon(process)
+                clock.return_value = GUEST_DOCKER.DAEMON_STARTUP_SECONDS
+                self.assertEqual(daemon.observe(), b"?")
+                probe.assert_called_with()
+
+                daemon = GUEST_DOCKER.Daemon(process)
+                process.poll.return_value = 1
+                self.assertEqual(daemon.observe(), b"?")
+                probe.assert_called_with()
 
     def test_activity_accepts_a_slow_successful_inventory(self):
         with tempfile.TemporaryDirectory() as root:
