@@ -188,6 +188,61 @@ async fn finished_conversations_stay_unread_for_each_account_until_opened() {
 }
 
 #[tokio::test]
+async fn a_waiting_conversation_only_notifies_after_it_finishes() {
+    let app = App::new().await;
+    let public = common::relay_fixture::grant(&app.service, &["read"]).await;
+    app.get(&app.owner, "/api/chats").await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let mut stored = app.service.conversation_boundary(chat_id).await.unwrap();
+    let time = now();
+    stored["wakeup"] = json!({
+        "id": id(),
+        "reason": "Wait for the background job",
+        "seconds": 420,
+        "createdAt": time,
+        "wakeAt": time + 420_000,
+        "condition": { "type": "job_finished", "jobId": id() },
+    });
+    let mut stored = app
+        .service
+        .store
+        .save_conversation_boundary(stored)
+        .await
+        .unwrap();
+
+    let listed = app.get(&app.owner, "/api/chats").await;
+    let waiting = find(&listed, "id", chat_id);
+    assert_eq!(waiting["status"], "succeeded");
+    assert!(waiting["wakeup"].is_object());
+    assert_eq!(waiting["unread"], false, "{waiting}");
+    assert!(waiting["preview"].is_null());
+
+    let listed = tool(&app.router, "/mcp", &public, "list_chats", json!({})).await;
+    let waiting = find(&result(&listed)["chats"], "id", chat_id);
+    assert_eq!(waiting["unread"], false, "{waiting}");
+    assert!(waiting["preview"].is_null());
+
+    stored["wakeup"] = Value::Null;
+    stored["runId"] = app
+        .finished_run(chat_id, "chat", RunStatus::Succeeded)
+        .await
+        .into();
+    app.service
+        .store
+        .save_conversation_boundary(stored)
+        .await
+        .unwrap();
+    let listed = app.get(&app.owner, "/api/chats").await;
+    let finished = find(&listed, "id", chat_id);
+    assert_eq!(finished["unread"], true, "{finished}");
+    assert_eq!(
+        finished["preview"],
+        "Release ready. I shipped the 0.53 notes."
+    );
+}
+
+#[tokio::test]
 async fn work_finished_before_an_account_first_reads_is_not_unread() {
     let app = App::new().await;
     let chat = app.finished_chat().await;
