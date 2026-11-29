@@ -1,3 +1,13 @@
+import { spawnSync } from 'node:child_process'
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import process from 'node:process'
 import { describe, expect, it } from 'vitest'
 import { browserUbuntuSources, prepareBrowserBuildDependencies } from '../ci/prepare-browser-build-dependencies.mjs'
 
@@ -17,6 +27,66 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 const mirrorSources = sources
   .replace('http://azure.archive.ubuntu.com/ubuntu/', 'mirror+file:/etc/apt/cairn-browser-archive.mirrors')
   .replace('http://security.ubuntu.com/ubuntu/', 'mirror+file:/etc/apt/cairn-browser-security.mirrors')
+const azureHost = 'azure.archive.ubuntu.com'
+const archiveHost = 'archive.ubuntu.com'
+const securityHost = 'security.ubuntu.com'
+const archiveSuites = ['noble', 'noble-updates', 'noble-backports']
+const securitySuites = ['noble-security']
+
+function indexURLs(host, suites) {
+  return suites.map(suite => `https://${host}/ubuntu/dists/${suite}/InRelease`)
+}
+
+function runMirrorSelection({ unavailable = [], updateStatus = 0 } = {}) {
+  const directory = mkdtempSync(path.join(tmpdir(), 'cairn-browser-mirrors-'))
+  try {
+    const log = path.join(directory, 'requests.log')
+    const lists = [path.join(directory, 'archive'), path.join(directory, 'security')]
+    writeFileSync(path.join(directory, 'curl'), String.raw`#!/bin/bash -eu
+[[ "$*" == *'--proto =https --silent --max-time 4 --output /dev/null'* ]]
+[[ "$*" != *'--head'* ]]
+for url in "$@"; do :; done
+printf '%s\n' "$url" >> "$MIRROR_TEST_LOG"
+[[ "$MIRROR_TEST_UNAVAILABLE" != *"|$url|"* ]] || exit 28
+printf '200'
+`, { mode: 0o755 })
+    writeFileSync(path.join(directory, 'apt-get'), String.raw`#!/bin/bash -eu
+if [[ "$*" == *'APT::Update::Error-Mode=any update -qq' ]]; then
+  printf 'update\n' >> "$MIRROR_TEST_LOG"
+  exit "$MIRROR_TEST_UPDATE_STATUS"
+fi
+printf 'install\n' >> "$MIRROR_TEST_LOG"
+`, { mode: 0o755 })
+    const value = fixture()
+    const options = {
+      ...value.options,
+      run: (command, args) => {
+        for (const [index, file] of lists.entries())
+          writeFileSync(file, value.writes[index][1])
+        return spawnSync(command, [...args.slice(0, -lists.length), ...lists], {
+          encoding: 'utf8',
+          env: {
+            PATH: `${directory}:${process.env.PATH}`,
+            MIRROR_TEST_LOG: log,
+            MIRROR_TEST_UNAVAILABLE: `|${unavailable.join('|')}|`,
+            MIRROR_TEST_UPDATE_STATUS: `${updateStatus}`,
+          },
+        })
+      },
+    }
+    if (updateStatus === 0)
+      prepareBrowserBuildDependencies(options)
+    else
+      expect(() => prepareBrowserBuildDependencies(options)).toThrow('CI_BROWSER_PACKAGES_FAILED')
+    return {
+      activity: readFileSync(log, 'utf8').trimEnd().split('\n'),
+      priorities: lists.map(file => readFileSync(file, 'utf8').split('\n')[0]),
+    }
+  }
+  finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
 
 function fixture({ status = 0, os = 'ID=ubuntu\nVERSION_ID="24.04"\n', input = sources } = {}) {
   const writes = []
@@ -95,6 +165,32 @@ describe('browser Ubuntu dependency bootstrap', () => {
       write: () => { throw error },
     })).toThrow(error)
     expect(value.calls).toEqual([])
+  })
+
+  it('prefers Azure after all four signed index downloads respond', () => {
+    const result = runMirrorSelection()
+    expect(result.activity).toEqual([...indexURLs(azureHost, [...archiveSuites, ...securitySuites]), 'update', 'install'])
+    expect(result.priorities).toEqual([`https://${azureHost}/ubuntu/\tpriority:1`, `https://${azureHost}/ubuntu/\tpriority:1`])
+  })
+
+  it('promotes the responsive canonical archive for the whole group after a single index stalls', () => {
+    const result = runMirrorSelection({ unavailable: indexURLs(azureHost, ['noble-backports']) })
+    expect(result.activity).toEqual([
+      ...indexURLs(azureHost, archiveSuites),
+      ...indexURLs(archiveHost, archiveSuites),
+      ...indexURLs(azureHost, securitySuites),
+      'update',
+      'install',
+    ])
+    expect(result.priorities).toEqual([`https://${archiveHost}/ubuntu/\tpriority:1`, `https://${azureHost}/ubuntu/\tpriority:1`])
+  })
+
+  it('keeps fallback choices available and refuses installation when strict APT update fails', () => {
+    const azure = indexURLs(azureHost, ['noble', 'noble-security'])
+    const archive = indexURLs(archiveHost, ['noble'])
+    const result = runMirrorSelection({ unavailable: [...azure, ...archive], updateStatus: 100 })
+    expect(result.activity).toEqual([azure[0], ...archive, azure[1], ...indexURLs(securityHost, securitySuites), 'update'])
+    expect(result.priorities).toEqual([`https://${azureHost}/ubuntu/\tpriority:1`, `https://${securityHost}/ubuntu/\tpriority:1`])
   })
 
   it.each([1, 100, 124, 137, null])('does not turn apt or supervisor status %s into success', (status) => {
