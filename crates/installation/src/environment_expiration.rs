@@ -154,6 +154,17 @@ pub(crate) fn forget_purge_release(db: &Db<'_>, run: &str, node: &str) -> Result
     db.remove(PURGE_RELEASES, &purge_release_key(run, node))
 }
 
+/// Keep unacknowledged disks fenced, but permit a fallback during cleanup backoff.
+pub(crate) fn defer_purge_releases(db: &Db<'_>, run: &str) -> Result<()> {
+    db.0.execute(
+        "UPDATE records SET data=json_set(data, '$.fallbackAfter', 0)
+         WHERE kind=?1 AND json_extract(data, '$.runId')=?2
+           AND json_extract(data, '$.fallbackAfter')>0",
+        [PURGE_RELEASES, run],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn pending_purge_nodes(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
     let rows =
         db.0.prepare_cached(

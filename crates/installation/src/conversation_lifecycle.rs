@@ -624,6 +624,7 @@ impl Service {
                 crate::conversation_deletion::purge(self, serde_json::to_value(chat)?).await
             {
                 self.record_cleanup_failure(id, error).await?;
+                self.worker.notify();
             }
             // One deletion per pass bounds cleanup load, including backlog.
             break;
@@ -641,6 +642,9 @@ impl Service {
                     current.lifecycle_error = Some(error.message);
                     current.retry_after = Some(now() + PURGE_RETRY_MS);
                     db.save_conversation(&current)?;
+                    if let Some(run) = &current.run_id {
+                        crate::environment_expiration::defer_purge_releases(db, run)?;
+                    }
                 }
                 Ok(())
             })
@@ -765,8 +769,10 @@ mod tests {
         use crate::node_fixture::DbNodeFixture;
 
         let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store.transaction(|db| {
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let (chat, run, nodes) = service.store.transaction(|db| {
             let run = crate::config::id();
             let chat = crate::config::id();
             db.add_run_fixture(
@@ -792,8 +798,30 @@ mod tests {
                 assert_eq!(volume["materialized"], true);
             }
             assert_eq!(scheduled_retirement(db, "unrelated", &stamp, now())?, ScheduledRetirement::Clear);
-            Ok(())
+            Ok((chat, run, nodes))
         }).await.unwrap();
+        service
+            .record_cleanup_failure(chat, Error::unavailable("Synthetic node refusal"))
+            .await
+            .unwrap();
+        service
+            .store
+            .read(move |db| {
+                let stamp = serde_json::from_value(json!({"bootId": "fixture", "bootMs": 1}))?;
+                let pending = crate::environment_expiration::pending_purge_nodes(db, &run)?;
+                assert_eq!(pending.len(), nodes.len());
+                for node in &nodes {
+                    assert!(pending.contains(node));
+                    assert_eq!(
+                        scheduled_retirement(db, node, &stamp, now())?,
+                        ScheduledRetirement::Deferred
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
     }
 
     #[tokio::test]
