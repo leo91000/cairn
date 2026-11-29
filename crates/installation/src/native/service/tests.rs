@@ -3340,15 +3340,33 @@ async fn deleting_a_managed_workspace_does_not_follow_its_symlink_or_remove_unre
     tokio::fs::write(directory.join("unrelated"), b"preserved")
         .await
         .unwrap();
-    route(
-        controller,
-        request(
-            &format!("/disks/{run}/delete"),
-            &json!({ "permanentlyDeleted": true }),
-        ),
-    )
-    .await
-    .unwrap();
+    let stale = directory.join("stale-legacy");
+    let stage = controller.data.join("runs").join(&run);
+    for tree in [&stale, &stage] {
+        tokio::fs::create_dir_all(tree).await.unwrap();
+        tokio::fs::write(tree.join("scratch"), b"retained bytes")
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        let response = route(
+            controller.clone(),
+            request(
+                &format!("/disks/{run}/delete"),
+                &json!({ "permanentlyDeleted": true }),
+            ),
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt["deleted"], true);
+        assert!(receipt["poolStamp"].is_object());
+        assert!(!stale.exists());
+        assert!(!stage.exists());
+    }
     assert_eq!(
         tokio::fs::read(outside.path().join("keep")).await.unwrap(),
         b"owner files"

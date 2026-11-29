@@ -476,6 +476,7 @@ impl Execution<'_> {
                 && placement["requiresProjectArchives"] == true)
                 .then_some(true),
             full_native_seed: (placement["fullNativeSeed"] == true).then_some(true),
+            archive_only: (placement["archiveOnly"] == true).then_some(true),
             environment_protocol: supports_environment.then_some(1),
             turn_id: supports_environment.then_some(self.turn.as_str()),
         };

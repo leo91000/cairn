@@ -73,6 +73,8 @@ struct Placement<'a> {
     automatic_backend: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     full_native_seed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_only: Option<bool>,
 }
 
 /// A run's placement constraints, resolved against its agent and checkpoint.
@@ -345,6 +347,7 @@ struct Candidate {
     staging_required: bool,
     staging_charge: Option<super::disk_capacity::StagingCharge>,
     full_native_seed: bool,
+    archive_only: bool,
 }
 
 impl Candidate {
@@ -481,7 +484,8 @@ async fn reserve_with_preparation(
             Reservation::Ready(result) => {
                 return result
                     .map(|mut placement| {
-                        if matches!(proof, PreparationProof::Measured(bound) if bound.requires_archives)
+                        if placement["archiveOnly"] == true
+                            || matches!(proof, PreparationProof::Measured(bound) if bound.requires_archives)
                         {
                             placement["requiresProjectArchives"] = true.into();
                         }
@@ -775,6 +779,7 @@ impl Snapshot {
             staging_required: false,
             staging_charge: None,
             full_native_seed: false,
+            archive_only: false,
         }
     }
 
@@ -893,6 +898,12 @@ impl Snapshot {
                             staging = direct
                                 .and_then(|direct| fit(direct).map(|staging| (staging, direct)));
                             candidate.full_native_seed = staging.is_some();
+                        }
+                        if staging.is_none() {
+                            staging = preparation
+                                .archive_only()
+                                .and_then(|partial| fit(partial).map(|staging| (staging, partial)));
+                            candidate.archive_only = staging.is_some();
                         }
                         let Some((staging, preparation)) = staging else {
                             full.push(fleet.describe(request, node)?);
@@ -1796,6 +1807,7 @@ fn claim_reservation(
         fixed_destination: Some(true),
         automatic_backend: None,
         full_native_seed: None,
+        archive_only: None,
     };
     Ok(serde_json::to_value(placement)?)
 }
@@ -1905,6 +1917,7 @@ fn admit(
         fixed_destination: request.fixed_destination(id).then_some(true),
         automatic_backend: automatic.then_some(true),
         full_native_seed: best.full_native_seed.then_some(true),
+        archive_only: best.archive_only.then_some(true),
     };
     Ok(serde_json::to_value(placement)?)
 }
@@ -2561,6 +2574,7 @@ mod tests {
                 staging_required: false,
                 staging_charge: None,
                 full_native_seed: false,
+                archive_only: false,
             }, &[], &attempt_id)?;
             assert_eq!(bound["automaticBackend"], true);
             assert_eq!(db.run(&run_id)?.unwrap()["snapshot"]["agent"]["access"]["backend"], "native");
@@ -3106,6 +3120,23 @@ mod tests {
                 let full_transfer = snapshot.select(db, &local, true)?;
                 assert_eq!(full_transfer.node["id"], primary);
                 assert!(full_transfer.full_native_seed);
+                assert!(!full_transfer.archive_only);
+
+                // A large checkout cannot be sent to this staging filesystem.
+                // An archive-only start can use a cached checkout on the same node.
+                let archived_seed = std::fs::OpenOptions::new().write(true).open(project.join("seed"))?;
+                archived_seed.set_len(4 * 1024 * MIB)?;
+                let bound = super::super::workspace::prepared_seed_bound(source.path(), &project, archives)?;
+                let mut archive_only = Request::new(&git_run, &snapshot.access, &snapshot.checkpoint);
+                archive_only.preparation = PreparationProof::Measured(bound);
+                let selected = snapshot.select(db, &archive_only, true)?;
+                assert_eq!(selected.node["id"], primary);
+                assert!(selected.archive_only);
+                assert!(!selected.full_native_seed);
+                assert!(selected.staging_charge.is_some_and(|charge| charge.bytes <= 12 * MIB));
+                assert!(!bound.archive_only().unwrap().can_justify_expiration());
+                assert!(snapshot.pressure(db, &archive_only, true, Some(&selected), &HashSet::new())?.is_none());
+                archived_seed.set_len(b"prepared source".len() as u64)?;
 
                 git_run["resources"]["diskMiB"] = (11 * 1024).into();
                 let mut archive_overlap = Request::new(&git_run, &snapshot.access, &snapshot.checkpoint);

@@ -278,6 +278,8 @@ struct RunnerPlan<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     full_native_seed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    archive_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     environment_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     turn_id: Option<&'a str>,

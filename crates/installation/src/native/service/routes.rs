@@ -362,28 +362,30 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     "view.json",
                 ] {
                     let path = root.join(entry);
-                    if let Ok(meta) = tokio::fs::symlink_metadata(&path).await {
-                        if meta.is_dir() && !meta.file_type().is_symlink() {
-                            tokio::fs::remove_dir_all(path).await?;
-                        } else {
-                            tokio::fs::remove_file(path).await?;
-                        }
+                    match tokio::fs::symlink_metadata(&path).await {
+                        Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await?,
+                        Ok(_) => tokio::fs::remove_file(path).await?,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
                     }
                 }
             }
             if *action == "delete" {
                 controller.bootstrap.forget(run);
-                let stage = controller.data.join("runs").join(run);
-                if stage.exists()
-                    && !stage
-                        .join(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
-                        .exists()
+                let staging = controller.data.join("runs");
+                let stage = staging.join(run);
+                if tokio::fs::try_exists(&stage).await?
+                    && !tokio::fs::try_exists(
+                        stage.join(crate::conversation_deletion::retired::MANAGER_NAMESPACE),
+                    )
+                    .await?
                 {
                     tokio::fs::remove_dir_all(&stage).await?;
-                    tokio::fs::File::open(stage.parent().unwrap())
-                        .await?
-                        .sync_all()
-                        .await?;
+                }
+                // A previous delete may have removed the entry before its
+                // directory sync failed. A successful retry must sync it too.
+                if tokio::fs::try_exists(&staging).await? {
+                    tokio::fs::File::open(&staging).await?.sync_all().await?;
                 }
                 erase_native_attempts(
                     &controller,
@@ -403,6 +405,9 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             }
             if let Some(retirement) = &retirement {
                 retirement.commit(&root).await?;
+            } else if *action == "delete" {
+                // A permanent purge also returns a physical-capacity receipt.
+                tokio::fs::File::open(&root).await?.sync_all().await?;
             }
             json!({
                 "deleted": *action == "delete",

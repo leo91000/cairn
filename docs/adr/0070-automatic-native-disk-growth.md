@@ -152,6 +152,9 @@ another environment. Unrelated staging still reduces physical headroom.
 Early expiry requires a seed that can pass the transfer limit on a cache miss.
 Measured preparation reserves cache publication space when the frozen skills
 produce a cache key.
+When a full seed cannot fit, a measured archive-only transfer can try the
+preferred node. The controller checks the encoded bytes missing from its cache
+before downloading. This route cannot justify early expiry.
 
 Node inventory exposes fresh local usage, unused grants, host free space and
 reserves, and last-reported unpublished journal bytes through the existing UI

@@ -44,6 +44,14 @@ fn charge_seed_allocation(remaining: &mut u64, allocation: u64, reserved: bool) 
 const ARCHIVES_REQUIRED: &str =
     "Project archives are unavailable and the full native seed exceeds the transfer limit.";
 
+fn unavailable_required_archives(plan: &Value) -> Error {
+    if plan["archiveOnly"] == true {
+        crate::native::ingress::capacity_refusal()
+    } else {
+        Error::too_large(ARCHIVES_REQUIRED)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct WorkSeed {
     pub payload_bytes: u64,
@@ -63,7 +71,7 @@ impl WorkSeed {
 }
 
 #[derive(Clone, Copy)]
-struct FullSeed {
+struct SeedTransfer {
     staging_bytes: u64,
     staging_inodes: u64,
 }
@@ -77,7 +85,8 @@ pub(super) struct InitialPreparationBound {
     /// The partial seed can fit but the full transfer exceeds its protocol limit.
     pub requires_archives: bool,
     cache_miss_fits: bool,
-    full_seed: Option<FullSeed>,
+    full_seed: Option<SeedTransfer>,
+    archive_seed: Option<SeedTransfer>,
     home: WorkSeed,
     project: WorkSeed,
 }
@@ -93,6 +102,20 @@ impl InitialPreparationBound {
             staging_bytes: full.staging_bytes,
             staging_inodes: full.staging_inodes,
             full_seed: None,
+            archive_seed: None,
+            ..self
+        })
+    }
+
+    /// The controller verifies and charges missing archive objects before
+    /// downloading. This smaller seed is never evidence for early expiration.
+    pub(super) fn archive_only(self) -> Option<Self> {
+        self.archive_seed.map(|partial| Self {
+            staging_bytes: partial.staging_bytes,
+            staging_inodes: partial.staging_inodes,
+            requires_archives: true,
+            full_seed: None,
+            archive_seed: None,
             ..self
         })
     }
@@ -171,6 +194,7 @@ fn preparation_bound(
         }
         .fits_transfer(),
         full_seed: None,
+        archive_seed: None,
         home: WorkSeed {
             payload_bytes: payload,
             inodes: entries,
@@ -287,9 +311,22 @@ fn measured_preparation_bound(
             false,
             cache_write_possible,
         );
-        bound.full_seed = Some(FullSeed {
+        bound.full_seed = Some(SeedTransfer {
             staging_bytes: direct.staging_bytes,
             staging_inodes: direct.staging_inodes,
+        });
+    }
+    if archives > 0 && partial.fits_transfer() {
+        let partial = preparation_bound(
+            partial.payload_bytes,
+            partial.inodes,
+            0,
+            false,
+            cache_write_possible,
+        );
+        bound.archive_seed = Some(SeedTransfer {
+            staging_bytes: partial.staging_bytes,
+            staging_inodes: partial.staging_inodes.saturating_add(2 * archives),
         });
     }
     // Cached skills can be absent from the wire, but the receiver
@@ -391,7 +428,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
                         descriptor["projectArchives"] = serde_json::to_value(archives)?;
                     }
                     None if plan["requiresProjectArchives"] == true => {
-                        return Err(Error::too_large(ARCHIVES_REQUIRED));
+                        return Err(unavailable_required_archives(&plan));
                     }
                     None => {}
                 }
@@ -436,7 +473,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
                 && plan["requiresProjectArchives"] == true
                 && (!archives || input.body["workspace"] != false)
             {
-                return Err(Error::too_large(ARCHIVES_REQUIRED));
+                return Err(unavailable_required_archives(&plan));
             }
             timing.next("offer");
             let response = seed_source(&run, &plan, &root, &input.body, archives).await?;
@@ -1706,6 +1743,13 @@ mod seed_tests {
         assert!(!archives.can_justify_expiration());
         assert!(measured_preparation_bound(full, full, partial, partial, 0, false).is_err());
         assert!(measured_preparation_bound(full, full, full, full, 3, false).is_err());
+        assert_eq!(unavailable_required_archives(&Value::Null).status, 413);
+        let refused = unavailable_required_archives(&json!({"archiveOnly": true}));
+        assert_eq!(refused.status, 507);
+        assert_eq!(
+            refused.code.as_deref(),
+            Some(crate::native::ingress::CAPACITY_REFUSAL)
+        );
     }
 
     #[tokio::test]
