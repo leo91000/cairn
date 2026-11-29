@@ -1523,6 +1523,9 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 pendingCrashFailsClosed=True, generationRetry=True)
             progress('native-mode-transition-complete')
             if os.environ.get('CAIRN_NATIVE_DOCKER_QUALIFY') == '1':
+                # Both rootful consumers have 2 GiB allowances. Leave room in
+                # the fixture pool for retained files and their artifact exports.
+                api('/node-budget', dict(limits=dict(diskMiB=8192, cpu=2, memoryMiB=2048), slots=2))
                 target = dict(mode='administrator', generation=str(uuid.uuid4()))
                 assert api('/native-mode', target)['status'] == 'applied'
                 current_mode.update(target)

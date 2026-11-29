@@ -1,3 +1,4 @@
+use super::super::capacity::Capacity;
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
@@ -132,8 +133,8 @@ impl Controller {
             disk::use_active_allowances(&self.state).await?;
         }
         let limit = self.disk_limit().await?;
-        let current = self.capacity.lock().await.clone();
-        let mut proposed = current.clone();
+        let current = Arc::new(self.capacity.lock().await.clone());
+        let mut proposed = (*current).clone();
         proposed.apply(reply, limit);
         let increase = proposed
             .promised_bytes()
@@ -160,36 +161,27 @@ impl Controller {
     /// their reservation or their materialized bytes.
     async fn allowance_headroom(
         &self,
-        capacity: super::super::capacity::Capacity,
+        capacity: Arc<Capacity>,
         limit: u64,
         start: Option<StartupCommitment>,
     ) -> Result<AllowanceHeadroom> {
         let (data, state) = (self.data.clone(), self.state.clone());
         tokio::task::spawn_blocking(move || {
-            let pool = workspace::data_root(&state);
-            let filesystem = if pool.try_exists()? { &pool } else { &state };
-            let (preparations, staging, _) = disk::preparation_claims(&state, filesystem)?;
-            let pending_pool = preparations
-                .into_iter()
-                .fold(staging, |pending, (id, bytes)| {
-                    let covered = capacity
-                        .attempts
-                        .get(&id)
-                        .map_or(0, |attempt| attempt.bytes);
-                    pending.saturating_add(bytes.saturating_sub(covered))
-                });
+            let filesystem = disk::work_filesystem(&state)?;
             let usage = if let Some(start) = &start {
                 start.usage
             } else {
-                disk::committed_usage(&data, &state)?
+                disk::committed_usage(&data, &state, Some(&capacity))?
             };
-            let raw_headroom = disk::physical_headroom(
+            let pending_pool = usage.uncovered_pool_preparations;
+            let raw_headroom = disk::physical_headroom_after_preparations(
                 &state,
-                filesystem,
+                &filesystem,
                 &storage::policy::Policy::default(),
-                None,
+                pending_pool,
             )?
             .saturating_sub(disk::METADATA_RESERVE);
+            let charged = usage.used_with_uncovered_preparations();
             let basis = usage.dedicated_pool.and_then(|pool_used| {
                 let owners = capacity
                     .attempts
@@ -198,14 +190,14 @@ impl Controller {
                 super::super::quota::exclusive_usage_with_storage(&state, owners, pool_used)
                     .ok()
                     .flatten()
-                    .map(|basis| (basis, usage.total.saturating_sub(pool_used)))
+                    .map(|basis| (basis, charged.saturating_sub(pool_used)))
             });
             let promised = capacity.promised_bytes();
             let partitioned = basis.is_some();
             let (logical, physical) = if let Some((basis, outside)) = basis {
                 let work = basis.unowned_pool_bytes.saturating_add(promised);
                 (
-                    disk::available(limit, work.saturating_add(outside)),
+                    limit.saturating_sub(work.saturating_add(outside)),
                     raw_headroom.min(
                         basis
                             .usable_pool_bytes
@@ -214,7 +206,7 @@ impl Controller {
                 )
             } else {
                 (
-                    disk::available(limit, usage.total.saturating_add(promised)),
+                    limit.saturating_sub(charged.saturating_add(promised)),
                     raw_headroom.saturating_sub(promised),
                 )
             };
@@ -223,7 +215,8 @@ impl Controller {
                 physical,
                 used: usage.total,
                 reuse: 0,
-                work_device: std::fs::metadata(filesystem)?.dev(),
+                work_device: std::fs::metadata(&filesystem)?.dev(),
+                pending_pool,
             };
             if let Some(start) = start
                 && headroom.fits(start.incoming)
@@ -237,16 +230,13 @@ impl Controller {
         .map_err(Error::internal)?
     }
 
-    pub(super) async fn check_start_allowance(
+    async fn check_start_allowance(
         &self,
         plan: &Value,
         incoming: u64,
         usage: disk::Usage,
+        capacity: Arc<Capacity>,
     ) -> Result<()> {
-        if !disk::active_allowances_only(&self.state) {
-            return Ok(());
-        }
-        let capacity = self.capacity.lock().await.clone();
         let limit = self.disk_limit().await?;
         let run = text(plan, "runId");
         let granted = self.disk_budget(plan);
@@ -287,51 +277,44 @@ impl Controller {
                 used_bytes: Some(used),
             });
         }
-        let capacity = self.capacity.lock().await.clone();
-        let headroom = self.allowance_headroom(capacity, limit, None).await?;
-        let physical = disk::physical_headroom(
-            &self.state,
-            &self.data,
-            &storage::policy::Policy::default(),
-            None,
-        )?
-        .saturating_sub(disk::METADATA_RESERVE);
-        let mut available = headroom.logical.min(physical);
-        if std::fs::metadata(&self.data)?.dev() == headroom.work_device {
-            available = available.min(headroom.physical);
-        }
+        let (logical, physical, used) = self
+            .independent_copy_headroom(&self.data, &storage::policy::Policy::default(), limit)
+            .await?;
         Ok(disk::StagingSample {
-            available_bytes: available,
-            used_bytes: Some(headroom.used),
+            available_bytes: logical.min(physical),
+            used_bytes: Some(used),
         })
     }
 
-    /// An independent copy cannot borrow the capacity already promised to
-    /// active workloads. Without a joint observation, charge their whole grants.
-    pub(super) async fn independent_copy_limits(
+    /// The caller owns the storage gate and can promise the returned bytes
+    /// before another independent writer or workload is admitted.
+    async fn independent_copy_headroom(
         &self,
         filesystem: &Path,
-        budget: u64,
-        physical: u64,
-    ) -> Result<(u64, u64)> {
-        if !disk::active_allowances_only(&self.state) {
-            return Ok((budget, physical));
-        }
-        let pool = workspace::data_root(&self.state);
-        let pool = if pool.try_exists()? {
-            &pool
+        policy: &storage::policy::Policy,
+        limit: u64,
+    ) -> Result<(u64, u64, u64)> {
+        let capacity = Arc::new(self.capacity.lock().await.clone());
+        let headroom = self.allowance_headroom(capacity, limit, None).await?;
+        let same_pool = std::fs::metadata(filesystem)?.dev() == headroom.work_device;
+        let physical = if same_pool {
+            disk::physical_headroom_after_preparations(
+                &self.state,
+                filesystem,
+                policy,
+                headroom.pending_pool,
+            )?
+            .saturating_sub(disk::METADATA_RESERVE)
+            .min(headroom.physical)
         } else {
-            &self.state
+            disk::physical_headroom(&self.state, filesystem, policy, None)?
+                .saturating_sub(disk::METADATA_RESERVE)
         };
-        let capacity = self.capacity.lock().await;
-        let reserved = capacity.promised_bytes();
-        let shares_pool = std::fs::metadata(filesystem)?.dev() == std::fs::metadata(pool)?.dev();
-        let physical = if shares_pool {
-            physical.saturating_sub(reserved)
-        } else {
-            physical
-        };
-        Ok((budget.saturating_sub(reserved), physical))
+        Ok((
+            headroom.logical.saturating_sub(disk::METADATA_RESERVE),
+            physical,
+            headroom.used,
+        ))
     }
 
     #[cfg(test)]
@@ -346,7 +329,11 @@ impl Controller {
 
     /// Ceilings are not preallocated reservations. Charge actual retained
     /// payloads, then bound every additional copy by the remaining shared pool.
-    pub(super) async fn check_preparation_space(&self, plan: &Value) -> Result<PreparationSpace> {
+    pub(super) async fn check_preparation_space(
+        &self,
+        plan: &Value,
+        for_new_start: bool,
+    ) -> Result<PreparationSpace> {
         let run = text(plan, "runId");
         let root = workspace::directory(&self.state, run)?;
         let has_journal = block::exists(&self.state, run).await?;
@@ -421,30 +408,46 @@ impl Controller {
         // the pool.
         let limit = self.disk_limit().await?;
         let observed = std::time::Instant::now();
-        let mut usage = disk::committed_usage_async(&self.data, &self.state).await?;
-        let growth = disk::available(limit, usage.total);
+        let active = if for_new_start && disk::active_allowances_only(&self.state) {
+            Some(Arc::new(self.capacity.lock().await.clone()))
+        } else {
+            None
+        };
+        let load_usage = || disk::committed_usage_async(&self.data, &self.state, active.clone());
+        let mut usage = load_usage().await?;
+        let growth = disk::available(limit, usage.used_with_uncovered_preparations());
         let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
-        let headroom = || async {
+        let headroom = |usage: disk::Usage| {
             let (state, policy) = (self.state.clone(), policy.clone());
-            let sample = tokio::task::spawn_blocking(move || {
-                if workspace::data_root(&state).try_exists()? {
+            let pending = active.as_ref().map(|_| usage.uncovered_pool_preparations);
+            async move {
+                let sample = tokio::task::spawn_blocking(move || {
+                    let pool = workspace::data_root(&state);
+                    if !pool.try_exists()? {
+                        return Ok(u64::MAX);
+                    }
+                    if let Some(pending) = pending {
+                        return disk::physical_headroom_after_preparations(
+                            &state, &pool, &policy, pending,
+                        );
+                    }
                     disk::data_pool_headroom(&state, &policy, None)
-                } else {
-                    Ok(u64::MAX)
-                }
-            });
-            tokio::time::timeout(Duration::from_secs(5), sample)
-                .await
-                .map_err(|_| Error::unavailable("Native data pool capacity observation is stale."))?
-                .map_err(Error::internal)?
+                });
+                tokio::time::timeout(Duration::from_secs(5), sample)
+                    .await
+                    .map_err(|_| {
+                        Error::unavailable("Native data pool capacity observation is stale.")
+                    })?
+                    .map_err(Error::internal)?
+            }
         };
         let physical_need = incoming.saturating_add(disk::METADATA_RESERVE);
-        let mut physical = headroom().await?;
+        let mut physical = headroom(usage).await?;
         if (incoming > growth || physical_need > physical)
             && super::super::spares::discard_unclaimed(&self.state, spare_key.as_deref()).await?
         {
-            usage = disk::committed_usage_async(&self.data, &self.state).await?;
-            physical = headroom().await?;
+            usage = load_usage().await?;
+            physical = headroom(usage).await?;
         }
         if physical_need > physical {
             // Cache allocation can be shared with retained reflink clones.
@@ -454,7 +457,7 @@ impl Controller {
                 let credited = bases
                     .trim(u64::MAX, physical_need - physical, base_key.as_deref())
                     .await?;
-                physical = headroom().await?;
+                physical = headroom(usage).await?;
                 if physical >= physical_need || credited == 0 {
                     break;
                 }
@@ -465,22 +468,28 @@ impl Controller {
                     crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM,
                 ));
             }
-            usage = disk::committed_usage_async(&self.data, &self.state).await?;
+            usage = load_usage().await?;
         }
-        let growth = disk::available(limit, usage.total);
+        let growth = disk::available(limit, usage.used_with_uncovered_preparations());
         if incoming > growth {
             let reclaimed =
                 crate::project_archives::reclaim_for_foreground(&self.data, incoming - growth, &[])
                     .await?;
             if reclaimed > 0 {
-                usage = disk::committed_usage_async(&self.data, &self.state).await?;
+                usage = load_usage().await?;
             }
         }
-        if incoming > disk::available(limit, usage.total) || usage.total > limit {
+        if incoming > disk::available(limit, usage.used_with_uncovered_preparations())
+            || usage.used_with_uncovered_preparations() > limit
+        {
             return Err(Error::new(
                 507,
                 crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET,
             ));
+        }
+        if let Some(active) = active {
+            self.check_start_allowance(plan, incoming, usage, active)
+                .await?;
         }
         Ok(PreparationSpace {
             incoming,
@@ -547,15 +556,20 @@ impl Controller {
         workload_attempt: Option<&str>,
     ) -> Result<(disk::Preparation, u64)> {
         let _pool = disk::observed_lock(&self.state, "native_storage_reserve_copy", "").await?;
-        let physical = disk::physical_headroom(&self.state, filesystem, policy, None)?;
-        let growth = self.disk_growth().await?;
-        let (growth, physical) = if workload_attempt.is_some() {
-            (growth, physical)
-        } else {
-            self.independent_copy_limits(filesystem, growth, physical)
-                .await?
-        };
-        let budget = maximum.min(growth).min(physical.saturating_sub(disk::MIB));
+        let (growth, physical) =
+            if workload_attempt.is_none() && disk::active_allowances_only(&self.state) {
+                let (growth, physical, _) = self
+                    .independent_copy_headroom(filesystem, policy, self.disk_limit().await?)
+                    .await?;
+                (growth, physical)
+            } else {
+                let physical = disk::physical_headroom(&self.state, filesystem, policy, None)?;
+                (
+                    self.disk_growth().await?,
+                    physical.saturating_sub(disk::MIB),
+                )
+            };
+        let budget = maximum.min(growth).min(physical);
         let reservation = if let Some(attempt) = workload_attempt {
             disk::Preparation::reserve_work_copy(&self.state, attempt, budget, filesystem).await?
         } else {
@@ -878,6 +892,7 @@ struct AllowanceHeadroom {
     used: u64,
     reuse: u64,
     work_device: u64,
+    pending_pool: u64,
 }
 
 impl AllowanceHeadroom {

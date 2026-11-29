@@ -67,14 +67,22 @@ pub(super) fn physical_headroom(
     fallback: &crate::storage::policy::Policy,
     own_reservation: Option<&Path>,
 ) -> Result<u64> {
+    let peers = physical_preparations(state, filesystem, own_reservation)?;
+    physical_headroom_after_preparations(state, filesystem, fallback, peers)
+}
+
+pub(super) fn physical_headroom_after_preparations(
+    state: &Path,
+    filesystem: &Path,
+    fallback: &crate::storage::policy::Policy,
+    peers: u64,
+) -> Result<u64> {
     let policy = match std::fs::read(state.join("storage-policy.json")) {
         Ok(bytes) => crate::storage::policy::from_persisted(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
         Err(error) => return Err(error.into()),
     };
     policy.validate().map_err(Error::bad)?;
-    // Other preparations may allocate before the next physical sample.
-    let peers = physical_preparations(state, filesystem, own_reservation)?;
     let (total, free) = crate::storage::policy::physical_space(filesystem)?;
     Ok(free
         .saturating_sub(physical_reserve(state, filesystem, &policy, total))
@@ -149,12 +157,16 @@ pub(crate) async fn bytes_if_present(path: &Path) -> Result<u64> {
 }
 
 pub(crate) async fn used(data: &Path, state: &Path) -> Result<u64> {
-    Ok(committed_usage_async(data, state).await?.total)
+    Ok(committed_usage_async(data, state, None).await?.total)
 }
 
-pub(super) async fn committed_usage_async(data: &Path, state: &Path) -> Result<Usage> {
+pub(super) async fn committed_usage_async(
+    data: &Path,
+    state: &Path,
+    active: Option<std::sync::Arc<super::capacity::Capacity>>,
+) -> Result<Usage> {
     let (data, state) = (data.to_owned(), state.to_owned());
-    tokio::task::spawn_blocking(move || committed_usage(&data, &state))
+    tokio::task::spawn_blocking(move || committed_usage(&data, &state, active.as_deref()))
         .await
         .map_err(Error::internal)?
 }
@@ -170,19 +182,27 @@ pub(crate) async fn actual_used(data: &Path, state: &Path) -> Result<u64> {
 pub(super) struct Usage {
     pub total: u64,
     pub dedicated_pool: Option<u64>,
+    covered_preparation_bytes: u64,
+    pub uncovered_pool_preparations: u64,
+}
+
+impl Usage {
+    pub(super) fn used_with_uncovered_preparations(self) -> u64 {
+        self.total.saturating_sub(self.covered_preparation_bytes)
+    }
 }
 
 impl From<u64> for Usage {
     fn from(total: u64) -> Self {
         Self {
             total,
-            dedicated_pool: None,
+            ..Self::default()
         }
     }
 }
 
 pub(super) fn actual_usage_parts(data: &Path, state: &Path) -> Result<Usage> {
-    measure_usage(data, state, false, None)
+    measure_usage(data, state, false, None, None)
 }
 
 pub(super) fn actual_usage_sync(data: &Path, state: &Path) -> Result<u64> {
@@ -192,15 +212,19 @@ pub(super) fn actual_usage_sync(data: &Path, state: &Path) -> Result<u64> {
 /// Admission includes reserved incoming bytes; supervision uses only bytes
 /// already materialized, so a copy cannot be charged twice and stop a peer.
 pub(crate) fn usage_sync(data: &Path, state: &Path) -> Result<u64> {
-    committed_usage(data, state).map(|usage| usage.total)
+    committed_usage(data, state, None).map(|usage| usage.total)
 }
 
-pub(super) fn committed_usage(data: &Path, state: &Path) -> Result<Usage> {
-    measure_usage(data, state, true, None)
+pub(super) fn committed_usage(
+    data: &Path,
+    state: &Path,
+    active: Option<&super::capacity::Capacity>,
+) -> Result<Usage> {
+    measure_usage(data, state, true, None, active)
 }
 
 pub(super) fn usage_except(data: &Path, state: &Path, preparation: &Path) -> Result<u64> {
-    measure_usage(data, state, true, Some(preparation)).map(|usage| usage.total)
+    measure_usage(data, state, true, Some(preparation), None).map(|usage| usage.total)
 }
 
 static USAGE_SCANS: AtomicU64 = AtomicU64::new(0);
@@ -239,6 +263,7 @@ fn measure_usage(
     state: &Path,
     include_reservations: bool,
     except: Option<&Path>,
+    active: Option<&super::capacity::Capacity>,
 ) -> Result<Usage> {
     fn size(
         path: &Path,
@@ -275,6 +300,10 @@ fn measure_usage(
     let mut seen = std::collections::HashSet::new();
     let mut used = 0u64;
     let mut dedicated_pool = None;
+    let mut commitments = AllowanceCommitments::default();
+    let pool_device = active
+        .map(|_| -> Result<_> { Ok(std::fs::metadata(work_filesystem(state)?)?.dev()) })
+        .transpose()?;
     if include_reservations {
         for (path, reservation) in preparations(state)? {
             let materialized = match &reservation.staging {
@@ -292,6 +321,9 @@ fn measure_usage(
             } else {
                 reservation.bytes.saturating_sub(materialized)
             };
+            if let Some(device) = pool_device {
+                commitments.record(&path, &reservation, outstanding, device);
+            }
             used = used
                 .saturating_add(materialized)
                 .saturating_add(outstanding);
@@ -354,10 +386,70 @@ fn measure_usage(
             used = used.saturating_add(size(&entry.path(), physical, &mut seen)?);
         }
     }
+    let (covered, pending_pool) = commitments.reconcile(active);
     Ok(Usage {
         total: used,
         dedicated_pool,
+        covered_preparation_bytes: covered,
+        uncovered_pool_preparations: pending_pool,
     })
+}
+
+pub(super) fn work_filesystem(state: &Path) -> Result<PathBuf> {
+    let pool = super::workspace::data_root(state);
+    if pool.try_exists()? {
+        Ok(pool)
+    } else {
+        Ok(state.to_owned())
+    }
+}
+
+/// Classify logical and physical receipt amounts in the same inventory used
+/// to charge them. A copy can complete and drop its receipt during the scan.
+#[derive(Default)]
+struct AllowanceCommitments {
+    pool: u64,
+    owned: std::collections::HashMap<String, (u64, u64)>,
+}
+
+impl AllowanceCommitments {
+    fn record(&mut self, path: &Path, record: &PreparationRecord, outstanding: u64, device: u64) {
+        let Some(claim) = record
+            .physical
+            .as_ref()
+            .filter(|claim| claim.device == device)
+        else {
+            return;
+        };
+        self.pool = self.pool.saturating_add(claim.remaining);
+        if record.staging.is_some() {
+            return;
+        }
+        let Some(attempt) = record
+            .workload_attempt
+            .as_deref()
+            .or_else(|| path.file_name().and_then(|name| name.to_str()))
+        else {
+            return;
+        };
+        let (logical, physical) = self.owned.entry(attempt.to_owned()).or_default();
+        *logical = logical.saturating_add(outstanding);
+        *physical = physical.saturating_add(claim.remaining);
+    }
+
+    fn reconcile(self, active: Option<&super::capacity::Capacity>) -> (u64, u64) {
+        let mut covered = 0u64;
+        let mut pending_pool = self.pool;
+        if let Some(active) = active {
+            for (attempt, (logical, physical)) in self.owned {
+                if let Some(grant) = active.attempts.get(&attempt) {
+                    covered = covered.saturating_add(logical.min(grant.bytes));
+                    pending_pool = pending_pool.saturating_sub(physical.min(grant.bytes));
+                }
+            }
+        }
+        (covered, pending_pool)
+    }
 }
 
 /// Incoming bytes remain charged while the copy's physical worker is alive.

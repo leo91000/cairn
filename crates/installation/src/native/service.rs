@@ -692,9 +692,7 @@ impl Controller {
         trace.phase(Phase::StorageAdmission);
         let disk = self.start_storage(id, &plan).await?;
         trace.phase(Phase::PoolAccounting);
-        let space = self.check_preparation_space(&plan).await?;
-        self.check_start_allowance(&plan, space.incoming, space.usage_sample.0)
-            .await?;
+        let space = self.check_preparation_space(&plan, true).await?;
         let pool = workspace::data_root(&self.state);
         let filesystem = if pool.try_exists()? {
             &pool
@@ -1165,7 +1163,7 @@ impl Controller {
             let result: Result<(bool, block::Mounted)> = async {
                 trace.phase(Phase::PoolAccounting);
                 if workspace_owner.is_none() {
-                    self.check_preparation_space(plan).await?;
+                    self.check_preparation_space(plan, false).await?;
                 }
                 trace.phase(Phase::FilesystemInitialize);
                 let from_base = self

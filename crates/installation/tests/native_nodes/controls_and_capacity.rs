@@ -1313,6 +1313,21 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
     waiting["isolated"] = true.into();
     common::add_run(&f.service.store, &waiting).await;
 
+    let invalid = auth::token();
+    let body = Body::from_stream(futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+            panic!("An unauthenticated heartbeat must not read its body");
+        },
+    ));
+    let request = common::request("POST", "/internal/nodes/heartbeat")
+        .header("authorization", format!("Bearer {invalid}"))
+        .body(body)
+        .unwrap();
+    assert_eq!(
+        common::send(&f.router, request).await.status(),
+        StatusCode::UNAUTHORIZED,
+    );
+
     let boot = id();
     let victim = id();
     let reclaim = format!("native-capacity-reclaims:{}", text(&node, "id"));

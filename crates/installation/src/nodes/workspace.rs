@@ -61,7 +61,7 @@ struct FullSeed {
 pub(super) struct InitialPreparationBound {
     pub staging_bytes: u64,
     pub staging_inodes: u64,
-    /// Bytes that must be transferred even when optional cache paths hit.
+    /// Payload that must materialize in staging, including cached skills.
     pub required_staging_bytes: u64,
     /// The partial seed can fit but the full transfer exceeds its protocol limit.
     pub requires_archives: bool,
@@ -171,8 +171,8 @@ pub(super) fn prepared_seed_bound(
     let mut home = WorkSeed::default();
     let mut project = WorkSeed::default();
     let mut partial = WorkSeed::default();
-    let mut full_required = WorkSeed::default();
-    let mut partial_required = WorkSeed::default();
+    let mut full_without_cached_skills = WorkSeed::default();
+    let mut partial_without_cached_skills = WorkSeed::default();
     let scan_limit = super::files::MAX_ENTRIES
         .saturating_add(
             archives.saturating_mul(crate::project_archives::MAX_ARCHIVE_ENTRIES as u64),
@@ -188,9 +188,9 @@ pub(super) fn prepared_seed_bound(
                 partial.add_entry(length);
             }
             if !path.starts_with("home/.agents/skills") {
-                full_required.add_entry(length);
+                full_without_cached_skills.add_entry(length);
                 if !part_of_project {
-                    partial_required.add_entry(length);
+                    partial_without_cached_skills.add_entry(length);
                 }
             }
             if let Ok(relative) = path.strip_prefix("home") {
@@ -207,8 +207,13 @@ pub(super) fn prepared_seed_bound(
         payload_bytes: payload,
         inodes: entries,
     };
-    let mut bound =
-        measured_preparation_bound(full, full_required, partial, partial_required, archives)?;
+    let mut bound = measured_preparation_bound(
+        full,
+        full_without_cached_skills,
+        partial,
+        partial_without_cached_skills,
+        archives,
+    )?;
     // Project contents and empty home mount targets consume work quota.
     // Generated mount directories can be absent from the transferred tree.
     home.inodes += 8;
@@ -219,14 +224,18 @@ pub(super) fn prepared_seed_bound(
 
 fn measured_preparation_bound(
     full: WorkSeed,
-    full_required: WorkSeed,
+    full_without_cached_skills: WorkSeed,
     partial: WorkSeed,
-    partial_required: WorkSeed,
+    partial_without_cached_skills: WorkSeed,
     archives: u64,
 ) -> Result<InitialPreparationBound> {
-    let requires_archives = !full_required.fits_transfer();
+    let full_cold_fits = full.fits_transfer();
+    // A cache-dependent full stream cannot be the automatic direct fallback.
+    // Prefer a complete cold-cache path through archives when available.
+    let requires_archives = !full_without_cached_skills.fits_transfer()
+        || archives > 0 && !full_cold_fits && partial.fits_transfer();
     let mut bound = if requires_archives {
-        if archives == 0 || !partial_required.fits_transfer() {
+        if archives == 0 || !partial_without_cached_skills.fits_transfer() {
             return Err(Error::too_large(
                 "The native seed exceeds the transfer limit.",
             ));
@@ -235,19 +244,16 @@ fn measured_preparation_bound(
     } else {
         preparation_bound(full.payload_bytes, full.inodes, archives, false)
     };
-    if archives > 0 && !requires_archives {
+    if archives > 0 && full_cold_fits {
         let direct = preparation_bound(full.payload_bytes, full.inodes, 0, false);
         bound.full_seed = Some(FullSeed {
             staging_bytes: direct.staging_bytes,
             staging_inodes: direct.staging_inodes,
         });
     }
-    bound.required_staging_bytes = if archives == 0 {
-        full_required
-    } else {
-        partial_required
-    }
-    .payload_bytes;
+    // Cached skills can be absent from the wire, but the receiver
+    // materializes them into both full and archive-backed seeds.
+    bound.required_staging_bytes = if archives == 0 { full } else { partial }.payload_bytes;
     Ok(bound)
 }
 
@@ -1639,14 +1645,14 @@ mod seed_tests {
         let bound = prepared_seed_bound(root.path(), &project, 0).unwrap();
         assert!(!bound.can_justify_expiration());
 
-        let plan = json!({ "id": crate::config::id(), "backend": "native" });
-        let selection =
-            |offer: Value| json!({ "kind": "initial", (skill_cache::NEGOTIATE): offer });
+        let plan =
+            json!({ "id": crate::config::id(), "backend": "native", "projectRoot": project });
+        let selection = |offer: Value, workspace| json!({ "kind": "initial", (skill_cache::NEGOTIATE): offer, "workspace": workspace });
         let cold = seed_source(
             &Value::Null,
             &plan,
             root.path(),
-            &selection(json!([])),
+            &selection(json!([]), true),
             false,
         )
         .await
@@ -1658,12 +1664,29 @@ mod seed_tests {
             &Value::Null,
             &plan,
             root.path(),
-            &selection(json!([key])),
+            &selection(json!([key]), true),
             false,
         )
         .await
         .unwrap();
         assert!(warm.headers().contains_key(skill_cache::HIT));
+
+        let archive_bound = prepared_seed_bound(root.path(), &project, 1).unwrap();
+        assert!(archive_bound.requires_archives);
+        assert!(archive_bound.direct().is_none());
+        assert_eq!(archive_bound.required_staging_bytes, 2 * mib);
+        for (offer, hit) in [(json!([]), false), (json!([key]), true)] {
+            let archived = seed_source(
+                &Value::Null,
+                &plan,
+                root.path(),
+                &selection(offer, false),
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(archived.headers().contains_key(skill_cache::HIT), hit);
+        }
     }
 
     #[test]
@@ -1718,6 +1741,14 @@ mod seed_tests {
             .unwrap();
         let bound = prepared_seed_bound(root.path(), &project, 0).unwrap();
         assert!(bound.staging_bytes > 32 * 1024 * 1024);
+        let payload_without_project =
+            32 * 1024 * 1024 + 64 + b"frozen skill".len() as u64 + b"transient".len() as u64;
+        assert_eq!(bound.required_staging_bytes, payload_without_project + 128);
+        let archive_bound = prepared_seed_bound(root.path(), &project, 1).unwrap();
+        assert_eq!(
+            archive_bound.required_staging_bytes,
+            payload_without_project
+        );
         assert_eq!(bound.workload(false).payload_bytes, 128);
         assert_eq!(bound.workload(true).payload_bytes, 0);
         // Five mount targets, plus the generated scaffold budget.

@@ -85,7 +85,19 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
         capacity.register(&active, &run, 384 * disk::MIB);
         capacity.observe(&active, 350 * disk::MIB, 0, 384 * disk::MIB);
     }
-    let plan = json!({ "runId": crate::config::id(), "resources": { "diskMiB": 384 } });
+    let new_run = crate::config::id();
+    let project = controller
+        .data
+        .join("runs")
+        .join(&new_run)
+        .join("workspace");
+    private_dir(&project).await.unwrap();
+    let plan = json!({
+        "runId": new_run,
+        "projectRoot": project,
+        "resources": { "diskMiB": 384 },
+        "imports": [{ "source": project, "target": project }],
+    });
     let (copy, bytes) = controller
         .reserve_copy(
             320 * disk::MIB,
@@ -98,11 +110,8 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     assert_eq!(bytes, 320 * disk::MIB);
     {
         let _storage = disk::lock(&controller.state).await.unwrap();
-        let usage = disk::committed_usage_async(&controller.data, &controller.state)
-            .await
-            .unwrap();
         let error = controller
-            .check_start_allowance(&plan, disk::MIB, usage)
+            .check_preparation_space(&plan, true)
             .await
             .unwrap_err();
         assert_eq!(error.status, 507);
@@ -121,13 +130,21 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     }
     drop(copy);
 
+    // The same-sized work copy is charged to the already active allowance.
+    let (owned, bytes) = controller
+        .reserve_copy(
+            320 * disk::MIB,
+            &controller.state,
+            &storage::policy::Policy::default(),
+            Some(&active),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, 320 * disk::MIB);
     {
         let _storage = disk::lock(&controller.state).await.unwrap();
-        let usage = disk::committed_usage_async(&controller.data, &controller.state)
-            .await
-            .unwrap();
         controller
-            .check_start_allowance(&plan, disk::MIB, usage)
+            .check_preparation_space(&plan, true)
             .await
             .unwrap();
     }
@@ -135,6 +152,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     let capacity = controller.capacity.lock().await;
     assert_eq!(capacity.attempts[&active].bytes, 768 * disk::MIB);
     assert!(!capacity.attempts[&active].requested);
+    drop(owned);
 }
 
 #[test]
@@ -417,7 +435,10 @@ async fn optional_base_limits_do_not_reject_valid_zip_preparation() {
             "imports": [{ "source": project_root, "target": project_root }],
             "nativeProjectArchives": archives
         });
-        controller.check_preparation_space(&plan).await.unwrap();
+        controller
+            .check_preparation_space(&plan, false)
+            .await
+            .unwrap();
         assert!(
             !controller
                 .bases()
@@ -452,7 +473,10 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
     };
 
     let before = disk::usage_scans_of(&controller.state);
-    controller.check_preparation_space(&plan(15)).await.unwrap();
+    controller
+        .check_preparation_space(&plan(15), false)
+        .await
+        .unwrap();
     assert_eq!(disk::usage_scans_of(&controller.state) - before, 1);
 
     // Reclamation changes the pool, so exactly one more sample follows it.
@@ -460,7 +484,7 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
     let huge = controller.disk_limit().await.unwrap() * 2;
     assert!(
         controller
-            .check_preparation_space(&plan(huge))
+            .check_preparation_space(&plan(huge), false)
             .await
             .is_err()
     );
@@ -481,19 +505,28 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
         "imports": [{ "source": project, "target": project }],
     });
     controller.budget.lock().await["limits"]["diskMiB"] = 10.into();
-    let error = controller.check_preparation_space(&plan).await.unwrap_err();
+    let error = controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap_err();
     assert_eq!(error.status, 507);
     assert_eq!(
         error.message,
         crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
     );
     plan["resources"]["diskMiB"] = 4.into();
-    let error = controller.check_preparation_space(&plan).await.unwrap_err();
+    let error = controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap_err();
     assert_eq!(error.status, 409);
 
     plan["resources"]["diskMiB"] = 16.into();
     controller.budget.lock().await["limits"]["diskMiB"] = 16.into();
-    controller.check_preparation_space(&plan).await.unwrap();
+    controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -530,7 +563,10 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
     assert!(controller.disk_growth().await.unwrap() > disk::MIB);
     // A negotiated pool does not count a configured percentage reserve.
     disk::use_active_allowances(state).await.unwrap();
-    controller.check_preparation_space(&plan).await.unwrap();
+    controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap();
     assert!(pool.join(&evictable).is_dir());
     let (_, free) = storage::policy::physical_space(&workspace::data_root(state)).unwrap();
     let seed = free + 64 * disk::MIB;
@@ -547,7 +583,10 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
     // The logical budget must cover both the source and the incoming copy.
     controller.budget.lock().await["limits"]["diskMiB"] = (limit + seed.div_ceil(disk::MIB)).into();
     assert!(controller.disk_growth().await.unwrap() > seed);
-    let error = controller.check_preparation_space(&plan).await.unwrap_err();
+    let error = controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap_err();
     assert_eq!(error.status, 507);
     assert!(!pool.join(evictable).exists());
     assert!(pool.join(pinned).is_dir());

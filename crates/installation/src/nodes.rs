@@ -40,7 +40,7 @@ use crate::{
 use axum::{
     Json,
     extract::{Request, State},
-    http::HeaderMap,
+    http::{HeaderMap, Method},
 };
 use cairn_contracts::{
     CreateNodeEnrollmentInput, ExecutionNode, NodeAgent, NodeBackend, NodeConfiguration,
@@ -1168,8 +1168,13 @@ fn release_placements(db: &Db<'_>, node: &str) -> Result<u64> {
 }
 
 pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<Value>> {
-    let input = Input::read(request).await?;
     let s = &app.service;
+    if request.method() == Method::POST && request.uri().path() == "/internal/nodes/heartbeat" {
+        let node = transport::authenticate(s, request.headers()).await?;
+        let input = Input::read_authenticated_node_heartbeat(request).await?;
+        return Ok(Json(heartbeat(s, &input, &node).await?));
+    }
+    let input = Input::read(request).await?;
     if input.method != "POST" {
         return Err(Error::method_not_allowed("Method not allowed."));
     }
@@ -1187,7 +1192,6 @@ pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<V
             s.node_transport.reply(&node, input.body).await?
         }
         "/internal/nodes/enroll" => enroll(s, input.body).await?,
-        "/internal/nodes/heartbeat" => heartbeat(s, &input).await?,
         "/internal/nodes/project-catalog" => {
             let node = transport::authenticate(s, &input.headers).await?;
             serde_json::to_value(crate::project_archives::catalog(s, &node).await?)?
@@ -1308,7 +1312,7 @@ struct HeartbeatReply {
     disconnect_timeout_ms: i64,
 }
 
-async fn heartbeat(s: &Service, input: &Input) -> Result<Value> {
+async fn heartbeat(s: &Service, input: &Input, node: &str) -> Result<Value> {
     let credential = bearer(&input.headers)
         .filter(|token| token.len() == 43)
         .ok_or_else(|| Error::unauthorized("Invalid node identity."))?;
@@ -1323,8 +1327,7 @@ async fn heartbeat(s: &Service, input: &Input) -> Result<Value> {
     } else {
         None
     };
-    let node = transport::authenticate(s, &input.headers).await?;
-    let native = native_policy::node_native(&s.node_boundary(&node).await?);
+    let native = native_policy::node_native(&s.node_boundary(node).await?);
     let authority = if matching_version && native {
         Some(native_policy::proof_for_heartbeat(s).await?)
     } else {
