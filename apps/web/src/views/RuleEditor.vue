@@ -227,8 +227,10 @@ function chooseTrigger(key: string) {
   eventQuery.value = ''
   // Ask whose rights when nobody chose them yet, or the event changed them, and there is a real choice;
   // then, for the clock, when it rings.
-  scheduleNext.value = trigger.type === 'clock'
-  picker.value = (!kept || !agentChosen.value) && next.agentIds.length > 1 ? 'agent' : scheduleNext.value ? 'schedule' : null
+  const asking = (!kept || !agentChosen.value) && next.agentIds.length > 1
+  // Pending only while the agent sheet is open: the schedule follows it.
+  scheduleNext.value = asking && trigger.type === 'clock'
+  picker.value = asking ? 'agent' : trigger.type === 'clock' ? 'schedule' : null
 }
 
 function chooseAgent(agentId: string) {

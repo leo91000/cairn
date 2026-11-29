@@ -786,10 +786,11 @@ fun RuleEditorScreen(
                 eventQuery = ""
                 // Ask whose rights when nobody chose them yet, or the event changed them, and
                 // there is a real choice; then, for the clock, when it rings.
-                scheduleNext = wireJson.encodeToJsonElement(next.trigger).text("type") == "clock"
-                picker =
-                    if ((!kept || !agentChosen) && next.agentIds.size > 1) "agent"
-                    else if (scheduleNext) "schedule" else ""
+                val clock = nextTrigger.text("type") == "clock"
+                val asking = (!kept || !agentChosen) && next.agentIds.size > 1
+                // Pending only while the agent sheet is open: the schedule follows it.
+                scheduleNext = asking && clock
+                picker = if (asking) "agent" else if (clock) "schedule" else ""
             }
         if (picker == "agent")
             RuleAgentPicker(
