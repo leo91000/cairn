@@ -35,6 +35,19 @@ CREATE INDEX plugin_hook_receipts_expiry ON plugin_hook_receipts(expires_at);
 pub const MAX_PENDING: usize = 50;
 pub const MAX_RECEIPTS: usize = 10_000;
 pub const RETENTION_MS: i64 = 30 * 86_400_000;
+/// Receipts younger than this are never evicted to make room: replays of a resumed
+/// session or a retried poll arrive well within it.
+pub const REPLAY_WINDOW_MS: i64 = 86_400_000;
+
+/// What happened to an emitted hook event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admission {
+    Queued,
+    /// A duplicate ID, or no enabled rule listens to the hook: nothing to do.
+    Ignored,
+    /// The queue or the recent receipts are full: the producer should retry later.
+    Full,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +124,18 @@ impl Db<'_> {
         Ok(())
     }
 
+    /// Whether an enabled rule listens to this hook of the instance. A busy service emits
+    /// far more than rules use; nothing is recorded for a hook nobody listens to, so it
+    /// never fills the queue or the receipt ledger.
+    pub(crate) fn plugin_hook_listened(&self, instance: &str, name: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hook_rule_uses u JOIN hook_rules r ON r.id=u.rule_id \
+             WHERE u.kind='hook' AND u.instance_id=?1 AND u.name=?2 AND r.disabled_at IS NULL)",
+            params![instance, name],
+            |row| row.get(0),
+        )?)
+    }
+
     fn enqueue_hook(
         &self,
         context: &Context,
@@ -119,7 +144,7 @@ impl Db<'_> {
         name: &str,
         payload: &Value,
         at: i64,
-    ) -> Result<bool> {
+    ) -> Result<Admission> {
         let current = connections::authorize(self, &context.connection)?;
         self.prune_plugin_hooks(at)?;
         // Withdraw queued events from an older approved package, even when an
@@ -128,22 +153,43 @@ impl Db<'_> {
             "DELETE FROM plugin_hook_events WHERE instance_id=?1 AND package_digest<>?2",
             params![current.id, digest],
         )?;
+        // Checked again inside the transaction: a rule may stop listening meanwhile.
+        if !self.plugin_hook_listened(&current.id, name)? {
+            return Ok(Admission::Ignored);
+        }
         let seen: bool = self.0.query_row("SELECT EXISTS(SELECT 1 FROM plugin_hook_receipts WHERE instance_id=?1 AND external_id=?2)", params![current.id, external], |row| row.get(0))?;
         if seen {
-            return Ok(false);
+            return Ok(Admission::Ignored);
         }
         let pending: i64 = self.0.query_row(
             "SELECT count(*) FROM plugin_hook_events WHERE instance_id=?1",
             [&current.id],
             |row| row.get(0),
         )?;
+        if pending >= MAX_PENDING as i64 {
+            return Ok(Admission::Full);
+        }
         let receipts: i64 = self.0.query_row(
             "SELECT count(*) FROM plugin_hook_receipts WHERE instance_id=?1",
             [&current.id],
             |row| row.get(0),
         )?;
-        if pending >= MAX_PENDING as i64 || receipts >= MAX_RECEIPTS as i64 {
-            return Ok(false);
+        if receipts >= MAX_RECEIPTS as i64 {
+            // A busy service outgrows the ledger long before its receipts expire: the
+            // oldest one past the replay window makes room. Recent IDs stay deduplicated.
+            let evicted = self.0.execute(
+                "DELETE FROM plugin_hook_receipts WHERE instance_id=?1 AND external_id IN \
+                 (SELECT external_id FROM plugin_hook_receipts WHERE instance_id=?1 AND expires_at<=?2 \
+                 ORDER BY expires_at LIMIT ?3)",
+                params![
+                    current.id,
+                    at - REPLAY_WINDOW_MS + RETENTION_MS,
+                    receipts - MAX_RECEIPTS as i64 + 1
+                ],
+            )?;
+            if (evicted as i64) < receipts - MAX_RECEIPTS as i64 + 1 {
+                return Ok(Admission::Full);
+            }
         }
         self.0.execute(
             "INSERT INTO plugin_hook_events VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -162,7 +208,7 @@ impl Db<'_> {
             "INSERT INTO plugin_hook_receipts VALUES(?1,?2,?3)",
             params![current.id, external, at + RETENTION_MS],
         )?;
-        Ok(true)
+        Ok(Admission::Queued)
     }
 }
 
@@ -190,6 +236,17 @@ pub(crate) async fn emit(s: &Service, context: &Context, args: &Value) -> Result
     {
         return Err(Error::bad("Invalid hook ID or payload."));
     }
+    // Most of a busy service's events have no listener: they skip the publication lock
+    // and the write transaction entirely.
+    let listened = {
+        let (instance, name) = (context.connection.id.clone(), name.to_owned());
+        s.store
+            .read(move |db| db.plugin_hook_listened(&instance, &name))
+            .await?
+    };
+    if !listened {
+        return Ok(json!(false));
+    }
     let _publication = s.plugins.package_publication.lock().await;
     let package = registry::active(s, &context.connection.plugin_id).await?;
     if context.package_digest.as_deref() != Some(package.digest.as_str()) {
@@ -210,16 +267,23 @@ pub(crate) async fn emit(s: &Service, context: &Context, args: &Value) -> Result
     let external = external.to_owned();
     let name = name.to_owned();
     let payload = payload.clone();
-    let queued = s
+    let admission = s
         .store
         .transaction(move |db| {
             db.enqueue_hook(&context, &digest, &external, &name, &payload, now())
         })
         .await?;
-    if queued {
-        s.rules.wake.notify_one();
+    match admission {
+        Admission::Queued => {
+            s.rules.wake.notify_one();
+            Ok(json!(true))
+        }
+        Admission::Ignored => Ok(json!(false)),
+        // Refused rather than answered false, so a poller keeps its place and retries.
+        Admission::Full => Err(Error::too_many_requests(
+            "The hook queue is full. Emit this event again later with the same ID.",
+        )),
     }
-    Ok(json!(queued))
 }
 
 #[cfg(test)]
@@ -247,6 +311,68 @@ mod tests {
         }
     }
 
+    /// A rule listening to `name` on the instance; the intake records nothing otherwise.
+    fn listen(db: &Db<'_>, instance: &str, name: &str) -> Result<String> {
+        let rule = id();
+        db.0.execute(
+            "INSERT INTO hook_rules(id,creator_account_id,creator_owner,revision,version,created_at,updated_at) VALUES(?1,'owner',1,'r',1,0,0)",
+            [&rule],
+        )?;
+        db.0.execute(
+            "INSERT INTO hook_rule_uses VALUES(?1,'hook','agent',?2,?3)",
+            params![rule, instance, name],
+        )?;
+        Ok(rule)
+    }
+
+    #[tokio::test]
+    async fn hooks_no_enabled_rule_listens_to_are_not_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let context = hook_context();
+                let instance = context.connection.id.clone();
+                let digest = "a".repeat(64);
+                db.save_plugin_instance(&context.connection)?;
+                assert_eq!(
+                    db.enqueue_hook(&context, &digest, "quiet", "message", &json!({}), now())?,
+                    Admission::Ignored
+                );
+                let rule = listen(db, &instance, "reaction")?;
+                assert_eq!(
+                    db.enqueue_hook(&context, &digest, "other", "message", &json!({}), now())?,
+                    Admission::Ignored
+                );
+                db.0.execute(
+                    "UPDATE hook_rule_uses SET name='message' WHERE rule_id=?1",
+                    [&rule],
+                )?;
+                db.0.execute("UPDATE hook_rules SET disabled_at=1 WHERE id=?1", [&rule])?;
+                assert_eq!(
+                    db.enqueue_hook(&context, &digest, "disabled", "message", &json!({}), now())?,
+                    Admission::Ignored
+                );
+                let receipts: i64 =
+                    db.0.query_row("SELECT count(*) FROM plugin_hook_receipts", [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(receipts, 0);
+                db.0.execute(
+                    "UPDATE hook_rules SET disabled_at=NULL WHERE id=?1",
+                    [&rule],
+                )?;
+                // Unrecorded IDs stay available once a rule listens.
+                assert_eq!(
+                    db.enqueue_hook(&context, &digest, "quiet", "message", &json!({}), now())?,
+                    Admission::Queued
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn queue_survives_reopen_and_deduplicates_after_acknowledgement() {
         let root = tempfile::tempdir().unwrap();
@@ -257,22 +383,29 @@ mod tests {
         store
             .transaction(move |db| {
                 db.save_plugin_instance(&context.connection)?;
-                assert!(db.enqueue_hook(
-                    &context,
-                    &"a".repeat(64),
-                    "external",
-                    "message",
-                    &json!({"content":"kept"}),
-                    now()
-                )?);
-                assert!(!db.enqueue_hook(
-                    &context,
-                    &"a".repeat(64),
-                    "external",
-                    "message",
-                    &json!({"content":"changed"}),
-                    now()
-                )?);
+                listen(db, &context.connection.id, "message")?;
+                assert_eq!(
+                    db.enqueue_hook(
+                        &context,
+                        &"a".repeat(64),
+                        "external",
+                        "message",
+                        &json!({"content":"kept"}),
+                        now()
+                    )?,
+                    Admission::Queued
+                );
+                assert_eq!(
+                    db.enqueue_hook(
+                        &context,
+                        &"a".repeat(64),
+                        "external",
+                        "message",
+                        &json!({"content":"changed"}),
+                        now()
+                    )?,
+                    Admission::Ignored
+                );
                 Ok(())
             })
             .await
@@ -287,14 +420,17 @@ mod tests {
                 db.remove_plugin_hook(&instance, &events[0].id)?;
                 let mut context = hook_context();
                 context.connection = db.plugin_instance(&instance)?.unwrap();
-                assert!(!db.enqueue_hook(
-                    &context,
-                    &"a".repeat(64),
-                    "external",
-                    "message",
-                    &json!({}),
-                    now()
-                )?);
+                assert_eq!(
+                    db.enqueue_hook(
+                        &context,
+                        &"a".repeat(64),
+                        "external",
+                        "message",
+                        &json!({}),
+                        now()
+                    )?,
+                    Admission::Ignored
+                );
                 Ok(())
             })
             .await
@@ -312,24 +448,53 @@ mod tests {
             let at = now();
             db.save_plugin_instance(&first.connection)?;
             db.save_plugin_instance(&second.connection)?;
+            listen(db, &first.connection.id, "message")?;
+            listen(db, &second.connection.id, "message")?;
             for index in 0..MAX_PENDING {
-                assert!(db.enqueue_hook(&first, &digest, &index.to_string(), "message", &json!({}), at)?);
+                assert_eq!(db.enqueue_hook(&first, &digest, &index.to_string(), "message", &json!({}), at)?, Admission::Queued);
             }
-            assert!(!db.enqueue_hook(&first, &digest, "retry", "message", &json!({}), at)?);
-            assert!(db.enqueue_hook(&second, &digest, "0", "message", &json!({}), at)?);
+            assert_eq!(db.enqueue_hook(&first, &digest, "retry", "message", &json!({}), at)?, Admission::Full);
+            assert_eq!(db.enqueue_hook(&second, &digest, "0", "message", &json!({}), at)?, Admission::Queued);
             let event = &db.plugin_hooks(&first.connection.id, &first.connection.revision, &digest, at)?[0];
             db.remove_plugin_hook(&second.connection.id, &event.id)?;
             assert_eq!(db.plugin_hooks(&first.connection.id, &first.connection.revision, &digest, at)?.len(), MAX_PENDING);
             db.remove_plugin_hook(&first.connection.id, &event.id)?;
-            assert!(db.enqueue_hook(&first, &digest, "retry", "message", &json!({}), at)?);
+            assert_eq!(db.enqueue_hook(&first, &digest, "retry", "message", &json!({}), at)?, Admission::Queued);
             db.prune_plugin_hooks(at + RETENTION_MS)?;
             assert!(db.plugin_hooks(&first.connection.id, &first.connection.revision, &digest, at + RETENTION_MS)?.is_empty());
-            assert!(db.enqueue_hook(&first, &digest, "0", "message", &json!({}), at + RETENTION_MS)?);
+            assert_eq!(db.enqueue_hook(&first, &digest, "0", "message", &json!({}), at + RETENTION_MS)?, Admission::Queued);
             db.0.execute("WITH RECURSIVE n(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?2) INSERT INTO plugin_hook_receipts SELECT ?1,'ledger-'||x,?3 FROM n", params![first.connection.id, MAX_RECEIPTS as i64 - 1, at + 2 * RETENTION_MS])?;
-            assert!(!db.enqueue_hook(&first, &digest, "overflow", "message", &json!({}), at + RETENTION_MS)?);
+            assert_eq!(db.enqueue_hook(&first, &digest, "overflow", "message", &json!({}), at + RETENTION_MS)?, Admission::Full);
             db.remove_plugin_instance(&first.connection.id)?;
             let left: i64 = db.0.query_row("SELECT count(*) FROM plugin_hook_receipts WHERE instance_id=?1", [&first.connection.id], |row| row.get(0))?;
             assert_eq!(left, 0);
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_ledger_evicts_receipts_older_than_the_replay_window() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store.transaction(|db| {
+            let context = hook_context();
+            let instance = context.connection.id.clone();
+            let digest = "a".repeat(64);
+            let at = now();
+            db.save_plugin_instance(&context.connection)?;
+            listen(db, &instance, "message")?;
+            // A full ledger whose receipts were all written two days ago.
+            db.0.execute("WITH RECURSIVE n(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?2) INSERT INTO plugin_hook_receipts SELECT ?1,'old-'||x,?3+x FROM n", params![instance, MAX_RECEIPTS as i64, at - 2 * REPLAY_WINDOW_MS + RETENTION_MS])?;
+            assert_eq!(db.enqueue_hook(&context, &digest, "new", "message", &json!({}), at)?, Admission::Queued);
+            let count = |db: &Db<'_>| -> Result<i64> { Ok(db.0.query_row("SELECT count(*) FROM plugin_hook_receipts WHERE instance_id=?1", [&instance], |row| row.get(0))?) };
+            assert_eq!(count(db)?, MAX_RECEIPTS as i64);
+            // The oldest receipt made room; a recent duplicate is still refused.
+            let oldest: bool = db.0.query_row("SELECT EXISTS(SELECT 1 FROM plugin_hook_receipts WHERE instance_id=?1 AND external_id='old-1')", [&instance], |row| row.get(0))?;
+            assert!(!oldest);
+            assert_eq!(db.enqueue_hook(&context, &digest, "new", "message", &json!({}), at)?, Admission::Ignored);
+            // Receipts within the replay window are never evicted.
+            db.0.execute("UPDATE plugin_hook_receipts SET expires_at=?2 WHERE instance_id=?1", params![instance, at + RETENTION_MS])?;
+            assert_eq!(db.enqueue_hook(&context, &digest, "later", "message", &json!({}), at)?, Admission::Full);
             Ok(())
         }).await.unwrap();
     }
@@ -345,12 +510,19 @@ mod tests {
                 let a = "a".repeat(64);
                 let b = "b".repeat(64);
                 db.save_plugin_instance(&context.connection)?;
-                assert!(db.enqueue_hook(&context, &a, "old", "message", &json!({}), at)?);
+                listen(db, &context.connection.id, "message")?;
+                assert_eq!(
+                    db.enqueue_hook(&context, &a, "old", "message", &json!({}), at)?,
+                    Admission::Queued
+                );
                 assert!(
                     db.plugin_hooks(&context.connection.id, &context.connection.revision, &b, at)?
                         .is_empty()
                 );
-                assert!(db.enqueue_hook(&context, &b, "new", "message", &json!({}), at)?);
+                assert_eq!(
+                    db.enqueue_hook(&context, &b, "new", "message", &json!({}), at)?,
+                    Admission::Queued
+                );
                 assert!(
                     db.plugin_hooks(&context.connection.id, &context.connection.revision, &a, at)?
                         .is_empty()

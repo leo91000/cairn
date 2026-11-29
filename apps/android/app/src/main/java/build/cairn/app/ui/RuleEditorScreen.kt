@@ -8,13 +8,17 @@ package build.cairn.app.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
@@ -46,24 +50,29 @@ internal fun rulePeopleSource(hook: RuleCatalogHook?, definition: JsonObject): R
     )
 }
 
+/**
+ * A new rule's definition, and whether a plugin page settled the event it starts from. Otherwise
+ * the canvas shows an empty starting node until the person picks one.
+ */
 private fun emptyRuleDefinition(
     catalog: HookRuleCatalog,
     agent: String,
     instance: String,
-): JsonObject {
+): Pair<JsonObject, Boolean> {
     val availableHooks =
         if (agent.isNotBlank()) catalog.hooks.filter { agent in it.agentIds } else catalog.hooks
+    val requested = availableHooks.firstOrNull {
+        wireJson.encodeToJsonElement(it.trigger).text("instanceId") == instance &&
+            instance.isNotBlank()
+    }
     val hook =
-        availableHooks.firstOrNull {
-            wireJson.encodeToJsonElement(it.trigger).text("instanceId") == instance &&
-                instance.isNotBlank()
-        }
+        requested
             ?: availableHooks.firstOrNull {
                 wireJson.encodeToJsonElement(it.trigger).text("type") == "plugin"
             }
             ?: availableHooks.firstOrNull()
     val chosen =
-        if (agent.isNotBlank() && hook?.agentIds?.contains(agent) == true) agent
+        if (agent.isNotBlank() && (hook == null || agent in hook.agentIds)) agent
         else hook?.agentIds?.firstOrNull() ?: catalog.agents.firstOrNull()?.agentId.orEmpty()
     return ruleObject(
         "name" to JsonPrimitive(""),
@@ -77,7 +86,27 @@ private fun emptyRuleDefinition(
         "executionAgentId" to JsonPrimitive(chosen),
         "steps" to JsonArray(emptyList()),
         "limits" to wireJson.encodeToJsonElement(catalog.limits.defaultLimits),
-    )
+    ) to (requested != null)
+}
+
+/** The node a problem belongs to: the deepest step its path goes through. */
+internal fun ruleProblemNode(definition: JsonObject, path: String): String? {
+    if (!path.startsWith("/steps/")) return null
+    var found: String? = null
+    var current = ""
+    var container = ""
+    for (part in path.split("/").drop(1)) {
+        current += "/$part"
+        // Only an index into a list of steps is a node: one into a condition group is not.
+        if (
+            part.all(Char::isDigit) &&
+                container in listOf("steps", "then", "otherwise", "body") &&
+                definition.at(current) is JsonObject
+        )
+            found = current
+        container = part
+    }
+    return found
 }
 
 @Composable
@@ -115,7 +144,25 @@ fun RuleEditorScreen(
     val targetRuleId = ruleId.ifBlank { recoveredRuleId }
     val creationId = rememberSaveable(cacheScope, ruleId) { java.util.UUID.randomUUID().toString() }
     var selected by rememberSaveable(cacheScope, ruleId) { mutableStateOf("") }
-    var configuring by rememberSaveable(cacheScope, ruleId) { mutableStateOf(ruleId.isBlank()) }
+    // A new rule starts from an empty node: nothing listens until the person picks an event.
+    var triggerChosen by
+        rememberSaveable(cacheScope, ruleId) { mutableStateOf(ruleId.isNotBlank()) }
+    // Whose rights a new rule uses is the person's choice, or the agent page's that opened it.
+    var agentChosen by rememberSaveable(cacheScope, ruleId) { mutableStateOf(ruleId.isNotBlank()) }
+    var picker by rememberSaveable(cacheScope, ruleId) { mutableStateOf("") }
+    // The clock was just chosen: its schedule is asked for once whose rights are settled.
+    var scheduleNext by rememberSaveable(cacheScope, ruleId) { mutableStateOf(false) }
+    var eventQuery by rememberSaveable(cacheScope, ruleId) { mutableStateOf("") }
+    var attempted by rememberSaveable(cacheScope, ruleId) { mutableStateOf(false) }
+    var attention by remember { mutableStateOf<String?>(null) }
+    var attentionCount by remember { mutableIntStateOf(0) }
+    var nudge by remember { mutableStateOf("") }
+    var nudgeCount by remember { mutableIntStateOf(0) }
+    val nameFocus = remember { FocusRequester() }
+    // A rule just created, whose page opens once three stones settle. Saved, so a rotation
+    // during that moment still opens it.
+    var opening by rememberSaveable(cacheScope, ruleId) { mutableStateOf("") }
+    val still = rememberReducedMotion()
     var catalog by remember(cacheScope) { mutableStateOf<HookRuleCatalog?>(null) }
     var loading by remember { mutableStateOf(true) }
     var checking by remember { mutableStateOf(false) }
@@ -159,10 +206,26 @@ fun RuleEditorScreen(
             }
             canEdit = rule == null || rule.allowed("edit")
             if (draft.isBlank()) {
-                draft =
-                    (rule?.obj("definition")
-                            ?: emptyRuleDefinition(loaded, agentFilter, instanceFilter))
-                        .toString()
+                val fresh =
+                    if (rule == null) emptyRuleDefinition(loaded, agentFilter, instanceFilter)
+                    else null
+                draft = (rule?.obj("definition") ?: fresh!!.first).toString()
+                triggerChosen = rule != null || fresh!!.second
+                agentChosen =
+                    rule != null ||
+                        agentFilter.isNotBlank() &&
+                            JsonPrimitive(agentFilter) ==
+                                wireJson.parseToJsonElement(draft).jsonObject["executionAgentId"]
+                // A plugin page settles the event, not whose rights: ask when there is a choice.
+                val holders =
+                    loaded.hooks
+                        .firstOrNull {
+                            triggerKey(wireJson.encodeToJsonElement(it.trigger)) ==
+                                triggerKey(wireJson.parseToJsonElement(draft).jsonObject["trigger"])
+                        }
+                        ?.agentIds
+                        ?.size ?: 0
+                if (rule == null && triggerChosen && !agentChosen && holders > 1) picker = "agent"
                 original = draft
                 revision = rule?.text("revision").orEmpty()
                 loadedVersion = rule?.text("version")?.toIntOrNull() ?: 0
@@ -174,10 +237,10 @@ fun RuleEditorScreen(
             loading = false
         }
     }
-    LaunchedEffect(draft, loading, validationAttempt) {
+    LaunchedEffect(draft, loading, validationAttempt, triggerChosen) {
         checked = false
         validationError = ""
-        if (loading || definition == null || !canEdit) return@LaunchedEffect
+        if (loading || definition == null || !canEdit || !triggerChosen) return@LaunchedEffect
         checking = true
         if (localJsonProblems.isNotEmpty()) {
             problems = localJsonProblems
@@ -309,9 +372,17 @@ fun RuleEditorScreen(
                     return@launch
                 }
                 original = draft
-                vm.notify(
-                    if (targetRuleId.isBlank()) "Règle créée" else "Nouvelle version enregistrée"
-                )
+                val created = targetRuleId.isBlank()
+                // Known from now on, with its revision: leaving or rotating during the
+                // celebration never creates it twice nor loses its version.
+                recoveredRuleId = result.text("id")
+                revision = result.text("revision")
+                loadedVersion = result.text("version").toIntOrNull() ?: 0
+                vm.notify(if (created) "Règle créée" else "Nouvelle version enregistrée")
+                if (created) {
+                    opening = result.text("id")
+                    return@launch
+                }
                 vm.ruleDrafts.discard(cacheScope, draftSession, retained)
                 saved(result.text("id"))
             } catch (e: Exception) {
@@ -322,234 +393,256 @@ fun RuleEditorScreen(
             }
         }
     }
-    Column(Modifier.fillMaxSize().testTag("rule-editor")) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            TextButton(onClick = ::leave) { Text("‹ Règles") }
-            Spacer(Modifier.weight(1f))
-            Button(
-                onClick = ::save,
-                enabled =
-                    canEdit &&
-                        checked &&
-                        problems.isEmpty() &&
-                        localJsonProblems.isEmpty() &&
-                        !saving &&
-                        !loading &&
-                        conflict == null,
-            ) {
-                Text(
-                    if (saving) "Enregistrement…"
-                    else if (targetRuleId.isBlank()) "Créer" else "Enregistrer"
-                )
+    LaunchedEffect(opening) {
+        if (opening.isBlank()) return@LaunchedEffect
+        delay(if (still) 300 else 1100)
+        vm.ruleDrafts.discard(cacheScope, draftSession, retained)
+        saved(opening)
+    }
+    val showProblems = targetRuleId.isNotBlank() || attempted
+    val ready =
+        triggerChosen &&
+            canEdit &&
+            checked &&
+            problems.isEmpty() &&
+            localJsonProblems.isEmpty() &&
+            !saving &&
+            !loading &&
+            conflict == null &&
+            definition?.text("name")?.isNotBlank() == true
+    LaunchedEffect(nudgeCount) {
+        if (nudge.isBlank()) return@LaunchedEffect
+        delay(3200)
+        nudge = ""
+    }
+    // Attention lasts as long as it draws the eye, as on the web: a step later inserted
+    // where the pointed one was never shakes.
+    LaunchedEffect(attentionCount) {
+        if (attention == null) return@LaunchedEffect
+        delay(1600)
+        attention = null
+    }
+    fun say(message: String, at: String? = null) {
+        // TalkBack announces a live region only when its text changes: the same message said
+        // again differs by an invisible space, so it is read again.
+        nudge = if (nudge == message) "$message\u200B" else message
+        nudgeCount++
+        attention = at
+        if (at != null) attentionCount++
+    }
+    // Saving too early explains what is missing and points at it, instead of refusing silently.
+    fun attemptSave(hookTitle: String?) {
+        if (definition == null || saving || loading || conflict != null || !canEdit) return
+        attempted = true
+        if (!triggerChosen)
+            return say("Commencez par choisir ce qui déclenche la règle.", "trigger")
+        if (definition.text("name").isBlank() && hookTitle != null) {
+            update(definition.patch("name" to JsonPrimitive(hookTitle.take(100))))
+            return say("Nommée d’après son événement. Vérifiez-le, puis enregistrez.")
+        }
+        if (ready) return save()
+        if (checking || !checked)
+            return say(
+                if (validationError.isNotBlank()) "La vérification a échoué. Réessayez-la."
+                else "Vérification de la règle…"
+            )
+        val first = localJsonProblems.firstOrNull() ?: problems.firstOrNull()
+        if (first == null) return say("Cette règle ne peut pas encore être enregistrée.")
+        // The name is above the canvas and limits sit in the settings: each opens where it
+        // is fixed.
+        if (first.path.startsWith("/name")) runCatching { nameFocus.requestFocus() }
+        else if (first.path.startsWith("/limits") || first.path.startsWith("/description"))
+            picker = "settings"
+        else if (
+            first.path.startsWith("/trigger") && definition.obj("trigger").text("type") == "clock"
+        )
+            picker = "schedule"
+        say(
+            first.message,
+            if (first.path.startsWith("/trigger") || first.path.startsWith("/executionAgentId"))
+                "trigger"
+            else ruleProblemNode(definition, first.path),
+        )
+    }
+    val currentCatalog = catalog
+    val hook =
+        if (definition == null || currentCatalog == null) null
+        else
+            currentCatalog.hooks.firstOrNull {
+                triggerKey(wireJson.encodeToJsonElement(it.trigger)) ==
+                    triggerKey(definition.obj("trigger"))
             }
-        }
-        HorizontalDivider()
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (error.isNotBlank())
-            Text(error, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
-        if (retained.problem.value.isNotBlank()) {
-            Text(
-                retained.problem.value,
-                Modifier.padding(16.dp),
-                color = MaterialTheme.colorScheme.error,
-            )
-            CopyButton("Copier le brouillon", draft, sensitive = true)
-        }
-        if (!canEdit)
-            Text(
-                "Seul le créateur peut modifier cette règle. Dupliquez-la pour en créer une à vous.",
-                Modifier.padding(16.dp),
-                color = MaterialTheme.colorScheme.error,
-            )
-        conflict?.let { latest ->
-            Column(
-                Modifier.heightIn(max = 300.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+    val triggerType = definition?.obj("trigger").text("type")
+    Box(Modifier.fillMaxSize().testTag("rule-editor")) {
+        // While the new rule's page opens, the editor behind the stones is out of reach of
+        // assistive technologies and keys too: saving it again would add a version.
+        Column(
+            Modifier.fillMaxSize()
+                .then(if (opening.isNotBlank()) Modifier.clearAndSetSemantics {} else Modifier)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
             ) {
-                Text(
-                    "La version ${latest.text("version")} a été enregistrée pendant votre modification. Votre brouillon est conservé."
-                )
-                TextButton(onClick = { comparingConflict = !comparingConflict }) {
-                    Text("Voir la version enregistrée")
-                }
-                if (comparingConflict)
-                    RuleFlowTree(
-                        latest.obj("definition").list("steps"),
-                        "/steps",
-                        catalog,
-                        { ruleAgentName(state, it) },
+                TextButton(onClick = ::leave) { Text("‹ Règles") }
+                Spacer(Modifier.weight(1f))
+                if (triggerChosen && canEdit)
+                    Text(
+                        if (validationError.isNotEmpty()) "Vérification impossible"
+                        else if (checking || !checked) "Vérification…"
+                        else if (problems.isEmpty()) "● Prête"
+                        else if (showProblems) "${problems.size} à corriger" else "Brouillon",
+                        color =
+                            if (checked && problems.isNotEmpty() && showProblems)
+                                MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium,
                     )
-                TextButton(
-                    onClick = {
-                        draft = latest.obj("definition").toString()
-                        original = draft
-                        revision = latest.text("revision")
-                        loadedVersion = latest.text("version").toIntOrNull() ?: 0
-                        clockFieldsGeneration++
-                        conflict = null
-                        selected = ""
-                    }
-                ) {
-                    Text("Utiliser la version enregistrée")
+                IconButton(onClick = { picker = "settings" }, enabled = definition != null) {
+                    Icon(CairnIcons.Tune, "Limites et description")
                 }
                 Button(
-                    onClick = {
-                        revision = latest.text("revision")
-                        loadedVersion = latest.text("version").toIntOrNull() ?: 0
-                        conflict = null
-                        save()
-                    },
+                    onClick = { attemptSave(hook?.let(::ruleHookTitle)) },
                     enabled =
-                        checked && problems.isEmpty() && localJsonProblems.isEmpty() && !saving,
+                        canEdit && opening.isBlank() && !saving && !loading && definition != null,
+                    colors =
+                        if (ready) ButtonDefaults.buttonColors()
+                        else
+                            ButtonDefaults.buttonColors(
+                                containerColor =
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                            ),
+                    // Assistive technologies hear that the rule is incomplete, and activating the
+                    // button still explains what is missing.
+                    modifier =
+                        Modifier.semantics { if (!ready) stateDescription = "Règle incomplète" },
                 ) {
-                    Text("Enregistrer mon brouillon à la suite")
+                    Text(
+                        if (saving) "Enregistrement…"
+                        else if (targetRuleId.isBlank()) "Créer" else "Enregistrer"
+                    )
                 }
             }
-        }
-        if (definition != null && catalog != null) {
-            val currentCatalog = catalog!!
-            val hook =
-                currentCatalog.hooks.firstOrNull {
-                    triggerKey(wireJson.encodeToJsonElement(it.trigger)) ==
-                        triggerKey(definition.obj("trigger"))
+            if (definition != null)
+                Box(
+                    Modifier.padding(horizontal = 16.dp)
+                        .padding(bottom = 8.dp)
+                        .focusRequester(nameFocus)
+                ) {
+                    Field(
+                        "Nom de la règle",
+                        definition.text("name"),
+                        { update(definition.patch("name" to JsonPrimitive(it))) },
+                        enabled = canEdit,
+                    )
                 }
-            val agentChoices =
-                currentCatalog.agents.filter { hook == null || it.agentId in hook.agentIds }
-            Column(
-                Modifier.weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
+            HorizontalDivider()
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (error.isNotBlank())
+                Text(error, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
+            if (retained.problem.value.isNotBlank()) {
                 Text(
-                    if (targetRuleId.isBlank()) "Créer une règle" else "Modifier la règle",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
+                    retained.problem.value,
+                    Modifier.padding(16.dp),
+                    color = MaterialTheme.colorScheme.error,
                 )
-                Field(
-                    "Nom de la règle",
-                    definition.text("name"),
-                    { update(definition.patch("name" to JsonPrimitive(it))) },
-                    enabled = canEdit,
-                )
-                if (!canEdit) CopyButton("Copier le brouillon", draft, sensitive = true)
+                CopyButton("Copier le brouillon", draft, sensitive = true)
+            }
+            if (!canEdit) {
                 Text(
-                    if (!canEdit) "Brouillon conservé en lecture seule"
-                    else if (validationError.isNotEmpty()) "Vérification impossible"
-                    else if (checking || !checked) "Vérification…"
-                    else if (problems.isEmpty()) "● Prête à être enregistrée"
-                    else "${problems.size} points à corriger",
-                    color =
-                        if (checked && problems.isNotEmpty()) MaterialTheme.colorScheme.error
-                        else MaterialTheme.colorScheme.primary,
-                    style = MaterialTheme.typography.labelMedium,
+                    "Seul le créateur peut modifier cette règle. Dupliquez-la pour en créer une à vous.",
+                    Modifier.padding(16.dp),
+                    color = MaterialTheme.colorScheme.error,
                 )
-                if (validationError.isNotEmpty()) {
-                    Text(validationError, color = MaterialTheme.colorScheme.error)
+                CopyButton("Copier le brouillon", draft, sensitive = true)
+            }
+            if (validationError.isNotEmpty())
+                Row(
+                    Modifier.padding(horizontal = 16.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                ) {
+                    Text(
+                        validationError,
+                        Modifier.weight(1f),
+                        color = MaterialTheme.colorScheme.error,
+                    )
                     TextButton(onClick = { validationAttempt++ }) {
                         Text("Réessayer la vérification")
                     }
                 }
-                OutlinedCard(onClick = { configuring = !configuring }) {
-                    Column(
-                        Modifier.fillMaxWidth().padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+            conflict?.let { latest ->
+                Column(
+                    Modifier.heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "La version ${latest.text("version")} a été enregistrée pendant votre modification. Votre brouillon est conservé."
+                    )
+                    TextButton(onClick = { comparingConflict = !comparingConflict }) {
+                        Text("Voir la version enregistrée")
+                    }
+                    if (comparingConflict)
+                        RuleFlowTree(
+                            latest.obj("definition").list("steps"),
+                            "/steps",
+                            catalog,
+                            { ruleAgentName(state, it) },
+                        )
+                    TextButton(
+                        onClick = {
+                            draft = latest.obj("definition").toString()
+                            original = draft
+                            revision = latest.text("revision")
+                            loadedVersion = latest.text("version").toIntOrNull() ?: 0
+                            clockFieldsGeneration++
+                            conflict = null
+                            selected = ""
+                        }
                     ) {
-                        Text(
-                            hook?.title
-                                ?: describeTrigger(definition.obj("trigger"), currentCatalog)
-                                    .second,
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        Text(
-                            "Droits de ${ruleAgentName(state, definition.text("executionAgentId"))}",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Text(
-                            if (configuring) "Fermer les réglages"
-                            else "Modifier le déclencheur et l’agent",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Text("Utiliser la version enregistrée")
+                    }
+                    Button(
+                        onClick = {
+                            revision = latest.text("revision")
+                            loadedVersion = latest.text("version").toIntOrNull() ?: 0
+                            conflict = null
+                            save()
+                        },
+                        enabled =
+                            checked && problems.isEmpty() && localJsonProblems.isEmpty() && !saving,
+                    ) {
+                        Text("Enregistrer mon brouillon à la suite")
                     }
                 }
-                if (configuring)
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                    ) {
-                        Column(
-                            Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Text("QUAND CECI ARRIVE", style = MaterialTheme.typography.labelSmall)
-                            Choice(
-                                "Événement",
-                                triggerKey(definition.obj("trigger")),
-                                ruleChoicesWithCurrent(
-                                    currentCatalog.hooks.map {
-                                        triggerKey(wireJson.encodeToJsonElement(it.trigger)) to
-                                            it.title
-                                    },
-                                    triggerKey(definition.obj("trigger")),
-                                    describeTrigger(definition.obj("trigger"), currentCatalog)
-                                        .second,
-                                ),
-                                enabled = canEdit,
-                            ) { key ->
-                                val next =
-                                    currentCatalog.hooks.firstOrNull {
-                                        triggerKey(wireJson.encodeToJsonElement(it.trigger)) == key
-                                    } ?: return@Choice
-                                val agent =
-                                    definition.text("executionAgentId").takeIf {
-                                        it in next.agentIds
-                                    } ?: next.agentIds.firstOrNull().orEmpty()
-                                update(
-                                    definition.patch(
-                                        "trigger" to wireJson.encodeToJsonElement(next.trigger),
-                                        "executionAgentId" to JsonPrimitive(agent),
-                                    )
-                                )
-                            }
-                            val clock =
-                                definition.obj("trigger")?.takeIf { it.text("type") == "clock" }
-                            if (clock != null)
-                                key(original, clockFieldsGeneration) {
-                                    ClockScheduleFields(
-                                        wireJson.decodeFromJsonElement<HookRuleTrigger.C>(clock),
-                                        vm.api,
-                                    ) {
-                                        update(
-                                            definition.patch(
-                                                "trigger" to
-                                                    wireJson.encodeToJsonElement<HookRuleTrigger>(
-                                                        it
-                                                    )
-                                            )
-                                        )
-                                    }
-                                }
-                            if (hook?.description?.isNotBlank() == true)
-                                Text(hook.description, style = MaterialTheme.typography.bodySmall)
-                            Choice(
-                                "Avec les droits de",
-                                definition.text("executionAgentId"),
-                                ruleChoicesWithCurrent(
-                                    agentChoices.map { it.agentId to it.name },
-                                    definition.text("executionAgentId"),
-                                    ruleAgentName(state, definition.text("executionAgentId")),
-                                ),
-                                enabled = canEdit,
-                            ) {
-                                update(definition.patch("executionAgentId" to JsonPrimitive(it)))
-                            }
-                        }
+            }
+            if (triggerChosen)
+                warnings.forEach { warning ->
+                    Text(
+                        warning,
+                        Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        color = MaterialTheme.colorScheme.tertiary,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            if (definition != null && currentCatalog != null) {
+                val general =
+                    if (showProblems) problems.filter { !it.path.startsWith("/steps/") }
+                    else emptyList()
+                val triggerProblems = general.filter {
+                    it.path.startsWith("/trigger") || it.path.startsWith("/executionAgentId")
+                }
+                general
+                    .filter { it !in triggerProblems }
+                    .forEach { problem ->
+                        Text(
+                            problem.message,
+                            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                 RuleFlowTree(
                     definition.list("steps"),
@@ -557,8 +650,11 @@ fun RuleEditorScreen(
                     currentCatalog,
                     { ruleAgentName(state, it) },
                     selected,
-                    canEdit,
-                    problems = problems,
+                    // No step is built against an event nobody chose yet.
+                    canEdit && triggerChosen,
+                    problems =
+                        if (showProblems) problems.filter { it.path.startsWith("/steps") }
+                        else emptyList(),
                     executionAgentId = definition.text("executionAgentId"),
                     select = { selected = it },
                     insert = { container, index, kind ->
@@ -576,114 +672,257 @@ fun RuleEditorScreen(
                         update(definition.moved(path, offset))
                         selected = ""
                     },
-                )
-                Text("Limites et description", style = MaterialTheme.typography.titleMedium)
-                Field(
-                    "Description (facultative)",
-                    definition.text("description"),
-                    { update(definition.patch("description" to JsonPrimitive(it))) },
-                    lines = 2,
-                    enabled = canEdit,
-                )
-                val limits = definition.obj("limits").orEmpty()
-                Field(
-                    "Déclenchements par heure",
-                    limits.text("triggeringsPerHour"),
-                    {
-                        update(
-                            definition.patch(
-                                "limits" to
-                                    limits.patch(
-                                        "triggeringsPerHour" to
-                                            (it.toLongOrNull()?.let(::JsonPrimitive)
-                                                ?: JsonPrimitive(it))
-                                    )
-                            )
+                    attention = attention,
+                    attentionCount = attentionCount,
+                    fill = true,
+                    modifier = Modifier.weight(1f),
+                    start = {
+                        RuleStartNode(
+                            chosen = triggerChosen,
+                            hook = hook.takeIf { triggerChosen },
+                            // An event no longer offered: a plugin's says so, Cairn's keep
+                            // their title; the clock says when it rings.
+                            fallback =
+                                describeTrigger(definition["trigger"], currentCatalog).second.let {
+                                    when (triggerType) {
+                                        "plugin" -> "$it (plus disponible)"
+                                        "clock" -> "Horloge"
+                                        else -> it
+                                    }
+                                },
+                            fallbackSource =
+                                when (triggerType) {
+                                    "plugin" ->
+                                        describeTrigger(definition["trigger"], currentCatalog).first
+                                    "clock" ->
+                                        describeTrigger(definition["trigger"], currentCatalog)
+                                            .second
+                                    else -> "Cairn"
+                                },
+                            agentId = definition.text("executionAgentId"),
+                            agentName = ruleAgentName(state, definition.text("executionAgentId")),
+                            problems = triggerProblems.map { it.message },
+                            attention = attention == "trigger",
+                            attentionCount = attentionCount,
+                            enabled = canEdit,
+                            chooseEvent = { picker = "event" },
+                            chooseAgent = { picker = "agent" },
+                            schedule = { picker = "schedule" }.takeIf { triggerType == "clock" },
                         )
                     },
-                    enabled = canEdit,
                 )
-                Field(
-                    "Conversations démarrées ou orientées par heure",
-                    limits.text("conversationsPerHour"),
-                    {
-                        update(
-                            definition.patch(
-                                "limits" to
-                                    limits.patch(
-                                        "conversationsPerHour" to
-                                            (it.toLongOrNull()?.let(::JsonPrimitive)
-                                                ?: JsonPrimitive(it))
-                                    )
-                            )
-                        )
-                    },
-                    enabled = canEdit,
-                )
-                Text(
-                    "Au dépassement, la règle s’arrête et son créateur est prévenu. Les déclenchements déjà comptés peuvent finir.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                problems
-                    .filter { !it.path.startsWith("/steps/") }
-                    .forEach { problem ->
-                        Text(
-                            problem.message,
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                warnings.forEach { warning ->
-                    Text(
-                        warning,
-                        color = MaterialTheme.colorScheme.tertiary,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                Spacer(Modifier.height(16.dp))
             }
-            val node = definition.at(selected) as? JsonObject
-            if (selected.isNotBlank() && node != null && canEdit)
-                ModalBottomSheet(
-                    onDismissRequest = { selected = "" },
-                    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        }
+        RuleNudge(nudge, Modifier.align(androidx.compose.ui.Alignment.BottomCenter))
+        if (opening.isNotBlank()) RuleCelebration()
+    }
+    if (definition != null && currentCatalog != null) {
+        val node = definition.at(selected) as? JsonObject
+        if (selected.isNotBlank() && node != null && canEdit)
+            ModalBottomSheet(
+                onDismissRequest = { selected = "" },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            ) {
+                val source = rulePeopleSource(hook, definition)
+                Column(
+                    Modifier.fillMaxWidth()
+                        .fillMaxHeight(0.92f)
+                        .verticalScroll(rememberScrollState())
+                        .imePadding()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 28.dp)
                 ) {
-                    val source = rulePeopleSource(hook, definition)
-                    Column(
-                        Modifier.fillMaxWidth()
-                            .fillMaxHeight(0.92f)
-                            .verticalScroll(rememberScrollState())
-                            .imePadding()
-                            .padding(horizontal = 20.dp)
-                            .padding(bottom = 28.dp)
-                    ) {
-                        RuleStepPanel(
-                            vm,
-                            state,
-                            node,
-                            currentCatalog,
-                            definition.text("executionAgentId"),
-                            ruleVariablesAt(definition, selected, currentCatalog),
-                            source,
-                            { update(definition.with(selected, it)) },
+                    RuleStepPanel(
+                        vm,
+                        state,
+                        node,
+                        currentCatalog,
+                        definition.text("executionAgentId"),
+                        ruleVariablesAt(definition, selected, currentCatalog),
+                        source,
+                        { update(definition.with(selected, it)) },
+                    )
+                    // The step being edited shows its own problems: it is the person's focus.
+                    problemsUnder(problems, selected).forEach {
+                        Text(
+                            it.message,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 8.dp),
                         )
-                        problemsUnder(problems, selected).forEach {
-                            Text(
-                                it.message,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.padding(top = 8.dp),
-                            )
-                        }
-                        Button(
-                            onClick = { selected = "" },
-                            modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
-                        ) {
-                            Text("Terminer cette étape")
-                        }
+                    }
+                    Button(
+                        onClick = { selected = "" },
+                        modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                    ) {
+                        Text("Terminer cette étape")
                     }
                 }
-        }
+            }
+        if (picker == "event")
+            RuleEventPicker(
+                currentCatalog,
+                current = triggerKey(definition.obj("trigger")).takeIf { triggerChosen },
+                query = eventQuery,
+                onQuery = { eventQuery = it },
+                dismiss = { picker = "" },
+            ) { next ->
+                val kept = definition.text("executionAgentId") in next.agentIds
+                val agent =
+                    if (kept) definition.text("executionAgentId")
+                    else next.agentIds.firstOrNull().orEmpty()
+                // The event already chosen keeps its own settings, such as the Clock's schedule.
+                val nextTrigger = wireJson.encodeToJsonElement(next.trigger)
+                val same =
+                    triggerChosen &&
+                        triggerKey(nextTrigger) == triggerKey(definition.obj("trigger"))
+                update(
+                    definition.patch(
+                        "trigger" to
+                            (if (same) definition.obj("trigger") ?: nextTrigger else nextTrigger),
+                        "executionAgentId" to JsonPrimitive(agent),
+                    )
+                )
+                triggerChosen = true
+                eventQuery = ""
+                // Ask whose rights when nobody chose them yet, or the event changed them, and
+                // there is a real choice; then, for the clock, when it rings.
+                val clock = nextTrigger.text("type") == "clock"
+                val asking = (!kept || !agentChosen) && next.agentIds.size > 1
+                // Pending only while the agent sheet is open: the schedule follows it.
+                scheduleNext = asking && clock
+                picker = if (asking) "agent" else if (clock) "schedule" else ""
+            }
+        if (picker == "agent")
+            RuleAgentPicker(
+                currentCatalog,
+                hook,
+                current = definition.text("executionAgentId"),
+                agentName = { ruleAgentName(state, it) },
+                dismiss = {
+                    picker = ""
+                    scheduleNext = false
+                },
+            ) {
+                update(definition.patch("executionAgentId" to JsonPrimitive(it)))
+                agentChosen = true
+                picker = if (scheduleNext) "schedule" else ""
+                scheduleNext = false
+            }
+        val clock = definition.obj("trigger")?.takeIf { it.text("type") == "clock" }
+        if (picker == "schedule" && clock != null)
+            ModalBottomSheet(onDismissRequest = { picker = "" }) {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .imePadding()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Text(
+                        "Quand s’exécute-t-elle ?",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    // Reset when a saved version replaces the draft.
+                    key(original, clockFieldsGeneration) {
+                        ClockScheduleFields(
+                            wireJson.decodeFromJsonElement<HookRuleTrigger.C>(clock),
+                            vm.api,
+                        ) {
+                            update(
+                                definition.patch(
+                                    "trigger" to wireJson.encodeToJsonElement<HookRuleTrigger>(it)
+                                )
+                            )
+                        }
+                    }
+                    // Shown here too: the sheet covers the start node and the nudge.
+                    if (showProblems)
+                        problems
+                            .filter { it.path.startsWith("/trigger") }
+                            .forEach { problem ->
+                                Text(
+                                    problem.message,
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                    TextButton(
+                        onClick = { picker = "" },
+                        Modifier.align(androidx.compose.ui.Alignment.End),
+                    ) {
+                        Text("Terminé")
+                    }
+                }
+            }
+        if (picker == "settings")
+            ModalBottomSheet(onDismissRequest = { picker = "" }) {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .imePadding()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Text(
+                        "Limites et description",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Field(
+                        "Description (facultative)",
+                        definition.text("description"),
+                        { update(definition.patch("description" to JsonPrimitive(it))) },
+                        lines = 2,
+                        enabled = canEdit,
+                    )
+                    val limits = definition.obj("limits").orEmpty()
+                    for ((key, label) in
+                        listOf(
+                            "triggeringsPerHour" to "Déclenchements par heure",
+                            "conversationsPerHour" to
+                                "Conversations démarrées ou orientées par heure",
+                        )) {
+                        Field(
+                            label,
+                            limits.text(key),
+                            {
+                                update(
+                                    definition.patch(
+                                        "limits" to
+                                            limits.patch(
+                                                key to
+                                                    (it.toLongOrNull()?.let(::JsonPrimitive)
+                                                        ?: JsonPrimitive(it))
+                                            )
+                                    )
+                                )
+                            },
+                            enabled = canEdit,
+                        )
+                    }
+                    Text(
+                        "Au dépassement, la règle s’arrête et son créateur est prévenu. Les déclenchements déjà comptés peuvent finir.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    // Shown here too: the sheet covers the list above the canvas and the nudge.
+                    if (showProblems)
+                        problems
+                            .filter {
+                                it.path.startsWith("/limits") || it.path.startsWith("/description")
+                            }
+                            .forEach { problem ->
+                                Text(
+                                    problem.message,
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                }
+            }
     }
     if (discard)
         AlertDialog(

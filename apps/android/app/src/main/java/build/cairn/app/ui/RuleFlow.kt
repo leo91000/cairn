@@ -1,7 +1,12 @@
-@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@file:OptIn(
+    androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class,
+)
 
 package build.cairn.app.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -9,14 +14,18 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
@@ -29,12 +38,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
 import build.cairn.contracts.HookRuleProblem
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 @Composable
@@ -52,12 +64,20 @@ internal fun RuleFlowTree(
     depth: Int = 0,
     problems: List<HookRuleProblem> = emptyList(),
     executionAgentId: String? = null,
+    /** The step to draw attention to: it shakes once each time `attentionCount` grows. */
+    attention: String? = null,
+    attentionCount: Int = 0,
+    /** Replaces the « Événement reçu » terminal with the rule's own starting node. */
+    start: (@Composable () -> Unit)? = null,
+    /** The graph fills the space it is given and scrolls both ways, as a canvas. */
+    fill: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     val graphWidth = ruleFlowWidth(nodes)
     val root = container == "/steps"
     val content: @Composable () -> Unit = {
         Column(Modifier.width(graphWidth.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            if (root) RuleGraphTerminal("Événement reçu")
+            if (root) start?.invoke() ?: RuleGraphTerminal("Événement reçu")
             if (editable) RuleInsertPoint(container, 0, depth, insert, catalog, executionAgentId)
             else if (root) RuleGraphLink()
             nodes.forEachIndexed { index, raw ->
@@ -107,7 +127,8 @@ internal fun RuleFlowTree(
                             else if (selected == path) tone
                             else MaterialTheme.colorScheme.outlineVariant,
                         ),
-                    modifier = Modifier.width(240.dp),
+                    modifier =
+                        Modifier.width(240.dp).ruleAttention(attention == path, attentionCount),
                 ) {
                     Column {
                         Row(
@@ -223,6 +244,8 @@ internal fun RuleFlowTree(
                                             depth + 1,
                                             problems,
                                             executionAgentId,
+                                            attention,
+                                            attentionCount,
                                         )
                                         Box(
                                             Modifier.weight(1f)
@@ -298,6 +321,8 @@ internal fun RuleFlowTree(
                                     depth + 1,
                                     problems,
                                     executionAgentId,
+                                    attention,
+                                    attentionCount,
                                 )
                             }
                             Text(
@@ -328,7 +353,53 @@ internal fun RuleFlowTree(
             }
         }
     }
-    if (root) RuleGraphViewport(graphWidth, editable, content) else content()
+    if (root) RuleGraphViewport(graphWidth, editable, content, fill, modifier) else content()
+}
+
+/** Shakes once when `active` and each time `count` grows, to show where something is missing. */
+internal fun Modifier.ruleAttention(active: Boolean, count: Int): Modifier = composed {
+    val still = rememberReducedMotion()
+    val shift = remember { Animatable(0f) }
+    var outlined by remember { mutableStateOf(false) }
+    val requester = remember { BringIntoViewRequester() }
+    LaunchedEffect(active, count) {
+        if (!active) return@LaunchedEffect
+        // A step below the fold or in a far branch is scrolled into view before it shakes.
+        requester.bringIntoView()
+        if (still) {
+            // Without motion the node is outlined, for as long as the shake would draw the eye.
+            try {
+                outlined = true
+                kotlinx.coroutines.delay(1600)
+            } finally {
+                outlined = false
+            }
+            return@LaunchedEffect
+        }
+        try {
+            for (target in listOf(-6f, 6f, -6f, 6f, 0f)) shift.animateTo(target, tween(55))
+        } finally {
+            // Cut short when attention moves on, the node still settles back in place.
+            withContext(NonCancellable) { shift.snapTo(0f) }
+        }
+    }
+    val outline = MaterialTheme.colorScheme.primary
+    bringIntoViewRequester(requester)
+        .offset { IntOffset(shift.value.dp.roundToPx(), 0) }
+        .then(if (outlined) Modifier.border(2.dp, outline, RoundedCornerShape(20.dp)) else Modifier)
+}
+
+/** Whether the person turned animations off (Android's animator duration scale is 0). */
+@Composable
+internal fun rememberReducedMotion(): Boolean {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    return remember(context) {
+        android.provider.Settings.Global.getFloat(
+            context.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        ) == 0f
+    }
 }
 
 internal fun ruleFlowWidth(nodes: List<JsonElement>): Float =
@@ -444,16 +515,32 @@ private fun RuleGraphLink(kind: String = "straight", left: Float = 240f, right: 
 }
 
 @Composable
-private fun RuleGraphViewport(width: Float, editable: Boolean, content: @Composable () -> Unit) {
+private fun RuleGraphViewport(
+    width: Float,
+    editable: Boolean,
+    content: @Composable () -> Unit,
+    fill: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
     var manualZoom by remember { mutableStateOf<Float?>(null) }
     var availableWidth by remember { mutableFloatStateOf(360f) }
     val zoom = manualZoom ?: ((availableWidth - 24) / width).coerceIn(0.25f, 1f)
     val density = LocalDensity.current
     val horizontal = rememberScrollState()
+    val vertical = rememberScrollState()
     Column(
-        Modifier.fillMaxWidth()
+        modifier
+            .fillMaxWidth()
             .onSizeChanged { availableWidth = it.width / density.density }
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+            .then(
+                if (fill) Modifier
+                else
+                    Modifier.border(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant,
+                        RoundedCornerShape(16.dp),
+                    )
+            )
     ) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 8.dp),
@@ -470,7 +557,7 @@ private fun RuleGraphViewport(width: Float, editable: Boolean, content: @Composa
         val dots = MaterialTheme.colorScheme.outlineVariant
         BoxWithConstraints(
             Modifier.fillMaxWidth()
-                .heightIn(min = 240.dp)
+                .then(if (fill) Modifier.weight(1f) else Modifier.heightIn(min = 240.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
         ) {
             val available = maxWidth.value
@@ -494,12 +581,14 @@ private fun RuleGraphViewport(width: Float, editable: Boolean, content: @Composa
                             x += gap
                         }
                     }
+                    .then(if (fill) Modifier.verticalScroll(vertical) else Modifier)
                     .then(
                         if (width * zoom > available - 24 + 1f)
                             Modifier.horizontalScroll(horizontal)
                         else Modifier
                     )
                     .padding(12.dp)
+                    .then(if (fill) Modifier.padding(bottom = 96.dp) else Modifier)
             ) {
                 Layout(content = content) { measurables, constraints ->
                     val child =
