@@ -7,6 +7,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { filList, showWholeFil } from './navigation'
 
 async function expectSavedStream(page: Page, stream: string, savedAfter = 0) {
   await expect.poll(() => page.evaluate(({ stream, savedAfter }) => new Promise<boolean>((resolve) => {
@@ -44,12 +45,12 @@ for (const change of ['start', 'stop'] as const) {
       await page.setViewportSize({ width: 1440, height: 900 })
       await page.goto(workspacePath(`/chats/${firstDetail.slug}`))
       await authenticateWorkspace(page)
-      await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+      await showWholeFil(page)
       await expect(page.locator('.activity-message').getByText('Saved navigation conversation', { exact: true }).first()).toBeVisible()
       await expectSavedStream(page, `/chats/${firstDetail.slug}/stream`)
 
-      const fil = page.getByRole('complementary', { name: 'Fil' })
-      await fil.getByRole('tab', { name: 'Tout', exact: true }).click()
+      const fil = filList(page)
+      await showWholeFil(page)
       const secondRow = fil.locator(`[data-fil-key="chat:${second.id}"]`)
       await secondRow.click()
       await expect(page).toHaveURL(workspacePath(`/chats/${secondDetail.slug}`))
@@ -58,7 +59,7 @@ for (const change of ['start', 'stop'] as const) {
         await workspace.api(`/api/chats/${second.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep working. fixture:chat-hang' })
       else
         await workspace.api(`/api/chats/${second.id}/stop`, 'POST')
-      const currentSection = fil.getByRole('region', { name: 'Tout', exact: true })
+      const currentSection = filList(page)
       await expect(currentSection.locator(`[data-fil-key="chat:${second.id}"]`)).toBeVisible()
       await expect(secondRow).toHaveCount(1)
       await expect(secondRow).toHaveAttribute('data-fil-kind', change === 'start' ? 'running' : 'paused')
@@ -79,7 +80,7 @@ for (const change of ['start', 'stop'] as const) {
       await page.unrouteAll({ behavior: 'wait' })
       await useRelayForHttpMocks(page)
       await page.reload()
-      await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+      await showWholeFil(page)
       await expect(currentSection.locator(`[data-fil-key="chat:${second.id}"]`)).toBeVisible()
     }
     finally {
@@ -103,7 +104,7 @@ for (const view of ['conversation', 'fil'] as const) {
       await page.setViewportSize({ width: 1440, height: 900 })
       await page.goto(workspacePath(path))
       await authenticateWorkspace(page)
-      await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+      await showWholeFil(page)
       const row = page.locator(`.fil [data-fil-key="chat:${chat.id}"]`)
       await expect(row).toBeVisible()
       await expectSavedStream(page, stream)
@@ -112,7 +113,7 @@ for (const view of ['conversation', 'fil'] as const) {
 
       await page.route('**/api/chats**', route => route.abort())
       await page.reload()
-      await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+      await showWholeFil(page)
       await expect(row).toBeVisible()
       // Persist the restored reading position before another offline load.
       const savedAfter = await page.evaluate(() => {
@@ -124,7 +125,7 @@ for (const view of ['conversation', 'fil'] as const) {
       if (view === 'conversation')
         await expectSavedStream(page, stream, savedAfter)
       await page.reload()
-      await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+      await showWholeFil(page)
       await expect(row).toBeVisible()
       if (view === 'conversation')
         await expect(page.locator('.activity-message').getByText('Saved offline navigation conversation', { exact: true }).first()).toBeVisible()
@@ -147,7 +148,7 @@ test('returning from the Fil restores a saved conversation before its stream res
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(workspacePath(`/chats/${detail.slug}`))
     await authenticateWorkspace(page)
-    await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+    await showWholeFil(page)
     const message = page.locator('.activity-message').getByText('Saved across the Fil', { exact: true }).first()
     await expect(message).toBeVisible()
     await expectSavedStream(page, `/chats/${detail.slug}/stream`)
@@ -158,7 +159,7 @@ test('returning from the Fil restores a saved conversation before its stream res
       await pending
       await route.continue()
     })
-    await page.getByRole('complementary', { name: 'Fil' }).locator(`[data-fil-key="chat:${chat.id}"]`).click()
+    await filList(page).locator(`[data-fil-key="chat:${chat.id}"]`).click()
     await expect(message).toBeVisible()
     await expect(page.getByText('Loading conversation…', { exact: true })).toHaveCount(0)
   }
@@ -176,12 +177,12 @@ test('the Fil keeps receiving conversations after a missing deep link fails', as
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(workspacePath(`/chats/${missing}`))
   await authenticateWorkspace(page)
-  await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
   await failed
 
   const chat = await workspace.api('/api/chats', 'POST', {})
   try {
-    await expect(page.getByRole('complementary', { name: 'Fil' }).locator(`[data-fil-key="chat:${chat.id}"]`)).toBeVisible()
+    await expect(filList(page).locator(`[data-fil-key="chat:${chat.id}"]`)).toBeVisible()
   }
   finally {
     await workspace.api(`/api/chats/${chat.id}`, 'DELETE', { confirm: true })
@@ -229,9 +230,9 @@ test('switching conversations never shows the previous one and reopens saved one
   // Opened by identifier: the copy is saved where the Fil's slug link finds it.
   await page.goto(workspacePath(`/chats/${first.id}`))
   await authenticateWorkspace(page)
-  await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
   await expect(page.locator('.activity-message').getByText('First conversation message', { exact: true }).first()).toBeVisible({ timeout: 30000 })
-  const fil = page.getByRole('complementary', { name: 'Fil' })
+  const fil = filList(page)
   for (const chat of [first, second])
     await expect(fil.locator(`[data-fil-key="chat:${chat.id}"]`)).toBeVisible()
   const switches = [
@@ -278,7 +279,7 @@ test('a slow conversation opens on a loader, then returns to the previous readin
 
   await page.goto(workspacePath(`/chats/${first.slug}`))
   await authenticateWorkspace(page)
-  await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
   const previous = page.locator('.activity-message').getByText('Keep this conversation saved', { exact: true }).first()
   await expect(previous).toBeAttached()
   const scroller = page.getByRole('region', { name: 'Activity output' })
@@ -332,7 +333,7 @@ test('an outdated saved conversation shows at once and says it is updating', asy
 
   await page.goto(workspacePath(`/chats/${first.slug}`))
   await authenticateWorkspace(page)
-  await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
   await expect(page.locator('.activity-message').getByText('Outdated conversation question', { exact: true }).first()).toBeVisible()
   await page.locator(`[data-fil-key="chat:${second.id}"]`).click()
   await expect(page.locator('.activity-message').getByText('Another conversation', { exact: true }).first()).toBeVisible()
@@ -385,7 +386,7 @@ test('opening a failed conversation from another conversation keeps the Fil moun
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Navigation shell proof' })
   await page.goto(workspacePath(`/chats/${chat.slug}`))
   await authenticateWorkspace(page)
-  await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
   await expect(page.locator('.activity-message').getByText('Navigation shell proof', { exact: true }).first()).toBeVisible()
   const fil = page.locator('.fil')
   await fil.evaluate(element => element.setAttribute('data-navigation-probe', 'mounted'))

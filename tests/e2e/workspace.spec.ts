@@ -6,6 +6,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { openSettings, signOutFromMenu } from './navigation'
 import { runSchedule, startConversation } from './schedule-fixture'
 
 test.describe.configure({ mode: 'serial' })
@@ -39,8 +40,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await page.setViewportSize({ width: 1280, height: 720 })
   await page.emulateMedia({ colorScheme: 'light' })
   await authenticateWorkspace(page)
-  await page.getByRole('link', { name: 'Atelier', exact: true }).click()
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+  await openSettings(page, 'Agents')
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await page.getByLabel('Name', { exact: true }).fill('Release engineer')
   await createAgent(page)
@@ -117,8 +117,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   const ruleSheet = page.getByRole('dialog', { name: 'Weekly dependency review', exact: true })
   await ruleSheet.getByRole('button', { name: 'Close', exact: true }).click()
   await expect(ruleSheet).toHaveCount(0)
-  await page.getByRole('link', { name: 'Atelier', exact: true }).click()
-  await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+  await signOutFromMenu(page)
   await expect(
     page.getByLabel('Email address'),
   ).toBeVisible()
@@ -131,8 +130,7 @@ test('edits supporting files and cancels work without losing history', async ({
 }) => {
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
-  await page.getByRole('link', { name: 'Atelier', exact: true }).click()
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Skills', exact: true }).click()
+  await openSettings(page, 'Skills')
   await page.getByRole('button', { name: 'Edit review', exact: true }).click()
   await page.getByRole('button', { name: 'New file', exact: true }).click()
   await page.getByLabel('New file path').fill('references/checks.md')

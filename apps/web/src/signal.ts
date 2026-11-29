@@ -239,6 +239,29 @@ export function filViews(fil: Fil) {
   return { unread: all.filter(isUnread), ongoing, all }
 }
 
+export type FilSectionKey = 'needs' | 'unread' | 'running' | 'waiting' | 'recent'
+
+export interface FilSection {
+  key: FilSectionKey
+  label: string
+  items: FilItem[]
+}
+
+/**
+ * The Fil as one list in sections, most urgent first: what needs an answer or a decision,
+ * finished work not read yet, live work, waits, then everything else. Empty sections are left out.
+ */
+export function filSections(fil: Fil): FilSection[] {
+  const sections: FilSection[] = [
+    { key: 'needs', label: 'Needs you', items: fil.forYou.filter(item => item.kind !== 'unread') },
+    { key: 'unread', label: 'Unread', items: fil.forYou.filter(item => item.kind === 'unread') },
+    { key: 'running', label: 'Running', items: fil.live },
+    { key: 'waiting', label: 'Waiting', items: fil.waiting },
+    { key: 'recent', label: 'Recent', items: fil.recent },
+  ]
+  return sections.filter(section => section.items.length)
+}
+
 /**
  * Rows in reading order, each delegated conversation right below the conversation that
  * started it when both are listed. One that started without its requester in the list stays

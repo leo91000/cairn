@@ -9,6 +9,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { filList, showWholeFil } from './navigation'
 import { startConversation } from './schedule-fixture'
 
 // An unopened successful turn and a failed conversation beside another result.
@@ -35,28 +36,26 @@ async function capture(page: Page, testInfo: TestInfo, name: string) {
 
 const unreadOf = async (workspace: Workspace, id: string) => (await workspace.api('/api/chats')).find((chat: { id: string }) => chat.id === id)?.unread
 
-test('compact tabs acknowledge results and errors on desktop and phone', async ({ page, workspace }, testInfo) => {
+test('Fil sections acknowledge results and errors on desktop and phone', async ({ page, workspace }, testInfo) => {
   test.setTimeout(150000)
   const { chat, notes } = await seed(workspace)
   await useRelayForHttpMocks(page)
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
-  const inbox = page.getByRole('region', { name: 'À lire', exact: true })
-  const conversation = inbox.locator(`[data-fil-key="chat:${chat.id}"]`)
+  const inbox = filList(page)
+  const conversation = inbox.getByRole('region', { name: 'Unread', exact: true }).locator(`[data-fil-key="chat:${chat.id}"]`)
   await expect(conversation).toHaveAttribute('data-unread', '')
   await expect(conversation.getByRole('img', { name: 'Unread' })).toBeVisible()
   await expect(page.locator('.fil-preview')).toHaveCount(0)
   await expect(inbox.getByText('Nightly security audit', { exact: true })).toBeVisible()
-  await expect(page.getByRole('tab', { name: 'À lire 3', exact: true })).toBeVisible()
-  const rail = page.getByRole('navigation', { name: 'Workspace navigation' })
-  await expect(rail.getByRole('link', { name: 'Fil', exact: true })).toHaveAttribute('aria-description', '3 to read')
+  await expect(inbox.locator('[data-unread]')).toHaveCount(3)
   await expectSingleScroll(page)
   await capture(page, testInfo, 'compact-fil-desktop-dark')
   await page.emulateMedia({ colorScheme: 'light' })
   await capture(page, testInfo, 'compact-fil-desktop-light')
   await page.setViewportSize({ width: 390, height: 844 })
-  await expect(page.getByRole('navigation', { name: 'Quick navigation' })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: 'Quick navigation' }).getByRole('link', { name: 'Fil', exact: true })).toHaveAttribute('aria-description', '3 to read')
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
   await capture(page, testInfo, 'compact-fil-mobile')
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -83,9 +82,10 @@ test('compact tabs acknowledge results and errors on desktop and phone', async (
     await page.unroute(streamRoute)
   }
 
-  await expect(conversation).toHaveCount(0)
-  await page.getByRole('tab', { name: 'Tout', exact: true }).click()
-  const all = page.getByRole('region', { name: 'Tout', exact: true })
+  // Read, it leaves Unread for Recent, still listed while it is open.
+  await expect(inbox.getByRole('region', { name: 'Recent', exact: true }).locator(`[data-fil-key="chat:${chat.id}"]`)).toHaveCount(1)
+  await showWholeFil(page)
+  const all = filList(page)
   await expect(all.locator(`[data-fil-key="chat:${chat.id}"]`)).not.toHaveAttribute('data-unread')
   await expect(all.locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Finished')
 
@@ -97,8 +97,8 @@ test('compact tabs acknowledge results and errors on desktop and phone', async (
   await page.getByRole('button', { name: 'Mark all as read', exact: true }).click()
   await expect.poll(() => unreadOf(workspace, notes.id)).toBe(false)
   await expect(all.locator(`[data-fil-key="chat:${notes.id}"]`)).toBeVisible()
-  await page.getByRole('tab', { name: 'À lire', exact: true }).click()
-  await expect(inbox.locator('[data-fil-key]')).toHaveCount(0)
+  await expect(inbox.getByRole('region', { name: 'Unread', exact: true })).toHaveCount(0)
+  await expect(inbox.locator('[data-unread]')).toHaveCount(0)
   await capture(page, testInfo, 'compact-fil-all-read')
 })
 
@@ -121,7 +121,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     expect(page.url()).toBe(location)
     await expect(page.getByRole('menu')).toHaveCount(0)
 
-    await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+    await showWholeFil(page)
     await expect(row).toBeVisible()
     await expect(row).not.toHaveAttribute('data-unread')
     await expect(row.getByRole('button', { name: /^Open “/ })).toBeVisible()
@@ -141,7 +141,7 @@ test.describe('native touch search selection', () => {
     await authenticateWorkspace(page)
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     await composer.fill('Keep the touch draft until selection')
-    await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+    await showWholeFil(page)
     await page.getByRole('button', { name: 'Search workspace', exact: true }).click()
     const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
     await palette.getByRole('combobox', { name: 'Search', exact: true }).fill('Native touch')

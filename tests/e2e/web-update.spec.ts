@@ -94,16 +94,16 @@ test('offers recovery when Connections cannot load after a deployment', async ({
     return route.fulfill({ path: file, headers: { 'cache-control': 'no-store' } })
   })
   await account(page)
-  await page.goto(`${webUrl}/installations/demo/atelier`)
-  await expect(page.getByRole('heading', { name: 'Atelier', exact: true })).toBeVisible()
+  await page.goto(`${webUrl}/installations/demo/settings`)
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Reload Cairn' })).toHaveCount(0)
   deployed = true
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Connections', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Integrations', exact: true }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'Reload Cairn' })).toContainText('This page couldn’t load.')
-  await expect(page).toHaveURL(`${webUrl}/installations/demo/atelier`)
-  await expect(page.getByRole('heading', { name: 'Atelier', exact: true })).toBeVisible()
+  await expect(page).toHaveURL(`${webUrl}/installations/demo/settings`)
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
   await page.screenshot({ path: test.info().outputPath('web-update.png') })
   await page.getByRole('button', { name: 'Reload Cairn' }).click()
   await expect(page).toHaveURL(`${webUrl}/installations/demo/connections`)
@@ -114,8 +114,8 @@ test('offers recovery when Connections cannot load after a deployment', async ({
 
 test('keeps a failed initial route recoverable without a reload loop', async ({ page, webUrl }) => {
   await account(page)
-  await page.route('**/assets/Atelier-*.js', route => route.abort('failed'))
-  const destination = `${webUrl}/installations/demo/atelier?view=resources#projects`
+  await page.route('**/assets/Settings-*.js', route => route.abort('failed'))
+  const destination = `${webUrl}/installations/demo/settings?view=account#profile`
   let documents = 0
   page.on('request', request => documents += Number(request.isNavigationRequest()))
   await page.goto(destination)
@@ -124,9 +124,9 @@ test('keeps a failed initial route recoverable without a reload loop', async ({ 
   await page.getByRole('button', { name: 'Reload Cairn' }).click()
   await expect(page.getByRole('button', { name: 'Reload Cairn' })).toBeVisible()
   expect(documents).toBe(2)
-  await page.unroute('**/assets/Atelier-*.js')
+  await page.unroute('**/assets/Settings-*.js')
   await page.getByRole('button', { name: 'Reload Cairn' }).click()
-  await expect(page.getByRole('heading', { name: 'Atelier', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
   await expect(page).toHaveURL(destination)
   expect(documents).toBe(3)
 })

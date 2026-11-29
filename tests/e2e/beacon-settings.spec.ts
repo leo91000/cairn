@@ -7,6 +7,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { openSettings, sidebar } from './navigation'
 
 test('an explicit performance opt-out survives focus when browser storage writes fail', async ({ page }) => {
   await page.addInitScript(() => {
@@ -63,9 +64,8 @@ test('the header and settings sections support keyboard navigation, deep links a
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/'))
   await signIn(page)
-  const header = page.getByRole('banner', { name: 'Current installation' })
-  await expect(header.getByText('Installation options', { exact: true })).toHaveCount(0)
-  await header.getByRole('button', { name: 'Installation settings', exact: true }).click()
+  await expect(page.getByText('Installation options', { exact: true })).toHaveCount(0)
+  await openSettings(page, 'Installation')
   await expect(page).toHaveURL(/\/settings\/installation$/)
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Worker environment', exact: true })).toBeVisible()
@@ -76,7 +76,7 @@ test('the header and settings sections support keyboard navigation, deep links a
   expect(nameField!.x).toBeCloseTo(general!.x, 0)
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
 
-  const account = header.getByRole('button', { name: 'Account', exact: true })
+  const account = sidebar(page).getByRole('button', { name: 'Account', exact: true })
   await account.press('ArrowDown')
   const menu = page.getByRole('menu', { name: 'Account', exact: true })
   await expect(menu.getByRole('menuitem', { name: 'Account settings', exact: true })).toBeFocused()
@@ -245,7 +245,7 @@ test('an installation awaiting an update still permits account and installation 
   })
   await page.reload()
   await expect(page.getByRole('alert')).toContainText('Mise à jour nécessaire')
-  await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+  await openSettings(page, 'Installation')
   await expect(page.getByRole('heading', { name: 'General', exact: true })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Members & invitations', exact: true })).toBeVisible()
   await expect(page.getByRole('alert')).toHaveCount(1)
@@ -294,13 +294,12 @@ test('account method changes keep header actions disabled while the request is p
   })
   try {
     await page.goto(workspacePath('/settings/account'))
-    const header = page.getByRole('banner', { name: 'Current installation' })
-    await expect(header.getByRole('combobox', { name: 'Current installation', exact: true })).toHaveCount(0)
+    const panel = sidebar(page)
+    await expect(panel.getByRole('combobox', { name: 'Current installation', exact: true })).toHaveCount(0)
     await page.getByRole('button', { name: 'Remove Backup key', exact: true }).click()
-    await expect(header.getByRole('button', { name: 'Installation settings', exact: true })).toBeDisabled()
-    await expect(header.getByRole('button', { name: 'Account', exact: true })).toBeDisabled()
+    await expect(panel.getByRole('button', { name: 'Account', exact: true })).toBeDisabled()
     finish()
-    await expect(header.getByRole('button', { name: 'Installation settings', exact: true })).toBeEnabled()
+    await expect(panel.getByRole('button', { name: 'Account', exact: true })).toBeEnabled()
   }
   finally {
     finish()
@@ -318,8 +317,7 @@ test('temporary HTTP failures stay quiet and settings finish loading after recov
     else
       await route.continue()
   })
-  const header = page.getByRole('banner', { name: 'Current installation' })
-  await header.getByRole('button', { name: 'Installation settings', exact: true }).click()
+  await openSettings(page, 'Installation')
   const notice = page.getByRole('status').filter({ hasText: 'Connection lost · reconnecting…' })
   await expect(notice).toBeVisible()
   await expect(page.getByRole('alert').filter({ hasText: 'Installation busy.' })).toHaveCount(0)

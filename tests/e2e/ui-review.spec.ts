@@ -10,6 +10,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { showWholeFil } from './navigation'
 
 test('reviews the open workspace layout and compact chat controls across themes and sizes', async ({ page, workspace }, testInfo) => {
   test.setTimeout(90000)
@@ -212,6 +213,6 @@ test('reviews fresh project sources and explicit blocked outcomes', async ({ pag
   }
 
   await page.goto(workspacePath('/'))
-  await page.getByRole('tab', { name: 'Tout' }).click()
+  await showWholeFil(page)
   await expect(page.locator(`[data-fil-key="chat:${run.taskId}"]`)).toContainText('Blocked')
 })

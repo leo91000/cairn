@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
+import { signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 
 test('installation subdomains preserve browser drafts and canonical account access', async ({ page: initialPage, browser, browserName }, testInfo) => {
@@ -171,7 +172,7 @@ test('installation subdomains preserve browser drafts and canonical account acce
     const pendingMailboxes = await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-draft-transfer:')))
     expect(pendingMailboxes).toEqual([])
     if (browserName === 'webkit') {
-      await page.getByRole('navigation', { name: 'Workspace navigation', exact: true }).getByRole('button', { name: 'Sign out', exact: true }).click()
+      await signOutFromMenu(page)
       await expect(page).toHaveURL(`${origin}/`)
       await page.goto(`${hostedOrigin}/beacon.html`)
       await expect(page.getByLabel('Email address')).toBeVisible()
@@ -219,7 +220,7 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await page.getByRole('button', { name: 'Confirm with a passkey', exact: true }).click()
     await expect(page).toHaveURL(`${hostedOrigin}/settings/sensitive`)
     await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
-    await page.getByRole('navigation', { name: 'Workspace navigation', exact: true }).getByRole('button', { name: 'Sign out', exact: true }).click()
+    await signOutFromMenu(page)
     await expect(page).toHaveURL(`${origin}/`)
     await page.goto(`${hostedOrigin}/beacon.html`)
     await expect(page.getByLabel('Email address')).toBeVisible()
@@ -230,7 +231,7 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await page.getByRole('button', { name: 'Sign in with a passkey', exact: true }).click()
     await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
-    await page.getByRole('navigation', { name: 'Workspace navigation', exact: true }).getByRole('button', { name: 'Sign out', exact: true }).click()
+    await signOutFromMenu(page)
     await expect(page).toHaveURL(`${origin}/`)
     const oauthDeepLink = `${hostedOrigin}/chats/${chat.slug}?source=oauth#reply`
     await page.goto(oauthDeepLink)

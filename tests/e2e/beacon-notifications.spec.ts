@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { expireAccountProof } from './beacon-relay-fixture'
+import { openSettings } from './navigation'
 
 test('a browser registers once for all Cairn installations and can disable account push', async ({ page, context }) => {
   test.setTimeout(120000)
@@ -167,7 +168,7 @@ test('a browser registers once for all Cairn installations and can disable accou
     await page.getByRole('link', { name: 'Fil', exact: true }).first().click()
     await page.goto(`${firstInstallation}settings/installation`)
     await expect(page.getByRole('heading', { name: 'Question notifications', exact: true })).toHaveCount(0)
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const secondCode = await page.getByLabel('Installation claim code').inputValue()
     start('target/debug/cairn', {

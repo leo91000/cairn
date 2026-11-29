@@ -13,6 +13,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { showWholeFil } from './navigation'
 import { projectResumeDiagnostic, RESUME_DIAGNOSTIC_MARKER } from './resume-diagnostic'
 
 type ResumeDiagnosticWindow = Window & {
@@ -331,7 +332,7 @@ for (const entry of ['command', 'workspace link', 'search draft'] as const) {
     }
     else {
       if (entry === 'search draft')
-        await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+        await showWholeFil(page)
       await page.keyboard.press('Control+k')
       const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
       if (entry === 'search draft') {
@@ -379,7 +380,7 @@ test('workspace search keeps pointer cancellation and keyboard selection after a
   await authenticateWorkspace(page)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await composer.fill('Keep this draft until I choose')
-  await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
   const filDecoy = page.getByRole('button', { name: 'Open “Pointer cancellation decoy”', exact: true, includeHidden: true })
   await expect(filDecoy).toHaveCount(1)
   await page.keyboard.press('Control+k')

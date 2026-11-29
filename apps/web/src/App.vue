@@ -3,6 +3,7 @@ import type { IconName } from './icons'
 import type Chats from './views/Chats.vue'
 import {
   computed,
+  inject,
   nextTick,
   onBeforeUnmount,
   onMounted,
@@ -20,23 +21,28 @@ import {
   state,
 } from './api'
 import { useChatList } from './chat-list'
+import AccountMenu from './components/AccountMenu.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import FilColumn from './components/FilColumn.vue'
 import Icon from './components/Icon.vue'
+import InstallationHeader from './components/InstallationHeader.vue'
+import SettingsNav from './components/SettingsNav.vue'
 import ShortcutSheet from './components/ShortcutSheet.vue'
-import ThemeControl from './components/ThemeControl.vue'
 import {
+  Activity,
+  ArrowLeft,
   Check,
   Inbox,
-  Keyboard,
-  Layers,
   LoaderCircle,
   LogOut,
   Plus,
   Search,
+  Settings,
   Zap,
 } from './icons'
+import { installationKey } from './installation-context'
 import { localReads } from './reads'
+import { integrationPage, settingsPage } from './settings-paths'
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filViews } from './signal'
 import { workspaceActionsKey } from './workspace-actions'
@@ -74,54 +80,58 @@ async function openTrash() {
   conversationView.value?.openTrash?.()
 }
 
-// The three places of « Signal »: the Fil (home and conversations), Rules and the Atelier.
-const atelierPaths = ['/atelier', '/agents', '/projects', '/skills', '/mcps', '/connections', '/plugins', '/nodes', '/settings', '/runs']
-const atelierSections = computed(() => [
-  { to: '/agents', label: 'Agents' },
-  { to: '/projects', label: 'Projects' },
-  { to: '/skills', label: 'Skills' },
-  { to: '/mcps', label: 'MCPs' },
+// One sidebar holds the whole navigation: the installation, new work, search, Rules, the run journal
+// and the Fil, with the account at its foot. The Settings mode replaces it with what equips the
+// agents and configures Cairn. Phones keep their dock with the Fil, Rules and Settings.
+const installation = inject(installationKey, null)
+const settingsMode = computed(() => settingsPage(route.path))
+const integrations = computed(() => [
   { to: '/connections', label: 'Connections' },
   { to: '/plugins', label: 'Plugins' },
-  { to: '/runs', label: 'Runs' },
-  { to: '/nodes', label: 'Nodes' },
-  { to: '/settings', label: 'Settings' },
+  { to: '/mcps', label: 'MCPs' },
 ].filter(item => state.installationRole === 'owner' || !ownerPage(item.to)))
-const atelierSection = computed(() => atelierSections.value.find(item => route.path === item.to || (item.to === '/plugins' && route.path.startsWith('/plugins/')) || (item.to === '/settings' && route.path.startsWith('/settings/'))))
-const atelierOverview = computed(() => route.path === '/atelier')
+const integrationSection = computed(() => integrationPage(route.path) && !route.path.startsWith('/mcps/callback') && !route.path.startsWith('/plugins/oauth/')
+  ? integrations.value.find(item => route.path === item.to || route.path.startsWith(`${item.to}/`))
+  : undefined)
+// Leaving the Settings mode returns to the last page outside it.
+const workspacePath = ref('/')
+watch(() => route.fullPath, () => {
+  if (!settingsPage(route.path))
+    workspacePath.value = route.fullPath
+}, { immediate: true })
+
+const phoneQuery = window.matchMedia('(width <= 640px)')
+const phone = ref(phoneQuery.matches)
+const onPhone = () => phone.value = phoneQuery.matches
 const places: Array<{
   to: string
   label: string
   icon: IconName
-  keys: string
 }> = [
   {
     to: '/',
     label: 'Fil',
     icon: Inbox,
-    keys: 'G F',
   },
   {
     to: '/rules',
     label: 'Rules',
     icon: Zap,
-    keys: 'G R',
   },
   {
-    to: '/atelier',
-    label: 'Atelier',
-    icon: Layers,
-    keys: 'G A',
+    to: '/settings',
+    label: 'Settings',
+    icon: Settings,
   },
 ]
 watch(() => [state.installationRole, route.path], () => {
   if (state.installationRole === 'member' && ownerPage(route.path))
-    void router.replace('/atelier')
+    void router.replace('/settings')
 }, { immediate: true })
 
 const filPage = computed(() => route.path === '/')
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
-const place = computed(() => filPage.value || route.path.startsWith('/chats') ? 0 : route.path.startsWith('/rules') ? 1 : atelierPaths.some(path => route.path.startsWith(path)) ? 2 : -1)
+const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value || route.path.startsWith('/runs') ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.
 // The agent page keeps its own save bar at the bottom.
 const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || /^\/runs\/./.test(route.path) || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/'))
@@ -150,6 +160,7 @@ function visible() {
 }
 
 onMounted(async () => {
+  phoneQuery.addEventListener('change', onPhone)
   document.addEventListener('keydown', key)
   document.addEventListener('visibilitychange', visible)
   usableTimer = window.setInterval(visible, USABLE_REFRESH_MS)
@@ -164,6 +175,7 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  phoneQuery.removeEventListener('change', onPhone)
   document.removeEventListener('keydown', key)
   document.removeEventListener('visibilitychange', visible)
   window.clearInterval(usableTimer)
@@ -197,7 +209,7 @@ function key(event: KeyboardEvent) {
   if (chord && Date.now() - chord < 1200) {
     chord = 0
     chordHint.value = false
-    const destination = { f: '/', r: '/rules', a: '/atelier' }[letter]
+    const destination = { f: '/', r: '/rules', s: '/settings' }[letter]
     if (destination) {
       event.preventDefault()
       void router.push(destination)
@@ -248,93 +260,117 @@ function openShortcuts() {
       <Icon :name="LoaderCircle" :size="12" class="animate-spin motion-reduce:animate-none" />
       Connection lost · reconnecting…
     </p>
-    <nav class="rail z-30 flex w-19 shrink-0 flex-col items-center gap-1 border-r border-line bg-canvas pb-4 pt-4 phone:hidden" aria-label="Workspace navigation">
-      <RouterLink to="/" class="press mb-4 grid size-10 place-items-center rounded-xl" aria-label="Cairn home">
-        <img
-          src="/brand/cairn-app-dark.svg"
-          alt=""
-          width="40"
-          height="40"
-        >
-      </RouterLink>
-      <div class="relative flex flex-col gap-1">
-        <span v-if="place >= 0" class="rail-pill absolute left-0 top-0 h-15 w-15 rounded-2xl bg-surface shadow-arcade" :style="{ transform: `translateY(${place * 64}px)` }" />
-        <RouterLink
-          v-for="(item, index) in places"
-          :key="item.to"
-          :to="item.to"
-          class="rail-item relative grid h-15 w-15 place-items-center rounded-2xl text-muted transition-colors hover:text-ink"
-          :class="{ 'text-ink!': place === index }"
-          :aria-current="place === index ? 'page' : undefined"
-          :aria-label="item.label"
-          :aria-description="index === 0 && filBadge ? filBadgeLabel : undefined"
-          :data-tip="item.label"
-          :data-kbd="item.keys"
-          data-side="right"
-        >
-          <span class="relative flex flex-col items-center gap-1">
-            <Icon :name="item.icon" :size="20" />
-            <span class="text-[10.5px] font-semibold">{{ item.label }}</span>
-            <span
-              v-if="index === 0 && filBadge"
-              class="absolute -right-2.5 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-bold"
-              :class="needsYou ? 'bg-coral text-white' : 'bg-accent text-surface'"
-              aria-hidden="true"
-              :title="filBadgeLabel"
-            >{{ filBadge }}</span>
-          </span>
+    <aside class="sidebar z-30 flex w-68 shrink-0 flex-col border-r border-line bg-sidebar phone:hidden" aria-label="Sidebar">
+      <template v-if="!settingsMode">
+        <div class="px-3.5 pb-2 pt-3.5">
+          <InstallationHeader v-if="installation?.current.value" sidebar />
+          <RouterLink
+            v-else
+            to="/"
+            class="press grid size-8 place-items-center rounded-[9px]"
+            aria-label="Cairn home"
+          >
+            <img
+              src="/brand/cairn-app-dark.svg"
+              alt=""
+              width="32"
+              height="32"
+            >
+          </RouterLink>
+        </div>
+        <nav class="flex flex-col gap-px px-2.5" aria-label="Workspace navigation">
+          <RouterLink v-slot="{ href }" to="/chats" custom>
+            <a
+              :href="href"
+              class="press mb-2 flex h-9.5 items-center gap-2 rounded-[10px] bg-accent px-3 text-[13.5px] font-semibold text-surface shadow-[0_8px_18px_-10px_var(--color-accent)]"
+              data-tip="New conversation"
+              data-kbd="C"
+              data-side="right"
+              @click="followNewConversation"
+            >
+              <Icon :name="Plus" :size="17" />New conversation<kbd class="keycap ml-auto border-surface/30! bg-transparent! text-surface/80!">C</kbd>
+            </a>
+          </RouterLink>
+          <button
+            type="button"
+            class="sidebar-item"
+            aria-label="Search workspace"
+            @click="paletteOpen = true"
+          >
+            <Icon :name="Search" :size="16" />Search<kbd class="keycap ml-auto">{{ modifier }} K</kbd>
+          </button>
+          <RouterLink
+            to="/rules"
+            class="sidebar-item"
+            :class="{ 'sidebar-item-current': route.path.startsWith('/rules') }"
+            :aria-current="route.path.startsWith('/rules') ? 'page' : undefined"
+            data-tip="Rules"
+            data-kbd="G R"
+            data-side="right"
+          >
+            <Icon :name="Zap" :size="16" />Rules
+          </RouterLink>
+          <RouterLink
+            to="/runs"
+            class="sidebar-item"
+            :class="{ 'sidebar-item-current': route.path.startsWith('/runs') }"
+            :aria-current="route.path.startsWith('/runs') ? 'page' : undefined"
+          >
+            <Icon :name="Activity" :size="16" />Runs
+          </RouterLink>
+        </nav>
+        <div class="mx-3.5 mt-2.5 border-t border-line" />
+        <FilColumn
+          v-if="!phone"
+          class="min-h-0 flex-1"
+          embedded
+          :chats="chats"
+          :selected="selectedChatId"
+        />
+      </template>
+      <template v-else>
+        <RouterLink :to="workspacePath" class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink">
+          <Icon :name="ArrowLeft" :size="16" />Back to Cairn
         </RouterLink>
-      </div>
-      <RouterLink v-slot="{ href }" to="/chats" custom>
-        <a
-          :href="href"
-          class="press mt-4 grid size-12 place-items-center rounded-full bg-accent text-surface shadow-[0_10px_24px_-10px_var(--color-accent)]"
-          aria-label="New conversation"
-          data-tip="New conversation"
-          data-kbd="C"
-          data-side="right"
-          @click="followNewConversation"
-        >
-          <Icon :name="Plus" :size="22" />
-        </a>
-      </RouterLink>
-      <div class="mt-auto flex flex-col items-center gap-1">
+        <p class="px-4.5 pb-3 pt-3 font-heading text-xl font-extrabold tracking-tight text-ink">
+          Settings
+        </p>
+        <SettingsNav class="min-h-0 flex-1 overflow-y-auto px-2.5 pb-4 [scrollbar-width:thin]" />
+      </template>
+      <footer class="flex items-center gap-1 border-t border-line px-2.5 py-2">
+        <AccountMenu
+          v-if="installation?.current.value"
+          :email="installation.current.value.email"
+          :disabled="installation.current.value.disabled"
+          labelled
+          shortcuts
+          @settings="installation.accountSettings()"
+          @sign-out="installation.signOut()"
+          @shortcuts="shortcutsOpen = true"
+        />
         <button
+          v-else
           type="button"
-          class="grid size-10 place-items-center rounded-xl text-muted hover:bg-hover hover:text-ink"
-          aria-label="Search workspace"
-          data-tip="Search"
-          :data-kbd="`${modifier} K`"
-          data-side="right"
-          @click="paletteOpen = true"
-        >
-          <Icon :name="Search" :size="19" />
-        </button>
-        <button
-          type="button"
-          class="grid size-10 place-items-center rounded-xl text-muted hover:bg-hover hover:text-ink"
-          aria-label="Keyboard shortcuts"
-          data-tip="Shortcuts"
-          data-kbd="?"
-          data-side="right"
-          @click="shortcutsOpen = true"
-        >
-          <Icon :name="Keyboard" :size="19" />
-        </button>
-        <ThemeControl compact />
-        <button
-          type="button"
-          class="grid size-10 place-items-center rounded-xl text-muted hover:bg-coral-soft hover:text-coral"
-          aria-label="Sign out"
-          data-tip="Sign out"
-          data-side="right"
+          class="flex h-9 flex-1 items-center gap-2 rounded-lg px-2 text-[13px] text-muted hover:bg-coral-soft hover:text-coral"
           :disabled="state.signingOut"
           @click="signOut"
         >
-          <Icon :name="LogOut" :size="18" />
+          <Icon :name="LogOut" :size="16" />Sign out
         </button>
-      </div>
-    </nav>
+        <RouterLink
+          to="/settings"
+          class="grid size-9 shrink-0 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink"
+          :class="{ 'bg-hover text-ink!': settingsMode }"
+          aria-label="Settings"
+          :aria-current="settingsMode ? 'page' : undefined"
+          data-tip="Settings"
+          data-kbd="G S"
+          data-side="top"
+        >
+          <Icon :name="Settings" :size="18" />
+        </RouterLink>
+      </footer>
+    </aside>
     <main
       class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
       :class="{
@@ -348,11 +384,11 @@ function openShortcuts() {
         'page-flush': route.path.startsWith('/agents/') || route.path.startsWith('/settings/coding-agents/'),
       }"
     >
-      <!-- Keep the Fil's filter, scroll and selection while its reading pane changes. -->
+      <!-- On phones the Fil is the home screen; it keeps its filter, scroll and selection while a conversation opens. -->
       <aside
-        v-if="filWorkspace"
-        class="w-88 shrink-0 border-r border-line bg-inset tablet:w-full tablet:border-0 tablet:bg-transparent"
-        :class="{ 'tablet:hidden': reading }"
+        v-if="filWorkspace && phone"
+        class="w-full shrink-0"
+        :class="{ hidden: reading }"
         aria-label="Fil"
       >
         <FilColumn
@@ -360,23 +396,14 @@ function openShortcuts() {
           :selected="selectedChatId"
         />
       </aside>
-      <nav v-if="atelierSection || atelierOverview" class="atelier-sections -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Atelier sections">
+      <nav v-if="integrationSection" class="integration-tabs -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Integrations">
         <RouterLink
-          to="/atelier"
-          class="press grid size-9 shrink-0 place-items-center rounded-full transition-colors"
-          :class="atelierOverview ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
-          :aria-current="atelierOverview ? 'page' : undefined"
-          aria-label="Atelier overview"
-        >
-          <Icon :name="Layers" :size="17" />
-        </RouterLink>
-        <RouterLink
-          v-for="item in atelierSections"
+          v-for="item in integrations"
           :key="item.to"
           :to="item.to"
           class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors"
-          :class="item === atelierSection ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
-          :aria-current="item === atelierSection ? 'page' : undefined"
+          :class="item === integrationSection ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
+          :aria-current="item === integrationSection ? 'page' : undefined"
         >
           {{ item.label }}
         </RouterLink>
@@ -409,6 +436,7 @@ function openShortcuts() {
         :class="{ 'text-ink!': place === index }"
         :aria-label="item.label"
         :aria-current="place === index ? 'page' : undefined"
+        :aria-description="index === 0 && filBadge ? filBadgeLabel : undefined"
       >
         <span class="relative flex flex-col items-center gap-0.5">
           <Icon :name="item.icon" :size="20" />
@@ -434,7 +462,7 @@ function openShortcuts() {
     </nav>
     <Transition name="signal-pop">
       <p v-if="chordHint" class="fixed bottom-6 left-1/2 z-40 m-0 flex -translate-x-1/2 items-center gap-2 rounded-full bg-bubble px-4 py-2 text-xs font-semibold text-on-bubble shadow-lift" role="status">
-        <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">R</kbd> Rules · <kbd class="keycap">A</kbd> Atelier
+        <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">R</kbd> Rules · <kbd class="keycap">S</kbd> Settings
       </p>
     </Transition>
   </div>
@@ -454,12 +482,15 @@ function openShortcuts() {
 </template>
 
 <style scoped>
-.rail-pill, .dock-pill { transition: transform 0.36s var(--ease-spring); }
+.dock-pill { transition: transform 0.36s var(--ease-spring); }
+.sidebar-item { display: flex; height: 2rem; align-items: center; gap: 0.625rem; border-radius: 0.5rem; padding-inline: 0.5rem; font-size: 13.5px; font-weight: 500; color: var(--color-muted); transition: color 0.15s, background-color 0.15s; }
+.sidebar-item:hover { background: var(--color-hover); color: var(--color-ink); }
+.sidebar-item-current { background: var(--color-surface); color: var(--color-ink); font-weight: 600; box-shadow: var(--shadow-arcade); }
 /* Each place rises in as it opens. */
 .page:not(.page-fil):not(.page-chat) > :deep(*) { animation: page-in 0.32s var(--ease-signal) both; }
 @keyframes page-in { from { opacity: 0; transform: translateY(6px); } }
 @media (prefers-reduced-motion: reduce) {
-  .rail-pill, .dock-pill { transition: none; }
+  .dock-pill { transition: none; }
   .page > :deep(*) { animation: none; }
 }
 </style>

@@ -16,6 +16,7 @@ import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { revokeMcpClient } from './mcp-revocation'
 import { NativeFixture } from './native-fixture'
+import { openSettings, sidebar } from './navigation'
 
 test('selects installations, remembers the last one and honours deep workspace URLs', async ({ page }) => {
   test.setTimeout(120000)
@@ -99,8 +100,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     }).toPass({ timeout: 15000 })
     await expect(page.getByRole('navigation', { name: 'Workspace navigation', exact: true })).toBeVisible()
     await expect(page.getByRole('combobox', { name: 'Current installation' })).toHaveCount(0)
-    await page.getByRole('link', { name: 'Atelier', exact: true }).first().click()
-    await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+    await openSettings(page, 'Agents')
     await expect(page).toHaveURL(/\/installations\/[^/]+\/agents$/)
     await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible()
     await page.reload()
@@ -134,7 +134,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await page.keyboard.press('Escape')
     await page.getByRole('link', { name: 'Agents', exact: true }).click()
     const firstUrl = page.url()
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const secondCode = await page.getByLabel('Installation claim code').inputValue()
     await expect(page.getByLabel('Installation command', { exact: true })).toHaveValue(`curl -fsSL '${url}/install.sh' | sudo bash -s -- --claim-code '${secondCode}'`)
@@ -194,7 +194,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await expect(selector).toHaveValue('Home')
     await page.goto(url)
     await expect(page).toHaveURL(firstUrl.replace(/agents$/, ''))
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Rename installation', exact: true }).click({ timeout: 7000 })
     const homeName = 'My home · Paris · Atelier de développement et de maintenance'
     await page.getByLabel('Installation name', { exact: true }).fill(homeName)
@@ -207,10 +207,9 @@ test('selects installations, remembers the last one and honours deep workspace U
       await page.emulateMedia({ colorScheme: theme })
       for (const width of [1440, 390, 320]) {
         await page.setViewportSize({ width, height: width === 320 ? 568 : 900 })
-        const banner = page.getByRole('banner', { name: 'Current installation', exact: true })
-        // Phones fold the installation bar into the Fil header and its Connection sheet.
+        // Phones fold the installation into the Fil header and its Connection sheet.
         if (width < 641) {
-          await expect(banner).toBeHidden()
+          await expect(sidebar(page)).toBeHidden()
           await page.goto(firstUrl.replace(/agents$/, ''))
           const header = page.getByRole('group', { name: 'Installation', exact: true })
           await expect(header.getByRole('status', { name: 'Installation availability', exact: true })).toHaveText('Online')
@@ -219,7 +218,7 @@ test('selects installations, remembers the last one and honours deep workspace U
         }
         else {
           await page.goto(settingsUrl)
-          expect((await banner.boundingBox())!.height).toBeLessThan(80)
+          await expect(sidebar(page).getByRole('group', { name: 'Installation', exact: true })).toBeVisible()
         }
 
         await expect(selector).toHaveAttribute('title', homeName)
@@ -322,8 +321,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await page.getByRole('button', { name: 'Enable public link', exact: true }).click()
     const publicArtifactUrl = await page.getByRole('textbox', { name: 'Public link', exact: true }).inputValue()
     await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
-    await page.getByRole('link', { name: 'Atelier', exact: true }).first().click()
-    await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+    await openSettings(page, 'Agents')
     await page.getByRole('link', { name: 'Edit Main agent', exact: true }).click()
     await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Identity & instructions/ }).click()
     const portrait = page.getByRole('region', { name: 'Agent portrait' })
@@ -332,7 +330,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await expect(portrait.locator('img')).toHaveAttribute('src', /\/api\/installations\/[^/]+\/api\/agents\//)
     // The portrait is saved immediately: the agent page has nothing left to save.
     await expect(page.getByRole('region', { name: 'Unsaved changes' })).toHaveCount(0)
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await expect(page).toHaveURL(/\/installations\/[^/]+\/settings\/installation$/)
     await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'Conversation storage', exact: true })).toHaveCount(0)
@@ -395,11 +393,10 @@ test('selects installations, remembers the last one and honours deep workspace U
     for (const width of [1440, 390, 320]) {
       await page.setViewportSize({ width, height: 900 })
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-      const banner = page.getByRole('banner', { name: 'Current installation', exact: true })
       if (width < 641)
-        await expect(banner).toBeHidden()
+        await expect(sidebar(page)).toBeHidden()
       else
-        expect((await banner.boundingBox())!.height).toBeLessThan(80)
+        await expect(sidebar(page).getByRole('combobox', { name: 'Current installation', exact: true })).toBeVisible()
       await page.screenshot({ path: test.info().outputPath(`installation-selector-${width}.png`) })
     }
 
@@ -421,7 +418,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await expect.poll(async () => (await (await page.request.get(`${url}/api/installations`)).json())
       .find((entry: { name: string }) => entry.name === 'Office')
       ?.online).toBe(true)
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
     await expect(page.getByText('Its data stays on the machine.')).toBeVisible()

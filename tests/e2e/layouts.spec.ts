@@ -53,7 +53,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
   const runs = await page.request.get(`/api/installations/${workspace.installationId}/api/runs`).then(response => response.json())
   const run = runs.find((item: { status: string }) => item.status === 'succeeded')
 
-  // The rail (desktop) or the dock (phone) leads to the Fil, Rules and the Atelier.
+  // The sidebar (wide screens) or the dock (phones) leads to the Fil, Rules, Runs and the Settings mode.
   async function navigate(url: string) {
     const documentIdentity = randomUUID()
     await page.evaluate((identity) => {
@@ -62,31 +62,47 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     }, documentIdentity)
 
     const destination = url.startsWith('/runs/') ? '/runs' : url === '/settings/installation' ? '/settings' : url
-    const place = destination === '/' ? 'Fil' : destination === '/rules' ? 'Rules' : 'Atelier'
-    const navigation = page.getByRole('navigation', { name: /^(Workspace|Quick) navigation$/ }).filter({ visible: true })
-    if (!await navigation.count()) {
-      // Phone reading screens hide the dock. Return through their SPA controls:
-      // reloading here can race a poll and make WebKit report an access-control error.
-      const back = page.getByRole('link', { name: /^Back to (?:runs|agents)$/ }).or(
-        page.getByRole('button', { name: 'Back to settings', exact: true }),
-      )
-      await back.click()
-    }
-
-    await navigation.getByRole('link', { name: place, exact: true }).click()
-    const sections: Record<string, string> = {
-      '/runs': 'Runs',
+    const settingsSections: Record<string, string> = {
       '/agents': 'Agents',
       '/projects': 'Projects',
       '/skills': 'Skills',
-      '/connections': 'Connections',
-      '/settings': 'Settings',
-      '/mcps': 'MCPs',
+      '/connections': 'Integrations',
+      '/mcps': 'Integrations',
+      '/settings': 'Account',
     }
-    if (sections[destination]) {
-      await expect(page.getByRole('navigation', { name: 'Atelier sections' })).toBeVisible()
-      await page.getByRole('link', { name: sections[destination], exact: true }).first().click()
+    const sidebar = page.getByRole('complementary', { name: 'Sidebar', exact: true })
+    if (await sidebar.isVisible()) {
+      const back = sidebar.getByRole('link', { name: 'Back to Cairn', exact: true })
+      if (settingsSections[destination]) {
+        if (!await back.isVisible())
+          await sidebar.getByRole('link', { name: 'Settings', exact: true }).click()
+        await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: settingsSections[destination], exact: true }).click()
+      }
+      else {
+        if (await back.isVisible())
+          await back.click()
+        await sidebar.getByRole('link', { name: destination === '/' ? 'Fil' : destination === '/rules' ? 'Rules' : 'Runs', exact: true }).click()
+      }
     }
+    else {
+      const dock = page.getByRole('navigation', { name: 'Quick navigation' })
+      if (!await dock.isVisible()) {
+        // Phone reading screens hide the dock. Return through their SPA controls:
+        // reloading here can race a poll and make WebKit report an access-control error.
+        const back = page.getByRole('link', { name: /^Back to (?:runs|agents)$/ }).or(
+          page.getByRole('button', { name: 'Back to settings', exact: true }),
+        )
+        await back.click()
+      }
+
+      await dock.getByRole('link', { name: destination === '/' ? 'Fil' : destination === '/rules' ? 'Rules' : 'Settings', exact: true }).click()
+      const section = destination === '/runs' ? 'Runs' : settingsSections[destination]
+      if (section)
+        await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: section, exact: true }).click()
+    }
+
+    if (destination === '/mcps')
+      await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
 
     const headings: Record<string, string> = {
       '/': 'Fil',
@@ -303,9 +319,11 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await screenshot(`dock-${height}`)
   }
 
-  await dock.getByRole('link', { name: 'Atelier', exact: true }).click()
-  await page.getByRole('button', { name: 'Sign out' }).scrollIntoViewIfNeeded()
-  await expect(page.getByRole('button', { name: 'Sign out' })).toBeInViewport()
+  await dock.getByRole('link', { name: 'Settings', exact: true }).click()
+  const sections = page.getByRole('navigation', { name: 'Settings sections' })
+  await sections.getByRole('link', { name: 'Sensitive zone' }).scrollIntoViewIfNeeded()
+  await expect(sections.getByRole('link', { name: 'Sensitive zone' })).toBeInViewport()
+  await expect(dock).toBeInViewport()
   await dock.getByRole('link', { name: 'Rules', exact: true }).focus()
   await page.keyboard.press('Enter')
   await expect(dock.getByRole('link', { name: 'Rules', exact: true })).toHaveAttribute('aria-current', 'page')

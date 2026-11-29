@@ -7,11 +7,18 @@ import {
   useId,
   watch,
 } from 'vue'
-import { LogOut, Settings } from '../icons'
+import { Keyboard, LogOut, Settings } from '../icons'
 import Icon from './Icon.vue'
 
-const props = defineProps<{ email: string, disabled?: boolean }>()
-const emit = defineEmits<{ settings: [], signOut: [] }>()
+// `labelled` shows the email beside the avatar and opens the menu above it, at the foot of the
+// workspace sidebar; `shortcuts` adds the keyboard shortcuts there, since the sidebar has no button for them.
+const props = withDefaults(defineProps<{
+  email: string
+  disabled?: boolean
+  labelled?: boolean
+  shortcuts?: boolean
+}>(), { labelled: false, shortcuts: false })
+const emit = defineEmits<{ settings: [], signOut: [], shortcuts: [] }>()
 const id = useId()
 const root = ref<HTMLElement>()
 const trigger = ref<HTMLButtonElement>()
@@ -23,6 +30,15 @@ function place() {
   if (!open.value || !trigger.value)
     return
   const anchor = trigger.value.getBoundingClientRect()
+  if (props.labelled) {
+    const height = menu.value?.offsetHeight ?? 0
+    position.value = {
+      left: `${Math.max(12, Math.min(anchor.left, innerWidth - 244))}px`,
+      top: `${Math.max(12, anchor.top - height - 6)}px`,
+    }
+    return
+  }
+
   position.value = {
     left: `${Math.max(12, Math.min(anchor.right - 232, innerWidth - 244))}px`,
     top: `${anchor.bottom + 6}px`,
@@ -88,7 +104,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="shrink-0">
+  <div ref="root" :class="labelled ? 'min-w-0 flex-1' : 'shrink-0'">
     <button
       ref="trigger"
       type="button"
@@ -98,12 +114,19 @@ onBeforeUnmount(() => {
       :aria-expanded="open"
       :aria-controls="`${id}-menu`"
       :disabled="disabled"
-      class="grid size-11 place-items-center rounded-full border border-line bg-soft text-sm font-semibold text-accent hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-accent disabled:opacity-50"
+      class="focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-accent disabled:opacity-50"
+      :class="labelled ? 'flex w-full min-w-0 items-center gap-2.5 rounded-lg p-1 text-left hover:bg-hover' : 'grid size-11 place-items-center rounded-full border border-line bg-soft text-sm font-semibold text-accent hover:bg-hover'"
       @click="open ? close() : show()"
       @keydown.down.prevent="show()"
       @keydown.up.prevent="show(true)"
     >
-      {{ email.slice(0, 1).toUpperCase() }}
+      <template v-if="labelled">
+        <span class="grid size-8 shrink-0 place-items-center rounded-full border border-line bg-soft text-xs font-semibold text-accent">{{ email.slice(0, 1).toUpperCase() }}</span>
+        <span class="min-w-0 truncate text-[12.5px] font-medium text-ink">{{ email }}</span>
+      </template>
+      <template v-else>
+        {{ email.slice(0, 1).toUpperCase() }}
+      </template>
     </button>
     <div
       :id="`${id}-menu`"
@@ -123,6 +146,16 @@ onBeforeUnmount(() => {
         @click="close(); emit('settings')"
       >
         <Icon :name="Settings" :size="17" />Account settings
+      </button>
+      <button
+        v-if="shortcuts"
+        type="button"
+        role="menuitem"
+        tabindex="-1"
+        class="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm hover:bg-hover focus-visible:bg-soft focus-visible:outline-none"
+        @click="close(); emit('shortcuts')"
+      >
+        <Icon :name="Keyboard" :size="17" />Keyboard shortcuts
       </button>
       <div role="separator" class="my-1.5 border-t border-line" />
       <button

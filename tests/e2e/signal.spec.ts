@@ -14,6 +14,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { filList, showWholeFil } from './navigation'
 import { startConversation } from './schedule-fixture'
 
 test('fixture reads a run while another process holds the SQLite writer', async ({ workspace }) => {
@@ -55,7 +56,7 @@ async function signIn(page: Page) {
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   await expect(page.getByRole('heading', { name: 'Fil', exact: true }).first()).toBeVisible({ timeout: 30000 })
-  await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
 }
 
 async function capture(page: Page, testInfo: TestInfo, name: string) {
@@ -136,7 +137,7 @@ test.describe('hover previews', () => {
     await expect(tooltip).toBeHidden()
     await expect(trigger).toBeFocused()
 
-    await page.getByRole('tab', { name: 'Tout', exact: true }).focus()
+    await page.getByRole('button', { name: 'Mark all as read', exact: true }).focus()
     await trigger.focus()
     await page.keyboard.press('Escape')
     // Cover cancellation of the 350 ms opening timer, not only the rendered tooltip.
@@ -196,8 +197,8 @@ test('delegated conversations keep their requester in attention cards and live r
     })}\n\n`,
   }))
   await signIn(page)
-  const forYou = page.getByRole('region', { name: 'Tout', exact: true })
-  const live = page.getByRole('region', { name: 'Tout', exact: true })
+  const forYou = filList(page)
+  const live = filList(page)
   for (const [index, task] of tasks.entries()) {
     const section = index === tasks.length - 1 ? live : forYou
     const row = section.locator(`[data-fil-key="chat:${task.id}"]`)
@@ -235,7 +236,7 @@ test('automatic quota waits appear with scheduled resumptions without a deadline
     })}\n\n`,
   }))
   await signIn(page)
-  const waiting = page.getByRole('region', { name: 'Tout', exact: true })
+  const waiting = filList(page)
   const row = waiting.locator(`[data-fil-key="chat:${chat.id}"]`)
   await expect(row.getByText('Waiting for quota', { exact: true })).toBeVisible()
   await expect(row).toHaveAttribute('data-fil-kind', 'waiting')
@@ -265,7 +266,7 @@ test('exclusive suspension stays live and suppresses working indicators until re
   })
   try {
     await signIn(page)
-    const live = page.getByRole('region', { name: 'Tout', exact: true })
+    const live = filList(page)
     await expect(live.getByText('Suspended for exclusive work', { exact: true })).toBeVisible()
     await expect(live.getByText('Working', { exact: true })).toHaveCount(0)
     await expect(live.locator('.avatar-orbit')).toHaveCount(0)
@@ -287,49 +288,48 @@ test('exclusive suspension stays live and suppresses working indicators until re
   }
 })
 
-test('the Fil, rail and shortcuts lead through the workspace', async ({ page, workspace }, testInfo) => {
+test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page, workspace }, testInfo) => {
   test.setTimeout(120000)
   const { chat, audit } = await seed(workspace)
   await signIn(page)
 
-  const forYou = page.getByRole('region', { name: 'Tout', exact: true })
+  const forYou = filList(page)
   await expect(forYou.getByText('Nightly security audit', { exact: true })).toBeVisible()
   await expect(forYou.getByText('Failed', { exact: true })).toBeVisible()
   await forYou.getByRole('button', { name: 'More actions for “Nightly security audit”' }).click()
   await expect(page.getByRole('menuitem', { name: 'Snooze until…', exact: true })).toBeVisible()
   await page.keyboard.press('Escape')
-  const live = page.getByRole('region', { name: 'Tout', exact: true })
+  const live = filList(page)
   await expect(live.getByText('Working', { exact: true })).toBeVisible()
   await expect(live.locator('[data-fil-kind=running]')).toHaveCount(1)
-  const rail = page.getByRole('navigation', { name: 'Workspace navigation' })
-  const fil = rail.getByRole('link', { name: 'Fil', exact: true })
+  const fil = page.getByRole('link', { name: 'Fil', exact: true })
   await expect(fil).toHaveAttribute('aria-current', 'page')
-  await expect(fil).toHaveAttribute('aria-description', '1 to read')
   await expectSingleScroll(page)
   await capture(page, testInfo, 'signal-fil-desktop')
 
   // J selects the first item and Enter opens its conversation beside the Fil.
-  await page.getByRole('tab', { name: /^À lire/ }).click()
-  await page.getByRole('heading', { name: 'Fil', exact: true }).click()
   await page.keyboard.press('j')
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(workspacePath(`/chats/${audit.slug}`))
-  await expect(fil).toHaveAttribute('aria-current', 'page')
-  await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
   await expect(forYou.locator('[aria-current="page"]')).toContainText('Nightly security audit')
   await expect(page.getByRole('heading', { name: 'Nightly security audit' })).toBeVisible()
   await expectSingleScroll(page)
 
-  // G chords move between the three places.
+  // G chords move between the Fil, Rules and Settings.
   await page.keyboard.press('g')
   await page.keyboard.press('r')
   await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
   await page.keyboard.press('g')
-  await page.keyboard.press('a')
-  await expect(page.getByRole('heading', { name: 'Atelier', exact: true })).toBeVisible()
-  await expect(page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Atelier overview' })).toHaveAttribute('aria-current', 'page')
-  await expect(page.getByRole('region', { name: 'Resources' }).getByRole('link', { name: 'Agents', exact: true })).toBeVisible()
-  await capture(page, testInfo, 'signal-atelier-desktop')
+  await page.keyboard.press('s')
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
+  const sections = page.getByRole('navigation', { name: 'Settings sections' })
+  await expect(sections.getByRole('link', { name: 'Account', exact: true })).toHaveAttribute('aria-current', 'page')
+  await expect(sections.getByRole('link', { name: 'Agents', exact: true })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: 'Workspace navigation' })).toHaveCount(0)
+  await capture(page, testInfo, 'signal-settings-desktop')
+  await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
 
   await page.keyboard.press('Shift+Slash')
   const shortcuts = page.getByRole('dialog', { name: 'Keyboard shortcuts' })
@@ -355,7 +355,7 @@ test('the Fil, rail and shortcuts lead through the workspace', async ({ page, wo
   await page.keyboard.press('f')
   await live.getByRole('button', { name: /^Open “Keep watching the build/ }).click()
   await expect(page).toHaveURL(workspacePath(`/chats/${chat.slug}`))
-  await expect(page.getByRole('complementary', { name: 'Fil' }).locator('[aria-current="page"]')).toBeVisible()
+  await expect(filList(page).locator('[aria-current="page"]')).toBeVisible()
   const working = page.locator('.agent-working')
   await expect(working).toBeVisible({ timeout: 20000 })
   await expect(working).toHaveAttribute('aria-live', 'polite')
@@ -382,17 +382,17 @@ test('phones use the floating dock and read conversations full screen', async ({
   const dock = page.getByRole('navigation', { name: 'Quick navigation' })
   await expect(dock).toBeVisible()
   await expect(page.getByRole('navigation', { name: 'Workspace navigation' })).toBeHidden()
-  await expect(page.getByRole('region', { name: 'Tout', exact: true }).getByText('Nightly security audit', { exact: true }).first()).toBeVisible()
+  await expect(filList(page).getByText('Nightly security audit', { exact: true }).first()).toBeVisible()
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
   await expectSingleScroll(page)
   await capture(page, testInfo, 'signal-fil-mobile')
 
   await dock.getByRole('link', { name: 'Rules' }).click()
   await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
-  await dock.getByRole('link', { name: 'Atelier' }).click()
-  await expect(page.getByRole('heading', { name: 'Atelier', exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible()
-  await capture(page, testInfo, 'signal-atelier-mobile')
+  await dock.getByRole('link', { name: 'Settings' }).click()
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Runs' })).toBeVisible()
+  await capture(page, testInfo, 'signal-settings-mobile')
   await dock.getByRole('link', { name: 'Fil' }).click()
 
   await page.locator(`[data-fil-key="chat:${chat.id}"]`).getByRole('button', { name: /^Open “/ }).click()
@@ -451,7 +451,7 @@ isolatedWorkspaceTest('snoozing a blocked conversation clears attention until it
 
   await row.getByRole('button', { name: /^Mark .* as read$/ }).click()
   await expect.poll(async () => (await workspace.api('/api/chats')).find((entry: any) => entry.id === chat.id).unread).toBe(false)
-  await page.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
   await row.getByRole('button', { name: /^More actions/ }).click()
   await page.getByRole('menuitem', { name: 'Snooze until…' }).click()
   await page.getByRole('button', { name: 'Snooze', exact: true }).click()

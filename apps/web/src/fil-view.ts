@@ -1,6 +1,31 @@
+import type { FilSectionKey } from './signal'
 import { ref, watch } from 'vue'
-import { state } from './api'
 
-/** Keep the chosen reception view when opening a conversation beside the Fil. */
-export const activeFilView = ref<'unread' | 'ongoing' | 'all'>('unread')
-watch(() => [state.installationId, state.accountId], () => activeFilView.value = 'unread')
+const storageKey = 'cairn.fil.collapsed'
+const defaultCollapsed: FilSectionKey[] = ['recent']
+const sectionKeys = new Set<unknown>(['needs', 'unread', 'running', 'waiting', 'recent'])
+
+function stored(): FilSectionKey[] {
+  try {
+    const value = JSON.parse(localStorage.getItem(storageKey) ?? 'null')
+    return Array.isArray(value) ? value.filter((item): item is FilSectionKey => sectionKeys.has(item)) : defaultCollapsed
+  }
+  catch {
+    return defaultCollapsed
+  }
+}
+
+/** The Fil sections folded on this device; Recent starts folded so what needs action stays in view. */
+export const collapsedFilSections = ref<FilSectionKey[]>(stored())
+watch(collapsedFilSections, (value) => {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(value))
+  }
+  catch {}
+})
+
+export function toggleFilSection(key: FilSectionKey) {
+  collapsedFilSections.value = collapsedFilSections.value.includes(key)
+    ? collapsedFilSections.value.filter(item => item !== key)
+    : [...collapsedFilSections.value, key]
+}

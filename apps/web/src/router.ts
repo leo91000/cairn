@@ -35,7 +35,8 @@ export function workspaceRouter(base = '/') {
           hash: to.hash,
         }),
       },
-      { path: '/atelier', component: () => import('./views/Atelier.vue') },
+      // The Atelier became the Settings mode; keep saved links working.
+      { path: '/atelier', redirect: '/settings' },
       { path: '/chats/:id?', component: () => import('./views/Chats.vue') },
       { path: '/plugins', component: () => import('./views/Plugins.vue') },
       { path: '/plugins/oauth/callback', component: () => import('./views/PluginOAuthCallback.vue'), props: { embedded: true } },
@@ -100,7 +101,7 @@ export function workspaceRouter(base = '/') {
       }
     }
 
-    return state.installationRole === 'member' && ownerPage(to.path) ? '/atelier' : true
+    return state.installationRole === 'member' && ownerPage(to.path) ? '/settings' : true
   })
   return router
 }

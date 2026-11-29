@@ -13,6 +13,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { filList } from './navigation'
 
 test('conversation navigation uses desktop search and the phone switcher without losing drafts', async ({ page, workspace }) => {
   test.setTimeout(60000)
@@ -161,7 +162,7 @@ test('workspace search opens legacy trash and restores a conversation without lo
   const trash = page.getByRole('dialog', { name: /Conversations/ })
   for (const fromFil of [false, true]) {
     if (fromFil) {
-      await page.getByRole('navigation', { name: 'Workspace navigation', exact: true }).getByRole('link', { name: 'Fil', exact: true }).click()
+      await page.getByRole('link', { name: 'Fil', exact: true }).click()
       await expect(page).toHaveURL(workspacePath('/'))
     }
 
@@ -785,7 +786,7 @@ test('a renamed conversation keeps its title and Cairn stops naming it', async (
   await expect(dialog).toHaveCount(0)
   await expect(details).toBeFocused()
   await expect(page.locator('.chat-header').getByRole('heading', { name: 'Release notes', exact: true })).toBeVisible()
-  const fil = page.getByRole('complementary', { name: 'Fil' })
+  const fil = filList(page)
   await fil.getByRole('tab', { name: /^Tout/ }).click()
   await expect(fil.locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Release notes')
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).title).toBe('Release notes')

@@ -5,7 +5,7 @@ import { modifier } from '../shortcuts'
 </script>
 
 <template>
-  <div class="fil-page flex h-full min-h-0 min-w-0 flex-1 tablet:hidden">
+  <div class="fil-page flex h-full min-h-0 min-w-0 flex-1 phone:hidden">
     <section class="flex min-w-0 flex-1 flex-col items-center justify-center gap-5 px-8 text-center" aria-label="Reading pane">
       <p class="font-heading text-2xl font-bold tracking-tight text-ink">
         Pick up where your agents are.

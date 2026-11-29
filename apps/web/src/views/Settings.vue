@@ -4,8 +4,6 @@ import type { InstallationSettings } from '../../../../packages/contracts/genera
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
-  onBeforeUnmount,
-  onMounted,
   ref,
   watch,
 } from 'vue'
@@ -26,6 +24,7 @@ import ChatPlanSettings from '../components/ChatPlanSettings.vue'
 import ConversationRetentionSettings from '../components/ConversationRetentionSettings.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import SettingsNav from '../components/SettingsNav.vue'
 import TaskStorageSettings from '../components/TaskStorageSettings.vue'
 import ThemeControl from '../components/ThemeControl.vue'
 import UiAlert from '../components/UiAlert.vue'
@@ -41,17 +40,7 @@ import { iconButton } from '../ui'
 const route = useRoute()
 const router = useRouter()
 const section = computed(() => String(route.params.section || ''))
-const sections = [
-  { id: 'account', label: 'Account' },
-  { id: 'installation', label: 'Installation' },
-  { id: 'sensitive', label: 'Sensitive zone' },
-]
-
-// Bare /settings shows Account beside the sections on wide screens, and only the list on phones.
-const phoneQuery = window.matchMedia('(width <= 640px)')
-const phone = ref(phoneQuery.matches)
-const onPhone = () => phone.value = phoneQuery.matches
-const currentSection = computed(() => section.value || (phone.value ? '' : 'account'))
+// Bare /settings shows Account on wide screens, and only the list of sections on phones.
 
 // An installation awaiting an update cannot answer: its settings wait until it can.
 const installationSettingsAvailable = computed(() => section.value === 'installation' && state.installationRole === 'owner' && !state.installationUpdateRequired)
@@ -85,9 +74,6 @@ watch(installationSettingsAvailable, (available) => {
   if (available)
     void load()
 }, { immediate: true })
-
-onMounted(() => phoneQuery.addEventListener('change', onPhone))
-onBeforeUnmount(() => phoneQuery.removeEventListener('change', onPhone))
 
 // Return to the section list this screen was opened from; a deep link has no such entry.
 function backToSettings() {
@@ -143,19 +129,9 @@ async function copy(value: string) {
   <UiAlert v-if="error">
     {{ error }}
   </UiAlert>
-  <div class="grid min-w-0 grid-cols-[200px_minmax(0,1fr)] gap-10 phone:grid-cols-1 phone:gap-0">
-    <nav aria-label="Settings sections" class="self-start grid gap-1.5 phone:gap-3" :class="section ? 'phone:hidden' : ''">
-      <RouterLink
-        v-for="item in sections"
-        :key="item.id"
-        :to="`/settings/${item.id}`"
-        class="min-h-11 rounded-lg border border-transparent px-4 py-3 text-sm font-semibold phone:border-line phone:bg-raised"
-        :class="currentSection === item.id ? 'bg-soft text-accent' : item.id === 'sensitive' ? 'text-danger hover:bg-danger-surface' : 'text-muted hover:bg-hover hover:text-ink'"
-        :aria-current="currentSection === item.id ? 'page' : undefined"
-      >
-        {{ item.label }}
-      </RouterLink>
-    </nav>
+  <!-- Wide screens list the sections in the settings sidebar; on phones bare /settings is that list. -->
+  <div class="grid min-w-0 grid-cols-1">
+    <SettingsNav v-if="!section" variant="page" class="hidden phone:grid" />
     <div class="min-w-0" :class="!section ? 'phone:hidden' : ''">
       <UiButton
         v-if="section"

@@ -779,8 +779,9 @@ onMounted(async () => {
     :current-installation-id="rememberedInstallation(session.account?.id)"
   />
   <div v-else-if="session?.authenticated && installation" class="flex h-dvh min-h-0 flex-col bg-canvas text-ink">
-    <!-- While an update is required the workspace is unavailable, so phones keep this bar. -->
-    <header class="flex shrink-0 items-center gap-3 border-b border-line px-4 py-2 text-sm phone:gap-2 phone:px-3" :class="{ 'phone:hidden': !installation.updateRequired && !state.protocolError }" aria-label="Current installation">
+    <!-- The workspace sidebar holds the installation. While an update is required the workspace is
+         unavailable, so this bar keeps the installation, its settings and the account. -->
+    <header v-if="installation.updateRequired || state.protocolError" class="flex shrink-0 items-center gap-3 border-b border-line px-4 py-2 text-sm phone:gap-2 phone:px-3" aria-label="Current installation">
       <VirtualSelect
         v-if="session.installations.length > 1"
         :model-value="installation.id"

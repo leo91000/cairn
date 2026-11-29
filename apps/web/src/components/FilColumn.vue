@@ -13,10 +13,12 @@ import { useRouter } from 'vue-router'
 import { state } from '../api'
 import { waitLeft } from '../chat-wait'
 import { restoreConversation, snoozeConversation } from '../dismissals'
-import { activeFilView } from '../fil-view'
+import { collapsedFilSections, toggleFilSection } from '../fil-view'
 import {
   Check,
   CheckCheck,
+  ChevronDown,
+  ChevronRight,
   Circle,
   CircleAlert,
   CirclePause,
@@ -33,6 +35,7 @@ import { localDateTime, scheduledTimestamp } from '../schedule-time'
 import { typingTarget } from '../shortcuts'
 import {
   filOf,
+  filSections,
   filThread,
   filViews,
   isUnread,
@@ -48,32 +51,38 @@ import MenuButton from './MenuButton.vue'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
 
+// `embedded` places the Fil in the workspace sidebar, below the navigation; on phones it is
+// the whole home screen with the installation above it.
 const props = withDefaults(defineProps<{
   chats: ChatView[]
   selected?: string | null
-  compact?: boolean
-}>(), { selected: null, compact: false })
+  embedded?: boolean
+}>(), { selected: null, embedded: false })
 const router = useRouter()
 const filter = ref('')
 const filterInput = ref<HTMLInputElement>()
 const cursor = ref<string | null>(null)
-const tab = activeFilView
 const now = ref(Date.now())
 const clock = setInterval(() => now.value = Date.now(), 30000)
 onBeforeUnmount(() => clearInterval(clock))
-const views = computed(() => filViews(filOf(props.chats, localReads, now.value, state.usableAgents)))
-const tabs = computed(() => [
-  { key: 'unread' as const, label: 'À lire', count: views.value.unread.length },
-  { key: 'ongoing' as const, label: 'En cours', count: views.value.ongoing.length },
-  { key: 'all' as const, label: 'Tout', count: null },
-])
-const rows = computed(() => filThread(views.value[tab.value].filter((item) => {
-  const query = filter.value.trim().toLowerCase()
-  return !query || [item.title, item.subtitle, item.agent, item.project ?? ''].some(value => value.toLowerCase().includes(query))
-})))
+const fil = computed(() => filOf(props.chats, localReads, now.value, state.usableAgents))
+const views = computed(() => filViews(fil.value))
+const query = computed(() => filter.value.trim().toLowerCase())
 const opened = (item: FilItem) => item.chatId === props.selected
 const current = (item: FilItem) => opened(item) || cursor.value === item.key
-const flat = computed(() => rows.value.map(row => row.item))
+// One list in sections. A folded section keeps the open conversation in view, and a filter
+// shows its matches in every section.
+const sections = computed(() => filSections(fil.value).map((section) => {
+  const rows = filThread(section.items.filter(item => !query.value || [item.title, item.subtitle, item.agent, item.project ?? ''].some(value => value.toLowerCase().includes(query.value))))
+  const collapsed = !query.value && collapsedFilSections.value.includes(section.key)
+  return {
+    ...section,
+    count: section.items.length,
+    collapsed,
+    rows: collapsed ? rows.filter(row => opened(row.item)) : rows,
+  }
+}).filter(section => !query.value || section.rows.length))
+const flat = computed(() => sections.value.flatMap(section => section.rows.map(row => row.item)))
 
 // A finished result's opening, beside the Fil: reading it there neither opens nor reads the work.
 const peeked = ref<{ item: FilItem, top: number, left: number } | null>(null)
@@ -135,7 +144,6 @@ function leavePeek() {
   hidePeekTimer = setTimeout(unpeek, 150)
 }
 
-const tabIndex = computed(() => tabs.value.findIndex(view => view.key === tab.value))
 // The agents at work, once each, for the header's stack of avatars.
 const working = computed(() => [...new Map(views.value.all
   .filter(item => item.kind === 'running')
@@ -228,8 +236,14 @@ function read(item: FilItem) {
   }
 }
 
-function readAll() {
-  void markRead(views.value.unread.filter(item => item.readAt).map(item => ({ key: item.key, at: item.readAt! })))
+async function showSection(key: 'running') {
+  collapsedFilSections.value = collapsedFilSections.value.filter(item => item !== key)
+  await nextTick()
+  document.querySelector(`[data-fil-section="${key}"]`)?.scrollIntoView({ block: 'nearest' })
+}
+
+function readAll(items = views.value.unread) {
+  void markRead(items.filter(item => isUnread(item) && item.readAt).map(item => ({ key: item.key, at: item.readAt! })))
 }
 
 const snoozing = ref<FilItem | null>(null)
@@ -294,26 +308,21 @@ function key(event: KeyboardEvent) {
   }
 }
 
-function tabKey(event: KeyboardEvent, index: number) {
-  const delta = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
-  const next = event.key === 'Home' ? 0 : event.key === 'End' ? 2 : delta ? (index + delta + 3) % 3 : null
-  if (next === null)
-    return
-  event.preventDefault()
-  tab.value = tabs.value[next].key
-  ;(event.currentTarget as HTMLElement).parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
-}
-
 onMounted(() => document.addEventListener('keydown', key))
 onBeforeUnmount(() => document.removeEventListener('keydown', key))
 </script>
 
 <template>
   <div class="fil flex h-full min-h-0 flex-col [--fil-bg:var(--color-inset)] tablet:[--fil-bg:var(--color-canvas)]">
-    <header class="shrink-0 px-5 pb-2" :class="compact ? 'pt-5' : 'pt-6 phone:px-4 phone:pt-[max(10px,env(safe-area-inset-top))]'">
-      <InstallationHeader v-if="!compact" class="mb-4" />
-      <div class="flex h-9 items-center gap-2">
-        <h1 class="font-heading text-xl! font-bold! tracking-tight text-ink">
+    <header class="shrink-0 pb-1" :class="embedded ? 'px-3 pt-1' : 'px-5 pt-6 phone:px-4 phone:pt-[max(10px,env(safe-area-inset-top))]'">
+      <InstallationHeader v-if="!embedded" class="mb-4" />
+      <div class="flex items-center gap-2" :class="embedded ? 'h-8 pl-2' : 'h-9'">
+        <h2 v-if="embedded" class="text-[11px]! font-bold! uppercase tracking-[0.06em]">
+          <RouterLink to="/" class="text-subtle hover:text-ink" :aria-current="$route.path === '/' ? 'page' : undefined">
+            Fil
+          </RouterLink>
+        </h2>
+        <h1 v-else class="font-heading text-xl! font-bold! tracking-tight text-ink">
           Fil
         </h1>
         <button
@@ -321,7 +330,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', key))
           type="button"
           class="ml-1 flex items-center gap-1.5 rounded-full bg-soft py-0.5 pl-0.5 pr-2.5 text-[11px] font-medium text-accent transition-colors hover:bg-soft/70"
           data-testid="fil-at-work"
-          @click="tab = 'ongoing'"
+          @click="showSection('running')"
         >
           <span class="flex -space-x-1">
             <span v-for="item in working.slice(0, 3)" :key="item.key" class="rounded-[7px] ring-2 ring-soft">
@@ -350,7 +359,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', key))
             class="grid size-8 place-items-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
             aria-label="Mark all as read"
             title="Mark all as read"
-            @click="readAll"
+            @click="readAll()"
           >
             <Icon :name="CheckCheck" :size="16" />
           </button>
@@ -387,145 +396,155 @@ onBeforeUnmount(() => document.removeEventListener('keydown', key))
           </label>
         </div>
       </div>
-      <div role="tablist" aria-label="Fil views" class="relative mt-3 grid grid-cols-3 rounded-xl bg-variant/60 p-1">
-        <span
-          aria-hidden="true"
-          class="absolute inset-y-1 left-1 w-[calc((100%-8px)/3)] rounded-lg bg-surface shadow-[0_1px_2px_#0000001f] ring-1 ring-line/70 transition-transform duration-200 ease-out motion-reduce:transition-none"
-          :style="{ transform: `translateX(${tabIndex * 100}%)` }"
-        />
-        <button
-          v-for="(view, index) in tabs"
-          :key="view.key"
-          type="button"
-          role="tab"
-          :aria-selected="tab === view.key"
-          :tabindex="tab === view.key ? 0 : -1"
-          class="relative flex h-7 items-center justify-center gap-1.5 rounded-lg text-[12px] font-medium transition-colors"
-          :class="tab === view.key ? 'text-ink' : 'text-muted hover:text-ink'"
-          @click="tab = view.key"
-          @keydown="tabKey($event, index)"
-        >
-          {{ view.label }}<span v-if="view.count" class="min-w-4 rounded-full px-1 text-center text-[10px] font-semibold leading-4 tabular-nums" :class="view.key === 'unread' ? 'bg-accent text-surface' : 'bg-line text-muted'">{{ view.count }}</span>
-        </button>
-      </div>
     </header>
     <div
       class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-10 [scrollbar-width:thin] phone:pb-32"
       role="region"
-      :aria-label="tabs.find(view => view.key === tab)?.label"
+      aria-label="Conversations"
       @scroll.passive="unpeek"
     >
-      <p v-if="!rows.length" class="px-3 py-10 text-center text-[13px] text-muted">
-        {{ filter ? `Nothing matches “${filter}”.` : tab === 'unread' ? 'All read. Your conversations are in En cours and Tout.' : tab === 'ongoing' ? 'No work in progress.' : 'No conversations yet.' }}
+      <p v-if="!sections.length" class="px-3 py-10 text-center text-[13px] text-muted">
+        {{ filter ? `Nothing matches “${filter}”.` : 'No conversations yet.' }}
       </p>
-      <template v-for="{ item, nested } in rows" :key="item.key">
-        <article
-          :data-fil-key="item.key"
-          :data-fil-kind="item.kind"
-          :data-unread="isUnread(item) ? '' : undefined"
-          :data-fil-nested="nested ? '' : undefined"
-          class="group relative flex items-center rounded-lg"
-          :class="[current(item) ? 'bg-hover' : 'hover:bg-hover/70', nested && 'ml-[33px] rounded-l-none border-l border-line']"
-        >
+      <section
+        v-for="section in sections"
+        :key="section.key"
+        :aria-label="section.label"
+        :data-fil-section="section.key"
+      >
+        <div class="flex items-center gap-2 pl-1.5 pr-2 pt-3 pb-1">
           <button
             type="button"
-            class="flex min-w-0 flex-1 items-start gap-2 py-2.5 pr-2 text-left"
-            :class="nested ? 'pl-2.5' : 'pl-1.5'"
-            :aria-label="`Open “${item.title}”`"
-            :aria-description="item.finished ? label(item) : undefined"
-            :aria-current="opened(item) ? 'page' : undefined"
-            :aria-describedby="peeked?.item.key === item.key ? 'fil-peek' : undefined"
-            @click="open(item)"
-            @mouseenter="peek(item, $event)"
-            @mouseleave="leavePeek"
-            @pointerenter="warm(item, 120)"
-            @pointerleave="unwarm"
-            @pointerdown="warm(item)"
-            @focus="peek(item, $event); warm(item)"
-            @blur="leavePeek"
+            class="flex items-center gap-1.5 rounded-md text-[12px] font-semibold transition-colors disabled:cursor-default"
+            :class="section.key === 'needs' ? 'text-coral' : section.key === 'running' ? 'text-accent' : 'text-muted hover:text-ink'"
+            :aria-label="`${section.label} ${section.count}`"
+            :aria-expanded="!section.collapsed"
+            :disabled="!!query"
+            @click="toggleFilSection(section.key)"
           >
-            <span class="mt-[11px] w-1.5 shrink-0"><span
-              v-if="isUnread(item)"
-              class="block size-1.5 rounded-full bg-accent"
-              role="img"
-              aria-label="Unread"
-            /></span>
-            <span class="relative mt-0.5 shrink-0">
-              <AgentAvatar
-                :name="item.agent"
-                :identity="item.agentKey"
-                :size="nested ? 20 : 26"
-                :working="item.kind === 'running'"
-              />
-              <span
-                v-if="!item.finished && item.kind !== 'running'"
-                class="absolute -right-1.5 -bottom-1 grid size-4 place-items-center rounded-full bg-(--fil-bg)"
-                data-testid="fil-mark"
-              ><Icon :name="mark(item)" :size="13" :class="tone(item) === 'text-muted' ? 'text-subtle' : tone(item)" /></span>
-            </span>
-            <span class="min-w-0 flex-1">
-              <span class="flex items-baseline gap-2"><span class="truncate text-[13px] leading-snug" :class="[isUnread(item) ? 'font-semibold text-ink' : 'font-medium', !isUnread(item) && (nested ? 'text-muted' : 'text-ink/85')]">{{ item.title }}</span><span class="ml-auto shrink-0 text-[10px] tabular-nums text-subtle phone:visible! group-hover:invisible group-has-[[aria-expanded=true]]:invisible">{{ shortAge(item.at, now) }}</span></span>
-              <span v-if="!nested || !item.finished" class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-subtle">
-                <span :class="item.finished ? 'sr-only' : ['truncate font-medium', tone(item)]">{{ label(item) }}</span><span v-if="!item.finished && !nested">·</span><template v-if="!nested"><HarnessMark v-if="item.harness" :provider="item.harness" /><span class="truncate">{{ item.project || item.agent }}</span></template>
+            <Icon :name="section.collapsed ? ChevronRight : ChevronDown" :size="13" class="text-subtle" />{{ section.label }}<span
+              class="min-w-4 rounded-full px-1.5 text-center text-[10.5px] font-bold leading-4 tabular-nums"
+              :class="section.key === 'needs' ? 'bg-coral-soft text-coral' : section.key === 'running' ? 'bg-soft text-accent' : 'bg-hover text-muted'"
+            >{{ section.count }}</span>
+          </button>
+          <button
+            v-if="section.key === 'unread' && !section.collapsed"
+            type="button"
+            class="ml-auto rounded-md px-1 text-[11px] font-medium text-subtle hover:text-ink"
+            @click="readAll(section.items)"
+          >
+            Mark read
+          </button>
+        </div>
+        <template v-for="{ item, nested } in section.rows" :key="item.key">
+          <article
+            :data-fil-key="item.key"
+            :data-fil-kind="item.kind"
+            :data-unread="isUnread(item) ? '' : undefined"
+            :data-fil-nested="nested ? '' : undefined"
+            class="group relative flex items-center rounded-lg"
+            :class="[current(item) ? 'bg-hover' : 'hover:bg-hover/70', nested && 'ml-[33px] rounded-l-none border-l border-line']"
+          >
+            <button
+              type="button"
+              class="flex min-w-0 flex-1 items-start gap-2 py-2.5 pr-2 text-left"
+              :class="nested ? 'pl-2.5' : 'pl-1.5'"
+              :aria-label="`Open “${item.title}”`"
+              :aria-description="item.finished ? label(item) : undefined"
+              :aria-current="opened(item) ? 'page' : undefined"
+              :aria-describedby="peeked?.item.key === item.key ? 'fil-peek' : undefined"
+              @click="open(item)"
+              @mouseenter="peek(item, $event)"
+              @mouseleave="leavePeek"
+              @pointerenter="warm(item, 120)"
+              @pointerleave="unwarm"
+              @pointerdown="warm(item)"
+              @focus="peek(item, $event); warm(item)"
+              @blur="leavePeek"
+            >
+              <span class="mt-[11px] w-1.5 shrink-0"><span
+                v-if="isUnread(item)"
+                class="block size-1.5 rounded-full bg-accent"
+                role="img"
+                aria-label="Unread"
+              /></span>
+              <span class="relative mt-0.5 shrink-0">
+                <AgentAvatar
+                  :name="item.agent"
+                  :identity="item.agentKey"
+                  :size="nested ? 20 : 26"
+                  :working="item.kind === 'running'"
+                />
+                <span
+                  v-if="!item.finished && item.kind !== 'running'"
+                  class="absolute -right-1.5 -bottom-1 grid size-4 place-items-center rounded-full bg-(--fil-bg)"
+                  data-testid="fil-mark"
+                ><Icon :name="mark(item)" :size="13" :class="tone(item) === 'text-muted' ? 'text-subtle' : tone(item)" /></span>
               </span>
-              <span v-if="item.requester && !nested" class="mt-0.5 flex items-center gap-1 truncate text-[10px] text-subtle" data-testid="fil-requester"><Icon :name="CornerDownRight" :size="10" />Delegated by {{ item.requester.title }}</span>
-              <span v-if="item.originRule" class="mt-0.5 block truncate text-[10px] text-subtle">{{ item.originRule.schedule ? 'Schedule' : 'Rule' }} · {{ item.originRule.ruleName }}</span>
-              <span v-if="item.wakeAt !== undefined" class="mt-0.5 block text-[10px] text-accent">{{ waitLeft({ wakeAt: item.wakeAt, condition: item.condition, resolved: item.resolved }, now) }}</span>
-            </span>
-          </button>
-          <button
-            v-if="isUnread(item) && item.readAt"
-            type="button"
-            :aria-label="`Mark “${item.title}” as read`"
-            title="Mark as read"
-            class="absolute right-9 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink phone:static phone:bg-transparent phone:opacity-100"
-            @click="read(item)"
-          >
-            <Icon :name="Check" :size="15" />
-          </button>
-          <MenuButton
-            :label="`More actions for “${item.title}”`"
-            trigger-class="absolute right-1 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink aria-expanded:opacity-100 phone:static phone:mr-1 phone:bg-transparent phone:opacity-100"
-            :width="210"
-          >
-            <template #trigger>
-              <Icon :name="MoreHorizontal" :size="15" />
-            </template>
-            <template #default="{ select }">
-              <button
-                v-if="(isUnread(item) || item.kind === 'snoozed') && item.readAt"
-                type="button"
-                role="menuitem"
-                tabindex="-1"
-                class="menu-item"
-                @click="select(() => read(item))"
-              >
-                <Icon :name="Check" :size="16" />Mark as read
-              </button>
-              <button
-                v-if="item.kind === 'snoozed'"
-                type="button"
-                role="menuitem"
-                tabindex="-1"
-                class="menu-item"
-                @click="select(() => restoreConversation(item.chatId))"
-              >
-                <Icon :name="Clock" :size="16" />Restore
-              </button>
-              <button
-                v-else
-                type="button"
-                role="menuitem"
-                tabindex="-1"
-                class="menu-item"
-                @click="select(() => openSnooze(item))"
-              >
-                <Icon :name="Clock" :size="16" />Snooze until…
-              </button>
-            </template>
-          </MenuButton>
-        </article>
-      </template>
+              <span class="min-w-0 flex-1">
+                <span class="flex items-baseline gap-2"><span class="truncate text-[13px] leading-snug" :class="[isUnread(item) ? 'font-semibold text-ink' : 'font-medium', !isUnread(item) && (nested ? 'text-muted' : 'text-ink/85')]">{{ item.title }}</span><span class="ml-auto shrink-0 text-[10px] tabular-nums text-subtle phone:visible! group-hover:invisible group-has-[[aria-expanded=true]]:invisible">{{ shortAge(item.at, now) }}</span></span>
+                <span v-if="!nested || !item.finished" class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-subtle">
+                  <span :class="item.finished ? 'sr-only' : ['truncate font-medium', tone(item)]">{{ label(item) }}</span><span v-if="!item.finished && !nested">·</span><template v-if="!nested"><HarnessMark v-if="item.harness" :provider="item.harness" /><span class="truncate">{{ item.project || item.agent }}</span></template>
+                </span>
+                <span v-if="item.requester && !nested" class="mt-0.5 flex items-center gap-1 truncate text-[10px] text-subtle" data-testid="fil-requester"><Icon :name="CornerDownRight" :size="10" />Delegated by {{ item.requester.title }}</span>
+                <span v-if="item.originRule" class="mt-0.5 block truncate text-[10px] text-subtle">{{ item.originRule.schedule ? 'Schedule' : 'Rule' }} · {{ item.originRule.ruleName }}</span>
+                <span v-if="item.wakeAt !== undefined" class="mt-0.5 block text-[10px] text-accent">{{ waitLeft({ wakeAt: item.wakeAt, condition: item.condition, resolved: item.resolved }, now) }}</span>
+              </span>
+            </button>
+            <button
+              v-if="isUnread(item) && item.readAt"
+              type="button"
+              :aria-label="`Mark “${item.title}” as read`"
+              title="Mark as read"
+              class="absolute right-9 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink phone:static phone:bg-transparent phone:opacity-100"
+              @click="read(item)"
+            >
+              <Icon :name="Check" :size="15" />
+            </button>
+            <MenuButton
+              :label="`More actions for “${item.title}”`"
+              trigger-class="absolute right-1 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink aria-expanded:opacity-100 phone:static phone:mr-1 phone:bg-transparent phone:opacity-100"
+              :width="210"
+            >
+              <template #trigger>
+                <Icon :name="MoreHorizontal" :size="15" />
+              </template>
+              <template #default="{ select }">
+                <button
+                  v-if="(isUnread(item) || item.kind === 'snoozed') && item.readAt"
+                  type="button"
+                  role="menuitem"
+                  tabindex="-1"
+                  class="menu-item"
+                  @click="select(() => read(item))"
+                >
+                  <Icon :name="Check" :size="16" />Mark as read
+                </button>
+                <button
+                  v-if="item.kind === 'snoozed'"
+                  type="button"
+                  role="menuitem"
+                  tabindex="-1"
+                  class="menu-item"
+                  @click="select(() => restoreConversation(item.chatId))"
+                >
+                  <Icon :name="Clock" :size="16" />Restore
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  role="menuitem"
+                  tabindex="-1"
+                  class="menu-item"
+                  @click="select(() => openSnooze(item))"
+                >
+                  <Icon :name="Clock" :size="16" />Snooze until…
+                </button>
+              </template>
+            </MenuButton>
+          </article>
+        </template>
+      </section>
     </div>
     <Modal v-if="snoozing" title="Snooze conversation" @close="snoozing = null">
       <form class="grid gap-4 p-5" @submit.prevent="snooze">

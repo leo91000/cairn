@@ -12,7 +12,6 @@ import PluginReview from '../components/PluginReview.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import {
-  ArrowLeft,
   ArrowUpRight,
   BookOpen,
   ChevronRight,
@@ -172,10 +171,7 @@ async function install() {
 
 <template>
   <div class="mx-auto w-full max-w-260 px-8 pb-16 pt-8 phone:px-4 phone:pb-32 phone:pt-[max(18px,env(safe-area-inset-top))]">
-    <RouterLink to="/atelier" class="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-ink">
-      <Icon :name="ArrowLeft" :size="14" />Atelier
-    </RouterLink>
-    <div class="mt-3 flex items-end justify-between gap-4 phone:flex-wrap">
+    <div class="flex items-end justify-between gap-4 phone:flex-wrap">
       <div>
         <h1 class="font-heading text-[28px]! font-extrabold leading-none! tracking-[-0.03em]!">
           Plugins

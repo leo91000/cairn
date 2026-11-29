@@ -17,6 +17,7 @@ import { expect, test } from '@playwright/test'
 import { executeBeaconSql, expireAccountProof } from './beacon-relay-fixture'
 import { openChatDetails } from './fixtures'
 import { NativeFixture } from './native-fixture'
+import { openSettings } from './navigation'
 import { scheduleDefinition } from './schedule-fixture'
 
 test('owner shares an installation and member works without management controls', async ({ page, browser }) => {
@@ -123,7 +124,7 @@ test('owner shares an installation and member works without management controls'
     })
     await page.getByRole('button', { name: 'Refresh installations', exact: true }).click()
     await expect(page).toHaveURL(/\/installations\/[^/]+\/$/)
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Share installation', exact: true }).click()
     await expect(page.getByText('Members use your coding-agent accounts and secrets.', { exact: true })).toBeVisible()
     expireAccountProof(isolatedDatabase, ownerEmail)
@@ -382,16 +383,15 @@ test('owner shares an installation and member works without management controls'
     await expect(member.getByRole('button', { name: 'Enable', exact: true })).toHaveCount(0)
     await expect(member.getByRole('button', { name: 'Duplicate', exact: true })).toBeVisible()
     await member.goto(installationUrl)
-    await member.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(member, 'Installation')
     await expect(member.getByRole('button', { name: 'Rename installation', exact: true })).toHaveCount(0)
     await expect(member.getByRole('button', { name: 'Share installation', exact: true })).toHaveCount(0)
     await member.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await expect(member.getByRole('button', { name: 'Leave installation', exact: true })).toBeVisible()
-    await member.getByRole('button', { name: 'Installation settings', exact: true }).click()
-    await member.getByRole('link', { name: 'Atelier', exact: true }).first().click()
-    for (const name of ['Connections', 'Nodes', 'MCPs'])
+    await openSettings(member, 'Installation')
+    for (const name of ['Integrations', 'Connections', 'Nodes', 'MCPs'])
       await expect(member.getByRole('link', { name, exact: true })).toHaveCount(0)
-    await member.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+    await member.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
     await expect(member.getByRole('button', { name: /New agent|Edit Main agent|Delete/ })).toHaveCount(0)
     await expect(member.getByRole('link', { name: /New agent|Edit Main agent/ })).toHaveCount(0)
     await expect(member.getByRole('link', { name: 'Start chat', exact: true }).first()).toBeVisible()
@@ -497,7 +497,7 @@ test('owner shares an installation and member works without management controls'
     await expect(page.getByRole('list', { name: 'People who can use this agent' }).getByText('Can use this agent', { exact: true })).toBeVisible()
     await page.goto(installationUrl)
     await page.reload()
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Share installation', exact: true }).click()
     await page.getByRole('button', { name: `Remove ${memberEmail}`, exact: true }).click()
     await expect(page.getByRole('region', { name: 'Installation sharing' }).getByText(memberEmail, { exact: true })).toHaveCount(0)
@@ -512,13 +512,13 @@ test('owner shares an installation and member works without management controls'
     await expect(member).toHaveURL(/\/installations\/[^/]+\/$/)
     // Access belonged to the previous membership: a new invitation does not restore it.
     await expect.poll(async () => (await (await member.request.get(`${apiRoot}/usable-agents`)).json()).agentIds).toEqual([])
-    await member.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(member, 'Installation')
     await member.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await member.getByRole('button', { name: 'Leave installation', exact: true }).click()
     await member.getByRole('button', { name: 'Confirm leaving', exact: true }).click()
     await expect(member.getByRole('heading', { name: 'No installations yet' })).toBeVisible()
     await page.getByRole('button', { name: 'Close sharing', exact: true }).click()
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Share installation', exact: true }).click()
     await expect(page.getByText('No members yet.', { exact: true })).toBeVisible()
     const cancelledEmail = `cancelled-${Date.now()}@example.test`

@@ -104,12 +104,12 @@ const commands = computed<Command[]>(() => {
       run: go('/rules'),
     },
     {
-      id: 'atelier',
+      id: 'settings',
       group: 'Actions',
-      label: 'Go to the Atelier',
+      label: 'Go to Settings',
       icon: Layers,
-      keys: ['G', 'A'],
-      run: go('/atelier'),
+      keys: ['G', 'S'],
+      run: go('/settings'),
     },
     {
       id: 'journal',

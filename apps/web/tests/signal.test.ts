@@ -5,6 +5,7 @@ import { exclusiveSuspensionLabel } from '../src/run-status'
 import {
   backgroundWait,
   filOf,
+  filSections,
   filThread,
   filViews,
   identityColor,
@@ -487,4 +488,41 @@ it('brings explicitly snoozed paused and delegated conversations back at their r
   const read = { 'chat:delegated': 20 }
   expect(filViews(filOf(chats, read, 39)).unread.map(item => item.title)).toEqual(['paused', 'delegated'])
   expect(filViews(filOf(chats, { 'chat:paused': 40, 'chat:delegated': 40 }, 40)).unread).toEqual([])
+})
+
+describe('fil sections', () => {
+  it('orders the Fil by urgency and leaves empty sections out', () => {
+    const chats = [
+      chat('recent', { status: 'succeeded', updatedAt: 50 }),
+      chat('answer', { pendingQuestions: 1, unread: true, readAt: 10 }),
+      chat('failed', { status: 'failed', finishedAt: 20, updatedAt: 20 }),
+      chat('finished', {
+        status: 'succeeded',
+        unread: true,
+        finishedAt: 30,
+        readAt: 30,
+      }),
+      chat('working', { status: 'running' }),
+    ]
+    const sections = filSections(filOf(chats))
+    expect(sections.map(section => [section.key, section.label, section.items.map(item => item.title)])).toEqual([
+      ['needs', 'Needs you', ['failed', 'answer']],
+      ['unread', 'Unread', ['finished']],
+      ['running', 'Running', ['working']],
+      ['recent', 'Recent', ['recent']],
+    ])
+  })
+
+  it('keeps every active conversation in exactly one section', () => {
+    const chats = [
+      chat('snoozed', { snoozedUntil: 10_000, updatedAt: 5 }),
+      chat('queued', { status: 'queued' }),
+      chat('paused', { paused: true }),
+      chat('idle'),
+    ]
+    const fil = filOf(chats, {}, 100)
+    const titles = filSections(fil).flatMap(section => section.items.map(item => item.title))
+    expect(titles.sort()).toEqual(filViews(fil).all.map(item => item.title).sort())
+    expect(filSections(fil).find(section => section.key === 'waiting')?.items.map(item => item.title)).toEqual(['snoozed'])
+  })
 })
