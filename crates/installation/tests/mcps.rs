@@ -1494,6 +1494,7 @@ let issuerChanged = false;
 const provider = await mcpProvider(mode.startsWith('cimd') ? {
     clientMetadata: true,
     refusal: mode === 'cimd-refused' ? 'invalid_client' : undefined,
+    tokenRefusal: mode === 'cimd-token-refused' ? 'invalid_client' : undefined,
 } : mode === 'manual-issuer' ? {
     authorizationServer: () => issuerChanged ? replacement.origin : undefined,
 } : mode === 'per-server' ? {} : {
@@ -1621,47 +1622,50 @@ async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_orig
 
 #[tokio::test]
 async fn oauth_explains_a_refused_cimd_client_without_registering_another_client() {
-    let (_provider, mut stdin, mut output) = oauth_provider("cimd-refused");
-    let origin = output.next_line().await.unwrap().unwrap();
-    let root = TempDir::new().unwrap();
-    let s = Service::new(config(&root)).await.unwrap();
-    common::relay_fixture::claimed(&s).await.unwrap();
-    let path = s.config.data_dir.join("installation-relay/identity.json");
-    let mut identity: Value =
-        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
-    identity["origin"] = "https://beacon.example.test".into();
-    tokio::fs::write(&path, identity.to_string()).await.unwrap();
+    for mode in ["cimd-refused", "cimd-token-refused"] {
+        let (_provider, mut stdin, mut output) = oauth_provider(mode);
+        let origin = output.next_line().await.unwrap().unwrap();
+        let root = TempDir::new().unwrap();
+        let s = Service::new(config(&root)).await.unwrap();
+        common::relay_fixture::claimed(&s).await.unwrap();
+        let path = s.config.data_dir.join("installation-relay/identity.json");
+        let mut identity: Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        identity["origin"] = "https://beacon.example.test".into();
+        tokio::fs::write(&path, identity.to_string()).await.unwrap();
 
-    let connection = s.mcp_fixture(json!({
+        let connection = s.mcp_fixture(json!({
         "name": "CIMD refusal", "url": format!("{origin}/mcp"), "auth": "oauth", "allowPrivateNetwork": true,
     }), None).await.unwrap();
-    let id = connection["id"].as_str().unwrap();
-    let session = "owner-session";
-    let consent = s.mcps.connect_native(&s, id, session).await.unwrap();
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let callback = consent_callback(&http, &consent).await;
-    assert!(s.mcps.capture_native_callback(&s, &callback).await.unwrap());
-    assert_eq!(
-        s.mcps
-            .finish_native_callback(&s, id, session)
-            .await
-            .unwrap()["result"],
-        "failed"
-    );
-    let items = s.mcps.list(&s).await.unwrap();
-    assert!(
-        items[0]
-            .server
-            .error
-            .contains("Enter a registered client ID")
-    );
-    stdin.write_all(b"stats\n").await.unwrap();
-    let stats: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
-    assert_eq!(stats["exchanges"], 0);
-    assert_eq!(stats["registrations"], 0);
+        let id = connection["id"].as_str().unwrap();
+        let session = "owner-session";
+        let consent = s.mcps.connect_native(&s, id, session).await.unwrap();
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let callback = consent_callback(&http, &consent).await;
+        assert!(s.mcps.capture_native_callback(&s, &callback).await.unwrap());
+        assert_eq!(
+            s.mcps
+                .finish_native_callback(&s, id, session)
+                .await
+                .unwrap()["result"],
+            "failed"
+        );
+        let items = s.mcps.list(&s).await.unwrap();
+        assert!(
+            items[0]
+                .server
+                .error
+                .contains("Enter a registered client ID")
+        );
+        stdin.write_all(b"stats\n").await.unwrap();
+        let stats: Value =
+            serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(stats["exchanges"], 0);
+        assert_eq!(stats["registrations"], 0);
+    }
 }
 
 #[tokio::test]
@@ -1693,6 +1697,13 @@ async fn oauth_does_not_send_manual_client_credentials_to_a_replacement_issuer()
             .as_deref(),
         Some(origin.as_str())
     );
+    s.mcp_fixture(json!({
+        "name": "Manual client", "url": format!("{origin}/mcp"), "auth": "oauth",
+        "clientId": "configured-client", "clientSecret": "new-fixture-secret", "allowPrivateNetwork": true,
+    }), Some(id)).await.unwrap();
+    let consent = s.mcps.connect(&s, id, "owner-session").await.unwrap();
+    let consent = url::Url::parse(consent["url"].as_str().unwrap()).unwrap();
+    assert_ne!(consent.origin().ascii_serialization(), origin);
 }
 
 #[tokio::test]

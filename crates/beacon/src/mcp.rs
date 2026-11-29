@@ -435,7 +435,11 @@ fn redirect_matches(registered: &str, requested: &str) -> bool {
     registered_url.as_str() == requested
 }
 
-async fn authorization(service: &Service, params: &Value) -> Result<Authorization, ApiError> {
+async fn authorization(
+    service: &Service,
+    params: &Value,
+    client: Option<&cimd::Client<'_>>,
+) -> Result<Authorization, ApiError> {
     let client_id = text(params, "client_id");
     let redirect = text(params, "redirect_uri");
     let challenge = text(params, "code_challenge");
@@ -471,17 +475,33 @@ async fn authorization(service: &Service, params: &Value) -> Result<Authorizatio
             "Authorization requires a registered redirect, MCP resource and S256 PKCE",
         )
     };
-    let (name, client_domain) = if cimd::is_identifier(client_id) {
-        let document = service
-            .mcp_clients
-            .resolve(client_id, &service.origin)
-            .await?;
+    let (name, client_domain) = if let Some(client) = client {
+        let document = match client.document(&service.origin).await {
+            Err(cimd::FetchError::IdentityMismatch) => {
+                revoke_cimd_bindings(service, client_id, None).await?;
+                return Err(cimd::FetchError::IdentityMismatch.into());
+            }
+            Err(cimd::FetchError::InvalidMetadata { redirect_uris }) => {
+                if !redirect_uris
+                    .iter()
+                    .any(|uri| cimd::redirect_matches(uri, redirect))
+                {
+                    revoke_cimd_bindings(service, client_id, Some(&redirect_uris)).await?;
+                }
+                return Err(cimd::FetchError::InvalidMetadata { redirect_uris }.into());
+            }
+            result => result?,
+        };
         if !document
             .redirect_uris
             .iter()
-            .any(|uri| redirect_matches(uri, redirect))
+            .any(|uri| cimd::redirect_matches(uri, redirect))
         {
+            revoke_cimd_bindings(service, client_id, Some(&document.redirect_uris)).await?;
             return Err(invalid_redirect());
+        }
+        if !document.supports_grant("authorization_code") {
+            return Err(cimd::FetchError::Invalid.into());
         }
         let url = url::Url::parse(client_id).map_err(|_| invalid_client())?;
         (
@@ -526,13 +546,20 @@ pub(super) async fn authorize(
         )
         .await?;
     }
-    match authorization(&service, &json!(params)).await {
+    let client = match service
+        .mcp_clients
+        .reserve(params.get("client_id").map_or("", String::as_str))
+    {
+        Ok(client) => client,
+        Err(error) => return Ok(error.authorization_response()),
+    };
+    match authorization(&service, &json!(params), client.as_ref()).await {
         Ok(_) => {}
         Err(ApiError::McpClientMetadata(error)) => return Ok(error.authorization_response()),
         Err(error) => return Err(error),
     }
     let mut destination = url::Url::parse(&format!("{}/authorize", service.origin)).unwrap();
-    destination.query_pairs_mut().extend_pairs(params);
+    destination.query_pairs_mut().extend_pairs(&params);
     Ok(axum::response::Redirect::temporary(destination.as_str()).into_response())
 }
 
@@ -545,7 +572,8 @@ pub(super) async fn preview(
     if cimd::is_identifier(text(&params, "client_id")) {
         super::consume_limit(&service.pool, &format!("mcp-cimd-preview:{account}"), 60).await?;
     }
-    let details = authorization(&service, &params).await?;
+    let client = service.mcp_clients.reserve(text(&params, "client_id"))?;
+    let details = authorization(&service, &params, client.as_ref()).await?;
 
     let owned_installations = installations::list(&service.pool, &account, &service.relay)
         .await?
@@ -593,7 +621,10 @@ pub(super) async fn consent(
         installations::account(&service, &headers, &Method::POST).await?
     };
     super::consume_limit(&service.pool, &format!("mcp-consent:{account}"), 30).await?;
-    let details = authorization(&service, &input.parameters).await?;
+    let client = service
+        .mcp_clients
+        .reserve(text(&input.parameters, "client_id"))?;
+    let details = authorization(&service, &input.parameters, client.as_ref()).await?;
     let mut redirect = url::Url::parse(&details.redirect_uri).unwrap();
     if let Some(state) = input.parameters["state"].as_str() {
         redirect.query_pairs_mut().append_pair("state", state);
@@ -711,20 +742,25 @@ struct TokenClient {
 }
 
 impl TokenClient {
-    fn verify(&self, grant_type: &str) -> Result<&cimd::Document, TokenClientError> {
-        let has_redirect = |uris: &[String]| {
-            uris.iter()
-                .any(|uri| redirect_matches(uri, &self.redirect_uri))
-        };
+    fn redirect_uris(&self) -> Option<&[String]> {
         match &self.document {
-            Ok(document) if !has_redirect(&document.redirect_uris) => Err(TokenClientError::Revoke),
+            Ok(document) => Some(&document.redirect_uris),
+            Err(cimd::FetchError::InvalidMetadata { redirect_uris }) => Some(redirect_uris),
+            _ => None,
+        }
+    }
+
+    fn verify(&self, grant_type: &str) -> Result<&cimd::Document, TokenClientError> {
+        if let Some(uris) = self.redirect_uris()
+            && !uris
+                .iter()
+                .any(|uri| cimd::redirect_matches(uri, &self.redirect_uri))
+        {
+            return Err(TokenClientError::RedirectRemoved);
+        }
+        match &self.document {
             Ok(document) if document.supports_grant(grant_type) => Ok(document),
-            Err(cimd::FetchError::IdentityMismatch) => Err(TokenClientError::Revoke),
-            Err(cimd::FetchError::InvalidMetadata { redirect_uris })
-                if !has_redirect(redirect_uris) =>
-            {
-                Err(TokenClientError::Revoke)
-            }
+            Err(cimd::FetchError::IdentityMismatch) => Err(TokenClientError::IdentityMismatch),
             Err(cimd::FetchError::Unavailable) => Err(TokenClientError::Unavailable),
             _ => Err(TokenClientError::Invalid),
         }
@@ -733,7 +769,8 @@ impl TokenClient {
 
 enum TokenClientError {
     Invalid,
-    Revoke,
+    RedirectRemoved,
+    IdentityMismatch,
     Unavailable,
 }
 
@@ -746,7 +783,9 @@ impl IntoResponse for TokenClientError {
                 Json(json!({"error": "temporarily_unavailable"})),
             )
                 .into_response(),
-            Self::Invalid | Self::Revoke => OAuthError("invalid_client").into_response(),
+            Self::Invalid | Self::RedirectRemoved | Self::IdentityMismatch => {
+                OAuthError("invalid_client").into_response()
+            }
         }
     }
 }
@@ -755,9 +794,10 @@ async fn token_client(
     service: &Service,
     params: &Value,
     challenge: Option<&str>,
+    client: &cimd::Client<'_>,
 ) -> Result<Option<TokenClient>, ApiError> {
     let id = text(params, "client_id");
-    if !cimd::is_identifier(id) || !resource_matches(service, params) {
+    if !resource_matches(service, params) {
         return Ok(None);
     }
 
@@ -775,7 +815,7 @@ async fn token_client(
     let Some((redirect_uri,)) = redirect else {
         return Ok(None);
     };
-    let document = service.mcp_clients.resolve(id, &service.origin).await;
+    let document = client.document(&service.origin).await;
     Ok(Some(TokenClient {
         document,
         redirect_uri,
@@ -784,7 +824,86 @@ async fn token_client(
 
 async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, ApiError> {
     let challenge = verifier_challenge(params);
-    let token_client = token_client(service, params, challenge.as_deref()).await?;
+    let client = match service.mcp_clients.reserve(text(params, "client_id")) {
+        Ok(client) => client,
+        Err(error) => return Ok(error.authorization_response()),
+    };
+    let token_client = match client.as_ref() {
+        Some(client) => token_client(service, params, challenge.as_deref(), client).await?,
+        None => None,
+    };
+    exchange_validated_tokens(service, params, challenge.as_deref(), token_client).await
+}
+
+/// Discard established grants and pending codes tied to an invalid identity or
+/// a removed callback. Callers keep the same CIMD reservation through commit.
+async fn revoke_cimd_bindings(
+    service: &Service,
+    id: &str,
+    allowed_redirects: Option<&[String]>,
+) -> Result<(), ApiError> {
+    let mut transaction = service.pool.begin().await?;
+    if let Some(allowed) = allowed_redirects {
+        let bindings: Vec<(String, Option<String>, String)> =
+            query_as("SELECT digest, grant_id, redirect_uri FROM mcp_codes WHERE client_id = $1")
+                .bind(id)
+                .fetch_all(&mut *transaction)
+                .await?;
+        let mut grants = Vec::new();
+        let mut codes = Vec::new();
+        for (code, grant, callback) in bindings {
+            if !allowed
+                .iter()
+                .any(|uri| cimd::redirect_matches(uri, &callback))
+            {
+                if let Some(grant) = grant {
+                    grants.push(grant);
+                } else {
+                    codes.push(code);
+                }
+            }
+        }
+        query("DELETE FROM mcp_grants WHERE id = ANY($1)")
+            .bind(grants)
+            .execute(&mut *transaction)
+            .await?;
+        query("DELETE FROM mcp_codes WHERE digest = ANY($1)")
+            .bind(codes)
+            .execute(&mut *transaction)
+            .await?;
+    } else {
+        query("DELETE FROM mcp_grants WHERE client_id = $1")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        query("DELETE FROM mcp_codes WHERE client_id = $1")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn exchange_validated_tokens(
+    service: &Service,
+    params: &Value,
+    challenge: Option<&str>,
+    token_client: Option<TokenClient>,
+) -> Result<Response, ApiError> {
+    if let Some(client) = &token_client {
+        // Preflight proved possession of an unconsumed credential. If its
+        // binding is lost, revoke every affected credential before proceeding.
+        let revoked_redirects = match client.verify(text(params, "grant_type")) {
+            Err(TokenClientError::IdentityMismatch) => Some(None),
+            Err(TokenClientError::RedirectRemoved) => Some(client.redirect_uris()),
+            _ => None,
+        };
+        if let Some(redirects) = revoked_redirects {
+            revoke_cimd_bindings(service, text(params, "client_id"), redirects).await?;
+            return Ok(OAuthError("invalid_client").into_response());
+        }
+    }
     let mut transaction = service.pool.begin().await?;
     let (grant_id, scopes, issue_refresh_token) = match text(params, "grant_type") {
         "authorization_code" => {
@@ -804,7 +923,7 @@ async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, 
             };
             if text(params, "client_id") != code.client_id
                 || text(params, "redirect_uri") != code.redirect_uri
-                || challenge.as_deref() != Some(code.challenge.as_str())
+                || challenge != Some(code.challenge.as_str())
                 || !resource_matches(service, params)
             {
                 return Ok(OAuthError("invalid_grant").into_response());
@@ -860,13 +979,6 @@ async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, 
                     return Ok(OAuthError("invalid_grant").into_response());
                 };
                 if let Err(error) = client.verify("refresh_token") {
-                    if matches!(error, TokenClientError::Revoke) {
-                        query("DELETE FROM mcp_grants WHERE id = $1")
-                            .bind(&grant)
-                            .execute(&mut *transaction)
-                            .await?;
-                        transaction.commit().await?;
-                    }
                     return Ok(error.into_response());
                 }
             }

@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, MutexGuard, Semaphore};
 use url::{Position, Url};
 
 #[cfg(test)]
@@ -119,10 +119,12 @@ impl Document {
             }
             None => singular.is_none_or(|method| method == "none"),
         };
+        let supports_grant = document.supports_grant("authorization_code")
+            || document.supports_grant("refresh_token");
         if !public_client
             || !valid_client_name(&document.client_name)
             || !valid_redirects(&document.redirect_uris)
-            || !document.supports_grant("authorization_code")
+            || !supports_grant
             || document
                 .response_types
                 .as_ref()
@@ -150,7 +152,7 @@ struct CachedDocument {
 pub(crate) struct Clients {
     cache: Mutex<HashMap<String, CachedDocument>>,
     fetch_slots: Semaphore,
-    fetch_locks: [Mutex<()>; 16],
+    client_locks: [Mutex<()>; 64],
 }
 
 impl Default for Clients {
@@ -158,12 +160,43 @@ impl Default for Clients {
         Self {
             cache: Mutex::default(),
             fetch_slots: Semaphore::new(8),
-            fetch_locks: std::array::from_fn(|_| Mutex::default()),
+            client_locks: std::array::from_fn(|_| Mutex::default()),
         }
     }
 }
 
+/// A document observation and its resulting authorization decision are ordered
+/// together. Beacon's relay and revocation state run on one replica.
+pub(super) struct Client<'a> {
+    id: &'a str,
+    clients: &'a Clients,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl Client<'_> {
+    pub(super) async fn document(&self, origin: &str) -> Result<Arc<Document>, FetchError> {
+        self.clients.resolve(self.id, origin).await
+    }
+}
+
 impl Clients {
+    pub(super) fn reserve<'a>(&'a self, id: &'a str) -> Result<Option<Client<'a>>, FetchError> {
+        if !is_identifier(id) {
+            return Ok(None);
+        }
+        let mut hasher = DefaultHasher::new();
+        id.hash(&mut hasher);
+        let slot = hasher.finish() as usize % self.client_locks.len();
+        let guard = self.client_locks[slot]
+            .try_lock()
+            .map_err(|_| FetchError::Unavailable)?;
+        Ok(Some(Client {
+            id,
+            clients: self,
+            _guard: guard,
+        }))
+    }
+
     async fn cached(&self, id: &str) -> Option<Arc<Document>> {
         self.cache
             .lock()
@@ -173,11 +206,7 @@ impl Clients {
             .map(|entry| entry.document.clone())
     }
 
-    pub(super) async fn resolve(
-        &self,
-        id: &str,
-        origin: &str,
-    ) -> Result<Arc<Document>, FetchError> {
+    async fn resolve(&self, id: &str, origin: &str) -> Result<Arc<Document>, FetchError> {
         let url = identifier_url(id, origin)?;
         if let Some(document) = self.cached(id).await {
             return Ok(document);
@@ -187,14 +216,6 @@ impl Clients {
             .fetch_slots
             .try_acquire()
             .map_err(|_| FetchError::Unavailable)?;
-        let mut hasher = DefaultHasher::new();
-        id.hash(&mut hasher);
-        let lock = hasher.finish() as usize % self.fetch_locks.len();
-        let _fetch = self.fetch_locks[lock].lock().await;
-        if let Some(document) = self.cached(id).await {
-            return Ok(document);
-        }
-
         let (document, max_age) = tokio::time::timeout(FETCH_TIMEOUT, fetch(id, url))
             .await
             .map_err(|_| FetchError::Unavailable)??;
@@ -226,6 +247,29 @@ impl Clients {
 pub(super) fn is_identifier(id: &str) -> bool {
     id.get(..8)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
+pub(super) fn redirect_matches(registered: &str, requested: &str) -> bool {
+    registered == requested
+        || loopback_redirect(registered)
+            .is_some_and(|registered| Some(registered) == loopback_redirect(requested))
+}
+
+fn loopback_redirect(uri: &str) -> Option<(&str, &str)> {
+    let rest = uri.strip_prefix("http://")?;
+    let path = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, callback) = rest.split_at(path);
+    // The dynamic-port exception keeps the original host, path and query bytes.
+    let host = ["127.0.0.1", "[::1]"].into_iter().find(|host| {
+        authority.strip_prefix(*host).is_some_and(|port| {
+            port.is_empty()
+                || port.strip_prefix(':').is_some_and(|digits| {
+                    digits.bytes().all(|byte| byte.is_ascii_digit())
+                        && digits.parse::<u16>().is_ok()
+                })
+        })
+    })?;
+    Some((host, callback))
 }
 
 fn identifier_url(id: &str, origin: &str) -> Result<Url, FetchError> {
@@ -368,6 +412,7 @@ async fn fetch(id: &str, url: Url) -> Result<(Document, Duration), FetchError> {
 
 fn cache_age(headers: &HeaderMap) -> Duration {
     let mut max_age = None;
+    let mut shared_max_age = None;
     for directive in headers
         .get_all(header::CACHE_CONTROL)
         .iter()
@@ -385,10 +430,15 @@ fn cache_age(headers: &HeaderMap) -> Duration {
         {
             return Duration::ZERO;
         }
-        if name.eq_ignore_ascii_case("max-age") {
-            let seconds = value.trim().trim_matches('"').parse::<u64>().unwrap_or(0);
-            max_age = Some(max_age.map_or(seconds, |previous: u64| previous.min(seconds)));
-        }
+        let age = if name.eq_ignore_ascii_case("s-maxage") {
+            &mut shared_max_age
+        } else if name.eq_ignore_ascii_case("max-age") {
+            &mut max_age
+        } else {
+            continue;
+        };
+        let seconds = value.trim().trim_matches('"').parse::<u64>().unwrap_or(0);
+        *age = Some(age.map_or(seconds, |previous: u64| previous.min(seconds)));
     }
     let age = headers
         .get(header::AGE)
@@ -396,7 +446,8 @@ fn cache_age(headers: &HeaderMap) -> Duration {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or_default();
     Duration::from_secs(
-        max_age
+        shared_max_age
+            .or(max_age)
             .unwrap_or(DEFAULT_MAX_AGE)
             .saturating_sub(age)
             .min(MAX_MAX_AGE),

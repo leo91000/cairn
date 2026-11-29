@@ -34,10 +34,12 @@ const RESERVED_ENV: [&str; 6] = [
 ];
 
 /// Failures whose message is safe and useful to show as the connection error.
-const KNOWN_FAILURES: [&str; 3] = [
+const KNOWN_FAILURES: &[&str] = &[
     "Private network access is disabled for this connection.",
     "The endpoint redirects. Configure its final URL.",
     "Instance metadata endpoints are unavailable.",
+    crate::mcp_oauth::CIMD_REFUSED,
+    crate::mcp_oauth::ISSUER_CHANGED,
 ];
 
 #[derive(Default)]
@@ -481,6 +483,10 @@ impl Mcps {
             secrets.token = Some(token);
         }
         if let Some(secret) = input.client_secret {
+            if !server.client_id.is_empty() && secrets.client_secret() != secret {
+                secrets.clear_authorization(true);
+                secrets.client_issuer = None;
+            }
             secrets.client_secret = Some(secret);
         }
         if let Some(env) = input.env {

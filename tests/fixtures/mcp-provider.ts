@@ -13,6 +13,7 @@ export async function mcpProvider(options: {
   clientMetadata?: boolean
   authorizationServer?: () => string | undefined
   refusal?: string
+  tokenRefusal?: string
   refuseWithoutCallback?: boolean
   resourceMetadata?:
     | 'advertised'
@@ -124,6 +125,8 @@ export async function mcpProvider(options: {
   })
   app.post('/token', (request, reply) => {
     const body = request.body as Record<string, string>
+    if (options.tokenRefusal)
+      return reply.code(400).send({ error: options.tokenRefusal })
     if (options.clientMetadata && (body.client_id !== selectedClient || body.client_secret))
       return reply.code(400).send({ error: 'invalid_client' })
     if (options.clientSecret && (body.client_id !== 'registered-client' || body.client_secret !== options.clientSecret))

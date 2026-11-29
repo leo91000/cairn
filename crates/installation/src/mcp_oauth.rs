@@ -25,8 +25,8 @@ use std::{collections::HashMap, sync::LazyLock};
 /// Pending authorizations expire after ten minutes.
 const PENDING_TTL_MS: i64 = 600_000;
 const EXPIRED: &str = "Authorization session expired. Start again from MCPs.";
-const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
-const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider and update its OAuth client settings before connecting again.";
+pub(crate) const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
+pub(crate) const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider, then replace its OAuth client credentials or remove the saved credentials before connecting again.";
 
 static RESOURCE_METADATA: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
     // An absolute metadata URL requires quotes in an auth parameter. Read the

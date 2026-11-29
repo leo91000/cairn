@@ -70,12 +70,46 @@ fn refresh_revokes_lost_bindings_even_when_the_document_is_invalid() {
     empty_redirects["redirect_uris"] = json!([]);
     let mut malformed = document(CLIENT_ID, CALLBACK);
     malformed["client_name"] = json!(123);
-    assert!(matches!(verify(missing_id), Err(TokenClientError::Revoke)));
+    let mut refresh_only = document(CLIENT_ID, CALLBACK);
+    refresh_only["grant_types"] = json!(["refresh_token"]);
+    assert!(matches!(
+        verify(missing_id),
+        Err(TokenClientError::IdentityMismatch)
+    ));
     assert!(matches!(
         verify(empty_redirects),
-        Err(TokenClientError::Revoke)
+        Err(TokenClientError::RedirectRemoved)
     ));
     assert!(matches!(verify(malformed), Err(TokenClientError::Invalid)));
+    assert!(verify(refresh_only).is_ok());
+}
+
+#[test]
+fn loopback_callbacks_only_vary_by_port_and_identity_operations_are_exclusive() {
+    for host in ["127.0.0.1", "[::1]"] {
+        let registered = format!("http://{host}:1234/return?q=1");
+        assert!(redirect_matches(
+            &registered,
+            &format!("http://{host}:5678/return?q=1")
+        ));
+        assert!(!redirect_matches(
+            &registered,
+            &format!("http://{host}:5678/one/../return?q=1")
+        ));
+        assert!(!redirect_matches(
+            &registered,
+            &format!("http://{host}:5678/return?q=2")
+        ));
+    }
+    let clients = Clients::default();
+    let reserved = clients.reserve(CLIENT_ID).unwrap();
+    assert!(reserved.is_some());
+    assert!(matches!(
+        clients.reserve(CLIENT_ID),
+        Err(FetchError::Unavailable)
+    ));
+    drop(reserved);
+    assert!(clients.reserve(CLIENT_ID).unwrap().is_some());
 }
 
 #[test]
@@ -121,6 +155,8 @@ fn bounds_cache_freshness_and_honors_origin_cache_control() {
     headers.insert(header::CACHE_CONTROL, "max-age=20".parse().unwrap());
     headers.insert(header::AGE, "5".parse().unwrap());
     assert_eq!(cache_age(&headers), Duration::from_secs(15));
+    headers.append(header::CACHE_CONTROL, "s-maxage=0".parse().unwrap());
+    assert_eq!(cache_age(&headers), Duration::ZERO);
     headers.append(header::CACHE_CONTROL, "no-store".parse().unwrap());
     assert_eq!(cache_age(&headers), Duration::ZERO);
 }
@@ -194,6 +230,7 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         .get(format!(
             "http://{address}/oauth/mcp-clients/{installation}.json"
         ))
+        .header(header::HOST, "beacon.example")
         .send()
         .await
         .unwrap();
@@ -222,7 +259,14 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         ("code_challenge_method", "S256"),
         ("code_challenge", &"a".repeat(43)),
     ]);
-    let invalid = relay.app.client.get(invalid_url).send().await.unwrap();
+    let invalid = relay
+        .app
+        .client
+        .get(invalid_url)
+        .header(header::HOST, "beacon.example")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert!(!invalid.headers().contains_key(header::LOCATION));
     assert_eq!(
@@ -318,8 +362,46 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         "client_id": CLIENT_ID,
         "refresh_token": refreshed["refresh_token"],
     });
-    cache_document(&service, "https://assistant.example/new-return").await;
+    // Seed grants and pending codes for both callbacks to distinguish
+    // selective removal from revocation of the entire identity.
+    let new_callback = "https://assistant.example/new-return";
+    query("INSERT INTO mcp_grants (id, account_id, installation_id, client_id, label, scopes, expires_at)
+        SELECT extra.id, g.account_id, g.installation_id, g.client_id, g.label, g.scopes, g.expires_at
+        FROM mcp_grants g CROSS JOIN (VALUES ('same-callback'), ('second-grant'), ('third-grant')) AS extra(id)
+        WHERE g.client_id = $1")
+        .bind(CLIENT_ID).execute(&service.pool).await.unwrap();
+    query("INSERT INTO mcp_codes (digest, account_id, installation_id, client_id, redirect_uri, challenge, scopes, expires_at, grant_id)
+        SELECT extra.digest, c.account_id, c.installation_id, c.client_id, extra.callback, c.challenge, c.scopes, c.expires_at, extra.grant_id
+        FROM mcp_codes c CROSS JOIN (VALUES
+            ('same-code', 'same-callback', $2::text),
+            ('second-code', 'second-grant', $3::text),
+            ('third-code', 'third-grant', $3::text),
+            ('pending-removed', NULL, $2::text),
+            ('pending-kept', NULL, $3::text)
+        ) AS extra(digest, grant_id, callback)
+        WHERE c.client_id = $1")
+        .bind(CLIENT_ID).bind(CALLBACK).bind(new_callback).execute(&service.pool).await.unwrap();
+    cache_document(&service, new_callback).await;
     let rejected = mcp::exchange_tokens(&service, &refresh)
+        .await
+        .map_err(|error| error.into_response().status())
+        .unwrap();
+    assert_eq!(response_body(rejected).await["error"], "invalid_client");
+    let (remaining,): (i64,) = query_as("SELECT count(*) FROM mcp_grants WHERE client_id = $1")
+        .bind(CLIENT_ID)
+        .fetch_one(&service.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 2);
+    let (pending,): (Vec<String>,) = query_as("SELECT array_agg(digest ORDER BY digest) FROM mcp_codes WHERE client_id = $1 AND grant_id IS NULL")
+        .bind(CLIENT_ID).fetch_one(&service.pool).await.unwrap();
+    assert_eq!(pending, ["pending-kept"]);
+
+    let mismatched = TokenClient {
+        document: Err(FetchError::IdentityMismatch),
+        redirect_uri: CALLBACK.into(),
+    };
+    let rejected = mcp::exchange_validated_tokens(&service, &refresh, None, Some(mismatched))
         .await
         .map_err(|error| error.into_response().status())
         .unwrap();
@@ -331,6 +413,13 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
             .await
             .unwrap();
     assert!(!grant_exists);
+    let (codes_exist,): (bool,) =
+        query_as("SELECT EXISTS (SELECT 1 FROM mcp_codes WHERE client_id = $1)")
+            .bind(CLIENT_ID)
+            .fetch_one(&service.pool)
+            .await
+            .unwrap();
+    assert!(!codes_exist);
 
     query("DELETE FROM mcp_clients WHERE id = $1")
         .bind(CLIENT_ID)
