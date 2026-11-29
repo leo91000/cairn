@@ -58,6 +58,7 @@ impl Fixture {
         .unwrap();
         let instance =
             github::instance(&s, "Shared", "fixture-shared-token", &[MAIN_AGENT_ID]).await;
+        github.clear_calls();
         let project = id();
         let path = root.path().join("project");
         std::fs::create_dir(&path).unwrap();
@@ -138,9 +139,8 @@ impl Fixture {
         }));
     }
 
-    /// GitHub requests made for conditions, not for instance forms.
     fn calls(&self) -> Vec<Value> {
-        self.github.api_calls()
+        self.github.calls()
     }
 
     async fn target(&self) -> Value {
@@ -600,6 +600,7 @@ async fn delay_replaces_condition_waits_and_private_tokens_follow_agent_identity
         .await
         .unwrap();
     github::instance(&f.s, "Main's own", "fixture-only-token", &[MAIN_AGENT_ID]).await;
+    f.github.clear_calls();
     let wait = f.schedule(f.github_condition()).await;
     assert_eq!(f.calls()[0]["token"], "fixture-only-token");
     let replaced = wait_for::schedule(
@@ -1060,6 +1061,7 @@ async fn scoped_agent_token_removal_never_falls_back_to_shared_credentials() {
         .unwrap();
     let dedicated =
         github::instance(&f.s, "Scoped", "fixture-only-token", &[text(&agent, "id")]).await;
+    f.github.clear_calls();
     let chat =
         f.s.chat_create(json!({ "agentId": agent["id"] }))
             .await
