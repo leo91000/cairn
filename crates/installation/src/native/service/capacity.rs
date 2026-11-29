@@ -612,6 +612,7 @@ impl Controller {
                     ));
                 };
                 let exports = controller.state.join("exports");
+                let independent_write = disk::begin_independent_storage_write(&controller.state).await?;
                 let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
                 let limit = controller.disk_limit().await?;
                 let mut admission = super::super::ingress::Admission::new(&controller.data, &controller.state, &exports, &controller.state, limit, &policy)?;
@@ -620,7 +621,7 @@ impl Controller {
                 let (reservation, budget) = controller.reserve_copy(crate::artifacts::file::MAX_FILE, &exports, &policy, None).await?;
                 let mut admission = super::super::ingress::Admission::new(&controller.data, &controller.state, &exports, &exports, limit, &policy)?.with_reservation(&reservation, false)?;
                 let copying_stop = stop.clone();
-                let (snapshot, size) = super::super::ingress::write((reservation, admitted), async move {
+                let (snapshot, size) = super::super::ingress::write((reservation, independent_write, admitted), async move {
                     crate::artifacts::file::snapshot_in(&source, &allowed, &exports, budget, |bytes| {
                         if copying_stop.is_cancelled() { return Err(Error::forbidden("Native artifact export stopped.")); }
                         admission.admit(bytes)

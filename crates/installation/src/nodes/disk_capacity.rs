@@ -188,7 +188,7 @@ pub(crate) struct Observation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<PoolStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background_storage_generation: Option<String>,
+    pub independent_storage_generation: Option<String>,
     pub requests: Vec<GrowthRequest>,
 }
 
@@ -197,7 +197,7 @@ pub(crate) struct Observation {
 // making admission decisions after this controller has negotiated once.
 const NATIVE_REPORT_FIELDS: &[&str] = &[
     "stamp",
-    "backgroundStorageGeneration",
+    "independentStorageGeneration",
     "observedFreeBytes",
     "retainedQuota",
     "reclaimable",
@@ -262,7 +262,7 @@ const STAGE_RESERVATIONS: &str = "native-stage-reservations";
 pub(super) struct PressureSample {
     pub stamp: PoolStamp,
     #[serde(default)]
-    background_storage_generation: Option<String>,
+    independent_storage_generation: Option<String>,
     #[serde(default)]
     pub observed_free_bytes: Option<u64>,
     #[serde(default)]
@@ -836,7 +836,7 @@ pub(super) fn save_observation(
                 "id": id,
                 "capturedAt": sample.captured_at,
                 "stamp": stamp,
-                "backgroundStorageGeneration": sample.background_storage_generation.take(),
+                "independentStorageGeneration": sample.independent_storage_generation.take(),
                 "observedFreeBytes": sample.observed_free_bytes.take(),
                 "retainedQuota": std::mem::take(&mut sample.retained_quota),
                 "reclaimable": std::mem::take(&mut sample.reclaimable),
@@ -872,7 +872,7 @@ pub(super) fn save_observation(
     sample.other_preparation_bytes = 0;
     sample.prepared_work_attempts.clear();
     sample.staging = None;
-    sample.background_storage_generation = None;
+    sample.independent_storage_generation = None;
     node["diskCapacity"] = serde_json::to_value(sample)?;
     Ok(())
 }
@@ -921,7 +921,7 @@ pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Value>
     let Some(pressure) = pressure_sample(db, &node, &sample)? else {
         return Ok(None);
     };
-    if pressure.background_storage_generation.is_none() {
+    if pressure.independent_storage_generation.is_none() {
         return Ok(None);
     }
     let key = retirement_baseline_key(id);
@@ -990,8 +990,8 @@ pub(super) fn admission_capacity<'a>(
     };
     if details.stamp.after(&old.stamp).is_none()
         || current.captured_at < baseline.captured_at
-        || details.background_storage_generation.is_none()
-        || details.background_storage_generation != old.background_storage_generation
+        || details.independent_storage_generation.is_none()
+        || details.independent_storage_generation != old.independent_storage_generation
         || old.reflink_pool != details.reflink_pool
         || !old.limit_staging(&details)
     {
@@ -1303,9 +1303,14 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || sample.owned_bytes.len() > 4096
         || sample.prepared_work_attempts.len() > 4096
         || sample
-            .background_storage_generation
+            .independent_storage_generation
             .as_ref()
-            .is_some_and(|value| !value.is_empty() && crate::validation::uuid(value).is_err())
+            .is_some_and(|value| {
+                let (disk, log) = value.split_once('/').unwrap_or((value, ""));
+                [disk, log].iter().any(|generation| {
+                    !generation.is_empty() && crate::validation::uuid(generation).is_err()
+                })
+            })
         || sample
             .exclusive_pool_usage
             .as_ref()
@@ -1577,7 +1582,7 @@ mod tests {
                     "protocol":1, "capturedAt":now(), "usedBytes":(128 - free_gib) * gib,
                     "freeBytes":free_gib * gib, "ownedBytes":{}, "requests":[],
                     "stamp":stamp(boot_ms), "poolStagingBytes":copying_gib * gib,
-                    "backgroundStorageGeneration":"",
+                    "independentStorageGeneration":"",
                 }))?;
                 db.put_node_fixture(node)?;
                 Ok::<_, crate::error::Error>(())
@@ -1614,7 +1619,7 @@ mod tests {
             report(db, &mut node, &json!({
                 "protocol":1,"capturedAt":now(),"usedBytes":88*gib,"freeBytes":40*gib,
                 "ownedBytes":{},"requests":[],"stamp":stamp(8),
-                "backgroundStorageGeneration":crate::config::id(),
+                "independentStorageGeneration":crate::config::id(),
             }))?;
             assert!(!admits(&node, 32)?);
             Ok(())

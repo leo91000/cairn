@@ -95,7 +95,7 @@ impl ReclamationScan {
                     let started = Instant::now();
                     // Publish each result independently. A long scan cannot
                     // make its earliest measurements appear new when it ends.
-                    if let Ok(bytes) = super::workspace::reclaimable_bytes(&path)
+                    if let Ok(bytes) = super::workspace::reclaimable_workload_bytes(&path)
                         && started.elapsed() < FOOTPRINT_AGE
                         && let Ok(mut scan) = state.lock()
                     {
@@ -297,7 +297,12 @@ impl Capacity {
                 .collect();
             let retained = retained_credits(&state, &active, active_only)?;
             let retained_inventory_busy = retained.is_none();
-            let (retained_bytes, retained_quota, mut targets) = retained.unwrap_or_default();
+            let RetainedInventory {
+                credits: retained_bytes,
+                quotas: retained_quota,
+                mut targets,
+                unavailable,
+            } = retained.unwrap_or_default();
             let pool = super::workspace::data_root(&state);
             let filesystem = if pool.exists() { &pool } else { &state };
             let reflink_pool = active_only
@@ -384,8 +389,9 @@ impl Capacity {
             if !scan_now {
                 targets.clear();
             }
-            let (reclaimable, measuring_reclaimable) =
+            let (mut reclaimable, measuring_reclaimable) =
                 ReclamationScan::sample(&reclamation, targets);
+            reclaimable.extend(unavailable);
             Ok(Observation {
                 protocol: 1,
                 captured_at: crate::config::now(),
@@ -409,7 +415,7 @@ impl Capacity {
                 prepared_work_attempts: HashSet::new(),
                 staging: None,
                 stamp: None,
-                background_storage_generation: None,
+                independent_storage_generation: None,
                 requests,
             })
         })
@@ -463,21 +469,21 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
     .await
 }
 
-type RetainedFootprints = (
-    HashMap<String, u64>,
-    HashMap<String, RetainedQuota>,
-    Targets,
-);
+#[derive(Default)]
+struct RetainedInventory {
+    credits: HashMap<String, u64>,
+    quotas: HashMap<String, RetainedQuota>,
+    targets: Targets,
+    unavailable: HashMap<String, ReclaimableFootprint>,
+}
 
 fn retained_credits(
     state: &Path,
     active: &HashSet<String>,
     active_only: bool,
-) -> Result<Option<RetainedFootprints>> {
+) -> Result<Option<RetainedInventory>> {
     use std::{io::Read, os::unix::fs::MetadataExt};
-    let mut credits = HashMap::new();
-    let mut retained_quota = HashMap::new();
-    let mut reclaimable = HashMap::new();
+    let mut inventory = RetainedInventory::default();
     // Diagnostic ownership follows storage -> workspace ordering without
     // advertising foreground intent or waiting behind real storage work.
     // A busy sample grants no retained credit and still refreshes health.
@@ -491,20 +497,24 @@ fn retained_credits(
         Err(error) if error.status == 409 => return Ok(None),
         Err(error) => return Err(error),
     };
+    let mounts = active_only
+        .then(|| super::workspace::mount_points().ok())
+        .flatten();
     let entries = match std::fs::read_dir(state.join("native")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Some((credits, retained_quota, reclaimable)));
+            return Ok(Some(inventory));
         }
         Err(error) => return Err(error.into()),
     };
     for entry in entries {
         let entry = entry?;
         let run = entry.file_name().to_string_lossy().into_owned();
-        if credits.len() >= 4096 {
+        if inventory.credits.len() >= 4096 {
             // Directory order is arbitrary. A partial inventory can provide
             // ordinary reuse credits but must not justify a retirement.
-            reclaimable.clear();
+            inventory.targets.clear();
+            inventory.unavailable.clear();
             break;
         }
         if !entry.file_type()?.is_dir()
@@ -569,7 +579,7 @@ fn retained_credits(
             let workload = super::workspace::workload(state, &run)?;
             let usage = super::quota::retained_usage(&workload).ok();
             if active_only && let Some((bytes, inodes, migrated_inode_limit)) = usage {
-                retained_quota.insert(
+                inventory.quotas.insert(
                     run.clone(),
                     RetainedQuota {
                         attempt_id: attempt.clone(),
@@ -581,12 +591,29 @@ fn retained_credits(
                 );
             }
             let owned = usage.map_or(0, |(bytes, _, _)| bytes.min(workspace));
-            if owned > 0 {
-                let allowance = std::fs::read_to_string(directory.join("directory-limit"))
-                    .ok()
-                    .and_then(|value| value.trim().parse::<u64>().ok())
-                    .unwrap_or(u64::MAX);
-                reclaimable.insert(run.clone(), (attempt, workload, allowance));
+            if owned > 0
+                && let Some(mounts) = &mounts
+            {
+                if super::workspace::contains_mount(&workload, mounts) {
+                    // A mounted generation cannot be retired while the mount is
+                    // present. Distinguish its zero reclaim credit from a scan
+                    // still in flight, while preserving ordinary quota credit.
+                    inventory.unavailable.insert(
+                        run.clone(),
+                        ReclaimableFootprint {
+                            bytes: 0,
+                            attempt_id: attempt,
+                        },
+                    );
+                } else {
+                    let allowance = std::fs::read_to_string(directory.join("directory-limit"))
+                        .ok()
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                        .unwrap_or(u64::MAX);
+                    inventory
+                        .targets
+                        .insert(run.clone(), (attempt, workload, allowance));
+                }
             }
             owned
         } else {
@@ -595,9 +622,9 @@ fn retained_credits(
                 .min(workspace)
                 .saturating_add(super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0))
         };
-        credits.insert(run, owned);
+        inventory.credits.insert(run, owned);
     }
-    Ok(Some((credits, retained_quota, reclaimable)))
+    Ok(Some(inventory))
 }
 
 #[cfg(test)]
@@ -743,10 +770,10 @@ mod tests {
             directory.join("capacity.json"),
         )
         .unwrap();
-        let (legacy_credits, _, _) = retained_credits(state.path(), &HashSet::new(), false)
+        let legacy = retained_credits(state.path(), &HashSet::new(), false)
             .unwrap()
             .unwrap();
-        assert!(!legacy_credits.contains_key(&run));
+        assert!(!legacy.credits.contains_key(&run));
     }
 
     #[tokio::test]

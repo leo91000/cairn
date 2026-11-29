@@ -1592,7 +1592,7 @@ mod tests {
                 let observation = json!({
                     "protocol": 1, "capturedAt": at, "usedBytes": 10, "freeBytes": 20,
                     "ownedBytes": {}, "retainedBytes": {}, "requests": [], "stamp": stamp(1),
-                    "backgroundStorageGeneration": "",
+                    "independentStorageGeneration": "",
                 });
                 disk_capacity::report(db, &mut record, &observation)?;
                 db.put_node_fixture(&record)?;

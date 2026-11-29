@@ -304,7 +304,7 @@ struct Controller {
     storage_policy: crate::storage::policy::Control,
     mode: Arc<Mutex<Value>>,
     changed: Arc<Notify>,
-    log_lock: Arc<Mutex<()>>,
+    log_lock: Arc<Mutex<uuid::Uuid>>,
     telemetry: health::Telemetry,
     bootstrap: bootstrap::Registry,
     stop: CancellationToken,
@@ -1030,7 +1030,7 @@ impl Controller {
         bytes: &[u8],
         purpose: LogPurpose,
     ) -> Result<()> {
-        let _log = self.log_lock.lock().await;
+        let mut log = self.log_lock.clone().lock_owned().await;
         let mut file = tokio::fs::OpenOptions::new()
             .append(true)
             .open(self.file(id, "log"))
@@ -1039,28 +1039,44 @@ impl Controller {
             let reason = crate::runner::TerminalReason::NativeOutputLimit;
             // A failed best-effort diagnostic cannot become the initiating cause.
             // One fixed metadata write at an execution guard, never per frame.
-            if purpose == LogPurpose::Execution
-                && let Err(error) = self.record_terminal_reason(id, reason).await
-            {
-                tracing::warn!(
-                    status = error.status,
-                    "Native terminal reason could not be saved"
-                );
+            if purpose == LogPurpose::Execution {
+                *log = uuid::Uuid::new_v4();
+                let controller = self.clone();
+                let id = id.to_owned();
+                let saved = tokio::spawn(async move {
+                    let _log = log;
+                    controller.record_terminal_reason(&id, reason).await
+                })
+                .await
+                .map_err(Error::internal)
+                .and_then(std::convert::identity);
+                if let Err(error) = saved {
+                    tracing::warn!(
+                        status = error.status,
+                        "Native terminal reason could not be saved"
+                    );
+                }
             }
             // A metadata I/O failure must not replace the original budget error.
             return Err(Error::bad(reason.message()));
         }
-        wire::write(
-            &mut file,
-            &serde_json::to_value(Event::Output {
-                stderr,
-                data: STANDARD.encode(bytes),
-            })?,
-        )
-        .await?;
-        file.flush().await?;
-        self.changed.notify_waiters();
-        Ok(())
+
+        let event = Event::Output {
+            stderr,
+            data: STANDARD.encode(bytes),
+        };
+        let changed = self.changed.clone();
+        *log = uuid::Uuid::new_v4();
+        // Once admitted, keep the observation fence until the buffered write
+        // drains, including when a stop aborts the calling output reader.
+        tokio::spawn(async move {
+            let _log = log;
+            wire::write(&mut file, &event).await?;
+            changed.notify_waiters();
+            Ok(())
+        })
+        .await
+        .map_err(Error::internal)?
     }
 
     async fn output(
@@ -2158,7 +2174,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         budget: Arc::new(Mutex::new(budget)),
         mode: Arc::new(Mutex::new(mode)),
         changed: Arc::default(),
-        log_lock: Arc::default(),
+        log_lock: Arc::new(Mutex::new(uuid::Uuid::new_v4())),
         telemetry: health::Telemetry::default(),
         stop: stop.clone(),
         identity,

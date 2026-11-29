@@ -967,11 +967,23 @@ pub(super) async fn seed_with_stop(
     }
     // Initial preparation already owns its conversation fence. Live publishers
     // must acquire it and validate the attempt after the manager response.
-    let _live_staging = if crate::native::enabled() && !native_initial {
+    let native_live_seed = crate::native::enabled() && !native_initial;
+    let _live_staging = if native_live_seed {
         Some(
             await_preparation(
                 stop,
                 lock_live_staging(&super::node_data_dir(), target, attempt, stop),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let _independent_write = if native_live_seed {
+        Some(
+            await_preparation(
+                stop,
+                crate::native::disk::begin_independent_storage_write(&crate::native::state_dir()),
             )
             .await?,
         )

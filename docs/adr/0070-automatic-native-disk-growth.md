@@ -110,10 +110,11 @@ A routine disk retirement or an explicit purge already in progress also
 defers early expiry until the controller acknowledges deletion and reports
 fresh capacity. While the controller is deleting files, ordinary admission
 and growth can use the fresh pre-delete budget with current commitments and
-tighter observed limits applied. An independent cache write invalidates that
-budget because an unlink can mask the new allocation. Admission and growth can
-count reclaimed space after acknowledgment and a newer sample. A ready fallback can proceed after the
-reclaim wait expires, including when an already scheduled deletion stalls.
+tighter observed limits applied. Independent cache, export, live staging and output log
+writes invalidate that budget because an unlink can mask the new allocation.
+Admission and growth can count reclaimed space after acknowledgment and a
+newer sample. A ready fallback can proceed after the reclaim wait expires,
+including when an already scheduled deletion stalls.
 The wait keeps its original deadline when a newer report is fenced or a
 physical receipt arrives before its confirming report.
 A permanent revocation clears the placement barrier, with no credit for

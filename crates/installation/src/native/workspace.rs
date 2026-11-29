@@ -103,23 +103,33 @@ pub(super) fn mount_path(path: &str) -> std::io::Result<PathBuf> {
     Ok(std::ffi::OsString::from_vec(bytes).into())
 }
 
-fn has_mount(root: &Path, mounts: &str) -> std::io::Result<bool> {
-    for line in mounts.lines() {
-        let path = line
-            .split_whitespace()
-            .nth(4)
-            .ok_or_else(|| std::io::Error::other("Invalid mount inventory"))?;
-        if mount_path(path)?.starts_with(root) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+fn parse_mount_points(mounts: &str) -> std::io::Result<Vec<PathBuf>> {
+    mounts
+        .lines()
+        .map(|line| {
+            let path = line
+                .split_whitespace()
+                .nth(4)
+                .ok_or_else(|| std::io::Error::other("Invalid mount inventory"))?;
+            mount_path(path)
+        })
+        .collect()
+}
+
+pub(super) fn mount_points() -> Result<Vec<PathBuf>> {
+    Ok(parse_mount_points(&std::fs::read_to_string(
+        "/proc/self/mountinfo",
+    )?)?)
+}
+
+pub(super) fn contains_mount(root: &Path, mounts: &[PathBuf]) -> bool {
+    mounts.iter().any(|mount| mount.starts_with(root))
 }
 
 /// An ordinary retained tree must contain no controller-visible submounts.
 /// Never recursively erase data supplied by an unrecognized bind or filesystem.
 pub(super) fn require_no_mounts(root: &Path) -> Result<()> {
-    if has_mount(root, &std::fs::read_to_string("/proc/self/mountinfo")?)? {
+    if contains_mount(root, &mount_points()?) {
         return Err(Error::conflict(
             "Native directory contains an unrecognized mount; ownership is retained without removing its contents.",
         ));
@@ -287,6 +297,14 @@ pub(super) fn credit_bytes(root: &Path) -> Result<u64> {
 pub(super) fn reclaimable_bytes(root: &Path) -> Result<u64> {
     let mut seen = std::collections::HashSet::new();
     measure_with_seen(root, Measurement::Reclaimable, Some(&mut seen), None)
+}
+
+/// Reclamation must be possible under the same mount fence used by erasure.
+pub(super) fn reclaimable_workload_bytes(root: &Path) -> Result<u64> {
+    require_no_mounts(root)?;
+    let bytes = reclaimable_bytes(root)?;
+    require_no_mounts(root)?;
+    Ok(bytes)
 }
 
 fn exclusive_extents(file: &std::fs::File) -> Result<u64> {
@@ -509,10 +527,16 @@ mod tests {
     fn cleanup_refuses_submounts_without_confusing_sibling_paths() {
         let line = |path: &str| format!("1 0 8:1 / {path} rw - ext4 /dev/test rw\n");
         let root = Path::new("/native/our work");
-        assert!(has_mount(root, &line("/native/our\\040work/data/foreign")).unwrap());
-        assert!(has_mount(root, &line("/native/our\\040work")).unwrap());
-        assert!(!has_mount(root, &line("/native/our\\040work-other/data")).unwrap());
-        assert!(!has_mount(root, &line("/native")).unwrap());
+        let has_mount = |path| contains_mount(root, &parse_mount_points(&line(path)).unwrap());
+        assert!(has_mount("/native/our\\040work/data/foreign"));
+        assert!(has_mount("/native/our\\040work"));
+        assert!(!has_mount("/native/our\\040work-other/data"));
+        assert!(!has_mount("/native"));
+        assert!(
+            reclaimable_workload_bytes(Path::new("/proc"))
+                .unwrap_err()
+                .is_conflict()
+        );
     }
 
     #[test]

@@ -2887,7 +2887,7 @@ mod tests {
                 report(db, node, &json!({
                     "protocol":1,"capturedAt":at,"usedBytes":(128*1024-free_mib)*MIB,
                     "freeBytes":free_mib*MIB,"ownedBytes":{},"requests":[],"stamp":stamp(ms),
-                    "backgroundStorageGeneration":"",
+                    "independentStorageGeneration":"",
                 }))?;
                 db.put_node_fixture(node)
             };
@@ -2952,7 +2952,7 @@ mod tests {
                 let publish = |node: &mut Value,
                                sample: &mut super::super::disk_capacity::Observation| {
                     sample.observed_free_bytes.get_or_insert(sample.free_bytes);
-                    sample.background_storage_generation.get_or_insert_with(String::new);
+                    sample.independent_storage_generation.get_or_insert_with(String::new);
                     super::super::disk_capacity::save_observation(db, node, sample)
                 };
                 let stamp = now();
@@ -3148,6 +3148,33 @@ mod tests {
                         victim: oldest.clone(),
                     })
                 );
+                // The controller keeps the usage of a mounted workspace
+                // but reports that this generation cannot release any blocks.
+                let mut mount_sample = measured.clone();
+                mount_sample.stamp = Some(pressure_sample.stamp.clone());
+                mount_sample.staging = Some(staging);
+                mount_sample.reclaimable = pressure_sample.reclaimable.clone();
+                mount_sample.reclaimable.get_mut(&oldest).unwrap().bytes = 0;
+                mount_sample.can_measure_reclaimable = true;
+                publish(&mut reporting, &mut mount_sample)?;
+                let mut smaller_run = run.clone();
+                smaller_run["resources"]["diskMiB"] = (28 * 1024).into();
+                let mut smaller = Request::new(&smaller_run, &snapshot.access, &snapshot.checkpoint);
+                smaller.preparation = measured_request.preparation;
+                assert_eq!(
+                    snapshot.pressure(db, &smaller, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: newer.clone(),
+                    }),
+                    "known unavailable space does not block a sufficient measured prefix",
+                );
+                let mut restored = measured.clone();
+                restored.stamp = Some(pressure_sample.stamp.clone());
+                restored.staging = Some(staging);
+                restored.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut reporting, &mut restored)?;
                 db.put("environment-retirements", &json!({
                     "id": "routine-on-primary", "runId": id(), "nodes": [primary],
                     "retryAfter": now() + 60_000,

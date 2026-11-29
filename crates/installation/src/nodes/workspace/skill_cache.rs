@@ -187,7 +187,10 @@ pub(super) async fn remember(
     }
     admit((bytes.len() as u64).saturating_add(10_240))?;
     let _background_write = if crate::native::enabled() {
-        Some(crate::native::disk::begin_background_write(&crate::native::state_dir()).await?)
+        Some(
+            crate::native::disk::begin_independent_storage_write(&crate::native::state_dir())
+                .await?,
+        )
     } else {
         None
     };

@@ -842,7 +842,7 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
             json!({ "slots": 1, "limits": { "cpu": 1, "memoryMiB": 1024, "diskMiB": 1024 } }),
         )),
         changed: Arc::default(),
-        log_lock: Arc::default(),
+        log_lock: Arc::new(Mutex::new(uuid::Uuid::new_v4())),
         telemetry: health::Telemetry::default(),
         stop: CancellationToken::new(),
         cleanup: crate::native::cleanup::Registry::default(),
@@ -2509,6 +2509,7 @@ async fn assert_interrupted_artifact_drain(request_timeout: bool) {
     tokio::fs::write(&path, b"preserved artifact bytes")
         .await
         .unwrap();
+    let generation = disk::independent_storage_generation(&controller.state).unwrap();
     let (opening, release) = crate::artifacts::file::tests::delay_open(&path);
     let expire_request = Arc::new(Notify::new());
     let export = tokio::spawn({
@@ -2589,6 +2590,7 @@ async fn assert_interrupted_artifact_drain(request_timeout: bool) {
     let drained_too_early = tokio::time::timeout(Duration::from_millis(100), entered.notified())
         .await
         .is_ok();
+    let generation_during_io = disk::independent_storage_generation(&controller.state);
     // Always release the actual blocking operation before an assertion.
     let _ = release.send(());
     let closed = tokio::time::timeout(Duration::from_secs(5), closing).await;
@@ -2607,6 +2609,11 @@ async fn assert_interrupted_artifact_drain(request_timeout: bool) {
     assert_eq!(
         tokio::fs::read(path).await.unwrap(),
         b"preserved artifact bytes"
+    );
+    assert_eq!(generation_during_io, None);
+    assert_ne!(
+        disk::independent_storage_generation(&controller.state).unwrap(),
+        generation
     );
     assert_eq!(
         std::fs::read_dir(controller.state.join("exports"))

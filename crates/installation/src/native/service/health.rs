@@ -45,6 +45,14 @@ fn controller_staging_capacity(
 pub(super) struct Telemetry(Arc<Mutex<Option<(Instant, Value)>>>);
 
 impl Controller {
+    pub(super) fn independent_storage_generation(&self) -> Option<String> {
+        // Logs grow on the controller filesystem and outside work quotas.
+        // Include this controller's log epoch alongside cross-process writers.
+        let log = self.log_lock.try_lock().ok()?;
+        let disk = disk::independent_storage_generation(&self.state)?;
+        Some(format!("{disk}/{log}"))
+    }
+
     pub(super) async fn health(&self) -> Value {
         let sample = self.telemetry.0.lock().await.clone();
         let (mut value, age) = match sample {
@@ -73,9 +81,9 @@ impl Controller {
         let stamp = disk::active_allowances_only(&self.state)
             .then(crate::nodes::disk_capacity::PoolStamp::capture)
             .flatten();
-        let background_generation = stamp
+        let independent_generation = stamp
             .as_ref()
-            .and_then(|_| disk::background_storage_generation(&self.state));
+            .and_then(|_| self.independent_storage_generation());
         // This phase is sampled before work-pool inode counts. A startup
         // can only spend its reserved work inodes before marking started.
         let prepared_work_attempts = if stamp.is_some() {
@@ -125,9 +133,8 @@ impl Controller {
         if observation.stamp.is_some() {
             observation.staging = staging;
             observation.control_staging_attempts = staging_attempts.unwrap_or_default();
-            observation.background_storage_generation = background_generation.filter(|before| {
-                disk::background_storage_generation(&self.state).as_ref() == Some(before)
-            });
+            observation.independent_storage_generation = independent_generation
+                .filter(|before| self.independent_storage_generation().as_ref() == Some(before));
         }
         if observation.stamp.is_none() {
             observation.reclaimable.clear();

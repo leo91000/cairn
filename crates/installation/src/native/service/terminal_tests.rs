@@ -75,6 +75,26 @@ async fn terminal_reason_is_bounded_closed_and_never_follows_child_output_or_sym
 }
 
 #[tokio::test]
+async fn native_output_invalidates_the_independent_storage_observation() {
+    let (_root, controller) = fixture().await;
+    let id = crate::config::id();
+    atomic_write(&controller.file(&id, "log"), b"")
+        .await
+        .unwrap();
+    let original = controller.independent_storage_generation().unwrap();
+    let log = controller.log_lock.lock().await;
+    assert_eq!(controller.independent_storage_generation(), None);
+    drop(log);
+    controller
+        .output(&id, false, b"native output".as_slice())
+        .await
+        .unwrap();
+    let updated = controller.independent_storage_generation().unwrap();
+    assert_ne!(original, updated);
+    assert_eq!(controller.independent_storage_generation(), Some(updated));
+}
+
+#[tokio::test]
 async fn exhausted_diagnostics_never_replace_an_earlier_error_with_a_budget_reason() {
     let (_root, controller) = fixture().await;
     let id = crate::config::id();

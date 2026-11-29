@@ -207,7 +207,7 @@ impl Warmer {
                         return Ok(());
                     }
                     let _background_write =
-                        super::disk::begin_background_write(&worker.state).await?;
+                        super::disk::begin_independent_storage_write(&worker.state).await?;
                     let policy =
                         match tokio::fs::read(worker.state.join("storage-policy.json")).await {
                             Ok(bytes) => crate::storage::policy::from_persisted(&bytes)?,
