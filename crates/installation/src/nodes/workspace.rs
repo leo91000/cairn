@@ -26,6 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
 const MAX_RESULT_BYTES: usize = 1_000_000;
 const MAX_AUTH_REQUEST_BYTES: usize = 32768;
+const MAX_CAPACITY_REPLY_BYTES: usize = 4096;
 const SEED_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const SEED_ALLOCATION: &str = "x-cairn-seed-allocation";
 const SEED_OUTGREW_RESERVATION: &str = "Native seed outgrew its staging reservation.";
@@ -346,7 +347,13 @@ pub(crate) fn provider_home(plan: &Value) -> &'static str {
         .state_directory()
 }
 
-async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<(Value, Value)> {
+struct AuthorizedWorkspace {
+    run: Value,
+    plan: Value,
+    held: bool,
+}
+
+async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedWorkspace> {
     crate::validation::uuid(attempt)?;
     let bytes = tokio::fs::read(
         s.config
@@ -384,7 +391,11 @@ async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<(Value, Val
     {
         return Err(Error::forbidden("Remote execution scope expired."));
     }
-    Ok((run, plan))
+    let held = checkpoint["heldEnvironment"]["attempt"] == attempt
+        && checkpoint["heldEnvironment"]["expiresAt"]
+            .as_i64()
+            .is_some_and(|expires| expires > crate::config::now());
+    Ok(AuthorizedWorkspace { run, plan, held })
 }
 
 pub async fn handle(State(app): State<App>, request: Request) -> Result<Response> {
@@ -412,7 +423,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         )
         .await;
     }
-    let (run, plan) = authorize(s, &node, attempt).await?;
+    let AuthorizedWorkspace { run, plan, held } = authorize(s, &node, attempt).await?;
     let root = s.config.data_dir.join("runs").join(text(&run, "id"));
     match *operation {
         "lease" => {
@@ -420,9 +431,15 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
             Ok(Json(json!({ "remainingMs": lease_ms })).into_response())
         }
         "plan" => {
+            let credential_files = crate::execution::credential_files(&root).await;
+            if input.body["credentialsOnly"] == true {
+                return Ok(Json(json!({ "credentialFiles": credential_files })).into_response());
+            }
             let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
-                "credentialFiles": crate::execution::credential_files(&root).await });
-            if plan["backend"] == "native" && plan["fullNativeSeed"] != true {
+                "credentialFiles": credential_files });
+            // Legacy connectors also request the plan during continuation.
+            // A retained same-attempt environment already has its files.
+            if !held && plan["backend"] == "native" && plan["fullNativeSeed"] != true {
                 match crate::project_archives::run_archives(s, &run, &root, &plan).await? {
                     Some(archives) => {
                         descriptor["projectArchives"] = serde_json::to_value(archives)?;
@@ -742,13 +759,35 @@ pub async fn fetch(
         .send()
         .await
         .map_err(|_| Error::unavailable("Workspace connection interrupted."))?;
-    if !response.status().is_success() {
+    let status = response.status();
+    if !status.is_success() {
+        if status == reqwest::StatusCode::INSUFFICIENT_STORAGE
+            && matches!(operation, "plan" | "seed")
+            && is_capacity_reply(response).await
+        {
+            return Err(crate::native::ingress::capacity_refusal());
+        }
         return Err(Error::new(
-            response.status().as_u16(),
+            status.as_u16(),
             "Remote workspace access rejected.",
         ));
     }
     Ok(response)
+}
+
+async fn is_capacity_reply(mut response: reqwest::Response) -> bool {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_CAPACITY_REPLY_BYTES - body.len() => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return false,
+        }
+    }
+    serde_json::from_slice::<Value>(&body)
+        .is_ok_and(|error| error["code"].as_str() == Some(crate::native::ingress::CAPACITY_REFUSAL))
 }
 
 pub async fn seed(

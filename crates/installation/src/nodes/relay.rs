@@ -434,6 +434,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archive_plan_capacity_refusal_keeps_its_proof_through_the_native_relay() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "nodes::relay::tests::archive_capacity_relay_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("RUNNER_STATE_DIR", directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated native relay state; run by its parent"]
+    async fn archive_capacity_relay_child() {
+        use axum::{Json, Router, extract::Path, http::StatusCode, routing::post};
+        let directory = tempfile::tempdir().unwrap();
+        let typed = crate::config::id();
+        let bound = typed.clone();
+        let (replies, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/internal/node-workspace/{attempt}/{operation}",
+                post(move |Path((attempt, _)): Path<(String, String)>| {
+                    let capacity_refused = attempt == bound;
+                    async move {
+                        if capacity_refused {
+                            crate::native::ingress::capacity_refusal()
+                        } else {
+                            Error::new(507, "Unclassified storage failure")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/internal/nodes/reply",
+                post(move |Json(frame): Json<Value>| async move {
+                    replies.send(frame).unwrap();
+                    StatusCode::NO_CONTENT
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let master = Master {
+            client: &client,
+            controller: &client,
+            url: &url,
+            token: "fixture",
+        };
+        let executor = Arc::new(Executor::for_project_import(directory.path().into()));
+        let plain = crate::config::id();
+        for (attempt, expected) in [
+            (
+                &typed,
+                Some(STANDARD.encode(crate::native::ingress::CAPACITY_REFUSAL)),
+            ),
+            (&plain, None),
+        ] {
+            let command = json!({"id":crate::config::id(), "method":"POST", "body":"",
+                "path":format!("/prepare/{attempt}")});
+            forward(&master, &url, "fixture", &command, &executor)
+                .await
+                .unwrap();
+            let reply = received.recv().await.unwrap();
+            assert_eq!(reply["status"], 507);
+            assert_eq!(reply["data"].as_str(), expected.as_deref());
+        }
+        let refused =
+            super::super::workspace::fetch(&client, &url, "fixture", &typed, "seed", &json!({}))
+                .await
+                .unwrap_err();
+        assert_eq!(
+            refused.code.as_deref(),
+            Some(crate::native::ingress::CAPACITY_REFUSAL)
+        );
+        server.abort();
+    }
+
+    #[test]
     fn exclusive_commands_cross_the_outbound_relay_with_their_acknowledgement_deadline() {
         assert!(route("GET", "/exclusive").is_ok());
         assert_eq!(

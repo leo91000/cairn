@@ -1651,8 +1651,9 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
     };
     let plans = f.service.config.data_dir.join("runner-plans");
     std::fs::create_dir_all(&plans).unwrap();
+    let plan_file = plans.join(format!("{attempt}.json"));
     std::fs::write(
-        plans.join(format!("{attempt}.json")),
+        &plan_file,
         json!({ "runId": run["id"], "backend": "native" }).to_string(),
     )
     .unwrap();
@@ -1682,6 +1683,30 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
         "grant must retain the proof deadline: {first}"
     );
     assert_eq!(send(&workspace, json!({})).await.status(), StatusCode::OK);
+    std::fs::write(&plan_file, json!({
+        "runId": run["id"], "backend":"native", "requiresProjectArchives":true, "archiveOnly":true,
+    }).to_string()).unwrap();
+    let refused = send(&workspace, json!({})).await;
+    assert_eq!(refused.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(read_json(refused).await["code"], "native_ingress_capacity");
+    let credentials = read_json(send(&workspace, json!({"credentialsOnly":true})).await).await;
+    assert!(credentials["credentialFiles"].is_array());
+    assert!(credentials["plan"].is_null());
+
+    common::set_checkpoint(
+        &f.service.store,
+        text(&run, "id"),
+        json!({
+            "runnerId": attempt, "nodeId": f.node["id"],
+            "heldEnvironment":{"attempt":attempt,"generation":id(),"expiresAt":now()+60_000},
+        }),
+    )
+    .await;
+    let reused = send(&workspace, json!({})).await;
+    assert_eq!(reused.status(), StatusCode::OK);
+    let descriptor = read_json(reused).await;
+    assert!(descriptor["credentialFiles"].is_array());
+    assert!(descriptor["projectArchives"].is_null());
 
     let mut node = f
         .service
@@ -1695,6 +1720,12 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
     assert!(renewed["leases"].as_array().unwrap().is_empty());
     assert_eq!(
         send(&workspace, json!({})).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&workspace, json!({"credentialsOnly":true}))
+            .await
+            .status(),
         StatusCode::FORBIDDEN
     );
 }

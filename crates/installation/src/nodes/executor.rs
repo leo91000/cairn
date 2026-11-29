@@ -384,11 +384,18 @@ impl Executor {
                     &home,
                 )
                 .await?;
-                let descriptor = fetch(client, master, token, attempt, "plan", &json!({}))
-                    .await?
-                    .json::<Value>()
-                    .await
-                    .map_err(Error::internal)?;
+                let descriptor = fetch(
+                    client,
+                    master,
+                    token,
+                    attempt,
+                    "plan",
+                    &json!({"credentialsOnly":true}),
+                )
+                .await?
+                .json::<Value>()
+                .await
+                .map_err(Error::internal)?;
                 let credentials = descriptor["credentialFiles"].clone();
                 if self.native {
                     let data = self.data.clone();

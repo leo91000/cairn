@@ -463,7 +463,8 @@ async fn reserve_with_preparation(
     loop {
         let request = run.clone();
         let attempt_id = attempt.clone();
-        let skipped = excluded.clone();
+        let mut skipped = excluded.clone();
+        skipped.extend(s.worker.active.lock().await.keys().cloned());
         let authorization = authorize.clone();
         let outcome = s
             .store
@@ -533,8 +534,10 @@ async fn reserve_with_preparation(
             authorization.recheck().await?;
         }
         let active = s.worker.active.lock().await;
-        if active.contains_key(victim) {
-            excluded.insert(victim.clone());
+        // The full prefix must stay reclaimable through the claim. A worker
+        // can still own cleanup after releasing its controller attempt.
+        excluded.extend(active.keys().cloned());
+        if excluded.contains(victim) {
             continue;
         }
         let request = run.clone();
@@ -1467,18 +1470,21 @@ impl Snapshot {
             if proven_shortfall == 0 && !inspect_source {
                 continue;
             }
-            if !inspect_source {
-                let waiting = || Pressure::Waiting(text(node, "name").to_owned());
-                match scheduled()? {
-                    ScheduledRetirement::Clear => {}
-                    ScheduledRetirement::Pending => return Ok(Some(waiting())),
-                    ScheduledRetirement::Deferred => {
-                        if ready.is_none() {
-                            pending.get_or_insert_with(waiting);
-                        }
-                        continue;
-                    }
+            let waiting = || Pressure::Waiting(text(node, "name").to_owned());
+            match (scheduled()?, inspect_source) {
+                // Measure the real seed before waiting, since it may still fit
+                // on the original verified budget independently of cleanup.
+                (ScheduledRetirement::Pending, true) => {
+                    return Ok(Some(Pressure::InspectPreparation));
                 }
+                (ScheduledRetirement::Pending, false) => return Ok(Some(waiting())),
+                (ScheduledRetirement::Deferred, false) => {
+                    if ready.is_none() {
+                        pending.get_or_insert_with(waiting);
+                    }
+                    continue;
+                }
+                _ => {}
             }
             let required_prefix = peak_needed.max(proven_shortfall);
 
@@ -1718,6 +1724,7 @@ pub async fn check(s: &Service, run: &Value) -> Result<()> {
     let _ = super::refresh_local(s).await;
     let configured = !s.config.runner_url.is_empty();
     let run = run.clone();
+    let active = s.worker.active.lock().await.keys().cloned().collect();
     let (ready, pressure) = s
         .store
         .transaction(move |db| {
@@ -1725,7 +1732,7 @@ pub async fn check(s: &Service, run: &Value) -> Result<()> {
                 db,
                 &run,
                 configured,
-                &HashSet::new(),
+                &active,
                 PreparationProof::PrepareLocally,
             )
         })
@@ -2773,6 +2780,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reservation_does_not_reclaim_a_prefix_that_needs_an_active_worker() {
+        use super::super::disk_capacity::{MIB, report};
+        use crate::config::id;
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(directory.path()))
+            .await
+            .unwrap();
+        let principal = id();
+        service.store.set("native-authority", json!({
+            "observedAt":now(), "accounts":{(&principal):{"email":"fixture@example.test","accessId":"one"}},
+        }), None).await.unwrap();
+        let (primary, fallback, oldest, active, incoming) = service.store.transaction(move |db| {
+            let at = now();
+            let gib = 1024 * MIB;
+            let (primary, fallback, oldest, active, incoming) = (id(), id(), id(), id(), id());
+            let (old_attempt, active_attempt) = (id(), id());
+            let agent = crate::agent_fixture::profile(json!({"id":id(),
+                "access":{"backend":"native","nodes":[primary,fallback]},
+            }))?;
+            db.save_agent(&agent)?;
+            for (node, free) in [(&primary, 12*gib), (&fallback, 80*gib)] {
+                let mut record = json!({
+                    "id":node, "name":node, "accepting":true, "lastSeen":at, "executionReady":true,
+                    "nativeEnabled":true, "nativeAccounts":[principal], "runtimeId":super::super::component_runtime(),
+                    "nativeModeObserved":{"mode":"protected","generation":null,"status":"applied"},
+                    "capabilities":{"backend":"native","nativeModeProtocol":1},
+                    "limits":{"cpu":2,"memoryMiB":4096,"diskMiB":180*1024}, "slots":4,
+                });
+                let mut sample = json!({
+                    "protocol":1,"capturedAt":at,"usedBytes":64*gib,"freeBytes":free,
+                    "observedFreeBytes":free,"ownedBytes":{},"requests":[],"stamp":{"bootId":"test","bootMs":10},
+                    "staging":{"headroomBytes":64*gib,"allocationUnit":4096,"freeInodes":2_000_000,
+                        "workPoolFreeInodes":2_000_000,"sharesPool":false,
+                        "workQuota":{"totalBytes":180*gib,"workloadInodes":180*1024*1024,"allocationUnit":4096}},
+                });
+                if node == &primary {
+                    sample["retainedBytes"] = json!({(&oldest):12*gib,(&active):20*gib});
+                    sample["reclaimable"] = json!({
+                        (&oldest):{"bytes":12*gib,"attemptId":old_attempt},
+                        (&active):{"bytes":20*gib,"attemptId":active_attempt},
+                    });
+                }
+                report(db, &mut record, &sample)?;
+                db.put_node_fixture(&record)?;
+            }
+            for (run, attempt, days) in [(&oldest, &old_attempt, 3), (&active, &active_attempt, 2)] {
+                let activity = at - days * crate::conversation_lifecycle::DAY;
+                db.add_run_fixture(&json!({"id":run,"taskId":id(),"trigger":"chat","status":"succeeded",
+                    "createdAt":activity,"finishedAt":activity,"nodeId":primary,"isolated":true,
+                }), None)?;
+                db.update_run_placement(run, super::super::run_placement::PlacementChanges {
+                    node_id: Some(Some(primary.clone())),
+                    ..Default::default()
+                })?;
+                db.save_conversation_boundary(&json!({"id":id(),"runId":run,"lastActivityAt":activity}))?;
+                db.put_attempt_fixture(&json!({"id":attempt,"runId":run,"nodeId":primary,
+                    "released":true,"diskMaterialized":true,"createdAt":activity}))?;
+            }
+            let run = json!({"id":incoming,"taskId":id(),"trigger":"chat","status":"queued","createdAt":at,
+                "snapshot":{"agent":agent},"resources":{"diskMiB":40*1024},"preferredNodeId":primary,
+                "nativeProvenanceUnknown":false,"nativePrincipals":[principal],"nativeAuthorityNodes":[primary,fallback],
+            });
+            db.add_run_fixture(&run, None)?;
+            db.update_run_placement(&incoming, super::super::run_placement::PlacementChanges {
+                preferred_node_id: Some(Some(primary.clone())),
+                ..Default::default()
+            })?;
+            let run = db.run(&incoming)?.unwrap();
+            let (_, possible) = check_in(db, &run, false, &HashSet::new(), PreparationProof::ProtocolBound)?;
+            assert_eq!(possible, Some(Pressure::Reclaim {node:primary.clone(),name:primary.clone(),victim:oldest.clone()}));
+            Ok((primary, fallback, oldest, active, run))
+        }).await.unwrap();
+        service
+            .worker
+            .active
+            .lock()
+            .await
+            .insert(active, tokio_util::sync::CancellationToken::new());
+        let placement = reserve(&service, &incoming, &id()).await.unwrap();
+        assert_eq!(placement["nodeId"], fallback);
+        assert_ne!(placement["nodeId"], primary);
+        assert!(service.store.run(&oldest).await.unwrap()["environmentState"].is_null());
+        service.shutdown.cancel();
+    }
+
+    #[tokio::test]
     async fn newer_telemetry_during_cleanup_honors_the_original_fallback_deadline() {
         use super::super::disk_capacity::{MIB, PoolStamp, report};
         use crate::environment_expiration::{begin_disk_deletion, finish_disk_deletion};
@@ -3080,10 +3174,16 @@ mod tests {
                 }))?;
                 let mut inspect_request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
                 inspect_request.preparation = PreparationProof::InspectSource;
+                let no_other_victims = HashSet::from([oldest.clone(), newer.clone()]);
                 assert_eq!(
-                    snapshot.pressure(db, &inspect_request, true, Some(&ready), &HashSet::new())?,
+                    snapshot.pressure(db, &inspect_request, true, Some(&ready), &no_other_victims)?,
                     Some(Pressure::InspectPreparation),
-                    "a pending routine erasure does not block source inspection",
+                    "inspect the seed when scheduled cleanup may suffice and no other victim is eligible",
+                );
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &no_other_victims)?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "the preferred node gets its bounded cleanup window after the seed is measured",
                 );
                 db.remove("environment-retirements", "routine-on-primary")?;
 
