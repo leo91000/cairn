@@ -87,6 +87,10 @@ the current control disk upgrades an untouched stock wrapper in the writable
 overlay, including for retained guest images.
 If the overlay cannot install the dispatcher, the guest uses a read-only copy
 for that boot. The next boot can install it once the overlay accepts writes.
+The managed launcher uses the guest's Docker CLI and daemon sudo rules. A retained
+argument allowlist that authorizes the stock daemon command can keep the original
+launcher when it refuses the managed activation command. In that case the
+invoking workload owns Docker as it did under the original launcher.
 The environment can check whether containers are running through a read-only
 guest socket. That check leaves Docker stopped until a client requests startup.
 VM recreation retains the disk;

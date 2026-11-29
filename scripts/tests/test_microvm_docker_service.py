@@ -1,8 +1,11 @@
 """Test Docker activity against a disposable guest API socket."""
 
 import importlib.util
+import json
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,6 +20,23 @@ SPEC.loader.exec_module(GUEST_DOCKER)
 
 
 class DockerActivityTests(unittest.TestCase):
+    def test_activation_preserves_the_exec_environment(self):
+        script = (
+            "import runpy, sys\n"
+            "module = runpy.run_path(sys.argv[1])\n"
+            "sys.stdout.buffer.write(module['caller_payload']())\n"
+        )
+        for environment in ({"LC_CTYPE": "C"}, {}):
+            with self.subTest(environment=environment):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-S", "-c", script, str(SERVICE)],
+                    env=environment,
+                    capture_output=True,
+                    check=True,
+                    timeout=5,
+                )
+                self.assertEqual(json.loads(result.stdout)["environment"], environment)
+
     def test_activity_accepts_a_slow_successful_inventory(self):
         with tempfile.TemporaryDirectory() as root:
             path = str(Path(root) / "docker.sock")

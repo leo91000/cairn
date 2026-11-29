@@ -8,14 +8,12 @@ if [ "$uid" -ne 0 ] &&
   exec /oldroot/usr/local/bin/docker "$@"
 fi
 if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
+  status=0
   (
-    flock -x 9
+    flock -x 9 || exit 1
     if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
       # Authorize in the live caller through the same privileged Docker CLI.
-      # Transfer the caller's environment as data so dockerd's own sudo policy
-      # can filter it in the guest-owned launcher.
-      /usr/bin/python3 -I -S /oldroot/mnt/docker-service.py request |
-        sudo -n /usr/bin/docker --config /oldroot/mnt/docker-config cairngueststart
+      /usr/bin/python3 -I -S /oldroot/mnt/docker-service.py start || exit "$?"
       count=0
       until sudo -n /usr/bin/docker info >/dev/null 2>&1; do
         count=$((count + 1))
@@ -26,6 +24,15 @@ if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
         sleep 0.1
       done
     fi
-  ) 9>/tmp/cairn-docker.lock
+  ) 9>/tmp/cairn-docker.lock || status=$?
+  if [ "$status" -ne 0 ]; then
+    # A retained argument allowlist can reject the plugin before any request
+    # was sent. Release the lock and leave the stock command to live sudo.
+    if [ "$status" -eq 75 ] &&
+       sudo -n -l -- dockerd --host=unix:///var/run/docker.sock >/dev/null 2>&1; then
+      exec /oldroot/usr/local/bin/docker "$@"
+    fi
+    exit 1
+  fi
 fi
 exec sudo -n /usr/bin/docker "$@"

@@ -4,12 +4,14 @@
 import http.client
 import json
 import os
+import secrets
 import select
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import time
 
 RUNTIME = "/run/cairn-guest-docker"
 ACTIVATION = RUNTIME + "/privileged/start.sock"
@@ -25,20 +27,88 @@ CALLER = struct.Struct("!H")
 SERVICE = "/oldroot/mnt/docker-service.py"
 
 
-def request():
+def peer_uid(stream):
+    return CREDENTIALS.unpack(
+        stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, CREDENTIALS.size)
+    )[1]
+
+
+def caller_payload():
+    # The kernel's exec environment precedes Python's locale coercion.
+    with open("/proc/self/environ", "rb") as original:
+        entries = original.read().split(b"\0")
+    environment = {}
+    for entry in entries:
+        key, separator, value = entry.partition(b"=")
+        if separator:
+            environment[os.fsdecode(key)] = os.fsdecode(value)
     mask = os.umask(0)
     os.umask(mask)
-    payload = json.dumps({"cwd": os.getcwd(), "environment": dict(os.environ), "umask": mask}).encode()
+    payload = json.dumps({"cwd": os.getcwd(), "environment": environment, "umask": mask}).encode()
     if len(payload) > MAX_ACTIVATION_BYTES:
         raise SystemExit("Guest Docker activation request is too large")
-    sys.stdout.buffer.write(payload)
+    return payload
 
 
-def activate_as_root():
+def rendezvous(token):
+    return "\0cairn-docker-" + token
+
+
+def start():
+    payload = caller_payload()
+    token = secrets.token_hex(16)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(rendezvous(token))
+        listener.listen()
+        listener.settimeout(0.1)
+        authorization = subprocess.Popen(
+            [
+                "/usr/bin/sudo", "-n", "/usr/bin/docker", "--config",
+                "/oldroot/mnt/docker-config", "cairngueststart", token,
+            ],
+            stdin=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if authorization.poll() is not None:
+                    # No privileged connection received a request.
+                    return 75
+                try:
+                    client, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with client:
+                    if peer_uid(client) != 0:
+                        continue
+                    client.settimeout(5)
+                    # The environment travels outside the sudo command's I/O,
+                    # including when its input and output are audited.
+                    client.sendall(payload)
+                    client.shutdown(socket.SHUT_WR)
+                return 0 if authorization.wait(timeout=6) == 0 else 1
+            return 1
+        finally:
+            if authorization.poll() is None:
+                try:
+                    authorization.terminate()
+                except OSError:
+                    pass
+
+
+def activate_as_root(token):
     uid = int(os.environ.get("SUDO_UID", 0))
     if uid not in (0, AGENT_ID) or (uid == AGENT_ID and os.environ.get("SUDO_GID") != str(AGENT_ID)):
         raise SystemExit("Unsupported managed guest identity")
-    payload = sys.stdin.buffer.read(MAX_ACTIVATION_BYTES + 1)
+    if len(token) != 32 or any(character not in "0123456789abcdef" for character in token):
+        raise SystemExit("Invalid guest Docker activation address")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as caller:
+        caller.settimeout(5)
+        caller.connect(rendezvous(token))
+        if peer_uid(caller) != uid:
+            raise SystemExit("Guest Docker activation identity mismatch")
+        with caller.makefile("rb") as request:
+            payload = request.read(MAX_ACTIVATION_BYTES + 1)
     if not payload or len(payload) > MAX_ACTIVATION_BYTES:
         raise SystemExit("Invalid guest Docker activation request")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -120,10 +190,7 @@ def activate(listener, daemon):
     client, _ = listener.accept()
     with client:
         client.settimeout(3)
-        _, uid, _ = CREDENTIALS.unpack(
-            client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, CREDENTIALS.size)
-        )
-        if uid != 0:
+        if peer_uid(client) != 0:
             return daemon
         try:
             with client.makefile("rb") as reader:
@@ -186,10 +253,10 @@ def serve():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["request"]:
-        request()
-    elif sys.argv[1:] == ["activate"] and os.geteuid() == 0:
-        activate_as_root()
+    if sys.argv[1:] == ["start"]:
+        raise SystemExit(start())
+    elif len(sys.argv) == 3 and sys.argv[1] == "activate" and os.geteuid() == 0:
+        activate_as_root(sys.argv[2])
     elif sys.argv[1:] == ["daemon"]:
         daemon_entry()
     elif not sys.argv[1:] and os.geteuid() == 0:

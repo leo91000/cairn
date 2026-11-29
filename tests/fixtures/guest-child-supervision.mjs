@@ -41,22 +41,54 @@ const dockerProvider = `
 `
 
 const sudo = (...args) => execFileSync('/usr/bin/sudo', ['-n', ...args], { encoding: 'utf8', timeout: 15000 })
+const sudoers = '/etc/sudoers.d/cairn'
+const sudoersBackup = `${sudoers}.probe-backup`
+const restoreRule = `/usr/bin/mv ${sudoersBackup} ${sudoers}`
 
-function restrictDockerSudo() {
+function restrictDockerSudo(legacy = false) {
+  const rules = legacy
+    ? [`node ALL=(root) NOPASSWD: /usr/bin/docker info, /usr/bin/docker ps, /usr/bin/dockerd --host=unix\\:///var/run/docker.sock, ${restoreRule}`]
+    : [
+        'Defaults:node secure_path="/opt/cairn-docker-probe:/usr/sbin:/usr/bin:/sbin:/bin"',
+        'Defaults!/opt/cairn-docker-probe/dockerd env_keep += "CAIRN_DOCKER_FIXTURE"',
+        'Defaults!/usr/bin/docker log_input, iolog_dir="/run/cairn-docker-audit"',
+        `node ALL=(root) NOPASSWD: /usr/bin/docker, /opt/cairn-docker-probe/dockerd, ${restoreRule}`,
+      ]
+
   sudo(process.execPath, '-e', `
     const fs = require('node:fs')
-    const directory = '/opt/cairn-docker-probe'
-    fs.mkdirSync(directory)
-    fs.writeFileSync(directory + '/dockerd',
-      '#!/bin/sh\\n[ "$CAIRN_DOCKER_FIXTURE" = retained ] || exit 42\\nexec /usr/bin/dockerd "$@"\\n',
-      { mode: 0o755 })
-    const sudoers = '/etc/sudoers.d/cairn'
-    fs.renameSync(sudoers, sudoers + '.probe-backup')
-    fs.writeFileSync(sudoers, [
-      'Defaults:node secure_path="/opt/cairn-docker-probe:/usr/sbin:/usr/bin:/sbin:/bin"',
-      'Defaults!/opt/cairn-docker-probe/dockerd env_keep += "CAIRN_DOCKER_FIXTURE"',
-      'node ALL=(root) NOPASSWD: /usr/bin/docker, /opt/cairn-docker-probe/dockerd, /usr/bin/mv /etc/sudoers.d/cairn.probe-backup /etc/sudoers.d/cairn',
-    ].join('\\n') + '\\n', { mode: 0o440 })
+    if (!${legacy}) {
+      const directory = '/opt/cairn-docker-probe'
+      fs.mkdirSync(directory, { recursive: true })
+      fs.writeFileSync(directory + '/dockerd',
+        '#!/bin/sh\\n[ "$CAIRN_DOCKER_FIXTURE" = retained ] || exit 42\\nexec /usr/bin/dockerd "$@"\\n',
+        { mode: 0o755 })
+    }
+    const pending = '/run/cairn-sudoers-probe'
+    fs.writeFileSync(pending, ${JSON.stringify(`${rules.join('\n')}\n`)}, { mode: 0o440 })
+    require('node:child_process').execFileSync('/usr/sbin/visudo', ['-cf', pending])
+    fs.renameSync(${JSON.stringify(sudoers)}, ${JSON.stringify(sudoersBackup)})
+    fs.copyFileSync(pending, ${JSON.stringify(sudoers)})
+  `)
+}
+
+function restoreDockerSudo() {
+  sudo('/usr/bin/mv', sudoersBackup, sudoers)
+}
+
+function assertActivationEnvironmentWasNotAudited() {
+  sudo(process.execPath, '-e', `
+    const assert = require('node:assert/strict')
+    const fs = require('node:fs')
+    const path = require('node:path')
+    const zlib = require('node:zlib')
+    const audit = '/run/cairn-docker-audit'
+    for (const name of fs.readdirSync(audit, { recursive: true })) {
+      if (path.basename(name) !== 'stdin') continue
+      let contents = fs.readFileSync(path.join(audit, name))
+      if (contents[0] === 31 && contents[1] === 139) contents = zlib.gunzipSync(contents)
+      assert.equal(contents.includes('CAIRN_DOCKER_FIXTURE'), false)
+    }
   `)
 }
 
@@ -94,6 +126,19 @@ async function assertActivity(containers) {
 
 async function main() {
   const mode = process.argv[2]
+  if (mode === 'legacy-allowlist') {
+    restrictDockerSudo(true)
+    try {
+      execFileSync('/usr/local/bin/docker', ['ps'], { timeout: 25000 })
+      assert.equal(existsSync('/var/run/docker.sock'), true)
+    }
+    finally {
+      restoreDockerSudo()
+    }
+
+    return
+  }
+
   const dockerTurn = mode === 'docker' || mode === 'docker-fallback'
   if (dockerTurn) {
     await assertActivity(false)
@@ -159,8 +204,9 @@ async function main() {
       await assertActivity(false)
       docker('rm', 'turn-supervision-probe')
       if (mode === 'docker') {
-        sudo('/usr/bin/mv', '/etc/sudoers.d/cairn.probe-backup', '/etc/sudoers.d/cairn')
+        restoreDockerSudo()
         restricted = false
+        assertActivationEnvironmentWasNotAudited()
         const wrapper = '/usr/local/bin/docker'
         const moved = `${wrapper}.probe`
         sudo('mv', wrapper, moved)
@@ -179,7 +225,7 @@ async function main() {
     helper.kill()
     rmSync(root, { recursive: true, force: true })
     if (restricted)
-      sudo('/usr/bin/mv', '/etc/sudoers.d/cairn.probe-backup', '/etc/sudoers.d/cairn')
+      restoreDockerSudo()
   }
 }
 

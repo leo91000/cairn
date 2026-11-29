@@ -193,6 +193,10 @@ if(mode==='first') {
     execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker-fallback',${JSON.stringify(guestActivityBinary)}],{timeout:155000});
     console.log('docker.fallback.turn.preserved');
   }
+  if(mode==='recover'){
+    execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','legacy-allowlist'],{timeout:35000});
+    console.log('docker.legacy.allowlist.preserved');
+  }
   console.log(execFileSync('docker',['run','--rm','--pull=never','busybox:1.37','echo','cached-docker-ok'],{encoding:'utf8',timeout:30000}));
 }
 if(mode==='cancel'||mode==='crash') {
