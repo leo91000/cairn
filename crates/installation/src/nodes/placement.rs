@@ -237,7 +237,8 @@ impl<'a> Request<'a> {
         // An allocation the native controller would reject cannot justify
         // reserving the preferred node or retiring an existing environment.
         if crate::native::policy::node_native(node)
-            && (resources.disk_mi_b > limits.disk_mi_b || resources.validate().is_err())
+            && (resources.disk_mi_b > limits.disk_mi_b
+                || crate::native::validate_launch_resources(&resources).is_err())
         {
             return None;
         }
@@ -3138,6 +3139,25 @@ mod tests {
                 let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
                 let ready = snapshot.select(db, &request, true)?;
                 assert_eq!(ready.node["id"], fallback);
+                db.0.execute_batch("SAVEPOINT initial_capacity_handshake")?;
+                let report_key = format!("native-capacity-samples:{primary}");
+                db.remove("native-capacity-samples", &report_key)?;
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                super::super::disk_capacity::observe_initial_report_support(db, &primary, true)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "a new extension-capable node gets the initial report window"
+                );
+                let negotiation_key = format!("native-capacity-negotiations:{primary}");
+                let mut negotiation = db.get("native-capacity-negotiations", &negotiation_key)?.unwrap();
+                negotiation["waitForReportUntil"] = 0.into();
+                db.put("native-capacity-negotiations", &negotiation)?;
+                super::super::disk_capacity::observe_initial_report_support(db, &primary, true)?;
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                db.0.execute_batch("ROLLBACK TO initial_capacity_handshake; RELEASE initial_capacity_handshake")?;
+
                 let capacity_report = snapshot.nodes[0]["diskCapacity"].take();
                 assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
                 assert_eq!(
@@ -3216,14 +3236,14 @@ mod tests {
                         victim: oldest.clone(),
                     })
                 );
-                // The owner's smaller budget would leave a derived 64 MiB
-                // request, below the native startup resource minimum.
+                // A derived 64 MiB allowance is valid. A node budget
+                // entirely consumed by its launch margin cannot run it.
                 let preferred = snapshot.nodes[0].clone();
                 let mut small_sample = measured.clone();
                 small_sample.stamp = Some(pressure_sample.stamp.clone());
                 small_sample.staging = Some(staging);
-                small_sample.used_bytes = 150 * MIB;
-                small_sample.free_bytes = 42 * MIB;
+                small_sample.used_bytes = 110 * MIB;
+                small_sample.free_bytes = 18 * MIB;
                 small_sample.retained_bytes.insert(oldest.clone(), 40 * MIB);
                 small_sample.reclaimable = pressure_sample.reclaimable.clone();
                 small_sample.reclaimable.get_mut(&oldest).unwrap().bytes = 40 * MIB;
@@ -3233,6 +3253,8 @@ mod tests {
                 auto_budget["resources"] = Value::Null;
                 let mut too_small = Request::new(&auto_budget, &snapshot.access, &snapshot.checkpoint);
                 too_small.preparation = measured_request.preparation;
+                assert_eq!(too_small.resources_for(&snapshot.nodes[0], true).unwrap().disk_mi_b, 64);
+                snapshot.nodes[0]["limits"]["diskMiB"] = 128.into();
                 assert!(too_small.resources_for(&snapshot.nodes[0], true).is_none());
                 let ready_elsewhere = snapshot.select(db, &too_small, true)?;
                 assert_eq!(ready_elsewhere.node["id"], fallback);

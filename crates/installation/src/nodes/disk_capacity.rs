@@ -267,6 +267,7 @@ pub(crate) struct GrowthRequest {
 }
 
 const PRESSURE_SAMPLES: &str = "native-capacity-samples";
+const INITIAL_CAPACITY_REPORTS: &str = "native-capacity-negotiations";
 const RETIREMENT_BASELINES: &str = "native-capacity-retirement-baselines";
 const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
 const STAGE_RESERVATIONS: &str = "native-stage-reservations";
@@ -798,10 +799,38 @@ pub(super) fn wait_for_measurement(db: &Db<'_>, node: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// A negotiated node can briefly omit the extended report on reconnect.
+/// A controller advertising the extended report still needs its first
+/// protocol-1 reply to activate the newer accounting mode.
+pub(super) fn observe_initial_report_support(
+    db: &Db<'_>,
+    node: &str,
+    supported: bool,
+) -> Result<()> {
+    let id = format!("{INITIAL_CAPACITY_REPORTS}:{node}");
+    if !supported {
+        return db.remove(INITIAL_CAPACITY_REPORTS, &id);
+    }
+    if db
+        .get(PRESSURE_SAMPLES, &format!("{PRESSURE_SAMPLES}:{node}"))?
+        .is_none()
+        && db.get(INITIAL_CAPACITY_REPORTS, &id)?.is_none()
+    {
+        db.put(INITIAL_CAPACITY_REPORTS, &json!({ "id": id }))?;
+    }
+    Ok(())
+}
+
+/// An extension-capable node can briefly omit the extended report.
 pub(super) fn wait_for_fresh_report(db: &Db<'_>, node: &str) -> Result<bool> {
-    let key = format!("{PRESSURE_SAMPLES}:{node}");
-    let Some(mut last_sample) = db.get(PRESSURE_SAMPLES, &key)? else {
+    let saved = db.get(PRESSURE_SAMPLES, &format!("{PRESSURE_SAMPLES}:{node}"))?;
+    let (kind, mut last_sample) = if let Some(saved) = saved {
+        (PRESSURE_SAMPLES, saved)
+    } else if let Some(negotiation) = db.get(
+        INITIAL_CAPACITY_REPORTS,
+        &format!("{INITIAL_CAPACITY_REPORTS}:{node}"),
+    )? {
+        (INITIAL_CAPACITY_REPORTS, negotiation)
+    } else {
         return Ok(false);
     };
     let at = now();
@@ -809,7 +838,7 @@ pub(super) fn wait_for_fresh_report(db: &Db<'_>, node: &str) -> Result<bool> {
         return Ok(until > at);
     }
     last_sample["waitForReportUntil"] = (at + 2 * super::HEARTBEAT_INTERVAL_MS).into();
-    db.put(PRESSURE_SAMPLES, &last_sample)?;
+    db.put(kind, &last_sample)?;
     Ok(true)
 }
 
@@ -876,8 +905,15 @@ pub(super) fn save_observation(
         let retained_busy_since = sample
             .retained_inventory_busy
             .then(|| previous["retainedBusySince"].as_i64().unwrap_or_else(now));
-        let wait_for_report_until = match (sample.staging, previous["waitForReportUntil"].as_i64())
-        {
+        let negotiation_key = format!("{INITIAL_CAPACITY_REPORTS}:{node_id}");
+        let initial = db
+            .get(INITIAL_CAPACITY_REPORTS, &negotiation_key)?
+            .unwrap_or_default();
+        db.remove(INITIAL_CAPACITY_REPORTS, &negotiation_key)?;
+        let deadline = previous["waitForReportUntil"]
+            .as_i64()
+            .or_else(|| initial["waitForReportUntil"].as_i64());
+        let wait_for_report_until = match (sample.staging, deadline) {
             (Some(staging), Some(until)) if !staging.uses_current_policy(db, node_id)? => {
                 Some(until)
             }
@@ -943,7 +979,11 @@ fn retirement_baseline_key(node: &str) -> String {
 }
 
 pub(crate) fn forget_retirement_baseline(db: &Db<'_>, node: &str) -> Result<()> {
-    db.remove(RETIREMENT_BASELINES, &retirement_baseline_key(node))
+    db.remove(RETIREMENT_BASELINES, &retirement_baseline_key(node))?;
+    db.remove(
+        INITIAL_CAPACITY_REPORTS,
+        &format!("{INITIAL_CAPACITY_REPORTS}:{node}"),
+    )
 }
 
 fn usable_for_admission(

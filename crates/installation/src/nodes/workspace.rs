@@ -239,7 +239,7 @@ pub(super) fn prepared_seed_bound(
         .saturating_add(skill_cache::MAX_ENTRIES as u64);
     let (bytes, entries) = super::files::staging_inventory_with(
         root,
-        |path| initial_seed_path(path, None),
+        |path| initial_seed_path(path, Some(project_path), false),
         scan_limit,
         |path, length| {
             let part_of_project = path.starts_with(project_path);
@@ -563,9 +563,22 @@ async fn renew_lease(s: &Service, attempt: &str) -> Result<u64> {
     Ok(lease_ms)
 }
 
-fn initial_seed_path(path: &Path, skipped_project: Option<&Path>) -> bool {
-    skipped_project != Some(path)
-        && path != Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
+fn initial_seed_path(path: &Path, current_project: Option<&Path>, skip_project: bool) -> bool {
+    if path == Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE) {
+        return false;
+    }
+    let Some(current) = current_project else {
+        return true;
+    };
+    if path == current {
+        return !skip_project;
+    }
+    // The manager can retain earlier generations while switching a
+    // provisional attempt's backend. Only the plan's workspace travels.
+    path.components().count() != 1
+        || !path
+            .to_str()
+            .is_some_and(crate::execution::is_workspace_generation)
 }
 
 #[derive(Default)]
@@ -576,12 +589,16 @@ struct NativeSeedOffer {
     cached_skills: WorkSeed,
 }
 
-fn native_seed_details(source: &Path, skipped_project: Option<&Path>) -> NativeSeedOffer {
+fn native_seed_details(
+    source: &Path,
+    current_project: Option<&Path>,
+    skip_project: bool,
+) -> NativeSeedOffer {
     let key = skill_cache::key(&source.join("home"));
     let mut cached_skills = WorkSeed::default();
     let inventory = super::files::staging_inventory_with(
         source,
-        |path| initial_seed_path(path, skipped_project),
+        |path| initial_seed_path(path, current_project, skip_project),
         super::files::MAX_ENTRIES + skill_cache::MAX_ENTRIES as u64,
         |path, length| {
             if path.starts_with("home/.agents/skills") {
@@ -619,7 +636,8 @@ pub fn native_seed_offer(
     source: &Path,
     skipped_project: Option<&Path>,
 ) -> (Option<String>, Option<u64>) {
-    let offer = native_seed_details(source, skipped_project);
+    let current = skipped_project.unwrap_or_else(|| Path::new("workspace"));
+    let offer = native_seed_details(source, Some(current), skipped_project.is_some());
     (offer.key, offer.allocation)
 }
 
@@ -653,29 +671,30 @@ async fn seed_source(
     }
     // A node may omit projects only when its disk or verified archives supply them.
     let resumed_vm = plan["backend"] == "firecracker" && plan["resumeWorkspace"] == true;
-    let skip_projects = text(selection, "kind") == "initial"
-        && selection["workspace"] == false
-        && (resumed_vm || archives);
-    let project_root = if skip_projects {
-        plan["projectRoot"]
-            .as_str()
-            .and_then(|path| Path::new(path).strip_prefix(root).ok())
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-    } else {
-        None
-    };
+    let initial = text(selection, "kind") == "initial";
+    let skip_projects = initial && selection["workspace"] == false && (resumed_vm || archives);
+    let project_root = plan["projectRoot"]
+        .as_str()
+        .and_then(|path| Path::new(path).strip_prefix(root).ok())
+        .filter(|path| {
+            path.components().count() == 1
+                && path
+                    .to_str()
+                    .is_some_and(crate::execution::is_workspace_generation)
+        })
+        .map(Path::to_path_buf);
     let (mut writer, reader) = tokio::io::duplex(131072);
     let attempt = text(plan, "id").to_owned();
-    let initial = text(selection, "kind") == "initial";
     let runtime = text(selection, "kind") == "runtime";
     let offer =
         if initial && plan["backend"] == "native" && selection[skill_cache::NEGOTIATE].is_array() {
             let root = source.clone();
-            let skipped = project_root.clone();
-            tokio::task::spawn_blocking(move || native_seed_details(&root, skipped.as_deref()))
-                .await
-                .map_err(Error::internal)?
+            let current = project_root.clone();
+            tokio::task::spawn_blocking(move || {
+                native_seed_details(&root, current.as_deref(), skip_projects)
+            })
+            .await
+            .map_err(Error::internal)?
         } else {
             NativeSeedOffer::default()
         };
@@ -713,9 +732,7 @@ async fn seed_source(
         if let Err(error) = super::files::send_filtered(&source, &mut writer, |path| {
             (!runtime || path != Path::new(".agents/skills"))
                 && (!skill_hit || path != Path::new("home/.agents/skills"))
-                && project_root.as_deref() != Some(path)
-                && (!initial
-                    || path != Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE))
+                && (!initial || initial_seed_path(path, project_root.as_deref(), skip_projects))
         })
         .await
         {
@@ -1838,6 +1855,60 @@ mod seed_tests {
             refused.code.as_deref(),
             Some(crate::native::ingress::CAPACITY_REFUSAL)
         );
+    }
+
+    #[tokio::test]
+    async fn both_initial_transfers_skip_abandoned_workspace_generations() {
+        let root = tempfile::tempdir().unwrap();
+        let stale = root.path().join("workspace");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::File::create(stale.join("abandoned"))
+            .unwrap()
+            .set_len(SEED_BUDGET_BYTES + 1)
+            .unwrap();
+        let active = root
+            .path()
+            .join(format!("workspace-{}", crate::config::id()));
+        std::fs::create_dir(&active).unwrap();
+        std::fs::write(active.join("project"), b"current source").unwrap();
+        let bound = prepared_seed_bound(root.path(), &active, 0).unwrap();
+        assert!(bound.can_justify_expiration());
+
+        for backend in ["native", "firecracker"] {
+            let plan = json!({
+                "id": crate::config::id(),
+                "backend": backend,
+                "projectRoot": active,
+            });
+            let selection = json!({
+                "kind": "initial",
+                "workspace": true,
+                (skill_cache::NEGOTIATE): [],
+            });
+            let reply = seed_source(&Value::Null, &plan, root.path(), &selection, false)
+                .await
+                .unwrap();
+            let contents = axum::body::to_bytes(reply.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let target = tempfile::tempdir().unwrap();
+            let mut reader = contents.as_ref();
+            super::super::files::receive(&mut reader, target.path(), 64 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read(
+                    target
+                        .path()
+                        .join(active.file_name().unwrap())
+                        .join("project")
+                )
+                .unwrap(),
+                b"current source"
+            );
+            assert!(!target.path().join("workspace").exists());
+        }
+        assert!(stale.join("abandoned").exists());
     }
 
     #[tokio::test]

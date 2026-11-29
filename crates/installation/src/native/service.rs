@@ -678,7 +678,7 @@ impl Controller {
         observation.context(text(&plan, "runId"), plan["runtimeId"].as_str());
         mode::check_plan(&*self.mode.lock().await, &plan)?;
         let resources: crate::nodes::Resources = serde_json::from_value(plan["resources"].clone())?;
-        resources.validate().map_err(Error::bad)?;
+        super::validate_launch_resources(&resources)?;
         let budget: crate::nodes::Resources =
             serde_json::from_value(self.budget.lock().await["limits"].clone())?;
         if resources.cpu > budget.cpu

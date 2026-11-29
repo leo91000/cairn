@@ -42,6 +42,21 @@ pub fn enabled() -> bool {
     std::env::var("CAIRN_NODE_BACKEND").is_ok_and(|value| value == "native")
 }
 
+/// A derived workload allowance can be smaller than the node owner's limit minimum.
+pub(crate) fn validate_launch_resources(
+    resources: &crate::nodes::Resources,
+) -> crate::error::Result<()> {
+    resources
+        .validate_allocation()
+        .map_err(crate::error::Error::bad)?;
+    if resources.disk_mi_b == 0 {
+        return Err(crate::error::Error::bad(
+            "Native disk allowance must be positive.",
+        ));
+    }
+    Ok(())
+}
+
 /// Metadata transitions must survive power loss before acknowledgement.
 pub(crate) async fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> crate::error::Result<()> {
     crate::skills::atomic_write(path, bytes).await?;

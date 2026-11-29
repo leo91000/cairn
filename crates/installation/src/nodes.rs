@@ -1417,6 +1417,13 @@ fn record_heartbeat(
     node.execution_ready = execution_ready(&serde_json::to_value(&node)?, body, expected);
     let mut disk_boundary = serde_json::to_value(&node)?;
     let report = disk_capacity::heartbeat_report(body);
+    if node.capabilities.backend == NodeBackend::Native {
+        disk_capacity::observe_initial_report_support(
+            db,
+            &node_id,
+            body["nativeCapacityReport"] == true,
+        )?;
+    }
     let disk_growth = if disk_capacity::requires_extended_report(db, &disk_boundary, body, &report)?
     {
         disk_boundary["diskCapacity"] = Value::Null;
