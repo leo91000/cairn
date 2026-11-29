@@ -1384,14 +1384,7 @@ impl Snapshot {
             {
                 pressure = None;
             }
-            let scheduled = || {
-                scheduled_retirement(
-                    db,
-                    id,
-                    pressure.as_ref().map(|pressure| &pressure.stamp),
-                    sample.as_ref().map_or(0, |sample| sample.captured_at),
-                )
-            };
+            let scheduled = || scheduled_retirement(db, id);
             let preserve_cleanup_wait = ready
                 .is_none_or(|candidate| candidate.node["id"] != node["id"])
                 && !matches!(request.preparation, PreparationProof::Unavailable);
@@ -1482,10 +1475,10 @@ impl Snapshot {
                 }
                 continue;
             }
-            // A write that overlapped the observation can consume staging
-            // space that releasing a workspace on the work volume cannot restore.
+            // An independent write can consume staging space, and a released
+            // allowance can still occupy the work volume. Require a current sample.
             let Some(staging) =
-                staging.filter(|_| can_expire && pressure.storage_sample_is_coherent())
+                staging.filter(|_| can_expire && pressure.supports_retirement(sample.captured_at))
             else {
                 continue;
             };
@@ -3255,6 +3248,19 @@ mod tests {
                         victim: oldest.clone(),
                     })
                 );
+                db.0.execute_batch("SAVEPOINT released_capacity_sample")?;
+                // A different task can spend the rest of its allowance before
+                // returning it, leaving those bytes on disk after closing.
+                let finishing_attempt = id();
+                db.put_attempt_fixture(&json!({
+                    "id":finishing_attempt,"runId":busy,"nodeId":primary,"diskMaterialized":true,
+                    "resources":{"cpu":1,"memoryMiB":128,"diskMiB":16*1024},
+                }))?;
+                release_in(db, &finishing_attempt)?;
+                assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none());
+                assert!(snapshot.pressure(db, &measured_request, true, None, &HashSet::new())?.is_none());
+                db.0.execute_batch("ROLLBACK TO released_capacity_sample; RELEASE released_capacity_sample")?;
                 // A derived 64 MiB allowance is valid. A node budget
                 // entirely consumed by its launch margin cannot run it.
                 let preferred = snapshot.nodes[0].clone();

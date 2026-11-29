@@ -160,17 +160,6 @@ pub(crate) fn begin_disk_deletion(
     Ok(())
 }
 
-fn pending_disk_release(
-    db: &Db<'_>,
-    node: &str,
-    stamp: Option<&PoolStamp>,
-    captured_at: i64,
-) -> Result<Option<Value>> {
-    Ok(db
-        .get(DISK_RELEASES, &disk_release_key(node))?
-        .filter(|receipt| !observed_after_release(receipt, stamp, captured_at)))
-}
-
 /// A later sample could already include a partial unlink. The unchanged
 /// pre-delete sample is available while the controller owns the operation.
 pub(crate) fn usable_capacity_sample(
@@ -179,7 +168,7 @@ pub(crate) fn usable_capacity_sample(
     stamp: Option<&PoolStamp>,
     captured_at: i64,
 ) -> Result<bool> {
-    if pending_disk_release(db, node, stamp, captured_at)?.is_some() {
+    if db.get(DISK_RELEASES, &disk_release_key(node))?.is_some() {
         return Ok(false);
     }
     let deletions = db.json_rows(
@@ -280,13 +269,8 @@ pub(crate) enum ScheduledRetirement {
 
 /// A disk already scheduled for retirement can satisfy this admission.
 /// The oldest unresolved cleanup bounds how long a ready fallback waits.
-pub(crate) fn scheduled_retirement(
-    db: &Db<'_>,
-    node: &str,
-    stamp: Option<&PoolStamp>,
-    captured_at: i64,
-) -> Result<ScheduledRetirement> {
-    let receipt = pending_disk_release(db, node, stamp, captured_at)?;
+pub(crate) fn scheduled_retirement(db: &Db<'_>, node: &str) -> Result<ScheduledRetirement> {
+    let receipt = db.get(DISK_RELEASES, &disk_release_key(node))?;
     let deadline = scheduled_fallback_deadline(db, node)?
         .into_iter()
         .chain(receipt.as_ref().map(release_fallback_deadline))
@@ -330,7 +314,8 @@ fn scheduled_fallback_deadline(db: &Db<'_>, node: &str) -> Result<Option<i64>> {
         .min())
 }
 
-/// Remember a positive observation once, even if the node later disconnects.
+/// Remember a verified post-delete report, even if the node later disconnects.
+/// Basic reports can settle unstamped routine retirements from older controllers.
 pub(crate) fn observe_pressure_release(
     db: &Db<'_>,
     node: &str,
@@ -339,6 +324,7 @@ pub(crate) fn observe_pressure_release(
 ) -> Result<()> {
     let release = disk_release_key(node);
     if let Some(receipt) = db.get(DISK_RELEASES, &release)?
+        && (stamp.is_some() || receipt["releaseStamp"].is_null())
         && observed_after_release(&receipt, stamp, captured_at)
     {
         db.remove(DISK_RELEASES, &release)?;
@@ -346,7 +332,10 @@ pub(crate) fn observe_pressure_release(
     let Some(mut record) = db.get(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))? else {
         return Ok(());
     };
-    if record["observedRelease"] != true && observed_after_release(&record, stamp, captured_at) {
+    if stamp.is_some()
+        && record["observedRelease"] != true
+        && observed_after_release(&record, stamp, captured_at)
+    {
         record["observedRelease"] = true.into();
         db.put(PRESSURE_RECLAIMS, &record)?;
     }
@@ -375,7 +364,7 @@ pub(crate) fn pressure_reclaim_state(
         }
     };
     let waiting = || ReclaimState::Waiting(before());
-    if reclaim["observedRelease"] == true || observed_after_release(&reclaim, stamp, captured_at) {
+    if reclaim["observedRelease"] == true {
         return Ok(ReclaimState::Available);
     }
     if reclaim["releasedAt"].is_number() {
@@ -1606,7 +1595,21 @@ mod tests {
                 finish_disk_deletion(db, "expired", &node, Some("retirement"), Some(&stamp(5)))?;
                 assert!(!usable_capacity_sample(db, &node, Some(&stamp(1)), at)?);
                 assert!(!usable_capacity_sample(db, &node, Some(&stamp(5)), at + 3)?);
-                assert!(usable_capacity_sample(db, &node, Some(&stamp(6)), at + 4)?);
+                let mut reported_after = observation;
+                reported_after["stamp"] = serde_json::to_value(stamp(6))?;
+                reported_after["independentStorageGeneration"] = Value::Null;
+                disk_capacity::report(db, &mut record, &reported_after)?;
+                assert!(!usable_capacity_sample(db, &node, Some(&stamp(6)), at)?);
+                assert_eq!(
+                    scheduled_retirement(db, &node)?,
+                    ScheduledRetirement::Pending
+                );
+
+                reported_after["stamp"] = serde_json::to_value(stamp(7))?;
+                reported_after["independentStorageGeneration"] = "".into();
+                disk_capacity::report(db, &mut record, &reported_after)?;
+                assert!(usable_capacity_sample(db, &node, Some(&stamp(7)), at)?);
+                assert_eq!(scheduled_retirement(db, &node)?, ScheduledRetirement::Clear);
                 Ok(())
             })
             .await
@@ -1626,29 +1629,30 @@ mod tests {
                     .unwrap()
                 };
                 let at = now();
-                let status =
-                    |node, boot_ms| scheduled_retirement(db, node, Some(&stamp(boot_ms)), at);
+                let status = |node| scheduled_retirement(db, node);
                 let mut retirement = json!({ "id": "scheduled", "nodes": ["node"] });
                 for (fenced, detached) in [(false, false), (true, false), (true, true)] {
                     retirement["fenced"] = fenced.into();
                     retirement["local"] = detached.into();
                     db.put(RETIREMENTS, &retirement)?;
-                    assert_eq!(status("node", 10)?, ScheduledRetirement::Pending);
+                    assert_eq!(status("node")?, ScheduledRetirement::Pending);
                 }
-                assert_eq!(status("other", 10)?, ScheduledRetirement::Clear);
+                assert_eq!(status("other")?, ScheduledRetirement::Clear);
                 retirement["expiredAt"] = (at - RETRY_MS - 1).into();
                 db.put(RETIREMENTS, &retirement)?;
-                assert_eq!(status("node", 10)?, ScheduledRetirement::Deferred);
+                assert_eq!(status("node")?, ScheduledRetirement::Deferred);
                 retirement["expiredAt"] = at.into();
                 retirement["retryAfter"] = (at + RETRY_MS).into();
                 db.put(RETIREMENTS, &retirement)?;
-                assert_eq!(status("node", 10)?, ScheduledRetirement::Deferred);
+                assert_eq!(status("node")?, ScheduledRetirement::Deferred);
                 confirm_pressure_release(db, "scheduled-run", "node", Some(&stamp(12)), None)?;
                 db.remove(RETIREMENTS, "scheduled")?;
-                assert_eq!(status("node", 11)?, ScheduledRetirement::Pending);
-                assert_eq!(status("node", 12)?, ScheduledRetirement::Pending);
-                assert_eq!(status("node", 13)?, ScheduledRetirement::Clear);
+                observe_pressure_release(db, "node", Some(&stamp(11)), at)?;
+                assert_eq!(status("node")?, ScheduledRetirement::Pending);
+                observe_pressure_release(db, "node", Some(&stamp(12)), at)?;
+                assert_eq!(status("node")?, ScheduledRetirement::Pending);
                 observe_pressure_release(db, "node", Some(&stamp(13)), at)?;
+                assert_eq!(status("node")?, ScheduledRetirement::Clear);
                 assert!(db.get(DISK_RELEASES, &disk_release_key("node"))?.is_none());
 
                 let mut purge = json!({
@@ -1656,14 +1660,26 @@ mod tests {
                     "nodeId": "node", "fallbackAfter": at + RETRY_MS,
                 });
                 db.put(PURGE_RELEASES, &purge)?;
-                assert_eq!(status("node", 13)?, ScheduledRetirement::Pending);
-                assert_eq!(status("other", 13)?, ScheduledRetirement::Clear);
+                assert_eq!(status("node")?, ScheduledRetirement::Pending);
+                assert_eq!(status("other")?, ScheduledRetirement::Clear);
                 purge["fallbackAfter"] = at.into();
                 db.put(PURGE_RELEASES, &purge)?;
-                assert_eq!(status("node", 13)?, ScheduledRetirement::Deferred);
+                assert_eq!(status("node")?, ScheduledRetirement::Deferred);
                 finish_purge_release(db, "purged-run", "node", Some(&stamp(14)))?;
-                assert_eq!(status("node", 14)?, ScheduledRetirement::Deferred);
-                assert_eq!(status("node", 15)?, ScheduledRetirement::Clear);
+                observe_pressure_release(db, "node", Some(&stamp(14)), at)?;
+                assert_eq!(status("node")?, ScheduledRetirement::Deferred);
+                observe_pressure_release(db, "node", Some(&stamp(15)), at)?;
+                assert_eq!(status("node")?, ScheduledRetirement::Clear);
+
+                confirm_pressure_release(db, "scheduled-run", "node", Some(&stamp(16)), None)?;
+                observe_pressure_release(db, "node", None, now() + 30_001)?;
+                assert_eq!(status("node")?, ScheduledRetirement::Pending);
+                observe_pressure_release(db, "node", Some(&stamp(17)), at)?;
+                assert_eq!(status("node")?, ScheduledRetirement::Clear);
+
+                confirm_pressure_release(db, "scheduled-run", "node", None, None)?;
+                observe_pressure_release(db, "node", None, now() + 30_001)?;
+                assert_eq!(status("node")?, ScheduledRetirement::Clear);
                 Ok(())
             })
             .await
@@ -1691,10 +1707,12 @@ mod tests {
                     }),
                 )?;
                 // A sample received late is still pre-delete if its collection started before the receipt.
+                observe_pressure_release(db, "node", Some(&stamp(9)), at + 20_000)?;
                 assert!(matches!(
                     pressure_reclaim_state(db, "node", Some(&stamp(9)), at + 20_000)?,
                     ReclaimState::Waiting(_)
                 ));
+                observe_pressure_release(db, "node", Some(&stamp(11)), at - 20_000)?;
                 assert!(matches!(
                     pressure_reclaim_state(db, "node", Some(&stamp(11)), at - 20_000)?,
                     ReclaimState::Available
@@ -1710,10 +1728,17 @@ mod tests {
                     .get(PRESSURE_RECLAIMS, &pressure_reclaim_key("node"))?
                     .unwrap();
                 let released_at = release["releasedAt"].as_i64().unwrap();
+                observe_pressure_release(db, "node", None, released_at + 30_001)?;
                 assert!(matches!(
                     pressure_reclaim_state(db, "node", Some(&stamp(12)), released_at + 30_000)?,
                     ReclaimState::Waiting(_)
                 ));
+                observe_pressure_release(db, "node", Some(&stamp(12)), released_at + 30_000)?;
+                assert!(matches!(
+                    pressure_reclaim_state(db, "node", Some(&stamp(12)), released_at + 30_000)?,
+                    ReclaimState::Waiting(_)
+                ));
+                observe_pressure_release(db, "node", Some(&stamp(13)), released_at + 30_001)?;
                 assert!(matches!(
                     pressure_reclaim_state(db, "node", Some(&stamp(13)), released_at + 30_001)?,
                     ReclaimState::Available

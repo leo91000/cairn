@@ -314,6 +314,18 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn reservation_released_after(released_at: Option<i64>, captured_at: i64) -> bool {
+    released_at.is_some_and(|at| at >= captured_at)
+}
+
+fn retirement_sample_is_fresh(
+    independent_generation: Option<&str>,
+    released_at: Option<i64>,
+    captured_at: i64,
+) -> bool {
+    independent_generation.is_some() && !reservation_released_after(released_at, captured_at)
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct PreparationCharges {
     pool: u64,
@@ -559,8 +571,12 @@ impl Model {
 }
 
 impl PressureSample {
-    pub(super) fn storage_sample_is_coherent(&self) -> bool {
-        self.independent_storage_generation.is_some()
+    pub(super) fn supports_retirement(&self, captured_at: i64) -> bool {
+        retirement_sample_is_fresh(
+            self.independent_storage_generation.as_deref(),
+            self.last_reservation_release_at,
+            captured_at,
+        )
     }
 
     fn reconcile_pending_staging(&mut self, db: &Db<'_>, node: &str) -> Result<()> {
@@ -576,8 +592,7 @@ impl PressureSample {
     }
 
     fn released_after(&self, captured_at: i64) -> bool {
-        self.last_reservation_release_at
-            .is_some_and(|at| at >= captured_at)
+        reservation_released_after(self.last_reservation_release_at, captured_at)
     }
 
     fn retain_larger_staging_commitments(&mut self, latest: &Self) {
@@ -898,15 +913,26 @@ pub(super) fn save_observation(
     sample: &mut Observation,
 ) -> Result<()> {
     let node_id = text(node, "id");
-    crate::environment_expiration::observe_pressure_release(
-        db,
-        node_id,
-        sample.stamp.as_ref(),
-        sample.captured_at,
-    )?;
     let id = format!("{PRESSURE_SAMPLES}:{node_id}");
     if let Some(stamp) = sample.stamp.take() {
         let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
+        let staging_policy_is_current = sample
+            .staging
+            .map_or(Ok(true), |staging| staging.uses_current_policy(db, node_id))?;
+        if staging_policy_is_current
+            && retirement_sample_is_fresh(
+                sample.independent_storage_generation.as_deref(),
+                previous["lastReservationReleaseAt"].as_i64(),
+                sample.captured_at,
+            )
+        {
+            crate::environment_expiration::observe_pressure_release(
+                db,
+                node_id,
+                Some(&stamp),
+                sample.captured_at,
+            )?;
+        }
         let retained_busy_since = sample
             .retained_inventory_busy
             .then(|| previous["retainedBusySince"].as_i64().unwrap_or_else(now));
@@ -918,12 +944,7 @@ pub(super) fn save_observation(
         let deadline = previous["waitForReportUntil"]
             .as_i64()
             .or_else(|| initial["waitForReportUntil"].as_i64());
-        let wait_for_report_until = match (sample.staging, deadline) {
-            (Some(staging), Some(until)) if !staging.uses_current_policy(db, node_id)? => {
-                Some(until)
-            }
-            _ => None,
-        };
+        let wait_for_report_until = deadline.filter(|_| !staging_policy_is_current);
         db.put(
             PRESSURE_SAMPLES,
             &json!({
@@ -952,6 +973,12 @@ pub(super) fn save_observation(
             }),
         )?;
     } else {
+        crate::environment_expiration::observe_pressure_release(
+            db,
+            node_id,
+            None,
+            sample.captured_at,
+        )?;
         db.remove(PRESSURE_SAMPLES, &id)?;
     }
     sample.reclaimable.clear();
@@ -1022,8 +1049,7 @@ pub(crate) fn retirement_baseline(db: &Db<'_>, id: &str) -> Result<Option<Value>
     let Some(pressure) = pressure_sample(db, &node, &sample)? else {
         return Ok(None);
     };
-    if !pressure.storage_sample_is_coherent()
-        || pressure.released_after(sample.captured_at)
+    if !pressure.supports_retirement(sample.captured_at)
         || !pressure.staging_policy_is_current(db, id)?
     {
         return Ok(None);
