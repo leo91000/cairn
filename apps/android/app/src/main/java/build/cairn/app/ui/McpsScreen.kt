@@ -329,6 +329,10 @@ internal fun McpEditor(vm: CairnViewModel, state: Workspace, initial: Mcp, close
                     { form = form.copy(clientId = it) },
                     keyboardOptions = InputKeyboards.Literal,
                 )
+                Text(
+                    "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 SecretField(
                     if (initial.hasClientSecret) "Nouveau secret (vide = conserver)"
                     else "Secret du client (facultatif)",

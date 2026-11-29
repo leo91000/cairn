@@ -1,0 +1,408 @@
+use super::{Service, valid_client_name, valid_redirects};
+use crate::ApiError;
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::IntoResponse,
+};
+use serde_json::{Value, json};
+use sqlx_core::query_as::query_as;
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex, Semaphore};
+use url::{Position, Url};
+
+#[cfg(test)]
+mod tests;
+
+const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
+const MAX_CACHE_ENTRIES: usize = 256;
+const DEFAULT_MAX_AGE: u64 = 60;
+const MAX_MAX_AGE: u64 = 300;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FetchError {
+    Invalid,
+    IdentityMismatch,
+    Unavailable,
+}
+
+impl From<FetchError> for ApiError {
+    fn from(error: FetchError) -> Self {
+        match error {
+            FetchError::Unavailable => Self::Http(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The OAuth client metadata document is temporarily unavailable",
+            ),
+            FetchError::Invalid | FetchError::IdentityMismatch => Self::Http(
+                StatusCode::BAD_REQUEST,
+                "Invalid OAuth client metadata document",
+            ),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct Document {
+    pub(super) client_name: String,
+    pub(super) redirect_uris: Vec<String>,
+    grant_types: Option<Vec<String>>,
+    response_types: Option<Vec<String>>,
+    token_endpoint_auth_method: Option<String>,
+    token_endpoint_auth_methods_supported: Option<Vec<String>>,
+}
+
+impl Document {
+    fn parse(client_id: &str, bytes: &[u8]) -> Result<Self, FetchError> {
+        let value: Value = serde_json::from_slice(bytes).map_err(|_| FetchError::Invalid)?;
+        match value.get("client_id").and_then(Value::as_str) {
+            Some(id) if id != client_id => return Err(FetchError::IdentityMismatch),
+            None => return Err(FetchError::Invalid),
+            _ => {}
+        }
+        if value.get("client_secret").is_some()
+            || value.get("client_secret_expires_at").is_some()
+            || (value.get("jwks").is_some() && value.get("jwks_uri").is_some())
+        {
+            return Err(FetchError::Invalid);
+        }
+        let document: Self = serde_json::from_slice(bytes).map_err(|_| FetchError::Invalid)?;
+        let singular = document.token_endpoint_auth_method.as_deref();
+        let supported = document.token_endpoint_auth_methods_supported.as_deref();
+        let shared_secret = |method: &str| method.starts_with("client_secret_");
+        let public_client = match supported {
+            Some(methods) => {
+                methods.iter().any(|method| method == "none")
+                    && !methods.iter().any(|method| shared_secret(method))
+                    && singular.is_none_or(|method| methods.iter().any(|item| item == method))
+            }
+            None => singular.is_none_or(|method| method == "none"),
+        };
+        if !public_client
+            || !valid_client_name(&document.client_name)
+            || !valid_redirects(&document.redirect_uris)
+            || !document.supports_grant("authorization_code")
+            || document
+                .response_types
+                .as_ref()
+                .is_some_and(|types| !types.iter().any(|kind| kind == "code"))
+        {
+            return Err(FetchError::Invalid);
+        }
+        Ok(document)
+    }
+
+    pub(super) fn supports_grant(&self, grant_type: &str) -> bool {
+        self.grant_types
+            .as_ref()
+            .map_or(grant_type == "authorization_code", |types| {
+                types.iter().any(|kind| kind == grant_type)
+            })
+    }
+}
+
+struct CachedDocument {
+    document: Arc<Document>,
+    expires: Instant,
+}
+
+pub(crate) struct Clients {
+    cache: Mutex<HashMap<String, CachedDocument>>,
+    fetch_slots: Semaphore,
+    fetch_locks: [Mutex<()>; 16],
+}
+
+impl Default for Clients {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::default(),
+            fetch_slots: Semaphore::new(8),
+            fetch_locks: std::array::from_fn(|_| Mutex::default()),
+        }
+    }
+}
+
+impl Clients {
+    async fn cached(&self, id: &str) -> Option<Arc<Document>> {
+        self.cache
+            .lock()
+            .await
+            .get(id)
+            .filter(|entry| Instant::now() < entry.expires)
+            .map(|entry| entry.document.clone())
+    }
+
+    pub(super) async fn resolve(
+        &self,
+        id: &str,
+        origin: &str,
+    ) -> Result<Arc<Document>, FetchError> {
+        let url = identifier_url(id, origin)?;
+        if let Some(document) = self.cached(id).await {
+            return Ok(document);
+        }
+
+        let _slot = self
+            .fetch_slots
+            .try_acquire()
+            .map_err(|_| FetchError::Unavailable)?;
+        let mut hasher = DefaultHasher::new();
+        id.hash(&mut hasher);
+        let lock = hasher.finish() as usize % self.fetch_locks.len();
+        let _fetch = self.fetch_locks[lock].lock().await;
+        if let Some(document) = self.cached(id).await {
+            return Ok(document);
+        }
+
+        let (document, max_age) = tokio::time::timeout(FETCH_TIMEOUT, fetch(id, url))
+            .await
+            .map_err(|_| FetchError::Unavailable)??;
+        let document = Arc::new(document);
+        let mut cache = self.cache.lock().await;
+        let now = Instant::now();
+        cache.retain(|_, entry| now < entry.expires);
+        if !max_age.is_zero() {
+            if cache.len() == MAX_CACHE_ENTRIES
+                && let Some(earliest) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires)
+                    .map(|(id, _)| id.clone())
+            {
+                cache.remove(&earliest);
+            }
+            cache.insert(
+                id.to_owned(),
+                CachedDocument {
+                    document: document.clone(),
+                    expires: now + max_age,
+                },
+            );
+        }
+        Ok(document)
+    }
+}
+
+pub(super) fn is_identifier(id: &str) -> bool {
+    id.get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
+fn identifier_url(id: &str, origin: &str) -> Result<Url, FetchError> {
+    let remainder = id
+        .get(8..)
+        .filter(|_| is_identifier(id))
+        .ok_or(FetchError::Invalid)?;
+    let (authority, path) = remainder.split_once('/').ok_or(FetchError::Invalid)?;
+    let raw_path = path.split('?').next().unwrap_or_default();
+    if id.len() > 2048
+        || authority.is_empty()
+        || authority.contains(['@', '?', '#'])
+        || id.bytes().any(|b| b <= b' ' || b == b'\x7f' || b == b'\\')
+        || raw_path.split('/').any(|part| {
+            matches!(
+                part.to_ascii_lowercase().as_str(),
+                "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e"
+            )
+        })
+    {
+        return Err(FetchError::Invalid);
+    }
+    let url = Url::parse(id).map_err(|_| FetchError::Invalid)?;
+    if url.host().is_none()
+        || url.path() == "/"
+        || url.fragment().is_some()
+        || url.as_str() == format!("{origin}/mcp")
+    {
+        return Err(FetchError::Invalid);
+    }
+    Ok(url)
+}
+
+fn public_address(address: IpAddr) -> bool {
+    // Permit ordinary global unicast. Exclude special-use ranges, including
+    // transition addresses that can encode a forbidden IPv4 destination.
+    static BLOCKED: LazyLock<Vec<ipnet::IpNet>> = LazyLock::new(|| {
+        [
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.0.0.0/24",
+            "192.0.2.0/24",
+            "192.31.196.0/24",
+            "192.52.193.0/24",
+            "192.88.99.0/24",
+            "192.168.0.0/16",
+            "192.175.48.0/24",
+            "198.18.0.0/15",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "224.0.0.0/3",
+            "2001::/23",
+            "2001:db8::/32",
+            "2002::/16",
+            "2620:4f:8000::/48",
+            "3fff::/20",
+        ]
+        .into_iter()
+        .map(|network| network.parse().unwrap())
+        .collect()
+    });
+    let address = address.to_canonical();
+    if let IpAddr::V6(ip) = address
+        && ip.segments()[0] & 0xe000 != 0x2000
+    {
+        return false;
+    }
+    !BLOCKED.iter().any(|network| network.contains(&address))
+}
+
+async fn fetch(id: &str, url: Url) -> Result<(Document, Duration), FetchError> {
+    let host = url
+        .host_str()
+        .ok_or(FetchError::Invalid)?
+        .trim_matches(['[', ']']);
+    let port = url.port_or_known_default().ok_or(FetchError::Invalid)?;
+    let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| FetchError::Unavailable)?
+            .take(33)
+            .collect::<Vec<_>>()
+    };
+    if addresses.is_empty() {
+        return Err(FetchError::Unavailable);
+    }
+    if addresses.len() > 32
+        || addresses
+            .iter()
+            .any(|address| !public_address(address.ip()))
+    {
+        return Err(FetchError::Invalid);
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &addresses)
+        .build()
+        .map_err(|_| FetchError::Unavailable)?;
+    let mut response = client
+        .get(url)
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|_| FetchError::Unavailable)?;
+    let status = response.status();
+    if status.is_server_error()
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::REQUEST_TIMEOUT
+    {
+        return Err(FetchError::Unavailable);
+    }
+    if status != StatusCode::OK
+        || response
+            .content_length()
+            .is_some_and(|length| length > MAX_DOCUMENT_BYTES as u64)
+    {
+        return Err(FetchError::Invalid);
+    }
+    let max_age = cache_age(response.headers());
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| FetchError::Unavailable)?
+    {
+        if chunk.len() > MAX_DOCUMENT_BYTES.saturating_sub(bytes.len()) {
+            return Err(FetchError::Invalid);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((Document::parse(id, &bytes)?, max_age))
+}
+
+fn cache_age(headers: &HeaderMap) -> Duration {
+    let mut max_age = None;
+    for directive in headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+    {
+        let (name, value) = directive
+            .trim()
+            .split_once('=')
+            .unwrap_or((directive.trim(), ""));
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("no-store")
+            || name.eq_ignore_ascii_case("no-cache")
+            || name.eq_ignore_ascii_case("private")
+        {
+            return Duration::ZERO;
+        }
+        if name.eq_ignore_ascii_case("max-age") {
+            let seconds = value.trim().trim_matches('"').parse::<u64>().unwrap_or(0);
+            max_age = Some(max_age.map_or(seconds, |previous: u64| previous.min(seconds)));
+        }
+    }
+    let age = headers
+        .get(header::AGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_default();
+    Duration::from_secs(
+        max_age
+            .unwrap_or(DEFAULT_MAX_AGE)
+            .saturating_sub(age)
+            .min(MAX_MAX_AGE),
+    )
+}
+
+pub(crate) async fn published_document(
+    State(service): State<Service>,
+    Path(file): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let not_found = || ApiError::Http(StatusCode::NOT_FOUND, "Client metadata document not found");
+    let installation = file.strip_suffix(".json").ok_or_else(not_found)?;
+    if !service.origin.starts_with("https://") {
+        return Err(not_found());
+    }
+    let exists: Option<(String,)> =
+        query_as("SELECT id FROM installations WHERE id = $1 AND owner_id IS NOT NULL")
+            .bind(installation)
+            .fetch_optional(&service.pool)
+            .await?;
+    if exists.is_none() {
+        return Err(not_found());
+    }
+
+    let client_id = cairn_protocol::mcp_oauth::client_metadata_url(&service.origin, installation);
+    let callback = cairn_protocol::mcp_oauth::callback_url(&service.origin, installation);
+    Ok((
+        [(header::CACHE_CONTROL, "public, max-age=60")],
+        Json(json!({
+            "client_id": client_id,
+            "client_name": "Cairn",
+            "redirect_uris": [callback],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "token_endpoint_auth_method": "none",
+        })),
+    ))
+}
+
+pub(super) fn origin_label(url: &Url) -> &str {
+    &url[Position::BeforeHost..Position::AfterPort]
+}

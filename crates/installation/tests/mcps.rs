@@ -1489,7 +1489,10 @@ import { createInterface } from 'node:readline';
 const mode = process.argv[1];
 const challengedDiscovery = mode.startsWith('401-');
 const defaultMetadata = mode === 'per-tool' || mode.endsWith('canonical-authority');
-const provider = await mcpProvider(mode === 'per-server' ? {} : {
+const provider = await mcpProvider(mode.startsWith('cimd') ? {
+    clientMetadata: true,
+    refusal: mode === 'cimd-refused' ? 'invalid_client' : undefined,
+} : mode === 'per-server' ? {} : {
     perToolAuthorization: !challengedDiscovery,
     dynamicRegistration: false,
     resourceMetadata: defaultMetadata ? undefined : challengedDiscovery ? mode.slice(4) : mode,
@@ -1500,7 +1503,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         provider.expire();
         console.log('expired');
     } else if (line === 'stats') {
-        console.log(JSON.stringify({ refreshes: provider.refreshes, exchanges: provider.exchanges }));
+        const stats = { refreshes: provider.refreshes, exchanges: provider.exchanges };
+        if (mode.startsWith('cimd')) stats.registrations = provider.registrations;
+        console.log(JSON.stringify(stats));
     } else break;
 }
 await provider.close();
@@ -1518,6 +1523,137 @@ async fn consent_callback(http: &reqwest::Client, consent: &Value) -> HashMap<St
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect()
+}
+
+#[tokio::test]
+async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_original_client() {
+    let (_provider, mut stdin, mut output) = oauth_provider("cimd");
+    let origin = output.next_line().await.unwrap().unwrap();
+    let root = TempDir::new().unwrap();
+    let s = Service::new(config(&root)).await.unwrap();
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let path = s.config.data_dir.join("installation-relay/identity.json");
+    let mut identity: Value =
+        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    let installation = identity["installationId"].as_str().unwrap().to_owned();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let connection = s.mcp_fixture(json!({
+        "name": "CIMD provider", "url": format!("{origin}/mcp"), "auth": "oauth", "allowPrivateNetwork": true,
+    }), None).await.unwrap();
+    let id = connection["id"].as_str().unwrap();
+    let session = "owner-session";
+    let dcr = s.mcps.connect(&s, id, session).await.unwrap();
+    assert!(
+        dcr["url"]
+            .as_str()
+            .unwrap()
+            .contains("client_id=fixture-client")
+    );
+    let callback = consent_callback(&http, &dcr).await;
+    assert_eq!(
+        s.mcps.callback(&s, &callback, session).await.unwrap(),
+        "connected"
+    );
+
+    let beacon = "https://beacon.example.test";
+    identity["origin"] = beacon.into();
+    tokio::fs::write(&path, identity.to_string()).await.unwrap();
+    stdin.write_all(b"expire\n").await.unwrap();
+    assert_eq!(output.next_line().await.unwrap().unwrap(), "expired");
+    let tested = s.mcps.test(&s, id).await.unwrap();
+    assert_eq!(
+        tested.server.state,
+        cairn_contracts::ConnectionState::Connected
+    );
+
+    let cimd = s.mcps.connect(&s, id, session).await.unwrap();
+    let consent = url::Url::parse(cimd["url"].as_str().unwrap()).unwrap();
+    let query: HashMap<_, _> = consent.query_pairs().collect();
+    let client_id = format!("{beacon}/oauth/mcp-clients/{installation}.json");
+    assert_eq!(query["client_id"], client_id);
+    assert_eq!(
+        query["redirect_uri"],
+        format!("{beacon}/installations/{installation}/mcps/callback")
+    );
+    let callback = consent_callback(&http, &cimd).await;
+    assert_eq!(
+        s.mcps.callback(&s, &callback, session).await.unwrap(),
+        "connected"
+    );
+    let secrets = s.mcps.server_secrets(&s, id).await.unwrap();
+    assert_eq!(secrets.cimd_client_id.as_deref(), Some(client_id.as_str()));
+    stdin.write_all(b"stats\n").await.unwrap();
+    let stats: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(stats["refreshes"].as_u64().unwrap() >= 1);
+    assert_eq!(stats["registrations"], 1);
+    assert_eq!(stats["exchanges"], 2);
+
+    let manual = s
+        .mcp_fixture(
+            json!({
+                "name": "Manual client", "url": format!("{origin}/mcp"), "auth": "oauth",
+                "clientId": "configured-client", "allowPrivateNetwork": true,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let manual_id = manual["id"].as_str().unwrap();
+    let consent = s.mcps.connect(&s, manual_id, session).await.unwrap();
+    assert!(
+        consent["url"]
+            .as_str()
+            .unwrap()
+            .contains("client_id=configured-client")
+    );
+}
+
+#[tokio::test]
+async fn oauth_explains_a_refused_cimd_client_without_registering_another_client() {
+    let (_provider, mut stdin, mut output) = oauth_provider("cimd-refused");
+    let origin = output.next_line().await.unwrap().unwrap();
+    let root = TempDir::new().unwrap();
+    let s = Service::new(config(&root)).await.unwrap();
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let path = s.config.data_dir.join("installation-relay/identity.json");
+    let mut identity: Value =
+        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    identity["origin"] = "https://beacon.example.test".into();
+    tokio::fs::write(&path, identity.to_string()).await.unwrap();
+
+    let connection = s.mcp_fixture(json!({
+        "name": "CIMD refusal", "url": format!("{origin}/mcp"), "auth": "oauth", "allowPrivateNetwork": true,
+    }), None).await.unwrap();
+    let id = connection["id"].as_str().unwrap();
+    let session = "owner-session";
+    let consent = s.mcps.connect_native(&s, id, session).await.unwrap();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let callback = consent_callback(&http, &consent).await;
+    assert!(s.mcps.capture_native_callback(&s, &callback).await.unwrap());
+    assert_eq!(
+        s.mcps
+            .finish_native_callback(&s, id, session)
+            .await
+            .unwrap()["result"],
+        "failed"
+    );
+    let items = s.mcps.list(&s).await.unwrap();
+    assert!(
+        items[0]
+            .server
+            .error
+            .contains("Enter a registered client ID")
+    );
+    stdin.write_all(b"stats\n").await.unwrap();
+    let stats: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(stats["exchanges"], 0);
+    assert_eq!(stats["registrations"], 0);
 }
 
 #[tokio::test]

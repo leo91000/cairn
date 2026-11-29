@@ -309,11 +309,20 @@ relay supplies is recorded the same way and carries no native authority.
 
 The application advertises protected-resource metadata at
 `/.well-known/oauth-protected-resource/mcp` and authorization-server metadata at
-`/.well-known/oauth-authorization-server`. OAuth supports public-client dynamic
-registration, authorization code flow, S256 PKCE, registered redirect validation,
+`/.well-known/oauth-authorization-server`. OAuth supports public clients using
+[Client ID Metadata Documents (CIMD)](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration)
+or dynamic client registration, authorization code flow, S256 PKCE, registered redirect validation,
 audience-bound opaque tokens, rotating refresh tokens, reuse detection, and
 revocation. Authorization codes expire after five minutes, access tokens after one
 hour, and refresh tokens after 30 days. Browser sessions are separate credentials.
+
+A CIMD client sends the public HTTPS document URL as its `client_id`. Beacon
+validates the document and the registered redirect before asking for consent. The
+consent screen shows the document's domain and the redirect destination, which may
+use a different domain. Beacon revalidates the document when refreshing a token,
+using a bounded cache. A temporary retrieval failure can be retried. If the
+document's identity no longer matches or the approved redirect is removed, the
+affected authorization is revoked and the owner must consent again.
 
 | Scope | Operations |
 | --- | --- |

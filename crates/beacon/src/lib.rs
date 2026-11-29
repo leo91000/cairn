@@ -73,6 +73,7 @@ struct Service {
     origin: String,
     hosts: InstallationHosts,
     oauth: OAuthProviders,
+    mcp_clients: Arc<mcp::cimd::Clients>,
     relay: relay::Relay,
     push: Option<Arc<dyn PushSender>>,
     push_receipts: Arc<notifications::DeliveryReceipts>,
@@ -176,6 +177,7 @@ pub async fn router_with_installation_hosts(
         origin,
         hosts: hosts.clone(),
         oauth,
+        mcp_clients: Arc::default(),
         relay,
         push,
         push_receipts: Arc::default(),
@@ -361,6 +363,7 @@ pub async fn router_with_installation_hosts(
                         .route("/api/public/installations/{installation}/conversations/{token}", get(relay::public_artifact))
                         .route("/api/public/installations/{installation}/conversations/{token}/artifacts/{artifact}", get(relay::public_artifact))
                         .route("/oauth/register", post(mcp::register))
+                        .route("/oauth/mcp-clients/{file}", get(mcp::cimd::published_document))
                         .route("/oauth/authorize", get(mcp::authorize))
                         .route("/oauth/token", post(mcp::exchange))
                         .route("/oauth/revoke", post(mcp::revoke_token))

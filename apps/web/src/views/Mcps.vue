@@ -398,7 +398,7 @@ async function copyCallback() {
             <div class="mcp-oauth-note flex gap-2.5 items-center bg-soft border border-line text-accent rounded-[10px] text-xs p-3.5">
               <Icon :name="KeyRound" :size="19" /><span>Save, then Connect to sign in with your provider.</span>
             </div><details class="mcp-advanced border border-line rounded-[10px] p-3.5">
-              <summary>OAuth settings</summary><label>Client ID<input v-model="form.clientId" placeholder="Automatic registration when supported"></label><label>Client secret<input
+              <summary>OAuth settings</summary><label>Client ID<input v-model="form.clientId" placeholder="Automatic when supported"></label><small>If the provider refuses the automatic client, enter the client ID it issued.</small><label>Client secret<input
                 v-model="form.clientSecret"
                 type="password"
                 autocomplete="new-password"

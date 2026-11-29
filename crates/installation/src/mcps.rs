@@ -52,8 +52,9 @@ pub async fn callback_url(s: &Service) -> Result<String> {
         .ok_or_else(|| {
             Error::unavailable("Claim this installation before connecting an MCP server.")
         })?;
-    Ok(format!(
-        "{origin}/installations/{installation}/mcps/callback"
+    Ok(cairn_protocol::mcp_oauth::callback_url(
+        &origin,
+        &installation,
     ))
 }
 

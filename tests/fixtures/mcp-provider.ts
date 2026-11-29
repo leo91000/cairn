@@ -10,6 +10,8 @@ export async function mcpProvider(options: {
   beforeAuthorize?: () => Promise<void>
   perToolAuthorization?: boolean
   dynamicRegistration?: boolean
+  clientMetadata?: boolean
+  refusal?: string
   resourceMetadata?:
     | 'advertised'
     | 'advertised-bare-origin'
@@ -40,6 +42,8 @@ export async function mcpProvider(options: {
   let accessToken = 'fixture-access-token'
   let refreshes = 0
   let exchanges = 0
+  let registrations = 0
+  let selectedClient = ''
   const metadataRoot = '/.well-known/oauth-protected-resource'
   const rootSlash = options.resourceMetadata?.endsWith('root-slash')
   const rootBare = options.resourceMetadata === 'unadvertised-root-bare'
@@ -86,26 +90,38 @@ export async function mcpProvider(options: {
     authorization_endpoint: `${origin}/authorize`,
     token_endpoint: `${origin}/token`,
     registration_endpoint: options.dynamicRegistration === false ? undefined : `${origin}/register`,
+    client_id_metadata_document_supported: options.clientMetadata,
     response_types_supported: ['code'],
     grant_types_supported: ['authorization_code', 'refresh_token'],
     token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
     code_challenge_methods_supported: ['S256'],
     authorization_response_iss_parameter_supported: true,
   }))
-  if (options.dynamicRegistration !== false)
-    app.post('/register', request => ({ ...(request.body as object), client_id: 'fixture-client' }))
+  if (options.dynamicRegistration !== false) {
+    app.post('/register', (request) => {
+      registrations++
+      return { ...(request.body as object), client_id: 'fixture-client' }
+    })
+  }
+
   app.get('/authorize', async (request, reply) => {
     await options.beforeAuthorize?.()
     const query = request.query as Record<string, string>
+    selectedClient = query.client_id
     challenge = query.code_challenge
     const callback = new URL(query.redirect_uri)
-    callback.searchParams.set('code', 'fixture-code')
+    if (options.refusal)
+      callback.searchParams.set('error', options.refusal)
+    else
+      callback.searchParams.set('code', 'fixture-code')
     callback.searchParams.set('state', query.state)
     callback.searchParams.set('iss', origin)
     return reply.redirect(callback.toString())
   })
   app.post('/token', (request, reply) => {
     const body = request.body as Record<string, string>
+    if (options.clientMetadata && (body.client_id !== selectedClient || body.client_secret))
+      return reply.code(400).send({ error: 'invalid_client' })
     if (options.clientSecret && (body.client_id !== 'registered-client' || body.client_secret !== options.clientSecret))
       return reply.code(401).send({ error: 'invalid_client' })
     if (body.grant_type === 'refresh_token') {
@@ -168,6 +184,9 @@ export async function mcpProvider(options: {
     },
     get exchanges() {
       return exchanges
+    },
+    get registrations() {
+      return registrations
     },
     close: () => app.close(),
   }

@@ -1,4 +1,6 @@
 //! Beacon MCP grants. Content and tool execution remain on the installation.
+pub(super) mod cimd;
+
 use super::{ApiError, Service, digest, installations, random_token, relay};
 use axum::{
     Json,
@@ -320,6 +322,26 @@ fn default_client_name() -> String {
     "MCP client".into()
 }
 
+fn valid_client_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= 100 && !name.chars().any(char::is_control)
+}
+
+fn valid_redirects(redirects: &[String]) -> bool {
+    (1..=10).contains(&redirects.len())
+        && redirects.iter().all(|uri| {
+            url::Url::parse(uri).is_ok_and(|url| {
+                let loopback = url.scheme() == "http"
+                    && ["localhost", "127.0.0.1", "[::1]"].contains(&url.host_str().unwrap_or(""));
+                uri.len() <= 2048
+                    && url.host_str().is_some()
+                    && url.fragment().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && (url.scheme() == "https" || loopback)
+            })
+        })
+}
+
 pub(super) async fn register(
     State(service): State<Service>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -335,20 +357,6 @@ pub(super) async fn register(
     )
     .await?;
 
-    let valid_redirect = |uri: &String| {
-        url::Url::parse(uri).is_ok_and(|url| {
-            let loopback = url.scheme() == "http"
-                && ["localhost", "127.0.0.1", "[::1]"].contains(&url.host_str().unwrap_or(""));
-            uri.len() <= 2048
-                && url.host_str().is_some()
-                && url.fragment().is_none()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && (url.scheme() == "https" || loopback)
-        })
-    };
-    let valid_redirects = (1..=10).contains(&input.redirect_uris.len())
-        && input.redirect_uris.iter().all(valid_redirect);
     let unsupported_client_metadata = input
         .token_endpoint_auth_method
         .as_deref()
@@ -362,11 +370,9 @@ pub(super) async fn register(
             .response_types
             .as_ref()
             .is_some_and(|types| types.iter().any(|kind| kind != "code"))
-        || input.client_name.is_empty()
-        || input.client_name.chars().count() > 100
-        || input.client_name.chars().any(char::is_control);
+        || !valid_client_name(&input.client_name);
 
-    if !valid_redirects || unsupported_client_metadata {
+    if !valid_redirects(&input.redirect_uris) || unsupported_client_metadata {
         return Err(ApiError::Http(
             StatusCode::BAD_REQUEST,
             "Register a public code-flow client with valid redirect URIs",
@@ -401,6 +407,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 struct Authorization {
     client_id: String,
     name: String,
+    client_domain: Option<String>,
     redirect_uri: String,
     challenge: String,
     scopes: Vec<String>,
@@ -430,18 +437,6 @@ fn redirect_matches(registered: &str, requested: &str) -> bool {
 
 async fn authorization(service: &Service, params: &Value) -> Result<Authorization, ApiError> {
     let client_id = text(params, "client_id");
-    let client: Option<(String, Vec<String>)> =
-        query_as("SELECT name, redirect_uris FROM mcp_clients WHERE id = $1")
-            .bind(client_id)
-            .fetch_optional(&service.pool)
-            .await?;
-    let Some((name, redirects)) = client else {
-        return Err(ApiError::Http(
-            StatusCode::BAD_REQUEST,
-            "Unknown client or redirect URI",
-        ));
-    };
-
     let redirect = text(params, "redirect_uri");
     let challenge = text(params, "code_challenge");
     let resource = text(params, "resource");
@@ -450,11 +445,9 @@ async fn authorization(service: &Service, params: &Value) -> Result<Authorizatio
         && challenge
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
-    let valid_redirect = redirects.iter().any(|uri| redirect_matches(uri, redirect));
     let valid_resource = resource.is_empty() || resource == format!("{}/mcp", service.origin);
 
-    if !valid_redirect
-        || params["response_type"] != "code"
+    if params["response_type"] != "code"
         || !valid_pkce
         || !valid_resource
         || text(params, "state").len() > 2048
@@ -470,9 +463,47 @@ async fn authorization(service: &Service, params: &Value) -> Result<Authorizatio
         scopes => scopes.split_whitespace().map(str::to_owned).collect(),
     };
     valid_scopes(&scopes)?;
+    let invalid_client =
+        || ApiError::Http(StatusCode::BAD_REQUEST, "Unknown client or redirect URI");
+    let invalid_redirect = || {
+        ApiError::Http(
+            StatusCode::BAD_REQUEST,
+            "Authorization requires a registered redirect, MCP resource and S256 PKCE",
+        )
+    };
+    let (name, client_domain) = if cimd::is_identifier(client_id) {
+        let document = service
+            .mcp_clients
+            .resolve(client_id, &service.origin)
+            .await?;
+        if !document
+            .redirect_uris
+            .iter()
+            .any(|uri| redirect_matches(uri, redirect))
+        {
+            return Err(invalid_redirect());
+        }
+        let url = url::Url::parse(client_id).map_err(|_| invalid_client())?;
+        (
+            document.client_name.clone(),
+            Some(cimd::origin_label(&url).to_owned()),
+        )
+    } else {
+        let registration: Option<(String, Vec<String>)> =
+            query_as("SELECT name, redirect_uris FROM mcp_clients WHERE id = $1")
+                .bind(client_id)
+                .fetch_optional(&service.pool)
+                .await?;
+        let (name, redirects) = registration.ok_or_else(invalid_client)?;
+        if !redirects.iter().any(|uri| redirect_matches(uri, redirect)) {
+            return Err(invalid_redirect());
+        }
+        (name, None)
+    };
     Ok(Authorization {
         client_id: client_id.into(),
         name,
+        client_domain,
         redirect_uri: redirect.into(),
         challenge: challenge.into(),
         scopes,
@@ -481,8 +512,20 @@ async fn authorization(service: &Service, params: &Value) -> Result<Authorizatio
 
 pub(super) async fn authorize(
     State(service): State<Service>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<axum::response::Redirect, ApiError> {
+    if params
+        .get("client_id")
+        .is_some_and(|id| cimd::is_identifier(id))
+    {
+        super::consume_limit(
+            &service.pool,
+            &format!("mcp-cimd:{}", super::network::rate_limit_address(peer.ip())),
+            60,
+        )
+        .await?;
+    }
     authorization(&service, &json!(params)).await?;
     let mut destination = url::Url::parse(&format!("{}/authorize", service.origin)).unwrap();
     destination.query_pairs_mut().extend_pairs(params);
@@ -495,6 +538,9 @@ pub(super) async fn preview(
     Json(params): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let account = installations::account(&service, &headers, &Method::POST).await?;
+    if cimd::is_identifier(text(&params, "client_id")) {
+        super::consume_limit(&service.pool, &format!("mcp-cimd-preview:{account}"), 60).await?;
+    }
     let details = authorization(&service, &params).await?;
 
     let owned_installations = installations::list(&service.pool, &account, &service.relay)
@@ -505,12 +551,16 @@ pub(super) async fn preview(
     let session_digest = digest(super::session_token(&headers));
     let recent_proof = super::account::has_recent_proof(&service.pool, &session_digest).await?;
 
+    let mut client = json!({
+        "client_id": details.client_id,
+        "client_name": details.name,
+        "redirect_uri": details.redirect_uri,
+    });
+    if let Some(domain) = details.client_domain {
+        client["client_domain"] = domain.into();
+    }
     Ok(Json(json!({
-        "client": {
-            "client_id": details.client_id,
-            "client_name": details.name,
-            "redirect_uri": details.redirect_uri,
-        },
+        "client": client,
         "resource": format!("{}/mcp", service.origin),
         "scopes": details.scopes,
         "installations": owned_installations,
@@ -559,20 +609,28 @@ pub(super) async fn consent(
         )
         .await?;
 
-        // Client metadata was read before the owner lock. Maintenance may have
-        // removed an old unreferenced registration while we waited. Hold its
-        // key through code creation so cleanup can skip an admitted consent.
-        let client: Option<(String,)> =
-            query_as("SELECT id FROM mcp_clients WHERE id = $1 FOR KEY SHARE")
+        if let Some(domain) = &details.client_domain {
+            // Only a confirmed owner can persist a CIMD client. The row holds
+            // its stable identity. Redirects always come from the document.
+            query("INSERT INTO mcp_clients (id, name, redirect_uris) VALUES ($1, $2, '{}') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name")
                 .bind(&details.client_id)
-                .fetch_optional(&mut *transaction)
+                .bind(domain)
+                .execute(&mut *transaction)
                 .await?;
-
-        if client.is_none() {
-            return Err(ApiError::Http(
-                StatusCode::BAD_REQUEST,
-                "Unknown client or redirect URI",
-            ));
+        } else {
+            // Hold the registered client's key through code creation so
+            // maintenance cannot delete it after the validation above.
+            let client: Option<(String,)> =
+                query_as("SELECT id FROM mcp_clients WHERE id = $1 FOR KEY SHARE")
+                    .bind(&details.client_id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+            if client.is_none() {
+                return Err(ApiError::Http(
+                    StatusCode::BAD_REQUEST,
+                    "Unknown client or redirect URI",
+                ));
+            }
         }
 
         query("DELETE FROM mcp_codes WHERE grant_id IS NULL AND expires_at <= now()")
@@ -584,6 +642,9 @@ pub(super) async fn consent(
         transaction.commit().await?;
         redirect.query_pairs_mut().append_pair("code", &code);
     }
+    redirect
+        .query_pairs_mut()
+        .append_pair("iss", &service.origin);
     Ok(Json(json!({ "redirect": redirect.as_str() })))
 }
 
@@ -598,6 +659,7 @@ impl IntoResponse for OAuthError {
 pub(super) async fn exchange(
     State(service): State<Service>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     axum::extract::Form(params): axum::extract::Form<std::collections::HashMap<String, String>>,
 ) -> Response {
     if let Err(error) = super::consume_limit(
@@ -613,17 +675,112 @@ pub(super) async fn exchange(
         return error.into_response();
     }
     let params = json!(params);
+    if cimd::is_identifier(text(&params, "client_id"))
+        && (headers.contains_key("authorization")
+            || ["client_secret", "client_assertion", "client_assertion_type"]
+                .iter()
+                .any(|key| params.get(key).is_some()))
+    {
+        return OAuthError("invalid_client").into_response();
+    }
     match exchange_tokens(&service, &params).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
 
-async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, ApiError> {
+fn verifier_challenge(params: &Value) -> Option<String> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use sha2::{Digest, Sha256};
+
+    let verifier = text(params, "code_verifier");
+    let valid = (43..=128).contains(&verifier.len())
+        && verifier
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte));
+    valid.then(|| URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())))
+}
+
+struct TokenClient {
+    document: Result<std::sync::Arc<cimd::Document>, cimd::FetchError>,
+    redirect_uri: String,
+}
+
+impl TokenClient {
+    fn verify(&self, grant_type: &str) -> Result<&cimd::Document, TokenClientError> {
+        match &self.document {
+            Ok(document)
+                if !document
+                    .redirect_uris
+                    .iter()
+                    .any(|uri| redirect_matches(uri, &self.redirect_uri)) =>
+            {
+                Err(TokenClientError::Revoke)
+            }
+            Ok(document) if document.supports_grant(grant_type) => Ok(document),
+            Ok(_) | Err(cimd::FetchError::Invalid) => Err(TokenClientError::Invalid),
+            Err(cimd::FetchError::IdentityMismatch) => Err(TokenClientError::Revoke),
+            Err(cimd::FetchError::Unavailable) => Err(TokenClientError::Unavailable),
+        }
+    }
+}
+
+enum TokenClientError {
+    Invalid,
+    Revoke,
+    Unavailable,
+}
+
+impl IntoResponse for TokenClientError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [("retry-after", "5")],
+                Json(json!({"error": "temporarily_unavailable"})),
+            )
+                .into_response(),
+            Self::Invalid | Self::Revoke => OAuthError("invalid_client").into_response(),
+        }
+    }
+}
+
+async fn token_client(
+    service: &Service,
+    params: &Value,
+    challenge: Option<&str>,
+) -> Result<Option<TokenClient>, ApiError> {
+    let id = text(params, "client_id");
+    if !cimd::is_identifier(id) || !resource_matches(service, params) {
+        return Ok(None);
+    }
+
+    // Only a valid unconsumed credential can trigger a fetch. Recheck it under
+    // the existing token transaction locks after the network request completes.
+    let redirect: Option<(String,)> = match text(params, "grant_type") {
+        "authorization_code" if challenge.is_some() => query_as("SELECT redirect_uri FROM mcp_codes WHERE digest = $1 AND client_id = $2 AND redirect_uri = $3 AND challenge = $4 AND grant_id IS NULL AND expires_at > now()")
+            .bind(digest(text(params, "code"))).bind(id).bind(text(params, "redirect_uri")).bind(challenge)
+            .fetch_optional(&service.pool).await?,
+        "refresh_token" => query_as("SELECT c.redirect_uri FROM mcp_tokens t JOIN mcp_grants g ON g.id = t.grant_id JOIN mcp_codes c ON c.grant_id = g.id WHERE t.digest = $1 AND g.client_id = $2 AND t.kind = 'refresh' AND NOT t.used AND t.expires_at > now() AND g.expires_at > now()")
+            .bind(digest(text(params, "refresh_token"))).bind(id)
+            .fetch_optional(&service.pool).await?,
+        _ => None,
+    };
+    let Some((redirect_uri,)) = redirect else {
+        return Ok(None);
+    };
+    let document = service.mcp_clients.resolve(id, &service.origin).await;
+    Ok(Some(TokenClient {
+        document,
+        redirect_uri,
+    }))
+}
+
+async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, ApiError> {
+    let challenge = verifier_challenge(params);
+    let token_client = token_client(service, params, challenge.as_deref()).await?;
     let mut transaction = service.pool.begin().await?;
-    let (grant_id, scopes) = match text(params, "grant_type") {
+    let (grant_id, scopes, issue_refresh_token) = match text(params, "grant_type") {
         "authorization_code" => {
             let code: Option<AuthorizationCode> = query_as("SELECT c.grant_id, c.account_id, c.installation_id, c.client_id, c.redirect_uri, c.challenge, c.scopes, cl.name AS label FROM mcp_codes c JOIN mcp_clients cl ON cl.id = c.client_id JOIN installations i ON i.id = c.installation_id AND i.owner_id = c.account_id WHERE c.digest = $1 AND c.grant_id IS NULL AND c.expires_at > now() FOR UPDATE OF c FOR SHARE OF i")
                 .bind(digest(text(params, "code"))).fetch_optional(&mut *transaction).await?;
@@ -639,14 +796,9 @@ async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, 
                 };
                 used
             };
-            let verifier = text(params, "code_verifier");
             if text(params, "client_id") != code.client_id
                 || text(params, "redirect_uri") != code.redirect_uri
-                || !(43..=128).contains(&verifier.len())
-                || !verifier
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
-                || URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != code.challenge
+                || challenge.as_deref() != Some(code.challenge.as_str())
                 || !resource_matches(service, params)
             {
                 return Ok(OAuthError("invalid_grant").into_response());
@@ -659,6 +811,17 @@ async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, 
                 transaction.commit().await?;
                 return Ok(OAuthError("invalid_grant").into_response());
             }
+            let issue_refresh_token = if cimd::is_identifier(&code.client_id) {
+                let Some(client) = token_client else {
+                    return Ok(OAuthError("invalid_grant").into_response());
+                };
+                match client.verify("authorization_code") {
+                    Ok(document) => document.supports_grant("refresh_token"),
+                    Err(error) => return Ok(error.into_response()),
+                }
+            } else {
+                true
+            };
             let grant = random_token();
             query("INSERT INTO mcp_grants (id, account_id, installation_id, client_id, label, scopes, expires_at) VALUES ($1, $2, $3, $4, $5, $6, now() + interval '30 days')")
                 .bind(&grant).bind(code.account_id).bind(code.installation_id).bind(code.client_id).bind(code.label).bind(&code.scopes).execute(&mut *transaction).await?;
@@ -667,7 +830,7 @@ async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, 
                 .bind(&grant)
                 .execute(&mut *transaction)
                 .await?;
-            (grant, code.scopes)
+            (grant, code.scopes, issue_refresh_token)
         }
         "refresh_token" => {
             let previous: Option<(String, Vec<String>, bool, String)> = query_as("SELECT g.id, t.scopes, t.used, g.client_id FROM mcp_tokens t JOIN mcp_grants g ON g.id = t.grant_id JOIN installations i ON i.id = g.installation_id AND i.owner_id = g.account_id WHERE t.digest = $1 AND t.kind = 'refresh' AND t.expires_at > now() AND g.expires_at > now() FOR UPDATE OF g, t FOR SHARE OF i")
@@ -686,6 +849,21 @@ async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, 
                 transaction.commit().await?;
                 return Ok(OAuthError("invalid_grant").into_response());
             }
+            if cimd::is_identifier(&client) {
+                let Some(client) = token_client else {
+                    return Ok(OAuthError("invalid_grant").into_response());
+                };
+                if let Err(error) = client.verify("refresh_token") {
+                    if matches!(error, TokenClientError::Revoke) {
+                        query("DELETE FROM mcp_grants WHERE id = $1")
+                            .bind(&grant)
+                            .execute(&mut *transaction)
+                            .await?;
+                        transaction.commit().await?;
+                    }
+                    return Ok(error.into_response());
+                }
+            }
             let requested = text(params, "scope");
             if !requested.is_empty() {
                 let narrowed: Vec<String> =
@@ -700,23 +878,27 @@ async fn exchange_tokens(service: &Service, params: &Value) -> Result<Response, 
                 .execute(&mut *transaction)
                 .await?;
             query("UPDATE mcp_grants SET scopes = $2, expires_at = now() + interval '30 days' WHERE id = $1").bind(&grant).bind(&scopes).execute(&mut *transaction).await?;
-            (grant, scopes)
+            (grant, scopes, true)
         }
         _ => return Ok(OAuthError("unsupported_grant_type").into_response()),
     };
     let access = random_token();
-    let refresh = random_token();
-    query("INSERT INTO mcp_tokens (digest, grant_id, kind, scopes, expires_at) VALUES ($1, $2, 'access', $3, now() + interval '1 hour'), ($4, $2, 'refresh', $3, now() + interval '30 days')")
-        .bind(digest(&access)).bind(grant_id).bind(&scopes).bind(digest(&refresh)).execute(&mut *transaction).await?;
+    let refresh = issue_refresh_token.then(random_token);
+    query("INSERT INTO mcp_tokens (digest, grant_id, kind, scopes, expires_at)
+        SELECT $1::text, $2::text, 'access', $3::text[], now() + interval '1 hour'
+        UNION ALL SELECT $4::text, $2, 'refresh', $3, now() + interval '30 days' WHERE $4 IS NOT NULL")
+        .bind(digest(&access)).bind(grant_id).bind(&scopes).bind(refresh.as_deref().map(digest)).execute(&mut *transaction).await?;
     transaction.commit().await?;
-    Ok(Json(json!({
+    let mut response = json!({
         "access_token": access,
-        "refresh_token": refresh,
         "token_type": "Bearer",
         "expires_in": 3600,
         "scope": scopes.join(" "),
-    }))
-    .into_response())
+    });
+    if let Some(refresh) = refresh {
+        response["refresh_token"] = refresh.into();
+    }
+    Ok(Json(response).into_response())
 }
 
 fn resource_matches(service: &Service, params: &Value) -> bool {
@@ -755,6 +937,8 @@ pub(super) async fn server_metadata(State(service): State<Service>) -> Json<Valu
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
+        "client_id_metadata_document_supported": true,
+        "authorization_response_iss_parameter_supported": true,
         "token_endpoint_auth_methods_supported": ["none"],
         "scopes_supported": SCOPES,
     }))
