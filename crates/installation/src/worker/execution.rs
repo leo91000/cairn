@@ -397,36 +397,31 @@ async fn observe_codex_exit(
         let token = crate::execution::secret(&s.config.data_dir, "runner-secret").await?;
         let url = format!("{url}/runs/{attempt}");
         let retry_delay = Duration::from_millis(200);
-        let exit = async {
+        let read_timeout = RECEIPT_REQUEST_TIMEOUT.min(budget);
+        let read_exit = || crate::runner::read_codex_close(&s.http, &url, &token, read_timeout);
+        if request_close {
+            let run = s.store.run(run_id).await?;
+            let request = Request::Close {
+                request_id: crate::config::id(),
+            };
+            // Send Close before polling so outstanding observations cannot
+            // take the relay slots needed to deliver the Close commands.
             loop {
-                if let Ok(result) =
-                    crate::runner::wait_for_codex_close(&s.http, &url, &token, budget).await
-                {
+                let outcome = super::held::request_bound(s, &run, Some(attempt), &request).await;
+                if !outcome.as_ref().is_err_and(super::held::observation_ended) {
+                    break;
+                }
+                if let Ok(Some(result)) = read_exit().await {
                     return Ok::<_, Error>(result);
                 }
                 tokio::time::sleep(retry_delay).await;
             }
-        };
-        if !request_close {
-            return exit.await;
         }
-        let run = s.store.run(run_id).await?;
-        let request = Request::Close {
-            request_id: crate::config::id(),
-        };
-        let close = async {
-            loop {
-                let outcome = super::held::request_bound(s, &run, Some(attempt), &request).await;
-                if !outcome.as_ref().is_err_and(super::held::observation_ended) {
-                    return;
-                }
-                tokio::time::sleep(retry_delay).await;
+        loop {
+            if let Ok(Some(result)) = read_exit().await {
+                return Ok(result);
             }
-        };
-        tokio::pin!(exit);
-        tokio::select! {
-            result = &mut exit => result,
-            () = close => exit.await,
+            tokio::time::sleep(retry_delay).await;
         }
     });
     let result = tokio::select! {

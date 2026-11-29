@@ -13,7 +13,7 @@ pub(crate) use client::{
     CODEX_CLOSE_WAIT_QUERY, ControllerResult, MANAGED_CODEX_RECOVERY_DIR_ENV,
     MANAGED_CODEX_RUN_ENV, NATIVE_CLEANUP_RETIREMENT_QUERY, observe_cleanup_retirement,
     observe_plain_finalization_failure, plain_finalization_failure, read_cleanup_retirement,
-    wait_for_codex_close, wait_for_exit,
+    read_codex_close, wait_for_exit,
 };
 pub use client::{TerminalReason, client};
 
@@ -370,6 +370,51 @@ mod tests {
         let health: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(health["status"], "quarantined");
         assert_eq!(health["pool"]["quarantined"], true);
+    }
+
+    #[tokio::test]
+    async fn pending_codex_close_observations_release_their_response_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = fixture_broker(root.path()).await;
+        let id = crate::config::id();
+        let (_done, attempt) = starting_attempt(&id);
+        broker.active.lock().await.insert(id.clone(), attempt);
+        std::fs::write(broker.state_file(&id, "exit"), "0").unwrap();
+        let app = router(broker.clone());
+        let observe = || {
+            app.clone().oneshot(authorized_post(
+                format!("/runs/{id}/wait?{CODEX_CLOSE_WAIT_QUERY}"),
+                Body::empty(),
+            ))
+        };
+
+        // A full complement of observations must leave no unfinished bodies
+        // occupying the transport while the node still needs to deliver Close.
+        let pending = tokio::time::timeout(Duration::from_secs(2), async {
+            futures_util::future::join_all((0..64).map(|_| async {
+                let response = observe().await.unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+                assert!(
+                    axum::body::to_bytes(response.into_body(), 1024)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }))
+            .await
+        });
+        pending.await.unwrap();
+
+        broker.active.lock().await.remove(&id);
+        let response = observe().await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({ "StatusCode": 0 })
+        );
     }
 
     #[tokio::test]

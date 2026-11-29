@@ -672,6 +672,9 @@ mod tests {
     #[tokio::test]
     async fn remote_observation_wait_passes_the_exact_query_and_completes_the_response() {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pending = Arc::new(AtomicBool::new(false));
+        let pending_result = pending.clone();
         let (replies, mut received) = tokio::sync::mpsc::unbounded_channel();
         let controller = Router::new()
             .route(
@@ -684,24 +687,30 @@ mod tests {
             .route(
                 "/runs/{id}/wait",
                 post(
-                    |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
-                        if headers
-                            .get("authorization")
-                            .and_then(|value| value.to_str().ok())
-                            != Some("Bearer test-controller")
-                        {
-                            return StatusCode::UNAUTHORIZED.into_response();
+                    move |headers: axum::http::HeaderMap, uri: axum::http::Uri| {
+                        let pending = pending_result.clone();
+                        async move {
+                            if headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                != Some("Bearer test-controller")
+                            {
+                                return StatusCode::UNAUTHORIZED.into_response();
+                            }
+                            if !matches!(
+                                uri.query(),
+                                Some(
+                                    crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY
+                                        | crate::runner::CODEX_CLOSE_WAIT_QUERY
+                                )
+                            ) {
+                                return StatusCode::BAD_REQUEST.into_response();
+                            }
+                            if pending.load(Ordering::SeqCst) {
+                                return StatusCode::ACCEPTED.into_response();
+                            }
+                            Json(json!({ "StatusCode": 0 })).into_response()
                         }
-                        if !matches!(
-                            uri.query(),
-                            Some(
-                                crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY
-                                    | crate::runner::CODEX_CLOSE_WAIT_QUERY
-                            )
-                        ) {
-                            return StatusCode::BAD_REQUEST.into_response();
-                        }
-                        Json(json!({ "StatusCode": 0 })).into_response()
                     },
                 ),
             );
@@ -746,6 +755,33 @@ mod tests {
             assert!(route("POST", &format!("/runs/invalid/wait?{query}")).is_err());
             assert!(route("POST", &format!("/runs/{attempt}?{query}")).is_err());
         }
+        pending.store(true, Ordering::SeqCst);
+        let query = crate::runner::CODEX_CLOSE_WAIT_QUERY;
+        let path = format!("/runs/{attempt}/wait?{query}");
+        let commands = (0..MAX_CONCURRENT_COMMANDS).map(|_| {
+            json!({ "id": crate::config::id(), "method": "POST", "path": path, "body": "" })
+        }).collect::<Vec<_>>();
+        let replies = futures_util::future::try_join_all(
+            commands
+                .iter()
+                .map(|command| forward(&master, &url, "test-controller", command, &executor)),
+        );
+        tokio::time::timeout(Duration::from_secs(5), replies)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut completed = 0;
+        let mut pending_heads = 0;
+        while let Ok(frame) = received.try_recv() {
+            if frame["done"] == true {
+                completed += 1;
+            } else {
+                assert_eq!(frame["status"], 202);
+                pending_heads += 1;
+            }
+        }
+        assert_eq!(completed, MAX_CONCURRENT_COMMANDS);
+        assert_eq!(pending_heads, MAX_CONCURRENT_COMMANDS);
         server.abort();
     }
 

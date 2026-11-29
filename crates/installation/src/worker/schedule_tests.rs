@@ -1166,6 +1166,7 @@ async fn codex_routing_timeout_recovers_from_an_exact_turn_receipt() {
     let closed = Arc::new(AtomicBool::new(false));
     let wait_reads = Arc::new(AtomicUsize::new(0));
     let receipt_reads = Arc::new(AtomicUsize::new(0));
+    let slow_exit = Arc::new(std::sync::OnceLock::new());
     let observe_close = closed.clone();
     let request_close = closed.clone();
     let observed_reads = wait_reads.clone();
@@ -1202,6 +1203,7 @@ async fn codex_routing_timeout_recovers_from_an_exact_turn_receipt() {
             post(move |Path(attempt): Path<String>| {
                 let closed = observe_close.clone();
                 let reads = observed_reads.clone();
+                let slow_exit = slow_exit.clone();
                 async move {
                     if !matches!(attempt.as_str(), "runner-ready" | "runner-startup-ready") {
                         return (StatusCode::OK, Json(json!({ "StatusCode": 143 })));
@@ -1209,12 +1211,12 @@ async fn codex_routing_timeout_recovers_from_an_exact_turn_receipt() {
                     if attempt == "runner-ready" && reads.fetch_add(1, Ordering::SeqCst) == 0 {
                         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
                     }
-                    while !closed.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
+                    assert!(closed.load(Ordering::SeqCst), "Close must be sent before polling");
                     // Outlast both the default HTTP timeout and the previous grace.
-                    if attempt == "runner-ready" {
-                        tokio::time::sleep(Duration::from_secs(55)).await;
+                    if attempt == "runner-ready"
+                        && slow_exit.get_or_init(tokio::time::Instant::now).elapsed() < Duration::from_secs(55)
+                    {
+                        return (StatusCode::ACCEPTED, Json(json!({})));
                     }
                     (StatusCode::OK, Json(json!({ "StatusCode": 0 })))
                 }

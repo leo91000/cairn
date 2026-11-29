@@ -532,13 +532,19 @@ pub(crate) async fn wait_for_exit(
     wait_result(http, url, token, "", None).await
 }
 
-pub(crate) async fn wait_for_codex_close(
+pub(crate) async fn read_codex_close(
     http: &reqwest::Client,
     url: &str,
     token: &str,
     timeout: Duration,
-) -> Result<ControllerResult> {
-    wait_result(http, url, token, CODEX_CLOSE_WAIT_QUERY, Some(timeout)).await
+) -> Result<Option<ControllerResult>> {
+    let response = wait_response(http, url, token, CODEX_CLOSE_WAIT_QUERY, Some(timeout)).await?;
+    if response.status() == StatusCode::ACCEPTED {
+        return Ok(None);
+    }
+    let value = decode_wait_response(response).await?;
+    let attempt = url.rsplit('/').next().unwrap_or_default();
+    terminal_result(&value, attempt).map(Some)
 }
 
 pub(crate) async fn observe_cleanup_retirement(
@@ -596,6 +602,16 @@ async fn wait_value(
     query: &str,
     timeout: Option<Duration>,
 ) -> Result<Value> {
+    decode_wait_response(wait_response(http, url, token, query, timeout).await?).await
+}
+
+async fn wait_response(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    query: &str,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response> {
     let wait_url = if query.is_empty() {
         format!("{url}/wait")
     } else {
@@ -612,6 +628,10 @@ async fn wait_value(
     if !response.status().is_success() {
         return Err(Error::unavailable("Could not wait for execution."));
     }
+    Ok(response)
+}
+
+async fn decode_wait_response(response: reqwest::Response) -> Result<Value> {
     response
         .json()
         .await
