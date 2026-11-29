@@ -85,6 +85,8 @@ The guest starts Docker on the first client request and owns the daemon for the 
 lifetime. Managed turns and jobs can finish without stopping the daemon. At boot,
 the current control disk upgrades an untouched stock wrapper in the writable
 overlay, including for retained guest images.
+If the overlay cannot install the dispatcher, the guest uses a read-only copy
+for that boot. The next boot can install it once the overlay accepts writes.
 VM recreation retains the disk;
 VMs boot normally or come from the ready VM pool. RAM snapshots are not supported;
 disk checkpoints and publication provide recovery.

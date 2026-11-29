@@ -165,10 +165,18 @@ if(mode==='first') {
   execFileSync('docker',['compose','-f',root+'/workspace/compose.yaml','down'],{timeout:30000});
   fs.writeFileSync(root+'/workspace/preserved','uncommitted work');
   fs.writeFileSync('/home/node/.codex/archive-session-probe.json','preserved session state');
+  // Restore the stock wrapper and force the next boot's atomic installation to fail.
+  execFileSync('sudo',['-n','cp','/oldroot/usr/local/bin/docker','/usr/local/bin/docker']);
+  execFileSync('sudo',['-n','mv','/usr/bin/install','/usr/bin/install.cairn-smoke']);
 } else {
   assert.equal(fs.readFileSync(root+'/workspace/preserved','utf8'),'uncommitted work');
   assert.equal(fs.readFileSync('/home/node/.codex/archive-session-probe.json','utf8'),'preserved session state');
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'guest edit','on-demand project survives restart');
+  if(mode==='resume'){
+    execFileSync('sudo',['-n','mv','/usr/bin/install.cairn-smoke','/usr/bin/install']);
+    execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker-fallback'],{timeout:155000});
+    console.log('docker.fallback.turn.preserved');
+  }
   console.log(execFileSync('docker',['run','--rm','--pull=never','busybox:1.37','echo','cached-docker-ok'],{encoding:'utf8',timeout:30000}));
 }
 if(mode==='cancel'||mode==='crash') {

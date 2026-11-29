@@ -40,7 +40,8 @@ const dockerProvider = `
 `
 
 async function main() {
-  const dockerTurn = process.argv[2] === 'docker'
+  const mode = process.argv[2]
+  const dockerTurn = mode === 'docker' || mode === 'docker-fallback'
   const root = mkdtempSync(path.join(tmpdir(), 'cairn-child-'))
   const pidFile = path.join(root, 'child')
   const helper = spawn('/usr/local/bin/cairn', ['background-job-helper'], {
@@ -76,10 +77,13 @@ async function main() {
       const docker = (...args) => sudo('/usr/bin/docker', ...args)
       assert.equal(docker('inspect', '-f', '{{.State.Running}}', 'turn-supervision-probe').trim(), 'true')
       docker('rm', '-f', 'turn-supervision-probe')
-      const wrapper = '/usr/local/bin/docker'
-      const moved = `${wrapper}.probe`
-      sudo('mv', wrapper, moved)
-      sudo('mv', moved, wrapper)
+      if (mode === 'docker') {
+        const wrapper = '/usr/local/bin/docker'
+        const moved = `${wrapper}.probe`
+        sudo('mv', wrapper, moved)
+        sudo('mv', moved, wrapper)
+      }
+
       return
     }
 
