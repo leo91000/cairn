@@ -471,9 +471,6 @@ async fn record_failure_for_revision(
             if replay_refused {
                 patch.resume_available = Some(false);
             }
-            if status != RunStatus::Queued {
-                patch.wakeup = Some(None);
-            }
             let kind = if shutdown.is_cancelled() {
                 EventKind::Status
             } else {

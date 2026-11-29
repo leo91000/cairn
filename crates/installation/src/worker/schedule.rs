@@ -49,7 +49,7 @@ impl Worker {
             .collect::<HashSet<_>>();
         let provider_active = self.provider_active(&active).await;
         crate::chats::coding_agent::tick(s, &active).await?;
-        // Parked missions must release any pre-crash execution independently
+        // Parked turns must release any pre-crash execution independently
         // of their wakeup and of admission capacity for new processes.
         for state in s.store.read(|db| db.active_run_states()).await? {
             let run_id = state.id.as_str();
@@ -71,7 +71,6 @@ impl Worker {
         }
         crate::waits::tick_groups(s, &provider_active).await?;
         s.chat_tick(&provider_active).await?;
-        crate::waits::tick_missions(s, &provider_active).await?;
         if s.shutdown.is_cancelled() || s.store.kv("deployment-lease").await?.is_some() {
             return Ok(());
         }
@@ -1320,9 +1319,7 @@ fn finish_recovery_in(
         }
         if matches!(checkpoint.remaining_ms, Some(Some(i64::MIN..=0))) {
             let settled = Settled::failure(RunStatus::Failed, "Run exceeded its time limit.");
-            let mut patch = settled.run_changes();
-            patch.wakeup = Some(None);
-            db.change_run(id, patch)?;
+            db.change_run(id, settled.run_changes())?;
             return Ok(false);
         }
         if let Some(error) = checkpoint
@@ -1330,9 +1327,7 @@ fn finish_recovery_in(
             .or_else(|| checkpoint.output_error())
         {
             let settled = Settled::failure(RunStatus::Failed, error);
-            let mut patch = settled.run_changes();
-            patch.wakeup = Some(None);
-            db.change_run(id, patch)?;
+            db.change_run(id, settled.run_changes())?;
             return Ok(false);
         }
         if checkpoint.provider_failed() && super::retry::expire_in(db, id)? {
@@ -1366,7 +1361,6 @@ fn finish_recovery_in(
                 checkpoint.last_error()
             };
             let mut patch = Settled::failure(RunStatus::Failed, message).run_changes();
-            patch.wakeup = Some(None);
             if let Some(mut retry) = current.retry.clone()
                 && retry.next_attempt_at.take().is_some()
             {
@@ -1384,29 +1378,10 @@ fn finish_recovery_in(
                 }
                 message => message,
             };
-            let waiting = current.trigger != "chat" && record.wakeup.is_some();
-            let fresh_wait = record.boundary["environmentState"] == "expired"
-                && record.boundary["sessionHandoff"].is_string();
-            if waiting && current.session_id.is_none() && !fresh_wait {
-                db.change_run(id,crate::runs::RunChanges {
-                    status: Some(RunStatus::Failed),
-                    finished_at: Some(Some(now())),
-                    recovery_pending: Some(false),
-                    account_wait_reason: Some(None),
-                    error: Some(Some("Cannot wait without a saved agent session. Working files were preserved.".into())),
-                    wakeup: Some(None),
-                    ..Default::default()
-                })?;
-                return Ok(false);
-            }
             let mut patch = crate::runs::RunChanges {
-                status: Some(if waiting {
-                    RunStatus::Waiting
-                } else {
-                    RunStatus::Succeeded
-                }),
-                finished_at: Some(if waiting { None } else { Some(now()) }),
-                resume_available: Some(waiting),
+                status: Some(RunStatus::Succeeded),
+                finished_at: Some(Some(now())),
+                resume_available: Some(false),
                 account_wait_reason: Some(None),
                 recovery_pending: Some(false),
                 error: Some(None),
@@ -1415,12 +1390,8 @@ fn finish_recovery_in(
                 boundary: Some(json!({})),
                 ..Default::default()
             };
-            if waiting {
-                patch.boundary.as_mut().unwrap()["outcome"] = Value::Null;
-            } else {
-                // A compaction completed before the restart settles like one that did not.
-                crate::chats::keep_reply_after_compaction(&record.boundary, &mut patch)?;
-            }
+            // A compaction completed during restart preserves the preceding reply.
+            crate::chats::keep_reply_after_compaction(&record.boundary, &mut patch)?;
             db.change_run(id, patch)?;
             return Ok(false);
         }
@@ -1438,9 +1409,7 @@ fn finish_recovery_in(
                 "Execution recovery budget exhausted. Working files were preserved."
             };
             let settled = Settled::failure(RunStatus::Failed, message);
-            let mut patch = settled.run_changes();
-            patch.wakeup = Some(None);
-            db.change_run(id, patch)?;
+            db.change_run(id, settled.run_changes())?;
             return Ok(false);
         }
     }
@@ -1484,7 +1453,6 @@ fn cancel_recovery(db: &Db<'_>, id: &str, run: &RunState, finished_at: Option<i6
             account_wait_reason: Some(None),
             recovery_pending: Some(false),
             retry: Some(None),
-            wakeup: Some(None),
             ..Default::default()
         },
     )?;

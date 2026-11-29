@@ -1914,11 +1914,12 @@ async fn cancellation_interrupts_a_pending_scheduler_observation() {
 
 #[tokio::test]
 async fn recovered_interruption_respects_controller_recovery_ceiling() {
-    let (_root, service, _chat, run, _workspace) = fixture().await;
+    let (_root, service, chat, run, _workspace) = fixture().await;
     for recoveries in [2, 3] {
         for code in [75, 143] {
             for (cancel, remaining) in [(false, None), (true, None), (false, Some(0))] {
                 let id = run.clone();
+                let chat = chat.clone();
                 service
                     .store
                     .transaction(move |db| {
@@ -1927,17 +1928,15 @@ async fn recovered_interruption_respects_controller_recovery_ceiling() {
                             crate::runs::RunChanges {
                                 status: Some(RunStatus::Queued),
                                 cancel_requested_at: Some(cancel.then(now)),
-                                wakeup: Some(Some(serde_json::from_value(json!({
-                                    "id": "old",
-                                    "messageId": null,
-                                    "reason": "Waiting",
-                                    "seconds": 3600,
-                                    "createdAt": now(),
-                                    "wakeAt": now() + 3_600_000,
-                                }))?)),
                                 ..Default::default()
                             },
                         )?;
+                        seed_migrated_recovery_wait(db, &chat, &id)?;
+                        if cancel {
+                            // A real Stop clears the chat-owned wait before the
+                            // controller settles the requested cancellation.
+                            crate::chats::continuation::stop_for_run(db, &id)?;
+                        }
                         let saved = RunCheckpoint::from_value(json!({
                             "prepared": { "backend": "native", "isolated": true },
                             "runnerId": "old-attempt", "completed": false,
@@ -1969,9 +1968,7 @@ async fn recovered_interruption_respects_controller_recovery_ceiling() {
                                 Some("Run exceeded its time limit.")
                             );
                         }
-                        if !may_launch {
-                            assert!(db.run(&id)?.unwrap()["wakeup"].is_null());
-                        }
+                        assert_eq!(db.wakeup(true, &chat)?.is_some(), may_launch);
                         Ok(())
                     })
                     .await
@@ -2881,29 +2878,141 @@ async fn recovery_may_spend_a_reservation_already_charged_to_the_attempt() {
     service.shutdown.cancel();
 }
 
+fn seed_migrated_recovery_wait(db: &Db<'_>, chat: &str, run: &str) -> Result<()> {
+    db.change_run(
+        run,
+        crate::runs::RunChanges {
+            task_id: Some(chat.to_owned()),
+            trigger: Some("chat".into()),
+            ..Default::default()
+        },
+    )?;
+    db.0.execute(
+        "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,run_id,created_at)
+         VALUES(?1,'fixture-owner',?2,?3,'{\"legacyRun\":{\"status\":null}}',?4,1)
+         ON CONFLICT(chat_id) DO UPDATE SET origin=excluded.origin",
+        rusqlite::params![chat, crate::config::MAIN_AGENT_ID, crate::config::id(), run],
+    )?;
+    let wakeup = serde_json::from_value(json!({
+        "id": "wake",
+        "messageId": null,
+        "reason": "Waiting",
+        "seconds": 3600,
+        "createdAt": now(),
+        "wakeAt": now() + 3_600_000,
+    }))?;
+    db.save_wakeup(chat, Some(&wakeup))?;
+    assert_eq!(db.wakeup(false, run)?.unwrap().id, "wake");
+    Ok(())
+}
+
 #[tokio::test]
-async fn failed_finalization_removes_typed_mission_wakeup() {
-    let (_root, service, _chat, run, _workspace) = fixture().await;
+async fn stopping_a_running_migrated_mission_waits_for_worker_settlement() {
+    let (_root, service, chat, run, _workspace) = fixture().await;
     service
         .store
         .transaction(move |db| {
-            let wakeup = serde_json::from_value(json!({
-                "id": "wake",
-                "messageId": null,
-                "reason": "Waiting",
-                "seconds": 3600,
-                "createdAt": now(),
-                "wakeAt": now() + 3_600_000,
+            db.change_run(
+                &run,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Running),
+                    ..Default::default()
+                },
+            )?;
+            seed_migrated_recovery_wait(db, &chat, &run)?;
+
+            let executing = std::collections::HashSet::from([run.clone()]);
+            crate::worker::control::stop_chat_in(db, &chat, &executing)?;
+            assert!(db.wakeup(true, &chat)?.is_none());
+            let active = db.run_state(&run)?.unwrap();
+            assert_eq!(active.status, RunStatus::Running);
+            assert!(active.cancel_requested_at.is_some());
+            assert!(db.unsettled_migrated_occurrence(&chat, &run)?);
+
+            let settled_at = now();
+            db.change_run(
+                &run,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Cancelled),
+                    finished_at: Some(Some(settled_at)),
+                    ..Default::default()
+                },
+            )?;
+            let settled: (String, i64) = db.0.query_row(
+                "SELECT json_extract(origin,'$.legacyRun.status'),
+                    json_extract(origin,'$.legacyRun.finishedAt')
+             FROM hook_rule_conversations WHERE chat_id=?",
+                [&chat],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(settled, ("cancelled".into(), settled_at));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn stopping_a_migrated_wait_during_vm_recovery_preserves_the_stop_intent() {
+    let (_root, service, chat, run, _workspace) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            db.change_run(
+                &run,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Succeeded),
+                    finished_at: Some(Some(now())),
+                    recovery_pending: Some(true),
+                    ..Default::default()
+                },
+            )?;
+            seed_migrated_recovery_wait(db, &chat, &run)?;
+            let saved = RunCheckpoint::from_value(json!({
+                "prepared": { "backend": "firecracker", "isolated": true },
+                "runnerId": "old-attempt",
+                "completed": true,
+                "settled": { "status": "succeeded", "finishedAt": now() },
             }))?;
+            saved.store_in(db, &run)?;
+
+            crate::worker::control::stop_chat_in(db, &chat, &std::collections::HashSet::new())?;
+            assert!(db.wakeup(true, &chat)?.is_none());
+            assert!(db.run_state(&run)?.unwrap().cancel_requested_at.is_some());
+            assert!(db.unsettled_migrated_occurrence(&chat, &run)?);
+
+            assert!(!finish_recovery(db, &run, Some(&saved))?);
+            let state = db.run_state(&run)?.unwrap();
+            assert_eq!(state.status, RunStatus::Cancelled);
+            let status: String = db.0.query_row(
+                "SELECT json_extract(origin,'$.legacyRun.status')
+             FROM hook_rule_conversations WHERE chat_id=?",
+                [&chat],
+                |row| row.get(0),
+            )?;
+            assert_eq!(status, "cancelled");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn failed_finalization_clears_a_migrated_conversation_wakeup() {
+    let (_root, service, chat, run, _workspace) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
             db.change_run(
                 &run,
                 crate::runs::RunChanges {
                     status: Some(RunStatus::Queued),
-                    trigger: Some("manual".into()),
-                    wakeup: Some(Some(wakeup)),
                     ..Default::default()
                 },
             )?;
+            seed_migrated_recovery_wait(db, &chat, &run)?;
             let saved = RunCheckpoint::from_value(json!({
                 "prepared": { "backend": "native", "isolated": true },
                 "completed": true,
@@ -3149,7 +3258,7 @@ async fn a_new_turn_cannot_reuse_the_previous_attempts_healthy_exit() {
 }
 
 #[tokio::test]
-async fn waiting_mission_restart_releases_attempt_before_deadline_even_when_cancelled() {
+async fn conversation_wait_releases_attempt_on_restart_even_when_cancelled() {
     for (cancel, remote, queued) in [
         (false, false, false),
         (true, false, false),
@@ -3190,41 +3299,61 @@ async fn waiting_mission_restart_releases_attempt_before_deadline_even_when_canc
         } else {
             crate::nodes::LOCAL_NODE_ID
         };
-        original
-            .store
-            .transaction(move |db| db.remove_conversation(&chat_id))
-            .await
-            .unwrap();
         drop(original);
         let service = Service::new(config).await.unwrap();
         let wakeup = json!({
-            "id": "wake", "messageId": null, "reason": "Waiting", "seconds": 3600,
-            "createdAt": now(), "wakeAt": now() + 3_600_000,
+            "id": "wake",
+            "messageId": null,
+            "reason": "Waiting",
+            "seconds": 3600,
+            "createdAt": now(),
+            "wakeAt": now() + 3_600_000,
         });
         service
             .store
             .change_run(
                 &run_id,
                 crate::runs::RunChanges {
+                    task_id: Some(chat_id.clone()),
                     status: Some(if queued {
                         RunStatus::Queued
                     } else {
-                        RunStatus::Waiting
+                        RunStatus::Succeeded
                     }),
+                    finished_at: Some((!queued).then(now)),
                     recovery_pending: Some(queued),
-                    trigger: Some(("manual").to_owned()),
+                    trigger: Some("chat".to_owned()),
                     session_id: Some(Some("saved".into())),
-                    wakeup: Some(Some(serde_json::from_value(wakeup.clone()).unwrap())),
                     boundary: Some(json!({"isolated": true})),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+        let mut chat = service
+            .store
+            .conversation_boundary(&chat_id)
+            .await
+            .unwrap()
+            .unwrap();
+        chat["wakeup"] = wakeup.clone();
+        service
+            .store
+            .save_conversation_boundary(chat)
+            .await
+            .unwrap();
         let checkpoint = RunCheckpoint::from_value(json!({
-            "completed": true, "terminalCode": 0, "launched": true, "runnerId": "old-attempt",
+            "completed": true,
+            "terminalCode": 0,
+            "launched": true,
+            "runnerId": "old-attempt",
             "nodeId": node,
             "prepared": { "isolated": true, "backend": "native" },
+            "heldEnvironment": {
+                "attempt": "old-attempt",
+                "generation": "retained-generation",
+                "expiresAt": now() + 60_000,
+            },
         }))
         .unwrap();
         checkpoint.store(&service.store, &run_id).await.unwrap();
@@ -3262,6 +3391,7 @@ async fn waiting_mission_restart_releases_attempt_before_deadline_even_when_canc
             service.worker.cancel(&service, &run_id).await.unwrap();
         }
         service.worker.tick(&service).await.unwrap();
+        recover_completed_environments(&service).await.unwrap();
 
         assert_eq!(requests.load(Ordering::Relaxed), 1);
         let attempt = service
@@ -3275,13 +3405,15 @@ async fn waiting_mission_restart_releases_attempt_before_deadline_even_when_canc
         assert_eq!(current["recoveryPending"], false);
         assert_eq!(
             current["status"],
-            if cancel { "cancelled" } else { "waiting" }
+            if cancel { "cancelled" } else { "succeeded" },
+            "cancel={cancel}, remote={remote}, queued={queued}"
         );
+        let chat = service.chat_detail(&chat_id).await.unwrap();
         if cancel {
-            assert!(current["wakeup"].is_null());
+            assert!(chat["wakeup"].is_null());
         } else {
-            assert_eq!(current["wakeup"], wakeup);
-            assert!(current["missionTurnId"].is_null());
+            assert_eq!(chat["wakeup"]["id"], wakeup["id"]);
+            assert_eq!(chat["wakeup"]["wakeAt"], wakeup["wakeAt"]);
         }
         assert!(service.worker.active.lock().await.is_empty());
         server.abort();
@@ -3289,46 +3421,44 @@ async fn waiting_mission_restart_releases_attempt_before_deadline_even_when_canc
 }
 
 #[tokio::test]
-async fn completed_mission_recovery_keeps_resume_and_cancellation_wins_atomically() {
+async fn completed_conversation_recovery_preserves_outcome_and_respects_cancellation() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
             let record = json!({
-                "id": "mission", "taskId": "task", "status": "queued", "createdAt": 0,
+                "id": "run", "taskId": "chat", "trigger": "chat", "status": "queued", "createdAt": 0,
                 "recoveryPending": true, "sessionId": "saved", "resumeAvailable": false,
-                "wakeup": { "id": "wake" },
                 "outcome": { "status": "completed" },
             });
             db.add_run_fixture(&record, None)?;
             let checkpoint = RunCheckpoint::from_value(json!({ "completed": true }))?;
-            assert!(!finish_recovery(db, "mission", Some(&checkpoint))?);
-            let waiting = db.run("mission")?.unwrap();
-            assert_eq!(waiting["status"], "waiting");
-            assert_eq!(waiting["resumeAvailable"], true);
-            assert!(waiting["finishedAt"].is_null());
-            assert!(waiting["outcome"].is_null());
+            assert!(!finish_recovery(db, "run", Some(&checkpoint))?);
+            let finished = db.run("run")?.unwrap();
+            assert_eq!(finished["status"], "succeeded");
+            assert_eq!(finished["resumeAvailable"], false);
+            assert!(finished["finishedAt"].is_number());
+            assert_eq!(finished["outcome"]["status"], "completed");
             for settled in [false, true] {
                 // A stale recovery snapshot preceded this cancellation. Completion
                 // must read it in the same transaction that writes the next state.
                 db.change_run(
-                    "mission",
+                    "run",
                     crate::runs::RunChanges {
                         status: Some(cairn_contracts::RunStatus::Queued),
                         recovery_pending: Some(true),
                         cancel_requested_at: Some(Some(now())),
-                        wakeup: Some(None),
                         ..Default::default()
                     },
                 )?;
                 let mut checkpoint = checkpoint.clone();
                 if settled {
                     checkpoint.settled = Some(Some(Settled::from_state(
-                        &db.run_state("mission")?.unwrap(),
+                        &db.run_state("run")?.unwrap(),
                     )));
                 }
-                assert!(!finish_recovery(db, "mission", Some(&checkpoint))?);
-                let cancelled = db.run("mission")?.unwrap();
+                assert!(!finish_recovery(db, "run", Some(&checkpoint))?);
+                let cancelled = db.run("run")?.unwrap();
                 assert_eq!(cancelled["status"], "cancelled");
                 assert!(cancelled["wakeup"].is_null());
                 assert_eq!(cancelled["recoveryPending"], false);

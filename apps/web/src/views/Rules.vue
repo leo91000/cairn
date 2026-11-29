@@ -19,13 +19,13 @@ import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import RuleDetail from '../components/RuleDetail.vue'
+import ScheduleAgent from '../components/ScheduleAgent.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import { blockTitles, describeTrigger, relativeTime } from '../hook-rules'
 import { Plus, Search, Zap } from '../icons'
 
-// Rules as missions are shown: cards on the left, one rule beside them on wide screens or
-// in a sheet on phones. Every member sees every rule and its state.
+// Rules open beside the list on wide screens and in a sheet on phones.
 const route = useRoute()
 const router = useRouter()
 const rules = ref<HookRuleSummary[]>([])
@@ -33,6 +33,7 @@ const catalog = ref<HookRuleCatalog | null>(null)
 const shownRule = ref<HookRule | null>(null)
 const loading = ref(true)
 const error = ref('')
+const legacyLinkError = ref('')
 const catalogError = ref('')
 const catalogLoading = ref(false)
 const query = ref('')
@@ -68,8 +69,19 @@ function clearScope() {
   void router.replace({ query })
 }
 
+function schedule(open: boolean, ruleId?: string) {
+  const { schedule: _schedule, ...query } = route.query
+  void router.replace({ query: { ...query, ...(open ? { schedule: '1' } : {}), ...(ruleId ? { rule: ruleId } : {}) } })
+}
+
+async function scheduled(rule: HookRule) {
+  schedule(false, rule.id)
+  await changed(rule)
+}
+
 const chosenId = computed(() => typeof route.query.rule === 'string' ? route.query.rule : null)
-const shownId = computed(() => chosenId.value ?? (wide.value ? visible.value[0]?.id : undefined))
+const legacyMission = computed(() => typeof route.query.mission === 'string' ? route.query.mission : null)
+const shownId = computed(() => chosenId.value ?? (wide.value && !legacyMission.value ? visible.value[0]?.id : undefined))
 const summary = computed(() => {
   const active = scoped.value.filter(rule => !rule.blocks.length).length
   return `${active} active · ${scoped.value.length - active} stopped`
@@ -119,7 +131,8 @@ async function loadShown() {
 }
 
 function select(rule: HookRuleSummary) {
-  void router.replace({ query: { ...route.query, rule: rule.id } })
+  const { mission: _legacy, ...query } = route.query
+  void router.replace({ query: { ...query, rule: rule.id } })
 }
 
 function closeSheet() {
@@ -146,6 +159,7 @@ async function changed(rule: HookRule | null) {
           blocks: rule.blocks,
           allowed: rule.allowed,
           updatedAt: rule.updatedAt,
+          nextRun: rule.nextRun,
         }
       : entry)
   }
@@ -166,6 +180,24 @@ watch(listScope, () => {
 watch([shownId, listScope], () => {
   shownRule.value = null
   void loadShown()
+}, { immediate: true })
+
+watch([legacyMission, listScope, () => state.authenticated], async ([mission, scope, authenticated]) => {
+  legacyLinkError.value = ''
+  if (!authenticated || !mission || chosenId.value)
+    return
+  const current = () => !disposed && state.authenticated && legacyMission.value === mission && listScope.value === scope && !chosenId.value
+  try {
+    const rule = await api<HookRule>(`/hook-rules/migrated/${encodeURIComponent(mission)}`)
+    if (current()) {
+      const { mission: _legacy, ...query } = route.query
+      void router.replace({ query: { ...query, rule: rule.id } })
+    }
+  }
+  catch (e) {
+    if (current())
+      legacyLinkError.value = (e as Error).message
+  }
 }, { immediate: true })
 
 async function loadCatalog() {
@@ -215,8 +247,15 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <UiAlert v-if="error">
-    {{ error }}
+  <ScheduleAgent
+    v-if="route.query.schedule === '1' && catalog?.agents.length"
+    :catalog="catalog"
+    :preferred-agent="typeof route.query.agent === 'string' ? route.query.agent : undefined"
+    @close="schedule(false)"
+    @created="scheduled"
+  />
+  <UiAlert v-if="legacyLinkError || error">
+    {{ legacyLinkError || error }}
   </UiAlert>
   <div class="rules flex min-h-0 flex-1">
     <section class="flex min-h-0 w-111 shrink-0 flex-col pr-6 tablet:w-full tablet:pr-0" aria-label="Rule list">
@@ -229,6 +268,9 @@ onBeforeUnmount(() => {
             {{ loading ? 'When this happens, do that' : summary }}
           </p>
         </div>
+        <UiButton v-if="!route.query.instance" :disabled="!catalog?.agents.length" @click="schedule(true)">
+          Schedule an agent
+        </UiButton>
         <button
           class="grid size-11 shrink-0 place-items-center rounded-full bg-ink text-canvas hover:opacity-90"
           aria-label="New rule"
@@ -299,6 +341,9 @@ onBeforeUnmount(() => {
                 <span :class="rule.blocks.length ? 'font-semibold text-coral' : ''">{{ rule.blocks.length ? blockTitles[rule.blocks[0].kind] : 'Active' }}</span>
                 <span>· v{{ rule.version }} · {{ creatorName(rule.creatorAccountId) }} · {{ relativeTime(rule.updatedAt) }}</span>
               </p>
+              <p v-if="rule.nextRun != null" class="m-0! mt-1! text-xs text-muted">
+                Next run <time :datetime="new Date(rule.nextRun).toISOString()">{{ new Date(rule.nextRun).toLocaleString() }}</time>
+              </p>
             </div>
           </article>
         </li>
@@ -321,7 +366,7 @@ onBeforeUnmount(() => {
         :creator-name="creatorName(shownRule.creatorAccountId)"
         @changed="changed"
       />
-      <Empty v-else-if="!loading" title="Your rules, in one place" description="Create a rule to answer events from your plugins." />
+      <Empty v-else-if="!loading && !legacyMission" title="Your rules, in one place" description="Create a rule to answer events from your plugins." />
     </section>
   </div>
   <Modal

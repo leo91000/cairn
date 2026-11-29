@@ -378,9 +378,9 @@ fn current(file: &File, project: u32) -> Result<Quota> {
     }
 }
 
-/// In an ext4 pool every data block can be attributed to a project quota.
-/// Read a disjoint set of projects and reconcile it with the aggregate
-/// observation before using it to credit any active backing.
+/// Collect ext4 project usage without subtracting mutable active backing
+/// from an independent inventory of retained work. Charge the physical
+/// bytes used by filesystem bookkeeping to the shared pool.
 pub(super) fn exclusive_usage(
     state: &Path,
     active: impl Iterator<Item = (String, String)>,
@@ -447,7 +447,13 @@ pub(super) fn exclusive_usage(
         };
         requested = next;
     }
-    if matched.is_empty() || !owners.is_empty() || attributed != sampled_pool_bytes {
+    let Some(unattributed) = sampled_pool_bytes
+        .checked_sub(attributed)
+        .filter(|bytes| *bytes <= super::disk::METADATA_RESERVE)
+    else {
+        return Ok(None);
+    };
+    if matched.is_empty() || !owners.is_empty() {
         return Ok(None);
     }
     let physical = super::workspace::filesystem(&path)?;
@@ -457,7 +463,7 @@ pub(super) fn exclusive_usage(
         .saturating_mul(physical.f_frsize)
         .saturating_sub(super::disk::METADATA_RESERVE);
     Ok(Some(ExclusivePoolUsage {
-        unowned_pool_bytes: unowned,
+        unowned_pool_bytes: unowned.saturating_add(unattributed),
         usable_pool_bytes: usable,
         matched_attempts: matched,
         outside_pool_bytes: 0,

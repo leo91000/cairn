@@ -434,20 +434,11 @@ impl Model {
     /// its uncertainty alone must not justify expiring an environment.
     pub(super) fn pressure_floor(self) -> Self {
         match self {
-            Self::Exclusive(preparations) | Self::Reflink { preparations, .. } => {
+            Self::Exclusive(preparations)
+            | Self::Reflink { preparations, .. }
+            | Self::Partitioned { preparations, .. } => {
                 Self::VerifiedPressure(preparations.without_pending())
             }
-            Self::Partitioned {
-                preparations,
-                unowned,
-                outside,
-                usable,
-            } => Self::Partitioned {
-                preparations: preparations.without_pending(),
-                unowned,
-                outside,
-                usable,
-            },
             model => model,
         }
     }

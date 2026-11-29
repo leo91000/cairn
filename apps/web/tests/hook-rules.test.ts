@@ -27,6 +27,7 @@ import {
   ruleSchemaAllowsNull,
   ruleSchemaUsesJson,
 } from '../src/rule-schema'
+import { scheduledTimestamp } from '../src/schedule-time'
 
 it('clears optional text values without dropping meaningful literal data', () => {
   expect(optionalRuleText({ type: 'template', text: '' })).toBeNull()
@@ -267,4 +268,8 @@ it('preserves null equality operands when scalar fields or operators change', ()
       expect(typedComparisonRight({ type: 'literal', value: null }, expects, false)).toEqual({ type: 'literal', value: null })
     }
   }
+})
+
+it('accepts a one-time Clock date at the end of year 9999', () => {
+  expect(scheduledTimestamp('9999-12-31T09:00', 'UTC')).toBe(Date.parse('9999-12-31T09:00Z'))
 })
