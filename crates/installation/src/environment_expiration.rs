@@ -130,11 +130,29 @@ fn disk_release_key(node: &str) -> String {
     format!("{DISK_RELEASES}:{node}")
 }
 
+fn disk_deletion_prefix(run: &str, node: &str) -> String {
+    format!("{DISK_DELETIONS}:{node}:{run}:")
+}
+
 fn disk_deletion_key(run: &str, node: &str, retirement: Option<&str>) -> String {
     format!(
-        "{DISK_DELETIONS}:{node}:{run}:{}",
+        "{}{}",
+        disk_deletion_prefix(run, node),
         retirement.unwrap_or("purge")
     )
+}
+
+fn save_disk_deletion(db: &Db<'_>, key: &str, node: &str, before: Option<&Value>) -> Result<()> {
+    db.put(
+        DISK_DELETIONS,
+        &json!({
+            "id": key,
+            "nodeId": node,
+            "before": before,
+            "wholeRetirement": true,
+        }),
+    )?;
+    Ok(())
 }
 
 /// Preserve the last observation known to predate the physical request.
@@ -153,11 +171,7 @@ pub(crate) fn begin_disk_deletion(
         return Ok(());
     }
     let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
-    db.put(
-        DISK_DELETIONS,
-        &json!({ "id": id, "nodeId": node, "before": before }),
-    )?;
-    Ok(())
+    save_disk_deletion(db, &id, node, before.as_ref())
 }
 
 /// A later sample could already include a partial unlink. The unchanged
@@ -230,6 +244,14 @@ pub(crate) fn finish_purge_release(
     stamp: Option<&PoolStamp>,
 ) -> Result<()> {
     finish_disk_deletion(db, run, node, None, stamp)?;
+    // A confirmed whole-disk purge supersedes routine retirements for this disk.
+    // Their records may be forgotten before any cleanup worker can replay them.
+    let prefix = disk_deletion_prefix(run, node);
+    let upper = format!("{prefix}\u{10ffff}");
+    db.0.execute(
+        "DELETE FROM records WHERE kind=?1 AND id>=?2 AND id<?3",
+        [DISK_DELETIONS, &prefix, &upper],
+    )?;
     forget_purge_release(db, run, node)
 }
 
@@ -593,6 +615,38 @@ impl Retirement {
         ids.dedup();
         ids
     }
+}
+
+/// The old manager could persist a partial batch as the baseline for the next
+/// request, or stop between batches with no fence at all. Repair those states
+/// before the worker or incoming heartbeats can use them for admission.
+pub(crate) fn restore_interrupted_deletion_fences(db: &mut Db<'_>) -> Result<()> {
+    for data in db.json_rows(
+        "SELECT data FROM records WHERE kind=?1
+         AND json_extract(data, '$.local')=1 AND json_extract(data, '$.fenced')=1",
+        [RETIREMENTS],
+    )? {
+        let retirement: Retirement = serde_json::from_value(data)?;
+        for node in &retirement.nodes {
+            if retirement.attempts_on_node(node).len() <= crate::storage::retirement::MAX_ATTEMPTS
+                || !db.node_boundary(node)?.as_ref().is_some_and(|record| {
+                    record["revoked"] != true && crate::native::policy::node_native(record)
+                })
+            {
+                continue;
+            }
+            let key = disk_deletion_key(&retirement.run_id, node, Some(&retirement.id));
+            if db
+                .get(DISK_DELETIONS, &key)?
+                .is_some_and(|existing| existing["wholeRetirement"] == true)
+            {
+                continue;
+            }
+            crate::nodes::disk_capacity::invalidate_retirement_baseline(db, node)?;
+            save_disk_deletion(db, &key, node, None)?;
+        }
+    }
+    Ok(())
 }
 
 /// Why the next environment of `run` cannot start yet, if it cannot.
@@ -1559,6 +1613,71 @@ fn save_progress(
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn permanent_purge_settles_only_the_acknowledged_runs_deletions_on_that_node() {
+        use crate::node_fixture::DbNodeFixture;
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let node = id();
+                let other_node = id();
+                for target in [&node, &other_node] {
+                    db.put_node_fixture(
+                        &json!({ "id": target, "capabilities": { "backend": "native" } }),
+                    )?;
+                    begin_disk_deletion(db, "old-run", target, Some("interrupted"))?;
+                }
+                begin_disk_deletion(db, "other-run", &node, Some("interrupted"))?;
+                begin_disk_deletion(db, "old-run", &node, None)?;
+                assert!(begin_purge_release(db, "old-run", &node)?);
+                let stamp = |boot_ms| {
+                    serde_json::from_value::<PoolStamp>(json!({
+                        "bootId": "fixture", "bootMs": boot_ms,
+                    }))
+                };
+                let acknowledged = stamp(3)?;
+                finish_purge_release(db, "old-run", &node, Some(&acknowledged))?;
+
+                for retirement in [None, Some("interrupted")] {
+                    assert!(
+                        db.get(
+                            DISK_DELETIONS,
+                            &disk_deletion_key("old-run", &node, retirement)
+                        )?
+                        .is_none()
+                    );
+                }
+                assert!(
+                    db.get(
+                        DISK_DELETIONS,
+                        &disk_deletion_key("other-run", &node, Some("interrupted"))
+                    )?
+                    .is_some()
+                );
+                assert!(
+                    db.get(
+                        DISK_DELETIONS,
+                        &disk_deletion_key("old-run", &other_node, Some("interrupted"))
+                    )?
+                    .is_some()
+                );
+                db.remove(
+                    DISK_DELETIONS,
+                    &disk_deletion_key("other-run", &node, Some("interrupted")),
+                )?;
+                let at = now();
+                observe_pressure_release(db, &node, Some(&acknowledged), at)?;
+                assert!(!usable_capacity_sample(db, &node, Some(&acknowledged), at)?);
+                let fresh = stamp(4)?;
+                observe_pressure_release(db, &node, Some(&fresh), at)?;
+                assert!(usable_capacity_sample(db, &node, Some(&fresh), at)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn ordinary_capacity_waits_for_deletion_ack_and_a_newer_sample() {

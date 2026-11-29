@@ -1179,7 +1179,11 @@ async fn cleanup_legacy_directories(state: &Path, run: &str) -> Result<()> {
     let directory = base.join(run);
     let metadata = match tokio::fs::symlink_metadata(&directory).await {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A retry may have found an unlink that has yet to reach disk.
+            tokio::fs::File::open(base).await?.sync_all().await?;
+            return Ok(());
+        }
         Err(error) => return Err(error.into()),
     };
     if !metadata.is_dir() || metadata.file_type().is_symlink() {

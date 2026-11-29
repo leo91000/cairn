@@ -3485,7 +3485,11 @@ async fn native_retirement_recovers_an_orphaned_legacy_block_attachment() {
     );
     drop(owner);
 
-    for _ in 0..2 {
+    // A different receipt also exercises an interrupted unlink whose parent
+    // survives. The retry must synchronize it even though the run is gone.
+    let interrupted_after_unlink = crate::config::id();
+    for retirement in [&retirement, &retirement, &interrupted_after_unlink] {
+        let body = json!({ "retirementId": retirement });
         let response = route(controller.clone(), request(&path, &body))
             .await
             .unwrap();
@@ -3494,7 +3498,7 @@ async fn native_retirement_recovers_an_orphaned_legacy_block_attachment() {
             .unwrap();
         let receipt: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(receipt["deleted"], true);
-        assert_eq!(receipt["retirementId"], retirement);
+        assert_eq!(receipt["retirementId"], retirement.as_str());
         assert!(receipt["poolStamp"].is_object());
         assert!(!jail.parent().unwrap().exists());
     }
