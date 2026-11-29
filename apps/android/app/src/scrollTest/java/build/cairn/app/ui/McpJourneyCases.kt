@@ -1261,6 +1261,62 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun thePrivateSwitchOfAPastedServerStaysWhileItIsCheckedAgain() {
+        val url = "https://intranet.example.com/mcp"
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                // The name looks public; only the probe finds a private address.
+                probes[url] =
+                    ProbeMcpOutput(
+                        auth = "none",
+                        error = "",
+                        name = "Intranet",
+                        privateNetwork = true,
+                        reachable = true,
+                        toolCount = 2,
+                    )
+            },
+        ) { fixture, _ ->
+            try {
+                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+                compose.onNodeWithText("Ajouter").performClick()
+                waitForTag("mcp-paste")
+                compose
+                    .onNodeWithTag("mcp-paste")
+                    .performTextInput("""{"mcpServers":{"intranet":{"url":"$url"}}}""")
+                val toggle = "Autoriser le réseau privé pour Intranet"
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodesWithContentDescription(toggle)
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+
+                // Allowing it checks the server again; the switch stays during that check.
+                fixture.heldProbes[url] = release
+                compose.onNodeWithContentDescription(toggle).performScrollTo().performClick()
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    fixture.bodies("POST /mcps/probe").size == 2
+                }
+                compose.onNodeWithText("Vérification…").assertExists()
+                compose.onNodeWithContentDescription(toggle).assertExists().assertIsOn()
+            } finally {
+                release.countDown()
+            }
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter le MCP") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+        }
+    }
+
+    @Test
     fun editingTheCommandKeepsTypedAndAddedVariables() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")

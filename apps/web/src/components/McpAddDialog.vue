@@ -76,6 +76,7 @@ const drafts = ref<McpDraft[]>([])
 const chosen = ref<string[]>([])
 const detected = ref<Record<string, ProbeMcpOutput | 'probing'>>({})
 const configProbes: Record<string, number> = {}
+const knownConfigPrivate = ref<Record<string, boolean>>({})
 // Private network access each pasted server was explicitly granted, by key.
 const privateAllowed = ref<Record<string, boolean>>({})
 
@@ -161,6 +162,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
   chosen.value = drafts.value.filter(server => !existing(server) && !unsupported(server)).map(server => server.key)
   detected.value = {}
   privateAllowed.value = {}
+  knownConfigPrivate.value = {}
   for (const server of drafts.value.filter(item => item.transport === 'http'))
     detectConfig(server)
 })
@@ -176,8 +178,11 @@ function detectConfig(server: McpDraft) {
   configProbes[server.key] = sequence
   void inspect(server.url, !!privateAllowed.value[server.key])
     .then((result) => {
-      if (configProbes[server.key] === sequence)
-        detected.value[server.key] = result
+      if (configProbes[server.key] !== sequence)
+        return
+      detected.value[server.key] = result
+      // Kept while the server is probed again, so its private-network switch stays in place.
+      knownConfigPrivate.value[server.key] = result.privateNetwork
     })
     .catch(() => {
       if (configProbes[server.key] === sequence)
@@ -197,8 +202,7 @@ function needsToken(server: McpDraft) {
 }
 
 function needsPrivate(server: McpDraft) {
-  const detection = detected.value[server.key]
-  return server.transport === 'http' && (looksPrivate(server.url) || (typeof detection === 'object' && detection.privateNetwork))
+  return server.transport === 'http' && (looksPrivate(server.url) || !!knownConfigPrivate.value[server.key])
 }
 
 function allowPrivateFor(server: McpDraft, allowed: boolean) {

@@ -109,7 +109,7 @@ commands: command configuration is an owner-level execution capability.
 ## Agent access
 
 The main agent receives all enabled connections. Other agents can inherit all
-connections or select individual ones under **Agents → Access & execution**.
+connections or select individual ones on the agent's page, under **MCP & tools**.
 Restricted agents receive only the connections their owner grants.
 
 The connection's **Tools** section chooses the connection-wide tool allowlist,

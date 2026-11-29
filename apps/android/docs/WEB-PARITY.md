@@ -92,7 +92,8 @@ already added (as the list shows them), carrying headers other than `Authorizati
 charge », not probed), asks for missing secrets and a name for each server, and never grants private network access silently: servers
 are probed without it, even when they carry a token (probes never send credentials), and those on
 a private address or reported private need their own
-« Autoriser le réseau privé » switch before adding. Adding waits until every selected server's
+« Autoriser le réseau privé » switch before adding; a server's last answer keeps that switch in
+place while it is probed again. Adding waits until every selected server's
 probe has answered (only a server's latest probe counts), and a server whose probe asks for a
 token needs one before it is added, then is saved with it. One button adds and
 signs in, adds and tests (then opens the page), or adds every chosen server. A retry never

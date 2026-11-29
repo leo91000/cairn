@@ -144,6 +144,8 @@ internal fun McpAddSheet(
     var detected by remember { mutableStateOf(emptyMap<String, ProbeMcpOutput?>()) }
     // Private network access each pasted server was explicitly granted, by key: never implied.
     var privateAllowed by remember { mutableStateOf(emptyMap<String, Boolean>()) }
+    // The last answer about private access of each pasted server, kept while it is probed again.
+    var knownConfigPrivate by remember { mutableStateOf(emptyMap<String, Boolean>()) }
     var generation by remember { mutableIntStateOf(0) }
     // The latest probe of each pasted server: only it may set the server's detection.
     val probeSequences = remember { mutableMapOf<String, Int>() }
@@ -204,7 +206,10 @@ internal fun McpAddSheet(
             try {
                 val result =
                     vm.api.probeMcp(ProbeMcpInput(url = server.url, allowPrivateNetwork = allowed))
-                if (latest()) detected = detected + (server.key to result)
+                if (latest()) {
+                    detected = detected + (server.key to result)
+                    knownConfigPrivate = knownConfigPrivate + (server.key to result.privateNetwork)
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (latest()) detected = detected - server.key
@@ -214,7 +219,9 @@ internal fun McpAddSheet(
 
     fun needsPrivate(server: McpDraft) =
         server.transport == "http" &&
-            (looksPrivate(server.url) || detected[server.key]?.privateNetwork == true)
+            (looksPrivate(server.url) ||
+                // While a server is probed again, its last answer keeps the switch in place.
+                (detected[server.key]?.privateNetwork ?: knownConfigPrivate[server.key]) == true)
 
     val configured = (parsed as? McpPaste.Config)?.drafts
     LaunchedEffect(configured) {
@@ -224,6 +231,7 @@ internal fun McpAddSheet(
         chosen = list.filter { existing(it) == null && !it.unsupported() }.map { it.key }.toSet()
         detected = emptyMap()
         privateAllowed = emptyMap()
+        knownConfigPrivate = emptyMap()
         list.forEach { detectConfig(it, allowed = false) }
     }
 

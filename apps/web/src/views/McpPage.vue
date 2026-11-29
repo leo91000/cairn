@@ -432,7 +432,8 @@ function open(target?: Section) {
 }
 
 onBeforeRouteLeave((to) => {
-  if (leaving.value || !dirty.value || busy.value)
+  // Deleting sets `leaving`; any other navigation with unsaved edits asks, even during an action.
+  if (leaving.value || !dirty.value)
     return true
   pendingLeave.value = to.fullPath
   return false
@@ -558,6 +559,8 @@ const accountState = computed(() => {
               v-if="connection.auth === 'oauth'"
               class="menu-item"
               role="menuitem"
+              :disabled="!!busy || dirty"
+              :title="dirty ? 'Save your changes first' : undefined"
               @click="select(() => act('connect'))"
             >
               <Icon :name="LogIn" :size="15" />{{ connection.state === 'connected' ? 'Reconnect account' : 'Sign in' }}
@@ -661,7 +664,7 @@ const accountState = computed(() => {
               Cancel sign-in
             </UiButton>
             <UiButton
-              v-else-if="fix"
+              v-else-if="fix && fix !== 'sign-in'"
               size="small"
               variant="primary"
               @click="open('sign-in')"
