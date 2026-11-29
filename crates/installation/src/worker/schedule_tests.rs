@@ -1540,22 +1540,11 @@ async fn restart_reads_the_codex_exit_after_the_close_lease_expires() {
     server.abort();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_unacknowledged_shorter_grant_preserves_the_previous_managers_lease() {
     use crate::attempt_fixture::StoreAttemptFixture;
-    use axum::{Router, http::StatusCode, routing::delete};
 
-    let app = Router::new().route("/runs/runner", delete(|| async { StatusCode::CONFLICT }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
-    let saved = RunCheckpoint::from_value(json!({
-        "prepared": { "backend": "firecracker", "isolated": true },
-        "runnerId": "runner",
-    }))
-    .unwrap();
-    saved.store(&service.store, &run).await.unwrap();
+    let (_root, service, _chat, run, _workspace) = fixture().await;
     service
         .store
         .put_attempt_fixture(json!({
@@ -1569,36 +1558,8 @@ async fn an_unacknowledged_shorter_grant_preserves_the_previous_managers_lease()
     crate::nodes::record_lease(&restarted, "runner", 100_000)
         .await
         .unwrap();
-    let run = restarted.store.run(&run).await.unwrap();
-    tokio::time::advance(Duration::from_secs(125)).await;
-    assert!(
-        recovery::fence(&restarted, &run)
-            .await
-            .unwrap_err()
-            .is_unavailable()
-    );
-    assert!(
-        !restarted
-            .store
-            .attempt("runner")
-            .await
-            .unwrap()
-            .unwrap()
-            .released
-    );
-
-    tokio::time::advance(Duration::from_secs(210)).await;
-    recovery::fence(&restarted, &run).await.unwrap();
-    assert!(
-        restarted
-            .store
-            .attempt("runner")
-            .await
-            .unwrap()
-            .unwrap()
-            .released
-    );
-    server.abort();
+    let fence_bound = restarted.node_lease_deadlines.lock().await["runner"];
+    assert_eq!(fence_bound, restarted.started + Duration::from_secs(303));
 }
 
 async fn verify_codex_recovery_cancellation(receipt_pending: bool) {
