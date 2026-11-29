@@ -133,10 +133,24 @@ test('OpenCode answers common questionnaires, steers a busy session and replaces
   }
 
   const question = (await workspace.api(`/api/chats/${chat.id}`)).questions.find((q: { status: string }) => q.status === 'pending')
-  await workspace.api(`/api/chats/${chat.id}/questions/${question.id}/answer`, 'POST', { id: crypto.randomUUID(), answers: { layout: { selected: ['compact'], comment: 'Compact layout' } } })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).questions.find((q: { id: string }) => q.id === question.id)?.status).toBe('answered')
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 30000 }).toBe('succeeded')
-  expect((await workspace.api(`/api/chats/${chat.id}`)).run.summary).toContain('compact status panel')
+  const answerMessageId = crypto.randomUUID()
+  await workspace.api(`/api/chats/${chat.id}/questions/${question.id}/answer`, 'POST', { id: answerMessageId, answers: { layout: { selected: ['compact'], comment: 'Compact layout' } } })
+  // The answer can reuse the original run while its previous result is still visible.
+  await expect.poll(async () => {
+    const detail = await workspace.api(`/api/chats/${chat.id}`)
+    const response = detail.questions.find((item: { id: string }) => item.id === question.id)
+    return {
+      runStatus: detail.run?.status,
+      summary: detail.run?.summary,
+      questionStatus: response?.status,
+      answerMessageId: response?.messageId,
+    }
+  }, { timeout: 30000 }).toEqual({
+    runStatus: 'succeeded',
+    summary: expect.stringContaining('compact status panel'),
+    questionStatus: 'answered',
+    answerMessageId,
+  })
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'fixture:opencode-hang' })
   await expect.poll(async () => {
     const detail = await workspace.api(`/api/chats/${chat.id}`)
