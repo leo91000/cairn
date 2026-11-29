@@ -9,19 +9,19 @@ const azureUbuntuHost = 'azure.archive.ubuntu.com'
 const mirrorLists = [
   {
     file: '/etc/apt/cairn-browser-archive.mirrors',
-    fallbackHost: 'archive.ubuntu.com',
+    canonicalHost: 'archive.ubuntu.com',
     suites: ['noble', 'noble-updates', 'noble-backports'],
   },
   {
     file: '/etc/apt/cairn-browser-security.mirrors',
-    fallbackHost: 'security.ubuntu.com',
+    canonicalHost: 'security.ubuntu.com',
     suites: ['noble-security'],
   },
 ]
 
-// APT can spend its entire deadline retrying a stalled mirror file by file.
-// Probe the actual InRelease downloads so a responsive alternate is preferred
-// for the whole pocket group. Only APT authenticates indexes and packages.
+// Keep the canonical route when responsive. Probe the actual InRelease
+// downloads so a stalled route can use Azure for the whole pocket group
+// instead of costing APT a timeout per file. Only APT authenticates downloads.
 const selectMirrors = String.raw`
 indexes_reachable() {
   local host=$1 suite response
@@ -34,19 +34,19 @@ indexes_reachable() {
   done
 }
 prefer_responsive_mirror() {
-  local list=$1 alternate=$2
+  local list=$1 canonical=$2
   shift 2
-  if indexes_reachable ${azureUbuntuHost} "$@" || ! indexes_reachable "$alternate" "$@"; then
+  if indexes_reachable "$canonical" "$@" || ! indexes_reachable ${azureUbuntuHost} "$@"; then
     return 0
   fi
-  printf 'https://%s/ubuntu/\tpriority:1\nhttps://%s/ubuntu/\tpriority:2\n' "$alternate" ${azureUbuntuHost} > "$list"
-  printf 'Preferring Ubuntu mirror %s for %s\n' "$alternate" "$*"
+  printf 'https://%s/ubuntu/\tpriority:1\nhttps://%s/ubuntu/\tpriority:2\n' ${azureUbuntuHost} "$canonical" > "$list"
+  printf 'Preferring Ubuntu mirror %s for %s\n' ${azureUbuntuHost} "$*"
 }
 `
 
 const dependencyCommand = [
   selectMirrors,
-  ...mirrorLists.map(({ fallbackHost, suites }, i) => `prefer_responsive_mirror "$${i + 1}" ${fallbackHost} ${suites.join(' ')}`),
+  ...mirrorLists.map(({ canonicalHost, suites }, i) => `prefer_responsive_mirror "$${i + 1}" ${canonicalHost} ${suites.join(' ')}`),
   'apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update -qq',
   'apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=20 install -y --no-install-recommends build-essential curl libclang-dev libssl-dev pkg-config',
 ].join('\n')
@@ -71,7 +71,7 @@ function sourceMirrorList(value) {
   }
 
   const host = source.hostname === azureUbuntuHost ? 'archive.ubuntu.com' : source.hostname
-  return mirrorLists.find(({ fallbackHost }) => host === fallbackHost)
+  return mirrorLists.find(({ canonicalHost }) => host === canonicalHost)
 }
 
 export function browserUbuntuSources(contents) {
@@ -106,8 +106,8 @@ export function prepareBrowserBuildDependencies({
   if (!/^ID=ubuntu$/m.test(os) || !/^VERSION_ID="?24\.04"?$/m.test(os))
     throw new Error('CI_BROWSER_PACKAGES_UNSUPPORTED_HOST')
   const normalized = browserUbuntuSources(read(sourceFile, 'utf8'))
-  for (const { file, fallbackHost } of mirrorLists)
-    write(file, `https://${azureUbuntuHost}/ubuntu/\tpriority:1\nhttps://${fallbackHost}/ubuntu/\tpriority:2\n`)
+  for (const { file, canonicalHost } of mirrorLists)
+    write(file, `https://${canonicalHost}/ubuntu/\tpriority:1\nhttps://${azureUbuntuHost}/ubuntu/\tpriority:2\n`)
   write(sourceFile, normalized)
 
   // The cap covers mirror selection, package acquisition and configuration.

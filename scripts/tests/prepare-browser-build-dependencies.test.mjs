@@ -139,8 +139,8 @@ describe('browser Ubuntu dependency bootstrap', () => {
       ...value.options,
       run: (...args) => {
         expect(value.writes).toEqual([
-          ['/etc/apt/cairn-browser-archive.mirrors', 'https://azure.archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://archive.ubuntu.com/ubuntu/\tpriority:2\n'],
-          ['/etc/apt/cairn-browser-security.mirrors', 'https://azure.archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://security.ubuntu.com/ubuntu/\tpriority:2\n'],
+          ['/etc/apt/cairn-browser-archive.mirrors', 'https://archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://azure.archive.ubuntu.com/ubuntu/\tpriority:2\n'],
+          ['/etc/apt/cairn-browser-security.mirrors', 'https://security.ubuntu.com/ubuntu/\tpriority:1\nhttps://azure.archive.ubuntu.com/ubuntu/\tpriority:2\n'],
           ['/etc/apt/sources.list.d/ubuntu.sources', mirrorSources],
         ])
         return value.options.run(...args)
@@ -167,30 +167,30 @@ describe('browser Ubuntu dependency bootstrap', () => {
     expect(value.calls).toEqual([])
   })
 
-  it('prefers Azure after all four signed index downloads respond', () => {
+  it('keeps the canonical routes when their signed index downloads respond', () => {
     const result = runMirrorSelection()
-    expect(result.activity).toEqual([...indexURLs(azureHost, [...archiveSuites, ...securitySuites]), 'update', 'install'])
-    expect(result.priorities).toEqual([`https://${azureHost}/ubuntu/\tpriority:1`, `https://${azureHost}/ubuntu/\tpriority:1`])
+    expect(result.activity).toEqual([...indexURLs(archiveHost, archiveSuites), ...indexURLs(securityHost, securitySuites), 'update', 'install'])
+    expect(result.priorities).toEqual([`https://${archiveHost}/ubuntu/\tpriority:1`, `https://${securityHost}/ubuntu/\tpriority:1`])
   })
 
-  it('promotes the responsive canonical archive for the whole group after a single index stalls', () => {
-    const result = runMirrorSelection({ unavailable: indexURLs(azureHost, ['noble-backports']) })
+  it('promotes Azure for the canonical archive group after a single index stalls', () => {
+    const result = runMirrorSelection({ unavailable: indexURLs(archiveHost, ['noble-backports']) })
     expect(result.activity).toEqual([
-      ...indexURLs(azureHost, archiveSuites),
       ...indexURLs(archiveHost, archiveSuites),
-      ...indexURLs(azureHost, securitySuites),
+      ...indexURLs(azureHost, archiveSuites),
+      ...indexURLs(securityHost, securitySuites),
       'update',
       'install',
     ])
-    expect(result.priorities).toEqual([`https://${archiveHost}/ubuntu/\tpriority:1`, `https://${azureHost}/ubuntu/\tpriority:1`])
+    expect(result.priorities).toEqual([`https://${azureHost}/ubuntu/\tpriority:1`, `https://${securityHost}/ubuntu/\tpriority:1`])
   })
 
   it('keeps fallback choices available and refuses installation when strict APT update fails', () => {
-    const azure = indexURLs(azureHost, ['noble', 'noble-security'])
     const archive = indexURLs(archiveHost, ['noble'])
-    const result = runMirrorSelection({ unavailable: [...azure, ...archive], updateStatus: 100 })
-    expect(result.activity).toEqual([azure[0], ...archive, azure[1], ...indexURLs(securityHost, securitySuites), 'update'])
-    expect(result.priorities).toEqual([`https://${azureHost}/ubuntu/\tpriority:1`, `https://${securityHost}/ubuntu/\tpriority:1`])
+    const security = indexURLs(securityHost, securitySuites)
+    const result = runMirrorSelection({ unavailable: [...archive, ...security, ...indexURLs(azureHost, ['noble'])], updateStatus: 100 })
+    expect(result.activity).toEqual([...archive, ...indexURLs(azureHost, ['noble']), ...security, ...indexURLs(azureHost, securitySuites), 'update'])
+    expect(result.priorities).toEqual([`https://${archiveHost}/ubuntu/\tpriority:1`, `https://${azureHost}/ubuntu/\tpriority:1`])
   })
 
   it.each([1, 100, 124, 137, null])('does not turn apt or supervisor status %s into success', (status) => {
