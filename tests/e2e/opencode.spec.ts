@@ -1,3 +1,4 @@
+import type { CodingAgentAccounts } from '../../packages/contracts/generated/typescript/CodingAgentAccounts'
 import {
   createAgent,
   expect,
@@ -145,6 +146,13 @@ test('OpenCode answers common questionnaires, steers a busy session and replaces
   }, { timeout: 30000 }).toBe('running')
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Finish with the compact status panel', mode: 'steer' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 30000 }).toBe('succeeded')
+
+  // The worker releases the account's credential lease after publishing the run result.
+  await expect.poll(async () => {
+    const { accounts }: CodingAgentAccounts = await workspace.api('/api/accounts')
+    return accounts.find(item => item.id === account.id)?.activeRunIds
+  }, { timeout: 15000 }).toEqual([])
+
   const replaced = await workspace.api(`/api/accounts/${account.id}/api-key`, 'POST', { modelProvider: 'opencode', apiKey: 'synthetic-browser-replacement-key' })
   expect(replaced.account.id).toBe(account.id)
   expect(JSON.stringify(replaced)).not.toContain('synthetic-browser-replacement-key')
