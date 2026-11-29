@@ -160,15 +160,15 @@ pub(crate) fn begin_disk_deletion(
     Ok(())
 }
 
-fn requires_post_delete_sample(
+fn pending_disk_release(
     db: &Db<'_>,
     node: &str,
     stamp: Option<&PoolStamp>,
     captured_at: i64,
-) -> Result<bool> {
+) -> Result<Option<Value>> {
     Ok(db
         .get(DISK_RELEASES, &disk_release_key(node))?
-        .is_some_and(|receipt| !observed_after_release(&receipt, stamp, captured_at)))
+        .filter(|receipt| !observed_after_release(receipt, stamp, captured_at)))
 }
 
 /// A later sample could already include a partial unlink. The unchanged
@@ -179,7 +179,7 @@ pub(crate) fn usable_capacity_sample(
     stamp: Option<&PoolStamp>,
     captured_at: i64,
 ) -> Result<bool> {
-    if requires_post_delete_sample(db, node, stamp, captured_at)? {
+    if pending_disk_release(db, node, stamp, captured_at)?.is_some() {
         return Ok(false);
     }
     let deletions = db.json_rows(
@@ -203,7 +203,8 @@ pub(crate) fn finish_disk_deletion(
     retirement: Option<&str>,
     stamp: Option<&PoolStamp>,
 ) -> Result<()> {
-    confirm_pressure_release(db, run, node, stamp)?;
+    let fallback_after = scheduled_fallback_deadline(db, node)?;
+    confirm_pressure_release(db, run, node, stamp, fallback_after)?;
     db.remove(DISK_DELETIONS, &disk_deletion_key(run, node, retirement))
 }
 
@@ -218,15 +219,18 @@ pub(crate) fn begin_purge_release(db: &Db<'_>, run: &str, node: &str) -> Result<
     }) {
         return Ok(false);
     }
-    db.put(
-        PURGE_RELEASES,
-        &json!({
-            "id": purge_release_key(run, node),
-            "runId": run,
-            "nodeId": node,
-            "fallbackAfter": now().saturating_add(RETRY_MS),
-        }),
-    )?;
+    let id = purge_release_key(run, node);
+    if db.get(PURGE_RELEASES, &id)?.is_none() {
+        db.put(
+            PURGE_RELEASES,
+            &json!({
+                "id": id,
+                "runId": run,
+                "nodeId": node,
+                "fallbackAfter": now().saturating_add(RETRY_MS),
+            }),
+        )?;
+    }
     Ok(true)
 }
 
@@ -275,39 +279,55 @@ pub(crate) enum ScheduledRetirement {
 }
 
 /// A disk already scheduled for retirement can satisfy this admission.
-/// Backoff allows placement elsewhere while preserving this node's fence.
+/// The oldest unresolved cleanup bounds how long a ready fallback waits.
 pub(crate) fn scheduled_retirement(
     db: &Db<'_>,
     node: &str,
     stamp: &PoolStamp,
     captured_at: i64,
 ) -> Result<ScheduledRetirement> {
-    if requires_post_delete_sample(db, node, Some(stamp), captured_at)? {
-        return Ok(ScheduledRetirement::Pending);
-    }
-    let next_retry: Option<i64> =
+    let receipt = pending_disk_release(db, node, Some(stamp), captured_at)?;
+    let deadline = scheduled_fallback_deadline(db, node)?
+        .into_iter()
+        .chain(receipt.as_ref().map(release_fallback_deadline))
+        .min();
+    Ok(match deadline {
+        None => ScheduledRetirement::Clear,
+        Some(until) if until > now() => ScheduledRetirement::Pending,
+        Some(_) => ScheduledRetirement::Deferred,
+    })
+}
+
+fn release_fallback_deadline(receipt: &Value) -> i64 {
+    receipt["fallbackAfter"].as_i64().unwrap_or_else(|| {
+        receipt["releasedAt"]
+            .as_i64()
+            .unwrap_or(0)
+            .saturating_add(RETRY_MS)
+    })
+}
+
+fn scheduled_fallback_deadline(db: &Db<'_>, node: &str) -> Result<Option<i64>> {
+    let at = now();
+    let oldest_retirement: Option<i64> =
         db.0.prepare_cached(
-            "SELECT MIN(coalesce(json_extract(records.data, '$.retryAfter'), 0))
+            "SELECT MIN(CASE WHEN coalesce(json_extract(records.data, '$.retryAfter'), 0) > ?3
+                         THEN 0 ELSE coalesce(json_extract(records.data, '$.expiredAt'), updated_at) END)
              FROM records, json_each(records.data, '$.nodes') AS n
              WHERE records.kind=?1 AND n.value=?2",
         )?
-        .query_row(rusqlite::params![RETIREMENTS, node], |row| row.get(0))?;
+        .query_row(rusqlite::params![RETIREMENTS, node, at], |row| row.get(0))?;
     let fallback_after: Option<i64> =
         db.0.prepare_cached(
-            "SELECT MAX(json_extract(data, '$.fallbackAfter')) FROM records
+            "SELECT MIN(json_extract(data, '$.fallbackAfter')) FROM records
          WHERE kind=?1 AND json_extract(data, '$.nodeId')=?2",
         )?
         .query_row([PURGE_RELEASES, node], |row| row.get(0))?;
-    let at = now();
-    Ok(match (next_retry, fallback_after) {
-        (None, None) => ScheduledRetirement::Clear,
-        (retry, purge)
-            if retry.is_some_and(|when| when <= at) || purge.is_some_and(|when| when > at) =>
-        {
-            ScheduledRetirement::Pending
-        }
-        _ => ScheduledRetirement::Deferred,
-    })
+    Ok(oldest_retirement
+        .map(|expired| expired.saturating_add(RETRY_MS))
+        .into_iter()
+        .chain(fallback_after)
+        .min())
 }
 
 /// Remember a positive observation once, even if the node later disconnects.
@@ -376,11 +396,12 @@ pub(crate) fn pressure_reclaim_state(
 
 /// Both the retirement worker and explicit purge acknowledge the same node
 /// capacity barrier when the controller confirms a physical deletion.
-pub(crate) fn confirm_pressure_release(
+fn confirm_pressure_release(
     db: &Db<'_>,
     run: &str,
     node: &str,
     stamp: Option<&PoolStamp>,
+    fallback_after: Option<i64>,
 ) -> Result<()> {
     if stamp.is_some()
         || db
@@ -389,19 +410,28 @@ pub(crate) fn confirm_pressure_release(
             .is_some_and(crate::native::policy::node_native)
     {
         let key = disk_release_key(node);
-        let latest = db.get(DISK_RELEASES, &key)?.unwrap_or_default();
-        let previous = serde_json::from_value::<PoolStamp>(latest["releaseStamp"].clone()).ok();
+        let latest = db.get(DISK_RELEASES, &key)?;
+        let previous = latest.as_ref().and_then(|receipt| {
+            serde_json::from_value::<PoolStamp>(receipt["releaseStamp"].clone()).ok()
+        });
         if stamp
             .zip(previous.as_ref())
             .and_then(|(new, previous)| new.after(previous))
             != Some(false)
         {
+            let at = now();
+            let deadline = fallback_after
+                .into_iter()
+                .chain(latest.as_ref().map(release_fallback_deadline))
+                .min()
+                .unwrap_or_else(|| at.saturating_add(RETRY_MS));
             db.put(
                 DISK_RELEASES,
                 &json!({
                     "id": key,
-                    "releasedAt": now(),
+                    "releasedAt": at,
                     "releaseStamp": stamp,
+                    "fallbackAfter": deadline,
                 }),
             )?;
         }
@@ -1604,10 +1634,14 @@ mod tests {
                     assert_eq!(status("node", 10)?, ScheduledRetirement::Pending);
                 }
                 assert_eq!(status("other", 10)?, ScheduledRetirement::Clear);
+                retirement["expiredAt"] = (at - RETRY_MS - 1).into();
+                db.put(RETIREMENTS, &retirement)?;
+                assert_eq!(status("node", 10)?, ScheduledRetirement::Deferred);
+                retirement["expiredAt"] = at.into();
                 retirement["retryAfter"] = (at + RETRY_MS).into();
                 db.put(RETIREMENTS, &retirement)?;
                 assert_eq!(status("node", 10)?, ScheduledRetirement::Deferred);
-                confirm_pressure_release(db, "scheduled-run", "node", Some(&stamp(12)))?;
+                confirm_pressure_release(db, "scheduled-run", "node", Some(&stamp(12)), None)?;
                 db.remove(RETIREMENTS, "scheduled")?;
                 assert_eq!(status("node", 11)?, ScheduledRetirement::Pending);
                 assert_eq!(status("node", 12)?, ScheduledRetirement::Pending);
@@ -1626,7 +1660,7 @@ mod tests {
                 db.put(PURGE_RELEASES, &purge)?;
                 assert_eq!(status("node", 13)?, ScheduledRetirement::Deferred);
                 finish_purge_release(db, "purged-run", "node", Some(&stamp(14)))?;
-                assert_eq!(status("node", 14)?, ScheduledRetirement::Pending);
+                assert_eq!(status("node", 14)?, ScheduledRetirement::Deferred);
                 assert_eq!(status("node", 15)?, ScheduledRetirement::Clear);
                 Ok(())
             })
@@ -1669,7 +1703,7 @@ mod tests {
                         "id": pressure_reclaim_key("node"), "victim": "next",
                     }),
                 )?;
-                confirm_pressure_release(db, "next", "node", None)?;
+                confirm_pressure_release(db, "next", "node", None, None)?;
                 let release = db
                     .get(PRESSURE_RECLAIMS, &pressure_reclaim_key("node"))?
                     .unwrap();

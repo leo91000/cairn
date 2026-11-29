@@ -112,7 +112,9 @@ fresh capacity. While the controller is deleting files, ordinary admission
 and growth can use the fresh pre-delete budget with current commitments and
 tighter observed limits applied. They can count the reclaimed space after
 acknowledgment and a newer sample. A ready fallback can proceed after the
-reclaim wait expires.
+reclaim wait expires, including when an already scheduled deletion stalls.
+The wait keeps its original deadline when a newer report is fenced or a
+physical receipt arrives before its confirming report.
 A permanent revocation clears the placement barrier, with no credit for
 unconfirmed disk erasure.
 [ADR-0083](0083-local-conversation-disks-without-s3.md) defines the expiration

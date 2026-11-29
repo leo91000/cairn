@@ -1,7 +1,7 @@
 //! Expensive diagnostics never own the controller liveness path.
 use super::*;
 use crate::nodes::disk_capacity::StagingCapacity;
-use std::{os::unix::fs::MetadataExt, time::Instant};
+use std::{collections::HashMap, os::unix::fs::MetadataExt, time::Instant};
 
 const SAMPLE_PERIOD: Duration = Duration::from_secs(3);
 const MAX_SAMPLE_AGE: Duration = Duration::from_secs(15);
@@ -12,7 +12,7 @@ fn controller_staging_capacity(
     state: &Path,
     control: &Path,
     pool: &Path,
-) -> Result<StagingCapacity> {
+) -> Result<(StagingCapacity, HashMap<String, u64>)> {
     let shares_pool = std::fs::metadata(control)?.dev() == std::fs::metadata(pool)?.dev();
     let control_stats = crate::nodes::connector::filesystem(control)?;
     let free_inodes = control_stats.f_favail;
@@ -21,22 +21,24 @@ fn controller_staging_capacity(
     } else {
         crate::nodes::connector::filesystem(pool)?.f_favail
     };
-    let peers = disk::physical_preparations(state, control, None)?;
-    let (headroom_bytes, deficit) = disk::physical_headroom_and_deficit(
+    let (peers, attempts) = disk::control_preparations(state, control)?;
+    let (headroom_bytes, deficit, operating_reserve_bytes) = disk::physical_headroom_and_deficit(
         state,
         control,
         &storage::policy::Policy::default(),
         peers,
     )?;
-    Ok(StagingCapacity {
+    let capacity = StagingCapacity {
         headroom_bytes,
         headroom_deficit_bytes: Some(deficit),
+        operating_reserve_bytes: Some(operating_reserve_bytes),
         allocation_unit: control_stats.f_frsize,
         free_inodes,
         work_pool_free_inodes,
         work_quota: super::super::quota::project_quota_geometry(pool)?,
         shares_pool,
-    })
+    };
+    Ok((capacity, attempts))
 }
 
 #[derive(Clone, Default)]
@@ -116,8 +118,10 @@ impl Controller {
         observation.captured_at = started_at;
         observation.stamp = stamp;
         observation.prepared_work_attempts = prepared_work_attempts;
+        let (staging, staging_attempts) = staging.unzip();
         if observation.stamp.is_some() {
             observation.staging = staging;
+            observation.control_staging_attempts = staging_attempts.unwrap_or_default();
         }
         if observation.stamp.is_none() {
             observation.reclaimable.clear();
@@ -129,6 +133,7 @@ impl Controller {
             observation.exclusive_pool_usage = None;
             observation.retained_inventory_busy = false;
             observation.preparation_bytes.clear();
+            observation.staging_attempts.clear();
             observation.pool_staging_bytes = 0;
             observation.other_preparation_bytes = 0;
         }
@@ -202,8 +207,8 @@ mod tests {
             std::fs::metadata(control).unwrap().dev(),
             std::fs::metadata(other).unwrap().dev()
         );
-        let separate = controller_staging_capacity(control, control, other).unwrap();
-        let shared = controller_staging_capacity(control, control, control).unwrap();
+        let (separate, _) = controller_staging_capacity(control, control, other).unwrap();
+        let (shared, _) = controller_staging_capacity(control, control, control).unwrap();
         assert_eq!(separate.headroom_bytes, 0);
         assert!(separate.free_inodes > 0);
         assert!(!separate.shares_pool);

@@ -474,6 +474,7 @@ mod tests {
             reserve,
             &data,
             &first,
+            None,
         )
         .await
         .unwrap();
@@ -484,6 +485,7 @@ mod tests {
             reserve,
             &data,
             &second,
+            None,
         )
         .await
         .unwrap();
@@ -533,6 +535,7 @@ mod tests {
             promised,
             &data,
             &first,
+            None,
         )
         .await
         .unwrap();
@@ -547,6 +550,7 @@ mod tests {
             promised,
             &data,
             &second,
+            None,
         )
         .await
         .unwrap();

@@ -309,10 +309,10 @@ impl Capacity {
             }
             // Observe owned backing and commitments before free space. A late
             // allocation cannot increase attribution against an earlier free sample.
-            let (preparation_bytes, pool_staging_bytes, other_preparation_bytes) = if active_only {
+            let prepares = if active_only {
                 super::disk::preparation_claims(&state, filesystem)?
             } else {
-                (HashMap::new(), 0, 0)
+                super::disk::PreparationClaims::default()
             };
             // A copy can advance its preparation receipt while usage is read.
             // Sample its commitment first so materialized bytes are never omitted.
@@ -386,9 +386,11 @@ impl Capacity {
                 reflink_pool,
                 exclusive_pool_usage,
                 retained_inventory_busy,
-                preparation_bytes,
-                pool_staging_bytes,
-                other_preparation_bytes,
+                preparation_bytes: prepares.workloads,
+                staging_attempts: prepares.staging_attempts,
+                control_staging_attempts: HashMap::new(),
+                pool_staging_bytes: prepares.pool_staging_bytes,
+                other_preparation_bytes: prepares.other_preparation_bytes,
                 prepared_work_attempts: HashSet::new(),
                 staging: None,
                 stamp: None,

@@ -103,11 +103,32 @@ pub(crate) struct StagingCapacity {
     /// Already-committed space below zero headroom on the control filesystem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headroom_deficit_bytes: Option<u64>,
+    /// Fixed operating reserve, independent of live grants and copy promises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operating_reserve_bytes: Option<u64>,
     pub allocation_unit: u64,
     pub free_inodes: u64,
     pub work_pool_free_inodes: u64,
     pub work_quota: WorkQuotaGeometry,
     pub shares_pool: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct StagingCommitment {
+    pub pool_bytes: u64,
+    pub other_bytes: u64,
+}
+
+impl StagingCommitment {
+    pub(crate) fn add(&mut self, shares_pool: bool, bytes: u64) {
+        let target = if shares_pool {
+            &mut self.pool_bytes
+        } else {
+            &mut self.other_bytes
+        };
+        *target = target.saturating_add(bytes);
+    }
 }
 
 /// Distinct ext4 project usage, reconciled against the same pool observation.
@@ -149,6 +170,10 @@ pub(crate) struct Observation {
     pub retained_inventory_busy: bool,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub preparation_bytes: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub staging_attempts: HashMap<String, StagingCommitment>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub control_staging_attempts: HashMap<String, u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pool_staging_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -176,6 +201,8 @@ const NATIVE_REPORT_FIELDS: &[&str] = &[
     "exclusivePoolUsage",
     "retainedInventoryBusy",
     "preparationBytes",
+    "stagingAttempts",
+    "controlStagingAttempts",
     "poolStagingBytes",
     "otherPreparationBytes",
     "preparedWorkAttempts",
@@ -241,6 +268,10 @@ pub(super) struct PressureSample {
     pub retained_busy_since: Option<i64>,
     pub preparation_bytes: HashMap<String, u64>,
     #[serde(default)]
+    staging_attempts: HashMap<String, StagingCommitment>,
+    #[serde(default)]
+    control_staging_attempts: HashMap<String, u64>,
+    #[serde(default)]
     pub pool_staging_bytes: u64,
     #[serde(default)]
     pub other_preparation_bytes: u64,
@@ -261,14 +292,9 @@ pub(super) struct PreparationCharges {
     other: u64,
     pending_pool: u64,
     pending_other: u64,
+    pending_control: u64,
     pending_inodes: u64,
     pending_work_inodes: u64,
-}
-
-impl PreparationCharges {
-    fn pending_bytes(self) -> u64 {
-        self.pending_pool.saturating_add(self.pending_other)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -327,6 +353,8 @@ fn pending_stages(
     node: &str,
     stamp: &PoolStamp,
     prepared_work: &HashSet<String>,
+    reported: &HashMap<String, StagingCommitment>,
+    control: &HashMap<String, u64>,
 ) -> Result<PreparationCharges> {
     let reservations = db.json_rows(
         "SELECT records.data FROM records JOIN attempts ON attempts.id=json_extract(records.data,'$.attemptId')
@@ -345,12 +373,22 @@ fn pending_stages(
         if complete {
             continue;
         }
-        let target = if stage["sharesPool"] == true {
-            &mut charge.pending_pool
+        let commitment = reported
+            .get(text(&stage, "attemptId"))
+            .copied()
+            .unwrap_or_default();
+        let (target, covered) = if stage["sharesPool"] == true {
+            (&mut charge.pending_pool, commitment.pool_bytes)
         } else {
-            &mut charge.pending_other
+            (&mut charge.pending_other, commitment.other_bytes)
         };
-        *target = target.saturating_add(stage["bytes"].as_u64().unwrap_or(0));
+        // Reconcile each view with receipts from its own sampling phase.
+        let bytes = stage["bytes"].as_u64().unwrap_or(0);
+        *target = target.saturating_add(bytes.saturating_sub(covered));
+        let covered_control = control.get(text(&stage, "attemptId")).copied().unwrap_or(0);
+        charge.pending_control = charge
+            .pending_control
+            .saturating_add(bytes.saturating_sub(covered_control));
         charge.pending_inodes = charge
             .pending_inodes
             .saturating_add(stage["inodes"].as_u64().unwrap_or(0));
@@ -493,6 +531,45 @@ impl Model {
 }
 
 impl PressureSample {
+    fn reconcile_pending_staging(&mut self, db: &Db<'_>, node: &str) -> Result<()> {
+        self.pending_staging = pending_stages(
+            db,
+            node,
+            &self.stamp,
+            &self.prepared_work_attempts,
+            &self.staging_attempts,
+            &self.control_staging_attempts,
+        )?;
+        Ok(())
+    }
+
+    fn retain_larger_staging_commitments(&mut self, latest: &Self) {
+        let pool_from_latest = latest.pool_staging_bytes >= self.pool_staging_bytes;
+        let other_from_latest = latest.other_preparation_bytes >= self.other_preparation_bytes;
+        self.pool_staging_bytes = self.pool_staging_bytes.max(latest.pool_staging_bytes);
+        self.other_preparation_bytes = self
+            .other_preparation_bytes
+            .max(latest.other_preparation_bytes);
+        // Each overlap must come from the observation that supplied its total.
+        for commitment in self.staging_attempts.values_mut() {
+            if pool_from_latest {
+                commitment.pool_bytes = 0;
+            }
+            if other_from_latest {
+                commitment.other_bytes = 0;
+            }
+        }
+        for (attempt, latest) in &latest.staging_attempts {
+            let entry = self.staging_attempts.entry(attempt.clone()).or_default();
+            if pool_from_latest {
+                entry.pool_bytes = latest.pool_bytes;
+            }
+            if other_from_latest {
+                entry.other_bytes = latest.other_bytes;
+            }
+        }
+    }
+
     fn limit_staging(&mut self, latest: &Self) -> bool {
         let (baseline, current) = match (&mut self.staging, latest.staging) {
             (None, None) => return true,
@@ -518,7 +595,7 @@ impl PressureSample {
 
     pub(super) fn pending_staging(&self) -> (u64, u64, u64) {
         (
-            self.pending_staging.pending_bytes(),
+            self.pending_staging.pending_control,
             self.pending_staging.pending_inodes,
             self.pending_staging.pending_work_inodes,
         )
@@ -718,8 +795,7 @@ fn load_pressure_sample(
     let Ok(mut pressure) = serde_json::from_value::<PressureSample>(value) else {
         return Ok(None);
     };
-    pressure.pending_staging =
-        pending_stages(db, node, &pressure.stamp, &pressure.prepared_work_attempts)?;
+    pressure.reconcile_pending_staging(db, node)?;
     Ok(Some(pressure))
 }
 
@@ -758,6 +834,8 @@ pub(super) fn save_observation(
                 "exclusivePoolUsage": sample.exclusive_pool_usage.take(),
                 "retainedBusySince": retained_busy_since,
                 "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
+                "stagingAttempts": std::mem::take(&mut sample.staging_attempts),
+                "controlStagingAttempts": std::mem::take(&mut sample.control_staging_attempts),
                 "poolStagingBytes": std::mem::take(&mut sample.pool_staging_bytes),
                 "otherPreparationBytes": std::mem::take(&mut sample.other_preparation_bytes),
                 "preparedWorkAttempts": std::mem::take(&mut sample.prepared_work_attempts),
@@ -776,6 +854,8 @@ pub(super) fn save_observation(
     sample.exclusive_pool_usage = None;
     sample.retained_inventory_busy = false;
     sample.preparation_bytes.clear();
+    sample.staging_attempts.clear();
+    sample.control_staging_attempts.clear();
     sample.pool_staging_bytes = 0;
     sample.other_preparation_bytes = 0;
     sample.prepared_work_attempts.clear();
@@ -914,10 +994,17 @@ pub(super) fn admission_capacity<'a>(
             true
         })
     });
-    old.pool_staging_bytes = old.pool_staging_bytes.max(details.pool_staging_bytes);
-    old.other_preparation_bytes = old
-        .other_preparation_bytes
-        .max(details.other_preparation_bytes);
+    old.retain_larger_staging_commitments(&details);
+    old.control_staging_attempts.retain(|attempt, bytes| {
+        details
+            .control_staging_attempts
+            .get(attempt)
+            .is_some_and(|current| {
+                *bytes = (*bytes).min(*current);
+                true
+            })
+    });
+    old.reconcile_pending_staging(db, id)?;
     for (attempt, committed) in details.preparation_bytes {
         let previous = old.preparation_bytes.entry(attempt).or_default();
         *previous = (*previous).max(committed);
@@ -1182,6 +1269,14 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         return Ok(Value::Null);
     };
     let age = now().saturating_sub(sample.captured_at);
+    let staging = sample.staging_attempts.values().fold(
+        StagingCommitment::default(),
+        |mut total, commitment| {
+            total.add(true, commitment.pool_bytes);
+            total.add(false, commitment.other_bytes);
+            total
+        },
+    );
     if sample.protocol != 1
         || !(0..=30_000).contains(&age)
         || sample
@@ -1197,6 +1292,17 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || sample.retained_quota.len() > 4096
         || sample.reclaimable.len() > 4096
         || sample.preparation_bytes.len() > 4096
+        || sample.staging_attempts.len() > 4096
+        || sample.control_staging_attempts.len() > 4096
+        || sample
+            .control_staging_attempts
+            .values()
+            .copied()
+            .fold(0, u64::saturating_add)
+            > (1 << 60)
+        || staging.pool_bytes > sample.pool_staging_bytes
+        || staging.other_bytes > sample.other_preparation_bytes
+        || sample.pool_staging_bytes > (1 << 60)
         || sample.other_preparation_bytes > (1 << 60)
         || sample
             .preparation_bytes
@@ -1339,6 +1445,57 @@ fn persist_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn staging_receipts_count_once_without_hiding_unrelated_copies() {
+        use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store.transaction(|db| {
+            let gib = 1024 * MIB;
+            for shares_pool in [true, false] {
+                let node_id = crate::config::id();
+                let attempt = crate::config::id();
+                let mut node = json!({
+                    "id": node_id, "capabilities": {"backend":"native"}, "limits": {"diskMiB": 200 * 1024},
+                });
+                db.put_node_fixture(&node)?;
+                db.put_attempt_fixture(&json!({
+                    "id":attempt, "runId":crate::config::id(), "nodeId":node_id,
+                    "leaseExpiresAt":now()+60_000, "resources":{"cpu":1,"memoryMiB":128,"diskMiB":32768},
+                }))?;
+                reserve_stage(db, &attempt, &node_id, StagingCharge {
+                    bytes:10*gib, inodes:1024, work_inodes:2048, shares_pool,
+                })?;
+                let mut body = json!({
+                    "protocol":1, "capturedAt":now(), "usedBytes":120*gib, "freeBytes":80*gib,
+                    "ownedBytes":{}, "requests":[], "stamp":{"bootId":"boot","bootMs":4},
+                    "poolStagingBytes": if shares_pool { 15*gib } else { 0 },
+                    "otherPreparationBytes": if shares_pool { 0 } else { 15*gib },
+                    "stagingAttempts":{(&attempt): {
+                        "poolBytes":if shares_pool { 10*gib } else { 0 },
+                        "otherBytes":if shares_pool { 0 } else { 10*gib },
+                    }},
+                });
+                report(db, &mut node, &body)?;
+                let sample = observation(&node).unwrap();
+                let details = pressure_sample(db, &node, &sample)?.unwrap();
+                let attempts = db.attempts()?;
+                let model = details.model(&node, &attempts);
+                assert!(fits(&node, &attempts, 32*gib, model));
+                assert!(!fits(&node, &attempts, 34*gib, model));
+                assert_eq!(details.pending_staging(), (10*gib, 1024, 2048));
+
+                // The earlier control measurement only counted 6 GiB of the same seed.
+                body["controlStagingAttempts"] = json!({(&attempt): 6*gib});
+                report(db, &mut node, &body)?;
+                let details = pressure_sample(db, &node, &observation(&node).unwrap())?.unwrap();
+                assert_eq!(details.pending_staging(), (4*gib, 1024, 2048));
+                assert!(fits(&node, &attempts, 32*gib, details.model(&node, &attempts)));
+            }
+            Ok(())
+        }).await.unwrap();
+    }
 
     #[tokio::test]
     async fn deletion_keeps_the_verified_growth_budget_through_newer_heartbeats() {
@@ -1582,14 +1739,29 @@ mod tests {
                     Ok(model(
                         false,
                         &HashMap::new(),
-                        pending_stages(db, &node_id, &stamp(at), &HashSet::new())?,
+                        pending_stages(
+                            db,
+                            &node_id,
+                            &stamp(at),
+                            &HashSet::new(),
+                            &HashMap::new(),
+                            &HashMap::new(),
+                        )?,
                         &node,
                         &attempts,
                     ))
                 };
                 let pending = estimate(5)?;
                 assert_eq!(
-                    pending_stages(db, &node_id, &stamp(5), &HashSet::new())?.pending_inodes,
+                    pending_stages(
+                        db,
+                        &node_id,
+                        &stamp(5),
+                        &HashSet::new(),
+                        &HashMap::new(),
+                        &HashMap::new()
+                    )?
+                    .pending_inodes,
                     1024
                 );
                 assert!(!fits(&node, &attempts, 32 * gib, pending));
@@ -1603,13 +1775,34 @@ mod tests {
                 assert!(!fits(&node, &attempts, 32 * gib, estimate(6)?));
                 assert!(fits(&node, &attempts, 32 * gib, estimate(7)?));
                 assert_eq!(
-                    pending_stages(db, &node_id, &stamp(7), &HashSet::new())?.pending_inodes,
+                    pending_stages(
+                        db,
+                        &node_id,
+                        &stamp(7),
+                        &HashSet::new(),
+                        &HashMap::new(),
+                        &HashMap::new()
+                    )?
+                    .pending_inodes,
                     0
                 );
-                let complete_stage = pending_stages(db, &node_id, &stamp(7), &HashSet::new())?;
+                let complete_stage = pending_stages(
+                    db,
+                    &node_id,
+                    &stamp(7),
+                    &HashSet::new(),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                )?;
                 assert_eq!(complete_stage.pending_work_inodes, 4096);
-                let complete =
-                    pending_stages(db, &node_id, &stamp(7), &HashSet::from([attempt.clone()]))?;
+                let complete = pending_stages(
+                    db,
+                    &node_id,
+                    &stamp(7),
+                    &HashSet::from([attempt.clone()]),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                )?;
                 assert_eq!(complete.pending_work_inodes, 0);
                 release_stage(db, &attempt)?;
                 assert!(fits(&node, &attempts, 32 * gib, estimate(5)?));

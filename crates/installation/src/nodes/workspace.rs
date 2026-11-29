@@ -982,6 +982,7 @@ pub(super) async fn seed_with_stop(
                 bytes,
                 &super::node_data_dir(),
                 temp.path(),
+                Some(attempt),
             )
             .await?;
             (
@@ -999,6 +1000,7 @@ pub(super) async fn seed_with_stop(
                 0,
                 &super::node_data_dir(),
                 temp.path(),
+                Some(attempt),
             )
             .await?;
             (admission, Some(receipt), false)

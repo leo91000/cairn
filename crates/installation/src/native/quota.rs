@@ -1090,6 +1090,7 @@ mod tests {
                 2 * disk::MIB,
                 control.path(),
                 stage.path(),
+                None,
             )
             .await
             .unwrap();

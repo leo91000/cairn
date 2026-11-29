@@ -1,7 +1,11 @@
 //! One logical disk pool includes retained conversations, archives and transfer
 //! staging. Controller and connector mutations share the same process-safe lock.
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    nodes::disk_capacity::StagingCommitment,
+};
 use std::{
+    collections::HashMap,
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -85,7 +89,7 @@ pub(super) fn physical_headroom_and_deficit(
     filesystem: &Path,
     fallback: &crate::storage::policy::Policy,
     peers: u64,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, u64)> {
     let policy = match std::fs::read(state.join("storage-policy.json")) {
         Ok(bytes) => crate::storage::policy::from_persisted(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
@@ -93,12 +97,14 @@ pub(super) fn physical_headroom_and_deficit(
     };
     policy.validate().map_err(Error::bad)?;
     let (total, free) = crate::storage::policy::physical_space(filesystem)?;
-    let committed = physical_reserve(state, filesystem, &policy, total)
+    let reserve = physical_reserve(state, filesystem, &policy, total);
+    let committed = reserve
         .saturating_add(crate::storage::cache::pending_write_bytes())
         .saturating_add(peers);
     Ok((
         free.saturating_sub(committed),
         committed.saturating_sub(free),
+        reserve,
     ))
 }
 
@@ -649,7 +655,11 @@ impl Preparation {
         bytes: u64,
         data: &Path,
         staging: &Path,
+        workload_attempt: Option<&str>,
     ) -> Result<Self> {
+        if let Some(attempt) = workload_attempt {
+            crate::validation::uuid(attempt)?;
+        }
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -660,7 +670,15 @@ impl Preparation {
             inode: file.metadata()?.ino(),
         };
         receipt.validate_location(&data.join("runs"))?;
-        Self::reserve_target(state, attempt, bytes, data, Some(receipt), None).await
+        Self::reserve_target(
+            state,
+            attempt,
+            bytes,
+            data,
+            Some(receipt),
+            workload_attempt.map(str::to_owned),
+        )
+        .await
     }
 
     async fn reserve_target(
@@ -752,18 +770,57 @@ pub(super) fn physical_preparations(
     })
 }
 
-pub(super) fn preparation_claims(
+/// Read matching seed receipts from the same inventory used to bound control
+/// headroom. The later work-pool observation has its own receipt sample.
+pub(super) fn control_preparations(
     state: &Path,
     filesystem: &Path,
-) -> Result<(std::collections::HashMap<String, u64>, u64, u64)> {
+) -> Result<(u64, HashMap<String, u64>)> {
     let device = std::fs::metadata(filesystem)?.dev();
-    let mut pool = std::collections::HashMap::<String, u64>::new();
-    let mut staging = 0u64;
-    let mut elsewhere = 0u64;
+    let mut seeds = HashMap::<String, u64>::new();
+    let total = sum_preparations(state, None, |record| {
+        let Some(claim) = record.physical.filter(|claim| claim.device == device) else {
+            return 0;
+        };
+        if record.staging.is_some()
+            && let Some(attempt) = record.workload_attempt
+        {
+            let bytes = seeds.entry(attempt).or_default();
+            *bytes = bytes.saturating_add(claim.remaining);
+        }
+        claim.remaining
+    })?;
+    Ok((total, seeds))
+}
+
+#[derive(Default)]
+pub(super) struct PreparationClaims {
+    pub workloads: HashMap<String, u64>,
+    pub staging_attempts: HashMap<String, StagingCommitment>,
+    pub pool_staging_bytes: u64,
+    pub other_preparation_bytes: u64,
+}
+
+pub(super) fn preparation_claims(state: &Path, filesystem: &Path) -> Result<PreparationClaims> {
+    let device = std::fs::metadata(filesystem)?.dev();
+    let mut totals = PreparationClaims::default();
     for (path, record) in preparations(state)? {
         match record.physical {
-            Some(claim) if claim.device == device && record.staging.is_some() => {
-                staging = staging.saturating_add(claim.remaining);
+            Some(claim) if record.staging.is_some() => {
+                let shares_pool = claim.device == device;
+                let total = if shares_pool {
+                    &mut totals.pool_staging_bytes
+                } else {
+                    &mut totals.other_preparation_bytes
+                };
+                *total = total.saturating_add(claim.remaining);
+                if let Some(attempt) = record.workload_attempt {
+                    totals
+                        .staging_attempts
+                        .entry(attempt)
+                        .or_default()
+                        .add(shares_pool, claim.remaining);
+                }
             }
             Some(claim) if claim.device == device => {
                 let attempt = record
@@ -771,15 +828,22 @@ pub(super) fn preparation_claims(
                     .as_deref()
                     .or_else(|| path.file_name().and_then(|name| name.to_str()));
                 if let Some(attempt) = attempt {
-                    let bytes = pool.entry(attempt.to_owned()).or_default();
+                    let bytes = totals.workloads.entry(attempt.to_owned()).or_default();
                     *bytes = bytes.saturating_add(claim.remaining);
                 }
             }
-            Some(claim) => elsewhere = elsewhere.saturating_add(claim.remaining),
-            None => elsewhere = elsewhere.saturating_add(record.bytes),
+            Some(claim) => {
+                totals.other_preparation_bytes = totals
+                    .other_preparation_bytes
+                    .saturating_add(claim.remaining);
+            }
+            None => {
+                totals.other_preparation_bytes =
+                    totals.other_preparation_bytes.saturating_add(record.bytes);
+            }
         }
     }
-    Ok((pool, staging, elsewhere))
+    Ok(totals)
 }
 
 /// A bounded seed may have materialized data since its last receipt update.
@@ -829,7 +893,7 @@ fn preparation_bytes(state: &Path) -> Result<u64> {
 fn sum_preparations(
     state: &Path,
     except: Option<&Path>,
-    bytes_for: impl Fn(PreparationRecord) -> u64,
+    mut bytes_for: impl FnMut(PreparationRecord) -> u64,
 ) -> Result<u64> {
     Ok(preparations(state)?
         .into_iter()
@@ -1156,11 +1220,30 @@ mod tests {
         let _independent = Preparation::reserve_on(state, &unrelated, 3 * MIB, state)
             .await
             .unwrap();
-        let (workload, stage, other) = preparation_claims(state, state).unwrap();
-        assert_eq!(workload.len(), 2);
-        assert_eq!(workload[&attempt], 6 * MIB);
-        assert_eq!(workload[&unrelated], 3 * MIB);
-        assert_eq!((stage, other), (0, 0));
+        let staging = state.join("runs/.cairn-seed-owned");
+        std::fs::create_dir_all(&staging).unwrap();
+        let _seed = Preparation::reserve_staging(
+            state,
+            &crate::config::id(),
+            4 * MIB,
+            state,
+            &staging,
+            Some(&attempt),
+        )
+        .await
+        .unwrap();
+        let totals = preparation_claims(state, state).unwrap();
+        assert_eq!(totals.workloads.len(), 2);
+        assert_eq!(totals.workloads[&attempt], 6 * MIB);
+        assert_eq!(totals.workloads[&unrelated], 3 * MIB);
+        assert_eq!(
+            (totals.pool_staging_bytes, totals.other_preparation_bytes),
+            (4 * MIB, 0)
+        );
+        assert_eq!(totals.staging_attempts[&attempt].pool_bytes, 4 * MIB);
+        let (physical, seeds) = control_preparations(state, state).unwrap();
+        assert_eq!(physical, 13 * MIB);
+        assert_eq!(seeds[&attempt], 4 * MIB);
     }
 
     #[tokio::test]

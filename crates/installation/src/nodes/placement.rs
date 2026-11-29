@@ -1082,6 +1082,17 @@ impl PreparationCapacity {
     fn charge(&self, model: DiskModel) -> DiskModel {
         model.with_initial_staging(self.bytes, self.storage.shares_pool)
     }
+
+    fn proven_staging_shortfall(&self, raw_work_pool_free: u64) -> u64 {
+        self.storage
+            .operating_reserve_bytes
+            .filter(|_| self.storage.shares_pool)
+            .map_or(0, |reserve| {
+                reserve
+                    .saturating_add(self.required_bytes)
+                    .saturating_sub(raw_work_pool_free)
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1342,12 +1353,22 @@ impl Snapshot {
             let Some(pressure) = super::disk_capacity::pressure_sample(db, node, &sample)? else {
                 continue;
             };
+            let scheduled = || scheduled_retirement(db, id, &pressure.stamp, sample.captured_at);
             if !crate::environment_expiration::usable_capacity_sample(
                 db,
                 id,
                 Some(&pressure.stamp),
                 sample.captured_at,
             )? {
+                // A raw report collected during deletion cannot justify a new
+                // reclamation. The already-started cleanup still gets its
+                // bounded window if ordinary admission did not fit.
+                if ready.is_none_or(|candidate| candidate.node["id"] != node["id"])
+                    && !matches!(request.preparation, PreparationProof::Unavailable)
+                    && scheduled()? == ScheduledRetirement::Pending
+                {
+                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                }
                 continue;
             }
             let allowance = candidate
@@ -1430,13 +1451,14 @@ impl Snapshot {
             let floor = DiskModel::pressure_floor(free_bytes);
             let proven_shortfall = shortfall(
                 floor.with_initial_staging(staging.required_bytes, staging.storage.shares_pool),
-            );
+            )
+            .max(staging.proven_staging_shortfall(free_bytes));
             if proven_shortfall == 0 && !inspect_source {
                 continue;
             }
             if !inspect_source {
                 let waiting = || Pressure::Waiting(text(node, "name").to_owned());
-                match scheduled_retirement(db, id, &pressure.stamp, sample.captured_at)? {
+                match scheduled()? {
                     ScheduledRetirement::Clear => {}
                     ScheduledRetirement::Pending => return Ok(Some(waiting())),
                     ScheduledRetirement::Deferred => {
@@ -2737,6 +2759,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newer_telemetry_during_cleanup_honors_the_original_fallback_deadline() {
+        use super::super::disk_capacity::{MIB, PoolStamp, report};
+        use crate::environment_expiration::{begin_disk_deletion, finish_disk_deletion};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store.transaction(|db| {
+            let at = now();
+            let primary = crate::config::id();
+            let fallback = crate::config::id();
+            let node = |id: &str| json!({
+                "id":id, "name":id, "accepting":true, "lastSeen":at, "executionReady":true,
+                "runtimeId":super::super::component_runtime(), "capabilities":{"backend":"native"},
+                "limits":{"cpu":2,"memoryMiB":4096,"diskMiB":128*1024}, "slots":4,
+            });
+            let stamp = |ms| json!({"bootId":"controller","bootMs":ms});
+            let publish = |node: &mut Value, ms, free_mib: u64| {
+                report(db, node, &json!({
+                    "protocol":1,"capturedAt":at,"usedBytes":(128*1024-free_mib)*MIB,
+                    "freeBytes":free_mib*MIB,"ownedBytes":{},"requests":[],"stamp":stamp(ms),
+                }))?;
+                db.put_node_fixture(node)
+            };
+            let mut preferred = node(&primary);
+            publish(&mut preferred, 1, 4*1024)?;
+            let mut alternate = node(&fallback);
+            publish(&mut alternate, 1, 64*1024)?;
+            let mut retirement = json!({
+                "id":"routine","runId":"old-run","nodes":[primary],"expiredAt":at,
+            });
+            db.put("environment-retirements", &retirement)?;
+            begin_disk_deletion(db, "old-run", &primary, Some("routine"))?;
+            publish(&mut preferred, 2, 64*1024)?;
+
+            let mut snapshot = Snapshot {
+                access:json!({"backend":"native","nodes":[primary,fallback]}),
+                priorities:vec![primary.clone().into(),fallback.clone().into()],
+                checkpoint:Value::Null, retiring:Vec::new(),
+                nodes:vec![preferred,alternate], attempts:Vec::new(), volumes:Vec::new(),
+            };
+            let run = json!({"id":"incoming","resources":{"diskMiB":32768},
+                "snapshot":{"agent":{"access":{"backend":"native"}}}});
+            let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+            let ready = snapshot.select(db, &request, true)?;
+            assert_eq!(ready.node["id"], fallback);
+            assert_eq!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                Some(Pressure::Waiting(primary.clone())));
+
+            retirement["expiredAt"] = (at - 60_001).into();
+            db.put("environment-retirements", &retirement)?;
+            assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+            let receipt: PoolStamp = serde_json::from_value(stamp(3))?;
+            finish_disk_deletion(db, "old-run", &primary, Some("routine"), Some(&receipt))?;
+            db.remove("environment-retirements", "routine")?;
+            assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+            assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+            publish(&mut snapshot.nodes[0], 4, 64*1024)?;
+            assert_eq!(snapshot.select(db, &request, true)?.node["id"], primary);
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn native_pressure_reclaims_oldest_idle_before_using_the_fallback() {
         use super::super::disk_capacity::MIB;
         use crate::config::id;
@@ -2785,6 +2870,7 @@ mod tests {
                 let staging = super::super::disk_capacity::StagingCapacity {
                     headroom_bytes: preparation.staging_bytes,
                     headroom_deficit_bytes: Some(0),
+                    operating_reserve_bytes: Some(0),
                     allocation_unit: 4096,
                     free_inodes: preparation.staging_inodes,
                     work_pool_free_inodes: preparation.workload(false).inodes,
@@ -2961,6 +3047,20 @@ mod tests {
                     "a ready fallback is available while the routine erasure is unconfirmed",
                 );
                 assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                db.put("environment-retirements", &json!({
+                    "id": "routine-on-primary", "runId": id(), "nodes": [primary],
+                    "expiredAt": stamp - 60_001,
+                }))?;
+                assert!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none(),
+                    "an aged, still-due routine erasure should permit the ready fallback",
+                );
+                assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "an aged, unconfirmed erasure should still block another reclamation",
+                );
                 db.put("environment-retirements", &json!({
                     "id": "routine-on-primary", "runId": id(), "nodes": [primary],
                 }))?;
@@ -3163,6 +3263,35 @@ mod tests {
                     snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
                     Some(Pressure::Reclaim { node: primary.clone(), name: primary.clone(), victim: oldest.clone() })
                 );
+                // The work allowance already fits raw free bytes, while the
+                // shared controller's real operating reserve blocks the seed.
+                seed.set_len(MIB)?;
+                let mut operating_run = run.clone();
+                operating_run["resources"]["diskMiB"] = (32 * 1024).into();
+                let mut operating = Request::new(&operating_run, &snapshot.access, &snapshot.checkpoint);
+                operating.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
+                );
+                let mut operating_sample = measured.clone();
+                operating_sample.free_bytes = 33 * 1024 * MIB;
+                operating_sample.used_bytes = 67 * 1024 * MIB;
+                for shares_pool in [true, false] {
+                    operating_sample.stamp = Some(pressure_sample.stamp.clone());
+                    operating_sample.reclaimable = pressure_sample.reclaimable.clone();
+                    operating_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
+                        headroom_bytes: 0, headroom_deficit_bytes: Some(7 * 1024 * MIB),
+                        operating_reserve_bytes: Some(40 * 1024 * MIB), shares_pool, ..shared
+                    });
+                    publish(&mut snapshot.nodes[0], &mut operating_sample)?;
+                    let ready = snapshot.select(db, &operating, true)?;
+                    assert_eq!(ready.node["id"], fallback);
+                    assert_eq!(
+                        snapshot.pressure(db, &operating, true, Some(&ready), &HashSet::new())?,
+                        shares_pool.then(|| Pressure::Reclaim {
+                            node: primary.clone(), name: primary.clone(), victim: oldest.clone(),
+                        }),
+                    );
+                }
                 for deficit in [Some(25 * 1024 * MIB), None] {
                     shared_sample.stamp = Some(pressure_sample.stamp.clone());
                     shared_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
