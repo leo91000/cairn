@@ -137,8 +137,8 @@ async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_orig
 }
 
 #[tokio::test]
-async fn oauth_explains_a_refused_cimd_client_without_registering_another_client() {
-    for mode in ["cimd-refused", "cimd-token-refused"] {
+async fn oauth_cimd_failures_explain_the_problem_without_dynamic_registration() {
+    for mode in ["cimd-refused", "cimd-token-refused", "cimd-no-pkce"] {
         let (_provider, mut stdin, mut output) = oauth_provider(mode);
         let origin = output.next_line().await.unwrap().unwrap();
         let root = TempDir::new().unwrap();
@@ -157,27 +157,36 @@ async fn oauth_explains_a_refused_cimd_client_without_registering_another_client
     }), None).await.unwrap();
         let id = connection["id"].as_str().unwrap();
         let session = "owner-session";
-        let consent = s.mcps.connect_native(&s, id, session).await.unwrap();
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let callback = consent_callback(&http, &consent).await;
-        assert!(s.mcps.capture_native_callback(&s, &callback).await.unwrap());
-        assert_eq!(
-            s.mcps
-                .finish_native_callback(&s, id, session)
-                .await
-                .unwrap()["result"],
-            "failed"
-        );
-        let items = s.mcps.list(&s).await.unwrap();
-        assert!(
-            items[0]
-                .server
-                .error
-                .contains("Enter a registered client ID")
-        );
+        let result = s.mcps.connect_native(&s, id, session).await;
+        if mode == "cimd-no-pkce" {
+            let error = result.unwrap_err();
+            assert!(
+                error.message.contains("advertise S256 PKCE for CIMD"),
+                "{error}"
+            );
+        } else {
+            let consent = result.unwrap();
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let callback = consent_callback(&http, &consent).await;
+            assert!(s.mcps.capture_native_callback(&s, &callback).await.unwrap());
+            assert_eq!(
+                s.mcps
+                    .finish_native_callback(&s, id, session)
+                    .await
+                    .unwrap()["result"],
+                "failed"
+            );
+            let items = s.mcps.list(&s).await.unwrap();
+            assert!(
+                items[0]
+                    .server
+                    .error
+                    .contains("Enter a registered client ID")
+            );
+        }
         stdin.write_all(b"stats\n").await.unwrap();
         let stats: Value =
             serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();

@@ -326,6 +326,10 @@ fn valid_client_name(name: &str) -> bool {
     !name.is_empty() && name.chars().count() <= 100 && !name.chars().any(char::is_control)
 }
 
+fn has_issuer_parameter(url: &url::Url) -> bool {
+    url.query_pairs().any(|(name, _)| name == "iss")
+}
+
 fn valid_redirects(redirects: &[String]) -> bool {
     (1..=10).contains(&redirects.len())
         && redirects.iter().all(|uri| {
@@ -337,6 +341,7 @@ fn valid_redirects(redirects: &[String]) -> bool {
                     && url.fragment().is_none()
                     && url.username().is_empty()
                     && url.password().is_none()
+                    && !has_issuer_parameter(&url)
                     && (url.scheme() == "https" || loopback)
             })
         })
@@ -459,6 +464,12 @@ async fn authorization(
         return Err(ApiError::Http(
             StatusCode::BAD_REQUEST,
             "Authorization requires a registered redirect, MCP resource and S256 PKCE",
+        ));
+    }
+    if url::Url::parse(redirect).is_ok_and(|url| has_issuer_parameter(&url)) {
+        return Err(ApiError::Http(
+            StatusCode::BAD_REQUEST,
+            "Register an OAuth callback without the reserved iss parameter",
         ));
     }
 

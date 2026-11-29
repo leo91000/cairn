@@ -52,6 +52,12 @@ fn validates_exact_identity_and_public_client_metadata() {
     ));
     value["redirect_uris"] = json!(["http://127.0.0.1/return"]);
     assert!(Document::parse(CLIENT_ID, &bytes(&value)).is_ok());
+    let mut duplicate_issuer = value.clone();
+    duplicate_issuer["redirect_uris"] = json!(["https://assistant.example/return?iss=application"]);
+    assert!(matches!(
+        Document::parse(CLIENT_ID, &bytes(&duplicate_issuer)),
+        Err(FetchError::InvalidMetadata { .. })
+    ));
     for property in [
         "grant_types",
         "response_types",
@@ -84,11 +90,14 @@ fn document_classifies_identity_and_callback_loss_even_when_invalid() {
     missing_id.as_object_mut().unwrap().remove("client_id");
     let mut empty_redirects = document(CLIENT_ID, CALLBACK);
     empty_redirects["redirect_uris"] = json!([]);
+    let mut malformed_redirects = document(CLIENT_ID, CALLBACK);
+    malformed_redirects["redirect_uris"] = json!(CALLBACK);
     let mut malformed = document(CLIENT_ID, CALLBACK);
     malformed["client_name"] = json!(123);
     let mut refresh_only = document(CLIENT_ID, CALLBACK);
     refresh_only["grant_types"] = json!(["refresh_token"]);
     assert_eq!(parse(missing_id).err(), Some(FetchError::IdentityMismatch));
+    assert_eq!(parse(malformed_redirects).err(), Some(FetchError::Invalid));
     assert_eq!(
         parse(empty_redirects).err(),
         Some(FetchError::InvalidMetadata {
@@ -330,6 +339,33 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
     assert_eq!(
         invalid.json::<Value>().await.unwrap()["error"],
         "invalid_client"
+    );
+    let legacy_callback = "https://assistant.example/return?iss=application";
+    query("INSERT INTO mcp_clients (id, name, redirect_uris) VALUES ('legacy-dcr', 'Legacy', ARRAY[$1]::text[])")
+        .bind(legacy_callback).execute(&service.pool).await.unwrap();
+    let mut legacy = Url::parse(&format!("http://{address}/oauth/authorize")).unwrap();
+    legacy.query_pairs_mut().extend_pairs([
+        ("client_id", "legacy-dcr"),
+        ("redirect_uri", legacy_callback),
+        ("response_type", "code"),
+        ("code_challenge_method", "S256"),
+        ("code_challenge", &"a".repeat(43)),
+    ]);
+    let legacy = relay
+        .app
+        .client
+        .get(legacy)
+        .header(header::HOST, "beacon.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::BAD_REQUEST);
+    assert!(!legacy.headers().contains_key(header::LOCATION));
+    assert!(
+        legacy.json::<Value>().await.unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("reserved iss parameter")
     );
     server.abort();
 

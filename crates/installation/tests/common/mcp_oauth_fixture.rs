@@ -13,6 +13,7 @@ const replacement = mode === 'manual-issuer' ? await mcpProvider() : null;
 let issuerChanged = false;
 const provider = await mcpProvider(mode.startsWith('cimd') ? {
     clientMetadata: true,
+    advertisePkce: mode !== 'cimd-no-pkce',
     refusal: mode === 'cimd-refused' ? 'invalid_client' : undefined,
     tokenRefusal: mode === 'cimd-token-refused' ? 'invalid_client' : undefined,
 } : mode === 'manual-issuer' ? {

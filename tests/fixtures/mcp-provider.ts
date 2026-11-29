@@ -14,6 +14,7 @@ export async function mcpProvider(options: {
   authorizationServer?: () => string | undefined
   refusal?: string
   tokenRefusal?: string
+  advertisePkce?: boolean
   refuseWithoutCallback?: () => boolean
   resourceMetadata?:
     | 'advertised'
@@ -98,7 +99,7 @@ export async function mcpProvider(options: {
     response_types_supported: ['code'],
     grant_types_supported: ['authorization_code', 'refresh_token'],
     token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
-    code_challenge_methods_supported: ['S256'],
+    code_challenge_methods_supported: options.advertisePkce === false ? undefined : ['S256'],
     authorization_response_iss_parameter_supported: true,
   }))
   if (options.dynamicRegistration !== false) {

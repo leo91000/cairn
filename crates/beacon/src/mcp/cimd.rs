@@ -94,14 +94,18 @@ impl Document {
         if value.get("client_id").and_then(Value::as_str) != Some(client_id) {
             return Err(FetchError::IdentityMismatch);
         }
-        let invalid_metadata = || FetchError::InvalidMetadata {
-            redirect_uris: value["redirect_uris"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
+        let invalid_metadata = || {
+            let redirect_uris = match value.get("redirect_uris") {
+                Some(redirects) => redirects.as_array().and_then(|uris| {
+                    uris.iter()
+                        .map(|uri| uri.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                }),
+                None => Some(Vec::new()),
+            };
+            redirect_uris.map_or(FetchError::Invalid, |redirect_uris| {
+                FetchError::InvalidMetadata { redirect_uris }
+            })
         };
         if value.get("client_secret").is_some()
             || value.get("client_secret_expires_at").is_some()

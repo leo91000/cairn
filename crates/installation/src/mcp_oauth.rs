@@ -446,6 +446,14 @@ async fn client(
         let id = cairn_protocol::mcp_oauth::client_metadata_url(&origin, &installation);
         authorize.recheck().await?;
         if has_cimd_document(s, &id, callback).await {
+            if !discovery.authorization_server_metadata["code_challenge_methods_supported"]
+                .as_array()
+                .is_some_and(|methods| methods.iter().any(|method| method == "S256"))
+            {
+                return Err(Error::bad(
+                    "The OAuth provider must advertise S256 PKCE for CIMD.",
+                ));
+            }
             return Ok(OAuthClient::cimd(id));
         }
     }
