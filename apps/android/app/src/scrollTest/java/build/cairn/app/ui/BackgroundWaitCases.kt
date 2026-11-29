@@ -34,7 +34,10 @@ abstract class BackgroundWaitCases {
     @Test
     fun stoppingDeferredCleanupUsesTheConversationStopAction() =
         conversation("succeeded", recoveryPending = true) { server, _ ->
-            compose.onNodeWithContentDescription("Arrêter").assertIsDisplayed().performClick()
+            // The conversation can render while installation startup still disables its actions.
+            val stop = compose.onNode(hasContentDescription("Arrêter") and isEnabled())
+            compose.waitUntil(5000) { stop.isDisplayed() }
+            stop.performClick()
             compose.onNodeWithText("Arrêter l’agent ?").assertIsDisplayed()
             compose.onNodeWithText("Confirmer").performClick()
             val request = generateSequence {
