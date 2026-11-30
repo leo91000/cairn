@@ -74,7 +74,7 @@ which saved credentials it removes, and the token and client secret fields then 
 to keep the saved value. Removing
 the credentials from the page moves unsaved edits onto the new revision it makes, dropping saved
 variables that no longer exist. A remote connection that was connected, or that received a new token,
-is tested again after saving, since saving resets its state; a command is never run implicitly.
+is tested again after saving (unless saving left an OAuth connection unsigned in), since saving resets its state; a command is never run implicitly.
 Health follows the same rules on both platforms: OAuth connections without stored tokens
 (`signedIn`) or asked to sign in again need a sign-in; any other `needs-auth` connection shows
 « Identifiants refusés » and is fixed in the Connexion section (« Remplacer le jeton » for a

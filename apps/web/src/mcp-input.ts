@@ -208,10 +208,10 @@ function serverMap(root: Record<string, unknown>): Record<string, unknown> | nul
 
   if (typeof root.mcp === 'object' && root.mcp)
     return serverMap(root.mcp as Record<string, unknown>)
-  if ('command' in root || 'url' in root || 'serverUrl' in root)
+  if ('command' in root || 'url' in root || 'serverUrl' in root || 'httpUrl' in root)
     return { '': root }
   const values = Object.values(root)
-  const servers = values.length > 0 && values.every(value => value && typeof value === 'object' && ('command' in value || 'url' in value || 'serverUrl' in value))
+  const servers = values.length > 0 && values.every(value => value && typeof value === 'object' && ('command' in value || 'url' in value || 'serverUrl' in value || 'httpUrl' in value))
   return servers ? root : null
 }
 

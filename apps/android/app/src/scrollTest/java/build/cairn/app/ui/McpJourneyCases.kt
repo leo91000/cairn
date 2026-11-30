@@ -320,12 +320,25 @@ abstract class McpJourneyCases {
                                             .setBody(
                                                 """{"error":"Ce MCP a changé entre-temps. Rechargez-le."}"""
                                             )
+                                    val endpointChanged =
+                                        update.connection.transport != current.transport ||
+                                            update.connection.url != current.url ||
+                                            update.connection.auth != current.auth ||
+                                            update.connection.clientId != current.clientId ||
+                                            update.connection.scopes != current.scopes
                                     val saved =
                                         current.copy(
                                             name = update.connection.name,
+                                            transport = update.connection.transport,
+                                            url = update.connection.url,
+                                            auth = update.connection.auth,
+                                            clientId = update.connection.clientId,
+                                            scopes = update.connection.scopes,
                                             args = update.connection.args,
                                             enabled = update.connection.enabled,
                                             enabledTools = update.connection.enabledTools,
+                                            signedIn =
+                                                if (endpointChanged) false else current.signedIn,
                                             // Saving resets the state, as the server does.
                                             state = "untested",
                                             revision = current.revision + 1,
@@ -1812,6 +1825,32 @@ abstract class McpJourneyCases {
             waitForText(
                 "Passer à une URL distante retire les variables d’environnement enregistrées."
             )
+        }
+    }
+
+    @Test
+    fun savingAnEndpointChangeOnConnectedOAuthDoesNotRetestWithoutSignIn() {
+        val oauthConnected =
+            linear.copy(
+                state = "connected",
+                signedIn = true,
+            )
+        journey(
+            "mcps/${oauthConnected.id}?section=Server&oauth=",
+            mcps = listOf(oauthConnected),
+        ) { fixture, _ ->
+            waitForText("Adresse du serveur")
+            compose
+                .onNodeWithText("Adresse du serveur")
+                .performTextReplacement("https://mcp.linear.app/v2")
+            compose.onNodeWithText("Enregistrer").performClick()
+            waitForWrite(fixture, "PUT /mcps/${oauthConnected.id}")
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy &&
+                    compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
+            }
+            assertFalse(fixture.writes.any { it.first == "POST /mcps/${oauthConnected.id}/test" })
         }
     }
 

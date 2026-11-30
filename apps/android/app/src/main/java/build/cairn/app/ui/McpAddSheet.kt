@@ -233,8 +233,8 @@ internal fun McpAddSheet(
     /** Probes a pasted server, without private network access until the person grants it. */
     fun detectConfig(server: McpDraft, allowed: Boolean) {
         // Probes never send credentials: a server with a token is still checked for private
-        // access. Only headers Cairn cannot send keep a server out.
-        if (server.transport != "http" || server.unsupported()) return
+        // access. Already-added servers and servers Cairn cannot connect to are not probed.
+        if (server.transport != "http" || server.unsupported() || existing(server) != null) return
         val current = generation
         val sequence = (probeSequences[server.key] ?: 0) + 1
         probeSequences[server.key] = sequence

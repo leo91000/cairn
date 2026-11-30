@@ -252,7 +252,8 @@ private fun headerCredentials(headers: JsonElement?): Pair<String?, List<String>
     return token to unsupported
 }
 
-private fun JsonObject.describesServer() = "command" in this || "url" in this || "serverUrl" in this
+private fun JsonObject.describesServer() =
+    "command" in this || "url" in this || "serverUrl" in this || "httpUrl" in this
 
 private fun serverMap(root: JsonObject): Map<String, JsonElement>? {
     for (key in listOf("mcpServers", "servers", "mcp_servers", "context_servers")) {

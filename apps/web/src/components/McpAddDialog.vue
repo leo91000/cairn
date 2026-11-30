@@ -186,7 +186,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
 /** Probes a pasted server, without private network access until the person grants it. */
 function detectConfig(server: McpDraft) {
   // Probes never send credentials: a server with a token is still checked for private access.
-  if (unsupported(server))
+  if (unsupported(server) || existing(server))
     return
   detected.value[server.key] = 'probing'
   // The 8 s window counts from the latest probe, e.g. one started by allowing private access.
@@ -427,6 +427,9 @@ async function addSingle() {
   try {
     await testConnection(created.id)
   }
+  catch (e) {
+    notify((e as Error).message)
+  }
   finally {
     emit('close')
     await router.push(`/mcps/${created.id}`)
@@ -451,7 +454,7 @@ async function addConfig() {
     }
   }
   finally {
-    await refreshMcps()
+    await refreshMcps().catch(() => {})
   }
 
   notify(`${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added`)
@@ -697,6 +700,7 @@ function endpoint(server: McpDraft) {
               <input
                 v-model="server.name"
                 class="h-auto! border-0! bg-transparent! p-0! text-[13px]! font-semibold shadow-none!"
+                :disabled="!!existing(server) || unsupported(server)"
                 :aria-label="`Name of ${server.key}`"
                 maxlength="100"
               >
@@ -711,32 +715,34 @@ function endpoint(server: McpDraft) {
               <span v-else-if="typeof detected[server.key] === 'object' && (detected[server.key] as ProbeMcpOutput).auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
             </span>
-            <div v-for="variable in server.env.filter(item => item.missing)" :key="variable.key" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
-              <span class="shrink-0 font-mono text-2xs">{{ variable.key }}</span>
-              <input
-                v-model="variable.value"
-                type="password"
-                autocomplete="new-password"
-                class="py-2!"
-                :aria-label="`${variable.key} for ${server.name}`"
-                placeholder="Paste the value · stored encrypted"
-              >
-            </div>
-            <div v-if="needsToken(server) && !existing(server)" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
-              <span class="shrink-0 font-mono text-2xs">Bearer token</span>
-              <input
-                v-model="server.token"
-                type="password"
-                autocomplete="new-password"
-                class="py-2!"
-                :aria-label="`Token for ${server.name}`"
-                placeholder="Paste the token · stored encrypted"
-              >
-            </div>
-            <div v-if="needsPrivate(server) && !existing(server)" class="col-span-2 col-start-3 flex min-w-0 items-center justify-between gap-2 rounded-lg bg-warning-surface px-3 py-2 text-2xs text-warning phone:col-span-3 phone:col-start-2">
-              <span class="flex items-center gap-1.5"><Icon :name="Shield" :size="13" />Private address or plain HTTP</span>
-              <UiSwitch :model-value="!!privateAllowed[server.key]" :label="`Allow private network for ${server.name}`" @update:model-value="allowPrivateFor(server, $event)" />
-            </div>
+            <template v-if="!existing(server) && !unsupported(server)">
+              <div v-for="variable in server.env.filter(item => item.missing)" :key="variable.key" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
+                <span class="shrink-0 font-mono text-2xs">{{ variable.key }}</span>
+                <input
+                  v-model="variable.value"
+                  type="password"
+                  autocomplete="new-password"
+                  class="py-2!"
+                  :aria-label="`${variable.key} for ${server.name}`"
+                  placeholder="Paste the value · stored encrypted"
+                >
+              </div>
+              <div v-if="needsToken(server)" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
+                <span class="shrink-0 font-mono text-2xs">Bearer token</span>
+                <input
+                  v-model="server.token"
+                  type="password"
+                  autocomplete="new-password"
+                  class="py-2!"
+                  :aria-label="`Token for ${server.name}`"
+                  placeholder="Paste the token · stored encrypted"
+                >
+              </div>
+              <div v-if="needsPrivate(server)" class="col-span-2 col-start-3 flex min-w-0 items-center justify-between gap-2 rounded-lg bg-warning-surface px-3 py-2 text-2xs text-warning phone:col-span-3 phone:col-start-2">
+                <span class="flex items-center gap-1.5"><Icon :name="Shield" :size="13" />Private address or plain HTTP</span>
+                <UiSwitch :model-value="!!privateAllowed[server.key]" :label="`Allow private network for ${server.name}`" @update:model-value="allowPrivateFor(server, $event)" />
+              </div>
+            </template>
           </div>
         </div>
         <p v-if="parsed.kind === 'config'" class="flex gap-2.5 rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed text-accent">

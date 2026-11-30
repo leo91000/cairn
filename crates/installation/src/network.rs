@@ -167,6 +167,9 @@ pub(crate) async fn private_endpoint(url: &str) -> Result<bool> {
     let resolved = tokio::time::timeout(Duration::from_secs(10), endpoint(url))
         .await
         .map_err(|_| Error::gateway_timeout("MCP endpoint timed out."))??;
+    if resolved.addresses.iter().any(|a| metadata(a.ip())) {
+        return Err(Error::bad("Instance metadata endpoints are unavailable."));
+    }
     Ok(needs_private_network(&resolved.url, &resolved.addresses))
 }
 

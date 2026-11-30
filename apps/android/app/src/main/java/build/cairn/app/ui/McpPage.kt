@@ -226,7 +226,7 @@ private fun McpPage(
         reset(saved)
         refresh()
         notify("MCP enregistré")
-        if (retest)
+        if (retest && !(saved.auth == "oauth" && !saved.signedIn))
             try {
                 testConnection(saved.id)
             } catch (e: Exception) {

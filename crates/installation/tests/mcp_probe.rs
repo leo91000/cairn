@@ -183,10 +183,16 @@ async fn probe_reports_private_endpoints_before_connecting() {
     let origin = upstream().await;
 
     let refused = probe(&s, format!("{origin}/open/mcp"), false).await;
+    let metadata = probe(&s, "http://169.254.169.254/latest/meta-data/".into(), false).await;
     let unsupported = probe(&s, "ftp://example.com/mcp".into(), true).await;
 
     assert!(!refused.reachable && refused.private_network);
     assert_eq!(refused.error, PRIVATE_NETWORK);
+    assert!(!metadata.reachable && !metadata.private_network);
+    assert_eq!(
+        metadata.error,
+        "Instance metadata endpoints are unavailable."
+    );
     assert!(!unsupported.reachable && !unsupported.error.is_empty());
 
     let oversized = s

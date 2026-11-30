@@ -376,13 +376,13 @@ async function save() {
   // A command is never run implicitly: its test stays an explicit choice.
   const retest = draft.value.enabled && draft.value.transport === 'http' && (saved.state === 'connected' || !!draft.value.token)
   try {
-    await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
+    const updated = await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
     draft.value.token = ''
     draft.value.clientSecret = ''
     await refreshMcps()
     reset()
     notify('MCP saved')
-    if (retest)
+    if (retest && !(updated.auth === 'oauth' && !updated.signedIn))
       await testConnection(saved.id).catch(() => {})
   }
   catch (e) {

@@ -783,81 +783,87 @@ impl Mcps {
             transport: record::Transport::Http,
             ..McpServer::default()
         };
-        let mut output = ProbeMcpOutput::default();
         // One deadline for every step a probe takes: people wait on it while typing.
         let deadline = tokio::time::Instant::now() + PROBE_DEADLINE;
 
         let resolved =
             tokio::time::timeout_at(deadline, crate::network::private_endpoint(&server.url)).await;
-        match resolved {
-            Ok(Ok(private)) => output.private_network = private,
-            Ok(Err(error)) => {
-                output.error = failure_message(&error).to_owned();
-                return Ok(output);
-            }
-            Err(_) => {
-                output.error = PROBE_TIMED_OUT.to_owned();
-                return Ok(output);
-            }
-        }
-        if output.private_network && !server.allow_private_network {
-            output.error = PRIVATE_NETWORK_DISABLED.to_owned();
-            return Ok(output);
-        }
-
-        let private_network = output.private_network;
-        let inspected = tokio::time::timeout_at(deadline, async {
-            let mut output = ProbeMcpOutput {
-                private_network,
+        let output = match resolved {
+            Ok(Ok(true)) if !server.allow_private_network => ProbeMcpOutput {
+                private_network: true,
+                error: PRIVATE_NETWORK_DISABLED.to_owned(),
                 ..ProbeMcpOutput::default()
-            };
-            let denied = |error: &Error| crate::mcp_client::upstream_access_denied(error);
-            let answered =
-                crate::mcp_client::Client::connect_anonymous(s, &server, authorize.clone()).await;
-            let refusal = match answered {
-                Ok(mut client) => {
-                    output.reachable = true;
-                    output.name = announced_name(&client.server_info);
-                    let tools = client.discover().await;
-                    client.close().await;
-                    match tools {
-                        Ok(tools) => {
-                            output.tool_count = Some(tools.len().try_into().unwrap_or(u32::MAX));
-                            None
+            },
+            Ok(Ok(private_network)) => {
+                let inspected = tokio::time::timeout_at(deadline, async {
+                    let mut output = ProbeMcpOutput {
+                        private_network,
+                        ..ProbeMcpOutput::default()
+                    };
+                    let denied = |error: &Error| crate::mcp_client::upstream_access_denied(error);
+                    let answered =
+                        crate::mcp_client::Client::connect_anonymous(s, &server, authorize.clone())
+                            .await;
+                    let refusal = match answered {
+                        Ok(mut client) => {
+                            output.reachable = true;
+                            output.name = announced_name(&client.server_info);
+                            let tools = client.discover().await;
+                            client.close().await;
+                            match tools {
+                                Ok(tools) => {
+                                    output.tool_count =
+                                        Some(tools.len().try_into().unwrap_or(u32::MAX));
+                                    None
+                                }
+                                // Discovery can be public while the catalogue asks for credentials.
+                                Err(error) if denied(&error) => Some(error),
+                                Err(error) => {
+                                    output.error = failure_message(&error).to_owned();
+                                    None
+                                }
+                            }
                         }
-                        // Discovery can be public while the catalogue asks for credentials.
-                        Err(error) if denied(&error) => Some(error),
+                        Err(error) if denied(&error) => {
+                            output.reachable = true;
+                            Some(error)
+                        }
                         Err(error) => {
                             output.error = failure_message(&error).to_owned();
                             None
                         }
+                    };
+                    if refusal.is_some() {
+                        output.auth = if crate::mcp_oauth::offers_oauth(
+                            s,
+                            &server,
+                            authorize.clone(),
+                        )
+                        .await
+                        {
+                            AuthKind::OAuth
+                        } else {
+                            AuthKind::Bearer
+                        };
                     }
-                }
-                Err(error) if denied(&error) => {
-                    output.reachable = true;
-                    Some(error)
-                }
-                Err(error) => {
-                    output.error = failure_message(&error).to_owned();
-                    None
-                }
-            };
-            if refusal.is_some() {
-                output.auth = if crate::mcp_oauth::offers_oauth(s, &server, authorize.clone()).await
-                {
-                    AuthKind::OAuth
-                } else {
-                    AuthKind::Bearer
-                };
+                    output
+                })
+                .await;
+                inspected.unwrap_or_else(|_| ProbeMcpOutput {
+                    private_network,
+                    error: PROBE_TIMED_OUT.to_owned(),
+                    ..ProbeMcpOutput::default()
+                })
             }
-            output
-        })
-        .await;
-        let output = inspected.unwrap_or_else(|_| ProbeMcpOutput {
-            private_network,
-            error: PROBE_TIMED_OUT.to_owned(),
-            ..ProbeMcpOutput::default()
-        });
+            Ok(Err(error)) => ProbeMcpOutput {
+                error: failure_message(&error).to_owned(),
+                ..ProbeMcpOutput::default()
+            },
+            Err(_) => ProbeMcpOutput {
+                error: PROBE_TIMED_OUT.to_owned(),
+                ..ProbeMcpOutput::default()
+            },
+        };
 
         // Failures above may come from a revoked caller: never answer one.
         authorize.recheck().await?;
