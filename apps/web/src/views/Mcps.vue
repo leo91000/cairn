@@ -33,6 +33,7 @@ import {
   checkedLabel,
   connectionFix,
   connectionHealth,
+  credentialsReason,
   enabledToolCount,
   endpointLabel,
   needsAttention,
@@ -52,7 +53,7 @@ const busy = ref<Record<string, 'test' | 'connect'>>({})
 const healthLabels: Record<ConnectionHealth, string> = {
   'error': 'Connection error',
   'sign-in': 'Sign in required',
-  'credentials': 'Credentials rejected',
+  'credentials': 'Credentials required',
   'untested': 'Not tested',
   'connected': 'Connected',
   'off': 'Off',
@@ -138,11 +139,8 @@ function reason(item: McpView) {
     return `Sign in to ${item.name} so agents can discover and call its tools.`
   if (health === 'untested')
     return 'Test the connection to discover its tools.'
-  if (health === 'credentials') {
-    return item.auth === 'bearer'
-      ? 'The server rejected the saved token. Replace it so agents can call its tools.'
-      : 'The server now asks for credentials. Choose how Cairn signs in.'
-  }
+  if (health === 'credentials')
+    return credentialsReason(item)
 
   const when = item.checkedAt ? ` · ${relative(item.checkedAt)}` : ''
   return `${item.error || 'The connection failed.'}${when}`

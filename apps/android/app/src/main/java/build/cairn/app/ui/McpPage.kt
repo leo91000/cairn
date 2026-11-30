@@ -40,17 +40,10 @@ import build.cairn.contracts.disconnectMcp
 import build.cairn.contracts.listMcps
 import build.cairn.contracts.updateMcp
 
-// Saved instance state stays small and free of typed secrets: see savedBaseline and savedDraft.
-private val baselineSaver =
-    Saver<MutableState<Mcp>, String>(
-        save = { savedBaseline(it.value) },
-        restore = { mutableStateOf(restoredBaseline(it)) },
-    )
-
-private val draftSaver =
-    Saver<MutableState<McpPageDraft>, String>(
-        save = { savedDraft(it.value) },
-        restore = { mutableStateOf(restoredDraft(it)) },
+private val editSaver =
+    Saver<MutableState<McpPageEdit>, String>(
+        save = { savedMcpPageEdit(it.value) },
+        restore = { mutableStateOf(restoredMcpPageEdit(it)) },
     )
 
 /**
@@ -130,11 +123,13 @@ private fun McpPage(
     navigate: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    var baseline by rememberSaveable(saver = baselineSaver) { mutableStateOf(connection) }
-    // Saved state keeps the draft without typed secrets; memory keeps them across rotation.
-    val savedDraftState =
-        rememberSaveable(saver = draftSaver) { mutableStateOf(McpPageDraft.of(connection)) }
-    var draft by rememberInMemory("mcp-page-draft-${connection.id}", savedDraftState)
+    val savedEdit =
+        rememberSaveable(saver = editSaver) {
+            mutableStateOf(McpPageEdit(connection, McpPageDraft.of(connection)))
+        }
+    // Keep the baseline and draft together across rotation and process death.
+    var editing by rememberInMemory("mcp-page-draft-${connection.id}", savedEdit)
+    val (baseline, draft) = editing
     val missing = draft.missingValues()
     var section by rememberSaveable {
         mutableStateOf(McpSection.entries.find { it.name == initialSection }?.name)
@@ -148,8 +143,7 @@ private fun McpPage(
     // against its revision, so a change made elsewhere meanwhile is a conflict, not a silent
     // overwrite. A refresh adopts the new version unless the person is editing.
     fun reset(to: Mcp) {
-        baseline = to
-        draft = McpPageDraft.of(to)
+        editing = McpPageEdit(to, McpPageDraft.of(to))
     }
     // A late list refresh never takes the page back to an older revision than it already has.
     val stale = connection.id == baseline.id && connection.revision < baseline.revision
@@ -211,7 +205,7 @@ private fun McpPage(
 
     fun edit(next: McpPageDraft) {
         if (vm.state.value.busy || oauth != null) return
-        draft = next.clearCredentialsForChangedEndpoint(draft)
+        editing = editing.copy(draft = next.clearCredentialsForChangedEndpoint(editing.draft))
     }
 
     fun save() = vm.perform {
@@ -424,13 +418,13 @@ private fun McpPage(
                     // Only advance the draft past our own removal. An intervening edit must
                     // still conflict.
                     val fresh = vm.state.value.mcps.find { it.id == connection.id }
+                    val current = editing
                     if (
                         fresh != null &&
-                            fresh.revision == baseline.revision + 1 &&
-                            draft.changes(baseline).isNotEmpty()
+                            fresh.revision == current.baseline.revision + 1 &&
+                            current.draft.changes(current.baseline).isNotEmpty()
                     ) {
-                        baseline = fresh
-                        draft = draft.rebased(fresh)
+                        editing = McpPageEdit(fresh, current.draft.rebased(fresh))
                     }
                     notify("Identifiants retirés")
                 }
@@ -915,13 +909,13 @@ private fun ServerSection(
         SecretField(
             when {
                 row.saved -> "Valeur (vide = conserver)"
-                row.value.isEmpty() && row.key.isNotBlank() -> "Valeur à renseigner"
+                row.needsValue -> "Valeur à renseigner"
                 else -> "Valeur"
             },
             row.value,
             enabled = enabled,
         ) {
-            edit(row.copy(value = it))
+            edit(row.copy(value = it, needsValue = false))
         }
         TextButton(
             enabled = enabled,

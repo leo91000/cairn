@@ -193,10 +193,13 @@ class McpInputTest {
         assertEquals(listOf(McpVariable("EXTRA", "y", false)), mergeCommandVariables(typed, next))
 
         // The same variable keeps what was typed for it; a placeholder stays to fill.
+        val placeholders =
+            (parseMcpInput("TOKEN=<t> npx -y pkg --flag") as McpPaste.Command).draft.env
         val withToken =
             mergeCommandVariables(
                 listOf(McpVariable("TOKEN", "secret", true, pasted = true)),
-                (parseMcpInput("TOKEN=<t> npx -y pkg --flag") as McpPaste.Command).draft.env,
+                placeholders,
+                placeholders,
             )
         assertEquals(listOf(McpVariable("TOKEN", "secret", true, pasted = true)), withToken)
     }
@@ -209,6 +212,8 @@ class McpInputTest {
 
         val next = listOf(McpVariable("TOKEN", "new-fixture", false))
         assertEquals("new-fixture", mergeCommandVariables(typed, next, pasted).single().value)
+        val placeholder = listOf(McpVariable("TOKEN", "", true))
+        assertEquals("", mergeCommandVariables(typed, placeholder, pasted).single().value)
     }
 
     @Test
@@ -284,6 +289,8 @@ class McpInputTest {
         assertEquals(listOf(McpVariable("ENV", "last", false)), parsed.draft.env)
         assertFalse(hasDuplicateEnvironment(parsed.draft.env))
         assertTrue(hasDuplicateEnvironment(parsed.draft.env + McpVariable(" ENV ", "typed", false)))
+        val blank = parseMcpInput("EMPTY= node server.js") as McpPaste.Command
+        assertEquals(listOf(McpVariable("EMPTY", "", false)), blank.draft.env)
     }
 
     @Test

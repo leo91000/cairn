@@ -1251,11 +1251,14 @@ pub async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
             if s.mcps.capture_native_callback(s, &parameters).await? {
                 return Ok(json!({ "result": "native" }));
             }
-            let result = s
+            let outcome = s
                 .mcps
-                .callback(s, &parameters, oauth_binding(input)?)
+                .callback_outcome(s, &parameters, oauth_binding(input)?)
                 .await?;
-            Ok(json!({ "result": result }))
+            Ok(json!({
+                "result": outcome.result,
+                "connectionId": outcome.connection_id,
+            }))
         }
         _ => {
             let (name, body) = match (input.method.as_str(), segments.as_slice()) {

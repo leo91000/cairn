@@ -188,12 +188,15 @@ watch(() => JSON.stringify(single.value), (_, previous) => {
     // by hand; variables of an earlier command line go away with it.
     const typed = new Map(env.value.map(variable => [variable.key.trim(), variable]))
     const previousServer = JSON.parse(previous) as McpDraft | null
-    const pastedValues = new Map(previousServer?.env.map(variable => [variable.key, variable.value]))
+    const pastedValues = new Map(previousServer?.env.map(variable => [variable.key, variable]))
     const parsedKeys = new Set(server.env.map(variable => variable.key))
     env.value = [
       ...server.env.map((variable) => {
-        const changed = variable.value && variable.value !== pastedValues.get(variable.key)
-        const value = changed ? variable.value : typed.get(variable.key)?.value ?? variable.value
+        const previousValue = pastedValues.get(variable.key)
+        const draft = typed.get(variable.key)
+        const keep = (previousValue?.value === variable.value && previousValue.missing === variable.missing)
+          || (previousValue === undefined && variable.missing && draft && !draft.pasted)
+        const value = keep ? draft?.value ?? variable.value : variable.value
         return { ...variable, value, pasted: true }
       }),
       ...env.value.filter(variable => !variable.pasted && !parsedKeys.has(variable.key.trim())),
@@ -373,7 +376,7 @@ const choices = computed(() => [
   },
 ])
 
-const missingSingle = computed(() => env.value.filter(variable => variable.key.trim() && !variable.value).length)
+const missingSingle = computed(() => env.value.filter(variable => variable.key.trim() && variable.missing && !variable.value).length)
 const duplicateSingle = computed(() => hasDuplicateEnvironment(env.value))
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && !existing(server) && !unsupported(server)))
 const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
@@ -628,7 +631,7 @@ function endpoint(server: McpDraft) {
           </p>
           <div v-if="privateAddress" class="grid gap-2.5 rounded-xl bg-warning-surface px-4 py-3 text-xs leading-relaxed text-warning">
             <p class="flex gap-2.5">
-              <Icon :name="Shield" :size="16" class="mt-px shrink-0" /><span><strong>This address is on your private network or uses plain HTTP.</strong> Cairn blocks such addresses unless you trust this server.</span>
+              <Icon :name="Shield" :size="16" class="mt-px shrink-0" /><span><strong>The server or its sign-in provider uses a private network address or plain HTTP.</strong> Enable access if you trust this server.</span>
             </p>
             <div class="flex items-center justify-between gap-3 pl-6.5 font-semibold text-ink">
               Allow private network

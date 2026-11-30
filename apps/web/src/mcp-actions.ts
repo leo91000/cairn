@@ -11,8 +11,6 @@ import {
 } from './api'
 import { beaconOrigin } from './beacon-location'
 
-const OAUTH_RETURN = 'cairn.mcp.oauth-return'
-
 /** Where providers send people back after OAuth: one URL per installation. */
 export function mcpCallbackUrl() {
   return state.mcps.find(item => item.callbackUrl)?.callbackUrl
@@ -37,24 +35,7 @@ export async function signIn(id: string) {
   const item = state.mcps.find(entry => entry.id === id)
   if (item)
     item.state = 'needs-auth'
-  try {
-    sessionStorage.setItem(OAUTH_RETURN, id)
-  }
-  catch {}
-
   redirect(result.url)
-}
-
-/** The connection whose sign-in just completed in this tab, once. */
-export function takeOAuthReturn() {
-  try {
-    const id = sessionStorage.getItem(OAUTH_RETURN)
-    sessionStorage.removeItem(OAUTH_RETURN)
-    return id
-  }
-  catch {
-    return null
-  }
 }
 
 export const oauthMessages: Record<string, string> = {

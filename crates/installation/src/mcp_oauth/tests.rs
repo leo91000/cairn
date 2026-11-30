@@ -6,6 +6,26 @@ use crate::common::{
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
+#[tokio::test]
+async fn advertised_private_metadata_requires_the_private_network_grant() {
+    let root = TempDir::new().unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
+    let server = McpServer {
+        url: "https://public.example.test/mcp".into(),
+        ..McpServer::default()
+    };
+    let mut challenge = HeaderMap::new();
+    challenge.insert(
+        reqwest::header::WWW_AUTHENTICATE,
+        HeaderValue::from_static(r#"Bearer resource_metadata="https://127.0.0.1/metadata""#),
+    );
+
+    let error = verify_oauth_metadata(&s, &server, &challenge, Authorization::new(&s, |_| Ok(())))
+        .await
+        .unwrap_err();
+    assert!(network::requires_private_network(&error));
+}
+
 async fn publish_fixture(s: &Service, origin: &str, installation: &str) -> String {
     let id = cairn_protocol::mcp_oauth::client_metadata_url(origin, installation);
     let callback = cairn_protocol::mcp_oauth::callback_url(origin, installation);

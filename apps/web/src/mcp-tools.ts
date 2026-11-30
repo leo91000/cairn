@@ -104,11 +104,13 @@ export function agentsWithAccess(agents: Agent[], connection: Pick<McpView, 'id'
 
 export type ConnectionHealth = 'error' | 'sign-in' | 'credentials' | 'untested' | 'connected' | 'off'
 
-type HealthFields = Pick<McpView, 'enabled' | 'state' | 'auth' | 'signedIn'>
+type HealthFields = Pick<McpView, 'enabled' | 'state' | 'auth' | 'signedIn' | 'hasToken'>
 
 export function connectionHealth(connection: HealthFields): ConnectionHealth {
   if (!connection.enabled)
     return 'off'
+  if (connection.auth === 'bearer' && !connection.hasToken)
+    return 'credentials'
   if (connection.state === 'error')
     return 'error'
   if (connection.auth === 'oauth' && (connection.state === 'needs-auth' || (connection.state === 'untested' && !connection.signedIn)))
@@ -127,16 +129,27 @@ export function needsAttention(connection: HealthFields) {
 export type ConnectionFix = 'sign-in' | 'replace-token' | 'choose-sign-in'
 
 /** The action that repairs a connection's sign-in, besides testing it again. */
-export function connectionFix(connection: HealthFields & Pick<McpView, 'transport'>): ConnectionFix | null {
+export function connectionFix(connection: HealthFields & Pick<McpView, 'transport' | 'error'>): ConnectionFix | null {
   const health = connectionHealth(connection)
-  // A plain error is a network or server failure: signing in again would not fix it.
-  if (connection.transport === 'stdio' || !['sign-in', 'credentials'].includes(health))
+  if (connection.transport === 'stdio' || health === 'off')
+    return null
+  if (connection.auth === 'bearer' && connection.error === 'The MCP server refused access.')
+    return 'replace-token'
+  if (!['sign-in', 'credentials'].includes(health))
     return null
   if (connection.auth === 'oauth')
     return 'sign-in'
   if (connection.auth === 'bearer')
     return 'replace-token'
   return health === 'credentials' ? 'choose-sign-in' : null
+}
+
+export function credentialsReason(connection: Pick<McpView, 'auth' | 'hasToken'>) {
+  if (connection.auth !== 'bearer')
+    return 'The server now asks for credentials. Choose how Cairn signs in.'
+  return connection.hasToken
+    ? 'The server rejected the saved token. Replace it so agents can call its tools.'
+    : 'Add an API token so agents can call the server’s tools.'
 }
 
 /** Host and path, or the command line, as the list shows them. */

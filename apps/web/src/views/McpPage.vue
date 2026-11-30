@@ -64,6 +64,7 @@ import {
   checkedLabel,
   connectionFix,
   connectionHealth,
+  credentialsReason,
   enabledToolCount,
   endpointLabel,
   groupTools,
@@ -276,7 +277,7 @@ const fix = computed(() => connection.value ? connectionFix(connection.value) : 
 const healthLabels: Record<ConnectionHealth, string> = {
   'error': 'Connection error',
   'sign-in': 'Sign in required',
-  'credentials': 'Credentials rejected',
+  'credentials': 'Credentials required',
   'untested': 'Not tested',
   'connected': 'Connected',
   'off': 'Off',
@@ -375,9 +376,6 @@ function payload(): McpReplacementInput {
   if (stdio) {
     if (new Set(rows.map(row => row.key.trim())).size !== rows.length)
       throw new Error('Environment variable names must be unique.')
-    const empty = rows.find(row => !row.saved && !row.value)
-    if (empty)
-      throw new Error(`Enter a value for ${empty.key.trim()}.`)
     if (rows.some(row => !/^[A-Z_]\w*$/i.test(row.key.trim())))
       throw new Error('Environment variable names use letters, digits and underscores, and cannot start with a digit.')
   }
@@ -739,7 +737,7 @@ const accountState = computed(() => {
                 Test the connection to discover its tools.
               </template>
               <template v-else-if="health === 'credentials'">
-                {{ connection.auth === 'bearer' ? 'The server rejected the saved token. Replace it so agents can call its tools.' : 'The server now asks for credentials. Choose how Cairn signs in.' }}
+                {{ credentialsReason(connection) }}
               </template>
               <template v-else>
                 {{ connection.error || 'The last check failed.' }}

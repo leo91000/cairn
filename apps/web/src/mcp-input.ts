@@ -187,7 +187,7 @@ function commandDraft(line: string) {
   while (parts.length > 1 && /^[A-Z_]\w*=/i.test(parts[0]!)) {
     const [key, ...value] = parts.shift()!.split('=')
     const text = value.join('=')
-    const missing = isPlaceholder(text)
+    const missing = !!text.trim() && isPlaceholder(text)
     env.set(key!, { key: key!, value: missing ? '' : text, missing })
   }
 
@@ -262,7 +262,7 @@ function configDraft(key: string, value: unknown): McpDraft | null {
       args,
       env: environment.map(([name, text]) => {
         const valueText = typeof text === 'string' ? text : String(text ?? '')
-        const missing = isPlaceholder(valueText)
+        const missing = text == null || (!!valueText.trim() && isPlaceholder(valueText))
         return { key: name, value: missing ? '' : valueText, missing }
       }),
     })

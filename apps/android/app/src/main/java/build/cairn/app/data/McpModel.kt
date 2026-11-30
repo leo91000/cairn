@@ -108,7 +108,7 @@ fun agentsWithAccess(agents: List<Agent>, connection: Mcp): List<AgentAccess> {
 enum class McpHealth(val label: String) {
     ERROR("Erreur de connexion"),
     SIGN_IN("Connexion requise"),
-    CREDENTIALS("Identifiants refusés"),
+    CREDENTIALS("Identifiants requis"),
     UNTESTED("Non testé"),
     CONNECTED("Connecté"),
     OFF("Désactivé"),
@@ -117,6 +117,7 @@ enum class McpHealth(val label: String) {
 fun connectionHealth(connection: Mcp): McpHealth =
     when {
         !connection.enabled -> McpHealth.OFF
+        connection.auth == "bearer" && !connection.hasToken -> McpHealth.CREDENTIALS
         connection.state == "error" -> McpHealth.ERROR
         connection.auth == "oauth" &&
             (connection.state == "needs-auth" ||
@@ -141,12 +142,10 @@ enum class McpFix(val label: String) {
 
 fun connectionFix(connection: Mcp): McpFix? {
     val health = connectionHealth(connection)
-    // A plain error is a network or server failure: signing in again would not fix it.
-    if (
-        connection.transport == "stdio" ||
-            health !in setOf(McpHealth.SIGN_IN, McpHealth.CREDENTIALS)
-    )
-        return null
+    if (connection.transport == "stdio" || health == McpHealth.OFF) return null
+    if (connection.auth == "bearer" && connection.error == "The MCP server refused access.")
+        return McpFix.REPLACE_TOKEN
+    if (health !in setOf(McpHealth.SIGN_IN, McpHealth.CREDENTIALS)) return null
     return when {
         connection.auth == "oauth" -> McpFix.SIGN_IN
         connection.auth == "bearer" -> McpFix.REPLACE_TOKEN
@@ -157,9 +156,14 @@ fun connectionFix(connection: Mcp): McpFix? {
 
 /** Why a server refuses its credentials, as the list and the page say it. */
 fun credentialsReason(connection: Mcp) =
-    if (connection.auth == "bearer")
-        "Le serveur a refusé le jeton enregistré. Remplacez-le pour que les agents puissent appeler ses outils."
-    else "Le serveur demande maintenant des identifiants. Choisissez comment Cairn se connecte."
+    when {
+        connection.auth != "bearer" ->
+            "Le serveur demande maintenant des identifiants. Choisissez comment Cairn se connecte."
+        !connection.hasToken ->
+            "Ajoutez un jeton d’API pour que les agents puissent appeler les outils du serveur."
+        else ->
+            "Le serveur a refusé le jeton enregistré. Remplacez-le pour que les agents puissent appeler ses outils."
+    }
 
 /** The OAuth account's state on the connection page; empty for other sign-ins. */
 fun accountState(connection: Mcp): String =
@@ -207,7 +211,12 @@ enum class McpChange(val section: McpSection?) {
 }
 
 @Serializable
-data class McpEnvRow(val key: String, val value: String = "", val saved: Boolean = false)
+data class McpEnvRow(
+    val key: String,
+    val value: String = "",
+    val saved: Boolean = false,
+    val needsValue: Boolean = false,
+)
 
 /** A connection page's edits, saved together with the connection's revision. */
 @Serializable
@@ -246,24 +255,35 @@ data class McpPageDraft(
     }
 }
 
-/**
- * What a connection page keeps in saved instance state for the version its draft started from:
- * never the tool catalogue, which can hold a thousand schemas and come from the live connection.
- */
-fun savedBaseline(baseline: Mcp): String =
-    wireJson.encodeToString(Mcp.serializer(), baseline.copy(tools = emptyList()))
+@Serializable data class McpPageEdit(val baseline: Mcp, val draft: McpPageDraft)
 
-fun restoredBaseline(saved: String): Mcp = wireJson.decodeFromString(Mcp.serializer(), saved)
-
-/** The draft in saved instance state: typed secrets are never kept and must be typed again. */
-fun savedDraft(draft: McpPageDraft): String =
-    wireJson.encodeToString(
-        McpPageDraft.serializer(),
-        draft.copy(token = "", clientSecret = "", env = draft.env.map { it.copy(value = "") }),
+/** Keep only settings that can safely be restored together with their original revision. */
+fun savedMcpPageEdit(edit: McpPageEdit): String? {
+    val (baseline, draft) = edit
+    if (
+        endpointHoldsSecret(baseline.url, baseline.command, baseline.args) ||
+            endpointHoldsSecret(draft.url, draft.command, draft.args)
     )
+        return null
 
-fun restoredDraft(saved: String): McpPageDraft =
-    wireJson.decodeFromString(McpPageDraft.serializer(), saved)
+    val variables =
+        draft.env.map { row ->
+            row.copy(
+                value = "",
+                needsValue = row.needsValue || (!row.saved && row.value.isNotEmpty()),
+            )
+        }
+    return wireJson.encodeToString(
+        McpPageEdit.serializer(),
+        McpPageEdit(
+            baseline.copy(tools = emptyList()),
+            draft.copy(token = "", clientSecret = "", env = variables),
+        ),
+    )
+}
+
+fun restoredMcpPageEdit(saved: String): McpPageEdit =
+    wireJson.decodeFromString(McpPageEdit.serializer(), saved)
 
 /**
  * After this page removed the credentials (a new revision without environment secrets), unsaved
@@ -320,7 +340,9 @@ private val ENV_NAME = Regex("[A-Za-z_]\\w*")
  */
 fun McpPageDraft.missingValues(): List<String> =
     if (transport != "stdio") emptyList()
-    else env.filter { !it.saved && it.key.isNotBlank() && it.value.isEmpty() }.map { it.key.trim() }
+    else
+        env.filter { it.needsValue && it.key.isNotBlank() && it.value.isEmpty() }
+            .map { it.key.trim() }
 
 /**
  * Whether the edit changes the endpoint's identity (address, sign-in, client or scopes), for which

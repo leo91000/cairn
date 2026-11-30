@@ -161,6 +161,19 @@ fn needs_private_network(url: &url::Url, addresses: &[SocketAddr]) -> bool {
     url.scheme() != "https" || addresses.iter().any(|a| private(a.ip()))
 }
 
+pub(crate) const PRIVATE_NETWORK_DISABLED: &str =
+    "Private network access is disabled for this connection.";
+
+const PRIVATE_NETWORK_CODE: &str = "mcp-private-network-disabled";
+
+pub(crate) fn private_network_disabled() -> Error {
+    Error::coded(400, PRIVATE_NETWORK_CODE, PRIVATE_NETWORK_DISABLED)
+}
+
+pub(crate) fn requires_private_network(error: &Error) -> bool {
+    error.code.as_deref() == Some(PRIVATE_NETWORK_CODE)
+}
+
 /// Whether connecting to `url` requires private network access: plain HTTP,
 /// or a name that resolves to a private address.
 pub(crate) async fn private_endpoint(url: &str) -> Result<bool> {
@@ -189,13 +202,14 @@ pub(crate) async fn fetch_with_response_limit(
             hostname,
             addresses,
         } = endpoint(url).await?;
-        if addresses.is_empty() || (!allow_private && needs_private_network(&url, &addresses)) {
-            return Err(Error::bad(
-                "Private network access is disabled for this connection.",
-            ));
+        if addresses.is_empty() {
+            return Err(Error::bad_gateway("Unable to resolve MCP endpoint."));
         }
         if addresses.iter().any(|a| metadata(a.ip())) {
             return Err(Error::bad("Instance metadata endpoints are unavailable."));
+        }
+        if !allow_private && needs_private_network(&url, &addresses) {
+            return Err(private_network_disabled());
         }
         // DNS and network policy are checked on every request, before consulting
         // the pool. Connections are reusable only for the same validated IP set.

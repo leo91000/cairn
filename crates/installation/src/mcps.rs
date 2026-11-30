@@ -6,6 +6,7 @@ use crate::{
     auth::{hex_digest, token},
     config::{id, now},
     error::{Error, Result, required},
+    network::{PRIVATE_NETWORK_DISABLED, requires_private_network},
     run_status::RunStatus,
     service::{Service, allowed, covers, policy},
     store::Db,
@@ -36,7 +37,6 @@ const RESERVED_ENV: [&str; 6] = [
 /// How long a probe may take in all, from resolving the address to its OAuth checks.
 const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-const PRIVATE_NETWORK_DISABLED: &str = "Private network access is disabled for this connection.";
 const PROBE_TIMED_OUT: &str = "The server took too long to answer.";
 
 /// Failures whose message is safe and useful to show as the connection error.
@@ -104,6 +104,8 @@ fn failure_message(error: &Error) -> &str {
         &error.message
     } else if error.is_unauthorized() {
         "Sign in to connect this server."
+    } else if crate::mcp_client::upstream_access_denied(error) {
+        "The MCP server refused access."
     } else {
         "Could not connect. Check the endpoint, credentials, and server availability."
     }
@@ -828,7 +830,7 @@ impl Mcps {
                         // Discovery can be public while the catalogue asks for credentials.
                         Err(error) if crate::mcp_client::upstream_access_denied(&error) => {
                             output.reachable = true;
-                            output.auth = if crate::mcp_oauth::offers_oauth(
+                            match crate::mcp_oauth::verify_oauth_metadata(
                                 s,
                                 &server,
                                 &challenge,
@@ -836,12 +838,16 @@ impl Mcps {
                             )
                             .await
                             {
-                                AuthKind::OAuth
-                            } else {
-                                AuthKind::Bearer
-                            };
+                                Ok(()) => output.auth = AuthKind::OAuth,
+                                Err(error) if requires_private_network(&error) => {
+                                    output.private_network = true;
+                                    output.error = PRIVATE_NETWORK_DISABLED.to_owned();
+                                }
+                                Err(_) => output.auth = AuthKind::Bearer,
+                            }
                         }
                         Err(error) => {
+                            output.private_network |= requires_private_network(&error);
                             output.error = failure_message(&error).to_owned();
                         }
                     }

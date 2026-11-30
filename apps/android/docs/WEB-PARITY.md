@@ -77,11 +77,17 @@ saved variables are dropped and entered replacements stay in the draft. A remote
 was connected, or that received a new token, is tested again after saving when its sign-in is
 ready. Each automatic test is bound to the configuration just saved or added. Testing a command
 requires an explicit test or add action.
+An explicit empty environment value can be saved. Android asks again for newly
+typed values removed from a restored draft. Android keeps edits whose endpoint
+or arguments look like credentials in memory across rotation and clears them
+when the process ends.
+
 Health follows the same rules on both platforms: OAuth connections without stored tokens
-(`signedIn`) or asked to sign in again need a sign-in; any other `needs-auth` connection shows
-« Identifiants refusés » and is fixed in the Connexion section (« Remplacer le jeton » for a
+(`signedIn`) or asked to sign in again need a sign-in; a bearer connection
+without a token or any other `needs-auth` connection shows
+« Identifiants requis » and is fixed in the Connexion section (« Remplacer le jeton » for a
 token, « Choisir la connexion » without sign-in), never by an OAuth sign-in; a plain connection
-error is only retried, since neither fixes a network or server failure. Unconnected OAuth
+error is retried. An upstream refusal on a bearer connection also offers token settings. Unconnected OAuth
 connections without a manual client ID also offer a direct shortcut to OAuth settings on both
 platforms so a person can enter a provider-issued client ID if CIMD or automatic registration is
 refused, and the Client ID field explains this fallback. The OAuth callback URL is
@@ -89,7 +95,7 @@ the connection's, or the installation's (`{beacon}/installations/{id}/mcps/callb
 connection exists. Adding starts from
 one field that accepts a URL, a command line or an `mcpServers` / `servers` / `mcp.servers`
 configuration, read as strictly as `JSON.parse` (bare words are refused): URLs are probed with `POST /mcps/probe` to prefill the name and pre-select the
-detected sign-in, the private-network switch appears only for private addresses and blocks
+detected sign-in, the private-network switch appears for private server or OAuth metadata addresses and blocks
 adding until allowed, and adding waits for the probe since the detected sign-in decides what is
 saved, for at most 8 seconds: a slow server can then be added with the sign-in chosen, and a
 late answer still updates the detection; a URL edited or replaced before its probe is not

@@ -84,6 +84,7 @@ it('names connection health and endpoints the way the list shows them', () => {
     state: 'untested',
     auth: 'none',
     signedIn: false,
+    hasToken: true,
     ...fields,
   })
   expect(health({ enabled: false, state: 'error' })).toBe('off')
@@ -92,6 +93,7 @@ it('names connection health and endpoints the way the list shows them', () => {
   expect(health({ auth: 'oauth', signedIn: true })).toBe('untested')
   expect(health({ auth: 'oauth', signedIn: true, state: 'needs-auth' })).toBe('sign-in')
   expect(health({ auth: 'bearer' })).toBe('untested')
+  expect(health({ auth: 'bearer', hasToken: false })).toBe('credentials')
   expect(health({ auth: 'oauth', state: 'connected' })).toBe('connected')
   // A rejected token is not fixed by an OAuth sign-in.
   expect(health({ auth: 'bearer', state: 'needs-auth' })).toBe('credentials')
@@ -100,7 +102,9 @@ it('names connection health and endpoints the way the list shows them', () => {
     state: 'needs-auth',
     auth: 'none',
     signedIn: false,
+    hasToken: true,
     transport: 'http',
+    error: '',
     ...fields,
   })
   expect(fix({ auth: 'bearer' })).toBe('replace-token')
@@ -108,6 +112,8 @@ it('names connection health and endpoints the way the list shows them', () => {
   expect(fix({ auth: 'oauth' })).toBe('sign-in')
   expect(fix({ auth: 'oauth', state: 'error' })).toBeNull()
   expect(fix({ auth: 'bearer', state: 'error' })).toBeNull()
+  expect(fix({ auth: 'bearer', state: 'error', error: 'The MCP server refused access.' })).toBe('replace-token')
+  expect(fix({ auth: 'bearer', state: 'untested', hasToken: false })).toBe('replace-token')
   expect(fix({ auth: 'none', state: 'error' })).toBeNull()
   expect(fix({ transport: 'stdio' })).toBeNull()
   expect(fix({ auth: 'oauth', state: 'connected' })).toBeNull()

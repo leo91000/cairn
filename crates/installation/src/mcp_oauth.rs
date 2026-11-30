@@ -77,14 +77,15 @@ async fn get(
 fn valid_url(server: &McpServer, value: &str) -> Result<url::Url> {
     let invalid = || Error::bad("Unsupported authorization URL.");
     let url = url::Url::parse(value).map_err(|_| invalid())?;
-    let insecure = !server.allow_private_network && url.scheme() != "https";
     if !["http", "https"].contains(&url.scheme())
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
-        || insecure
     {
         return Err(invalid());
+    }
+    if !server.allow_private_network && url.scheme() != "https" {
+        return Err(network::private_network_disabled());
     }
     Ok(url)
 }
@@ -233,25 +234,39 @@ async fn protected_resource(
 
 /// Whether an endpoint that refused anonymous access offers OAuth sign-in:
 /// it publishes protected resource metadata naming an authorization server.
-pub(crate) async fn offers_oauth(
+pub(crate) async fn verify_oauth_metadata(
     s: &Service,
     server: &McpServer,
     challenge: &HeaderMap,
     authorize: Authorization,
-) -> bool {
-    let resource = async {
-        let (endpoint, resource) = resource_endpoint(server)?;
-        let advertised = match advertised_metadata(challenge)? {
-            Some(url) => Some(url),
-            // A public discovery response can advertise OAuth independently of the denial.
-            None => probe(server, &resource, authorize.clone())
-                .await
-                .unwrap_or_default(),
-        };
-        protected_resource(s, server, &endpoint, &resource, advertised, authorize).await
+) -> Result<()> {
+    let (endpoint, resource) = resource_endpoint(server)?;
+    let advertised = match advertised_metadata(challenge)? {
+        Some(url) => Some(url),
+        // A public discovery response can advertise OAuth independently of the denial.
+        None => probe(server, &resource, authorize.clone())
+            .await
+            .unwrap_or_default(),
+    };
+    let metadata = protected_resource(
+        s,
+        server,
+        &endpoint,
+        &resource,
+        advertised,
+        authorize.clone(),
+    )
+    .await?;
+    if !server.allow_private_network {
+        authorize.recheck().await?;
+        if network::private_endpoint(&metadata.authorization_server)
+            .await
+            .is_ok_and(|private| private)
+        {
+            return Err(network::private_network_disabled());
+        }
     }
-    .await;
-    resource.is_ok()
+    Ok(())
 }
 
 fn resource_endpoint(server: &McpServer) -> Result<(url::Url, String)> {
@@ -819,6 +834,11 @@ fn authorization_url(
 
 use cairn_contracts::McpConnectionStatus as NativeCallback;
 
+pub(crate) struct CallbackOutcome {
+    pub(crate) result: String,
+    pub(crate) connection_id: String,
+}
+
 impl Mcps {
     pub async fn connect(&self, s: &Service, id: &str, session: &str) -> Result<Value> {
         self.connect_mode(s, id, session, false).await
@@ -986,6 +1006,15 @@ impl Mcps {
         parameters: &HashMap<String, String>,
         session: &str,
     ) -> Result<String> {
+        Ok(self.callback_outcome(s, parameters, session).await?.result)
+    }
+
+    pub(crate) async fn callback_outcome(
+        &self,
+        s: &Service,
+        parameters: &HashMap<String, String>,
+        session: &str,
+    ) -> Result<CallbackOutcome> {
         let state = parameters.get("state").map_or("", String::as_str);
         let key = pending_key(state);
         let vault = s.vault.clone();
@@ -1003,6 +1032,10 @@ impl Mcps {
             return Err(Error::bad(EXPIRED));
         }
         let id = pending.connection_id.as_str();
+        let outcome = |result: &str| CallbackOutcome {
+            result: result.to_owned(),
+            connection_id: id.to_owned(),
+        };
         let _guard = self.lock(id).await;
         s.store
             .transaction(move |db| {
@@ -1026,24 +1059,24 @@ impl Mcps {
                 if cimd_refused(error) {
                     self.failure(s, server, &Error::unauthorized(CIMD_REFUSED))
                         .await?;
-                    return Ok("failed".into());
+                    return Ok(outcome("failed"));
                 }
                 if error != "access_denied" {
                     self.failure(s, server, &Error::unauthorized("The OAuth provider could not authorize this connection. Try again from MCPs.")).await?;
-                    return Ok("failed".into());
+                    return Ok(outcome("failed"));
                 }
             }
-            return Ok("denied".into());
+            return Ok(outcome("denied"));
         }
         let code = parameters
             .get("code")
             .filter(|code| !code.is_empty() && code.len() <= 10000)
             .ok_or_else(|| Error::bad("Missing authorization code."))?;
         let tools = self.complete(s, &server, parameters, code).await;
-        let outcome = if tools.is_ok() { "connected" } else { "failed" };
+        let result = if tools.is_ok() { "connected" } else { "failed" };
         self.record_discovery_live(s, server, tools, Authorization::new(s, |_| Ok(())))
             .await?;
-        Ok(outcome.into())
+        Ok(outcome(result))
     }
 
     /// Exchanges the authorization code, then reads the now-authorized tool catalog.

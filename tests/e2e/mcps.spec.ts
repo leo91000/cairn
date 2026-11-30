@@ -330,7 +330,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
 
     // A pasted local URL asks for private network access, then detects OAuth sign-in.
     await dialog.getByLabel('Server URL, command or JSON config').fill(`${provider.origin}/mcp`)
-    await expect(dialog.getByText('This address is on your private network or uses plain HTTP.')).toBeVisible()
+    await expect(dialog.getByText('The server or its sign-in provider uses a private network address or plain HTTP.')).toBeVisible()
     await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeDisabled()
     await dialog.getByRole('switch', { name: 'Allow private network' }).check()
     await expect(dialog.getByTestId('mcp-detection')).toContainText('asks for OAuth sign-in')
@@ -632,10 +632,17 @@ test('removing credentials preserves pending values and still detects concurrent
   await expect(save).toBeHidden()
   expect(await stored()).toMatchObject({ enabled: false, args: settings.args, envKeys: ['EXAMPLE_TOKEN'] })
 
-  const replacement = page.getByLabel('Variable 1 value')
-  await replacement.fill('replacement-fixture')
+  await page.getByRole('button', { name: 'Add variable' }).click()
+  await page.getByLabel('Variable 2 name').fill('EMPTY')
+  await save.click()
+  await expect(save).toBeHidden()
+  const withEmpty = await stored()
+  expect(withEmpty.envKeys).toEqual(expect.arrayContaining(['EXAMPLE_TOKEN', 'EMPTY']))
+
+  const tokenRow = withEmpty.envKeys.indexOf('EXAMPLE_TOKEN') + 1
+  await page.getByLabel(`Variable ${tokenRow} value`).fill('replacement-fixture')
   await removeCredentials()
-  await expect(replacement).toHaveValue('replacement-fixture')
+  await expect(page.getByLabel('Variable 1 value')).toHaveValue('replacement-fixture')
   await save.click()
   await expect(save).toBeHidden()
   const saved = await stored()
@@ -674,6 +681,12 @@ test('editing a pasted command keeps edits to unchanged environment assignments'
   await dialog.getByLabel('Variable 2 value').fill('duplicate-fixture')
   await expect(dialog.getByText('Use a unique name for each environment variable.')).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Remove variable 2' }).click()
+  await paste.fill('SERVICE_KEY=<TOKEN> node another-server.js')
+  await expect(value).toHaveValue('')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+  await paste.fill('SERVICE_KEY= node another-server.js')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeEnabled()
 })
 
 test('JSON imports mark unresolved command arguments and URLs before probing or adding', async ({ page }) => {
@@ -702,6 +715,7 @@ test('JSON imports mark unresolved command arguments and URLs before probing or 
 })
 
 test('an off connection can cancel pending OAuth sign-in', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
   const provider = await mcpProvider()
   try {
     const created = await workspace.api('/api/mcps', 'POST', {
@@ -718,6 +732,27 @@ test('an off connection can cancel pending OAuth sign-in', async ({ page, worksp
     const cancelled = page.waitForResponse(response => response.url().endsWith('/cancel'))
     await page.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
     expect((await cancelled).ok()).toBe(true)
+  }
+  finally {
+    await provider.close()
+  }
+})
+
+test('an OAuth callback returns to the connection named by its state', async ({ page, workspace }) => {
+  const provider = await mcpProvider()
+  try {
+    const input = { url: `${provider.origin}/mcp`, auth: 'oauth', allowPrivateNetwork: true }
+    const first = await workspace.api('/api/mcps', 'POST', { ...input, name: 'First sign-in' })
+    const second = await workspace.api('/api/mcps', 'POST', { ...input, name: 'Second sign-in' })
+    const consent = await workspace.api(`/api/mcps/${first.id}/connect`, 'POST', { native: false })
+    await workspace.api(`/api/mcps/${second.id}/connect`, 'POST', { native: false })
+    await page.goto(workspacePath('/mcps'))
+    await authenticateWorkspace(page)
+    await page.evaluate(id => sessionStorage.setItem('cairn.mcp.oauth-return', id), second.id)
+    const state = new URL(consent.url).searchParams.get('state')!
+    await page.goto(workspacePath(`/mcps/callback?error=access_denied&state=${encodeURIComponent(state)}`))
+    await expect(page.getByRole('heading', { name: 'First sign-in', exact: true, level: 1 })).toBeVisible()
+    await expect(page).toHaveURL(`${workspace.url}${workspacePath(`/mcps/${first.id}`)}`)
   }
   finally {
     await provider.close()

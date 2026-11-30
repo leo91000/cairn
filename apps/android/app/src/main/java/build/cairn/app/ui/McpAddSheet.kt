@@ -398,7 +398,7 @@ internal fun McpAddSheet(
     val selected = drafts.filter { it.key in chosen && existing(it) == null && !it.unsupported() }
     val testsCommands = single?.transport == "stdio" || selected.any { it.transport == "stdio" }
     val duplicateSingle = hasDuplicateEnvironment(env)
-    val missingSingle = env.count { it.key.isNotBlank() && it.value.isEmpty() }
+    val missingSingle = env.count { it.key.isNotBlank() && it.missing && it.value.isEmpty() }
     val missingConfig = selected.sumOf { it.missing(detected[it.key]) }
     // The detected sign-in decides what is saved for each server: wait for it.
     val probingConfig = selected.any { detected.containsKey(it.key) && detected[it.key] == null }
@@ -674,7 +674,7 @@ internal fun McpAddSheet(
                                 .padding(horizontal = 14.dp, vertical = 10.dp)
                         ) {
                             Text(
-                                "Cette adresse est sur votre réseau privé ou utilise HTTP. Cairn bloque ces adresses sauf si vous faites confiance à ce serveur.",
+                                "Le serveur ou son fournisseur OAuth utilise une adresse privée ou HTTP. Autorisez l’accès si vous faites confiance à ce serveur.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = signal.warning,
                             )

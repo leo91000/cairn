@@ -34,11 +34,17 @@ fun mergeCommandVariables(
     previous: List<McpVariable> = emptyList(),
 ): List<McpVariable> {
     val typed = current.associateBy { it.key.trim() }
-    val pastedValues = previous.associate { it.key to it.value }
+    val pastedValues = previous.associateBy { it.key }
     val keys = parsed.map { it.key }.toSet()
     return parsed.map { variable ->
-        val changed = variable.value.isNotEmpty() && variable.value != pastedValues[variable.key]
-        val value = if (changed) variable.value else typed[variable.key]?.value ?: variable.value
+        val previousValue = pastedValues[variable.key]
+        val draft = typed[variable.key]
+        val keep =
+            (previousValue != null &&
+                previousValue.value == variable.value &&
+                previousValue.missing == variable.missing) ||
+                (previousValue == null && variable.missing && draft?.pasted == false)
+        val value = if (keep) draft?.value ?: variable.value else variable.value
         variable.copy(value = value, pasted = true)
     } + current.filter { !it.pasted && it.key.trim() !in keys }
 }
@@ -228,8 +234,8 @@ fun formatMcpCommand(command: String, args: List<String>): String =
         if (COMMAND_WORD.matches(argument)) argument else "'${argument.replace("'", "'\\''")}'"
     }
 
-private fun variable(key: String, text: String): McpVariable {
-    val missing = isPlaceholder(text)
+private fun variable(key: String, text: String, missingFromConfig: Boolean = false): McpVariable {
+    val missing = missingFromConfig || (text.isNotBlank() && isPlaceholder(text))
     return McpVariable(key, if (missing) "" else text, missing)
 }
 
@@ -327,7 +333,10 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
                 transport = "stdio",
                 command = command.trim(),
                 args = args,
-                env = environment.map { (name, text) -> variable(name, text(text)) },
+                env =
+                    environment.map { (name, text) ->
+                        variable(name, text(text), text is JsonNull)
+                    },
             )
         } else {
             return null
@@ -405,9 +414,8 @@ fun pasteHoldsSecret(text: String): Boolean {
     fun McpDraft.holdsSecret(): Boolean {
         return token.isNotEmpty() ||
             unsupportedHeaders.isNotEmpty() ||
-            env.any { !it.missing } ||
-            argumentsHoldSecret(args) ||
-            urlHoldsSecret(url)
+            env.any { it.value.isNotEmpty() && !it.missing } ||
+            endpointHoldsSecret(url, command, args)
     }
     return when (val parsed = parseMcpInput(text)) {
         McpPaste.Empty -> false
@@ -441,6 +449,9 @@ private fun urlHoldsSecret(value: String): Boolean =
             url.password.isNotEmpty() ||
             url.pathSegments.any(::looksLikeKey)
     } == true
+
+fun endpointHoldsSecret(url: String, command: String, args: List<String>): Boolean =
+    urlHoldsSecret(url) || urlHoldsSecret(command) || argumentsHoldSecret(args)
 
 /**
  * Whether command arguments may carry a credential: the value of a flag whose name mentions a

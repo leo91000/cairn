@@ -1700,10 +1700,7 @@ abstract class McpJourneyCases {
                 .performTextInput("kept-secret")
             click("Ajouter une variable")
             compose.onNodeWithText("Nom de la variable 2").performScrollTo().performTextInput("NEW")
-            compose
-                .onNodeWithText("Valeur à renseigner")
-                .performScrollTo()
-                .performTextInput("new-value")
+            compose.onNodeWithText("Valeur").performScrollTo().performTextInput("new-value")
 
             rotate()
             waitForTag("mcp-save-bar")
@@ -1730,10 +1727,7 @@ abstract class McpJourneyCases {
                 .onLast()
                 .performScrollTo()
                 .performTextInput("OTHER")
-            compose
-                .onNodeWithText("Valeur à renseigner")
-                .performScrollTo()
-                .performTextInput("other-value")
+            compose.onNodeWithText("Valeur").performScrollTo().performTextInput("other-value")
             restartProcess()
             waitForText("À renseigner : OTHER")
             compose.onNodeWithText("Enregistrer").assertIsNotEnabled()

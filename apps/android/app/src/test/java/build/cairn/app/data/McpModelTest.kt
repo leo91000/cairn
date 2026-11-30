@@ -52,6 +52,7 @@ class McpModelTest {
             args = args,
             envKeys = envKeys,
             signedIn = signedIn,
+            hasToken = auth == "bearer",
         )
 
     @Test
@@ -192,6 +193,14 @@ class McpModelTest {
         // A plain error is a network or server failure: no sign-in fixes it.
         assertNull(fix(auth = "oauth", state = "error"))
         assertNull(fix(auth = "bearer", state = "error"))
+        val refused =
+            connection(auth = "bearer", state = "error")
+                .copy(error = "The MCP server refused access.")
+        assertEquals(McpHealth.ERROR, connectionHealth(refused))
+        assertEquals(McpFix.REPLACE_TOKEN, connectionFix(refused))
+        val missingToken = connection(auth = "bearer").copy(hasToken = false)
+        assertEquals(McpHealth.CREDENTIALS, connectionHealth(missingToken))
+        assertEquals(McpFix.REPLACE_TOKEN, connectionFix(missingToken))
         assertNull(fix(auth = "none", state = "error"))
         assertNull(fix(transport = "stdio"))
         assertNull(fix(auth = "oauth", state = "connected"))
@@ -303,7 +312,7 @@ class McpModelTest {
         // The whole connection would far exceed what a Binder transaction carries.
         assertTrue(wireJson.encodeToString(Mcp.serializer(), saved).length > 1_000_000)
 
-        val state = savedBaseline(saved) + savedDraft(draft)
+        val state = savedMcpPageEdit(McpPageEdit(saved, draft))!!
         assertTrue("${state.length} characters", state.length < 100_000)
         for (secret in
             listOf(
@@ -313,11 +322,33 @@ class McpModelTest {
                 "new-env-secret",
             )) assertFalse(secret, state.contains(secret))
 
-        assertEquals(saved.copy(tools = emptyList()), restoredBaseline(savedBaseline(saved)))
-        val restored = restoredDraft(savedDraft(draft))
+        val (baseline, restored) = restoredMcpPageEdit(state)
+        assertEquals(saved.copy(tools = emptyList()), baseline)
         assertEquals("Renamed", restored.name)
         assertEquals("", restored.token)
-        assertEquals(listOf(McpEnvRow("TOKEN", saved = true), McpEnvRow("NEW")), restored.env)
+        assertEquals(
+            listOf(McpEnvRow("TOKEN", saved = true), McpEnvRow("NEW", needsValue = true)),
+            restored.env,
+        )
+    }
+
+    @Test
+    fun skipsTheEntireEditSnapshotIfItsEndpointContainsACredential() {
+        val baseline = connection(url = "https://example.test/mcp")
+        val draft = McpPageDraft.of(baseline)
+        assertNull(
+            savedMcpPageEdit(
+                McpPageEdit(baseline, draft.copy(url = "https://example.test/mcp?token=fixture"))
+            )
+        )
+        assertNull(
+            savedMcpPageEdit(
+                McpPageEdit(baseline.copy(url = "https://example.test/mcp?token=fixture"), draft)
+            )
+        )
+        val command =
+            draft.copy(transport = "stdio", command = "node", args = listOf("--api-key", "fixture"))
+        assertNull(savedMcpPageEdit(McpPageEdit(baseline, command)))
     }
 
     @Test
@@ -365,9 +396,11 @@ class McpModelTest {
     }
 
     @Test
-    fun aNewVariableWithoutItsValueCannotBeSaved() {
+    fun anIntentionalEmptyValueCanBeSavedAndARedactedValueMustBeReentered() {
         val saved = connection(transport = "stdio")
-        val draft = McpPageDraft.of(saved).copy(env = listOf(McpEnvRow("NEW"), McpEnvRow(" ")))
+        val empty = McpPageDraft.of(saved).copy(env = listOf(McpEnvRow("EMPTY")))
+        assertEquals("", empty.payload(saved).env?.get("EMPTY"))
+        val draft = empty.copy(env = listOf(McpEnvRow("NEW", needsValue = true), McpEnvRow(" ")))
         assertEquals(listOf("NEW"), draft.missingValues())
         assertEquals(
             "Renseignez la valeur de NEW.",

@@ -34,6 +34,7 @@ async fn upstream() -> String {
             get(authorization_metadata),
         )
         .route("/token/mcp", post(token))
+        .route("/refused/mcp", post(|| async { StatusCode::FORBIDDEN }))
         .route(
             "/.well-known/oauth-protected-resource/oauth/mcp",
             get(resource),
@@ -350,4 +351,27 @@ async fn views_keep_only_the_boolean_effects_of_tool_annotations() {
 
     assert_eq!(tools[0]["annotations"], json!({ "readOnlyHint": true }));
     assert!(tools[1].get("annotations").is_none());
+}
+
+#[tokio::test]
+async fn a_refused_token_remains_a_connection_error_with_an_access_reason() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let origin = upstream().await;
+    let item = s
+        .mcp_fixture(
+            json!({
+                "name": "Refused token fixture",
+                "url": format!("{origin}/refused/mcp"),
+                "allowPrivateNetwork": true,
+                "auth": "bearer",
+                "token": "fixture-token",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let view = s.mcps.test(&s, item["id"].as_str().unwrap()).await.unwrap();
+    assert_eq!(view.server.state, cairn_contracts::ConnectionState::Error);
+    assert_eq!(view.server.error, "The MCP server refused access.");
 }
