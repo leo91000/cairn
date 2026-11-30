@@ -662,11 +662,66 @@ test('editing a pasted command keeps edits to unchanged environment assignments'
   const value = dialog.getByLabel('Variable 1 value')
 
   await paste.fill('SERVICE_KEY=original-fixture npx tools --first')
+  await expect(dialog.getByText('Command tests run in the installation manager’s home directory.')).toBeVisible()
   await value.fill('edited-fixture')
   await paste.fill('SERVICE_KEY=original-fixture npx tools --second')
   await expect(value).toHaveValue('edited-fixture')
   await paste.fill('SERVICE_KEY=new-fixture npx tools --second')
   await expect(value).toHaveValue('new-fixture')
+
+  await dialog.getByRole('button', { name: 'Add variable' }).click()
+  await dialog.getByLabel('Variable 2 name').fill('SERVICE_KEY')
+  await dialog.getByLabel('Variable 2 value').fill('duplicate-fixture')
+  await expect(dialog.getByText('Use a unique name for each environment variable.')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+})
+
+test('JSON imports mark unresolved command arguments and URLs before probing or adding', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const probes: string[] = []
+  await page.route('**/mcps/probe', async (route) => {
+    probes.push(route.request().postDataJSON().url)
+    await route.fulfill({ status: 400, json: { error: 'Unresolved URL' } })
+  })
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const placeholder = `\${input:mcpToken}`
+  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+    servers: {
+      'local-tools': { command: 'node', args: ['server.js', '--token', placeholder] },
+      'remote-tools': { url: `https://unresolved.example.test/${placeholder}` },
+    },
+  }))
+  await expect(dialog.getByText('Replace URL or command placeholders in the pasted JSON.')).toHaveCount(2)
+  await expect(dialog.getByLabel('Add Local Tools', { exact: true })).toBeDisabled()
+  await expect(dialog.getByLabel('Add Remote Tools', { exact: true })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: 'Add MCP', exact: true })).toBeDisabled()
+  expect(probes).toEqual([])
+})
+
+test('an off connection can cancel pending OAuth sign-in', async ({ page, workspace }) => {
+  const provider = await mcpProvider()
+  try {
+    const created = await workspace.api('/api/mcps', 'POST', {
+      name: 'Off OAuth',
+      url: `${provider.origin}/mcp`,
+      auth: 'oauth',
+      allowPrivateNetwork: true,
+      enabled: false,
+    })
+    await workspace.api(`/api/mcps/${created.id}/connect`, 'POST', { native: false })
+    await page.goto(workspacePath(`/mcps/${created.id}`))
+    await authenticateWorkspace(page)
+    await expect(connectionState(page)).toHaveText('Off')
+    const cancelled = page.waitForResponse(response => response.url().endsWith('/cancel'))
+    await page.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
+    expect((await cancelled).ok()).toBe(true)
+  }
+  finally {
+    await provider.close()
+  }
 })
 
 test('a replacement token follows its endpoint and automatic tests follow the saved revision', async ({ page, workspace }) => {

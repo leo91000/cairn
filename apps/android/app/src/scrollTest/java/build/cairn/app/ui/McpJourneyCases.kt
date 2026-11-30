@@ -676,6 +676,9 @@ abstract class McpJourneyCases {
                     "GITHUB_TOKEN=<token> LOG=info docker run -i --rm ghcr.io/github/github-mcp-server:v1"
                 )
             waitForText("Commande · s’exécute dans la VM de l’agent")
+            waitForText(
+                "Les tests de commande s’exécutent dans le dossier personnel du gestionnaire d’installation."
+            )
             compose.onNodeWithText("Github").assertExists()
             compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
             compose
@@ -2139,6 +2142,38 @@ abstract class McpJourneyCases {
             waitForText("Le serveur distant est hors ligne.")
             waitForText("Prêt")
             compose.onNodeWithText("Connexion après").assertDoesNotExist()
+        }
+
+    @Test
+    fun anOffConnectionCanCancelPendingOAuth() =
+        journey(
+            "mcps/${linear.id}?section=&oauth=",
+            mcps = listOf(linear.copy(enabled = false, state = "needs-auth")),
+        ) { fixture, _ ->
+            waitForText("Annuler la connexion")
+            compose.onNodeWithText("Annuler la connexion").performScrollTo().performClick()
+            waitForWrite(fixture, "POST /mcps/${linear.id}/cancel")
+        }
+
+    @Test
+    fun marksUnresolvedConfigurationValuesBeforeProbingOrAdding() =
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            val placeholder = "${'$'}{input:mcpToken}"
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput(
+                    """{"servers":{"local-tools":{"command":"node","args":["server.js","--token","$placeholder"]},"remote-tools":{"url":"https://unresolved.example.test/$placeholder"}}}"""
+                )
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithText("Valeurs à remplacer").fetchSemanticsNodes().size == 2
+            }
+            compose.onNodeWithContentDescription("Ajouter Local Tools").assertIsNotEnabled()
+            compose.onNodeWithContentDescription("Ajouter Remote Tools").assertIsNotEnabled()
+            compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
+            assertTrue(fixture.bodies("POST /mcps/probe").isEmpty())
         }
 
     @Test

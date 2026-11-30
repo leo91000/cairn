@@ -648,11 +648,7 @@ private fun Overview(
             ) {
                 if (fix == McpFix.SIGN_IN)
                     McpAction(fix.label, true, !busy && !dirty, CairnIcons.Key, signIn)
-                if (
-                    health != McpHealth.OFF &&
-                        connection.state == "needs-auth" &&
-                        connection.auth == "oauth"
-                )
+                if (connection.state == "needs-auth" && connection.auth == "oauth")
                     McpAction("Annuler la connexion", false, !busy, onClick = cancelSignIn)
                 else if (fix != null && fix != McpFix.SIGN_IN)
                     McpAction(fix.label, true, icon = CairnIcons.Key) { open(McpSection.SignIn) }

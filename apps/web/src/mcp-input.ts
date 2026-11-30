@@ -130,20 +130,32 @@ export function splitCommand(line: string) {
   for (let index = 0; index < line.length; index++) {
     const char = line[index]!
     if (quote) {
-      if (char === quote)
+      if (char === quote) {
         quote = null
-      else if (char === '\\' && quote === '"' && index + 1 < line.length)
-        current += line[++index]
-      else
+      }
+      else if (char === '\\' && quote === '"' && index + 1 < line.length) {
+        const next = line[index + 1]!
+        if (next === '\n')
+          index++
+        else if (next === '"' || next === '\\' || next === '$' || next === '`')
+          current += line[++index]
+        else
+          current += char
+      }
+      else {
         current += char
+      }
     }
     else if (char === '"' || char === '\'') {
       quote = char
       started = true
     }
     else if (char === '\\' && index + 1 < line.length) {
-      current += line[++index]
-      started = true
+      const next = line[++index]!
+      if (next !== '\n') {
+        current += next
+        started = true
+      }
     }
     else if (/\s/.test(char)) {
       if (started)
@@ -171,11 +183,12 @@ export function formatMcpCommand(command: string, args: string[]) {
 
 function commandDraft(line: string) {
   const parts = splitCommand(line)
-  const env: McpVariable[] = []
+  const env = new Map<string, McpVariable>()
   while (parts.length > 1 && /^[A-Z_]\w*=/i.test(parts[0]!)) {
     const [key, ...value] = parts.shift()!.split('=')
     const text = value.join('=')
-    env.push({ key: key!, value: isPlaceholder(text) ? '' : text, missing: isPlaceholder(text) })
+    const missing = isPlaceholder(text)
+    env.set(key!, { key: key!, value: missing ? '' : text, missing })
   }
 
   const [command = '', ...args] = parts
@@ -183,7 +196,7 @@ function commandDraft(line: string) {
     transport: 'stdio',
     command,
     args,
-    env,
+    env: [...env.values()],
   })
   server.name = suggestedName(server)
   return server
@@ -260,6 +273,17 @@ function configDraft(key: string, value: unknown): McpDraft | null {
 
   server.name = suggestedName(server)
   return server
+}
+
+/** Values that must be replaced in the source configuration before importing it. */
+export function hasConfigPlaceholders(server: McpDraft) {
+  const template = /\$\{[^\s{}]+\}|<[A-Z][A-Z0-9_-]+>/
+  return [server.url, server.command, ...server.args].some(value => template.test(value))
+}
+
+export function hasDuplicateEnvironment(variables: McpVariable[]) {
+  const keys = variables.map(variable => variable.key.trim()).filter(Boolean)
+  return keys.length !== new Set(keys).size
 }
 
 export function parseMcpInput(text: string): McpPaste {

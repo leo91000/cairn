@@ -101,7 +101,9 @@ typed and the rows added by hand, while variables of an earlier command line go 
 URL never carries variables. Configurations become a checklist that disables servers
 already added (as the list shows them), carrying headers other than `Authorization: Bearer`
 (« En-têtes non pris en charge ») or configured for the legacy SSE transport (« SSE non pris en
-charge », not probed), asks for missing secrets and a name for each server, and never grants private network access silently: servers
+charge », not probed). Fill in environment values and bearer tokens in the form
+and replace URL or command placeholders in the pasted JSON. The form requires
+unique variable names and a name for each server. Private access is explicit: servers
 are probed without it, even when they carry a token (probes never send credentials), and those on
 a private address or reported private need their own
 « Autoriser le réseau privé » switch before adding; a server's last answer keeps that switch in
@@ -110,7 +112,9 @@ probe has answered, for at most 8 seconds after the latest probe started (a prob
 allowing private access blocks again), after which slow servers are added
 without a detected sign-in (only a server's latest probe counts), and a server whose probe asks for a
 token needs one before it is added, then is saved with it. One button adds and
-signs in, adds and tests (then opens the page), or adds every chosen server. A retry never
+signs in, adds and tests (then opens the page), or adds every chosen server. The
+form says that command tests run in the installation manager’s home directory.
+A retry never
 creates a server twice: once created, a failed list refresh does not keep the form open; a failed sign-in start opens the created connection's page with the
 error, and an import drops each created server from the selection as it goes. The paste parser
 (`McpInput.kt`) and connection rules (`McpModel.kt`) mirror `mcp-input.ts` and `mcp-tools.ts`

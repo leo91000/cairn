@@ -87,8 +87,12 @@ private fun McpDraft.input(
     )
 }
 
-/** Servers Cairn cannot connect to as configured: extra headers or the legacy SSE transport. */
-private fun McpDraft.unsupported() = unsupportedHeaders.isNotEmpty() || legacySse
+/** Servers that need changes in the pasted configuration before they can be added. */
+private fun McpDraft.unsupported() =
+    unsupportedHeaders.isNotEmpty() ||
+        legacySse ||
+        hasConfigPlaceholders() ||
+        hasDuplicateEnvironment(env)
 
 private fun McpDraft.endpoint() =
     if (transport == "http") url else (listOf(command) + args).joinToString(" ")
@@ -392,6 +396,8 @@ internal fun McpAddSheet(
         single?.transport == "http" &&
             (looksPrivate(single.url) || allowPrivate || (probe?.privateNetwork ?: knownPrivate))
     val selected = drafts.filter { it.key in chosen && existing(it) == null && !it.unsupported() }
+    val testsCommands = single?.transport == "stdio" || selected.any { it.transport == "stdio" }
+    val duplicateSingle = hasDuplicateEnvironment(env)
     val missingSingle = env.count { it.key.isNotBlank() && it.value.isEmpty() }
     val missingConfig = selected.sumOf { it.missing(detected[it.key]) }
     // The detected sign-in decides what is saved for each server: wait for it.
@@ -411,7 +417,7 @@ internal fun McpAddSheet(
                     (privateAddress && !allowPrivate) ||
                     // The detected sign-in decides what is saved: wait for it, but not forever.
                     ((probing || settled != (parsed.draft.url to allowPrivate)) && !slowProbe)
-            is McpPaste.Command -> name.isBlank() || missingSingle > 0
+            is McpPaste.Command -> name.isBlank() || missingSingle > 0 || duplicateSingle
             else -> true
         }
     val signsIn = parsed is McpPaste.Url && auth == "oauth"
@@ -426,6 +432,7 @@ internal fun McpAddSheet(
         when {
             parsed is McpPaste.Config ->
                 when {
+                    selected.isEmpty() -> "Sélectionnez un serveur prêt à être importé."
                     missingConfig > 0 ->
                         "Renseignez ${plural(missingConfig, "valeur")} pour continuer."
                     privateConfig > 0 ->
@@ -437,6 +444,9 @@ internal fun McpAddSheet(
                 }
             signsIn ->
                 "${name.ifBlank { "Le fournisseur" }} s’ouvre pour approuver l’accès, puis vous revenez ici."
+            parsed is McpPaste.Command && duplicateSingle ->
+                "Utilisez un nom différent pour chaque variable d’environnement."
+            parsed is McpPaste.Command -> ""
             single != null -> "Cairn teste la connexion juste après l’ajout."
             else ->
                 "Les agents qui ont accès à tous les MCP peuvent utiliser les nouvelles connexions."
@@ -835,6 +845,8 @@ internal fun McpAddSheet(
                                     when {
                                         existing(server) != null -> "Déjà ajouté"
                                         server.legacySse -> "SSE non pris en charge"
+                                        server.hasConfigPlaceholders() -> "Valeurs à remplacer"
+                                        hasDuplicateEnvironment(server.env) -> "Variables en double"
                                         server.unsupportedHeaders.isNotEmpty() ->
                                             "En-têtes non pris en charge"
                                         else -> null
@@ -864,7 +876,7 @@ internal fun McpAddSheet(
                         }
                     }
                     Text(
-                        "Les secrets restent chiffrés sur cette installation. Les valeurs d’exemple comme <YOUR_TOKEN> ne sont jamais enregistrées : renseignez-les ici.",
+                        "Cairn chiffre les valeurs d’environnement et les jetons Bearer sur cette installation. Renseignez les valeurs d’exemple comme <YOUR_TOKEN> avant l’ajout.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -877,12 +889,14 @@ internal fun McpAddSheet(
                     .padding(horizontal = 20.dp, vertical = 10.dp)
             ) {
                 if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(
-                    progress.ifBlank { hint },
-                    Modifier.padding(vertical = 6.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Column(Modifier.padding(vertical = 6.dp)) {
+                    val detail = progress.ifBlank { hint }
+                    if (detail.isNotEmpty()) Note(detail)
+                    if (testsCommands)
+                        Note(
+                            "Les tests de commande s’exécutent dans le dossier personnel du gestionnaire d’installation."
+                        )
+                }
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -1076,6 +1090,12 @@ private fun ImportRow(
                 else -> Pill("Prêt", signal.success.copy(alpha = 0.14f), signal.success)
             }
         }
+        if (server.hasConfigPlaceholders())
+            Note("Remplacez les valeurs d’exemple de l’URL ou de la commande dans le JSON collé.")
+        else if (hasDuplicateEnvironment(server.env))
+            Note(
+                "Utilisez un nom différent pour chaque variable d’environnement dans le JSON collé."
+            )
         if (
             !already &&
                 !(needsPrivate && !privateAllowed) &&

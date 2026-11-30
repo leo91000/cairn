@@ -5,9 +5,13 @@ server URL, a command line (`npx -y @playwright/mcp@latest`, with optional leadi
 `NAME=value` variables) or an `mcpServers` block copied from Claude, Cursor or
 VS Code. A pasted configuration lists its servers: those already added, that
 need headers other than `Authorization: Bearer`, or that use the legacy HTTP+SSE
-transport are left out, and placeholders
-such as `<YOUR_TOKEN>` must be filled in before adding. This is separate from the
-manager’s inbound `/mcp` endpoint described in [MCP.md](MCP.md).
+transport are left out. Fill in environment values and bearer tokens in the form.
+Replace placeholders in URLs and command arguments in the pasted JSON. Use a
+unique name for each environment variable in the form. Adding a command starts
+its test in the installation manager’s home directory. Agents run the command
+in their own runtime when they use the connection.
+
+For the manager’s inbound `/mcp` endpoint, see [MCP.md](MCP.md).
 
 The MCPs list shows connections that need someone first, with the reason and the
 action that fixes it: sign in for OAuth, replace a rejected token, choose a sign-in

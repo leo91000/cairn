@@ -34,7 +34,12 @@ import {
   X,
 } from '../icons'
 import { mcpCallbackUrl, signIn, testConnection } from '../mcp-actions'
-import { looksPrivate, parseMcpInput } from '../mcp-input'
+import {
+  hasConfigPlaceholders,
+  hasDuplicateEnvironment,
+  looksPrivate,
+  parseMcpInput,
+} from '../mcp-input'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 import McpMark from './McpMark.vue'
@@ -253,9 +258,9 @@ function detectConfig(server: McpDraft) {
     })
 }
 
-/** Servers Cairn cannot connect to as configured: extra headers or the legacy SSE transport. */
+/** Servers that need changes in the pasted configuration before they can be added. */
 function unsupported(server: McpDraft) {
-  return server.unsupportedHeaders.length > 0 || server.legacySse
+  return server.unsupportedHeaders.length > 0 || server.legacySse || hasConfigPlaceholders(server) || hasDuplicateEnvironment(server.env)
 }
 
 /** Finished probe answer for a pasted server, if any. */
@@ -369,7 +374,9 @@ const choices = computed(() => [
 ])
 
 const missingSingle = computed(() => env.value.filter(variable => variable.key.trim() && !variable.value).length)
+const duplicateSingle = computed(() => hasDuplicateEnvironment(env.value))
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && !existing(server) && !unsupported(server)))
+const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
 const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0), 0))
 // The detected sign-in decides what is saved for each server: wait for it.
 const probingConfig = computed(() => selectedDrafts.value.some(server => detected.get(server.key) === 'probing'))
@@ -390,7 +397,7 @@ const blocked = computed(() => {
   // The detected sign-in decides what is saved: wait for it.
   if (kind === 'url' && probing.value && !slowProbe.value)
     return true
-  return kind === 'command' && missingSingle.value > 0
+  return kind === 'command' && (missingSingle.value > 0 || duplicateSingle.value)
 })
 
 const submitLabel = computed(() => {
@@ -402,6 +409,8 @@ const submitLabel = computed(() => {
 const footerHint = computed(() => {
   const kind = parsed.value.kind
   if (kind === 'config') {
+    if (!selectedDrafts.value.length)
+      return 'Select a server that is ready to import.'
     if (missingConfig.value)
       return `Fill in ${missingConfig.value} ${missingConfig.value === 1 ? 'value' : 'values'} to continue.`
     if (privateConfig.value)
@@ -413,7 +422,11 @@ const footerHint = computed(() => {
 
   if (kind === 'url' && auth.value === 'oauth')
     return `${name.value || 'The provider'} opens to approve access, then you come back here.`
-  if (kind === 'url' || kind === 'command')
+  if (kind === 'command' && duplicateSingle.value)
+    return 'Use a unique name for each environment variable.'
+  if (kind === 'command')
+    return ''
+  if (kind === 'url')
     return 'Cairn tests the connection right after adding it.'
   return 'Agents with access to all MCPs can use new connections.'
 })
@@ -765,6 +778,8 @@ function endpoint(server: McpDraft) {
             <span class="text-2xs font-semibold">
               <span v-if="existing(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
               <span v-else-if="server.legacySse" class="rounded-full bg-hover px-2 py-0.75 text-muted" title="Cairn connects to Streamable HTTP servers; this one uses the legacy SSE transport.">SSE not supported</span>
+              <span v-else-if="hasConfigPlaceholders(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Placeholders</span>
+              <span v-else-if="hasDuplicateEnvironment(server.env)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Duplicate variables</span>
               <span v-else-if="unsupported(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
               <span v-else-if="needsPrivate(server) && !privateAllowed.get(server.key)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
@@ -773,6 +788,12 @@ function endpoint(server: McpDraft) {
               <span v-else-if="!server.token && probeOf(server.key)?.reachable && probeOf(server.key)?.auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
             </span>
+            <p v-if="!existing(server) && hasConfigPlaceholders(server)" class="col-span-2 col-start-3 text-2xs text-muted">
+              Replace URL or command placeholders in the pasted JSON.
+            </p>
+            <p v-else-if="!existing(server) && hasDuplicateEnvironment(server.env)" class="col-span-2 col-start-3 text-2xs text-muted">
+              Use a unique name for each environment variable in the pasted JSON.
+            </p>
             <template v-if="!existing(server) && !unsupported(server)">
               <p
                 v-if="probeOf(server.key) && (!probeOf(server.key)!.reachable || probeOf(server.key)!.error) && !(needsPrivate(server) && !privateAllowed.get(server.key))"
@@ -810,11 +831,18 @@ function endpoint(server: McpDraft) {
           </div>
         </div>
         <p v-if="parsed.kind === 'config'" class="flex gap-2.5 rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed text-accent">
-          <Icon :name="Shield" :size="15" class="mt-px shrink-0" />Secrets stay encrypted on this installation. Placeholders such as &lt;YOUR_TOKEN&gt; are never saved: fill them in here.
+          <Icon :name="Shield" :size="15" class="mt-px shrink-0" />Cairn encrypts environment values and bearer tokens on this installation. Fill in placeholders such as &lt;YOUR_TOKEN&gt; before adding.
         </p>
       </fieldset>
       <footer class="modal-actions sticky bottom-0 flex items-center justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
-        <span class="mr-auto text-xs text-muted phone:w-full">{{ busy || footerHint }}</span>
+        <div class="mr-auto text-xs text-muted phone:w-full">
+          <p v-if="busy || footerHint">
+            {{ busy || footerHint }}
+          </p>
+          <p v-if="testsCommands">
+            Command tests run in the installation manager’s home directory.
+          </p>
+        </div>
         <UiButton type="button" :disabled="!!busy" @click="emit('close')">
           Cancel
         </UiButton>

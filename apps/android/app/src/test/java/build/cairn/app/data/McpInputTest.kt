@@ -267,6 +267,26 @@ class McpInputTest {
     }
 
     @Test
+    fun preservesBackslashesBeforeOrdinaryCharactersInsideDoubleQuotes() {
+        assertEquals(
+            listOf("node", "C:\\work\\server.js", "a\\nb", "a\"b"),
+            splitCommand("""node "C:\work\server.js" "a\nb" "a\"b""""),
+        )
+        assertEquals(
+            listOf("node", "server.js", "--stdio"),
+            splitCommand("node server.js \\" + "\n --stdio"),
+        )
+    }
+
+    @Test
+    fun pastedShellLinesCanOverrideAnAssignmentButTheFormRequiresUniqueNames() {
+        val parsed = parseMcpInput("ENV=first ENV=last node server.js") as McpPaste.Command
+        assertEquals(listOf(McpVariable("ENV", "last", false)), parsed.draft.env)
+        assertFalse(hasDuplicateEnvironment(parsed.draft.env))
+        assertTrue(hasDuplicateEnvironment(parsed.draft.env + McpVariable(" ENV ", "typed", false)))
+    }
+
+    @Test
     fun formatsACommandWithoutLosingArgumentBoundaries() {
         val args = listOf("", "two words", "it's quoted", "line one\nline two", "a\\b")
         val parsed = parseMcpInput(formatMcpCommand("node", args)) as McpPaste.Command

@@ -761,7 +761,7 @@ const accountState = computed(() => {
               <Icon :name="LogIn" :size="14" />Sign in
             </UiButton>
             <UiButton
-              v-if="health !== 'off' && connection.state === 'needs-auth' && connection.auth === 'oauth'"
+              v-if="connection.state === 'needs-auth' && connection.auth === 'oauth'"
               size="small"
               :disabled="!!busy"
               @click="act('cancel')"

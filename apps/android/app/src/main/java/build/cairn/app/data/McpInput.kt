@@ -186,15 +186,25 @@ fun splitCommand(line: String): List<String> {
         val char = line[index]
         if (quote != null) {
             if (char == quote) quote = null
-            else if (char == '\\' && quote == '"' && index + 1 < line.length)
-                current.append(line[++index])
-            else current.append(char)
+            else if (char == '\\' && quote == '"' && index + 1 < line.length) {
+                when (line[index + 1]) {
+                    '\n' -> index++
+                    '"',
+                    '\\',
+                    '$',
+                    '`' -> current.append(line[++index])
+                    else -> current.append(char)
+                }
+            } else current.append(char)
         } else if (char == '"' || char == '\'') {
             quote = char
             started = true
         } else if (char == '\\' && index + 1 < line.length) {
-            current.append(line[++index])
-            started = true
+            val next = line[++index]
+            if (next != '\n') {
+                current.append(next)
+                started = true
+            }
         } else if (char.isWhitespace()) {
             if (started) parts += current.toString()
             current.clear()
@@ -225,10 +235,11 @@ private fun variable(key: String, text: String): McpVariable {
 
 private fun commandDraft(line: String): McpDraft {
     val parts = splitCommand(line).toMutableList()
-    val env = mutableListOf<McpVariable>()
+    val env = mutableMapOf<String, McpVariable>()
     while (parts.size > 1 && ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(parts[0])) {
         val assignment = parts.removeAt(0)
-        env += variable(assignment.substringBefore('='), assignment.substringAfter('='))
+        val key = assignment.substringBefore('=')
+        env[key] = variable(key, assignment.substringAfter('='))
     }
 
     val server =
@@ -236,7 +247,7 @@ private fun commandDraft(line: String): McpDraft {
             transport = "stdio",
             command = parts.firstOrNull().orEmpty(),
             args = parts.drop(1),
-            env = env,
+            env = env.values.toList(),
         )
     return server.copy(name = suggestedName(server))
 }
@@ -323,6 +334,17 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
         }
 
     return server.copy(name = suggestedName(server))
+}
+
+private val CONFIG_PLACEHOLDER = Regex("\\$\\{[^\\s{}]+\\}|<[A-Z][A-Z0-9_-]+>")
+
+/** Values that must be replaced in the source configuration before importing it. */
+fun McpDraft.hasConfigPlaceholders(): Boolean =
+    (listOf(url, command) + args).any(CONFIG_PLACEHOLDER::containsMatchIn)
+
+fun hasDuplicateEnvironment(variables: List<McpVariable>): Boolean {
+    val keys = variables.map { it.key.trim() }.filter { it.isNotEmpty() }
+    return keys.size != keys.toSet().size
 }
 
 fun parseMcpInput(text: String): McpPaste {

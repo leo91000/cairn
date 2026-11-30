@@ -110,6 +110,17 @@ it('splits command lines like a shell', () => {
   expect(splitCommand(`node "server one.js" --flag='a b' c\\ d ""`)).toEqual(['node', 'server one.js', '--flag=a b', 'c d', ''])
 })
 
+it('keeps backslashes before ordinary characters inside double quotes', () => {
+  expect(splitCommand(String.raw`node "C:\work\server.js" "a\nb" "a\"b"`)).toEqual(['node', 'C:\\work\\server.js', 'a\\nb', 'a"b'])
+  expect(splitCommand(['node server.js \\', ' --stdio'].join('\n'))).toEqual(['node', 'server.js', '--stdio'])
+})
+
+it('uses the final assignment for variables repeated in the pasted shell line', () => {
+  expect(parseMcpInput('ENV=first ENV=last node server.js')).toMatchObject({
+    draft: { env: [{ key: 'ENV', value: 'last', missing: false }] },
+  })
+})
+
 it('formats a command without losing argument boundaries', () => {
   const args = ['', 'two words', 'it\'s quoted', 'line one\nline two', 'a\\b']
   expect(parseMcpInput(formatMcpCommand('node', args))).toMatchObject({ kind: 'command', draft: { command: 'node', args } })
