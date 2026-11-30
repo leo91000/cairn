@@ -680,6 +680,31 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun aSuccessfulInFlightCreateOpensTheConnectionAfterRotation() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey("mcps", mcps = listOf(files), prepare = { heldCreates[""] = release }) {
+            fixture,
+            opened ->
+            try {
+                waitForTag("mcp-${files.id}")
+                compose.onNodeWithText("Ajouter").performClick()
+                waitForTag("mcp-paste")
+                compose.onNodeWithTag("mcp-paste").performTextInput("printf rotation-fixture")
+                compose.onNodeWithText("Ajouter et tester").performClick()
+                waitForWrite(fixture, "POST /mcps")
+                rotate()
+                release.countDown()
+                waitForTag("mcp-page")
+                val added = fixture.mcps.single { it.id != files.id }
+                assertEquals(listOf(mcpRoute(added.id)), opened)
+                assertEquals(1, fixture.bodies("POST /mcps").size)
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
+    @Test
     fun aConfidentialCreationWithALostResponseRequiresCheckingTheListAfterRestart() {
         val url = "https://credentials.example.test/mcp?token=fixture-value"
         journey(

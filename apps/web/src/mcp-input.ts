@@ -224,6 +224,8 @@ function commandDraft(parts: string[]) {
   return server
 }
 
+const BEARER_SCHEME = /^bearer(?:\s+|$)/i
+
 /** The bearer token of an `Authorization` header, and the headers Cairn cannot send. */
 function headerCredentials(headers: unknown) {
   const unsupported: string[] = []
@@ -232,8 +234,8 @@ function headerCredentials(headers: unknown) {
     return { token, unsupported }
   for (const [name, value] of Object.entries(headers)) {
     const text = typeof value === 'string' ? value.trim() : ''
-    if (name.toLowerCase() === 'authorization' && (/^bearer\s+/i.test(text) || isPlaceholder(text)))
-      token = text.replace(/^bearer\s+/i, '')
+    if (name.toLowerCase() === 'authorization' && (BEARER_SCHEME.test(text) || isPlaceholder(text)))
+      token = text.replace(BEARER_SCHEME, '')
     else
       unsupported.push(name)
   }

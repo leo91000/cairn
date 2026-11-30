@@ -9,6 +9,18 @@ import {
 } from '../src/mcp-input'
 
 describe('parseMcpInput', () => {
+  it('requests a missing bearer token when the pasted header contains only its scheme', () => {
+    expect(parseMcpInput('{"mcpServers":{"remote":{"url":"https://remote.example.test/mcp","headers":{"Authorization":"Bearer "}}}}')).toMatchObject({
+      kind: 'config',
+      drafts: [{
+        key: 'remote',
+        token: '',
+        tokenMissing: true,
+        unsupportedHeaders: [],
+      }],
+    })
+  })
+
   it('reads a server URL and names it after its host', () => {
     expect(parseMcpInput('  https://mcp.linear.app/mcp ')).toMatchObject({
       kind: 'url',

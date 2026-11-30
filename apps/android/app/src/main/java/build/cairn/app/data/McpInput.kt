@@ -312,7 +312,7 @@ private fun commandDraft(arguments: List<String>): McpDraft {
 private val JsonElement?.string: String?
     get() = (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-private val BEARER = Regex("^bearer\\s+", RegexOption.IGNORE_CASE)
+private val BEARER = Regex("^bearer(?:\\s+|$)", RegexOption.IGNORE_CASE)
 
 /** The bearer token of an `Authorization` header, and the headers Cairn cannot send. */
 private fun headerCredentials(headers: JsonElement?): Pair<String?, List<String>> {

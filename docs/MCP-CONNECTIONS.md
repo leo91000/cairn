@@ -60,9 +60,10 @@ Credential removal also returns its committed revision so an editor can verify
 which settings belong to that mutation before retaining a pending draft.
 
 For OAuth, call `begin_mcp_connection` with the created connection's ID.
-An optional revision rejects sign-in if the saved configuration has changed. For
-tool callers, its `url` opens MCP settings in a signed-in browser so the person
-can connect the saved server. Consent stays bound to that
+An optional revision guards the browser operation that starts sign-in. For
+tool callers, the manager checks the revision before returning the `url` that
+opens MCP settings in a signed-in browser. The person then starts authorization
+from the saved connection. Consent stays bound to that
 Cairn account; MCP clients cannot bypass it. Refreshes are automatic after
 authorization. The callback page sends its parameters through the authenticated
 installation API and removes them from browser history. Bearer tokens, client secrets and command environment values

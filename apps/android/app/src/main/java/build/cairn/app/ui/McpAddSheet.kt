@@ -73,6 +73,12 @@ private data class McpAddSubmission(
     val submittedConfigProbes: Map<String, ProbeMcpOutput?> = emptyMap(),
 )
 
+private sealed interface McpAddCompletion {
+    data object Close : McpAddCompletion
+
+    data class Open(val route: String) : McpAddCompletion
+}
+
 private fun McpDraft.input(
     creationId: String,
     auth: String = "none",
@@ -285,7 +291,16 @@ internal fun McpAddSheet(
     val probeSequences = remember { mutableMapOf<String, Int>() }
     val scope = rememberCoroutineScope()
 
-    var progress by remember { mutableStateOf("") }
+    var progress by rememberInMemory("${SHEET_STATE}progress") { "" }
+    var completion by rememberInMemory<McpAddCompletion?>("${SHEET_STATE}completion") { null }
+    LaunchedEffect(completion) {
+        val completed = completion ?: return@LaunchedEffect
+        completion = null
+        when (completed) {
+            McpAddCompletion.Close -> close()
+            is McpAddCompletion.Open -> opened(completed.route)
+        }
+    }
 
     fun sameEndpoint(server: McpDraft, item: Mcp) =
         if (server.transport == "http") item.transport == "http" && item.url == server.url
@@ -692,7 +707,7 @@ internal fun McpAddSheet(
         }
         if (created.replayedCreation == true) {
             notify("Connexion déjà enregistrée.")
-            opened(mcpRoute(created.id))
+            completion = McpAddCompletion.Open(mcpRoute(created.id))
             return
         }
         if (!guardsRevision) {
@@ -701,7 +716,7 @@ internal fun McpAddSheet(
                     "MCP enregistré. Connectez-vous depuis la page du serveur."
                 else "MCP enregistré. Utilisez Tester pour vérifier sa connexion."
             )
-            opened(mcpRoute(created.id))
+            completion = McpAddCompletion.Open(mcpRoute(created.id))
             return
         }
         if (created.auth == "oauth") {
@@ -713,10 +728,10 @@ internal fun McpAddSheet(
                 // The connection exists: continue on its page rather than offering to create it
                 // again.
                 report(e)
-                opened(mcpRoute(created.id))
+                completion = McpAddCompletion.Open(mcpRoute(created.id))
                 return
             }
-            opened(mcpRoute(created.id, signingIn = true))
+            completion = McpAddCompletion.Open(mcpRoute(created.id, signingIn = true))
             return
         }
 
@@ -727,7 +742,7 @@ internal fun McpAddSheet(
             if (e is CancellationException) throw e
             report(e)
         }
-        opened(mcpRoute(created.id))
+        completion = McpAddCompletion.Open(mcpRoute(created.id))
     }
 
     suspend fun CairnViewModel.addConfig() {
@@ -806,7 +821,7 @@ internal fun McpAddSheet(
         notify(
             if (manualTest) "$summary. Utilisez Tester pour vérifier leur connexion." else summary
         )
-        close()
+        completion = McpAddCompletion.Close
     }
 
     fun submit() {

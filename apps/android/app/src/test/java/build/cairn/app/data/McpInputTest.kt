@@ -15,6 +15,19 @@ import org.junit.Test
 /** Mirrors apps/web/tests/mcp-input.test.ts case for case. */
 class McpInputTest {
     @Test
+    fun aBearerSchemeWithoutACredentialPromptsForAToken() {
+        val remote =
+            config(
+                    """{"mcpServers":{"remote":{"url":"https://remote.example.test/mcp","headers":{"Authorization":"Bearer "}}}}"""
+                )
+                .drafts
+                .single()
+        assertTrue(remote.tokenMissing)
+        assertEquals("", remote.token)
+        assertTrue(remote.unsupportedHeaders.isEmpty())
+    }
+
+    @Test
     fun limitsNamesWithoutSplittingAUnicodeCharacter() {
         val name = "a".repeat(99) + "😀"
         assertEquals(name, limitMcpName(name + "extra"))
