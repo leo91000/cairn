@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  formatMcpCommand,
   isPlaceholder,
   looksPrivate,
   parseMcpInput,
@@ -107,6 +108,11 @@ describe('parseMcpInput', () => {
 
 it('splits command lines like a shell', () => {
   expect(splitCommand(`node "server one.js" --flag='a b' c\\ d ""`)).toEqual(['node', 'server one.js', '--flag=a b', 'c d', ''])
+})
+
+it('formats a command without losing argument boundaries', () => {
+  const args = ['', 'two words', 'it\'s quoted', 'line one\nline two', 'a\\b']
+  expect(parseMcpInput(formatMcpCommand('node', args))).toMatchObject({ kind: 'command', draft: { command: 'node', args } })
 })
 
 it('recognises documentation placeholders', () => {

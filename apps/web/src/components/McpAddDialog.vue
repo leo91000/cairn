@@ -165,7 +165,7 @@ watch(() => single.value?.transport === 'http' ? single.value.url : '', () => {
   scopes.value = ''
 })
 
-watch(() => JSON.stringify(single.value), () => {
+watch(() => JSON.stringify(single.value), (_, previous) => {
   const server = single.value
   knownPrivate.value = false
   if (!server) {
@@ -182,9 +182,15 @@ watch(() => JSON.stringify(single.value), () => {
     // Editing the command line keeps values already typed for its variables, and the rows added
     // by hand; variables of an earlier command line go away with it.
     const typed = new Map(env.value.map(variable => [variable.key.trim(), variable]))
+    const previousServer = JSON.parse(previous) as McpDraft | null
+    const pastedValues = new Map(previousServer?.env.map(variable => [variable.key, variable.value]))
     const parsedKeys = new Set(server.env.map(variable => variable.key))
     env.value = [
-      ...server.env.map(variable => ({ ...variable, value: variable.value || typed.get(variable.key)?.value || '', pasted: true })),
+      ...server.env.map((variable) => {
+        const changed = variable.value && variable.value !== pastedValues.get(variable.key)
+        const value = changed ? variable.value : typed.get(variable.key)?.value ?? variable.value
+        return { ...variable, value, pasted: true }
+      }),
       ...env.value.filter(variable => !variable.pasted && !parsedKeys.has(variable.key.trim())),
     ]
   }
@@ -552,7 +558,7 @@ function endpoint(server: McpDraft) {
 <template>
   <Modal title="Add MCP" wide @close="!busy && emit('close')">
     <form @submit.prevent="submit">
-      <div class="modal-body grid gap-5 px-6.5 py-6 phone:p-5">
+      <fieldset :disabled="!!busy" aria-label="MCP connection" class="modal-body m-0 grid min-w-0 gap-5 border-0 px-6.5 py-6 phone:p-5">
         <UiAlert v-if="error" class="my-0">
           {{ error }}
         </UiAlert>
@@ -806,7 +812,7 @@ function endpoint(server: McpDraft) {
         <p v-if="parsed.kind === 'config'" class="flex gap-2.5 rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed text-accent">
           <Icon :name="Shield" :size="15" class="mt-px shrink-0" />Secrets stay encrypted on this installation. Placeholders such as &lt;YOUR_TOKEN&gt; are never saved: fill them in here.
         </p>
-      </div>
+      </fieldset>
       <footer class="modal-actions sticky bottom-0 flex items-center justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
         <span class="mr-auto text-xs text-muted phone:w-full">{{ busy || footerHint }}</span>
         <UiButton type="button" :disabled="!!busy" @click="emit('close')">

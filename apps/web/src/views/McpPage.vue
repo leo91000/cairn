@@ -58,6 +58,7 @@ import {
   signIn,
   testConnection,
 } from '../mcp-actions'
+import { formatMcpCommand } from '../mcp-input'
 import {
   agentsWithAccess,
   checkedLabel,
@@ -363,6 +364,11 @@ function payload(): McpReplacementInput {
   const saved = base.value!
   const http = value.transport === 'http'
   const stdio = value.transport === 'stdio'
+  const auth = http ? value.auth : 'none'
+  // Older forms kept these inactive settings. Keep their saved values during an edit
+  // in the same mode so the server's credential identity stays intact.
+  const sameMode = value.transport === saved.transport && auth === saved.auth
+  const url = value.url.trim()
   const rows = stdio ? value.env.filter(row => row.key.trim()) : []
   if (overPicked.value)
     throw new Error(`Pick at most ${MAX_PICKED_TOOLS} tools, or choose « All tools, including new ones ».`)
@@ -380,12 +386,12 @@ function payload(): McpReplacementInput {
   return {
     name: value.name.trim(),
     transport: value.transport,
-    url: http ? value.url.trim() : '',
+    url: http && (!sameMode || url !== saved.url.trim()) ? url : sameMode ? saved.url : '',
     command: stdio ? value.command.trim() : '',
     args: stdio ? args.value : [],
-    auth: http ? value.auth : 'none',
-    clientId: http && value.auth === 'oauth' ? value.clientId.trim() : '',
-    scopes: http && value.auth === 'oauth' ? value.scopes.trim() : '',
+    auth,
+    clientId: auth === 'oauth' ? value.clientId.trim() : sameMode ? saved.clientId : '',
+    scopes: auth === 'oauth' ? value.scopes.trim() : sameMode ? saved.scopes : '',
     allowPrivateNetwork: http ? value.allowPrivateNetwork : false,
     enabled: value.enabled,
     enabledTools: value.enabledTools,
@@ -636,7 +642,7 @@ const accountState = computed(() => {
         </UiButton>
         <span class="flex h-9 items-center gap-1 rounded-lg border border-line pl-3 text-xs font-semibold whitespace-nowrap phone:flex-1 phone:justify-between">
           <span class="phone:hidden">Available to agents</span><span class="hidden phone:inline">For agents</span>
-          <UiSwitch v-model="draft.enabled" label="Available to agents" />
+          <UiSwitch v-model="draft.enabled" label="Available to agents" :disabled="!!busy" />
         </span>
         <MenuButton :label="`Actions for ${connection.name}`" :trigger-class="twMerge(iconButton, 'icon-button size-9 border border-line')">
           <template #trigger>
@@ -672,7 +678,12 @@ const accountState = computed(() => {
       </RouterLink>
     </div>
 
-    <div v-else-if="connection" class="grid min-w-0 flex-1 grid-cols-[232px_minmax(0,1fr)] items-start gap-8 phone:grid-cols-1 phone:gap-0">
+    <fieldset
+      v-else-if="connection"
+      aria-label="Connection settings"
+      :disabled="!!busy"
+      class="m-0 grid min-w-0 flex-1 grid-cols-[232px_minmax(0,1fr)] items-start gap-8 border-0 p-0 phone:grid-cols-1 phone:gap-0"
+    >
       <nav class="sticky top-0 grid min-w-0 gap-0.5 phone:static" :class="section ? 'phone:hidden' : ''" aria-label="MCP sections">
         <button
           type="button"
@@ -789,7 +800,7 @@ const accountState = computed(() => {
                 type="button"
                 :class="twMerge(iconButton, 'icon-button')"
                 :aria-label="connection.transport === 'http' ? 'Copy server URL' : 'Copy command'"
-                @click="copy(connection.transport === 'http' ? connection.url : endpointLabel(connection), connection.transport === 'http' ? 'Server URL' : 'Command')"
+                @click="copy(connection.transport === 'http' ? connection.url : formatMcpCommand(connection.command, connection.args), connection.transport === 'http' ? 'Server URL' : 'Command')"
               >
                 <Icon :name="Copy" :size="15" />
               </button>
@@ -1171,7 +1182,7 @@ const accountState = computed(() => {
           </template>
         </section>
       </div>
-    </div>
+    </fieldset>
 
     <div
       v-if="connection && dirty"

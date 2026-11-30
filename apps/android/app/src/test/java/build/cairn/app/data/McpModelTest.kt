@@ -381,6 +381,31 @@ class McpModelTest {
     }
 
     @Test
+    fun preservesLegacyInactiveFieldsForTheSameConnectionMode() {
+        val stdio =
+            connection(transport = "stdio", command = "node", url = "https://old.example/mcp")
+                .copy(clientId = "unused-client", scopes = "read", envKeys = listOf("TOKEN"))
+        val renamed = McpPageDraft.of(stdio).copy(name = "Renamed").payload(stdio)
+        assertEquals(stdio.url, renamed.url)
+        assertEquals(stdio.clientId, renamed.clientId)
+        assertEquals(stdio.scopes, renamed.scopes)
+        assertTrue(renamed.removeEnv.isEmpty())
+
+        val bearer =
+            stdio.copy(
+                transport = "http",
+                auth = "bearer",
+                url = " https://old.example/mcp ",
+                hasToken = true,
+            )
+        val payload = McpPageDraft.of(bearer).copy(name = "Renamed").payload(bearer)
+        assertEquals(bearer.url, payload.url)
+        assertEquals(bearer.clientId, payload.clientId)
+        assertEquals(bearer.scopes, payload.scopes)
+        assertNull(payload.token)
+    }
+
+    @Test
     fun typedRemoteCredentialsFollowTheDraftEndpoint() {
         val bearer =
             McpPageDraft.of(connection(url = "https://api.example.com/one", auth = "bearer"))

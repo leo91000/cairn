@@ -210,6 +210,7 @@ private fun McpPage(
     }
 
     fun edit(next: McpPageDraft) {
+        if (vm.state.value.busy || oauth != null) return
         draft = next.clearCredentialsForChangedEndpoint(draft)
     }
 
@@ -262,7 +263,7 @@ private fun McpPage(
                 dirty,
                 back = ::leave,
                 test = ::test,
-                available = { draft = draft.copy(enabled = it) },
+                available = { edit(draft.copy(enabled = it)) },
                 signIn = ::signIn,
                 remove = {
                     vm.clearMessage()
@@ -311,7 +312,12 @@ private fun McpPage(
                         open = ::open,
                     )
                 McpSection.Server ->
-                    ServerSection(draft, endpointNotice.takeIf { endpointChanged }, change = ::edit)
+                    ServerSection(
+                        draft,
+                        endpointNotice.takeIf { endpointChanged },
+                        !busy,
+                        change = ::edit,
+                    )
                 McpSection.SignIn ->
                     SignInSection(
                         connection,
@@ -330,17 +336,23 @@ private fun McpPage(
                         },
                     )
                 McpSection.Tools ->
-                    ToolsSection(connection, draft, enabledCount, busy, test = ::test) {
-                        draft = it
-                    }
+                    ToolsSection(
+                        connection,
+                        draft,
+                        enabledCount,
+                        busy,
+                        test = ::test,
+                        change = ::edit,
+                    )
                 McpSection.Agents -> AgentsSection(connection, draft, access, enabledCount, ::go)
                 McpSection.Network ->
                     SwitchRow(
                         "Autoriser le réseau privé",
                         "Permet à ce serveur et à son fournisseur OAuth d’utiliser HTTP ou des adresses internes. À réserver aux services auto-hébergés de confiance.",
                         draft.allowPrivateNetwork,
+                        enabled = !busy,
                     ) {
-                        draft = draft.copy(allowPrivateNetwork = it)
+                        edit(draft.copy(allowPrivateNetwork = it))
                     }
             }
         }
@@ -551,7 +563,12 @@ private fun McpHeader(
             Row(
                 Modifier.weight(1f)
                     .heightIn(min = 48.dp)
-                    .toggleable(draft.enabled, role = Role.Switch, onValueChange = available)
+                    .toggleable(
+                        draft.enabled,
+                        enabled = !busy,
+                        role = Role.Switch,
+                        onValueChange = available,
+                    )
                     .semantics(mergeDescendants = true) {
                         contentDescription = "Disponible pour les agents"
                     },
@@ -560,7 +577,7 @@ private fun McpHeader(
             ) {
                 Text("Disponible pour les agents", style = MaterialTheme.typography.labelLarge)
                 Spacer(Modifier.width(8.dp))
-                Switch(draft.enabled, null)
+                Switch(draft.enabled, null, enabled = !busy)
             }
         }
     }
@@ -662,7 +679,8 @@ private fun Overview(
     }
     SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
         val endpoint =
-            if (connection.transport == "http") connection.url else endpointLabel(connection)
+            if (connection.transport == "http") connection.url
+            else formatMcpCommand(connection.command, connection.args)
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Text(
                 if (connection.transport == "http") "URL du serveur"
@@ -824,14 +842,16 @@ private fun ServerSection(
     draft: McpPageDraft,
     /** What saving removes because the endpoint changed; null when nothing. */
     endpointNotice: String?,
+    enabled: Boolean,
     change: (McpPageDraft) -> Unit,
 ) {
-    Field("Nom", draft.name, { change(draft.copy(name = it.take(100))) })
+    Field("Nom", draft.name, { change(draft.copy(name = it.take(100))) }, enabled = enabled)
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
         listOf("http" to "URL distante", "stdio" to "Commande dans la VM de l’agent")
             .forEachIndexed { index, (value, label) ->
                 SegmentedButton(
                     selected = draft.transport == value,
+                    enabled = enabled,
                     onClick = { change(draft.copy(transport = value)) },
                     shape = SegmentedButtonDefaults.itemShape(index, 2),
                 ) {
@@ -844,6 +864,7 @@ private fun ServerSection(
             "Adresse du serveur",
             draft.url,
             { change(draft.copy(url = it)) },
+            enabled = enabled,
             keyboardOptions = InputKeyboards.Uri,
         )
         endpointNotice?.let { EndpointNotice(it) }
@@ -855,6 +876,7 @@ private fun ServerSection(
         "Commande",
         draft.command,
         { change(draft.copy(command = it)) },
+        enabled = enabled,
         keyboardOptions = InputKeyboards.Literal,
     )
     draft.args.forEachIndexed { index, value ->
@@ -865,16 +887,20 @@ private fun ServerSection(
                 change(draft.copy(args = draft.args.toMutableList().also { it[index] = next }))
             },
             3,
+            enabled = enabled,
             keyboardOptions = InputKeyboards.Literal,
         )
         TextButton(
-            onClick = { change(draft.copy(args = draft.args.filterIndexed { i, _ -> i != index })) }
+            enabled = enabled,
+            onClick = {
+                change(draft.copy(args = draft.args.filterIndexed { i, _ -> i != index }))
+            },
         ) {
             Text("Retirer cet argument")
         }
     }
     TextButton(
-        enabled = draft.args.size < 100,
+        enabled = enabled && draft.args.size < 100,
         onClick = { change(draft.copy(args = draft.args + "")) },
     ) {
         Text("Ajouter un argument")
@@ -887,7 +913,7 @@ private fun ServerSection(
             "Nom de la variable ${index + 1}",
             row.key,
             { edit(row.copy(key = it)) },
-            enabled = !row.saved,
+            enabled = enabled && !row.saved,
             keyboardOptions = InputKeyboards.Literal,
         )
         SecretField(
@@ -897,18 +923,20 @@ private fun ServerSection(
                 else -> "Valeur"
             },
             row.value,
+            enabled = enabled,
         ) {
             edit(row.copy(value = it))
         }
         TextButton(
-            onClick = { change(draft.copy(env = draft.env.filterIndexed { i, _ -> i != index })) }
+            enabled = enabled,
+            onClick = { change(draft.copy(env = draft.env.filterIndexed { i, _ -> i != index })) },
         ) {
             Text("Retirer ${row.key.ifBlank { "la variable ${index + 1}" }}")
         }
     }
     OutlinedButton(
         onClick = { change(draft.copy(env = draft.env + McpEnvRow(""))) },
-        enabled = draft.env.size < 100,
+        enabled = enabled && draft.env.size < 100,
     ) {
         Text("Ajouter une variable")
     }
@@ -954,7 +982,9 @@ private fun SignInSection(
                 Triple("none", "Aucune", "Serveurs publics ou du réseau privé."),
             )
             .forEach { (value, title, detail) ->
-                AuthChoice(title, detail, draft.auth == value) { change(draft.copy(auth = value)) }
+                AuthChoice(title, detail, draft.auth == value, enabled = !busy) {
+                    change(draft.copy(auth = value))
+                }
             }
     }
     if (draft.auth == "bearer")
@@ -962,6 +992,7 @@ private fun SignInSection(
             if (connection.hasToken && !endpointChanged) "Nouveau jeton (vide = conserver)"
             else "Jeton d’API",
             draft.token,
+            enabled = !busy,
         ) {
             change(draft.copy(token = it))
         }
@@ -995,6 +1026,7 @@ private fun SignInSection(
             "Identifiant du client (facultatif)",
             draft.clientId,
             { change(draft.copy(clientId = it)) },
+            enabled = !busy,
             keyboardOptions = InputKeyboards.Literal,
         )
         Text(
@@ -1006,6 +1038,7 @@ private fun SignInSection(
             if (connection.hasClientSecret && !endpointChanged) "Nouveau secret (vide = conserver)"
             else "Secret du client (facultatif)",
             draft.clientSecret,
+            enabled = !busy,
         ) {
             change(draft.copy(clientSecret = it))
         }
@@ -1013,6 +1046,7 @@ private fun SignInSection(
             "Scopes (facultatifs, séparés par des espaces)",
             draft.scopes,
             { change(draft.copy(scopes = it)) },
+            enabled = !busy,
             keyboardOptions = InputKeyboards.Literal,
         )
         if (callbackUrl.isNotBlank()) {
@@ -1064,6 +1098,7 @@ private fun ToolsSection(
             "Tous les outils, y compris les nouveaux",
             "Les outils ajoutés plus tard par le serveur sont disponibles immédiatement.",
             draft.enabledTools == null,
+            enabled = !busy,
         ) {
             // Choosing the current policy again keeps the tools picked so far.
             if (draft.enabledTools != null) change(draft.withPolicy(true, tools))
@@ -1072,6 +1107,7 @@ private fun ToolsSection(
             "Seulement ceux que je choisis",
             "Les nouveaux outils restent désactivés jusqu’à ce que vous les activiez ici.",
             draft.enabledTools != null,
+            enabled = !busy,
         ) {
             if (draft.enabledTools == null) change(draft.withPolicy(false, tools))
         }
@@ -1181,6 +1217,7 @@ private fun ToolsSection(
                             Modifier.semantics {
                                 contentDescription = "Tous les outils ${group.label}"
                             },
+                            enabled = !busy,
                         )
                         Text(
                             group.label,
@@ -1204,7 +1241,7 @@ private fun ToolsSection(
                 }
                 if (open || groups.size == 1)
                     group.tools.forEach { tool ->
-                        ToolRow(tool, toolEnabled(draft.enabledTools, tool.name)) { on ->
+                        ToolRow(tool, toolEnabled(draft.enabledTools, tool.name), !busy) { on ->
                             change(draft.withTools(listOf(tool.name), on, tools))
                         }
                     }
@@ -1214,15 +1251,15 @@ private fun ToolsSection(
 }
 
 @Composable
-private fun ToolRow(tool: McpTool, on: Boolean, toggle: (Boolean) -> Unit) {
+private fun ToolRow(tool: McpTool, on: Boolean, enabled: Boolean, toggle: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth()
-            .toggleable(on, role = Role.Checkbox, onValueChange = toggle)
+            .toggleable(on, enabled = enabled, role = Role.Checkbox, onValueChange = toggle)
             .testTag("mcp-tool-${tool.name}")
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Checkbox(on, null)
+        Checkbox(on, null, enabled = enabled)
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f).padding(top = 2.dp)) {
             Text(

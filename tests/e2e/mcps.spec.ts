@@ -572,6 +572,7 @@ test('a late probe leaves an import in progress on the submitted sign-in setting
     const firstCreation = page.waitForRequest(request => request.url().endsWith('/mcps') && request.method() === 'POST')
     await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
     await firstCreation
+    await expect(dialog.getByLabel('Server URL, command or JSON config')).toBeDisabled()
     releaseProbe.resolve()
     await expect(dialog.getByText('1 to fill', { exact: true })).toBeVisible()
     releaseCreate.resolve()
@@ -588,12 +589,12 @@ test('removing credentials preserves pending values and still detects concurrent
   const settings = {
     name: 'Revision fixture',
     transport: 'stdio',
-    url: '',
+    url: 'https://retired.example.test/mcp',
     command: 'printf',
     args: ['', 'line one\nline two'],
     auth: 'none',
-    clientId: '',
-    scopes: '',
+    clientId: 'retired-client',
+    scopes: 'read',
     allowPrivateNetwork: false,
     enabled: true,
     enabledTools: null,
@@ -611,6 +612,26 @@ test('removing credentials preserves pending values and still detects concurrent
   const stored = async () => (await workspace.api('/api/mcps')).find((item: { id: string }) => item.id === created.id)
   await page.goto(workspacePath(`/mcps/${created.id}?section=server`))
   await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  const available = page.getByRole('switch', { name: 'Available to agents' })
+  await available.uncheck()
+  const releaseSave = Promise.withResolvers<void>()
+  await page.route(`**/mcps/${created.id}`, async (route) => {
+    await releaseSave.promise
+    await route.continue()
+  }, { times: 1 })
+  try {
+    await save.click()
+    await expect(name).toBeDisabled()
+    await expect(available).toBeDisabled()
+  }
+  finally {
+    releaseSave.resolve()
+  }
+
+  await expect(save).toBeHidden()
+  expect(await stored()).toMatchObject({ enabled: false, args: settings.args, envKeys: ['EXAMPLE_TOKEN'] })
+
   const replacement = page.getByLabel('Variable 1 value')
   await replacement.fill('replacement-fixture')
   await removeCredentials()
@@ -620,7 +641,7 @@ test('removing credentials preserves pending values and still detects concurrent
   const saved = await stored()
   expect(saved).toMatchObject({ args: settings.args, envKeys: ['EXAMPLE_TOKEN'] })
 
-  await page.getByLabel('Name', { exact: true }).fill('Pending rename')
+  await name.fill('Pending rename')
   await workspace.api(`/api/mcps/${created.id}`, 'PUT', {
     id: created.id,
     revision: saved.revision,
@@ -630,6 +651,22 @@ test('removing credentials preserves pending values and still detects concurrent
   await save.click()
   await expect(page.getByText('This connection was changed elsewhere. Reload it before saving.')).toBeVisible()
   expect(await stored()).toMatchObject({ name: settings.name, command: 'echo' })
+})
+
+test('editing a pasted command keeps edits to unchanged environment assignments', async ({ page }) => {
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const value = dialog.getByLabel('Variable 1 value')
+
+  await paste.fill('SERVICE_KEY=original-fixture npx tools --first')
+  await value.fill('edited-fixture')
+  await paste.fill('SERVICE_KEY=original-fixture npx tools --second')
+  await expect(value).toHaveValue('edited-fixture')
+  await paste.fill('SERVICE_KEY=new-fixture npx tools --second')
+  await expect(value).toHaveValue('new-fixture')
 })
 
 test('a replacement token follows its endpoint and automatic tests follow the saved revision', async ({ page, workspace }) => {

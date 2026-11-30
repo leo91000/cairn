@@ -392,6 +392,11 @@ fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
     }
     val http = transport == "http"
     val stdio = transport == "stdio"
+    val authKind = if (http) auth else "none"
+    // Older forms kept inactive settings. Keep their saved values in the same mode so the
+    // server's credential identity stays intact.
+    val sameMode = transport == saved.transport && authKind == saved.auth
+    val endpointUrl = url.trim()
     val rows = if (stdio) env.filter { it.key.isNotBlank() } else emptyList()
     if (stdio) {
         val missing = missingValues()
@@ -412,12 +417,18 @@ fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
     return McpReplacementInput(
         name = name.trim(),
         transport = transport,
-        url = if (http) url.trim() else "",
+        url =
+            when {
+                http && (!sameMode || endpointUrl != saved.url.trim()) -> endpointUrl
+                sameMode -> saved.url
+                else -> ""
+            },
         command = if (stdio) command.trim() else "",
         args = if (stdio) args else emptyList(),
-        auth = if (http) auth else "none",
-        clientId = if (http && auth == "oauth") clientId.trim() else "",
-        scopes = if (http && auth == "oauth") scopes.trim() else "",
+        auth = authKind,
+        clientId =
+            if (authKind == "oauth") clientId.trim() else if (sameMode) saved.clientId else "",
+        scopes = if (authKind == "oauth") scopes.trim() else if (sameMode) saved.scopes else "",
         allowPrivateNetwork = http && allowPrivateNetwork,
         enabled = enabled,
         enabledTools = enabledTools,

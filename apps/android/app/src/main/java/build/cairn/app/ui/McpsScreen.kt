@@ -49,12 +49,18 @@ internal fun browse(context: Context, url: String) {
 }
 
 @Composable
-internal fun SecretField(label: String, value: String, change: (String) -> Unit) {
+internal fun SecretField(
+    label: String,
+    value: String,
+    enabled: Boolean = true,
+    change: (String) -> Unit,
+) {
     OutlinedTextField(
         value,
         change,
         Modifier.fillMaxWidth(),
         label = { Text(label) },
+        enabled = enabled,
         visualTransformation = PasswordVisualTransformation(),
         keyboardOptions = InputKeyboards.Password,
         singleLine = true,

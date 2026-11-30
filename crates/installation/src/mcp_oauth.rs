@@ -20,13 +20,15 @@ use reqwest::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::LazyLock};
+use std::{collections::HashMap, sync::LazyLock, time::Duration};
+use tokio::time::{Instant, timeout_at};
 
 #[cfg(test)]
 mod tests;
 
 /// Pending authorizations expire after ten minutes.
 const PENDING_TTL_MS: i64 = 600_000;
+const CATALOGUE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const EXPIRED: &str = "Authorization session expired. Start again from MCPs.";
 pub(crate) const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
 pub(crate) const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider, then replace its OAuth client credentials or remove the saved credentials before connecting again.";
@@ -294,14 +296,18 @@ async fn protected_resource_of(
     // A server may advertise metadata only on legacy initialize or a protected
     // catalogue request. Reproduce that request anonymously, as the pre-save probe does.
     let mut client = Client::anonymous(server, authorize.clone())?;
-    let result = async {
+    let deadline = Instant::now() + CATALOGUE_DISCOVERY_TIMEOUT;
+    let result = timeout_at(deadline, async {
         client.negotiate_http().await?;
         client.discover_anonymous().await
-    }
+    })
     .await;
     let challenge = client.take_auth_challenge();
-    client.close_catalog_refresh().await;
-    if !result.is_err_and(|error| crate::mcp_client::upstream_access_denied(&error)) {
+    let _ = timeout_at(deadline, client.close_catalog_refresh()).await;
+    let Ok(Err(error)) = result else {
+        return initial;
+    };
+    if !crate::mcp_client::upstream_access_denied(&error) {
         return initial;
     }
     let advertised = advertised_metadata(&challenge)?;

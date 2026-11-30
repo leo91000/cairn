@@ -132,6 +132,7 @@ internal fun McpAddSheet(
     opened: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val editable = !state.busy
     // Choices survive process death; typed secrets (and a paste holding one) only survive a
     // configuration change, in memory.
     val savedText = rememberSaveable(saver = pasteSaver) { mutableStateOf("") }
@@ -152,6 +153,7 @@ internal fun McpAddSheet(
     var privateOrigin by rememberSaveable { mutableStateOf("") }
     var appliedSingle by rememberSaveable { mutableStateOf<String?>(null) }
     var env by rememberInMemory("${SHEET_STATE}env") { emptyList<McpVariable>() }
+    var pastedEnv by rememberInMemory("${SHEET_STATE}pastedEnv") { emptyList<McpVariable>() }
     var envInitialized by rememberInMemory("${SHEET_STATE}envInit") { false }
 
     var probe by remember { mutableStateOf<ProbeMcpOutput?>(null) }
@@ -224,6 +226,7 @@ internal fun McpAddSheet(
         val server = single
         if (server == null) {
             resetSignIn()
+            pastedEnv = emptyList()
             appliedSingle = null
             allowPrivate = false
             privateOrigin = ""
@@ -248,6 +251,7 @@ internal fun McpAddSheet(
             // only repopulating command variables if process death cleared memory.
             if (server.transport == "stdio" && !envInitialized) {
                 env = mergeCommandVariables(emptyList(), server.env)
+                pastedEnv = server.env
                 envInitialized = true
             }
             return@LaunchedEffect
@@ -259,8 +263,11 @@ internal fun McpAddSheet(
         if (server.transport == "stdio") {
             // Editing the command line keeps values already typed for its variables, and the rows
             // added by hand; variables of an earlier command line go away with it.
-            env = mergeCommandVariables(env, server.env)
+            env = mergeCommandVariables(env, server.env, pastedEnv)
+            pastedEnv = server.env
             envInitialized = true
+        } else {
+            pastedEnv = emptyList()
         }
         val origin = if (server.transport == "http") urlOrigin(server.url) else ""
         allowPrivate = origin.isNotEmpty() && allowPrivate && sha256(origin) == privateOrigin
@@ -559,6 +566,7 @@ internal fun McpAddSheet(
                     text,
                     { text = it },
                     Modifier.fillMaxWidth().testTag("mcp-paste"),
+                    enabled = editable,
                     label = { Text("URL, commande ou configuration JSON") },
                     placeholder = { Text("https://mcp.example.com/mcp") },
                     textStyle = TextStyle(fontFamily = FontFamily.Monospace),
@@ -660,7 +668,12 @@ internal fun McpAddSheet(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = signal.warning,
                             )
-                            SwitchRow("Autoriser le réseau privé", "", allowPrivate) { allowed ->
+                            SwitchRow(
+                                "Autoriser le réseau privé",
+                                "",
+                                allowPrivate,
+                                enabled = editable,
+                            ) { allowed ->
                                 allowPrivate = allowed
                                 privateOrigin = if (allowed) sha256(urlOrigin(single.url)) else ""
                             }
@@ -675,6 +688,7 @@ internal fun McpAddSheet(
                                 nameEdited = true
                             },
                             Modifier.weight(1f),
+                            enabled = editable,
                             label = { Text("Nom") },
                             supportingText =
                                 if (probe?.name?.isNotBlank() == true && !nameEdited) {
@@ -715,13 +729,15 @@ internal fun McpAddSheet(
                                         detail,
                                         auth == value,
                                         detected = probe?.reachable == true && probe?.auth == value,
+                                        enabled = editable,
                                     ) {
                                         auth = value
                                         authChosen = true
                                     }
                                 }
                         }
-                        if (auth == "bearer") SecretField("Jeton d’API", token) { token = it }
+                        if (auth == "bearer")
+                            SecretField("Jeton d’API", token, enabled = editable) { token = it }
                         if (auth == "oauth") {
                             TextButton(onClick = { oauthDetails = !oauthDetails }) {
                                 Text(
@@ -733,6 +749,7 @@ internal fun McpAddSheet(
                                     "Identifiant du client (facultatif)",
                                     clientId,
                                     { clientId = it },
+                                    enabled = editable,
                                     keyboardOptions = InputKeyboards.Literal,
                                 )
                                 Text(
@@ -740,13 +757,18 @@ internal fun McpAddSheet(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                SecretField("Secret du client (facultatif)", clientSecret) {
+                                SecretField(
+                                    "Secret du client (facultatif)",
+                                    clientSecret,
+                                    enabled = editable,
+                                ) {
                                     clientSecret = it
                                 }
                                 Field(
                                     "Scopes (facultatifs, séparés par des espaces)",
                                     scopes,
                                     { scopes = it },
+                                    enabled = editable,
                                     keyboardOptions = InputKeyboards.Literal,
                                 )
                                 callbackUrl?.let {
@@ -774,6 +796,7 @@ internal fun McpAddSheet(
                                             it[index] = row.copy(key = value)
                                         }
                                 },
+                                enabled = editable,
                                 keyboardOptions = InputKeyboards.Literal,
                             )
                             SecretField(
@@ -781,19 +804,21 @@ internal fun McpAddSheet(
                                     "Valeur de ${row.key.ifBlank { "la variable" }} · stockée chiffrée"
                                 else "Valeur de ${row.key.ifBlank { "la variable" }}",
                                 row.value,
+                                enabled = editable,
                             ) { value ->
                                 env =
                                     env.toMutableList().also { it[index] = row.copy(value = value) }
                             }
                             TextButton(
-                                onClick = { env = env.filterIndexed { i, _ -> i != index } }
+                                enabled = editable,
+                                onClick = { env = env.filterIndexed { i, _ -> i != index } },
                             ) {
                                 Text("Retirer ${row.key.ifBlank { "la variable ${index + 1}" }}")
                             }
                         }
                         OutlinedButton(
                             onClick = { env = env + McpVariable("", "", false) },
-                            enabled = env.size < 100,
+                            enabled = editable && env.size < 100,
                         ) {
                             Text("Ajouter une variable")
                         }
@@ -805,6 +830,7 @@ internal fun McpAddSheet(
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             ImportRow(
                                 server,
+                                enabled = editable,
                                 unavailable =
                                     when {
                                         existing(server) != null -> "Déjà ajouté"
@@ -940,16 +966,17 @@ internal fun AuthChoice(
     detail: String,
     selected: Boolean,
     detected: Boolean = false,
+    enabled: Boolean = true,
     select: () -> Unit,
 ) {
     Row(
         Modifier.fillMaxWidth()
             .heightIn(min = 56.dp)
-            .selectable(selected, role = Role.RadioButton, onClick = select)
+            .selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = select)
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        RadioButton(selected, null)
+        RadioButton(selected, null, enabled = enabled)
         Column(Modifier.weight(1f).padding(start = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(title, style = MaterialTheme.typography.bodyLarge)
@@ -966,6 +993,7 @@ internal fun AuthChoice(
 @Composable
 private fun ImportRow(
     server: McpDraft,
+    enabled: Boolean,
     /** Why the server cannot be added: already there, or headers Cairn cannot send. */
     unavailable: String?,
     needsPrivate: Boolean,
@@ -989,14 +1017,14 @@ private fun ImportRow(
                 .alpha(if (already) 0.55f else 1f)
                 .toggleable(
                     checked,
-                    enabled = !already,
+                    enabled = enabled && !already,
                     role = Role.Checkbox,
                     onValueChange = toggle,
                 )
                 .semantics { contentDescription = "Ajouter ${server.name}" },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Checkbox(checked, null, enabled = !already)
+            Checkbox(checked, null, enabled = enabled && !already)
             McpMark(server.name.ifBlank { "?" }, server.name, 30.dp)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
@@ -1070,6 +1098,7 @@ private fun ImportRow(
                     "Autoriser le réseau privé",
                     "Adresse privée ou HTTP.",
                     privateAllowed,
+                    enabled = enabled,
                     description = "Autoriser le réseau privé pour ${server.name}",
                     change = allowPrivate,
                 )
@@ -1079,10 +1108,15 @@ private fun ImportRow(
                 "Nom de ${server.key.ifBlank { "ce serveur" }}",
                 server.name,
                 { value -> edit { it.copy(name = value.take(100)) } },
+                enabled = enabled,
             )
             server.env.forEachIndexed { index, variable ->
                 if (variable.missing)
-                    SecretField("${variable.key} pour ${server.name}", variable.value) { value ->
+                    SecretField(
+                        "${variable.key} pour ${server.name}",
+                        variable.value,
+                        enabled = enabled,
+                    ) { value ->
                         edit { draft ->
                             draft.copy(
                                 env =
@@ -1094,7 +1128,7 @@ private fun ImportRow(
                     }
             }
             if (server.needsToken(detection))
-                SecretField("Jeton pour ${server.name}", server.token) { value ->
+                SecretField("Jeton pour ${server.name}", server.token, enabled = enabled) { value ->
                     edit { it.copy(token = value) }
                 }
         }

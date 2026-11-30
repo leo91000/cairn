@@ -172,6 +172,8 @@ class McpInputTest {
                 "npx server -p ghp_abcdefghijklmnop1234",
                 """{"mcpServers":{"a":{"command":"npx","args":["srv","--api-key","abc"]}}}""",
                 "https://mcp.example.com/mcp/a1b2c3d4e5f6g7h8i9j0k1",
+                "npx mcp-remote https://x.example.com/mcp/a1b2c3d4e5f6g7h8i9j0k1",
+                "npx connector --url=https://x.example.com/mcp/a1b2c3d4e5f6g7h8i9j0k1",
                 // Headers and addresses given as arguments.
                 "npx -y mcp-remote https://x.example.com/sse --header \"Authorization: Bearer sk_live_x\"",
                 "npx mcp-remote \"https://x.example.com/mcp?api_key=abc\"",
@@ -197,6 +199,16 @@ class McpInputTest {
                 (parseMcpInput("TOKEN=<t> npx -y pkg --flag") as McpPaste.Command).draft.env,
             )
         assertEquals(listOf(McpVariable("TOKEN", "secret", true, pasted = true)), withToken)
+    }
+
+    @Test
+    fun retainsFormEditsToUnchangedPastedAssignments() {
+        val pasted = listOf(McpVariable("TOKEN", "original-fixture", false))
+        val typed = listOf(McpVariable("TOKEN", "edited-fixture", false, pasted = true))
+        assertEquals(typed, mergeCommandVariables(typed, pasted, pasted))
+
+        val next = listOf(McpVariable("TOKEN", "new-fixture", false))
+        assertEquals("new-fixture", mergeCommandVariables(typed, next, pasted).single().value)
     }
 
     @Test
@@ -252,6 +264,14 @@ class McpInputTest {
             listOf("node", "server one.js", "--flag=a b", "c d", ""),
             splitCommand("node \"server one.js\" --flag='a b' c\\ d \"\""),
         )
+    }
+
+    @Test
+    fun formatsACommandWithoutLosingArgumentBoundaries() {
+        val args = listOf("", "two words", "it's quoted", "line one\nline two", "a\\b")
+        val parsed = parseMcpInput(formatMcpCommand("node", args)) as McpPaste.Command
+        assertEquals("node", parsed.draft.command)
+        assertEquals(args, parsed.draft.args)
     }
 
     @Test

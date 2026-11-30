@@ -162,6 +162,13 @@ export function splitCommand(line: string) {
   return parts
 }
 
+/** A command that can be pasted back with the same argument boundaries. */
+export function formatMcpCommand(command: string, args: string[]) {
+  return [command, ...args].map(argument =>
+    /^[\w./:@%+=,-]+$/.test(argument) ? argument : `'${argument.replaceAll('\'', '\'\\\'\'')}'`,
+  ).join(' ')
+}
+
 function commandDraft(line: string) {
   const parts = splitCommand(line)
   const env: McpVariable[] = []

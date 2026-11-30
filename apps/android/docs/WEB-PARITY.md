@@ -65,7 +65,8 @@ the main agent is shown as always having access. Edits stay in one draft saved w
 connection's revision from an unsaved-changes bar, with the same validation. The draft keeps the
 version it started from: a refresh replaces it only while nothing is edited, and saving sends that
 version's revision, so a change made elsewhere meanwhile is refused (409) instead of reverted; a
-late refresh carrying an older revision is ignored. Tool selections compare as sets, so turning a
+late refresh carrying an older revision is ignored. Editing pauses during a save. Saves in the
+same mode preserve older inactive fields that still identify the stored credentials. Tool selections compare as sets, so turning a
 tool off and on again leaves nothing to save. Leaving the page with unsaved edits, back or through
 a link to an agent, asks before discarding them. A saved variable removed and typed again is replaced, not deleted. Changing the endpoint's
 identity (connection type, address, sign-in, OAuth client or scopes, the latter compared as the

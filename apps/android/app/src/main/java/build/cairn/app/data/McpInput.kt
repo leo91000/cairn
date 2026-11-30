@@ -31,11 +31,15 @@ data class McpVariable(
 fun mergeCommandVariables(
     current: List<McpVariable>,
     parsed: List<McpVariable>,
+    previous: List<McpVariable> = emptyList(),
 ): List<McpVariable> {
     val typed = current.associateBy { it.key.trim() }
+    val pastedValues = previous.associate { it.key to it.value }
     val keys = parsed.map { it.key }.toSet()
-    return parsed.map {
-        it.copy(value = it.value.ifEmpty { typed[it.key]?.value.orEmpty() }, pasted = true)
+    return parsed.map { variable ->
+        val changed = variable.value.isNotEmpty() && variable.value != pastedValues[variable.key]
+        val value = if (changed) variable.value else typed[variable.key]?.value ?: variable.value
+        variable.copy(value = value, pasted = true)
     } + current.filter { !it.pasted && it.key.trim() !in keys }
 }
 
@@ -206,6 +210,14 @@ fun splitCommand(line: String): List<String> {
     return parts
 }
 
+private val COMMAND_WORD = Regex("[A-Za-z0-9_./:@%+=,-]+")
+
+/** A command that can be pasted back with the same argument boundaries. */
+fun formatMcpCommand(command: String, args: List<String>): String =
+    (listOf(command) + args).joinToString(" ") { argument ->
+        if (COMMAND_WORD.matches(argument)) argument else "'${argument.replace("'", "'\\''")}'"
+    }
+
 private fun variable(key: String, text: String): McpVariable {
     val missing = isPlaceholder(text)
     return McpVariable(key, if (missing) "" else text, missing)
@@ -369,16 +381,11 @@ fun parseMcpInput(text: String): McpPaste {
  */
 fun pasteHoldsSecret(text: String): Boolean {
     fun McpDraft.holdsSecret(): Boolean {
-        val url = url.toHttpUrlOrNull()
         return token.isNotEmpty() ||
             unsupportedHeaders.isNotEmpty() ||
             env.any { !it.missing } ||
             argumentsHoldSecret(args) ||
-            (url != null &&
-                (url.query != null ||
-                    url.username.isNotEmpty() ||
-                    url.password.isNotEmpty() ||
-                    url.pathSegments.any(::looksLikeKey)))
+            urlHoldsSecret(url)
     }
     return when (val parsed = parseMcpInput(text)) {
         McpPaste.Empty -> false
@@ -405,6 +412,14 @@ private fun looksLikeKey(value: String) =
         value.any { it.isDigit() } &&
         value.any { it.isLetter() }
 
+private fun urlHoldsSecret(value: String): Boolean =
+    value.toHttpUrlOrNull()?.let { url ->
+        url.query != null ||
+            url.username.isNotEmpty() ||
+            url.password.isNotEmpty() ||
+            url.pathSegments.any(::looksLikeKey)
+    } == true
+
 /**
  * Whether command arguments may carry a credential: the value of a flag whose name mentions a
  * token, key, secret, password, auth, API or credential (`--api-key v` or `--api-key=v`), or any
@@ -421,10 +436,7 @@ private fun argumentsHoldSecret(args: List<String>): Boolean =
             looksLikeKey(argument) -> true
             // An `Authorization: Bearer …` header in any form.
             AUTHORIZATION.containsMatchIn(argument) -> true
-            // An address argument carrying credentials in its query or user info.
-            argument.toHttpUrlOrNull()?.let {
-                it.query != null || it.username.isNotEmpty() || it.password.isNotEmpty()
-            } == true -> true
+            urlHoldsSecret(inline ?: argument) -> true
             header && inline != null -> !isPlaceholder(inline)
             header -> next != null && !isPlaceholder(next)
             flag == null || !SECRET_FLAG.containsMatchIn(name) -> false

@@ -175,6 +175,8 @@ abstract class McpJourneyCases {
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
         val heldCreates =
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
+        val heldUpdates =
+            java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
         /** Names whose next creation fails once. */
         val failCreate: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
@@ -331,6 +333,10 @@ abstract class McpJourneyCases {
                                 request.method == "PUT" -> {
                                     val update =
                                         wireJson.decodeFromString(UpdateMcpInput.serializer(), body)
+                                    fixture.heldUpdates[id]?.await(
+                                        30,
+                                        java.util.concurrent.TimeUnit.SECONDS,
+                                    )
                                     if (update.revision != current.revision)
                                         return MockResponse()
                                             .setResponseCode(409)
@@ -1175,6 +1181,32 @@ abstract class McpJourneyCases {
     }
 
     @Test
+    fun settingsAreReadOnlyUntilTheSaveFinishes() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey(
+            "mcps/${notes.id}?section=Server&oauth=",
+            mcps = listOf(notes),
+            prepare = { heldUpdates[notes.id] = release },
+        ) { fixture, _ ->
+            try {
+                waitForText("Nom")
+                val name = compose.onNodeWithText("Nom")
+                name.performTextReplacement("Pending name")
+                compose.onNodeWithText("Enregistrer").performClick()
+                waitForWrite(fixture, "PUT /mcps/${notes.id}")
+                name.assertIsNotEnabled()
+            } finally {
+                release.countDown()
+            }
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty() &&
+                    !model.state.value.busy
+            }
+            compose.onNodeWithText("Nom").assertIsEnabled()
+        }
+    }
+
+    @Test
     fun aReplacedTokenIsTestedAfterSavingEvenWhenRefreshFails() =
         journey(
             "mcps/00000000-0000-4000-8000-00000000b002?section=SignIn&oauth=",
@@ -1559,6 +1591,7 @@ abstract class McpJourneyCases {
                 compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 100)
                 compose.onNodeWithText("Ajouter et tester").assertIsEnabled().performClick()
                 waitForWrite(fixture, "POST /mcps")
+                compose.onNodeWithTag("mcp-paste").assertIsNotEnabled()
                 probe.countDown()
                 waitForText(
                     "Serveur distant · late.example.com a répondu · demande une connexion OAuth"
