@@ -445,6 +445,7 @@ async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<
     })
     .await;
     let challenge = client.take_auth_challenge();
+    let negotiated = client.server_info.is_some();
     let _ = tokio::time::timeout(
         std::time::Duration::from_millis(400),
         client.close_catalog_refresh(),
@@ -460,6 +461,7 @@ async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<
     }
     let advertised = observed.or(initial_metadata);
     if !denied
+        && !negotiated
         && advertised.is_none()
         && let Some(error) = initial_error
     {

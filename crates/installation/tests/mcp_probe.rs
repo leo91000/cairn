@@ -69,6 +69,16 @@ async fn upstream_with_catalogue_fallback(valid_discovery: bool, slow_challenge:
             get(catalogue_fallback),
         )
         .route("/legacy-oauth/mcp", post(legacy_oauth))
+        .route("/legacy-public-oauth/mcp", post(open))
+        .route(
+            "/.well-known/oauth-protected-resource/legacy-public-oauth/mcp",
+            get(|State(origin): State<String>| async move {
+                Json(json!({
+                    "resource": format!("{origin}/legacy-public-oauth/mcp"),
+                    "authorization_servers": [origin],
+                }))
+            }),
+        )
         .route("/legacy-advertised/mcp", post(legacy_advertised))
         .route(
             "/legacy-advertised/resource",
@@ -451,6 +461,7 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
     for (origin, path) in [
         (&origin, "catalogue/mcp"),
         (&origin, "legacy-oauth/mcp"),
+        (&origin, "legacy-public-oauth/mcp"),
         (&origin, "legacy-advertised/mcp"),
         (&origin, "legacy-notification/mcp"),
         (&valid_discovery, "catalogue/mcp"),

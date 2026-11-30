@@ -728,7 +728,7 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
       throw error
     }
 
-    if (!(error instanceof ApiError && error.status === 400))
+    if (!(error instanceof ApiError && error.status === 400 && error.explained))
       throw error
     if (!error.message.startsWith('unknown field `creationId`')) {
       if (first) {
@@ -736,7 +736,7 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
         clearUnconfirmed(creationId)
         resumeDetection()
       }
-      else if (error.message !== 'Request failed. Please try again.') {
+      else {
         unconfirmedCreations.get(creationId)!.rejected = true
       }
 
@@ -758,7 +758,7 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
     }
     catch (legacyError) {
       // The create operation reports decode and settings validation failures before it writes.
-      if (legacyError instanceof ApiError && legacyError.status === 400) {
+      if (legacyError instanceof ApiError && legacyError.status === 400 && legacyError.explained) {
         sentCreationIds.delete(creationId)
         clearUnconfirmed(creationId)
         resumeDetection()

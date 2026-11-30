@@ -82,7 +82,7 @@ export function notify(message: string) {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) { super(message) }
+  constructor(message: string, readonly status: number, readonly explained = !!message.trim()) { super(message) }
 }
 
 class ConnectionError extends Error {
@@ -265,7 +265,8 @@ async function apiResponse(url: string, options: RequestInit) {
 function failure(status: number, data: any) {
   if (status === 401)
     state.authenticated = false
-  return new ApiError(data?.error || 'Request failed. Please try again.', status)
+  const message = typeof data?.error === 'string' ? data.error : ''
+  return new ApiError(message || 'Request failed. Please try again.', status, !!message.trim())
 }
 
 async function requestOnce<T = any>(
@@ -309,7 +310,7 @@ async function requestOnce<T = any>(
     if (response.status === 403 && method !== 'GET' && method !== 'HEAD')
       void refreshUsableAgents()
     const message = typeof data?.error === 'string' ? data.error : ''
-    const failure = new ApiError(message || 'Request failed. Please try again.', response.status)
+    const failure = new ApiError(message || 'Request failed. Please try again.', response.status, !!message.trim())
     if (response.status >= 502 && response.status <= 504 && (!message || relayUnavailable.has(message.replace(/\.$/, ''))))
       throw new ConnectionError(failure)
     throw failure

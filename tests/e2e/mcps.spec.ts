@@ -1222,6 +1222,53 @@ test('an older installation accepts a corrected create without running an unguar
   expect(tests).toEqual([])
 })
 
+for (const legacy of [false, true]) {
+  test(`an unexplained create 400 keeps recovery on a ${legacy ? 'legacy' : 'current'} manager`, async ({ page, workspace }) => {
+    await useRelayForHttpMocks(page)
+    const writes: unknown[] = []
+    await page.route(/\/api\/mcps$/, async (route) => {
+      const request = route.request()
+      if (request.method() !== 'POST')
+        return route.continue()
+      const input = request.postDataJSON()
+      if (legacy && input.creationId)
+        return route.fulfill({ status: 400, json: { error: 'unknown field `creationId`, expected `name`' } })
+      writes.push(input)
+      if (writes.length !== 1)
+        return route.continue()
+      const response = await route.fetch()
+      expect(response.ok()).toBe(true)
+      return route.fulfill({ status: 400, json: {} })
+    })
+
+    await page.goto(workspacePath('/mcps'))
+    await authenticateWorkspace(page)
+    const open = page.getByRole('button', { name: 'Add MCP', exact: true })
+    const dialog = page.getByRole('dialog')
+    await open.click()
+    await dialog.getByLabel('Server URL, command or JSON config').fill('printf generic-400')
+    await dialog.getByLabel('Name', { exact: true }).fill('Generic 400 fixture')
+    await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
+    await expect(dialog.getByText('Request failed. Please try again.')).toBeVisible()
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await open.click()
+    if (legacy) {
+      await expect(dialog.getByText('The MCP list already has a connection at this endpoint.')).toBeVisible()
+      await expect(dialog.getByRole('button', { name: 'Retry after checking the list' })).toHaveCount(0)
+      expect(writes).toHaveLength(1)
+    }
+    else {
+      await dialog.getByRole('button', { name: 'Retry previous request', exact: true }).click()
+      await expect(dialog).toBeHidden()
+      expect(writes).toHaveLength(2)
+      expect(writes[1]).toEqual(writes[0])
+    }
+
+    const connections = await workspace.api('/api/mcps') as { name: string }[]
+    expect(connections.filter(item => item.name === 'Generic 400 fixture')).toHaveLength(1)
+  })
+}
+
 test('a legacy creation can be retried explicitly after checking the list', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   let attempts = 0
