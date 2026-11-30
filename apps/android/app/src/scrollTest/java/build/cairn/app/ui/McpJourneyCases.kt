@@ -176,6 +176,7 @@ abstract class McpJourneyCases {
         @Volatile var failListAfterCreate = false
         @Volatile var failListAfterUpdate = false
         @Volatile var failListAfterDelete = false
+        var holdDelete: java.util.concurrent.CountDownLatch? = null
         @Volatile var failList = false
         /** A list the server keeps answering, as a late refresh would. */
         @Volatile var frozenList: List<Mcp>? = null
@@ -375,6 +376,10 @@ abstract class McpJourneyCases {
                                 action == "cancel" ->
                                     wireJson.encodeToString(McpMutationOutput(true))
                                 request.method == "DELETE" -> {
+                                    fixture.holdDelete?.await(
+                                        30,
+                                        java.util.concurrent.TimeUnit.SECONDS,
+                                    )
                                     fixture.mcps.removeAt(index)
                                     if (fixture.failListAfterDelete) fixture.failList = true
                                     wireJson.encodeToString(McpMutationOutput(true))
@@ -2506,22 +2511,34 @@ abstract class McpJourneyCases {
     }
 
     @Test
-    fun aDeletedConnectionReturnsToTheListWhenRefreshingFails() =
+    fun aDeletedConnectionReturnsToTheListAfterRotationEvenWhenRefreshingFails() {
+        val release = java.util.concurrent.CountDownLatch(1)
         journey(
             "mcps/${files.id}?section=&oauth=",
             mcps = listOf(files),
-            prepare = { failListAfterDelete = true },
+            prepare = {
+                failListAfterDelete = true
+                holdDelete = release
+            },
         ) { fixture, _ ->
-            waitForTag("mcp-page")
-            compose.onNodeWithContentDescription("Plus d’actions").performClick()
-            compose.onNodeWithText("Supprimer le MCP").performClick()
-            waitForText("Supprimer ${files.name} ?")
-            compose.onNodeWithText("Confirmer").performClick()
-            waitForTag("mcps")
-            compose.onNodeWithTag("mcp-${files.id}").assertDoesNotExist()
-            assertTrue(fixture.mcps.isEmpty())
-            assertEquals("MCP supprimé", model.state.value.notice)
+            try {
+                waitForTag("mcp-page")
+                compose.onNodeWithContentDescription("Plus d’actions").performClick()
+                compose.onNodeWithText("Supprimer le MCP").performClick()
+                waitForText("Supprimer ${files.name} ?")
+                compose.onNodeWithText("Confirmer").performClick()
+                waitForWrite(fixture, "DELETE /mcps/${files.id}")
+                rotate()
+                release.countDown()
+                waitForTag("mcps")
+                compose.onNodeWithTag("mcp-${files.id}").assertDoesNotExist()
+                assertTrue(fixture.mcps.isEmpty())
+                assertEquals("MCP supprimé", model.state.value.notice)
+            } finally {
+                release.countDown()
+            }
         }
+    }
 
     @Test
     fun aFailedAutomaticTestStillReportsTheSavedSettingsAndTheTestError() =
@@ -2531,14 +2548,15 @@ abstract class McpJourneyCases {
             prepare = { revisionTestConflict = true },
         ) { fixture, _ ->
             waitForText("Nom")
-            compose.onNodeWithText("Nom").performTextReplacement("Configuration enregistrée")
+            val name = "a".repeat(99) + "😀"
+            compose.onNodeWithText("Nom").performTextReplacement(name)
             compose.onNodeWithText("Enregistrer").performClick()
             waitForWrite(fixture, "POST /mcps/${files.id}/test-at-revision")
             compose.waitUntil(15000) {
                 compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                 model.state.value.error == "Ce MCP a changé avant le test."
             }
-            assertEquals("Configuration enregistrée", fixture.mcps.single().name)
+            assertEquals(name, fixture.mcps.single().name)
             assertEquals("MCP enregistré", model.state.value.notice)
             compose.onNodeWithTag("mcp-save-bar").assertDoesNotExist()
         }

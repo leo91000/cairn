@@ -58,7 +58,7 @@ import {
   signIn,
   testConnection,
 } from '../mcp-actions'
-import { formatMcpCommand } from '../mcp-input'
+import { editedMcpName, formatMcpCommand } from '../mcp-input'
 import {
   agentsWithAccess,
   checkedLabel,
@@ -909,7 +909,7 @@ const accountState = computed(() => {
 
           <!-- Server -->
           <template v-if="section === 'server'">
-            <label>Name<input v-model="draft.name" required maxlength="100"></label>
+            <label>Name<input :value="draft.name" required @input="draft.name = editedMcpName($event)"></label>
             <UiSegments
               v-model="serverTransport"
               label="Connection type"

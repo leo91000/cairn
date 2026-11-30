@@ -1293,14 +1293,15 @@ test('a lower-revision list does not change the displayed settings or the discar
   await name.fill('Discarded name')
   await footer.getByRole('button', { name: 'Discard', exact: true }).click()
   await expect(name).toHaveValue('Latest saved settings')
-  await name.fill('Saved after discard')
+  const unicodeName = `${'a'.repeat(99)}😀`
+  await name.fill(unicodeName)
   const savedResponse = page.waitForResponse(response =>
     response.request().method() === 'PUT' && response.url().endsWith(`/api/mcps/${created.id}`))
   await footer.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(footer).toBeHidden()
   const response = await savedResponse
   expect(response.ok()).toBe(true)
-  expect(await response.json()).toMatchObject({ enabled: false, name: 'Saved after discard', revision: created.revision + 2 })
+  expect(await response.json()).toMatchObject({ enabled: false, name: unicodeName, revision: created.revision + 2 })
 })
 
 isolatedWorkspaceTest('a replacement token follows its endpoint and automatic tests follow the saved revision', async ({ page, workspace }) => {

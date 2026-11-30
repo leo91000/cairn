@@ -41,6 +41,7 @@ import {
   testConnection,
 } from '../mcp-actions'
 import {
+  editedMcpName,
   hasDuplicateEnvironment,
   hasEndpointPlaceholders,
   limitMcpName,
@@ -508,14 +509,6 @@ function chooseAuth(value: Auth) {
   authChosen.value = true
 }
 
-function editedName(event: Event) {
-  const input = event.target as HTMLInputElement
-  const limited = limitMcpName(input.value)
-  if (input.value !== limited)
-    input.value = limited
-  return limited
-}
-
 function input(server: McpDraft, fields: Partial<McpInput>): McpInput & { creationId: string } {
   const variables = server.env.filter(variable => variable.key.trim())
   const key = creationKey(server)
@@ -804,7 +797,7 @@ function endpoint(server: McpDraft) {
                 aria-label="Name"
                 class="border-0! bg-transparent! pl-0! shadow-none!"
                 required
-                @input="name = editedName($event); nameEdited = true"
+                @input="name = editedMcpName($event); nameEdited = true"
               >
             </span>
           </label>
@@ -930,7 +923,7 @@ function endpoint(server: McpDraft) {
                 class="h-auto! border-0! bg-transparent! p-0! text-[13px]! font-semibold shadow-none!"
                 :disabled="alreadyAdded(server) || unsupported(server)"
                 :aria-label="`Name of ${server.key || 'server'}`"
-                @input="server.name = editedName($event)"
+                @input="server.name = editedMcpName($event)"
               >
               <span class="mt-0.5 block truncate font-mono text-2xs text-muted">{{ endpoint(server) }}</span>
             </span>

@@ -140,6 +140,14 @@ export function limitMcpName(value: string) {
   return [...value].slice(0, 100).join('')
 }
 
+export function editedMcpName(event: Event) {
+  const input = event.target as HTMLInputElement
+  const limited = limitMcpName(input.value)
+  if (input.value !== limited)
+    input.value = limited
+  return limited
+}
+
 /** Splits a command line like a POSIX shell: quotes group words, backslashes escape. */
 export function splitCommand(line: string): string[] | null {
   const parts: string[] = []

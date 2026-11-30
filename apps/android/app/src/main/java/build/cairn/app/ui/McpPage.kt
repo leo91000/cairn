@@ -61,6 +61,14 @@ fun McpScreen(
 ) {
     var items by remember { mutableStateOf(state.mcps) }
     var loaded by remember { mutableStateOf(state.mcps.any { it.id == id }) }
+    val resourceKey = "${state.origin}${state.installation?.id.orEmpty()}/$id"
+    var deletionCompleted by rememberInMemory("mcp-page-deleted-$resourceKey") { false }
+    LaunchedEffect(deletionCompleted) {
+        if (deletionCompleted) {
+            deletionCompleted = false
+            back()
+        }
+    }
     val pending = rememberMcpSignInId(vm, if (signingIn) id else null)
     val oauth = pending?.takeIf { it == id }
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
@@ -101,6 +109,7 @@ fun McpScreen(
         pending != null,
         oauthNotice,
         dismissNotice = { oauthNotice = null },
+        deleted = { deletionCompleted = true },
         back = back,
         navigate = navigate,
     )
@@ -116,6 +125,7 @@ private fun McpPage(
     signInPending: Boolean,
     oauthNotice: Pair<String, NoticeTone>?,
     dismissNotice: () -> Unit,
+    deleted: () -> Unit,
     back: () -> Unit,
     navigate: (String) -> Unit,
 ) {
@@ -417,7 +427,7 @@ private fun McpPage(
                     clearMcpSignIn(connection.id)
                     removing = null
                     notify("MCP supprimé")
-                    back()
+                    deleted()
                 } else {
                     val removed = api.disconnectMcp(McpIdInput(connection.id))
                     removing = null
@@ -858,7 +868,7 @@ private fun ServerSection(
     enabled: Boolean,
     change: (McpPageDraft) -> Unit,
 ) {
-    Field("Nom", draft.name, { change(draft.copy(name = it.take(100))) }, enabled = enabled)
+    Field("Nom", draft.name, { change(draft.copy(name = limitMcpName(it))) }, enabled = enabled)
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
         listOf("http" to "URL distante", "stdio" to "Commande dans la VM de l’agent")
             .forEachIndexed { index, (value, label) ->
