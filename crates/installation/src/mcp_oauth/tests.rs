@@ -20,7 +20,7 @@ async fn advertised_private_metadata_requires_the_private_network_grant() {
         HeaderValue::from_static(r#"Bearer resource_metadata="https://127.0.0.1/metadata""#),
     );
 
-    let error = verify_oauth_metadata(&server, &challenge, Authorization::new(&s, |_| Ok(())))
+    let error = verify_oauth_metadata(&s, &server, &challenge, Authorization::new(&s, |_| Ok(())))
         .await
         .unwrap_err();
     assert!(network::requires_private_network(&error));
@@ -64,7 +64,7 @@ async fn advertised_private_metadata_requires_the_private_network_grant() {
         ..server
     };
     assert!(
-        verify_oauth_metadata(&allowed, &challenge, Authorization::new(&s, |_| Ok(())))
+        verify_oauth_metadata(&s, &allowed, &challenge, Authorization::new(&s, |_| Ok(())))
             .await
             .unwrap()
             .private_network
@@ -145,6 +145,12 @@ async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_orig
         .lock()
         .await
         .insert(expected_id, Value::Null);
+    let probe_input = || cairn_contracts::ProbeMcpInput {
+        url: format!("{origin}/mcp"),
+        allow_private_network: true,
+    };
+    let needs_registration = s.mcps.probe(&s, probe_input()).await.unwrap();
+    assert_eq!(needs_registration.registration_private_network, Some(true));
     let old_beacon = s.mcps.connect(&s, id, session).await.unwrap();
     assert!(
         old_beacon["url"]
@@ -154,6 +160,8 @@ async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_orig
     );
     consent_callback(&http, &old_beacon).await;
     let client_id = publish_fixture(&s, beacon, &installation).await;
+    let published = s.mcps.probe(&s, probe_input()).await.unwrap();
+    assert_eq!(published.registration_private_network, None);
     let cimd = s.mcps.connect(&s, id, session).await.unwrap();
     let consent = url::Url::parse(cimd["url"].as_str().unwrap()).unwrap();
     let query: HashMap<_, _> = consent.query_pairs().collect();

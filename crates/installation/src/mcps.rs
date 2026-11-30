@@ -942,6 +942,7 @@ impl Mcps {
                                         .ok()
                                         .flatten();
                                 let verify = crate::mcp_oauth::verify_oauth_metadata(
+                                    s,
                                     &server,
                                     &challenge,
                                     authorize.clone(),
@@ -1017,6 +1018,7 @@ impl Mcps {
                                 && final_advertisement != initial_advertisement))
                     {
                         let verify = crate::mcp_oauth::verify_oauth_metadata(
+                            s,
                             &server,
                             &challenge,
                             authorize.clone(),

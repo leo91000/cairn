@@ -255,6 +255,7 @@ pub(crate) struct OAuthProbe {
 
 /// Verify OAuth metadata separately from the token endpoint's current availability.
 pub(crate) async fn verify_oauth_metadata(
+    s: &Service,
     server: &McpServer,
     challenge: &HeaderMap,
     authorize: Authorization,
@@ -264,7 +265,7 @@ pub(crate) async fn verify_oauth_metadata(
     let (discovery, mut probe) =
         load_oauth_candidate(server, &endpoint, &resource, advertised, authorize.clone()).await?;
     let registration = discovery.server("registration_endpoint");
-    if !registration.is_empty() && !discovery.server_flag("client_id_metadata_document_supported") {
+    if !registration.is_empty() {
         // A registered client ID bypasses registration. Inspect the address without requesting
         // registration or making it a prerequisite for verifying the rest of OAuth.
         authorize.recheck().await?;
@@ -274,6 +275,18 @@ pub(crate) async fn verify_oauth_metadata(
                 .await
                 .ok()
                 .and_then(Result::ok);
+        if probe.registration_private_network == Some(true)
+            && discovery.server_flag("client_id_metadata_document_supported")
+            && let Ok(callback) = callback_url(s).await
+            && let Ok(cimd) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                published_cimd_client(s, &discovery, &callback, &authorize),
+            )
+            .await
+            && cimd?.is_some()
+        {
+            probe.registration_private_network = None;
+        }
     }
     Ok(probe)
 }
@@ -613,24 +626,17 @@ async fn client(
         return Ok(OAuthClient::cimd(id));
     }
     if let Some(callback) = authorization_redirect
-        && discovery.server_flag("client_id_metadata_document_supported")
-        && let Some((origin, installation)) =
-            crate::relay::beacon_address(&s.config.data_dir).await?
-        && public_cimd_origin(&origin)
+        && let Some(id) = published_cimd_client(s, discovery, callback, &authorize).await?
     {
-        let id = cairn_protocol::mcp_oauth::client_metadata_url(&origin, &installation);
-        authorize.recheck().await?;
-        if has_cimd_document(s, &id, callback).await {
-            if !discovery.authorization_server_metadata["code_challenge_methods_supported"]
-                .as_array()
-                .is_some_and(|methods| methods.iter().any(|method| method == "S256"))
-            {
-                return Err(Error::bad(
-                    "The OAuth provider must advertise S256 PKCE for CIMD.",
-                ));
-            }
-            return Ok(OAuthClient::cimd(id));
+        if !discovery.authorization_server_metadata["code_challenge_methods_supported"]
+            .as_array()
+            .is_some_and(|methods| methods.iter().any(|method| method == "S256"))
+        {
+            return Err(Error::bad(
+                "The OAuth provider must advertise S256 PKCE for CIMD.",
+            ));
         }
+        return Ok(OAuthClient::cimd(id));
     }
     let registration_matches = secrets.client_issuer.as_deref() == Some(issuer)
         || (authorization_redirect.is_none() && secrets.client_issuer.is_none());
@@ -700,6 +706,26 @@ fn public_cimd_origin(origin: &str) -> bool {
                 url::Host::Ipv6(ip) => !network::private(ip.into()),
             })
     })
+}
+
+async fn published_cimd_client(
+    s: &Service,
+    discovery: &OAuthDiscovery,
+    callback: &str,
+    authorize: &Authorization,
+) -> Result<Option<String>> {
+    if discovery.server_flag("client_id_metadata_document_supported")
+        && let Some((origin, installation)) =
+            crate::relay::beacon_address(&s.config.data_dir).await?
+        && public_cimd_origin(&origin)
+    {
+        let id = cairn_protocol::mcp_oauth::client_metadata_url(&origin, &installation);
+        authorize.recheck().await?;
+        if has_cimd_document(s, &id, callback).await {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 async fn has_cimd_document(_s: &Service, id: &str, callback: &str) -> bool {

@@ -251,7 +251,7 @@ private fun McpPage(
                     UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
                 )
             if (!isCurrentMcpTarget(target)) return@perform
-            fenceMcpRefresh()
+            rememberMcpView(target, saved)
             reset(saved)
             notify("MCP enregistré")
             try {
@@ -475,6 +475,7 @@ private fun McpPage(
                     val revision = removed.revision
                     if (revision != null && revision == current.baseline.revision + 1) {
                         val committed = current.baseline.afterCredentialRemoval(revision)
+                        rememberMcpView(target, committed)
                         if (current.draft.changes(current.baseline).isNotEmpty()) {
                             if (revision >= latestSaved.revision) latestSaved = committed
                             editing = McpPageEdit(committed, current.draft.rebased(committed))

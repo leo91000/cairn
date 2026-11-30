@@ -1875,6 +1875,28 @@ abstract class McpJourneyCases {
     }
 
     @Test
+    fun aSavedCommandAppearsInTheListEvenIfRefreshingFails() =
+        journey(
+            "mcps/${notes.id}?section=Server&oauth=",
+            mcps = listOf(notes),
+            prepare = { failListAfterUpdate = true },
+        ) { fixture, _ ->
+            waitForText("Nom")
+            compose.onNodeWithText("Nom").performTextReplacement("Notes enregistrées")
+            compose.onNodeWithText("Enregistrer").performClick()
+            waitForWrite(fixture, "PUT /mcps/${notes.id}")
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy
+            }
+            assertEquals("Notes enregistrées", model.state.value.mcps.single().name)
+            compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithContentDescription("Retour").performClick()
+            waitForTag("mcp-${notes.id}")
+            waitForText("Notes enregistrées")
+        }
+
+    @Test
     fun aReplacedTokenIsTestedAfterSavingEvenWhenRefreshFails() =
         journey(
             "mcps/00000000-0000-4000-8000-00000000b002?section=SignIn&oauth=",
