@@ -77,7 +77,12 @@ data class Grant(
 
 @Serializable data class TokenResult(val token: String)
 
-@Serializable data class OAuthClient(val client_name: String = "", val redirect_uri: String = "")
+@Serializable
+data class OAuthClient(
+    val client_name: String = "",
+    val redirect_uri: String = "",
+    val client_domain: String? = null,
+)
 
 @Serializable
 data class ConsentPreview(

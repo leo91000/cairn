@@ -13,7 +13,7 @@ pub(super) const HIT: &str = "x-cairn-seed-skills-hit";
 pub(super) const NEGOTIATE: &str = "nativeSkillCache";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const CACHE_WRITE_MARGIN: u64 = 16 * 1024 * 1024;
-const MAX_ENTRIES: usize = 1024;
+pub(super) const MAX_ENTRIES: usize = 1024;
 const MAX_CACHE_ENTRIES: usize = 8;
 
 pub(super) fn directory() -> PathBuf {
@@ -186,6 +186,14 @@ pub(super) async fn remember(
         Err(error) => return Err(error.into()),
     }
     admit((bytes.len() as u64).saturating_add(10_240))?;
+    let _background_write = if crate::native::enabled() {
+        Some(
+            crate::native::disk::begin_independent_storage_write(&crate::native::state_dir())
+                .await?,
+        )
+    } else {
+        None
+    };
     crate::skills::private_dir(cache).await?;
     let mut candidates = std::fs::read_dir(cache)?
         .filter_map(|entry| {

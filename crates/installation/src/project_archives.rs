@@ -6,8 +6,10 @@ mod node;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use archive::MAX_ENTRIES as MAX_ARCHIVE_ENTRIES;
 pub(crate) use manager::{
-    catalog, checkout, checkout_authorized, maintain, run_archives, serve_cached, serve_run,
+    archiveable_workspaces, catalog, checkout, checkout_authorized, maintain, run_archives,
+    serve_cached, serve_run,
 };
 pub(crate) use node::{abandon_stage, foreground_waiter, prefetch, stage};
 
@@ -19,7 +21,7 @@ use std::{
     sync::OnceLock,
 };
 
-const CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const LOGICAL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -172,6 +172,36 @@ impl Worker {
         if recovering || launched {
             projects.extend(locked_projects(s, &run));
         }
+        if recovering
+            && state.cancel_requested_at.is_none()
+            && checkpoint
+                .as_ref()
+                .is_some_and(RunCheckpoint::needs_codex_close_recovery)
+        {
+            // Closing a managed environment can wait for host sync. Own this
+            // run and its workspace while other scheduler ticks can proceed.
+            let mut active = self.active.lock().await;
+            if s.shutdown.is_cancelled() || active.contains_key(&run_id) {
+                return Ok(());
+            }
+            active.insert(run_id.clone(), CancellationToken::new());
+            drop(active);
+            let service = s.clone();
+            self.spawn_recovery(async move {
+                let recovery = recover_codex_close(&service, &run).await;
+                drop(_run_preparation);
+                service.worker.active.lock().await.remove(&run_id);
+                match recovery {
+                    Ok(true) => service.worker.notify(),
+                    // A pending fence is retried by the regular scheduler tick.
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(run_id, message = %error.message, "Codex close recovery failed");
+                    }
+                }
+            });
+            return Ok(());
+        }
         if recovering && !recover_or_wait(s, &run).await? {
             return Ok(());
         }
@@ -473,6 +503,69 @@ async fn recover_or_wait(s: &Service, run: &Value) -> Result<bool> {
         s.store.change_run(text(run, "id"), patch).await?;
     }
     Ok(false)
+}
+
+async fn recover_codex_close(s: &Service, run: &Value) -> Result<bool> {
+    let run_id = text(run, "id");
+    let id = run_id.to_owned();
+    s.store
+        .transaction(move |db| {
+            let Some(state) = db.run_state(&id)? else {
+                return Ok(());
+            };
+            if state.status != RunStatus::Queued
+                || !state.recovery_pending
+                || state.cancel_requested_at.is_some()
+            {
+                return Ok(());
+            }
+            let Some(mut saved) = RunCheckpoint::load_in(db, &id)? else {
+                return Ok(());
+            };
+            if saved.codex_close_lease_until.is_some() || !saved.needs_codex_close_recovery() {
+                return Ok(());
+            }
+            // Leave time for the provider receipt before observing the guest close.
+            let window =
+                super::execution::CODEX_CLOSE_TIMEOUT + super::execution::CODEX_RECEIPT_TIMEOUT;
+            saved.codex_close_lease_until = Some(now().saturating_add(window.as_millis() as i64));
+            saved.store_in(db, &id)
+        })
+        .await?;
+
+    let renew_local = async {
+        let mut timer = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            timer.tick().await;
+            let _ = crate::nodes::placement::renew_local(s, run_id).await;
+        }
+    };
+    tokio::select! {
+        result = recover_or_wait(s, run) => result,
+        () = renew_local => unreachable!(),
+    }
+}
+
+async fn watch_recovery_cancellation(
+    s: &Service,
+    run_id: &str,
+    stop_request: &CancellationToken,
+) -> Result<()> {
+    loop {
+        if stop_request.is_cancelled()
+            || s.store
+                .run_state(run_id)
+                .await?
+                .cancel_requested_at
+                .is_some()
+        {
+            return Ok(());
+        }
+        tokio::select! {
+            () = stop_request.cancelled() => return Ok(()),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
 }
 
 const MAX_DEFERRED_CLEANUP_OBSERVERS: usize = 16;
@@ -857,12 +950,7 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
                 if !recovery::same_execution(Some(&saved), expected.as_ref()) {
                     return Ok(None);
                 }
-                let deadline = saved
-                    .recovery_deadline_ms
-                    .or_else(|| match saved.remaining_ms {
-                        Some(Some(remaining)) => Some(now().saturating_add(remaining)),
-                        Some(None) | None => None,
-                    });
+                let deadline = saved.recovery_deadline_at(now());
                 if saved.recovery_deadline_ms != deadline {
                     saved.recovery_deadline_ms = deadline;
                     saved.store_in(db, &id)?;
@@ -878,16 +966,68 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
     }
     let state = s.store.run_state(run_id).await?;
+    let stop_request = s
+        .worker
+        .active
+        .lock()
+        .await
+        .get(run_id)
+        .cloned()
+        .unwrap_or_default();
+    let close_lease_until = checkpoint
+        .as_ref()
+        .and_then(|saved| saved.codex_close_lease_until);
+    let close_deadline = [recovery_deadline, close_lease_until]
+        .into_iter()
+        .flatten()
+        .min();
     if !s.shutdown.is_cancelled()
         && state.cancel_requested_at.is_none()
         && let Some(saved) = checkpoint.as_ref()
-        && let Some(receipt) = super::execution::read_antigravity_refusal(
-            s,
-            run_id,
-            saved,
-            recovery_observation_limit(recovery_deadline),
-        )
-        .await
+        && let Some(receipt) = tokio::select! {
+            biased;
+            () = s.shutdown.cancelled(), if saved.needs_codex_close_recovery() => None,
+            cancelled = watch_recovery_cancellation(s, run_id, &stop_request) => {
+                cancelled?;
+                None
+            }
+            receipt = super::execution::read_provider_failure_receipt(
+                s, run_id, saved, close_deadline
+            ) => receipt,
+        }
+    {
+        let id = run_id.to_owned();
+        let expected = expected_checkpoint.clone();
+        s.store
+            .transaction(move |db| {
+                let Some(mut current) = RunCheckpoint::load_in(db, &id)? else {
+                    return Ok(());
+                };
+                if db
+                    .run_state(&id)?
+                    .is_some_and(|state| state.cancel_requested_at.is_none())
+                    && recovery::same_execution(Some(&current), expected.as_ref())
+                    && current.record_provider_retry_receipt(&receipt)
+                {
+                    current.store_in(db, &id)?;
+                }
+                Ok(())
+            })
+            .await?;
+        checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
+    }
+    let state = s.store.run_state(run_id).await?;
+    if !s.shutdown.is_cancelled()
+        && state.cancel_requested_at.is_none()
+        && let Some(saved) = checkpoint.as_ref()
+        && let Some((attempt, result)) = tokio::select! {
+            biased;
+            cancelled = watch_recovery_cancellation(s, run_id, &stop_request) => {
+                cancelled?;
+                None
+            }
+            result = super::execution::observe_codex_failure_close(s, run_id, saved, recovery_deadline) => result,
+        }
     {
         let id = run_id.to_owned();
         let expected = expected_checkpoint.clone();
@@ -897,8 +1037,9 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
                     return Ok(());
                 };
                 if recovery::same_execution(Some(&current), expected.as_ref())
-                    && current.record_antigravity_retry_receipt(&receipt)
+                    && current.codex_failure_close_attempt() == Some(attempt.as_str())
                 {
+                    current.record_controller_observation(db, &id, &attempt, Some(result))?;
                     current.store_in(db, &id)?;
                 }
                 Ok(())
@@ -906,6 +1047,7 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
             .await?;
         checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
     }
+    let state = s.store.run_state(run_id).await?;
     if state.cancel_requested_at.is_none()
         && let Some(saved) = checkpoint.as_mut()
         && saved.managed()
@@ -1002,22 +1144,9 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
             },
         );
         tokio::pin!(observation);
-        let cancellation = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if s.store
-                    .run_state(run_id)
-                    .await?
-                    .cancel_requested_at
-                    .is_some()
-                {
-                    return Ok::<_, Error>(());
-                }
-            }
-        };
         tokio::select! {
             result = &mut observation => result?,
-            result = cancellation => {
+            result = watch_recovery_cancellation(s, run_id, &stop_request) => {
                 cancel.cancel();
                 observation.await?;
                 result?;
@@ -1035,6 +1164,7 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
     if !recovery::same_execution(checkpoint.as_ref(), expected_checkpoint.as_ref()) {
         return Ok(false);
     }
+    let state = s.store.run_state(run_id).await?;
     let parked = state.status == RunStatus::Waiting
         || (state.trigger != "chat"
             && run["wakeup"].is_object()
@@ -1043,10 +1173,19 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
     // requeued because its first fencing attempt failed. Placement and possible
     // disk relocation belong to admission after its wakeup.
     let cannot_replay = recovery_cannot_replay(checkpoint.as_ref(), recovery_deadline, &state, run);
-    if !parked
+    if state.cancel_requested_at.is_none()
+        && !parked
         && !cannot_replay
         && !crate::nodes::moves::node_ready_for_attempt(s, run, expected_checkpoint.as_ref())
             .await?
+    {
+        return Ok(false);
+    }
+    if s.shutdown.is_cancelled()
+        && state.cancel_requested_at.is_none()
+        && checkpoint
+            .as_ref()
+            .is_some_and(RunCheckpoint::needs_codex_close_recovery)
     {
         return Ok(false);
     }
@@ -1222,11 +1361,21 @@ fn finish_recovery_in(
         .filter(|settled| settled.status == RunStatus::Succeeded)
         .and_then(|settled| settled.finished_at)
         .or_else(|| current.finished_at.filter(|_| expiring_native));
+    let settlement_changes = |outcome: &Settled| {
+        let mut patch = outcome.run_changes();
+        if matches!(outcome.status, RunStatus::Failed | RunStatus::Interrupted)
+            && let Some(mut retry) = current.retry.clone()
+            && retry.next_attempt_at.take().is_some()
+        {
+            patch.retry = Some(Some(retry));
+        }
+        patch
+    };
     let cleanup_failure = |message| {
         let mut failure = Settled::failure(RunStatus::Failed, message);
         // Messages queued after the completed turn still belong to the next turn.
         failure.finished_at = cleanup_finished_at.or(failure.finished_at);
-        failure.run_changes()
+        settlement_changes(&failure)
     };
 
     let mut published = None;
@@ -1309,7 +1458,7 @@ fn finish_recovery_in(
             return Ok(false);
         }
         if let Some(settled) = checkpoint.settled() {
-            let mut patch = settled.run_changes();
+            let mut patch = settlement_changes(settled);
             if settled.status == RunStatus::Waiting {
                 patch.resume_available = Some(true);
                 patch.boundary = Some(json!({"outcome": null}));
@@ -1319,7 +1468,7 @@ fn finish_recovery_in(
         }
         if matches!(checkpoint.remaining_ms, Some(Some(i64::MIN..=0))) {
             let settled = Settled::failure(RunStatus::Failed, "Run exceeded its time limit.");
-            db.change_run(id, settled.run_changes())?;
+            db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
         if let Some(error) = checkpoint
@@ -1327,7 +1476,7 @@ fn finish_recovery_in(
             .or_else(|| checkpoint.output_error())
         {
             let settled = Settled::failure(RunStatus::Failed, error);
-            db.change_run(id, settled.run_changes())?;
+            db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
         if checkpoint.provider_failed() && super::retry::expire_in(db, id)? {
@@ -1350,7 +1499,7 @@ fn finish_recovery_in(
                 paid.store_in(db, id)?;
             } else {
                 let settled = Settled::failure(RunStatus::Failed, &cause.message);
-                db.change_run(id, settled.run_changes())?;
+                db.change_run(id, settlement_changes(&settled))?;
             }
             return Ok(false);
         }
@@ -1360,13 +1509,8 @@ fn finish_recovery_in(
             } else {
                 checkpoint.last_error()
             };
-            let mut patch = Settled::failure(RunStatus::Failed, message).run_changes();
-            if let Some(mut retry) = current.retry.clone()
-                && retry.next_attempt_at.take().is_some()
-            {
-                patch.retry = Some(Some(retry));
-            }
-            db.change_run(id, patch)?;
+            let settled = Settled::failure(RunStatus::Failed, message);
+            db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
         if (checkpoint.terminal_code() == Some(0) && !checkpoint.provider_failed())
@@ -1409,7 +1553,7 @@ fn finish_recovery_in(
                 "Execution recovery budget exhausted. Working files were preserved."
             };
             let settled = Settled::failure(RunStatus::Failed, message);
-            db.change_run(id, settled.run_changes())?;
+            db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
     }

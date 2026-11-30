@@ -195,7 +195,11 @@ internal suspend fun CairnViewModel.signInOutcome(id: String): Pair<String, Noti
 
 /** A browser sign-in in progress, with the way to give it up. */
 @Composable
-internal fun SignInProgress(busy: Boolean, cancel: () -> Unit) {
+internal fun SignInProgress(
+    busy: Boolean,
+    showClientIdHint: Boolean = false,
+    cancel: () -> Unit,
+) {
     AuthCard(padding = PaddingValues(16.dp)) {
         Row(
             Modifier.fillMaxWidth(),
@@ -211,6 +215,13 @@ internal fun SignInProgress(busy: Boolean, cancel: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        }
+        if (showClientIdHint) {
+            Text(
+                "Si le fournisseur bloque la connexion, revenez ici et saisissez l’identifiant client qu’il vous a fourni.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         OutlinedButton(onClick = cancel, enabled = !busy, shape = RoundedCornerShape(10.dp)) {
             Text("Annuler cette connexion")
@@ -361,7 +372,10 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
             DismissibleNotice(message, tone) { oauthNotice = null }
         }
         if (oauth != null)
-            SignInProgress(state.busy) {
+            SignInProgress(
+                state.busy,
+                showClientIdHint = items.any { it.id == oauth && it.clientId.isBlank() },
+            ) {
                 vm.perform {
                     oauth?.let { api.cancelMcpConnection(McpIdInput(it)) }
                     oauth = null
@@ -487,9 +501,19 @@ private fun McpRow(
                     style = MaterialTheme.typography.bodySmall,
                     color = health.tone(),
                 )
+                val showManualClientHint =
+                    item.auth == "oauth" && item.clientId.isBlank() && item.state != "connected"
+                if (showManualClientHint) {
+                    Text(
+                        "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 FlowRow(
                     Modifier.padding(top = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     // A rejected token or a new demand for credentials is fixed in the sign-in
                     // section, never by an OAuth sign-in.
@@ -504,6 +528,8 @@ private fun McpRow(
                         !busy,
                         onClick = test,
                     )
+                    if (showManualClientHint)
+                        McpAction("Réglages OAuth", false, onClick = chooseSignIn)
                 }
             } else {
                 FlowRow(

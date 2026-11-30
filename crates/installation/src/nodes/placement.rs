@@ -1,5 +1,5 @@
-//! Atomic admission and durable attempt ownership. Failed admission changes nothing.
-use super::{LOCAL_NODE_ID, Resources, is_active_attempt};
+//! Atomic admission, durable attempt ownership and native capacity checks.
+use super::{LOCAL_NODE_ID, Resources, disk_capacity::Model as DiskModel, is_active_attempt};
 use crate::{
     config::now,
     error::{Error, Result},
@@ -11,6 +11,10 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 
 /// How long a new reservation stays valid before its execution must renew it.
 const RESERVATION_LEASE_MS: i64 = 60_000;
@@ -18,6 +22,8 @@ const RESERVATION_LEASE_MS: i64 = 60_000;
 const FRESH_HEARTBEAT_MS: i64 = 30_000;
 /// Disk kept aside for a new on-demand journal or a pending attempt.
 const JOURNAL_MIB: u64 = 128;
+/// The seed must be remeasured on a new worker attempt before using a pressure eviction.
+const PRESSURE_PREPARATION: &str = "nativePressurePreparation";
 
 pub(crate) use super::attempts::{Attempt, AttemptRole};
 
@@ -61,6 +67,14 @@ struct Placement<'a> {
     native_mode: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     lease_expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixed_destination: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automatic_backend: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_native_seed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_only: Option<bool>,
 }
 
 /// A run's placement constraints, resolved against its agent and checkpoint.
@@ -69,6 +83,16 @@ struct Request<'a> {
     access: &'a Value,
     checkpoint: &'a Value,
     moving: bool,
+    preparation: PreparationProof,
+}
+
+#[derive(Clone, Copy)]
+enum PreparationProof {
+    ProtocolBound,
+    PrepareLocally,
+    InspectSource,
+    Measured(super::workspace::InitialPreparationBound),
+    Unavailable,
 }
 
 impl<'a> Request<'a> {
@@ -78,6 +102,7 @@ impl<'a> Request<'a> {
             access,
             checkpoint,
             moving: run["placementTransition"] == true,
+            preparation: PreparationProof::ProtocolBound,
         }
     }
 
@@ -90,8 +115,27 @@ impl<'a> Request<'a> {
         self.moving && self.checkpoint["nodeId"] != node
     }
 
-    /// Checks that do not depend on the node's current reservations.
-    fn eligible(&self, node: &Value, configured: bool) -> bool {
+    fn needs_remeasured_preparation(&self) -> bool {
+        self.run[PRESSURE_PREPARATION].is_object()
+            && self.run[PRESSURE_PREPARATION]["revision"]
+                == self.run["environmentAdmissionRevision"]
+    }
+
+    fn fixed_destination(&self, node: &str) -> bool {
+        self.run["targetNodeId"].is_string()
+            || !self.moving
+                && self.checkpoint["nodeId"] == node
+                && self.checkpoint["fixedDestinationAdmission"] == true
+    }
+
+    fn refused_at(&self, node: &Value) -> Option<i64> {
+        (self.checkpoint["nativePreparationRefusedNode"] == node["id"])
+            .then(|| self.checkpoint["nativePreparationRefusedAt"].as_i64())
+            .flatten()
+    }
+
+    /// These constraints hold even while the node is temporarily unavailable.
+    fn allowed_destination(&self, node: &Value, configured: bool) -> bool {
         let id = text(node, "id");
         let run = self.run;
         let has_tags = run["requiredTags"]
@@ -118,6 +162,32 @@ impl<'a> Request<'a> {
         {
             return false;
         }
+        !(local_unconfigured && (run["isolated"] == true || automatic_needs_controller))
+            && has_tags
+            && only("targetNodeId")
+            && allowed(&self.access["nodes"], id)
+            && only("pinnedNodeId")
+            && existing
+            && node["revoked"] != true
+    }
+
+    /// Checks that do not depend on the node's current reservations.
+    fn eligible(&self, node: &Value, configured: bool) -> bool {
+        if !self.allowed_destination(node, configured) {
+            return false;
+        }
+        let retrying_stale_refusal = self.refused_at(node).is_some_and(|at| {
+            if node["diskGrowthProtocol"] == 1 {
+                super::disk_capacity::observation(node)
+                    .is_none_or(|sample| sample.captured_at <= at)
+            } else {
+                node["lastSeen"]
+                    .as_i64()
+                    .is_none_or(|observed| observed <= at)
+            }
+        });
+        let local_unconfigured = node["local"] == true && !configured;
+        let native = crate::native::policy::node_native(node);
         let same_version = local_unconfigured || node["runtimeId"] == super::component_runtime();
         let ready = same_version
             && ((native
@@ -129,42 +199,50 @@ impl<'a> Request<'a> {
                     && super::seen_within(node, FRESH_HEARTBEAT_MS)));
         !node["maintenance"].is_string()
             && !node["exclusiveReservation"].is_object()
-            && !(local_unconfigured && (run["isolated"] == true || automatic_needs_controller))
-            && has_tags
-            && only("targetNodeId")
-            && allowed(&self.access["nodes"], id)
-            && only("pinnedNodeId")
-            && existing
-            && node["revoked"] != true
+            && !retrying_stale_refusal
             && node["accepting"] == true
             && ready
     }
 
     /// Native negotiated allowances reserve capacity; VM ceilings retain their policy.
-    fn resources_for(&self, node: &Value) -> Option<Resources> {
+    fn resources_for(&self, node: &Value, active_only: bool) -> Option<Resources> {
         let limits: Resources = serde_json::from_value(node["limits"].clone()).ok()?;
-        let disk = self.run["resources"]["diskMiB"]
-            .as_u64()
-            .or(self.checkpoint["resources"]["diskMiB"].as_u64())
-            .unwrap_or_else(|| {
-                let usable = if node["diskGrowthProtocol"] == 1 {
-                    limits.disk_mi_b.saturating_sub(
-                        super::disk_capacity::pool_reserve(
-                            limits.disk_mi_b.saturating_mul(1_048_576),
-                        ) / 1_048_576
-                            + JOURNAL_MIB,
-                    ) / 4
-                        * 4
+        let prior = if self.checkpoint["nativePreparationRefusedNode"].is_string() {
+            None
+        } else {
+            self.run["resources"]["diskMiB"]
+                .as_u64()
+                .or(self.checkpoint["resources"]["diskMiB"].as_u64())
+        };
+        let disk = prior.unwrap_or_else(|| {
+            let usable = if node["diskGrowthProtocol"] == 1 {
+                let reserve = if active_only {
+                    0
                 } else {
-                    limits.disk_mi_b
+                    super::disk_capacity::legacy_pool_reserve(
+                        limits.disk_mi_b.saturating_mul(super::disk_capacity::MIB),
+                    ) / super::disk_capacity::MIB
                 };
-                defaults().disk_mi_b.min(usable)
-            });
-        Some(Resources {
+                limits.disk_mi_b.saturating_sub(reserve + JOURNAL_MIB) / 4 * 4
+            } else {
+                limits.disk_mi_b
+            };
+            defaults().disk_mi_b.min(usable)
+        });
+        let resources = Resources {
             cpu: limits.cpu.min(32),
             memory_mi_b: limits.memory_mi_b,
             disk_mi_b: disk,
-        })
+        };
+        // An allocation the native controller would reject cannot justify
+        // reserving the preferred node or retiring an existing environment.
+        if crate::native::policy::node_native(node)
+            && (resources.disk_mi_b > limits.disk_mi_b
+                || crate::native::validate_launch_resources(&resources).is_err())
+        {
+            return None;
+        }
+        Some(resources)
     }
 }
 
@@ -191,19 +269,26 @@ impl Fleet<'_> {
         capacity.saturating_sub(used)
     }
 
-    fn fit(&self, request: &Request, node: &Value, resources: &Resources) -> Result<Option<f64>> {
+    fn fit(
+        &self,
+        request: &Request,
+        node: &Value,
+        resources: &Resources,
+        model: DiskModel,
+        reuse: bool,
+    ) -> Result<Option<f64>> {
         let free = self.free_slots(request, node);
         let storage_policy = crate::storage::policy::for_node(&node["storage"])?;
         if free == 0
             || node["pressure"].is_string()
-            || !self.disk_fits(request, node, resources, &storage_policy)
+            || !self.disk_fits(request, node, resources, &storage_policy, model, reuse)
         {
             return Ok(None);
         }
         Ok(Some(free as f64 / super::slots(node) as f64))
     }
 
-    fn describe(&self, request: &Request, node: &Value, _resources: &Resources) -> Result<String> {
+    fn describe(&self, request: &Request, node: &Value) -> Result<String> {
         let name = node["name"].as_str().unwrap_or_else(|| text(node, "id"));
         let free = self.free_slots(request, node);
         let pressure = node["pressure"].as_str().unwrap_or("shared disk space");
@@ -216,6 +301,8 @@ impl Fleet<'_> {
         node: &Value,
         resources: &Resources,
         storage_policy: &Policy,
+        model: DiskModel,
+        reuse: bool,
     ) -> bool {
         let id = text(node, "id");
         if node["diskGrowthProtocol"] == 1 && crate::native::policy::node_native(node) {
@@ -224,7 +311,8 @@ impl Fleet<'_> {
                 self.attempts,
                 request.run_id(),
                 resources.disk_mi_b.saturating_mul(1_048_576),
-                !request.replacing(id),
+                reuse && !request.replacing(id),
+                model,
             );
         }
         // Nodes reporting free space keep their reserve plus room for each pending journal.
@@ -265,48 +353,251 @@ struct Candidate {
     headroom: f64,
     node: Value,
     resources: Resources,
+    staging_required: bool,
+    staging_charge: Option<super::disk_capacity::StagingCharge>,
+    full_native_seed: bool,
+    archive_only: bool,
 }
 
 impl Candidate {
-    /// Automatic placement spreads work by free-slot fraction; a preferred node wins.
+    fn preference(&self) -> (bool, Reverse<usize>) {
+        (self.preferred, Reverse(self.priority))
+    }
+
+    /// Automatic placement spreads work by free-slot fraction after preferences.
     fn beats(&self, other: &Self) -> bool {
-        (self.preferred, std::cmp::Reverse(self.priority))
-            > (other.preferred, std::cmp::Reverse(other.priority))
-            || self.preferred == other.preferred
-                && self.priority == other.priority
-                && self.headroom > other.headroom
+        self.preference() > other.preference()
+            || self.preference() == other.preference() && self.headroom > other.headroom
     }
 }
 
 /// Select within current grants and preserve the location of an existing environment.
 pub async fn reserve(s: &Service, run: &Value, attempt: &str) -> Result<Value> {
-    reserve_authorized(s, run, attempt, super::moves::Authorization::default()).await
+    reserve_with_preparation(s, run, attempt, PreparationSource::ProtocolBound)
+        .await?
+        .ok_or_else(|| Error::internal("Expected an eligible execution controller."))
 }
 
-pub(crate) async fn reserve_authorized(
+/// Use the usual reservation path unless a preferred native destination
+/// needs the authorized manager workspace before it can be chosen safely.
+pub(crate) async fn reserve_before_preparation(
     s: &Service,
     run: &Value,
     attempt: &str,
-    authorize: super::moves::Authorization,
+) -> Result<Option<Value>> {
+    reserve_with_preparation(s, run, attempt, PreparationSource::Deferred).await
+}
+
+enum PreparationSource<'a> {
+    ProtocolBound,
+    Deferred,
+    Ready {
+        directory: &'a std::path::Path,
+        workspace: &'a Value,
+        authorization: &'a crate::plugins::run_credentials::Authorization,
+    },
+}
+
+pub(crate) async fn reserve_prepared(
+    s: &Service,
+    run: &Value,
+    attempt: &str,
+    source: &std::path::Path,
+    workspace: &Value,
+    authorization: &crate::plugins::run_credentials::Authorization,
 ) -> Result<Value> {
+    reserve_with_preparation(
+        s,
+        run,
+        attempt,
+        PreparationSource::Ready {
+            directory: source,
+            workspace,
+            authorization,
+        },
+    )
+    .await?
+    .ok_or_else(|| Error::internal("Expected an eligible execution controller."))
+}
+
+async fn inspect_preparation(
+    source: &std::path::Path,
+    workspace: &Value,
+    run: &Value,
+) -> Result<super::workspace::InitialPreparationBound> {
+    let source = source.to_owned();
+    let project = std::path::PathBuf::from(text(workspace, "projectRoot"));
+    let archives = crate::project_archives::archiveable_workspaces(run, &workspace["workspaces"]);
+    tokio::task::spawn_blocking(move || {
+        super::workspace::prepared_seed_bound(&source, &project, archives)
+    })
+    .await
+    .map_err(Error::internal)?
+}
+
+async fn reserve_with_preparation(
+    s: &Service,
+    run: &Value,
+    attempt: &str,
+    source: PreparationSource<'_>,
+) -> Result<Option<Value>> {
     // Placement falls back to the last recorded local runner state.
     let _ = super::refresh_local(s).await;
-    authorize.recheck(s).await?;
+    let (prepared_paths, prepared_auth, mut proof) = match source {
+        PreparationSource::ProtocolBound => (None, None, PreparationProof::ProtocolBound),
+        PreparationSource::Deferred => (None, None, PreparationProof::PrepareLocally),
+        PreparationSource::Ready {
+            directory,
+            workspace,
+            authorization,
+        } => {
+            authorization.recheck().await?;
+            (
+                Some((directory, workspace)),
+                Some(authorization),
+                PreparationProof::InspectSource,
+            )
+        }
+    };
+    let authorize = prepared_auth
+        .cloned()
+        .map_or_else(super::moves::Authorization::default, |local| {
+            super::moves::Authorization::new(move |db| local.authorize_in(db), None)
+        });
     let run = run.clone();
     let attempt = attempt.to_owned();
     let configured = !s.config.runner_url.is_empty();
-    s.store
-        .transaction(move |db| {
-            authorize.check(db)?;
-            // Local environments are never evicted: an admission without
-            // capacity waits for it, and returns that decision as data.
-            match reserve_in(db, &run, &attempt, configured) {
-                Ok(placement) => Ok(Ok(placement)),
-                Err(error) if is_no_capacity(&error) => Ok(Err(error)),
-                Err(error) => Err(error),
+    let mut excluded = HashSet::new();
+    let mut invalid_seed = None;
+    loop {
+        let request = run.clone();
+        let attempt_id = attempt.clone();
+        let mut skipped = excluded.clone();
+        skipped.extend(s.worker.active.lock().await.keys().cloned());
+        let authorization = authorize.clone();
+        let outcome = s
+            .store
+            .transaction(move |db| {
+                authorization.check(db)?;
+                let (_, pressure) = check_in(db, &request, configured, &skipped, proof)?;
+                if let Some(pressure) = pressure {
+                    return Ok(Reservation::Pressure(pressure));
+                }
+                match reserve_in(db, &request, &attempt_id, configured, proof) {
+                    Ok(placement) => Ok(Reservation::Ready(Ok(placement))),
+                    Err(error) if is_no_capacity(&error) => Ok(Reservation::Ready(Err(error))),
+                    Err(error) => Err(error),
+                }
+            })
+            .await?;
+        let pressure = match outcome {
+            Reservation::Ready(result) => {
+                return result
+                    .map(|mut placement| {
+                        if placement["archiveOnly"] == true
+                            || matches!(proof, PreparationProof::Measured(bound) if bound.requires_archives)
+                        {
+                            placement["requiresProjectArchives"] = true.into();
+                        }
+                        Some(placement)
+                    })
+                    .map_err(|error| invalid_seed.unwrap_or(error));
             }
-        })
-        .await?
+            Reservation::Pressure(Pressure::InspectPreparation) => {
+                let Some((directory, workspace)) = prepared_paths else {
+                    return Ok(None);
+                };
+                match inspect_preparation(directory, workspace, &run).await {
+                    Ok(bound) => proof = PreparationProof::Measured(bound),
+                    Err(error) => {
+                        invalid_seed = Some(error);
+                        proof = PreparationProof::Unavailable;
+                    }
+                }
+                continue;
+            }
+            Reservation::Pressure(pressure) => pressure,
+        };
+        let Pressure::Reclaim { node, victim, .. } = &pressure else {
+            return Err(pressure.wait());
+        };
+        let victim_lock = s.worker.run_preparation_lock(victim).await;
+        let Ok(_preparation) = victim_lock.try_lock_owned() else {
+            excluded.insert(victim.clone());
+            continue;
+        };
+        // The worker still owns this prepared manager seed. Re-read its
+        // bounds just before the transaction that can expire another run.
+        if let (PreparationProof::Measured(_), Some((directory, workspace))) =
+            (proof, prepared_paths)
+        {
+            match inspect_preparation(directory, workspace, &run).await {
+                Ok(bound) => proof = PreparationProof::Measured(bound),
+                Err(error) => {
+                    invalid_seed = Some(error);
+                    proof = PreparationProof::Unavailable;
+                }
+            }
+        }
+        if let Some(authorization) = prepared_auth {
+            authorization.recheck().await?;
+        }
+        let active = s.worker.active.lock().await;
+        // The full prefix must stay reclaimable through the claim. A worker
+        // can still own cleanup after releasing its controller attempt.
+        excluded.extend(active.keys().cloned());
+        if excluded.contains(victim) {
+            continue;
+        }
+        let request = run.clone();
+        let skipped = excluded.clone();
+        let selected = (node.clone(), victim.clone());
+        let expected = pressure.clone();
+        let authorization = authorize.clone();
+        let claimed = s
+            .store
+            .transaction(move |db| {
+                authorization.check(db)?;
+                let (_, pressure) = check_in(db, &request, configured, &skipped, proof)?;
+                if pressure != Some(expected) {
+                    return Ok(false);
+                }
+                let current =
+                    crate::error::required(db.run(text(&request, "id"))?, "Run not found")?;
+                let granted = &current["snapshot"]["agent"];
+                let agent = crate::error::required(
+                    db.agent_snapshot(text(granted, "id"))?,
+                    "Agent not found",
+                )?;
+                if !crate::service::covers(&agent, granted) {
+                    return Err(Error::forbidden(
+                        "Agent access was reduced after this run was queued.",
+                    ));
+                }
+                crate::delegation::authorize_run(db, &current)?;
+                crate::environment_expiration::reclaim_under_pressure(
+                    db,
+                    &selected.0,
+                    &selected.1,
+                    &current,
+                )?;
+                if matches!(proof, PreparationProof::Measured(_)) {
+                    db.update_run_boundary(
+                        text(&current, "id"),
+                        &json!({ (PRESSURE_PREPARATION): {
+                            "revision": current["environmentAdmissionRevision"],
+                        } }),
+                    )?;
+                }
+                Ok(true)
+            })
+            .await?;
+        drop(active);
+        if claimed {
+            s.worker.notify_retirement();
+            return Err(pressure.wait());
+        }
+    }
 }
 
 /// Without a configured controller, development execution uses the process itself.
@@ -338,6 +629,100 @@ struct Snapshot {
     retiring: Vec<String>,
 }
 
+fn retryable_native_preparation<'a>(
+    checkpoint: &Value,
+    run: &Value,
+    attempts: &'a [Attempt],
+) -> Option<&'a Attempt> {
+    if !checkpoint["nativePreparationRefusedAt"].is_number()
+        || checkpoint["startRejected"] != true
+        || checkpoint["launched"] == true
+        || checkpoint["workspaceInitialized"] == true
+        || checkpoint["fixedDestinationAdmission"] == true
+        || !run["sessionId"].is_null()
+    {
+        return None;
+    }
+    let node = checkpoint["nodeId"].as_str()?;
+    let runner = checkpoint["runnerId"].as_str()?;
+    // A refused replacement cannot orphan an earlier potentially materialized
+    // attempt from the same environment, even without a provider session.
+    let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
+    if attempts.iter().any(|attempt| {
+        attempt.run_id == run["id"]
+            && attempt.id != runner
+            && (is_active_attempt(attempt)
+                || attempt.disk_materialized && attempt.created_at >= environment_since)
+    }) {
+        return None;
+    }
+    attempts.iter().find(|attempt| {
+        attempt.id == runner
+            && attempt.run_id == run["id"]
+            && attempt.node_id == node
+            && attempt.role == AttemptRole::Execution
+            && (!attempt.released || !attempt.disk_materialized)
+    })
+}
+
+fn allow_retry_placement(checkpoint: &mut Value, run: &Value, attempts: &[Attempt]) {
+    // Keep the real checkpoint binding available to fencing. A different node
+    // can be selected only after the rejected attempt was durably released.
+    if let Some(attempt) = retryable_native_preparation(checkpoint, run, attempts)
+        && attempt.released
+    {
+        checkpoint["nativePreparationRefusedNode"] = attempt.node_id.clone().into();
+        checkpoint["nodeId"] = Value::Null;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RejectedNativePreparation {
+    NeedsFence,
+    Released,
+}
+
+/// The former node need not become ready before fencing a rejected startup.
+pub(crate) async fn rejected_native_preparation_state(
+    s: &Service,
+    run: &str,
+    expected: Option<&crate::worker::checkpoint::RunCheckpoint>,
+) -> Result<Option<RejectedNativePreparation>> {
+    use crate::worker::checkpoint::RunCheckpoint;
+
+    let Some(expected) = expected.filter(|saved| saved.native_preparation_refused_at.is_some())
+    else {
+        return Ok(None);
+    };
+    let expected = expected.clone();
+    let run = run.to_owned();
+    s.store
+        .read(move |db| {
+            let current = RunCheckpoint::load_in(db, &run)?;
+            if !crate::recovery::same_execution(current.as_ref(), Some(&expected)) {
+                return Err(Error::conflict(
+                    "Execution attempt changed during recovery.",
+                ));
+            }
+            let Some(run) = db.run(&run)? else {
+                return Ok(None);
+            };
+            let id = text(&run, "id");
+            let checkpoint = super::db_checkpoint(db, id)?;
+            let attempts = db.run_attempts(id)?;
+            Ok(
+                retryable_native_preparation(&checkpoint, &run, &attempts).map(|attempt| {
+                    if attempt.released && expected.process().is_none() {
+                        RejectedNativePreparation::Released
+                    } else {
+                        RejectedNativePreparation::NeedsFence
+                    }
+                }),
+            )
+        })
+        .await
+}
+
 impl Snapshot {
     fn load(db: &Db<'_>, run: &Value, configured: bool) -> Result<Self> {
         // Both backend decisions must see fresh ancestor edges in the same
@@ -362,19 +747,22 @@ impl Snapshot {
                 node["id"] != LOCAL_NODE_ID,
             )
         });
+        let attempts = db.attempts()?;
+        let mut checkpoint = if run["environmentState"] == "expired" {
+            json!({})
+        } else {
+            super::db_checkpoint(db, text(run, "id"))?
+        };
+        allow_retry_placement(&mut checkpoint, run, &attempts);
         Ok(Self {
             access: policy(&agent),
             priorities: agent["nodePriorities"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default(),
-            checkpoint: if run["environmentState"] == "expired" {
-                json!({})
-            } else {
-                super::db_checkpoint(db, text(run, "id"))?
-            },
+            checkpoint,
             nodes,
-            attempts: db.attempts()?,
+            attempts,
             volumes: db.list("node-volumes")?,
             retiring: crate::environment_expiration::retiring_nodes(db, text(run, "id"))?,
         })
@@ -387,10 +775,55 @@ impl Snapshot {
         }
     }
 
+    fn candidate(
+        &self,
+        request: &Request,
+        node: &Value,
+        resources: Resources,
+        headroom: f64,
+    ) -> Candidate {
+        Candidate {
+            preferred: node["id"] == request.run["preferredNodeId"],
+            priority: self.priority(node),
+            headroom,
+            node: node.clone(),
+            resources,
+            staging_required: false,
+            staging_charge: None,
+            full_native_seed: false,
+            archive_only: false,
+        }
+    }
+
+    fn priority(&self, node: &Value) -> usize {
+        self.priorities
+            .iter()
+            .position(|id| id == &node["id"])
+            .unwrap_or(usize::MAX)
+    }
+
+    fn preferred_destination(&self, request: &Request, configured: bool) -> Option<&Value> {
+        self.nodes
+            .iter()
+            .filter(|node| request.allowed_destination(node, configured))
+            .filter_map(|node| {
+                let preferred = node["id"] == request.run["preferredNodeId"];
+                let priority = self.priority(node);
+                (preferred || priority != usize::MAX)
+                    .then_some(((preferred, Reverse(priority)), node))
+            })
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, node)| node)
+    }
+
     /// The best node for `request`, or why none can take it now.
-    fn select(&self, request: &Request, configured: bool) -> Result<Candidate> {
+    fn select(&self, db: &Db<'_>, request: &Request, configured: bool) -> Result<Candidate> {
+        use super::disk_capacity::{AdmissionCapacity, admission_capacity, observation};
+        use crate::environment_expiration::{ReclaimState, pressure_reclaim_state};
+
         let fleet = self.fleet();
         let mut best: Option<Candidate> = None;
+        let mut refused = None;
         let mut full = Vec::new();
         for node in &self.nodes {
             if !request.eligible(node, configured)
@@ -398,29 +831,122 @@ impl Snapshot {
             {
                 continue;
             }
-            let Some(resources) = request.resources_for(node) else {
+            let Some(AdmissionCapacity {
+                node: admission_node,
+                pressure,
+            }) = admission_capacity(db, node)?
+            else {
+                full.push(fleet.describe(request, node)?);
                 continue;
             };
-            let Some(headroom) = fleet.fit(request, node, &resources)? else {
-                full.push(fleet.describe(request, node, &resources)?);
+            let sample = observation(&admission_node);
+            let current = pressure.as_ref().zip(sample.as_ref());
+            let model = current.map_or(DiskModel::Legacy, |(pressure, sample)| {
+                pressure.admission_model(node, &self.attempts, sample, request.run_id())
+            });
+            let Some(resources) = request.resources_for(node, model.negotiated()) else {
                 continue;
             };
-            let candidate = Candidate {
-                preferred: node["id"] == request.run["preferredNodeId"],
-                priority: self
-                    .priorities
-                    .iter()
-                    .position(|id| id == &node["id"])
-                    .unwrap_or(usize::MAX),
-                headroom,
-                node: node.clone(),
-                resources,
+            let mut reuse = true;
+            let release = sample
+                .as_ref()
+                .map(|sample| {
+                    pressure_reclaim_state(
+                        db,
+                        text(node, "id"),
+                        pressure.as_ref().map(|pressure| &pressure.stamp),
+                        sample.captured_at,
+                    )
+                })
+                .transpose()?;
+            if let Some(ReclaimState::Waiting(before) | ReclaimState::Failed(before)) = release {
+                reuse = request.run_id() != before.victim;
+            }
+            let Some(headroom) = fleet.fit(request, &admission_node, &resources, model, reuse)?
+            else {
+                full.push(fleet.describe(request, node)?);
+                continue;
             };
+            let mut candidate = self.candidate(request, node, resources, headroom);
+            if let Some((pressure, sample)) =
+                current.filter(|(pressure, _)| pressure.staging.is_some())
+                && !request.moving
+                && crate::native::policy::node_native(node)
+            {
+                candidate.staging_required = true;
+                let allowance = candidate
+                    .resources
+                    .disk_mi_b
+                    .saturating_mul(super::disk_capacity::MIB);
+                match request.preparation {
+                    PreparationProof::Measured(preparation) => {
+                        let direct = preparation.direct();
+                        let fit = |preparation| {
+                            self.preparation_capacity(
+                                request,
+                                node,
+                                pressure,
+                                allowance,
+                                preparation,
+                            )
+                            .filter(|staging| {
+                                staging.fits
+                                    && staging.shortfall() == 0
+                                    && super::disk_capacity::admission_shortfall(
+                                        node,
+                                        &self.attempts,
+                                        sample,
+                                        request.run_id(),
+                                        allowance,
+                                        reuse
+                                            && staging.verified_quota
+                                            && !request.replacing(text(node, "id")),
+                                        staging.charge(model),
+                                    ) == 0
+                            })
+                        };
+                        let mut staging = fit(preparation).map(|staging| (staging, preparation));
+                        if staging.is_none() {
+                            staging = direct
+                                .and_then(|direct| fit(direct).map(|staging| (staging, direct)));
+                            candidate.full_native_seed = staging.is_some();
+                        }
+                        if staging.is_none() {
+                            staging = preparation
+                                .archive_only()
+                                .and_then(|partial| fit(partial).map(|staging| (staging, partial)));
+                            candidate.archive_only = staging.is_some();
+                        }
+                        let Some((staging, preparation)) = staging else {
+                            full.push(fleet.describe(request, node)?);
+                            continue;
+                        };
+                        candidate.staging_charge = Some(super::disk_capacity::StagingCharge {
+                            bytes: staging.bytes,
+                            inodes: preparation.staging_inodes,
+                            work_inodes: staging.work_inodes,
+                            shares_pool: staging.storage.shares_pool,
+                        });
+                    }
+                    PreparationProof::Unavailable => {
+                        full.push(fleet.describe(request, node)?);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if request.refused_at(node).is_some() {
+                // An authenticated refusal outranks a new estimate of fit.
+                // Keep this node retryable if no alternative can admit.
+                refused = Some(candidate);
+                continue;
+            }
             if best.as_ref().is_none_or(|best| candidate.beats(best)) {
                 best = Some(candidate);
             }
         }
-        best.ok_or_else(|| Error::unavailable(shortage(&full)))
+        best.or(refused)
+            .ok_or_else(|| Error::unavailable(shortage(&full)))
     }
 }
 
@@ -476,7 +1002,25 @@ fn without_stale_target(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
     Ok(Some(automatic))
 }
 
-fn reserve_in(db: &Db<'_>, run: &Value, attempt: &str, configured: bool) -> Result<Value> {
+/// Live node choices can change without replacing an existing workspace.
+fn persisted_placement_request<'a>(
+    request: &Value,
+    current: Option<&'a Value>,
+) -> Option<&'a Value> {
+    current.filter(|current| {
+        request["placementTransition"] != true
+            && !super::run_agent(current).is_empty()
+            && super::run_agent(current) == super::run_agent(request)
+    })
+}
+
+fn reserve_in(
+    db: &Db<'_>,
+    run: &Value,
+    attempt: &str,
+    configured: bool,
+    proof: PreparationProof,
+) -> Result<Value> {
     if crate::environment_expiration::admission_blocked(db, text(run, "id"))? {
         return Err(Error::unavailable(
             "Waiting for the previous environment to stop and release its local files.",
@@ -494,7 +1038,9 @@ fn reserve_in(db: &Db<'_>, run: &Value, attempt: &str, configured: bool) -> Resu
     let awaiting_environment = persisted
         .as_ref()
         .is_some_and(|run| run["environmentState"] == "expired");
-    let run = if run["placementTransition"] == true
+    let run = if let Some(current) = persisted_placement_request(run, persisted.as_ref()) {
+        current
+    } else if run["placementTransition"] == true
         || (!awaiting_environment && policy(&run["snapshot"]["agent"])["backend"] != "auto")
     {
         run
@@ -506,7 +1052,8 @@ fn reserve_in(db: &Db<'_>, run: &Value, attempt: &str, configured: bool) -> Resu
     let automatic = without_stale_target(db, run)?;
     let run = automatic.as_ref().unwrap_or(run);
     let snapshot = Snapshot::load(db, run, configured)?;
-    let request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
+    let mut request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
+    request.preparation = proof;
     if !request.moving
         && let Some(reservation) = run["moveReservation"].as_str()
     {
@@ -519,12 +1066,574 @@ fn reserve_in(db: &Db<'_>, run: &Value, attempt: &str, configured: bool) -> Resu
             configured,
         );
     }
-    let best = snapshot.select(&request, configured)?;
+    let best = snapshot.select(db, &request, configured)?;
     admit(db, &request, &best, &snapshot.attempts, attempt)
 }
 
-/// Growth leaves enough capacity for the oldest eligible queued conversation.
-/// This is a transaction-local ceiling, not an allocation or an authority grant.
+enum Reservation {
+    Ready(Result<Value>),
+    Pressure(Pressure),
+}
+
+struct PreparationCapacity {
+    storage: super::disk_capacity::StagingCapacity,
+    bytes: u64,
+    required_bytes: u64,
+    pending: u64,
+    work_inodes: u64,
+    verified_quota: bool,
+    fits_quota: bool,
+    fits: bool,
+}
+
+impl PreparationCapacity {
+    fn shortfall(&self) -> u64 {
+        let available = self.storage.headroom_bytes;
+        let deficit = match self.storage.headroom_deficit_bytes {
+            Some(bytes) => bytes,
+            // An old report with zero headroom cannot bound how many bytes
+            // the control filesystem needs before a preparation would fit.
+            None if available == 0 => return u64::MAX,
+            None => 0,
+        };
+        self.bytes
+            .saturating_add(self.pending)
+            .saturating_add(deficit)
+            .saturating_sub(available)
+    }
+
+    fn charge(&self, model: DiskModel) -> DiskModel {
+        model.with_initial_staging(self.bytes, self.storage.shares_pool)
+    }
+
+    fn proven_staging_shortfall(&self, raw_work_pool_free: u64) -> u64 {
+        self.storage
+            .operating_reserve_bytes
+            .filter(|_| self.storage.shares_pool)
+            .map_or(0, |reserve| {
+                reserve
+                    .saturating_add(self.required_bytes)
+                    .saturating_sub(raw_work_pool_free)
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Pressure {
+    InspectPreparation,
+    Waiting(String),
+    Reclaim {
+        node: String,
+        name: String,
+        victim: String,
+    },
+}
+
+impl Pressure {
+    fn wait(&self) -> Error {
+        let node = match self {
+            Self::Waiting(name) | Self::Reclaim { name, .. } => name,
+            Self::InspectPreparation => {
+                return Error::unavailable(format!(
+                    "{NO_CAPACITY} can take this work before its preparation is measured."
+                ));
+            }
+        };
+        Error::unavailable(format!(
+            "{NO_CAPACITY} can take this work while {node} measures or reclaims inactive environments."
+        ))
+    }
+}
+
+impl Snapshot {
+    fn preparation_capacity(
+        &self,
+        request: &Request,
+        node: &Value,
+        pressure: &super::disk_capacity::PressureSample,
+        allowance: u64,
+        preparation: super::workspace::InitialPreparationBound,
+    ) -> Option<PreparationCapacity> {
+        let capacity = pressure.staging?;
+        let id = text(node, "id");
+        let environment_since = request.run["environmentExpiredAt"].as_i64().unwrap_or(0);
+        let own = || {
+            self.attempts.iter().filter(|attempt| {
+                attempt.run_id == request.run_id() && attempt.created_at >= environment_since
+            })
+        };
+        let has_retained = own().any(|attempt| attempt.node_id == id && attempt.disk_materialized);
+        let retained = pressure
+            .retained_quota
+            .get(request.run_id())
+            .filter(|usage| {
+                has_retained
+                    && super::disk_capacity::matches_retained_generation(
+                        own(),
+                        id,
+                        &usage.attempt_id,
+                    )
+            });
+        let verified_quota = !has_retained || retained.is_some();
+        let retained_bytes = retained.map_or(0, |usage| usage.bytes);
+        let retained_inodes = retained.map_or(0, |usage| usage.inodes);
+        let inode_limit = capacity.work_quota.inode_limit(allowance);
+        let inode_limit = retained
+            .and_then(|usage| usage.migrated_inode_limit)
+            .map_or(inode_limit, |limit| {
+                limit.for_grant(allowance, retained_inodes, inode_limit)
+            });
+        // An older journal can acquire its first project quota only inside
+        // controller startup. Keep the whole allowance for ordinary admission,
+        // and wait for verified quota evidence before expiring a neighbor.
+        let resume = !verified_quota || retained.is_some_and(|usage| usage.initialized);
+        let work = preparation.workload(resume);
+        let work_inodes = if verified_quota {
+            work.inodes
+        } else {
+            inode_limit
+        };
+        let extra_per_entry = super::files::entry_allocation(capacity.allocation_unit)
+            .saturating_sub(super::files::ENTRY_ALLOCATION);
+        let bytes = preparation
+            .staging_bytes
+            .saturating_add(preparation.staging_inodes.saturating_mul(extra_per_entry));
+        let (pending, pending_inodes, pending_work_inodes) = pressure.pending_staging();
+        let free_inodes = capacity.free_inodes.saturating_sub(pending_inodes);
+        let inodes_fit = if capacity.shares_pool {
+            free_inodes.saturating_sub(pending_work_inodes)
+                >= preparation.staging_inodes.saturating_add(work_inodes)
+        } else {
+            free_inodes >= preparation.staging_inodes
+                && capacity
+                    .work_pool_free_inodes
+                    .saturating_sub(pending_work_inodes)
+                    >= work_inodes
+        };
+        let per_entry = super::files::entry_allocation(capacity.work_quota.allocation_unit);
+        let new_bytes = work
+            .payload_bytes
+            .saturating_add(work.inodes.saturating_mul(per_entry))
+            .saturating_add(crate::native::disk::MIB);
+        let quota_fits = retained_bytes.saturating_add(new_bytes) <= allowance
+            && retained_inodes.saturating_add(work.inodes) <= inode_limit;
+        Some(PreparationCapacity {
+            storage: capacity,
+            bytes,
+            required_bytes: preparation
+                .mandatory_staging_bytes(capacity.shares_pool, capacity.allocation_unit),
+            pending,
+            work_inodes,
+            verified_quota,
+            fits_quota: quota_fits,
+            // Existing home targets may already be present. Let the
+            // controller measure their actual cost on a normal resume.
+            fits: inodes_fit && (resume || quota_fits),
+        })
+    }
+
+    fn pressure(
+        &self,
+        db: &Db<'_>,
+        request: &Request,
+        configured: bool,
+        ready: Option<&Candidate>,
+        excluded: &HashSet<String>,
+    ) -> Result<Option<Pressure>> {
+        use crate::environment_expiration::{
+            ReclaimState, ScheduledRetirement, pressure_reclaim_state, scheduled_retirement,
+        };
+
+        if request.moving {
+            return Ok(None);
+        }
+        // An unconfirmed retirement still belongs to this request when its
+        // node drops out of the eligible fleet. A ready destination can be
+        // used if that first node is no longer able to run the request.
+        for id in crate::environment_expiration::requesting_reclaims(db, request.run)? {
+            let node = self.nodes.iter().find(|node| node["id"] == id);
+            let sample = node.and_then(super::disk_capacity::observation);
+            let pressure = node
+                .zip(sample.as_ref())
+                .map(|(node, sample)| super::disk_capacity::pressure_sample(db, node, sample))
+                .transpose()?
+                .flatten();
+            let state = pressure_reclaim_state(
+                db,
+                &id,
+                pressure.as_ref().map(|p| &p.stamp),
+                sample.as_ref().map_or(0, |sample| sample.captured_at),
+            )?;
+            if matches!(state, ReclaimState::Available) {
+                continue;
+            }
+            let still_preferred = node.is_some_and(|node| {
+                matches!(&state, ReclaimState::Waiting(before) if before.holds_fallback())
+                    && request.eligible(node, configured)
+                    && request.refused_at(node).is_none()
+                    && !node["pressure"].is_string()
+                    && !self.retiring.contains(&id)
+                    && self.fleet().free_slots(request, node) > 0
+                    && ready.is_some_and(|ready| {
+                        ready.preference()
+                            < (
+                                node["id"] == request.run["preferredNodeId"],
+                                Reverse(self.priority(node)),
+                            )
+                    })
+            });
+            if ready.is_none() || still_preferred {
+                let name = node.map_or(id.as_str(), |node| text(node, "name"));
+                return Ok(Some(Pressure::Waiting(name.to_owned())));
+            }
+            return Ok(None);
+        }
+        let can_expire = db.conversation_retention()?.inactivity_days != 0
+            && match request.preparation {
+                PreparationProof::Unavailable => false,
+                PreparationProof::Measured(bound) => bound.can_justify_expiration(),
+                _ => true,
+            };
+        let inspect_source = matches!(request.preparation, PreparationProof::InspectSource);
+        let preferred = if ready.is_some() {
+            let Some(node) = self.preferred_destination(request, configured).or_else(|| {
+                ready
+                    .filter(|chosen| {
+                        inspect_source
+                            && (request.run["pinnedNodeId"] == chosen.node["id"]
+                                || request.fixed_destination(text(&chosen.node, "id")))
+                    })
+                    .map(|chosen| &chosen.node)
+            }) else {
+                return Ok(None);
+            };
+            Some(text(node, "id"))
+        } else {
+            None
+        };
+        let fleet = self.fleet();
+        let mut candidates = Vec::new();
+        for node in &self.nodes {
+            let id = text(node, "id");
+            if preferred.is_some_and(|preferred| preferred != id)
+                || ready.is_some_and(|candidate| candidate.node["id"] != node["id"])
+                    && request.refused_at(node).is_some()
+                || node["diskGrowthProtocol"] != 1
+                || !crate::native::policy::node_native(node)
+                || !request.eligible(node, configured)
+                || self.retiring.iter().any(|retiring| retiring == id)
+                || node["pressure"].is_string()
+            {
+                continue;
+            }
+            let slots = fleet.free_slots(request, node);
+            let Some(resources) = request.resources_for(node, true).filter(|_| slots > 0) else {
+                continue;
+            };
+            let candidate = self.candidate(
+                request,
+                node,
+                resources,
+                slots as f64 / super::slots(node) as f64,
+            );
+            if ready.is_some_and(|best| {
+                candidate.preference() < best.preference()
+                    || candidate.preference() == best.preference()
+                        && !(can_expire
+                            && inspect_source
+                            && candidate.node["id"] == best.node["id"])
+            }) {
+                continue;
+            }
+            candidates.push(candidate);
+        }
+        candidates.sort_by(|a, b| {
+            b.preference()
+                .cmp(&a.preference())
+                .then_with(|| b.headroom.total_cmp(&a.headroom))
+        });
+
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut attempts_by_run: HashMap<&str, Vec<&Attempt>> = HashMap::new();
+        if can_expire {
+            for attempt in &self.attempts {
+                attempts_by_run
+                    .entry(&attempt.run_id)
+                    .or_default()
+                    .push(attempt);
+            }
+        }
+        let preparation = match request.preparation {
+            PreparationProof::Measured(bound) => bound,
+            _ => super::workspace::initial_preparation_bound(request.run),
+        };
+        let mut pending = None;
+        for candidate in candidates {
+            let node = &candidate.node;
+            let id = text(node, "id");
+            let sample = super::disk_capacity::observation(node);
+            let mut pressure = sample
+                .as_ref()
+                .map(|sample| super::disk_capacity::pressure_sample(db, node, sample))
+                .transpose()?
+                .flatten();
+            if let Some(details) = &pressure
+                && !details.staging_policy_is_current(db, id)?
+            {
+                pressure = None;
+            }
+            let scheduled = || scheduled_retirement(db, id);
+            let preserve_cleanup_wait = ready
+                .is_none_or(|candidate| candidate.node["id"] != node["id"])
+                && !matches!(request.preparation, PreparationProof::Unavailable);
+            match pressure_reclaim_state(
+                db,
+                id,
+                pressure.as_ref().map(|pressure| &pressure.stamp),
+                sample.as_ref().map_or(0, |sample| sample.captured_at),
+            )? {
+                ReclaimState::Waiting(before) => {
+                    let wait = || Pressure::Waiting(text(node, "name").to_owned());
+                    if before.belongs_to(request.run)
+                        || preserve_cleanup_wait && before.holds_fallback()
+                    {
+                        return Ok(Some(wait()));
+                    }
+                    if ready.is_none() {
+                        pending.get_or_insert_with(wait);
+                    }
+                    continue;
+                }
+                ReclaimState::Failed(_) => continue,
+                ReclaimState::Available => {}
+            }
+            let Some((sample, pressure)) = sample.as_ref().zip(pressure.as_ref()) else {
+                if preserve_cleanup_wait
+                    && (scheduled()? == ScheduledRetirement::Pending
+                        || ready.is_some() && super::disk_capacity::wait_for_fresh_report(db, id)?)
+                {
+                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                }
+                continue;
+            };
+            if !crate::environment_expiration::usable_capacity_sample(
+                db,
+                id,
+                Some(&pressure.stamp),
+                sample.captured_at,
+            )? {
+                // A raw report collected during deletion cannot justify a new
+                // reclamation. The already-started cleanup still gets its
+                // bounded window if ordinary admission did not fit.
+                if preserve_cleanup_wait && scheduled()? == ScheduledRetirement::Pending {
+                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                }
+                continue;
+            }
+            let allowance = candidate
+                .resources
+                .disk_mi_b
+                .saturating_mul(super::disk_capacity::MIB);
+            let peak = preparation.direct().unwrap_or(preparation);
+            let staging = self.preparation_capacity(request, node, pressure, allowance, peak);
+            let model = pressure.admission_model(node, &self.attempts, sample, request.run_id());
+            let shortfall = |model| {
+                super::disk_capacity::admission_shortfall(
+                    node,
+                    &self.attempts,
+                    sample,
+                    request.run_id(),
+                    allowance,
+                    true,
+                    model,
+                )
+            };
+            let needed = shortfall(model);
+            let staging_fits = staging.as_ref().is_some_and(|staging| staging.fits);
+            if pressure.waiting_for_retained_inventory()
+                && (needed > 0 && can_expire && (staging_fits || inspect_source)
+                    || request.checkpoint["nodeId"] == id
+                    || request.run["nodeId"] == id)
+            {
+                return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+            }
+            // Measure this run's own exclusive backing before expiring another
+            // workspace when its existing files could make the resume fit.
+            if needed > 0
+                && matches!(model, DiskModel::Reflink { .. })
+                && (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
+                && !pressure.reclaimable.contains_key(request.run_id())
+                && sample
+                    .retained_bytes
+                    .get(request.run_id())
+                    .is_some_and(|bytes| *bytes >= needed)
+            {
+                if super::disk_capacity::wait_for_measurement(db, id)? {
+                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                }
+                continue;
+            }
+            // An independent write can consume staging space, and a released
+            // allowance can still occupy the work volume. Require a current sample.
+            let Some(staging) = staging.filter(|_| can_expire && pressure.supports_retirement())
+            else {
+                continue;
+            };
+            if !staging.verified_quota
+                || staging.storage.allocation_unit == 0
+                || staging.storage.work_quota.allocation_unit == 0
+                || !inspect_source && !staging.fits_quota
+            {
+                continue;
+            }
+            if !staging_fits
+                && !(inspect_source
+                    && staging.storage.free_inodes > 0
+                    && staging.storage.work_pool_free_inodes > 0)
+            {
+                continue;
+            }
+            if !staging.storage.shares_pool && !inspect_source && staging.shortfall() > 0 {
+                continue;
+            }
+            let peak_needed = shortfall(staging.charge(model)).max(staging.shortfall());
+            let Some(free_bytes) = pressure.observed_free_bytes else {
+                continue;
+            };
+            let floor = DiskModel::pressure_floor(free_bytes);
+            let proven_shortfall = shortfall(
+                floor.with_initial_staging(staging.required_bytes, staging.storage.shares_pool),
+            )
+            .max(staging.proven_staging_shortfall(free_bytes));
+            if proven_shortfall == 0 && !inspect_source {
+                continue;
+            }
+            let waiting = || Pressure::Waiting(text(node, "name").to_owned());
+            match (scheduled()?, inspect_source) {
+                // Measure the real seed before waiting, since it may still fit
+                // on the original verified budget independently of cleanup.
+                (ScheduledRetirement::Pending, true) => {
+                    return Ok(Some(Pressure::InspectPreparation));
+                }
+                (ScheduledRetirement::Pending, false) => return Ok(Some(waiting())),
+                (ScheduledRetirement::Deferred, false) => {
+                    if ready.is_none() {
+                        pending.get_or_insert_with(waiting);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let required_prefix = peak_needed.max(proven_shortfall);
+
+            let mut victims = Vec::new();
+            let mut measured = 0u64;
+            let mut possible = 0u64;
+            let mut oldest_unmeasured = None;
+            for (run, retained) in &sample.retained_bytes {
+                if *retained == 0 || run == request.run_id() || excluded.contains(run) {
+                    continue;
+                }
+                let Some(activity) = crate::conversation_lifecycle::pressure_victim(
+                    db,
+                    run,
+                    id,
+                    sample.captured_at,
+                )?
+                else {
+                    continue;
+                };
+                let Some(related) = attempts_by_run.get(run.as_str()) else {
+                    continue;
+                };
+                let attempts = || related.iter().copied();
+                if attempts().any(|attempt| {
+                    is_active_attempt(attempt)
+                        || attempt.created_at >= sample.captured_at
+                        || attempt
+                            .released_at
+                            .is_some_and(|at| at >= sample.captured_at)
+                }) {
+                    continue;
+                }
+                let item = (activity, run.clone());
+                let released = |attempt: &super::attempts::Attempt| {
+                    attempt.released
+                        && attempt.node_id == id
+                        && attempt.role == AttemptRole::Execution
+                        && attempt.disk_materialized
+                };
+                let proof = pressure.reclaimable.get(run).filter(|proof| {
+                    super::disk_capacity::matches_retained_generation(
+                        attempts(),
+                        id,
+                        &proof.attempt_id,
+                    )
+                });
+                if let Some(proof) = proof {
+                    let bytes = proof.bytes.min(*retained);
+                    if bytes > 0 {
+                        measured = measured.saturating_add(bytes);
+                        victims.push((item, bytes));
+                    }
+                } else if (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
+                    && attempts().any(released)
+                {
+                    possible = possible.saturating_add(*retained);
+                    oldest_unmeasured =
+                        Some(oldest_unmeasured.map_or_else(
+                            || item.clone(),
+                            |old: (i64, String)| old.min(item.clone()),
+                        ));
+                }
+            }
+            if inspect_source {
+                // Inspect when there is a plausible oldest prefix. An upper bound
+                // larger than the ordinary need may overstate the real peak.
+                if measured.saturating_add(possible) >= needed && (measured > 0 || possible > 0) {
+                    return Ok(Some(Pressure::InspectPreparation));
+                }
+                continue;
+            }
+            victims.sort_unstable();
+            // Verify that a measured oldest-first prefix can cover the peak.
+            // Proven pressure permits one retirement. A fresh observation
+            // must independently justify each later retirement.
+            let mut recovered = 0u64;
+            let mut prefix_end = None;
+            for (item, bytes) in &victims {
+                recovered = recovered.saturating_add(*bytes);
+                if recovered >= required_prefix {
+                    prefix_end = Some(item);
+                    break;
+                }
+            }
+            if oldest_unmeasured
+                .as_ref()
+                .is_some_and(|unknown| prefix_end.is_none_or(|end| unknown < end))
+            {
+                if measured.saturating_add(possible) >= required_prefix
+                    && super::disk_capacity::wait_for_measurement(db, id)?
+                {
+                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                }
+                continue;
+            }
+            if prefix_end.is_some() {
+                return Ok(Some(Pressure::Reclaim {
+                    node: id.to_owned(),
+                    name: text(node, "name").to_owned(),
+                    victim: victims[0].0.1.clone(),
+                }));
+            }
+        }
+        Ok(pending)
+    }
+}
+
+/// Compatibility window for controllers that have not acknowledged active-only accounting.
 pub(super) fn waiting_disk_bytes(db: &Db<'_>, node: &Value, attempts: &[Attempt]) -> Result<u64> {
     let mut runs = db.queued_run_records()?;
     runs.sort_by(|left, right| {
@@ -568,48 +1677,111 @@ pub(super) fn waiting_disk_bytes(db: &Db<'_>, node: &Value, attempts: &[Attempt]
         if !request.eligible(node, true) || fleet.free_slots(&request, node) == 0 {
             continue;
         }
-        let Some(resources) = request.resources_for(node) else {
+        let Some(resources) = request.resources_for(node, false) else {
             continue;
         };
-        return Ok(super::disk_capacity::admission_bytes(
-            node,
-            attempts,
-            request.run_id(),
-            resources.disk_mi_b.saturating_mul(1_048_576),
-            !request.replacing(text(node, "id")),
-        ));
+        let allowance = resources.disk_mi_b.saturating_mul(1_048_576);
+        return Ok(
+            super::disk_capacity::observation(node).map_or(allowance, |sample| {
+                super::disk_capacity::admission_bytes(
+                    node,
+                    attempts,
+                    &sample,
+                    request.run_id(),
+                    allowance,
+                    !request.replacing(text(node, "id")),
+                )
+            }),
+        );
     }
     Ok(0)
 }
 
-/// Fails like [`reserve`] without holding capacity; disk pressure can schedule
-/// verification and reclamation of synchronized inactive local caches.
+fn check_in(
+    db: &Db<'_>,
+    run: &Value,
+    configured: bool,
+    excluded: &HashSet<String>,
+    proof: PreparationProof,
+) -> Result<(Result<()>, Option<Pressure>)> {
+    let current = db.run(text(run, "id"))?;
+    if let Some(current) = &current {
+        crate::environment_expiration::require_admission_revision(
+            current,
+            &run["environmentAdmissionRevision"],
+        )?;
+    }
+    // A live placement edit can change the preferred or pinned node without
+    // replacing the workspace. Re-read it before choosing an expiry victim.
+    let persisted = persisted_placement_request(run, current.as_ref());
+    let run = persisted.unwrap_or(run);
+    let automatic = without_stale_target(db, run)?;
+    let run = automatic.as_ref().unwrap_or(run);
+    let snapshot = Snapshot::load(db, run, configured)?;
+    let mut request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
+    request.preparation = match proof {
+        PreparationProof::PrepareLocally
+            if crate::native::policy::supports(&run["snapshot"]["agent"], "native") =>
+        {
+            PreparationProof::InspectSource
+        }
+        PreparationProof::PrepareLocally => PreparationProof::ProtocolBound,
+        proof => proof,
+    };
+    if !request.moving && run["moveReservation"].is_string() {
+        return Ok((Ok(()), None));
+    }
+    let selection = snapshot.select(db, &request, configured);
+    let pressure = if persisted.is_some_and(|current| {
+        matches!(
+            RunStatus::of(current),
+            Some(RunStatus::Queued | RunStatus::Running)
+        ) && current["cancelRequestedAt"].is_null()
+            && !snapshot
+                .attempts
+                .iter()
+                .any(|attempt| attempt.run_id == text(current, "id") && is_active_attempt(attempt))
+            && crate::conversation_lifecycle::require_active_run(db, text(current, "id")).is_ok()
+    }) && !crate::environment_expiration::admission_blocked(db, text(run, "id"))?
+    {
+        snapshot
+            .pressure(db, &request, configured, selection.as_ref().ok(), excluded)?
+            .or_else(|| {
+                (matches!(request.preparation, PreparationProof::InspectSource)
+                    && (request.needs_remeasured_preparation()
+                        || selection.as_ref().is_ok_and(|node| node.staging_required)))
+                .then_some(Pressure::InspectPreparation)
+            })
+    } else {
+        None
+    };
+    Ok((selection.map(|_| ()), pressure))
+}
+
+/// Checks placement before acquiring a coding account. Prefer reclaiming a
+/// better-ranked node when its idle environments can cover the shortfall.
 pub async fn check(s: &Service, run: &Value) -> Result<()> {
     let _ = super::refresh_local(s).await;
-    let run = run.clone();
     let configured = !s.config.runner_url.is_empty();
-    s.store
+    let run = run.clone();
+    let active = s.worker.active.lock().await.keys().cloned().collect();
+    let (ready, pressure) = s
+        .store
         .transaction(move |db| {
-            if let Some(current) = db.run(text(&run, "id"))? {
-                crate::environment_expiration::require_admission_revision(
-                    &current,
-                    &run["environmentAdmissionRevision"],
-                )?;
-            }
-            let automatic = without_stale_target(db, &run)?;
-            let run = automatic.as_ref().unwrap_or(&run);
-            let snapshot = Snapshot::load(db, run, configured)?;
-            let request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
-            if !request.moving && run["moveReservation"].is_string() {
-                return Ok(Ok(()));
-            }
-            match snapshot.select(&request, configured) {
-                Ok(_) => Ok(Ok(())),
-                Err(error) if is_no_capacity(&error) => Ok(Err(error)),
-                Err(error) => Err(error),
-            }
+            check_in(
+                db,
+                &run,
+                configured,
+                &active,
+                PreparationProof::PrepareLocally,
+            )
         })
-        .await?
+        .await?;
+    match pressure {
+        Some(wait @ Pressure::Waiting(_)) => Err(wait.wait()),
+        Some(Pressure::Reclaim { .. } | Pressure::InspectPreparation) => Ok(()),
+        None => ready,
+    }
 }
 
 /// A move reserved destination capacity in advance; the new execution takes it over.
@@ -679,6 +1851,10 @@ fn claim_reservation(
         resources: &serde_json::to_value(&held.resources)?,
         runtime_id: &held.runtime_id.clone().into(),
         lease_expires_at: None,
+        fixed_destination: Some(true),
+        automatic_backend: None,
+        full_native_seed: None,
+        archive_only: None,
     };
     Ok(serde_json::to_value(placement)?)
 }
@@ -721,6 +1897,11 @@ fn admit(
     let disk = disk_total(&volume, best.resources.disk_mi_b, request.replacing(id));
     volume["diskMiB"] = disk.into();
     let lease_expires_at = now() + RESERVATION_LEASE_MS;
+    let automatic = policy(&run["snapshot"]["agent"])["backend"] == "auto";
+    if automatic && !request.moving {
+        volume["automaticAdmissionAttempt"] = attempt.into();
+        volume["automaticAdmissionRevision"] = run["environmentAdmissionRevision"].clone();
+    }
     let record = Attempt {
         id: attempt.into(),
         role: if request.moving {
@@ -744,7 +1925,13 @@ fn admit(
     };
     db.save_attempt(&record)?;
     db.put("node-volumes", &volume)?;
-    if policy(&run["snapshot"]["agent"])["backend"] == "auto" {
+    if let Some(charge) = best.staging_charge {
+        super::disk_capacity::reserve_stage(db, attempt, id, charge)?;
+    }
+    if request.needs_remeasured_preparation() {
+        db.update_run_boundary(request.run_id(), &json!({ (PRESSURE_PREPARATION): null }))?;
+    }
+    if automatic {
         let mut snapshot = run["snapshot"].clone();
         let backend = if crate::native::policy::node_native(&best.node) {
             "native"
@@ -774,6 +1961,10 @@ fn admit(
         resources: &serde_json::to_value(&best.resources)?,
         runtime_id: &runtime_id.into(),
         lease_expires_at: Some(lease_expires_at),
+        fixed_destination: request.fixed_destination(id).then_some(true),
+        automatic_backend: automatic.then_some(true),
+        full_native_seed: best.full_native_seed.then_some(true),
+        archive_only: best.archive_only.then_some(true),
     };
     Ok(serde_json::to_value(placement)?)
 }
@@ -797,13 +1988,21 @@ pub fn publish_admission(db: &Db<'_>, run: &str, attempt: &str, revision: &Value
     if held.run_id != run
         || held.released
         || held.role != AttemptRole::Execution
-        || !held.disk_materialized
         || checkpoint["runnerId"] != attempt
         || checkpoint["nodeId"] != held.node_id
     {
         return Err(Error::conflict(
             "Admission ownership changed before publication.",
         ));
+    }
+    if ["pinnedNodeId", "targetNodeId"].into_iter().any(|field| {
+        current[field]
+            .as_str()
+            .is_some_and(|node| node != held.node_id)
+    }) {
+        return Err(Error::unavailable(format!(
+            "{NO_CAPACITY}: the selected node no longer matches this conversation's placement."
+        )));
     }
     let node = db
         .node_boundary(&held.node_id)?
@@ -826,6 +2025,7 @@ pub fn publish_admission(db: &Db<'_>, run: &str, attempt: &str, revision: &Value
             "{NO_CAPACITY}: the selected node is no longer authorized."
         )));
     }
+    materialize_in(db, held.clone())?;
     db.update_run_placement(
         run,
         super::run_placement::PlacementChanges {
@@ -846,6 +2046,61 @@ pub async fn release(s: &Service, attempt: &str) -> Result<()> {
     s.store
         .transaction(move |db| release_in(db, &attempt))
         .await
+}
+
+/// Unpublish a candidate which failed before there was any controller contact.
+pub(crate) fn release_before_publication(
+    db: &Db<'_>,
+    attempt: &str,
+    revision: &Value,
+    checkpoint: &mut crate::worker::checkpoint::RunCheckpoint,
+) -> Result<()> {
+    let Some(held) = db.attempt(attempt)?.filter(|held| !held.released) else {
+        return Ok(());
+    };
+    if held.disk_materialized || held.role != AttemptRole::Execution {
+        return release_in(db, attempt);
+    }
+    let current = db.run(&held.run_id)?.unwrap_or_default();
+    let volume = db.get("node-volumes", &format!("{}:{}", held.run_id, held.node_id))?;
+    if current.is_object() && current["nodeId"].is_null() {
+        let automatic = current["environmentAdmissionRevision"] == *revision
+            && volume.is_some_and(|volume| volume["automaticAdmissionAttempt"] == attempt);
+        if automatic {
+            let mut snapshot = current["snapshot"].clone();
+            snapshot["agent"]["access"]["backend"] = "auto".into();
+            db.change_run(
+                &held.run_id,
+                crate::runs::RunChanges {
+                    snapshot: Some(serde_json::from_value(snapshot)?),
+                    placement: Some(Box::new(super::run_placement::PlacementChanges {
+                        execution_backend: Some(None),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )?;
+            if let Some(Some(prepared)) = &mut checkpoint.prepared {
+                prepared[crate::worker::checkpoint::PREPARED_BEFORE_PLACEMENT] = true.into();
+            }
+        }
+        if checkpoint.runner_id() == Some(attempt) && checkpoint.process().is_none() {
+            checkpoint.runner_id = None;
+            checkpoint.node_id = None;
+            checkpoint.runtime_id = None;
+            checkpoint.fixed_destination_admission = None;
+            checkpoint.automatic_backend_admission = None;
+            if let Some(paid) = checkpoint.pending_paid_admission.take() {
+                if paid.controller {
+                    checkpoint.controller_recovery_reservation = Some(paid.attempt.clone());
+                }
+                if paid.provider_cause.is_some() {
+                    checkpoint.provider_retry_reservation = Some(paid.attempt);
+                }
+            }
+        }
+    }
+    release_in(db, attempt)
 }
 
 /// Initial automatic admission precedes workspace preparation. Keep its capacity
@@ -882,8 +2137,9 @@ pub(crate) async fn renew_preparation(s: &Service, run: &str, attempt: &str) -> 
         .await
 }
 
-/// A reservation without disk materialization or an execution lease cannot have
-/// reached a controller. Release it after worker loss unless a checkpoint owns it.
+/// Release reservations that could not have reached a controller. At
+/// restart, the staging and automatic-admission records also identify newly
+/// prepared first environments whose checkpoint was provisionally bound.
 pub(crate) fn release_unclaimed(db: &Db<'_>, run: Option<&str>) -> Result<()> {
     for attempt in db.attempts()? {
         if attempt.released
@@ -895,16 +2151,55 @@ pub(crate) fn release_unclaimed(db: &Db<'_>, run: Option<&str>) -> Result<()> {
         {
             continue;
         }
-        if run.is_none()
-            && db
-                .run(&attempt.run_id)?
-                .is_none_or(|owner| !owner["environmentExpiredAt"].is_number())
+        let checkpoint = crate::worker::checkpoint::RunCheckpoint::load_in(db, &attempt.run_id)?;
+        let claimed = checkpoint
+            .as_ref()
+            .is_some_and(|saved| saved.runner_id() == Some(attempt.id.as_str()));
+        if run.is_some() {
+            if !claimed {
+                release_in(db, &attempt.id)?;
+            }
+            continue;
+        }
+
+        let owner = db.run(&attempt.run_id)?.unwrap_or_default();
+        let first_environment = owner.is_object() && owner["nodeId"].is_null();
+        let volume = db.get(
+            "node-volumes",
+            &format!("{}:{}", attempt.run_id, attempt.node_id),
+        )?;
+        let automatic = volume.filter(|record| record["automaticAdmissionAttempt"] == attempt.id);
+        let provisional = automatic.is_some() || super::disk_capacity::has_stage(db, &attempt.id)?;
+        if claimed
+            && !(provisional
+                && first_environment
+                && checkpoint
+                    .as_ref()
+                    .is_some_and(|saved| saved.process().is_none() && !saved.launched()))
         {
             continue;
         }
-        let checkpoint = crate::worker::checkpoint::RunCheckpoint::load_in(db, &attempt.run_id)?;
-        if checkpoint.as_ref().and_then(|saved| saved.runner_id()) != Some(attempt.id.as_str()) {
-            release_in(db, &attempt.id)?;
+        if !provisional {
+            if owner["environmentExpiredAt"].is_number() {
+                release_in(db, &attempt.id)?;
+            }
+            continue;
+        }
+
+        let had_checkpoint = checkpoint.is_some();
+        let mut checkpoint = checkpoint.unwrap_or_default();
+        let revision = automatic
+            .as_ref()
+            .map_or(&Value::Null, |record| &record["automaticAdmissionRevision"]);
+        release_before_publication(db, &attempt.id, revision, &mut checkpoint)?;
+        if had_checkpoint {
+            if first_environment
+                && checkpoint.runner_id().is_none()
+                && let Some(Some(prepared)) = &mut checkpoint.prepared
+            {
+                prepared[crate::worker::checkpoint::PREPARED_BEFORE_PLACEMENT] = true.into();
+            }
+            checkpoint.store_in(db, &attempt.run_id)?;
         }
     }
     Ok(())
@@ -917,13 +2212,34 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     if !is_active_attempt(&record) {
         return Ok(());
     }
+    let rejected = rejected_native_preparation(db, &record)?;
+    let released_at = now();
     record.released = true;
-    record.released_at = Some(now());
+    record.released_at = Some(released_at);
+    super::disk_capacity::note_reservation_release(db, &record.node_id)?;
+    // Materialization was pessimistically recorded before contacting the
+    // controller. A positive preflight rejection never replaces an old disk.
+    if rejected.is_some() {
+        record.disk_materialized = false;
+    }
     db.save_attempt(&record)?;
+    super::disk_capacity::release_stage(db, attempt)?;
+    let returned_provisional = rejected.is_some();
+    if let Some(checkpoint) = rejected {
+        restore_rejected_automatic_backend(db, &record, checkpoint)?;
+    }
     let volume_id = format!("{}:{}", record.run_id, record.node_id);
     let Some(mut volume) = db.get("node-volumes", &volume_id)? else {
         return Ok(());
     };
+    if returned_provisional && volume["materializedBy"] == record.id {
+        // Keep staged-file cleanup scope without counting a working volume
+        // that this controller positively refused to create.
+        volume["materialized"] = false.into();
+        volume["materializedBy"] = Value::Null;
+        volume["activeDiskMiB"] = Value::Null;
+        volume["stagingCleanup"] = true.into();
+    }
     if !record.disk_materialized {
         volume["diskMiB"] = volume["diskMiB"]
             .as_u64()
@@ -932,6 +2248,7 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
             .into();
     }
     let unused = volume["materialized"] != true
+        && volume["stagingCleanup"] != true
         && !db.attempts()?.iter().any(|a| {
             a.run_id == record.run_id && a.node_id == record.node_id && is_active_attempt(a)
         });
@@ -941,6 +2258,56 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
         db.put("node-volumes", &volume)?;
     }
     Ok(())
+}
+
+fn rejected_native_preparation(db: &Db<'_>, attempt: &Attempt) -> Result<Option<Value>> {
+    if attempt.role != AttemptRole::Execution || !attempt.disk_materialized {
+        return Ok(None);
+    }
+    let checkpoint = super::db_checkpoint(db, &attempt.run_id)?;
+    Ok((checkpoint["runnerId"] == attempt.id
+        && checkpoint["nodeId"] == attempt.node_id
+        && checkpoint["startRejected"] == true
+        && checkpoint["launched"] != true
+        && checkpoint["nativePreparationRefusedAt"].is_number())
+    .then_some(checkpoint))
+}
+
+fn restore_rejected_automatic_backend(
+    db: &Db<'_>,
+    attempt: &Attempt,
+    mut checkpoint: Value,
+) -> Result<()> {
+    if checkpoint["automaticBackendAdmission"] != true {
+        return Ok(());
+    }
+    let Some(run) = db.run(&attempt.run_id)? else {
+        return Ok(());
+    };
+    if run["nodeId"] != attempt.node_id || policy(&run["snapshot"]["agent"])["backend"] != "native"
+    {
+        return Ok(());
+    }
+    allow_retry_placement(&mut checkpoint, &run, &db.run_attempts(&attempt.run_id)?);
+    if checkpoint["nativePreparationRefusedNode"] != attempt.node_id {
+        return Ok(());
+    }
+    let mut snapshot = run["snapshot"].clone();
+    snapshot["agent"]["access"]["backend"] = "auto".into();
+    db.change_run(
+        &attempt.run_id,
+        crate::runs::RunChanges {
+            snapshot: Some(serde_json::from_value(snapshot)?),
+            placement: Some(Box::new(super::run_placement::PlacementChanges {
+                node_id: Some(None),
+                resources: Some(None),
+                execution_backend: Some(None),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    )
+    .map(|_| ())
 }
 
 /// Once a controller may have created a disk, keep its allocation until explicit disk deletion.
@@ -958,27 +2325,35 @@ pub(crate) async fn materialize_authorized(
     s.store
         .transaction(move |db| {
             authorize.check_local(db)?;
-            let mut record = db
+            let record = db
                 .attempt(&attempt)?
                 .ok_or_else(|| Error::conflict("Missing disk allocation."))?;
-            if record.released {
-                return Err(Error::conflict("Disk reservation was released."));
-            }
-            if let Some(run) = db.run(&record.run_id)? {
-                crate::backend_migration::require_lineage(db, &run)?;
-            }
-            record.disk_materialized = true;
-            db.save_attempt(&record)?;
-            let id = format!("{}:{}", record.run_id, record.node_id);
-            let mut volume = db
-                .get("node-volumes", &id)?
-                .ok_or_else(|| Error::conflict("Missing disk allocation."))?;
-            volume["materialized"] = true.into();
-            volume["activeDiskMiB"] = record.resources.disk_mi_b.into();
-            db.put("node-volumes", &volume)?;
-            Ok(())
+            materialize_in(db, record)
         })
         .await
+}
+
+fn materialize_in(db: &Db<'_>, mut record: Attempt) -> Result<()> {
+    if record.released {
+        return Err(Error::conflict("Disk reservation was released."));
+    }
+    if let Some(run) = db.run(&record.run_id)? {
+        crate::backend_migration::require_lineage(db, &run)?;
+    }
+    record.disk_materialized = true;
+    db.save_attempt(&record)?;
+    let id = format!("{}:{}", record.run_id, record.node_id);
+    let mut volume = db
+        .get("node-volumes", &id)?
+        .ok_or_else(|| Error::conflict("Missing disk allocation."))?;
+    if volume["materialized"] != true {
+        volume["materializedBy"] = record.id.clone().into();
+    }
+    volume["materialized"] = true.into();
+    volume["stagingCleanup"] = Value::Null;
+    volume["activeDiskMiB"] = record.resources.disk_mi_b.into();
+    db.put("node-volumes", &volume)?;
+    Ok(())
 }
 
 /// Owner controls still obey the selected agent's current node grants.
@@ -1084,7 +2459,8 @@ pub async fn renew_local(s: &Service, run_id: &str) -> Result<()> {
     let lease_ms = super::settings::lease_ms(s).await?;
     let owned = attempt.to_owned();
     let run_id = run_id.to_owned();
-    s.store
+    let grant = s
+        .store
         .transaction(move |db| {
             let run = db
                 .run(&run_id)?
@@ -1095,27 +2471,35 @@ pub async fn renew_local(s: &Service, run_id: &str) -> Result<()> {
             let mut record = db
                 .attempt(&owned)?
                 .ok_or_else(|| Error::conflict("Attempt removed."))?;
-            if (run["status"] != RunStatus::Running
-                && !crate::worker::held::authorized(db, &run, &owned)?)
-                || !run["cancelRequestedAt"].is_null()
-                || record.released
+            if record.released
+                || record.node_id != LOCAL_NODE_ID
+                || super::db_checkpoint(db, &run_id)?["runnerId"] != owned
                 || !super::agent_allows(&agent, LOCAL_NODE_ID)
             {
                 return Err(Error::conflict("Execution no longer authorized."));
             }
+            let grant = crate::worker::held::execution_lease(db, &run, &owned, lease_ms, now())?;
+            if grant.remaining_ms == 0 {
+                return Err(Error::conflict("Execution no longer authorized."));
+            }
             record.lease_required = true;
-            record.lease_duration_ms = Some(record.lease_duration_ms.unwrap_or(0).max(lease_ms));
+            record.lease_duration_ms = Some(
+                record
+                    .lease_duration_ms
+                    .unwrap_or(0)
+                    .max(grant.remaining_ms),
+            );
             db.save_attempt(&record)?;
-            Ok(())
+            Ok(grant)
         })
         .await?;
     // Record an upper bound even if the acknowledgement is lost.
-    super::record_lease(s, attempt, lease_ms + 3000).await;
+    super::record_lease(s, attempt, grant.remaining_ms + 3000).await?;
     let response = s
         .http
         .post(format!("{}/runs/{attempt}/lease", s.config.runner_url))
         .bearer_auth(super::runner_secret(s).await?)
-        .json(&json!({ "remainingMs": lease_ms }))
+        .json(&grant)
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
@@ -1138,6 +2522,1612 @@ use crate::run_fixture::DbRunFixture;
 mod tests {
     use super::*;
     use crate::node_fixture::DbNodeFixture;
+
+    #[tokio::test]
+    async fn restart_releases_unowned_staging_for_first_environments() {
+        use crate::{config::id, worker::checkpoint::RunCheckpoint};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store.transaction(|db| {
+            let node = id();
+            db.put_node_fixture(&json!({"id": node, "capabilities": {"backend": "native"}}))?;
+            let mut cases = Vec::new();
+            for (automatic, claimed, materialized, changed) in [
+                (false, false, false, false),
+                (true, false, false, false),
+                (true, true, false, false),
+                (true, true, true, false),
+                (true, false, false, true),
+            ] {
+                let run = id();
+                let attempt = id();
+                let revision = id();
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": id(), "status": "running", "createdAt": 0,
+                        "executionBackend": "native",
+                        "environmentAdmissionRevision": if changed { id() } else { revision.clone() },
+                        "snapshot": {"agent": {"access": {"backend": "native"}}},
+                    }),
+                    None,
+                )?;
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "runId": run, "nodeId": node, "released": false,
+                    "diskMaterialized": materialized, "leaseRequired": false,
+                }))?;
+                let mut volume = json!({
+                    "id": format!("{run}:{node}"), "runId": run, "nodeId": node,
+                    "materialized": false, "diskMiB": 32 * 1024,
+                });
+                if automatic {
+                    volume["automaticAdmissionAttempt"] = attempt.clone().into();
+                    volume["automaticAdmissionRevision"] = revision.into();
+                }
+                db.put("node-volumes", &volume)?;
+                super::super::disk_capacity::reserve_stage(
+                    db, &attempt, &node, super::super::disk_capacity::StagingCharge {
+                        bytes: 1024, inodes: 1, work_inodes: 2, shares_pool: true,
+                    },
+                )?;
+                if claimed {
+                    RunCheckpoint::from_value(json!({
+                        "runnerId": attempt, "nodeId": node,
+                        "prepared": {"backend": "native", "isolated": true},
+                    }))?
+                        .store_in(db, &run)?;
+                }
+                cases.push((run, attempt, automatic && !materialized && !changed, claimed, materialized));
+            }
+
+            release_unclaimed(db, None)?;
+            for (run, attempt, rolls_back, claimed, materialized) in cases {
+                assert_eq!(db.attempt(&attempt)?.unwrap().released, !materialized);
+                assert_eq!(super::super::disk_capacity::has_stage(db, &attempt)?, materialized);
+                if claimed {
+                    let saved = RunCheckpoint::load_in(db, &run)?.unwrap();
+                    assert_eq!(saved.runner_id().is_some(), materialized);
+                    assert_eq!(saved.prepared_before_placement(), !materialized);
+                }
+                let current = db.run(&run)?.unwrap();
+                assert_eq!(current["snapshot"]["agent"]["access"]["backend"],
+                    if rolls_back { "auto" } else { "native" });
+            }
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn released_auto_startup_refusal_prefers_an_authorized_vm_on_the_next_queued_attempt() {
+        use crate::config::id;
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store.transaction(|db| {
+            let native = id();
+            let vm = id();
+            let run_id = id();
+            let attempt_id = id();
+            let refused_at = now() - 31_000;
+            let node = |id: &str, backend: &str| json!({
+                "id": id, "name": id, "accepting": true, "lastSeen": now(),
+                "executionReady": true, "runtimeId": super::super::component_runtime(),
+                "capabilities": {"backend": backend, "kvm": true, "diskMiB": 65536},
+                "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 65536},
+                "slots": 2,
+            });
+            let primary = node(&native, "native");
+            let fallback = node(&vm, "firecracker");
+            db.put_node_fixture(&primary)?;
+            db.put_node_fixture(&fallback)?;
+            db.add_run_fixture(&json!({
+                "id": run_id, "taskId": id(), "createdAt": now(), "status": "queued",
+                "snapshot": {"agent": {"access": {"backend": "auto", "nodes": [&native, &vm]}}},
+            }), None)?;
+            let run = db.run(&run_id)?.unwrap();
+            let access = json!({"backend":"auto","nodes":[&native,&vm]});
+            let request = Request::new(&run, &access, &Value::Null);
+            let bound = admit(db, &request, &Candidate {
+                preferred: false, priority: 0, headroom: 1.0, node: primary.clone(),
+                resources: request.resources_for(&primary, false).unwrap(),
+                staging_required: false,
+                staging_charge: None,
+                full_native_seed: false,
+                archive_only: false,
+            }, &[], &attempt_id)?;
+            assert_eq!(bound["automaticBackend"], true);
+            assert_eq!(db.run(&run_id)?.unwrap()["snapshot"]["agent"]["access"]["backend"], "native");
+            let mut attempt = db.attempt(&attempt_id)?.unwrap();
+            attempt.disk_materialized = true;
+            db.save_attempt(&attempt)?;
+            let volume_id = format!("{run_id}:{native}");
+            let mut volume = db.get("node-volumes", &volume_id)?.unwrap();
+            volume["materialized"] = true.into();
+            volume["materializedBy"] = attempt_id.clone().into();
+            db.put("node-volumes", &volume)?;
+            db.update_run_placement(&run_id, super::super::run_placement::PlacementChanges {
+                node_id: Some(Some(native.clone())), ..Default::default()
+            })?;
+            db.save_checkpoint_boundary(&run_id, &json!({
+                "nodeId": native, "runnerId": attempt_id, "startRejected": true,
+                "nativePreparationRefusedAt": refused_at, "automaticBackendAdmission": bound["automaticBackend"],
+            }))?;
+            release_in(db, &attempt_id)?;
+            assert!(!db.attempt(&attempt_id)?.unwrap().disk_materialized);
+            let volume = db.get("node-volumes", &volume_id)?.unwrap();
+            assert_eq!(volume["diskMiB"], 0);
+            assert_eq!(volume["materialized"], false);
+            assert_eq!(volume["stagingCleanup"], true);
+            let run = db.run(&run_id)?.unwrap();
+            assert_eq!(run["snapshot"]["agent"]["access"]["backend"], "auto");
+            let attempts = db.attempts()?;
+            let mut checkpoint = super::super::db_checkpoint(db, &run_id)?;
+            allow_retry_placement(&mut checkpoint, &run, &attempts);
+            let mut snapshot = Snapshot {
+                access, priorities: vec![json!(native), json!(vm)], checkpoint,
+                nodes: vec![primary, fallback], attempts, volumes: Vec::new(), retiring: Vec::new(),
+            };
+            let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+            let selected = snapshot.select(db, &request, true)?;
+            assert_eq!(selected.node["id"], vm);
+            snapshot.nodes[1]["accepting"] = false.into();
+            assert_eq!(snapshot.select(db, &request, true)?.node["id"], native);
+            admit(db, &request, &selected, &snapshot.attempts, &id())?;
+            assert_eq!(db.run(&run_id)?.unwrap()["snapshot"]["agent"]["access"]["backend"], "firecracker");
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn a_released_initial_native_preparation_refusal_does_not_pin_automatic_admission() {
+        let captured = now() - 1;
+        let mut checkpoint = json!({
+            "nodeId": "preferred", "runnerId": "attempt", "startRejected": true,
+            "nativePreparationRefusedAt": captured,
+        });
+        let run = json!({"id":"run","resources":{"diskMiB":32768},
+            "environmentExpiredAt": captured - 1000,
+            "snapshot":{"agent":{"access":{"backend":"native"}}}});
+        let access = json!({"backend":"native","nodes":["preferred","fallback"]});
+        let mut attempt = crate::attempt_fixture::attempt(
+            &json!({"id":"attempt", "runId":"run", "nodeId":"preferred"}),
+        )
+        .unwrap();
+        allow_retry_placement(&mut checkpoint, &run, std::slice::from_ref(&attempt));
+        assert_eq!(checkpoint["nodeId"], "preferred");
+        attempt.released = true;
+        let mut fixed = checkpoint.clone();
+        fixed["fixedDestinationAdmission"] = true.into();
+        allow_retry_placement(&mut fixed, &run, std::slice::from_ref(&attempt));
+        assert_eq!(fixed["nodeId"], "preferred");
+        // Publication already consumed the explicit target, but the next
+        // reservation reads the durable placement choice from its checkpoint.
+        let fixed_again = Request::new(&run, &access, &fixed).fixed_destination("preferred");
+        assert!(fixed_again);
+        fixed["fixedDestinationAdmission"] = fixed_again.into();
+        let mut second = attempt.clone();
+        second.id = "second".into();
+        fixed["runnerId"] = second.id.clone().into();
+        allow_retry_placement(&mut fixed, &run, &[second]);
+        assert_eq!(fixed["nodeId"], "preferred");
+        allow_retry_placement(&mut checkpoint, &run, &[attempt]);
+        assert!(checkpoint["nodeId"].is_null());
+
+        let node = |id| {
+            json!({
+                "id": id, "accepting": true, "lastSeen": now(),
+                "executionReady": true, "runtimeId": super::super::component_runtime(),
+                "capabilities": {"backend": "native"},
+            "diskGrowthProtocol": 1,
+            "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 16384},
+                "diskCapacity": {"protocol": 1, "capturedAt": captured, "freeBytes": 1,
+                    "usedBytes": 0, "ownedBytes": {}, "requests": []},
+            })
+        };
+        let request = Request::new(&run, &access, &checkpoint);
+        let mut preferred = node("preferred");
+        assert!(!request.eligible(&preferred, true));
+        assert!(request.eligible(&node("fallback"), true));
+        assert_eq!(
+            request
+                .resources_for(&node("fallback"), true)
+                .unwrap()
+                .disk_mi_b,
+            16256
+        );
+        preferred["diskCapacity"]["capturedAt"] = (captured + 1).into();
+        assert!(request.eligible(&preferred, true));
+    }
+
+    #[tokio::test]
+    async fn placement_check_uses_a_pin_set_after_the_worker_read_its_request() {
+        use crate::config::id;
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let primary = id();
+                let pinned = id();
+                let agent = crate::agent_fixture::profile(json!({
+                    "id": id(), "access": {"backend": "auto", "nodes": [&primary, &pinned]},
+                }))?;
+                db.save_agent(&agent)?;
+                for (node, accepting) in [(&primary, true), (&pinned, false)] {
+                    db.put_node_fixture(&json!({
+                        "id": node, "name": node, "accepting": accepting, "lastSeen": now(),
+                        "executionReady": true, "runtimeId": super::super::component_runtime(),
+                        "capabilities": {"kvm": true, "diskMiB": 65536},
+                        "limits": {"cpu": 1, "memoryMiB": 512, "diskMiB": 32768},
+                        "slots": 1,
+                    }))?;
+                }
+                let run = id();
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": id(), "createdAt": now(), "status": "queued",
+                        "snapshot": {"agent": agent}, "preferredNodeId": primary,
+                    }),
+                    None,
+                )?;
+                let cached = db.run(&run)?.unwrap();
+                assert!(
+                    check_in(
+                        db,
+                        &cached,
+                        true,
+                        &HashSet::new(),
+                        PreparationProof::ProtocolBound
+                    )?
+                    .0
+                    .is_ok()
+                );
+                let first = id();
+                let placement =
+                    reserve_in(db, &cached, &first, true, PreparationProof::ProtocolBound)?;
+                assert_eq!(placement["nodeId"], primary);
+                let mut checkpoint = crate::worker::checkpoint::RunCheckpoint::from_value(json!({
+                    "runnerId": first, "nodeId": primary,
+                    "prepared": {"backend": "firecracker", "isolated": true},
+                }))?;
+                checkpoint.store_in(db, &run)?;
+                configure_in(db, &run, Some(json!({"pinnedNodeId": pinned})))?;
+                let current = db.run(&run)?.unwrap();
+                assert_eq!(
+                    cached["environmentAdmissionRevision"],
+                    current["environmentAdmissionRevision"]
+                );
+                assert_eq!(current["pinnedNodeId"], pinned);
+                let (result, pressure) = check_in(
+                    db,
+                    &cached,
+                    true,
+                    &HashSet::new(),
+                    PreparationProof::ProtocolBound,
+                )?;
+                assert!(is_no_capacity(&result.unwrap_err()));
+                assert!(pressure.is_none());
+                assert!(is_no_capacity(
+                    &reserve_in(db, &cached, &id(), true, PreparationProof::ProtocolBound)
+                        .unwrap_err()
+                ));
+                let revision = cached["environmentAdmissionRevision"].clone();
+                let refused = publish_admission(db, &run, &first, &revision).unwrap_err();
+                assert!(is_no_capacity(&refused));
+                assert!(!db.attempt(&first)?.unwrap().disk_materialized);
+                release_before_publication(db, &first, &revision, &mut checkpoint)?;
+                checkpoint.store_in(db, &run)?;
+                assert!(checkpoint.runner_id().is_none());
+                assert!(checkpoint.node_id.is_none());
+                let current = db.run(&run)?.unwrap();
+                assert_eq!(current["snapshot"]["agent"]["access"]["backend"], "auto");
+                let mut changed = db.node_boundary(&pinned)?.unwrap();
+                changed["accepting"] = true.into();
+                db.put_node_fixture(&changed)?;
+                let next = reserve_in(db, &current, &id(), true, PreparationProof::ProtocolBound)?;
+                assert_eq!(next["nodeId"], pinned);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reservation_does_not_reclaim_a_prefix_that_needs_an_active_worker() {
+        use super::super::disk_capacity::{MIB, report};
+        use crate::config::id;
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(directory.path()))
+            .await
+            .unwrap();
+        let principal = id();
+        service.store.set("native-authority", json!({
+            "observedAt":now(), "accounts":{(&principal):{"email":"fixture@example.test","accessId":"one"}},
+        }), None).await.unwrap();
+        let (primary, fallback, oldest, active, incoming) = service.store.transaction(move |db| {
+            let at = now();
+            let gib = 1024 * MIB;
+            let (primary, fallback, oldest, active, incoming) = (id(), id(), id(), id(), id());
+            let (old_attempt, active_attempt) = (id(), id());
+            let agent = crate::agent_fixture::profile(json!({"id":id(),
+                "access":{"backend":"native","nodes":[primary,fallback]},
+            }))?;
+            db.save_agent(&agent)?;
+            for (node, free) in [(&primary, 12*gib), (&fallback, 80*gib)] {
+                let mut record = json!({
+                    "id":node, "name":node, "accepting":true, "lastSeen":at, "executionReady":true,
+                    "nativeEnabled":true, "nativeAccounts":[principal], "runtimeId":super::super::component_runtime(),
+                    "nativeModeObserved":{"mode":"protected","generation":null,"status":"applied"},
+                    "capabilities":{"backend":"native","nativeModeProtocol":1},
+                    "limits":{"cpu":2,"memoryMiB":4096,"diskMiB":180*1024}, "slots":4,
+                });
+                let mut sample = json!({
+                    "protocol":1,"capturedAt":at,"usedBytes":64*gib,"freeBytes":free,
+                    "observedFreeBytes":free,"ownedBytes":{},"requests":[],"stamp":{"bootId":"test","bootMs":10},
+                    "independentStorageGeneration":"",
+                    "staging":{"storagePolicyGeneration":0,"headroomBytes":64*gib,
+                        "allocationUnit":4096,"freeInodes":2_000_000,
+                        "workPoolFreeInodes":2_000_000,"sharesPool":false,
+                        "workQuota":{"totalBytes":180*gib,"workloadInodes":180*1024*1024,"allocationUnit":4096}},
+                });
+                if node == &primary {
+                    sample["retainedBytes"] = json!({(&oldest):12*gib,(&active):20*gib});
+                    sample["reclaimable"] = json!({
+                        (&oldest):{"bytes":12*gib,"attemptId":old_attempt},
+                        (&active):{"bytes":20*gib,"attemptId":active_attempt},
+                    });
+                }
+                report(db, &mut record, &sample)?;
+                db.put_node_fixture(&record)?;
+            }
+            for (run, attempt, days) in [(&oldest, &old_attempt, 3), (&active, &active_attempt, 2)] {
+                let activity = at - days * crate::conversation_lifecycle::DAY;
+                db.add_run_fixture(&json!({"id":run,"taskId":id(),"trigger":"chat","status":"succeeded",
+                    "createdAt":activity,"finishedAt":activity,"nodeId":primary,"isolated":true,
+                }), None)?;
+                db.update_run_placement(run, super::super::run_placement::PlacementChanges {
+                    node_id: Some(Some(primary.clone())),
+                    ..Default::default()
+                })?;
+                db.save_conversation_boundary(&json!({"id":id(),"runId":run,"lastActivityAt":activity}))?;
+                db.put_attempt_fixture(&json!({"id":attempt,"runId":run,"nodeId":primary,
+                    "released":true,"diskMaterialized":true,"createdAt":activity}))?;
+            }
+            let run = json!({"id":incoming,"taskId":id(),"trigger":"chat","status":"queued","createdAt":at,
+                "snapshot":{"agent":agent},"resources":{"diskMiB":40*1024},"preferredNodeId":primary,
+                "nativeProvenanceUnknown":false,"nativePrincipals":[principal],"nativeAuthorityNodes":[primary,fallback],
+            });
+            db.add_run_fixture(&run, None)?;
+            db.update_run_placement(&incoming, super::super::run_placement::PlacementChanges {
+                preferred_node_id: Some(Some(primary.clone())),
+                ..Default::default()
+            })?;
+            let run = db.run(&incoming)?.unwrap();
+            let (_, possible) = check_in(db, &run, false, &HashSet::new(), PreparationProof::ProtocolBound)?;
+            assert_eq!(possible, Some(Pressure::Reclaim {node:primary.clone(),name:primary.clone(),victim:oldest.clone()}));
+            Ok((primary, fallback, oldest, active, run))
+        }).await.unwrap();
+        service
+            .worker
+            .active
+            .lock()
+            .await
+            .insert(active, tokio_util::sync::CancellationToken::new());
+        let placement = reserve(&service, &incoming, &id()).await.unwrap();
+        assert_eq!(placement["nodeId"], fallback);
+        assert_ne!(placement["nodeId"], primary);
+        assert!(service.store.run(&oldest).await.unwrap()["environmentState"].is_null());
+        service.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn newer_telemetry_during_cleanup_honors_the_original_fallback_deadline() {
+        cleanup_fallback_until_measured(true).await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_cleanup_without_a_baseline_restores_the_preferred_node_after_measurement()
+    {
+        cleanup_fallback_until_measured(false).await;
+    }
+
+    async fn cleanup_fallback_until_measured(with_baseline: bool) {
+        use super::super::disk_capacity::{MIB, PoolStamp, report};
+        use crate::environment_expiration::{begin_disk_deletion, finish_disk_deletion};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store.transaction(move |db| {
+            let at = now();
+            let primary = crate::config::id();
+            let fallback = crate::config::id();
+            let node = |id: &str| json!({
+                "id":id, "name":id, "accepting":true, "lastSeen":at, "executionReady":true,
+                "runtimeId":super::super::component_runtime(), "capabilities":{"backend":"native"},
+                "limits":{"cpu":2,"memoryMiB":4096,"diskMiB":128*1024}, "slots":4,
+            });
+            let stamp = |ms| json!({"bootId":"controller","bootMs":ms});
+            let publish = |node: &mut Value, ms, free_mib: u64| {
+                report(db, node, &json!({
+                    "protocol":1,"capturedAt":at,"usedBytes":(128*1024-free_mib)*MIB,
+                    "freeBytes":free_mib*MIB,"ownedBytes":{},"requests":[],"stamp":stamp(ms),
+                    "independentStorageGeneration":"",
+                }))?;
+                db.put_node_fixture(node)
+            };
+            let mut preferred = node(&primary);
+            if with_baseline {
+                publish(&mut preferred, 1, 4*1024)?;
+            } else {
+                db.put_node_fixture(&preferred)?;
+            }
+            let mut alternate = node(&fallback);
+            publish(&mut alternate, 1, 64*1024)?;
+            let mut retirement = json!({
+                "id":"routine","runId":"old-run","nodes":[primary],"expiredAt":at,
+            });
+            db.put("environment-retirements", &retirement)?;
+            begin_disk_deletion(db, "old-run", &primary, Some("routine"))?;
+            publish(&mut preferred, 2, 64*1024)?;
+
+            let mut snapshot = Snapshot {
+                access:json!({"backend":"native","nodes":[primary,fallback]}),
+                priorities:vec![primary.clone().into(),fallback.clone().into()],
+                checkpoint:Value::Null, retiring:Vec::new(),
+                nodes:vec![preferred,alternate], attempts:Vec::new(), volumes:Vec::new(),
+            };
+            let run = json!({"id":"incoming","resources":{"diskMiB":32768},
+                "snapshot":{"agent":{"access":{"backend":"native"}}}});
+            let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+            let ready = snapshot.select(db, &request, true)?;
+            assert_eq!(ready.node["id"], fallback);
+            assert_eq!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                Some(Pressure::Waiting(primary.clone())));
+
+            let disk_report = snapshot.nodes[0]["diskCapacity"].take();
+            assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+            assert_eq!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                Some(Pressure::Waiting(primary.clone())));
+            snapshot.nodes[0]["diskCapacity"] = disk_report;
+
+            retirement["expiredAt"] = (at - 60_001).into();
+            db.put("environment-retirements", &retirement)?;
+            assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+            let receipt: PoolStamp = serde_json::from_value(stamp(3))?;
+            finish_disk_deletion(db, "old-run", &primary, Some("routine"), Some(&receipt))?;
+            db.remove("environment-retirements", "routine")?;
+            assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+            assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+            publish(&mut snapshot.nodes[0], 3, 64*1024)?;
+            assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+            publish(&mut snapshot.nodes[0], 4, 64*1024)?;
+            assert_eq!(snapshot.select(db, &request, true)?.node["id"], primary);
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_pressure_reclaims_oldest_idle_before_using_the_fallback() {
+        use super::super::disk_capacity::MIB;
+        use crate::config::id;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let primary = id();
+                let fallback = id();
+                let higher_priority = id();
+                let oldest = id();
+                let newer = id();
+                let busy = id();
+                let queued = id();
+                let old_attempt = id();
+                let new_attempt = id();
+                let busy_attempt = id();
+                let publish = |node: &mut Value,
+                               sample: &mut super::super::disk_capacity::Observation| {
+                    sample.observed_free_bytes.get_or_insert(sample.free_bytes);
+                    sample.independent_storage_generation.get_or_insert_with(String::new);
+                    super::super::disk_capacity::save_observation(db, node, sample)
+                };
+                let stamp = now();
+                let node = |id: &str, free: u64, retained: Value| {
+                    json!({
+                        "id": id, "name": id, "accepting": true, "lastSeen": stamp,
+                        "executionReady": true, "runtimeId": super::super::component_runtime(),
+                        "capabilities": {"backend": "native"},
+                        "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 180 * 1024},
+                        "slots": 4, "diskGrowthProtocol": 1,
+                        "diskCapacity": {
+                            "protocol": 1, "capturedAt": stamp, "usedBytes": (102400 - free) * MIB,
+                            "freeBytes": free * MIB, "ownedBytes": {}, "retainedBytes": retained,
+                            "requests": [],
+                        },
+                    })
+                };
+                let retained = json!({
+                    (&oldest): 12 * 1024 * MIB,
+                    (&newer): 20 * 1024 * MIB,
+                    (&busy): 56 * 1024 * MIB,
+                });
+                let mut preferred = node(&primary, 12 * 1024, retained);
+                let preparation = super::super::workspace::initial_preparation_bound(&Value::Null);
+                let staging = super::super::disk_capacity::StagingCapacity {
+                    storage_policy_generation: Some(0),
+                    headroom_bytes: preparation.staging_bytes,
+                    headroom_deficit_bytes: Some(0),
+                    operating_reserve_bytes: Some(0),
+                    allocation_unit: 4096,
+                    free_inodes: preparation.staging_inodes,
+                    work_pool_free_inodes: preparation.workload(false).inodes,
+                    work_quota: super::super::disk_capacity::WorkQuotaGeometry {
+                        total_bytes: 180 * 1024 * MIB,
+                        workload_inodes: 180 * 1024 * 1024,
+                        allocation_unit: 4096,
+                    },
+                    shares_pool: false,
+                };
+                let mut sample = preferred["diskCapacity"].clone();
+                sample["staging"] = serde_json::to_value(staging)?;
+                sample["stamp"] = json!({ "bootId": "fixture", "bootMs": 10 });
+                sample["reclaimable"] = json!({
+                    (&oldest): { "bytes": 12 * 1024 * MIB, "attemptId": old_attempt },
+                    (&newer): { "bytes": 20 * 1024 * MIB, "attemptId": new_attempt },
+                    (&busy): { "bytes": 56 * 1024 * MIB, "attemptId": busy_attempt },
+                });
+                publish(&mut preferred,
+                    &mut serde_json::from_value(sample)?,
+                )?;
+                let backup = node(&fallback, 64 * 1024, json!({}));
+                db.put_node_fixture(&preferred)?;
+                db.put_node_fixture(&backup)?;
+                for (victim, attempt, age, queued) in [
+                    (&oldest, &old_attempt, 3, false),
+                    (&newer, &new_attempt, 2, false),
+                    (&busy, &busy_attempt, 5, true),
+                ] {
+                    let activity = stamp - age * crate::conversation_lifecycle::DAY;
+                    db.add_run_fixture(
+                        &json!({
+                            "id": victim, "taskId": id(), "trigger": "chat",
+                            "status": if queued { "queued" } else { "succeeded" },
+                            "createdAt": activity, "nodeId": primary,
+                            "executionBackend": "native", "isolated": true,
+                        }),
+                        None,
+                    )?;
+                    db.update_run_placement(
+                        victim,
+                        super::super::run_placement::PlacementChanges {
+                            node_id: Some(Some(primary.clone())),
+                            ..Default::default()
+                        },
+                    )?;
+                    db.save_conversation_boundary(&json!({
+                        "id": id(), "runId": victim, "lastActivityAt": activity,
+                    }))?;
+                    db.put_attempt_fixture(&json!({
+                        "id": attempt, "runId": victim, "nodeId": primary,
+                        "released": true, "diskMaterialized": true, "createdAt": activity,
+                        "resources": {"cpu": 1, "memoryMiB": 128, "diskMiB": 32768},
+                    }))?;
+                    db.put(
+                        "node-volumes",
+                        &json!({
+                            "id": format!("{victim}:{primary}"), "runId": victim,
+                            "nodeId": primary, "materialized": true, "diskMiB": 32768,
+                        }),
+                    )?;
+                }
+                // A positive preparation refusal leaves the old generation in place.
+                let replacement = id();
+                db.put_attempt_fixture(&json!({
+                    "id": replacement, "runId": oldest, "nodeId": primary,
+                    "released": true, "diskMaterialized": false,
+                    "createdAt": stamp - 10, "releasedAt": stamp - 5,
+                }))?;
+                let run = json!({
+                    "id": queued, "resources": {"diskMiB":40 * 1024}, "snapshot": {"agent": {"access": {"backend": "native"}}},
+                });
+                let mut snapshot = Snapshot {
+                    access: json!({"backend": "native", "nodes": [&primary, &fallback, &higher_priority]}),
+                    priorities: vec![json!(primary), json!(fallback)],
+                    checkpoint: Value::Null,
+                    retiring: Vec::new(),
+                    nodes: vec![preferred, backup],
+                    attempts: db.attempts()?,
+                    volumes: Vec::new(),
+                };
+                assert_eq!(db.run(&oldest)?.unwrap()["nodeId"], primary);
+                assert!(
+                    crate::conversation_lifecycle::pressure_victim(db, &oldest, &primary, stamp)?
+                        .is_some()
+                );
+                assert!(
+                    snapshot
+                        .attempts
+                        .iter()
+                        .any(|attempt| attempt.id == old_attempt && attempt.released)
+                );
+                let measured =
+                    super::super::disk_capacity::observation(&snapshot.nodes[0]).unwrap();
+                let pressure_sample = super::super::disk_capacity::pressure_sample(
+                    db,
+                    &snapshot.nodes[0],
+                    &measured,
+                )?
+                .unwrap();
+                assert_eq!(pressure_sample.reclaimable[&oldest].attempt_id, old_attempt);
+                let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+                let ready = snapshot.select(db, &request, true)?;
+                assert_eq!(ready.node["id"], fallback);
+                db.0.execute_batch("SAVEPOINT initial_capacity_handshake")?;
+                let report_key = format!("native-capacity-samples:{primary}");
+                db.remove("native-capacity-samples", &report_key)?;
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                super::super::disk_capacity::observe_initial_report_support(db, &primary, true)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "a new extension-capable node gets the initial report window"
+                );
+                let negotiation_key = format!("native-capacity-negotiations:{primary}");
+                let mut negotiation = db.get("native-capacity-negotiations", &negotiation_key)?.unwrap();
+                negotiation["waitForReportUntil"] = 0.into();
+                db.put("native-capacity-negotiations", &negotiation)?;
+                super::super::disk_capacity::observe_initial_report_support(db, &primary, true)?;
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                db.0.execute_batch("ROLLBACK TO initial_capacity_handshake; RELEASE initial_capacity_handshake")?;
+
+                let capacity_report = snapshot.nodes[0]["diskCapacity"].take();
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "a healthy preferred node gets a bounded wait to send extended capacity",
+                );
+                let report_key = format!("native-capacity-samples:{primary}");
+                let mut last_sample = db.get("native-capacity-samples", &report_key)?.unwrap();
+                last_sample["waitForReportUntil"] = 0.into();
+                db.put("native-capacity-samples", &last_sample)?;
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                snapshot.nodes[0]["diskCapacity"] = capacity_report;
+                snapshot.nodes[0]["pressure"] = "free space on the controller staging filesystem".into();
+                assert!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none()
+                );
+                snapshot.nodes[0]["pressure"] = Value::Null;
+                let mut reporting = snapshot.nodes[0].clone();
+                for blocked in [
+                    super::super::disk_capacity::StagingCapacity { headroom_bytes: 64 * MIB, ..staging },
+                    super::super::disk_capacity::StagingCapacity { allocation_unit: 0, ..staging },
+                    super::super::disk_capacity::StagingCapacity { free_inodes: 0, ..staging },
+                    super::super::disk_capacity::StagingCapacity { work_pool_free_inodes: 0, ..staging },
+                    super::super::disk_capacity::StagingCapacity {
+                        work_quota: super::super::disk_capacity::WorkQuotaGeometry {
+                            total_bytes: 180 * 1024 * MIB,
+                            workload_inodes: 180 * 1024,
+                            allocation_unit: 4096,
+                        },
+                        ..staging
+                    },
+                    super::super::disk_capacity::StagingCapacity {
+                        headroom_bytes: 64 * MIB,
+                        free_inodes: preparation.staging_inodes + preparation.workload(false).inodes,
+                        work_pool_free_inodes: preparation.staging_inodes + preparation.workload(false).inodes,
+                        shares_pool: true,
+                        ..staging
+                    },
+                ] {
+                    let mut observation = measured.clone();
+                    observation.stamp = Some(pressure_sample.stamp.clone());
+                    observation.reclaimable = pressure_sample.reclaimable.clone();
+                    observation.staging = Some(blocked);
+                    publish(&mut reporting, &mut observation)?;
+                    assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                }
+                let mut observation = measured.clone();
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                observation.staging = Some(staging);
+                publish(&mut reporting, &mut observation)?;
+                let generous_budget = snapshot.nodes[0]["limits"]["diskMiB"].clone();
+                snapshot.nodes[0]["limits"]["diskMiB"] = 102400.into();
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+
+                let mut measured_request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+                measured_request.preparation = PreparationProof::InspectSource;
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::InspectPreparation)
+                );
+                let source = tempfile::tempdir()?;
+                let project = source.path().join("workspace");
+                std::fs::create_dir(&project)?;
+                std::fs::write(project.join("seed"), b"prepared source")?;
+                measured_request.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
+                );
+                let mut split_sample = measured.clone();
+                split_sample.stamp = Some(pressure_sample.stamp.clone());
+                split_sample.observed_free_bytes = Some(split_sample.free_bytes);
+                split_sample.independent_storage_generation = None;
+                split_sample.reclaimable = pressure_sample.reclaimable.clone();
+                split_sample.staging = Some(staging);
+                let mut coherent = split_sample.clone();
+                // An independent writer overlapped the observation. Its writes
+                // are missing from the reported headroom on the separate staging volume.
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut split_sample)?;
+                assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none());
+                assert!(snapshot.pressure(db, &measured_request, true, None, &HashSet::new())?.is_none());
+                publish(&mut reporting, &mut coherent)?;
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    })
+                );
+                db.0.execute_batch("SAVEPOINT released_capacity_sample")?;
+                // A different task can spend the rest of its allowance before
+                // returning it, leaving those bytes on disk after closing.
+                let finishing_attempt = id();
+                db.put_attempt_fixture(&json!({
+                    "id":finishing_attempt,"runId":busy,"nodeId":primary,"diskMaterialized":true,
+                    "resources":{"cpu":1,"memoryMiB":128,"diskMiB":16*1024},
+                }))?;
+                release_in(db, &finishing_attempt)?;
+                assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none());
+                assert!(snapshot.pressure(db, &measured_request, true, None, &HashSet::new())?.is_none());
+                db.0.execute_batch("ROLLBACK TO released_capacity_sample; RELEASE released_capacity_sample")?;
+                // A derived 64 MiB allowance is valid. A node budget
+                // entirely consumed by its launch margin cannot run it.
+                let preferred = snapshot.nodes[0].clone();
+                let mut small_sample = measured.clone();
+                small_sample.stamp = Some(pressure_sample.stamp.clone());
+                small_sample.staging = Some(staging);
+                small_sample.used_bytes = 110 * MIB;
+                small_sample.free_bytes = 18 * MIB;
+                small_sample.retained_bytes.insert(oldest.clone(), 40 * MIB);
+                small_sample.reclaimable = pressure_sample.reclaimable.clone();
+                small_sample.reclaimable.get_mut(&oldest).unwrap().bytes = 40 * MIB;
+                snapshot.nodes[0]["limits"]["diskMiB"] = 192.into();
+                publish(&mut snapshot.nodes[0], &mut small_sample)?;
+                let mut auto_budget = run.clone();
+                auto_budget["resources"] = Value::Null;
+                let mut too_small = Request::new(&auto_budget, &snapshot.access, &snapshot.checkpoint);
+                too_small.preparation = measured_request.preparation;
+                assert_eq!(too_small.resources_for(&snapshot.nodes[0], true).unwrap().disk_mi_b, 64);
+                snapshot.nodes[0]["limits"]["diskMiB"] = 128.into();
+                assert!(too_small.resources_for(&snapshot.nodes[0], true).is_none());
+                let ready_elsewhere = snapshot.select(db, &too_small, true)?;
+                assert_eq!(ready_elsewhere.node["id"], fallback);
+                assert!(snapshot.pressure(db, &too_small, true, Some(&ready_elsewhere), &HashSet::new())?.is_none());
+                snapshot.nodes[0] = preferred;
+                let mut restored = measured.clone();
+                restored.stamp = Some(pressure_sample.stamp.clone());
+                restored.staging = Some(staging);
+                restored.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut reporting, &mut restored)?;
+
+                let refused_checkpoint = json!({
+                    "nativePreparationRefusedAt": stamp - 1,
+                    "nativePreparationRefusedNode": primary,
+                });
+                let mut refused = Request::new(&run, &snapshot.access, &refused_checkpoint);
+                refused.preparation = measured_request.preparation;
+                assert_eq!(snapshot.select(db, &refused, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &refused, true, Some(&ready), &HashSet::new())?.is_none());
+                assert_eq!(
+                    snapshot.pressure(db, &refused, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    }),
+                    "only a lone refusable node can retry through a newer capacity report"
+                );
+
+                // A change to the separately mounted staging reserve takes
+                // effect before its fresh controller telemetry arrives.
+                db.0.execute_batch("SAVEPOINT staging_policy_change")?;
+                let mut updated_policy = db.node(&primary)?.unwrap();
+                updated_policy.storage.reserve_mi_b += 4096;
+                db.save_node(&updated_policy)?;
+                let generation = db.node_storage_configuration(&primary)?.unwrap().generation;
+                assert_eq!(generation, 1);
+                assert!(super::super::disk_capacity::retirement_baseline(db, &primary)?.is_none());
+                assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "the old staging policy cannot justify expiring this workspace"
+                );
+                let mut last_sample = db.get("native-capacity-samples", &report_key)?.unwrap();
+                last_sample["waitForReportUntil"] = 0.into();
+                db.put("native-capacity-samples", &last_sample)?;
+                let mut stale_sample = measured.clone();
+                stale_sample.stamp = Some(pressure_sample.stamp.clone());
+                stale_sample.reclaimable = pressure_sample.reclaimable.clone();
+                stale_sample.staging = Some(staging);
+                publish(&mut reporting, &mut stale_sample)?;
+                assert!(snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none());
+
+                let mut updated_sample = measured.clone();
+                updated_sample.stamp = Some(pressure_sample.stamp.clone());
+                updated_sample.reclaimable = pressure_sample.reclaimable.clone();
+                updated_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
+                    storage_policy_generation: Some(generation),
+                    headroom_bytes: 0,
+                    ..staging
+                });
+                publish(&mut reporting, &mut updated_sample)?;
+                assert!(snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none());
+                db.0.execute_batch("ROLLBACK TO staging_policy_change; RELEASE staging_policy_change")?;
+
+                // The controller keeps the usage of a mounted workspace
+                // but reports that this generation cannot release any blocks.
+                let mut mount_sample = measured.clone();
+                mount_sample.stamp = Some(pressure_sample.stamp.clone());
+                mount_sample.staging = Some(staging);
+                mount_sample.reclaimable = pressure_sample.reclaimable.clone();
+                mount_sample.reclaimable.get_mut(&oldest).unwrap().bytes = 0;
+                mount_sample.can_measure_reclaimable = true;
+                publish(&mut reporting, &mut mount_sample)?;
+                let mut smaller_run = run.clone();
+                smaller_run["resources"]["diskMiB"] = (28 * 1024).into();
+                let mut smaller = Request::new(&smaller_run, &snapshot.access, &snapshot.checkpoint);
+                smaller.preparation = measured_request.preparation;
+                assert_eq!(
+                    snapshot.pressure(db, &smaller, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: newer.clone(),
+                    }),
+                    "known unavailable space does not block a sufficient measured prefix",
+                );
+                let mut restored = measured.clone();
+                restored.stamp = Some(pressure_sample.stamp.clone());
+                restored.staging = Some(staging);
+                restored.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut reporting, &mut restored)?;
+                db.put("environment-retirements", &json!({
+                    "id": "routine-on-primary", "runId": id(), "nodes": [primary],
+                    "retryAfter": now() + 60_000,
+                }))?;
+                assert!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none(),
+                    "a ready fallback is available while the routine erasure is unconfirmed",
+                );
+                assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                db.put("environment-retirements", &json!({
+                    "id": "routine-on-primary", "runId": id(), "nodes": [primary],
+                    "expiredAt": stamp - 60_001,
+                }))?;
+                assert!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none(),
+                    "an aged, still-due routine erasure should permit the ready fallback",
+                );
+                assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "an aged, unconfirmed erasure should still block another reclamation",
+                );
+                db.put("environment-retirements", &json!({
+                    "id": "routine-on-primary", "runId": id(), "nodes": [primary],
+                }))?;
+                let mut inspect_request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+                inspect_request.preparation = PreparationProof::InspectSource;
+                let no_other_victims = HashSet::from([oldest.clone(), newer.clone()]);
+                assert_eq!(
+                    snapshot.pressure(db, &inspect_request, true, Some(&ready), &no_other_victims)?,
+                    Some(Pressure::InspectPreparation),
+                    "inspect the seed when scheduled cleanup may suffice and no other victim is eligible",
+                );
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &no_other_victims)?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "the preferred node gets its bounded cleanup window after the seed is measured",
+                );
+                db.remove("environment-retirements", "routine-on-primary")?;
+
+                // Small local projects need one transfer, even with catalog
+                // and revision metadata. Archiveable projects can take the
+                // partial-then-full transfer path on the same controller.
+                let mut local_run = run.clone();
+                local_run["resources"]["diskMiB"] = (8 * 1024).into();
+                let project_id = id();
+                local_run["snapshot"]["projects"] = json!([{"id": project_id, "sourceMode": "local"}]);
+                let workspaces = json!([{"projectId": project_id, "revision": "fixture"}]);
+                let archives = crate::project_archives::archiveable_workspaces(&local_run, &workspaces);
+                assert_eq!(archives, 0);
+                let mut local = Request::new(&local_run, &snapshot.access, &snapshot.checkpoint);
+                local.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, archives)?,
+                );
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(super::super::disk_capacity::StagingCapacity {
+                    // This frozen seed has no cacheable skills. Its staging
+                    // is permitted with less than the optional cache margin.
+                    headroom_bytes: 12 * MIB, free_inodes: 16, ..staging
+                });
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut reporting, &mut observation)?;
+                assert_eq!(snapshot.select(db, &local, true)?.node["id"], primary);
+                let mut git_run = local_run.clone();
+                git_run["snapshot"]["projects"][0]["sourceMode"] = "git".into();
+                let archives = crate::project_archives::archiveable_workspaces(&git_run, &workspaces);
+                assert_eq!(archives, 1);
+                local.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, archives)?,
+                );
+                let full_transfer = snapshot.select(db, &local, true)?;
+                assert_eq!(full_transfer.node["id"], primary);
+                assert!(full_transfer.full_native_seed);
+                assert!(!full_transfer.archive_only);
+
+                // A large checkout cannot be sent to this staging filesystem.
+                // An archive-only start can use a cached checkout on the same node.
+                let archived_seed = std::fs::OpenOptions::new().write(true).open(project.join("seed"))?;
+                archived_seed.set_len(4 * 1024 * MIB)?;
+                let bound = super::super::workspace::prepared_seed_bound(source.path(), &project, archives)?;
+                let mut archive_only = Request::new(&git_run, &snapshot.access, &snapshot.checkpoint);
+                archive_only.preparation = PreparationProof::Measured(bound);
+                let selected = snapshot.select(db, &archive_only, true)?;
+                assert_eq!(selected.node["id"], primary);
+                assert!(selected.archive_only);
+                assert!(!selected.full_native_seed);
+                assert!(selected.staging_charge.is_some_and(|charge| charge.bytes <= 12 * MIB));
+                assert!(!bound.archive_only().unwrap().can_justify_expiration());
+                assert!(snapshot.pressure(db, &archive_only, true, Some(&selected), &HashSet::new())?.is_none());
+                archived_seed.set_len(b"prepared source".len() as u64)?;
+
+                git_run["resources"]["diskMiB"] = (11 * 1024).into();
+                let mut archive_overlap = Request::new(&git_run, &snapshot.access, &snapshot.checkpoint);
+                archive_overlap.preparation = local.preparation;
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(super::super::disk_capacity::StagingCapacity {
+                    headroom_bytes: 12 * 1024 * MIB,
+                    free_inodes: staging.free_inodes + staging.work_pool_free_inodes,
+                    shares_pool: true, ..staging
+                });
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                observation.pool_staging_bytes = 2 * 1024 * MIB;
+                publish(&mut reporting, &mut observation)?;
+                let ready_during_copy = snapshot.select(db, &archive_overlap, true)?;
+                assert_eq!(ready_during_copy.node["id"], fallback);
+                assert!(snapshot.pressure(db, &archive_overlap, true, Some(&ready_during_copy), &HashSet::new())?.is_none(),
+                    "an unmaterialized controller receipt was the entire shortfall");
+                git_run["resources"]["diskMiB"] = (23 * 1024 + 512).into();
+                let mut with_proven_pressure =
+                    Request::new(&git_run, &snapshot.access, &snapshot.checkpoint);
+                with_proven_pressure.preparation = local.preparation;
+                assert_eq!(
+                    snapshot.pressure(
+                        db,
+                        &with_proven_pressure,
+                        true,
+                        Some(&ready_during_copy),
+                        &HashSet::new(),
+                    )?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    }),
+                    "the first victim is justified and the complete measured prefix covers the peak",
+                );
+
+                // Retained journals get their first direct quota during
+                // controller startup. They can resume with a full allowance,
+                // but unverified work geometry cannot authorize an expiry.
+                let mut legacy_run = run.clone();
+                legacy_run["id"] = oldest.clone().into();
+                legacy_run["resources"]["diskMiB"] = (8 * 1024).into();
+                let legacy_checkpoint = json!({ "nodeId": primary });
+                let mut legacy = Request::new(&legacy_run, &snapshot.access, &legacy_checkpoint);
+                legacy.preparation = measured_request.preparation;
+                let mut legacy_sample = measured.clone();
+                legacy_sample.stamp = Some(pressure_sample.stamp.clone());
+                legacy_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
+                    work_pool_free_inodes: staging.work_quota.workload_inodes, ..staging
+                });
+                legacy_sample.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut reporting, &mut legacy_sample)?;
+                let legacy_capacity = super::super::disk_capacity::pressure_sample(
+                    db, &snapshot.nodes[0], &measured,
+                )?.unwrap();
+                let PreparationProof::Measured(seed_bound) = legacy.preparation else {
+                    unreachable!();
+                };
+                let legacy_plan = snapshot.preparation_capacity(
+                    &legacy, &snapshot.nodes[0], &legacy_capacity, 8 * 1024 * MIB, seed_bound,
+                ).unwrap();
+                assert!(legacy_plan.fits);
+                assert!(!legacy_plan.verified_quota);
+                assert_eq!(
+                    legacy_plan.work_inodes,
+                    staging.work_quota.inode_limit(8 * 1024 * MIB)
+                );
+                assert_eq!(snapshot.select(db, &legacy, true)?.node["id"], primary);
+                legacy_sample.stamp = Some(pressure_sample.stamp.clone());
+                legacy_sample.staging = Some(staging);
+                legacy_sample.retained_quota.insert(
+                    oldest.clone(),
+                    super::super::disk_capacity::RetainedQuota {
+                        attempt_id: old_attempt.clone(),
+                        bytes: 8 * 1024 * MIB - 5120,
+                        inodes: staging.work_quota.inode_limit(8 * 1024 * MIB),
+                        initialized: true,
+                        migrated_inode_limit: None,
+                    },
+                );
+                publish(&mut reporting, &mut legacy_sample)?;
+                let close_to_quota = super::super::disk_capacity::pressure_sample(
+                    db, &snapshot.nodes[0], &measured,
+                )?.unwrap();
+                let refresh = snapshot.preparation_capacity(
+                    &legacy, &snapshot.nodes[0], &close_to_quota, 8 * 1024 * MIB, seed_bound,
+                ).unwrap();
+                assert!(refresh.verified_quota);
+                assert!(refresh.fits);
+                assert!(!refresh.fits_quota, "an assumed refresh cost is not proof");
+                assert_eq!(snapshot.select(db, &legacy, true)?.node["id"], primary);
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(staging);
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut reporting, &mut observation)?;
+
+                snapshot.nodes[0]["limits"]["diskMiB"] = generous_budget.clone();
+                measured_request.preparation = PreparationProof::InspectSource;
+                assert_eq!(
+                    snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::InspectPreparation),
+                    "an available source must be checked even when the protocol bound would fit",
+                );
+
+                let seed = std::fs::File::options().write(true).open(project.join("seed"))?;
+                seed.set_len(18 * 1024 * MIB)?;
+                let mut small_allowance = run.clone();
+                small_allowance["resources"] = json!({"diskMiB":16 * 1024});
+                let mut small = Request::new(&small_allowance, &snapshot.access, &snapshot.checkpoint);
+                small.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
+                );
+                assert!(
+                    snapshot.pressure(db, &small, true, Some(&ready), &HashSet::new())?.is_none(),
+                    "a shared fit must not override the task allowance",
+                );
+                seed.set_len(16 * 1024 * MIB - 1)?;
+                small.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
+                );
+                assert!(
+                    snapshot.pressure(db, &small, true, Some(&ready), &HashSet::new())?.is_none(),
+                    "allocation rounding and metadata must also fit the task's byte quota",
+                );
+                seed.set_len(33 * 1024 * MIB)?;
+                assert!(super::super::workspace::prepared_seed_bound(source.path(), &project, 0).is_err());
+                snapshot.nodes[0]["limits"]["diskMiB"] = 102400.into();
+
+                // A measured seed can require a larger oldest prefix than
+                // the ordinary allowance when staging shares the work pool.
+                seed.set_len(12 * 1024 * MIB)?;
+                let mut peak_run = run.clone();
+                peak_run["resources"]["diskMiB"] = (16 * 1024).into();
+                let mut peak_request = Request::new(&peak_run, &snapshot.access, &snapshot.checkpoint);
+                peak_request.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
+                );
+                let separate = staging;
+                let shared = super::super::disk_capacity::StagingCapacity {
+                    headroom_bytes: 12 * 1024 * MIB,
+                    free_inodes: staging.free_inodes + staging.work_pool_free_inodes,
+                    shares_pool: true,
+                    ..staging
+                };
+                let original_node = snapshot.nodes[0].clone();
+                let mut shared_sample = measured.clone();
+                shared_sample.stamp = Some(pressure_sample.stamp.clone());
+                shared_sample.staging = Some(shared);
+                shared_sample.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut snapshot.nodes[0], &mut shared_sample)?;
+                let ready_for_peak = snapshot.select(db, &peak_request, true)?;
+                assert_eq!(ready_for_peak.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
+                    Some(Pressure::Reclaim { node: primary.clone(), name: primary.clone(), victim: oldest.clone() })
+                );
+                // The work allowance already fits raw free bytes, while the
+                // shared controller's real operating reserve blocks the seed.
+                seed.set_len(MIB)?;
+                let mut operating_run = run.clone();
+                operating_run["resources"]["diskMiB"] = (32 * 1024).into();
+                let mut operating = Request::new(&operating_run, &snapshot.access, &snapshot.checkpoint);
+                operating.preparation = PreparationProof::Measured(
+                    super::super::workspace::prepared_seed_bound(source.path(), &project, 0)?,
+                );
+                let mut operating_sample = measured.clone();
+                operating_sample.free_bytes = 33 * 1024 * MIB;
+                operating_sample.used_bytes = 67 * 1024 * MIB;
+                for shares_pool in [true, false] {
+                    operating_sample.stamp = Some(pressure_sample.stamp.clone());
+                    operating_sample.reclaimable = pressure_sample.reclaimable.clone();
+                    operating_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
+                        headroom_bytes: 0, headroom_deficit_bytes: Some(7 * 1024 * MIB),
+                        operating_reserve_bytes: Some(40 * 1024 * MIB), shares_pool, ..shared
+                    });
+                    publish(&mut snapshot.nodes[0], &mut operating_sample)?;
+                    let ready = snapshot.select(db, &operating, true)?;
+                    assert_eq!(ready.node["id"], fallback);
+                    assert_eq!(
+                        snapshot.pressure(db, &operating, true, Some(&ready), &HashSet::new())?,
+                        shares_pool.then(|| Pressure::Reclaim {
+                            node: primary.clone(), name: primary.clone(), victim: oldest.clone(),
+                        }),
+                    );
+                }
+                for deficit in [Some(25 * 1024 * MIB), None] {
+                    shared_sample.stamp = Some(pressure_sample.stamp.clone());
+                    shared_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
+                        headroom_bytes: 0, headroom_deficit_bytes: deficit, ..shared
+                    });
+                    shared_sample.reclaimable = pressure_sample.reclaimable.clone();
+                    publish(&mut snapshot.nodes[0], &mut shared_sample)?;
+                    assert_eq!(snapshot.select(db, &peak_request, true)?.node["id"], fallback);
+                    assert!(
+                        snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?.is_none(),
+                        "the known prefix cannot recover this control filesystem's deficit",
+                    );
+                }
+                shared_sample.stamp = Some(pressure_sample.stamp.clone());
+                shared_sample.staging = Some(shared);
+                shared_sample.reclaimable = pressure_sample.reclaimable.clone();
+                shared_sample.reclaimable.remove(&newer);
+                shared_sample.can_measure_reclaimable = true;
+                publish(&mut snapshot.nodes[0], &mut shared_sample)?;
+                assert_eq!(
+                    snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "the unknown footprint is inside the measured peak prefix",
+                );
+
+                // The first victim can cover the ordinary allowance while the
+                // remaining source preparation still needs the next victim.
+                shared_sample.free_bytes += 12 * 1024 * MIB;
+                shared_sample.used_bytes -= 12 * 1024 * MIB;
+                shared_sample.retained_bytes.remove(&oldest);
+                shared_sample.stamp = Some(pressure_sample.stamp.clone());
+                shared_sample.staging = Some(super::super::disk_capacity::StagingCapacity {
+                    headroom_bytes: shared_sample.free_bytes, ..shared
+                });
+                shared_sample.reclaimable = pressure_sample.reclaimable.clone();
+                shared_sample.reclaimable.remove(&oldest);
+                publish(&mut snapshot.nodes[0], &mut shared_sample)?;
+                let mut ordinary = Request::new(&peak_run, &snapshot.access, &snapshot.checkpoint);
+                let ordinary_ready = snapshot.select(db, &ordinary, true)?;
+                assert_eq!(ordinary_ready.node["id"], primary);
+                ordinary.preparation = PreparationProof::InspectSource;
+                assert_eq!(
+                    snapshot.pressure(db, &ordinary, true, Some(&ordinary_ready), &HashSet::new())?,
+                    Some(Pressure::InspectPreparation),
+                );
+                assert_eq!(snapshot.select(db, &peak_request, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
+                    Some(Pressure::Reclaim { node: primary.clone(), name: primary.clone(), victim: newer.clone() })
+                );
+                snapshot.nodes[0] = original_node;
+                observation = measured.clone();
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(separate);
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut reporting, &mut observation)?;
+
+                // CoW uncertainty can keep the controller from reserving a
+                // second allowance, but it cannot justify deleting idle work
+                // if that allowance fits when the active bytes are exclusive.
+                let live = id();
+                db.put_attempt_fixture(&json!({
+                    "id": live, "runId": id(), "nodeId": primary, "createdAt": stamp - 100,
+                    "resources": {"cpu": 1, "memoryMiB": 128, "diskMiB": 32 * 1024},
+                }))?;
+                let attempts = std::mem::replace(&mut snapshot.attempts, db.attempts()?);
+                let mut cow = measured.clone();
+                cow.used_bytes = 88 * 1024 * MIB;
+                cow.free_bytes = 40 * 1024 * MIB;
+                cow.owned_bytes.insert(live, 30 * 1024 * MIB);
+                cow.reflink_pool = true;
+                cow.reclaimable = pressure_sample.reclaimable.clone();
+                cow.stamp = Some(pressure_sample.stamp.clone());
+                cow.staging = Some(staging);
+                let prior = snapshot.nodes[0].clone();
+                snapshot.nodes[0]["limits"]["diskMiB"] = generous_budget.clone();
+                publish(&mut snapshot.nodes[0], &mut cow)?;
+                let mut cow_run = peak_run.clone();
+                cow_run["resources"]["diskMiB"] = (32 * 1024).into();
+                let mut cow_request = Request::new(&cow_run, &snapshot.access, &snapshot.checkpoint);
+                cow_request.preparation = peak_request.preparation;
+                let cow_ready = snapshot.select(db, &cow_request, true)?;
+                assert_eq!(cow_ready.node["id"], fallback);
+                assert!(snapshot.pressure(db, &cow_request, true, Some(&cow_ready), &HashSet::new())?.is_none());
+                snapshot.attempts = attempts;
+                snapshot.nodes[0] = prior;
+                observation = measured.clone();
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(staging);
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut reporting, &mut observation)?;
+
+                // When the middle proof is pending, the much larger newest
+                // candidate could otherwise hide the actual oldest prefix.
+                db.change_run(&busy, crate::runs::RunChanges {
+                    status: Some(RunStatus::Succeeded),
+                    finished_at: Some(Some(stamp - 1)),
+                    ..Default::default()
+                })?;
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(staging);
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                observation.reclaimable.remove(&newer);
+                observation.can_measure_reclaimable = true;
+                publish(&mut reporting, &mut observation)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                observation.stamp = Some(pressure_sample.stamp.clone());
+                observation.staging = Some(staging);
+                observation.reclaimable = pressure_sample.reclaimable.clone();
+                publish(&mut reporting, &mut observation)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    })
+                );
+                db.change_run(&busy, crate::runs::RunChanges {
+                    status: Some(RunStatus::Queued),
+                    finished_at: Some(None),
+                    ..Default::default()
+                })?;
+                snapshot.nodes[0]["limits"]["diskMiB"] = generous_budget;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    })
+                );
+                // A node clock ahead of the manager can give a stale sample a
+                // later timestamp than the new generation's release.
+                let replacement = snapshot.attempts.iter().position(|attempt| attempt.id == replacement).unwrap();
+                snapshot.attempts[replacement].disk_materialized = true;
+                assert!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none()
+                );
+                snapshot.attempts[replacement].disk_materialized = false;
+
+                // A ready fallback does not justify deleting on an intermediate
+                // node when the highest configured preference is unavailable.
+                let mut unavailable = node(&higher_priority, 0, json!({}));
+                unavailable["accepting"] = false.into();
+                snapshot.nodes.push(unavailable);
+                snapshot.priorities.insert(0, json!(higher_priority));
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+                assert!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none());
+                snapshot.nodes[1]["accepting"] = false.into();
+                assert!(snapshot.select(db, &request, true).is_err());
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: oldest.clone(),
+                    })
+                );
+                snapshot.nodes[1]["accepting"] = true.into();
+                snapshot.nodes.pop();
+                snapshot.priorities.remove(0);
+                let mut node = snapshot.nodes[0].clone();
+                let mut result = super::super::disk_capacity::observation(&node).unwrap();
+                result.staging = Some(staging);
+                result.stamp = Some(pressure_sample.stamp.clone());
+                result.retained_inventory_busy = true;
+                publish(&mut node, &mut result)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                result.staging = Some(staging);
+                result.stamp = Some(pressure_sample.stamp.clone());
+                result.reclaimable = pressure_sample.reclaimable.clone();
+                let newer_proof = result.reclaimable.remove(&newer).unwrap();
+                result.can_measure_reclaimable = true;
+                publish(&mut node, &mut result)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                let policy = db.conversation_retention()?;
+                db.save_conversation_retention(&cairn_contracts::ConversationRetention {
+                    inactivity_days: 0,
+                })?;
+                assert!(
+                    snapshot
+                        .pressure(db, &request, true, Some(&ready), &HashSet::new())?
+                        .is_none()
+                );
+                let mut resume = run.clone();
+                resume["id"] = oldest.clone().into();
+                resume["resources"] = json!({"diskMiB": 16 * 1024});
+                let checkpoint = json!({"nodeId": primary});
+                let resume = Request::new(&resume, &snapshot.access, &checkpoint);
+                result.staging = Some(staging);
+                result.stamp = Some(pressure_sample.stamp.clone());
+                result.reflink_pool = true;
+                result.can_measure_reclaimable = true;
+                publish(&mut node, &mut result)?;
+                assert_eq!(
+                    snapshot.pressure(db, &resume, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                db.save_conversation_retention(&policy)?;
+                result.reflink_pool = false;
+                result.staging = Some(staging);
+                result.stamp = Some(pressure_sample.stamp);
+                result.reclaimable = pressure_sample.reclaimable;
+                result.reclaimable.insert(newer.clone(), newer_proof);
+                publish(&mut node, &mut result)?;
+
+                db.change_run(
+                    &oldest,
+                    crate::runs::RunChanges {
+                        finished_at: Some(Some(stamp - 1)),
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Reclaim {
+                        node: primary.clone(),
+                        name: primary.clone(),
+                        victim: newer.clone(),
+                    })
+                );
+                db.change_run(
+                    &oldest,
+                    crate::runs::RunChanges {
+                        finished_at: Some(None),
+                        ..Default::default()
+                    },
+                )?;
+
+                // The busy run has more than enough data, but remains protected.
+                assert!(
+                    snapshot
+                        .pressure(
+                            db,
+                            &request,
+                            true,
+                            Some(&ready),
+                            &HashSet::from([oldest.clone()]),
+                        )?
+                        .is_none()
+                );
+
+                db.update_run_placement(
+                    &oldest,
+                    super::super::run_placement::PlacementChanges {
+                        pinned_node_id: Some(Some(primary.clone())),
+                        ..Default::default()
+                    },
+                )?;
+                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, &run)?;
+                assert_eq!(db.run(&oldest)?.unwrap()["pinnedNodeId"], primary);
+                assert_eq!(
+                    crate::environment_expiration::retiring_nodes(db, &oldest)?,
+                    std::slice::from_ref(&primary)
+                );
+                assert!(
+                    db.conversation_for_run(&oldest)?
+                        .unwrap()
+                        .environment_state
+                        .is_some()
+                );
+                assert!(
+                    db.conversation_for_run(&busy)?
+                        .unwrap()
+                        .environment_state
+                        .is_none()
+                );
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                let mut unresolved = run.clone();
+                unresolved["resources"] = json!({"diskMiB": 32 * 1024});
+                let mut unresolved = Request::new(&unresolved, &snapshot.access, &snapshot.checkpoint);
+                unresolved.preparation = PreparationProof::InspectSource;
+                assert_eq!(
+                    snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "the initiating request waits while its preferred node can reclaim",
+                );
+                let disk_report = snapshot.nodes[0]["diskCapacity"].take();
+                assert_eq!(
+                    snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "renegotiation preserves the ongoing retirement's fallback window",
+                );
+                assert_eq!(snapshot.select(db, &unresolved, true)?.node["id"], fallback);
+                snapshot.nodes[0]["diskCapacity"] = disk_report;
+                let reclaim_id = format!("native-capacity-reclaims:{primary}");
+                let reclaim = db.get("native-capacity-reclaims", &reclaim_id)?.unwrap();
+                let mut overdue = reclaim.clone();
+                overdue["fallbackAfter"] = 0.into();
+                db.put("native-capacity-reclaims", &overdue)?;
+                assert!(snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?.is_none());
+                assert_eq!(snapshot.select(db, &unresolved, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &unresolved, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                );
+                db.put("native-capacity-reclaims", &reclaim)?;
+                snapshot.nodes[0]["pressure"] = "separate controller staging is full".into();
+                assert!(snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?.is_none());
+                snapshot.nodes[0]["pressure"] = Value::Null;
+                snapshot.nodes[0]["accepting"] = false.into();
+                assert_eq!(
+                    snapshot.pressure(db, &unresolved, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "another node cannot expire a second victim while this one's receipt is pending",
+                );
+                assert!(
+                    snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?.is_none(),
+                    "a ready fallback can run if the owner node becomes unavailable",
+                );
+                snapshot.nodes[0]["accepting"] = true.into();
+                let mut next_turn = run.clone();
+                next_turn["chatExecution"] = json!({ "messageId": id() });
+                let next_turn = Request::new(&next_turn, &snapshot.access, &snapshot.checkpoint);
+                assert_eq!(
+                    snapshot.pressure(db, &next_turn, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                let mut unrelated = run.clone();
+                unrelated["id"] = id().into();
+                let unrelated = Request::new(&unrelated, &snapshot.access, &snapshot.checkpoint);
+                assert_eq!(snapshot.select(db, &unrelated, true)?.node["id"], fallback);
+                assert_eq!(
+                    snapshot.pressure(db, &unrelated, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                    "another request with the same preferred node gives existing cleanup its window"
+                );
+                let disk_report = snapshot.nodes[0]["diskCapacity"].take();
+                assert_eq!(
+                    snapshot.pressure(db, &unrelated, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                snapshot.nodes[0]["diskCapacity"] = disk_report;
+                db.put("native-capacity-reclaims", &overdue)?;
+                assert!(snapshot.pressure(db, &unrelated, true, Some(&ready), &HashSet::new())?.is_none());
+                db.put("native-capacity-reclaims", &reclaim)?;
+                let mut fallback_run = run.clone();
+                fallback_run["preferredNodeId"] = fallback.clone().into();
+                let fallback_request = Request::new(&fallback_run, &snapshot.access, &snapshot.checkpoint);
+                let solely_ready = snapshot.select(db, &fallback_request, true)?;
+                assert_eq!(solely_ready.node["id"], fallback);
+                assert!(snapshot.pressure(db, &fallback_request, true, Some(&solely_ready), &HashSet::new())?.is_none());
+                assert_eq!(
+                    snapshot.pressure(db, &unrelated, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone()))
+                );
+                let mut small = run.clone();
+                small["id"] = id().into();
+                small["resources"] = json!({ "diskMiB": 8192 });
+                let small = Request::new(&small, &snapshot.access, &snapshot.checkpoint);
+                assert_eq!(snapshot.select(db, &small, true)?.node["id"], primary);
+                let mut resuming = run.clone();
+                resuming["id"] = newer.clone().into();
+                resuming["resources"] = json!({ "diskMiB": 24576 });
+                let resuming = Request::new(&resuming, &snapshot.access, &snapshot.checkpoint);
+                assert_eq!(snapshot.select(db, &resuming, true)?.node["id"], primary);
+
+                // Unlink may restore space before the controller durably acknowledges
+                // deletion. Work that already fits in the baseline can still proceed.
+                let mut retirement = db.list("environment-retirements")?.remove(0);
+                retirement["error"] = "The node did not acknowledge retirement.".into();
+                db.put("environment-retirements", &retirement)?;
+                let mut refreshed = snapshot.nodes[0].clone();
+                let mut sample = super::super::disk_capacity::observation(&refreshed).unwrap();
+                sample.free_bytes = 18 * 1024 * MIB;
+                sample.used_bytes = 82 * 1024 * MIB;
+                sample.staging = Some(staging);
+                sample.stamp = Some(serde_json::from_value(json!({
+                    "bootId": "fixture", "bootMs": 20,
+                }))?);
+                publish(&mut refreshed, &mut sample)?;
+                snapshot.nodes[0] = refreshed;
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+                assert_eq!(snapshot.select(db, &small, true)?.node["id"], primary);
+
+                // A newer controller copy consumes part of the original budget.
+                let mut staging_copy = snapshot.nodes[0].clone();
+                let mut sample = super::super::disk_capacity::observation(&staging_copy).unwrap();
+                sample.staging = Some(staging);
+                sample.stamp = Some(serde_json::from_value(json!({
+                    "bootId": "fixture", "bootMs": 21,
+                }))?);
+                sample.pool_staging_bytes = 5 * 1024 * MIB;
+                publish(&mut staging_copy, &mut sample)?;
+                snapshot.nodes[0] = staging_copy;
+                assert_eq!(snapshot.select(db, &small, true)?.node["id"], fallback);
+                // An unstamped report during controller renegotiation still
+                // cannot admit work that depends on the unacknowledged deletion.
+                let mut unstamped = snapshot.nodes[0].clone();
+                let mut sample = super::super::disk_capacity::observation(&unstamped).unwrap();
+                sample.free_bytes = 40 * 1024 * MIB;
+                sample.used_bytes = 60 * 1024 * MIB;
+                publish(&mut unstamped, &mut sample)?;
+                snapshot.nodes[0] = unstamped;
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
+
+                // Permanently revoking the node abandons its claim without
+                // acknowledging erasure or blocking another node's reclamation.
+                snapshot.nodes[0]["revoked"] = true.into();
+                let fallback_attempt = id();
+                db.update_run_placement(
+                    &newer,
+                    super::super::run_placement::PlacementChanges {
+                        node_id: Some(Some(fallback.clone())),
+                        ..Default::default()
+                    },
+                )?;
+                db.put_attempt_fixture(&json!({
+                    "id": fallback_attempt, "runId": newer, "nodeId": fallback,
+                    "released": true, "diskMaterialized": true,
+                    "createdAt": stamp - crate::conversation_lifecycle::DAY,
+                }))?;
+                let mut last_node = snapshot.nodes[1].clone();
+                let mut last_sample = super::super::disk_capacity::observation(&last_node).unwrap();
+                last_sample.free_bytes = 16 * 1024 * MIB;
+                last_sample.used_bytes = 84 * 1024 * MIB;
+                last_sample.retained_bytes = HashMap::from([(newer.clone(), 32 * 1024 * MIB)]);
+                last_sample.staging = Some(staging);
+                last_sample.stamp = Some(serde_json::from_value(json!({ "bootId": "fallback", "bootMs": 10 }))?);
+                last_sample.reclaimable = serde_json::from_value(json!({
+                    (&newer): { "bytes": 32 * 1024 * MIB, "attemptId": fallback_attempt },
+                }))?;
+                publish(&mut last_node,
+                    &mut last_sample,
+                )?;
+                snapshot.nodes[1] = last_node;
+                snapshot.attempts = db.attempts()?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone())),
+                );
+                crate::environment_expiration::abandon_revoked_reclaim(db, &primary)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim { node: fallback.clone(), name: fallback, victim: newer }),
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn move_reservations_require_the_current_node_and_adopt_its_runtime() {

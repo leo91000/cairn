@@ -1,6 +1,7 @@
 local api = require("./lib/api")
 local mail = require("./lib/mail")
 local setup = require("./setup")
+local watch = require("./watch")
 
 local function invoke(input)
     local request = input.input
@@ -56,4 +57,7 @@ return {
     form = setup.form,
     test = setup.test,
     view = setup.view,
+    -- The mailbox history, polled into hooks for rules.
+    start = watch.start,
+    timer = watch.timer,
 }

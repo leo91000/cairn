@@ -46,7 +46,7 @@ type Auth = McpInput['auth']
 
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
-const callbackUrl = mcpCallbackUrl()
+const callbackUrl = computed(() => mcpCallbackUrl())
 
 const text = ref('')
 const parsed = computed(() => parseMcpInput(text.value))
@@ -483,7 +483,7 @@ function toggle(key: string) {
 
 async function copyCallback() {
   try {
-    await navigator.clipboard.writeText(callbackUrl)
+    await navigator.clipboard.writeText(callbackUrl.value)
     notify('Callback URL copied')
   }
   catch {
@@ -615,7 +615,10 @@ function endpoint(server: McpDraft) {
               OAuth client and scopes <span class="font-normal text-subtle">· automatic</span>
             </summary>
             <div class="mt-3 grid gap-4">
-              <label>Client ID<input v-model="clientId" placeholder="Automatic registration when supported"></label>
+              <div class="grid gap-1">
+                <label>Client ID<input v-model="clientId" placeholder="Automatic when supported"></label>
+                <small class="text-2xs text-muted">If the provider refuses the automatic client, enter the client ID it issued.</small>
+              </div>
               <label>Client secret<input
                 v-model="clientSecret"
                 type="password"
@@ -623,7 +626,7 @@ function endpoint(server: McpDraft) {
                 placeholder="Only if your provider requires it"
               ></label>
               <label>Scopes<input v-model="scopes" placeholder="Optional, separated by spaces"></label>
-              <label>Callback URL
+              <label v-if="callbackUrl">Callback URL
                 <span class="copy-field flex items-center rounded-lg border border-line pr-1.25"><input readonly :value="callbackUrl"><button
                   type="button"
                   :class="twMerge(iconButton, 'icon-button')"

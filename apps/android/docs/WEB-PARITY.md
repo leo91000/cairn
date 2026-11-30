@@ -79,7 +79,10 @@ Health follows the same rules on both platforms: OAuth connections without store
 (`signedIn`) or asked to sign in again need a sign-in; any other `needs-auth` connection shows
 « Identifiants refusés » and is fixed in the Connexion section (« Remplacer le jeton » for a
 token, « Choisir la connexion » without sign-in), never by an OAuth sign-in; a plain connection
-error is only retried, since neither fixes a network or server failure. The OAuth callback URL is
+error is only retried, since neither fixes a network or server failure. Unconnected OAuth
+connections without a manual client ID also offer a direct shortcut to OAuth settings on both
+platforms so a person can enter a provider-issued client ID if CIMD or automatic registration is
+refused, and the Client ID field explains this fallback. The OAuth callback URL is
 the connection's, or the installation's (`{beacon}/installations/{id}/mcps/callback`) before any
 connection exists. Adding starts from
 one field that accepts a URL, a command line or an `mcpServers` / `servers` / `mcp.servers`
@@ -141,6 +144,13 @@ authorization are unchanged: `probe_mcp` and the tool annotations were added wit
 change.
 
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
+
+For clients using CIMD, both consent screens show the client document's domain
+alongside the redirect destination. Android labels it « Domaine du client » and
+web labels it “Client domain”. External MCP connections select CIMD automatically
+on both platforms through the shared installation OAuth service. The public MCP
+and `cairn_installation` already use the same connection settings operations;
+OAuth consent stays with the signed-in person.
 
 Web and Android share the Signal Pur presentation for account sign-in and MCP OAuth
 authorization: a calm beacon backdrop, unified provider order (passkey first, then
@@ -241,10 +251,22 @@ optional author or conversation key removes it; meaningful whitespace and numeri
 identifiers are kept. Agent/instance lists use the server filters, including rules
 that direct conversations bound by their creator’s keys. Confirmed state changes
 invalidate earlier polling responses on both apps.
+Both editors draw the rule on a full canvas: a new rule starts from an empty
+starting node that opens an event picker (grouped by plugin instance with the
+plugin's mark, searchable), then an agent picker when several agents hold the
+hook and whose rights to use is not settled yet, then the Clock's schedule (cron or date, time zone) when the Clock is chosen;
+the node then shows the event, its instance or schedule and the agent, and reopens
+the schedule. Description and limits move to a sheet. A new rule is not judged before its first save attempt
+(status Draft / Brouillon, no marks on its nodes), except in the editor of the step
+being edited, which lists that step's problems; saving too early shows a short message naming what is
+missing and shakes the node concerned, and an unnamed rule takes its event's
+title. Creating a rule shows three stones settling before its page opens. The web
+uses dialogs and English copy; Android uses Material bottom sheets and French
+copy, and keeps the rule name as a field above the canvas.
 The installation validates drafts and reports
 errors at their step. On compact web screens the title has its own row, which
 keeps the header height stable when validation changes from Checking to Ready.
-Android already shows validation below the rule name. On the web, a check that
+Android shows validation in its header. On the web, a check that
 answers while a button, field or other clickable control is pressed waits for
 the click that ends the press, for at most two seconds after it answers, so its
 status and messages do not move that control from under the pointer, as in the
@@ -709,7 +731,7 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Navigation | Since 0.32.0: Fil / Rules / Atelier floating dock with an always-available new-conversation button (rail on large windows), universal search with direct actions; no workspace-owner decorations. Web includes Plugins in the Atelier section bar on its catalogue and detail pages; Android keeps its native Plugins tile in Atelier and opens the plugin screens through native navigation. | Workspace and Signal journeys; device review; browser plugin journey |
 | Conversation backend migration | Both clients offer an explicit destination and confirmation after the agent profile switches Linux backend. The same fil, history and durable files remain; the next message starts a fresh engine session. Progress and retry errors survive closing the screen. Web uses English copy and Android French Material controls. Public MCP and `cairn_installation` expose the same preview/mutation with live management/native grants. | S3 VM/native roundtrip and interrupted restore tests; MCP authorization regression; Chromium/WebKit migration journey; `NodePlacementCases.backendMigrationRequiresConfirmationAndFollowsItsCompletion` on JVM/device |
 | Restored session restart | Both clients consume installation-provided `canRequestNewSession`, including current run restorations and historical chat restorations. The offer remains available on later failures after a successful turn, preserving the historical lifetime; accepting pauses the queue and cancels its wakeup. Web keeps its confirmation panel; Android keeps its native button/dialog. | Lifecycle/continuation regressions; fresh-session browser journey; `ConversationLifecycleCases` on JVM/device |
-| Conversation retention | Owner setting shared with web: 7 days by default, custom whole days or 0 to disable. Confirmation explains irreversible working-environment expiration, including existing conversations, while retaining history, uploaded attachments, all artifact versions and shared links. Both clients show expired/pending cleanup notices and retries; the next message starts a fresh environment with preserved history and an agent warning. An expired conversation can explicitly confirm a backend change to an empty environment with the same authorization checks; both clients explain that old working files are gone. Explicit deletion still erases the conversation. Android uses French native text/input/dialog; web uses Settings → Installation and an inline notice. | Backend lifecycle tests; settings browser journey; `ConversationRetentionTest` / `ConversationRetentionDeviceTest`; backend-change browser and shared node-placement JVM/device journeys |
+| Conversation retention | Owner setting shared with web: 7 days by default, custom whole days or 0 to disable. Confirmation explains irreversible working-environment expiration, including early expiration of inactive environments on native nodes under disk pressure and existing conversations, while retaining history, uploaded attachments, all artifact versions and shared links. Both clients show expired/pending cleanup notices and retries; the next message starts a fresh environment with preserved history and an agent warning. An expired conversation can explicitly confirm a backend change to an empty environment with the same authorization checks; both clients explain that old working files are gone. Explicit deletion still erases the conversation. Android uses French native text/input/dialog; web uses Settings → Installation and an inline notice. | Backend lifecycle tests; settings browser journey; `ConversationRetentionTest` / `ConversationRetentionDeviceTest`; backend-change browser and shared node-placement JVM/device journeys |
 | Typed conversations and messages (A7) | Both apps replace handwritten chat/message/execution/context and quota-option models with Rust-generated contracts and retain their native composers, queues, steering, confirmations and timeline presentation. Message identities persist through direct/relay retries; editing keeps an omitted Codex speed. Pause/stop/resume, compaction, fresh sessions, mission conversion, slugs, trash, retention and delegated conversations retain their behavior. Public MCP and `cairn_installation` use the same typed commands and redacted reads; tool message pages are bounded, while the apps keep their full frames. Retention policy commands are available to authorized management agents; Beacon account actions remain UI-only. | Shared conversation contract corpus; `chat_process`, `mission_chat`, `conversation_lifecycle`, `creation_retries`, `live`, `installation_mcp`, storage notification and delegation regressions; existing chat browser/device journeys |
 | Conversations | Fil home grouped by what needs the user, live work, conversations waiting to resume and recent conversations; one card per scheduled wait in the conversation, placed at the end of the turn that scheduled it, its reason clamped to three lines until expanded; conversations opened from it read in one pager that swipes in the Fil's order; compact chooser from the conversation title with search and date groups; agent and project chosen directly on screen for a new conversation (agent cards and project chips on web and Android). Web retains the current project when the newly selected agent can still use it. Android resets the project when switching agents. | Chat and Signal journeys; browser layout and conversation scope; device switching/search |
 | Delegated tasks | An agent with « Délégation de tâches » / “Task delegation” (Droits élevés / Elevated rights, reviewed as a power, removal listed as a reduction) hands tasks to conversations on other coding agents and models. The requester's history shows them as one team card, each row with its coding agent's mark, followed through the delegated conversation's live state (working, question, reported, stopped, failed, deleted); opening a row opens that conversation. A delegated conversation shows « ↳ Délégué par … » / “Delegated by …” in the Fil and its header, linking to the requester. | `SubagentsTest`, `AgentEditingTest`; web `subagents.test.ts`, `signal.test.ts`, `agent-access.test.ts` |

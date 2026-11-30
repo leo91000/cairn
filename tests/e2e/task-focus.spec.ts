@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import {
   expect,
@@ -7,6 +8,18 @@ import {
   workspacePath,
 } from './fixtures'
 import { scheduleDefinition } from './schedule-fixture'
+
+// The rule editor keeps a Clock's schedule in a sheet its start node opens.
+async function openSchedule(page: Page) {
+  await page.getByRole('button', { name: 'Change the schedule', exact: true }).click()
+  return page.getByRole('dialog', { name: 'When does it run?', exact: true })
+}
+
+async function closeSchedule(page: Page) {
+  const schedule = page.getByRole('dialog', { name: 'When does it run?', exact: true })
+  await schedule.getByRole('button', { name: 'Close dialog', exact: true }).click()
+  await expect(schedule).toHaveCount(0)
+}
 
 test('a schedule opens an ordinary conversation that can accept a follow-up', async ({ page, workspace }) => {
   test.setTimeout(90000)
@@ -78,10 +91,11 @@ test('a Clock zone missing from the browser stays readable and editable in UTC',
   await expect(page.getByText(/UTC \(CET\)/).first()).toBeVisible()
 
   await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-  const date = page.getByLabel('Date and time (UTC)', { exact: true })
+  const date = (await openSchedule(page)).getByLabel('Date and time (UTC)', { exact: true })
   await expect(date).toHaveValue(new Date(at).toISOString().slice(0, 16))
   const next = at + 60000
   await date.fill(new Date(next).toISOString().slice(0, 16))
+  await closeSchedule(page)
   await page.getByRole('button', { name: 'Save version' }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).definition.trigger).toMatchObject({
     type: 'clock',
@@ -90,9 +104,10 @@ test('a Clock zone missing from the browser stays readable and editable in UTC',
   })
 
   await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-  await page.getByRole('combobox', { name: 'Schedule', exact: true }).selectOption('cron')
-  await page.getByRole('button', { name: 'Preview next runs' }).click()
-  const occurrences = page.getByRole('list', { name: 'Upcoming runs' }).getByRole('listitem')
+  const schedule = await openSchedule(page)
+  await schedule.getByRole('combobox', { name: 'Schedule', exact: true }).selectOption('cron')
+  await schedule.getByRole('button', { name: 'Preview next runs' }).click()
+  const occurrences = schedule.getByRole('list', { name: 'Upcoming runs' }).getByRole('listitem')
   await expect(occurrences).toHaveCount(5)
   await expect(occurrences.first()).toHaveText(/ UTC$/)
 })
@@ -111,8 +126,10 @@ test('editing a one-time schedule preserves the saved instant during a repeated 
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
   await page.goto(workspacePath(`/rules/${rule.id}/edit`))
   await signIn(page)
-  await expect(page.getByLabel('Date and time', { exact: true })).toHaveValue(/T02:30/)
-  await page.getByLabel('Time zone', { exact: true }).fill(`${timezone} `)
+  const schedule = await openSchedule(page)
+  await expect(schedule.getByLabel('Date and time', { exact: true })).toHaveValue(/T02:30/)
+  await schedule.getByLabel('Time zone', { exact: true }).fill(`${timezone} `)
+  await closeSchedule(page)
   await page.getByRole('textbox', { name: 'Rule name' }).fill('Second 02:30 edited')
   await page.getByRole('button', { name: 'Save version' }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
@@ -155,18 +172,21 @@ for (const savedCron of ['30 13 * * MON', '0 9 * * *']) {
     const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
     await page.goto(workspacePath(`/rules/${rule.id}/edit`))
     await signIn(page)
-    const cron = page.getByLabel('Cron (five fields)', { exact: true })
+    const cron = (await openSchedule(page)).getByLabel('Cron (five fields)', { exact: true })
     await expect(cron).toHaveValue('0 9 * * *')
 
     const path = `/api/hook-rules/${rule.id}`
     const changed = { ...definition, trigger: { ...definition.trigger, cron: savedCron } }
     await workspace.api(path, 'PUT', { ruleId: rule.id, revision: rule.revision, definition: changed })
     await cron.fill('15 10 * * *')
+    await closeSchedule(page)
     await page.getByRole('button', { name: 'Save version' }).click()
     await page.getByRole('button', { name: 'Use the saved version' }).click()
+    const schedule = await openSchedule(page)
     await expect(cron).toHaveValue(savedCron)
 
-    await page.getByLabel('Time zone').fill('UTC')
+    await schedule.getByLabel('Time zone').fill('UTC')
+    await closeSchedule(page)
     await page.getByRole('button', { name: 'Save version' }).click()
     await expect.poll(async () => (await workspace.api(path)).definition.trigger).toEqual({
       type: 'clock',
@@ -183,8 +203,9 @@ test('accepting a completed save discards Clock changes made while it was in fli
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
   await page.goto(workspacePath(`/rules/${rule.id}/edit`))
   await signIn(page)
-  const cron = page.getByLabel('Cron (five fields)', { exact: true })
+  const cron = (await openSchedule(page)).getByLabel('Cron (five fields)', { exact: true })
   await expect(cron).toHaveValue('0 9 * * *')
+  await closeSchedule(page)
 
   let held = false
   let confirmSaved!: () => void
@@ -205,15 +226,19 @@ test('accepting a completed save discards Clock changes made while it was in fli
   try {
     await page.getByRole('button', { name: 'Save version' }).click()
     await saved
+    await openSchedule(page)
     await cron.fill('15 10 * * *')
+    await closeSchedule(page)
   }
   finally {
     releaseResponse()
   }
 
   await page.getByRole('button', { name: 'Use the saved version' }).click()
+  const schedule = await openSchedule(page)
   await expect(cron).toHaveValue('0 9 * * *')
-  await page.getByLabel('Time zone').fill('UTC')
+  await schedule.getByLabel('Time zone').fill('UTC')
+  await closeSchedule(page)
   await page.getByRole('button', { name: 'Save version' }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).definition.trigger).toEqual({
     type: 'clock',

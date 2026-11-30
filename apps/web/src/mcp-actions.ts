@@ -15,7 +15,9 @@ const OAUTH_RETURN = 'cairn.mcp.oauth-return'
 /** Where providers send people back after OAuth: one URL per installation. */
 export function mcpCallbackUrl() {
   return state.mcps.find(item => item.callbackUrl)?.callbackUrl
-    ?? `${beaconOrigin}/installations/${encodeURIComponent(state.installationId)}/mcps/callback`
+    ?? (state.installationId
+      ? `${beaconOrigin}/installations/${encodeURIComponent(state.installationId)}/mcps/callback`
+      : '')
 }
 
 /** Tests a connection, refreshes the list and says what it found. */
@@ -29,6 +31,9 @@ export async function testConnection(id: string): Promise<McpView> {
 /** Leaves for the provider's sign-in page; the callback returns to this connection. */
 export async function signIn(id: string) {
   const result = await beginMcpConnection(api, { id, native: false })
+  const item = state.mcps.find(entry => entry.id === id)
+  if (item)
+    item.state = 'needs-auth'
   try {
     sessionStorage.setItem(OAUTH_RETURN, id)
   }

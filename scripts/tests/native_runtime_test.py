@@ -114,6 +114,33 @@ def completed_local_disk(api, manager, run):
 
 
 @contextmanager
+def fixture_pool_pressure(state, api):
+    pool = state / 'native-data'
+    assert pool.is_mount(), 'Physical pressure requires the disposable loop-mounted fixture.'
+    space = os.statvfs(pool)
+    assert 0 < space.f_blocks * space.f_frsize <= 12 * 1024**3
+    budget = api('/health', method='GET')['budget']
+    # Exercise the physical pause independently of the configured-budget stop.
+    limits = dict(budget['limits'], diskMiB=max(budget['limits']['diskMiB'], 16 * 1024))
+    api('/node-budget', dict(budget, limits=limits))
+    pressure = pool / '.fixture-pool-pressure'
+    created = False
+    try:
+        with pressure.open('xb') as stream:
+            created = True
+            available = os.statvfs(pool).f_bavail * space.f_frsize
+            assert available > 1024**2
+            os.posix_fallocate(stream.fileno(), 0, available - 512 * 1024)
+        observed = os.statvfs(pool)
+        assert observed.f_bavail * observed.f_frsize <= 1024**2
+        yield
+    finally:
+        if created:
+            pressure.unlink()
+        api('/node-budget', budget)
+
+
+@contextmanager
 def native_fixture(filesystem='ext4'):
     # A single quota filesystem for ordinary environment directories. Control
     # receipts live on the host filesystem and remain writable at inode ENOSPC.
@@ -1287,7 +1314,7 @@ fi
             workload_pid = command('systemctl', 'show', unit, '--property=MainPID', '--value').stdout.strip()
             allowance = state / 'disks' / run / 'directory-limit'
             before_capacity = int(allowance.read_text())
-            api('/disk-growth', dict(protocol=1, grants=[]))
+            api('/disk-growth', dict(protocol=1, nativePoolActiveAllowancesOnly=True, grants=[]))
             used = api('/disks/' + run + '/storage-status')['localBytes']
             pressure_file = state / 'native-data' / run / 'tmp/growth-pressure'
             with pressure_file.open('wb') as stream:
@@ -1361,25 +1388,17 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             descendant = managed(run) / 'descendant'
             size = descendant.stat().st_size
             eventually(lambda: descendant.stat().st_size > size)
-            # Real disk-reserve pressure must still stop every descendant CPU.
-            # The maximum supported reserve exceeds this disposable host's free
-            # space without allocating a pressure file or exhausting its disk.
-            pressure_policy = dict(contexts[run]['policy'], reserveMiB=16 * 1024 * 1024)
-            storage_policy(pressure_policy)
-            eventually(lambda: api('/disks/' + run + '/storage-status')['waitingFor'] == 'disk-space', timeout=25)
-            eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is True)
-            size = descendant.stat().st_size
-            time.sleep(0.5)
-            assert descendant.stat().st_size == size, 'Storage pause left a descendant running.'
-            storage_policy(contexts[run]['policy'])
+            with fixture_pool_pressure(state, api):
+                eventually(lambda: api('/disks/' + run + '/storage-status')['waitingFor'] == 'disk-space', timeout=25)
+                eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is True)
+                size = descendant.stat().st_size
+                time.sleep(0.5)
+                assert descendant.stat().st_size == size, 'Storage pause left a descendant running.'
             eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is False)
             eventually(lambda: descendant.stat().st_size > size)
             (managed(run) / 'persisted').write_text('local mutation')
             # Stopping a protected workload must thaw its owned unit before
             # systemd can deliver termination signals. No manual thaw in this test.
-            storage_policy(pressure_policy)
-            eventually(lambda: api('/disks/' + run + '/storage-status')['waitingFor'] == 'disk-space', timeout=25)
-            eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is True, timeout=25)
             stop_finished = threading.Event()
             stop_errors = []
             def stop_protected_workload():
@@ -1389,13 +1408,12 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                     stop_errors.append(error)
                 finally:
                     stop_finished.set()
-            threading.Thread(target=stop_protected_workload, daemon=True).start()
-            # DELETE must thaw and fence every workload process while reserve
-            # pressure remains active. Its durable checkpoint may still need I/O.
-            eventually(lambda: workload_stopped(resumed), timeout=25)
-            # Release only this fixture's artificial reserve after CPU fencing,
-            # so pending ext4 writes can flush before ownership is released.
-            storage_policy(contexts[run]['policy'])
+            with fixture_pool_pressure(state, api):
+                eventually(lambda: api('/disks/' + run + '/storage-status')['waitingFor'] == 'disk-space', timeout=25)
+                eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is True, timeout=25)
+                threading.Thread(target=stop_protected_workload, daemon=True).start()
+                # Fence before the fixture releases blocks for the durable checkpoint.
+                eventually(lambda: workload_stopped(resumed), timeout=25)
             assert stop_finished.wait(120), 'Protected stop did not finish after reserve pressure was released.'
             if stop_errors:
                 raise stop_errors[0]
@@ -1505,6 +1523,9 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 pendingCrashFailsClosed=True, generationRetry=True)
             progress('native-mode-transition-complete')
             if os.environ.get('CAIRN_NATIVE_DOCKER_QUALIFY') == '1':
+                # Both rootful consumers have 2 GiB allowances. Leave room in
+                # the fixture pool for retained files and their artifact exports.
+                api('/node-budget', dict(limits=dict(diskMiB=8192, cpu=2, memoryMiB=2048), slots=2))
                 target = dict(mode='administrator', generation=str(uuid.uuid4()))
                 assert api('/native-mode', target)['status'] == 'applied'
                 current_mode.update(target)
@@ -1680,13 +1701,11 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 parallel_container = json.loads((managed(docker_other) / 'administrator-docker.json').read_text())
                 writes = managed(docker_run) / 'docker-writes'
                 eventually(lambda: writes.exists() and writes.stat().st_size > 0)
-                pressure_policy = dict(contexts[docker_run]['policy'], reserveMiB=16 * 1024 * 1024)
-                storage_policy(pressure_policy)
-                eventually(lambda: api('/disks/' + docker_run + '/storage-status')['paused'] is True)
-                size = writes.stat().st_size
-                time.sleep(0.3)
-                assert writes.stat().st_size == size, 'Administrator Docker escaped the run freeze.'
-                storage_policy(contexts[docker_run]['policy'])
+                with fixture_pool_pressure(state, api):
+                    eventually(lambda: api('/disks/' + docker_run + '/storage-status')['paused'] is True)
+                    size = writes.stat().st_size
+                    time.sleep(0.3)
+                    assert writes.stat().st_size == size, 'Administrator Docker escaped the run freeze.'
                 eventually(lambda: writes.stat().st_size > size)
                 administrator_store = state / 'native-data' / docker_run / 'data/docker-administrator'
                 for digit in ['d', 'e']:

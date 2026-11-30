@@ -1,19 +1,25 @@
 //! Native observations and manager-issued allowances; workloads cannot grant space.
 use crate::{
-    error::Result,
-    nodes::disk_capacity::{GrowthRequest, MIB, Observation},
+    error::{Error, Result},
+    nodes::disk_capacity::{
+        GrowthRequest, MIB, Observation, RECLAIMABLE_FRESH_MS, ReclaimableFootprint, RetainedQuota,
+    },
 };
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(super) struct Allowance {
     pub run: String,
     pub bytes: u64,
     pub requested: bool,
+    deferred_grant: bool,
     pub reason: String,
     notice: Option<(u64, u8, String)>,
     last_notice_at: i64,
@@ -25,6 +31,9 @@ pub(super) struct Capacity {
     pub negotiated: bool,
     pub attempts: HashMap<String, Allowance>,
     max_task_bytes: u64,
+    measure_reclaimable: bool,
+    reclamation: Arc<Mutex<ReclamationScan>>,
+    reclamation_stop: CancellationToken,
 }
 
 impl Default for Capacity {
@@ -32,12 +41,122 @@ impl Default for Capacity {
         Self {
             negotiated: false,
             attempts: HashMap::new(),
+            reclamation: Arc::default(),
+            reclamation_stop: CancellationToken::new(),
             max_task_bytes: u64::from(cairn_contracts::DEFAULT_TASK_DISK_GIB) * 1024 * MIB,
+            measure_reclaimable: false,
         }
     }
 }
 
+#[derive(Default)]
+struct ReclamationScan {
+    measuring: bool,
+    footprints: HashMap<String, MeasuredFootprint>,
+}
+
+struct MeasuredFootprint {
+    started: Instant,
+    proof: ReclaimableFootprint,
+}
+
+const FOOTPRINT_AGE: Duration = Duration::from_millis(RECLAIMABLE_FRESH_MS as u64);
+
+type Targets = HashMap<String, (String, PathBuf, u64)>;
+
+impl ReclamationScan {
+    fn sample(
+        state: &Arc<Mutex<Self>>,
+        targets: Targets,
+        stop: &CancellationToken,
+    ) -> (HashMap<String, ReclaimableFootprint>, bool) {
+        if stop.is_cancelled() {
+            return (HashMap::new(), false);
+        }
+        let Ok(mut scan) = state.lock() else {
+            return (HashMap::new(), false);
+        };
+        scan.footprints.retain(|run, measured| {
+            measured.started.elapsed() < FOOTPRINT_AGE
+                && targets
+                    .get(run)
+                    .is_some_and(|(attempt, _, _)| measured.proof.attempt_id == *attempt)
+        });
+        let current: HashMap<_, _> = scan
+            .footprints
+            .iter()
+            .map(|(run, measured)| (run.clone(), measured.proof.clone()))
+            .collect();
+        if !scan.measuring && current.len() < targets.len() {
+            let pending: Vec<_> = targets
+                .into_iter()
+                .filter(|(run, _)| !current.contains_key(run))
+                .collect();
+            scan.measuring = true;
+            let state = state.clone();
+            let stop = stop.clone();
+            // A stalled filesystem read must not keep the daemon's Tokio runtime
+            // alive after shutdown. This worker owns no write or cleanup handles.
+            let worker = std::thread::Builder::new()
+                .name("native-reclamation".into())
+                .spawn(move || {
+                    for (run, (attempt_id, path, _)) in pending {
+                        if stop.is_cancelled() {
+                            break;
+                        }
+                        let started = Instant::now();
+                        let check = || {
+                            if stop.is_cancelled() || started.elapsed() >= FOOTPRINT_AGE {
+                                return Err(Error::timeout(
+                                    "Native reclamation measurement stopped.",
+                                ));
+                            }
+                            Ok(())
+                        };
+                        // Publish independently, then let the next health report
+                        // attest that the measured generation is still retained.
+                        if let Ok(bytes) =
+                            super::workspace::reclaimable_workload_bytes(&path, check)
+                            && let Ok(mut scan) = state.lock()
+                            && check().is_ok()
+                        {
+                            scan.footprints.insert(
+                                run,
+                                MeasuredFootprint {
+                                    started,
+                                    proof: ReclaimableFootprint { bytes, attempt_id },
+                                },
+                            );
+                        }
+                    }
+                    if let Ok(mut scan) = state.lock() {
+                        scan.measuring = false;
+                    }
+                });
+            if let Err(error) = worker {
+                scan.measuring = false;
+                tracing::warn!(%error, "Could not start native reclamation measurement");
+            }
+        }
+        (current, scan.measuring)
+    }
+}
+
 impl Capacity {
+    pub(super) fn with_reclamation_stop(stop: CancellationToken) -> Self {
+        Self {
+            reclamation_stop: stop,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn promised_bytes(&self) -> u64 {
+        self.attempts
+            .values()
+            .map(|attempt| attempt.bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
     pub fn register(&mut self, attempt: &str, run: &str, bytes: u64) {
         self.attempts.insert(
             attempt.into(),
@@ -45,6 +164,7 @@ impl Capacity {
                 run: run.into(),
                 bytes,
                 requested: false,
+                deferred_grant: false,
                 reason: String::new(),
                 notice: None,
                 last_notice_at: 0,
@@ -54,10 +174,15 @@ impl Capacity {
     }
 
     pub fn apply(&mut self, reply: &Value, limit: u64) {
+        self.apply_checked(reply, limit, true);
+    }
+
+    pub fn apply_checked(&mut self, reply: &Value, limit: u64, allow_increases: bool) {
         if reply["protocol"] != 1 {
             return;
         }
         self.negotiated = true;
+        self.measure_reclaimable = reply["measureReclaimable"] == true;
         if let Some(mib) = reply["maxTaskDiskMiB"].as_u64()
             && (u64::from(cairn_contracts::MIN_TASK_DISK_GIB) * 1024
                 ..=u64::from(cairn_contracts::MAX_TASK_DISK_GIB) * 1024)
@@ -88,6 +213,11 @@ impl Capacity {
             {
                 continue;
             }
+            if bytes > attempt.bytes && !allow_increases {
+                attempt.deferred_grant = true;
+                continue;
+            }
+            attempt.deferred_grant = false;
             attempt.requested = false;
             attempt.bytes = bytes;
             attempt.reason = grant["reason"].as_str().unwrap_or("shared-capacity").into();
@@ -160,7 +290,7 @@ impl Capacity {
                         "Cairn granted additional shared capacity and is expanding the filesystem.".into()
                     }
                     "shared-capacity" => {
-                        "Additional capacity is unavailable while the node protects other conversations and its free-space reserve.".into()
+                        "Additional capacity is unavailable while the node protects currently granted disk allowances.".into()
                     }
                     _ => "Cairn is checking shared capacity for automatic growth.".into(),
                 }
@@ -180,58 +310,180 @@ impl Capacity {
         Some((attempt.bytes, notice))
     }
 
-    pub async fn report(&self, state: &Path, used_bytes: u64) -> Result<Observation> {
+    pub async fn report(
+        &self,
+        state: &Path,
+        budget_bytes: u64,
+        measure_usage: impl FnOnce() -> Result<super::disk::Usage> + Send + 'static,
+    ) -> Result<Observation> {
         let (state, attempts) = (state.to_owned(), self.attempts.clone());
+        let reclamation = self.reclamation.clone();
+        let reclamation_stop = self.reclamation_stop.clone();
+        let max_task_bytes = self.max_task_bytes;
+        let measure_reclaimable = self.measure_reclaimable;
+        let active_allowances = self.promised_bytes();
         tokio::task::spawn_blocking(move || {
+            let active_only = super::disk::active_allowances_only(&state);
             let active = attempts
                 .values()
                 .map(|attempt| attempt.run.clone())
                 .collect();
-            let retained_bytes = retained_credits(&state, &active)?;
+            let retained = retained_credits(&state, &active, active_only)?;
+            let retained_inventory_busy = retained.is_none();
+            let RetainedInventory {
+                credits: retained_bytes,
+                quotas: retained_quota,
+                mut targets,
+                unavailable,
+            } = retained.unwrap_or_default();
+            let pool = super::workspace::data_root(&state);
+            let filesystem = if pool.exists() { &pool } else { &state };
+            let reflink_pool = active_only
+                && std::fs::File::open(filesystem)
+                    .ok()
+                    .and_then(|file| super::quota::reflink(&file).ok())
+                    .unwrap_or(true);
+            let bracket_ownership = active_only && !reflink_pool && !attempts.is_empty();
+            let free_before = if bracket_ownership {
+                crate::storage::policy::physical_space(filesystem)?.1
+            } else {
+                u64::MAX
+            };
             let mut owned_bytes = HashMap::new();
             let mut requests = Vec::new();
-            for (id, attempt) in attempts {
-                let directory = crate::storage::environment::directory(&state, &attempt.run)?;
-                let root = super::workspace::directory(&state, &attempt.run)?;
-                let direct = directory.join("directory.json").exists();
-                let owned = if direct {
-                    super::quota::usage(&super::workspace::workload(&state, &attempt.run)?)
-                        .unwrap_or(0)
-                        .min(attempt.bytes)
-                } else {
-                    let local =
-                        crate::storage::LazyDisk::cached_backing_bytes(&directory.join("lazy"))
-                            .unwrap_or(0);
-                    local.min(attempt.workspace_bytes).saturating_add(
-                        super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0),
-                    )
-                };
-                owned_bytes.insert(id.clone(), owned);
-                if attempt.requested {
+            for (id, attempt) in &attempts {
+                owned_bytes.insert(id.clone(), owned_backing(&state, attempt, active_only)?);
+                if attempt.requested || attempt.deferred_grant {
                     requests.push(GrowthRequest {
-                        attempt_id: id,
+                        attempt_id: id.clone(),
                         current_mi_b: attempt.bytes / MIB,
                     });
                 }
             }
-            let data_root = super::workspace::data_root(&state);
-            let (_, free_bytes) = crate::storage::policy::space(if data_root.exists() {
-                &data_root
+            // Observe owned backing and commitments before free space. A late
+            // allocation cannot increase attribution against an earlier free sample.
+            let prepares = if active_only {
+                super::disk::preparation_claims(&state, filesystem)?
             } else {
-                &state
-            })?;
+                super::disk::PreparationClaims::default()
+            };
+            // A copy can advance its preparation receipt while usage is read.
+            // Sample its commitment first so materialized bytes are never omitted.
+            let usage = measure_usage()?;
+            let used_bytes = usage.total;
+            let exclusive_pool_usage = if active_only && !reflink_pool && !attempts.is_empty() {
+                usage.dedicated_pool.and_then(|pool_used| {
+                    let owners = attempts
+                        .iter()
+                        .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
+                    super::quota::exclusive_usage(&state, owners, pool_used)
+                        .ok()
+                        .flatten()
+                        .map(|mut basis| {
+                            basis.outside_pool_bytes = used_bytes.saturating_sub(pool_used);
+                            basis
+                        })
+                })
+            } else {
+                None
+            };
+            let observed_free_bytes = if active_only {
+                Some(crate::storage::policy::physical_space(filesystem)?.1)
+            } else {
+                None
+            };
+            let free_bytes = if let Some(free) = observed_free_bytes {
+                let pending = crate::storage::cache::pending_write_bytes();
+                free.min(free_before)
+                    .saturating_sub(pending)
+                    .saturating_sub(super::disk::METADATA_RESERVE)
+            } else {
+                crate::storage::policy::space(filesystem)?.1
+            };
+            if bracket_ownership {
+                // A workload can free its allocation while the pool is sampled.
+                // Retain only the lower quota attribution around that reading.
+                bound_owned_bytes(&mut owned_bytes, |id| {
+                    owned_backing(&state, &attempts[id], true).unwrap_or(0)
+                });
+            }
+            let max_retained = targets
+                .values()
+                .map(|(_, _, allowance)| *allowance)
+                .max()
+                .unwrap_or(0);
+            let scan_now = active_only
+                && (measure_reclaimable
+                    || free_bytes.min(budget_bytes.saturating_sub(used_bytes))
+                        < max_task_bytes
+                            .max(max_retained)
+                            .saturating_add(active_allowances));
+            let can_measure_reclaimable = active_only && !scan_now && !targets.is_empty();
+            if !scan_now {
+                targets.clear();
+            }
+            let (mut reclaimable, measuring_reclaimable) =
+                ReclamationScan::sample(&reclamation, targets, &reclamation_stop);
+            reclaimable.extend(unavailable);
             Ok(Observation {
                 protocol: 1,
                 captured_at: crate::config::now(),
                 used_bytes,
                 free_bytes,
+                observed_free_bytes,
                 owned_bytes,
                 retained_bytes,
+                retained_quota,
+                reclaimable,
+                measuring_reclaimable,
+                can_measure_reclaimable,
+                reflink_pool,
+                exclusive_pool_usage,
+                retained_inventory_busy,
+                preparation_bytes: prepares.workloads,
+                staging_attempts: prepares.staging_attempts,
+                control_staging_attempts: HashMap::new(),
+                pool_staging_bytes: prepares.pool_staging_bytes,
+                other_preparation_bytes: prepares.other_preparation_bytes,
+                prepared_work_attempts: HashSet::new(),
+                staging: None,
+                stamp: None,
+                independent_storage_generation: None,
+                allowance_release_ack: None,
                 requests,
             })
         })
         .await
         .map_err(crate::error::Error::internal)?
+    }
+}
+
+fn owned_backing(state: &Path, attempt: &Allowance, active_only: bool) -> Result<u64> {
+    let directory = crate::storage::environment::directory(state, &attempt.run)?;
+    if directory.join("directory.json").exists() {
+        let workload = super::workspace::workload(state, &attempt.run)?;
+        return Ok(super::quota::usage(&workload)
+            .unwrap_or(0)
+            .min(attempt.bytes));
+    }
+    // Legacy journals live on the controller filesystem. Their backing does
+    // not reduce the room required for a fresh copy in the work pool.
+    if active_only {
+        return Ok(0);
+    }
+    let root = super::workspace::directory(state, &attempt.run)?;
+    let local =
+        crate::storage::LazyDisk::cached_backing_bytes(&directory.join("lazy")).unwrap_or(0);
+    Ok(local
+        .min(attempt.workspace_bytes)
+        .saturating_add(super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0)))
+}
+
+fn bound_owned_bytes(owned: &mut HashMap<String, u64>, read: impl Fn(&str) -> u64) {
+    for (attempt, bytes) in owned {
+        if *bytes != 0 {
+            *bytes = (*bytes).min(read(attempt));
+        }
     }
 }
 
@@ -251,9 +503,21 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
     .await
 }
 
-fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<HashMap<String, u64>> {
+#[derive(Default)]
+struct RetainedInventory {
+    credits: HashMap<String, u64>,
+    quotas: HashMap<String, RetainedQuota>,
+    targets: Targets,
+    unavailable: HashMap<String, ReclaimableFootprint>,
+}
+
+fn retained_credits(
+    state: &Path,
+    active: &HashSet<String>,
+    active_only: bool,
+) -> Result<Option<RetainedInventory>> {
     use std::{io::Read, os::unix::fs::MetadataExt};
-    let mut credits = HashMap::new();
+    let mut inventory = RetainedInventory::default();
     // Diagnostic ownership follows storage -> workspace ordering without
     // advertising foreground intent or waiting behind real storage work.
     // A busy sample grants no retained credit and still refreshes health.
@@ -264,18 +528,27 @@ fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<HashMap<St
         "Native retained capacity observation is busy.",
     ) {
         Ok(storage) => storage,
-        Err(error) if error.status == 409 => return Ok(credits),
+        Err(error) if error.status == 409 => return Ok(None),
         Err(error) => return Err(error),
     };
+    let mounts = active_only
+        .then(|| super::workspace::mount_points().ok())
+        .flatten();
     let entries = match std::fs::read_dir(state.join("native")) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(credits),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Some(inventory));
+        }
         Err(error) => return Err(error.into()),
     };
     for entry in entries {
         let entry = entry?;
         let run = entry.file_name().to_string_lossy().into_owned();
-        if credits.len() >= 4096 {
+        if inventory.credits.len() >= 4096 {
+            // Directory order is arbitrary. A partial inventory can provide
+            // ordinary reuse credits but must not justify a retirement.
+            inventory.targets.clear();
+            inventory.unavailable.clear();
             break;
         }
         if !entry.file_type()?.is_dir()
@@ -292,6 +565,9 @@ fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<HashMap<St
         };
         let environment = crate::storage::environment::directory(state, &run)?;
         let direct = environment.join("directory.json").exists();
+        if active_only && !direct {
+            continue;
+        }
         let directory = if direct {
             environment
         } else {
@@ -334,23 +610,172 @@ fn retained_credits(state: &Path, active: &HashSet<String>) -> Result<HashMap<St
             continue;
         }
         let owned = if direct {
-            super::quota::usage(&super::workspace::workload(state, &run)?)
-                .unwrap_or(0)
-                .min(workspace)
+            let workload = super::workspace::workload(state, &run)?;
+            let usage = super::quota::retained_usage(&workload).ok();
+            if active_only && let Some((bytes, inodes, migrated_inode_limit)) = usage {
+                inventory.quotas.insert(
+                    run.clone(),
+                    RetainedQuota {
+                        attempt_id: attempt.clone(),
+                        bytes,
+                        inodes,
+                        initialized: root.join("initialized").is_file(),
+                        migrated_inode_limit,
+                    },
+                );
+            }
+            let owned = usage.map_or(0, |(bytes, _, _)| bytes.min(workspace));
+            if owned > 0
+                && let Some(mounts) = &mounts
+            {
+                if super::workspace::contains_mount(&workload, mounts) {
+                    // A mounted generation cannot be retired while the mount is
+                    // present. Distinguish its zero reclaim credit from a scan
+                    // still in flight, while preserving ordinary quota credit.
+                    inventory.unavailable.insert(
+                        run.clone(),
+                        ReclaimableFootprint {
+                            bytes: 0,
+                            attempt_id: attempt,
+                        },
+                    );
+                } else {
+                    let allowance = std::fs::read_to_string(directory.join("directory-limit"))
+                        .ok()
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                        .unwrap_or(u64::MAX);
+                    inventory
+                        .targets
+                        .insert(run.clone(), (attempt, workload, allowance));
+                }
+            }
+            owned
         } else {
             crate::storage::LazyDisk::cached_backing_bytes(&directory)
                 .unwrap_or(0)
                 .min(workspace)
                 .saturating_add(super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0))
         };
-        credits.insert(run, owned);
+        inventory.credits.insert(run, owned);
     }
-    Ok(credits)
+    Ok(Some(inventory))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reclamation_measurements_expire_individually_during_a_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let targets = HashMap::from([
+            ("older".into(), ("first".into(), temp.path().into(), 1024)),
+            ("newer".into(), ("last".into(), temp.path().into(), 1024)),
+        ]);
+        let stamp = Instant::now();
+        let scan = Arc::new(Mutex::new(ReclamationScan {
+            measuring: true,
+            footprints: HashMap::from([
+                (
+                    "older".into(),
+                    MeasuredFootprint {
+                        started: stamp - FOOTPRINT_AGE,
+                        proof: ReclaimableFootprint {
+                            bytes: 32,
+                            attempt_id: "first".into(),
+                        },
+                    },
+                ),
+                (
+                    "newer".into(),
+                    MeasuredFootprint {
+                        started: stamp,
+                        proof: ReclaimableFootprint {
+                            bytes: 64,
+                            attempt_id: "last".into(),
+                        },
+                    },
+                ),
+            ]),
+        }));
+        let (proofs, measuring) =
+            ReclamationScan::sample(&scan, targets, &CancellationToken::new());
+        assert!(measuring);
+        assert!(!proofs.contains_key("older"));
+        assert_eq!(proofs["newer"].bytes, 64);
+    }
+
+    #[test]
+    fn failed_reclamation_scan_is_retried_without_zero_byte_proof() {
+        let root = tempfile::tempdir().unwrap();
+        let unreadable = root.path().join("not-a-directory");
+        let empty = root.path().join("empty");
+        std::fs::write(&unreadable, b"changed workload root").unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        let targets = HashMap::from([
+            ("oldest".into(), ("previous".into(), unreadable, 1024)),
+            ("newest".into(), ("other".into(), empty, 1024)),
+        ]);
+        let scan = Arc::new(Mutex::new(ReclamationScan::default()));
+        assert!(ReclamationScan::sample(&scan, targets.clone(), &CancellationToken::new()).1);
+        // Pressure scanning must work independently of the daemon's Tokio runtime.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while scan.lock().unwrap().measuring {
+            assert!(
+                Instant::now() < deadline,
+                "Reclamation worker did not finish."
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (proofs, measuring) =
+            ReclamationScan::sample(&scan, targets, &CancellationToken::new());
+        assert!(measuring);
+        assert!(!proofs.contains_key("oldest"));
+        assert_eq!(proofs["newest"].bytes, 0);
+    }
+
+    #[test]
+    fn stopped_reclamation_does_not_start_a_worker_or_publish_cached_space() {
+        let root = tempfile::tempdir().unwrap();
+        let targets = HashMap::from([
+            ("run".into(), ("attempt".into(), root.path().into(), 64)),
+            (
+                "unmeasured".into(),
+                ("other".into(), root.path().into(), 64),
+            ),
+        ]);
+        let state = Arc::new(Mutex::new(ReclamationScan {
+            measuring: false,
+            footprints: HashMap::from([(
+                "run".into(),
+                MeasuredFootprint {
+                    started: Instant::now(),
+                    proof: ReclaimableFootprint {
+                        bytes: 64,
+                        attempt_id: "attempt".into(),
+                    },
+                },
+            )]),
+        }));
+        let stop = CancellationToken::new();
+        stop.cancel();
+
+        let (proofs, measuring) = ReclamationScan::sample(&state, targets, &stop);
+        assert!(proofs.is_empty());
+        assert!(!measuring);
+        assert!(!state.lock().unwrap().measuring);
+    }
+
+    #[test]
+    fn an_active_deallocation_is_not_credited_as_new_growth_space() {
+        let mut owned = HashMap::from([("shrinking".into(), 40 * MIB), ("stable".into(), 5 * MIB)]);
+        bound_owned_bytes(
+            &mut owned,
+            |attempt| if attempt == "stable" { 5 * MIB } else { 0 },
+        );
+        assert_eq!(owned["shrinking"], 0);
+        assert_eq!(owned["stable"], 5 * MIB);
+    }
 
     fn local_manifest(hash: &str) -> Value {
         let block = 4 * MIB;
@@ -378,7 +803,7 @@ mod tests {
             .await
             .unwrap();
         let sample = Capacity::default()
-            .report(state.path(), 4 * MIB)
+            .report(state.path(), u64::MAX, || Ok((4 * MIB).into()))
             .await
             .unwrap();
         assert!(sample.retained_bytes[&run] > 0);
@@ -389,14 +814,23 @@ mod tests {
         .unwrap();
         let busy_sample = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            Capacity::default().report(state.path(), 4 * MIB),
+            Capacity::default().report(state.path(), u64::MAX, || Ok((4 * MIB).into())),
         )
         .await
         .expect("busy storage must not delay fresh telemetry")
         .unwrap();
         assert!(busy_sample.retained_bytes.is_empty());
+        assert!(busy_sample.retained_inventory_busy);
         assert_eq!(busy_sample.protocol, 1);
         drop(storage);
+        super::super::disk::use_active_allowances(state.path())
+            .await
+            .unwrap();
+        let negotiated = Capacity::default()
+            .report(state.path(), u64::MAX, || Ok((4 * MIB).into()))
+            .await
+            .unwrap();
+        assert!(!negotiated.retained_bytes.contains_key(&run));
         drop(disk);
         let original = directory.with_file_name("previous");
         std::fs::rename(&directory, &original).unwrap();
@@ -406,8 +840,54 @@ mod tests {
             directory.join("capacity.json"),
         )
         .unwrap();
-        let sample = Capacity::default().report(state.path(), MIB).await.unwrap();
-        assert!(!sample.retained_bytes.contains_key(&run));
+        let legacy = retained_credits(state.path(), &HashSet::new(), false)
+            .unwrap()
+            .unwrap();
+        assert!(!legacy.credits.contains_key(&run));
+    }
+
+    #[tokio::test]
+    async fn negotiated_observation_reports_preparation_commitments_by_attempt() {
+        let state = tempfile::tempdir().unwrap();
+        let capacity = Capacity::default();
+        let attempt = crate::config::id();
+        let reservation = super::super::disk::Preparation::reserve_on(
+            state.path(),
+            &attempt,
+            1024 * MIB,
+            state.path(),
+        )
+        .await
+        .unwrap();
+        let legacy = capacity
+            .report(state.path(), u64::MAX, || Ok((0).into()))
+            .await
+            .unwrap();
+        let legacy_wire = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_wire.get("stamp").is_none());
+        assert!(legacy_wire.get("reclaimable").is_none());
+        assert!(legacy_wire.get("measuringReclaimable").is_none());
+        assert!(legacy_wire.get("preparationBytes").is_none());
+
+        super::super::disk::use_active_allowances(state.path())
+            .await
+            .unwrap();
+        let progress = reservation.progress().unwrap();
+        let negotiated = capacity
+            .report(state.path(), u64::MAX, move || {
+                progress.credit(512 * MIB)?;
+                Ok((512 * MIB).into())
+            })
+            .await
+            .unwrap();
+        drop(reservation);
+        let released = capacity
+            .report(state.path(), u64::MAX, || Ok((0).into()))
+            .await
+            .unwrap();
+        assert_eq!(negotiated.preparation_bytes[&attempt], 1024 * MIB);
+        assert_eq!(negotiated.used_bytes, 512 * MIB);
+        assert!(released.preparation_bytes.is_empty());
     }
 
     #[tokio::test]
@@ -442,11 +922,17 @@ mod tests {
         capacity
             .observe(&attempt, 20 * MIB, 16 * MIB, 64 * MIB)
             .unwrap();
-        let sample = capacity.report(state.path(), 40 * MIB).await.unwrap();
+        let sample = capacity
+            .report(state.path(), u64::MAX, || Ok((40 * MIB).into()))
+            .await
+            .unwrap();
         assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
         std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
         std::fs::write(directory.join("cache").join("obsolete-hash"), &payload).unwrap();
-        let sample = capacity.report(state.path(), 48 * MIB).await.unwrap();
+        let sample = capacity
+            .report(state.path(), u64::MAX, || Ok((48 * MIB).into()))
+            .await
+            .unwrap();
         assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
         std::fs::hard_link(
             directory.join("cache").join(&hash),
@@ -455,7 +941,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             capacity
-                .report(state.path(), 48 * MIB)
+                .report(state.path(), u64::MAX, || Ok((48 * MIB).into()))
                 .await
                 .unwrap()
                 .owned_bytes[&attempt],

@@ -1,5 +1,24 @@
 use super::*;
 
+async fn native_ingress_refused(mut response: reqwest::Response) -> bool {
+    if response.status() != reqwest::StatusCode::INSUFFICIENT_STORAGE {
+        return false;
+    }
+    let mut remaining = crate::native::ingress::CAPACITY_REFUSAL.as_bytes();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let Some(next) = remaining.strip_prefix(chunk.as_ref()) else {
+                    return false;
+                };
+                remaining = next;
+            }
+            Ok(None) => return remaining.is_empty(),
+            Err(_) => return false,
+        }
+    }
+}
+
 impl Execution<'_> {
     pub(super) async fn resume_environment(
         &mut self,
@@ -147,14 +166,8 @@ impl Execution<'_> {
     }
 
     /// Every execution uses the coding agent’s chat protocol.
-    pub(super) async fn chat_plan(
-        &self,
-        workspace: &Workspace,
-        resume: Option<&str>,
-        launch: &mut Launch,
-    ) -> Result<Value> {
+    pub(super) async fn prepare_chat_inputs(&self) -> Result<()> {
         let s = self.s;
-        let adapter = self.provider.adapter();
         if !self.run["chatExecution"].is_object() {
             return Err(Error::conflict(
                 "This conversation has no saved input to run.",
@@ -179,6 +192,18 @@ impl Execution<'_> {
         }
         s.prepare_chat_files(&self.id, &self.run["chatExecution"]["attachments"])
             .await?;
+        Ok(())
+    }
+
+    pub(super) async fn chat_plan(
+        &self,
+        workspace: &Workspace,
+        resume: Option<&str>,
+        launch: &mut Launch,
+    ) -> Result<Value> {
+        let s = self.s;
+        let adapter = self.provider.adapter();
+        self.prepare_chat_inputs().await?;
         let run = crate::plugins::agents::with_instructions(s, self.run).await;
         let mut chat = run_output::chat_plan(
             &run,
@@ -228,7 +253,19 @@ impl Execution<'_> {
                 let runner = crate::config::id();
                 let mut admission = s.store.run(&self.id).await?;
                 admission["environmentAdmissionRevision"] = self.admission_revision.clone();
-                let placement = placement::reserve(s, &admission, &runner).await?;
+                let placement = if workspace.prepared["backend"] == "native" {
+                    placement::reserve_prepared(
+                        s,
+                        &admission,
+                        &runner,
+                        &self.directory,
+                        &workspace.prepared,
+                        &workspace.authorization,
+                    )
+                    .await?
+                } else {
+                    placement::reserve(s, &admission, &runner).await?
+                };
                 (runner, placement)
             }
         };
@@ -245,7 +282,6 @@ impl Execution<'_> {
             })?;
         }
         workspace.authorization.recheck().await?;
-        placement::materialize(s, &runner).await?;
         let node_id = placement["nodeId"].as_str().map(str::to_owned);
         let runtime_id = placement["runtimeId"].clone();
         let state = s.store.run_state(&self.id).await?;
@@ -259,10 +295,15 @@ impl Execution<'_> {
                     c.bind_paid_admission(&runner, &state);
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
+                    c.codex_close_lease_until = None;
                     c.terminal_code = None;
                     c.provider_failed = None;
                     c.node_id = Some(node_id);
                     c.runtime_id = Some(Some(runtime_id));
+                    c.fixed_destination_admission =
+                        (placement["fixedDestination"] == true).then_some(true);
+                    c.automatic_backend_admission =
+                        (placement["automaticBackend"] == true).then_some(true);
                 },
                 move |db| {
                     publication.authorize_in(db)?;
@@ -432,6 +473,11 @@ impl Execution<'_> {
                 policy: storage_policy,
             },
             chat,
+            requires_project_archives: (prepared["backend"] == "native"
+                && placement["requiresProjectArchives"] == true)
+                .then_some(true),
+            full_native_seed: (placement["fullNativeSeed"] == true).then_some(true),
+            archive_only: (placement["archiveOnly"] == true).then_some(true),
             environment_protocol: supports_environment.then_some(1),
             turn_id: supports_environment.then_some(self.turn.as_str()),
         };
@@ -464,6 +510,33 @@ impl Execution<'_> {
         authorization.recheck().await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
+            if crate::native::policy::native(&self.run["snapshot"]["agent"])
+                && native_ingress_refused(response).await
+            {
+                let runner = runner.to_owned();
+                let node_id = node_id.to_owned();
+                let authorization = authorization.clone();
+                self.checkpoint
+                    .decide(move |c, db| {
+                        authorization.authorize_in(db)?;
+                        if c.runner_id() != Some(runner.as_str())
+                            || c.node_id.as_ref().and_then(Option::as_deref)
+                                != Some(node_id.as_str())
+                        {
+                            return Err(Error::conflict("Preparation attempt changed."));
+                        }
+                        if !c.launched() && c.process().is_none() {
+                            c.start_rejected = Some(true);
+                            c.native_preparation_refused_at = Some(now());
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                return Err(Error::unavailable(format!(
+                    "{} has capacity to stage this native workspace. Source files are preserved.",
+                    placement::NO_CAPACITY,
+                )));
+            }
             if status == 504 {
                 return Err(Error::unavailable(
                     "Remote workspace preparation timed out after 280 seconds; source files are preserved.",
@@ -476,9 +549,20 @@ impl Execution<'_> {
                 ),
             ));
         }
+        let stamp = response
+            .json::<nodes::disk_capacity::PoolStamp>()
+            .await
+            .ok();
         let message = format!("Executing on node {node_id}");
+        let run = self.id.clone();
+        let runner = runner.to_owned();
         s.store
-            .event(&self.id, &EventKind::Status, &message, None)
+            .transaction(move |db| {
+                if let Some(stamp) = stamp {
+                    nodes::disk_capacity::confirm_stage(db, &runner, &stamp)?;
+                }
+                db.event(&run, &EventKind::Status, &message, None)
+            })
             .await
     }
 
@@ -496,18 +580,27 @@ impl Execution<'_> {
             // adapter's normalized events for Antigravity executions.
             antigravity_adapter: self.provider == Provider::Antigravity,
         };
-        let antigravity_controller_turn = attempt
-            .antigravity_adapter
-            .then(|| workspace.env.get("CAIRN_PROVIDER_TURN").cloned())
-            .flatten();
+        let controller_turn = workspace.env.get("CAIRN_PROVIDER_TURN");
+        let (codex_turn, antigravity_turn) = match self.provider {
+            Provider::Codex if workspace.prepared["backend"] == "firecracker" => {
+                (controller_turn.cloned(), None)
+            }
+            Provider::Antigravity => (None, controller_turn.cloned()),
+            _ => (None, None),
+        };
         workspace.authorization.recheck().await?;
-        let mut child = Supervised::spawn(
-            &launch.binary,
-            &launch.args,
-            &workspace.env,
-            workspace.cwd(),
-        )
-        .await?;
+        let mut relay_env = workspace.env.clone();
+        relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
+        relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
+        if codex_turn.is_some() {
+            relay_env.insert(crate::runner::MANAGED_CODEX_RUN_ENV.into(), self.id.clone());
+            relay_env.insert(
+                crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV.into(),
+                self.s.config.data_dir.to_string_lossy().into_owned(),
+            );
+        }
+        let mut child =
+            Supervised::spawn(&launch.binary, &launch.args, &relay_env, workspace.cwd()).await?;
         let identity = recovery::process_identity(child.child.id().unwrap()).await?;
         let launched_turn = launched_turn(self.run);
         let observed_turn = crate::waits::execution_id(self.run)
@@ -532,13 +625,16 @@ impl Execution<'_> {
                     c.retained_completion = None;
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
+                    c.codex_close_lease_until = None;
                     c.record_launch(launched_turn.clone());
                     c.start_rejected = Some(false);
+                    c.native_preparation_refused_at = None;
                     c.output_interrupted = None;
                     c.provider_failure_attempt = None;
                     c.antigravity_retry_execution = None;
-                    c.antigravity_controller_turn = antigravity_controller_turn;
-                    c.antigravity_receipt_confirmed = None;
+                    c.controller_turn_id = codex_turn;
+                    c.antigravity_controller_turn = antigravity_turn;
+                    c.turn_failure_confirmed = None;
                     c.reset_finalization_observation();
                     c.retry_cause = Some(None);
                     c.completed = Some(false);
@@ -688,6 +784,11 @@ impl Execution<'_> {
         let mut heartbeat = crate::performance::heartbeat();
         let mut timeout = tokio::time::interval(Duration::from_millis(250));
         timeout.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let managed_codex = self
+            .checkpoint
+            .read(|saved| saved.controller_turn_id.is_some())
+            .await;
+        let mut receipt_wait_started = None;
         while exit.code.is_none() || open || reports.is_some() {
             let running = exit.code.is_none();
             tokio::select! {
@@ -700,7 +801,9 @@ impl Execution<'_> {
                     // The controller retains the exact-turn receipt until its
                     // relay stops. Give buffered provider output a bounded drain
                     // before confirming that receipt and retiring the environment.
-                    if self.checkpoint.read(|saved| saved.antigravity_controller_turn.is_some()).await {
+                    if self.checkpoint.read(|saved| {
+                        saved.controller_turn_id.is_some() || saved.antigravity_controller_turn.is_some()
+                    }).await {
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                         while open && !self.checkpoint.read(RunCheckpoint::provider_failed).await {
                             let next = tokio::select! {
@@ -727,7 +830,7 @@ impl Execution<'_> {
                                 &output, attempt, log_total, &mut activity,
                             ).await?;
                         }
-                        let _ = super::super::execution::confirm_antigravity_refusal(
+                        let _ = super::super::execution::confirm_provider_failure(
                             s, self.checkpoint, cancel,
                         ).await;
                     }
@@ -746,6 +849,17 @@ impl Execution<'_> {
                         self.revoke_output_scope();
                         child.stop().await;
                         exit.code = Some(STOPPED);
+                    } else if managed_codex
+                        && self.checkpoint.read(RunCheckpoint::needs_codex_close_recovery).await
+                        && receipt_wait_started
+                            .get_or_insert_with(tokio::time::Instant::now)
+                            .elapsed() >= super::super::execution::CODEX_RECEIPT_TIMEOUT
+                    {
+                        // Stop the relay after the bounded drain. The durable
+                        // failure leaves the guest available for reconciliation.
+                        self.revoke_output_scope();
+                        child.stop().await;
+                        exit.code = Some(crate::runner::CONTROLLER_INTERRUPTED);
                     }
                 }
                 code = child.child.wait(), if running => {

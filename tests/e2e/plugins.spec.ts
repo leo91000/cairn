@@ -107,10 +107,15 @@ test('Discord bots are set up through the package’s own form and keep the toke
   // Before the first bot, the page says what it takes and lists the steps.
   const first = page.getByRole('region', { name: 'Set up your first bot' })
   await expect(first).toContainText('Discord Developer Portal')
-  await expect(first.getByRole('list', { name: 'Setup steps' }).getByRole('listitem')).toHaveText([/Bot token/, /Where it answers/, /Who can talk to it/])
+  await expect(first.getByRole('list', { name: 'Setup steps' }).getByRole('listitem')).toHaveText([
+    /Bot token/,
+    /Where it answers/,
+    /Who can talk to it/,
+    /Agents for rules/,
+  ])
   await first.getByRole('button', { name: 'Start setup' }).click()
   const dialog = page.getByRole('dialog', { name: 'New bot' })
-  await expect(dialog.getByText('Step 1 of 3')).toBeVisible()
+  await expect(dialog.getByText('Step 1 of 4')).toBeVisible()
   await expect(dialog.getByText('Create the bot')).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Continue' })).toBeDisabled()
   await expect(dialog.getByRole('button', { name: 'Where it answers' })).toBeDisabled()
@@ -145,6 +150,12 @@ test('Discord bots are set up through the package’s own form and keep the toke
   await dialog.getByRole('radio', { name: /Release helper/ }).check()
   await expect(dialog.getByText('The people you allow can use everything Release helper can do')).toBeVisible()
   await dialog.getByRole('radio', { name: /Discord helper/ }).check()
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+
+  await expect(dialog.getByRole('heading', { name: 'Agents for rules' })).toBeVisible()
+  const ruleAgents = dialog.getByRole('group', { name: 'Agents that can use it' })
+  await expect(ruleAgents.getByRole('checkbox', { name: 'Discord helper', exact: true })).not.toBeChecked()
+  await expect(ruleAgents.getByRole('checkbox', { checked: true })).toHaveCount(0)
   await dialog.getByLabel('Name', { exact: true }).fill('#support on Acme')
   await dialog.getByRole('button', { name: 'Save bot' }).click()
 
@@ -160,6 +171,7 @@ test('Discord bots are set up through the package’s own form and keep the toke
   expect(catalog.connections[0]).toMatchObject({
     pluginId: 'discord',
     agentId: helper.id,
+    agentIds: [],
     projectId: null,
     settings: {
       guildId: '100',
@@ -189,6 +201,8 @@ test('Discord bots are set up through the package’s own form and keep the toke
   await editor.getByRole('radio', { name: /Only people I add/ }).check()
   await editor.getByLabel('Person’s ID').fill('300')
   await editor.getByRole('button', { name: 'Add', exact: true }).click()
+  await editor.getByRole('button', { name: 'Agents for rules' }).click()
+  await expect(editor.getByRole('region', { name: 'Agents', exact: true })).toContainText('No agent can use it yet.')
   await editor.getByRole('button', { name: 'Save bot' }).click()
   await expect(bot.getByText('1 person · only listed people')).toBeVisible()
   expect((await workspace.api('/api/plugins')).connections[0].settings.channelName).toBe('support')

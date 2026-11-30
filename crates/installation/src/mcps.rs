@@ -40,15 +40,19 @@ const PRIVATE_NETWORK_DISABLED: &str = "Private network access is disabled for t
 const PROBE_TIMED_OUT: &str = "The server took too long to answer.";
 
 /// Failures whose message is safe and useful to show as the connection error.
-const KNOWN_FAILURES: [&str; 3] = [
+const KNOWN_FAILURES: &[&str] = &[
     PRIVATE_NETWORK_DISABLED,
     "The endpoint redirects. Configure its final URL.",
     "Instance metadata endpoints are unavailable.",
+    crate::mcp_oauth::CIMD_REFUSED,
+    crate::mcp_oauth::ISSUER_CHANGED,
 ];
 
 #[derive(Default)]
 pub struct Mcps {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    #[cfg(test)]
+    pub(crate) cimd_fixture_documents: Mutex<HashMap<String, Value>>,
     pub(super) gateway_catalogs: crate::mcp_server::gateway_catalog::Catalogs,
 }
 
@@ -58,8 +62,9 @@ pub async fn callback_url(s: &Service) -> Result<String> {
         .ok_or_else(|| {
             Error::unavailable("Claim this installation before connecting an MCP server.")
         })?;
-    Ok(format!(
-        "{origin}/installations/{installation}/mcps/callback"
+    Ok(cairn_protocol::mcp_oauth::callback_url(
+        &origin,
+        &installation,
     ))
 }
 
@@ -502,6 +507,10 @@ impl Mcps {
             secrets.token = Some(token);
         }
         if let Some(secret) = input.client_secret {
+            if !server.client_id.is_empty() && secrets.client_secret() != secret {
+                secrets.clear_authorization(true);
+                secrets.client_issuer = None;
+            }
             secrets.client_secret = Some(secret);
         }
         if let Some(env) = input.env {

@@ -52,7 +52,8 @@
 --                            download = { url, headers? } } }, truncated? }
 -- `instances` are those the agent is granted: { id, name, enabled, settings, secrets }
 -- (secret field names only). Pass `instance = id` to capability calls when several.
--- Each handler runs to completion under a deadline and a 16 MB memory limit.
+-- Each handler runs to completion under a deadline, a 16 MB memory limit and at most 99
+-- host calls (requests, storage, timers, emits...); past one, the worker restarts.
 -- Refused host calls raise an error whose message is a short code such as
 -- "forbidden", "invalid", "rate_limited" or "unavailable"; use pcall to handle them.
 
@@ -64,7 +65,7 @@ export type HttpRequest = {
     method: ("GET" | "POST" | "PUT" | "PATCH" | "DELETE")?,
     -- HTTPS only, to a host listed in the manifest's "hosts".
     url: string,
-    -- content-type, accept, user-agent or x-* only.
+    -- content-type, accept, user-agent, if-none-match, if-modified-since or x-* only.
     headers: { [string]: string }?,
     json: Json?,
     body: string?,
@@ -139,9 +140,9 @@ export type Inbound = {
     body: { [string]: Json }?, -- what the person wrote; kept only for allowed people
 }
 
--- capability "hooks": transport/socket or timer handlers only. Queue admission
--- returns false on a duplicate or full backlog/receipt ledger. Retry full queues
--- using the same ID. No rules consume these events until the rule engine ships.
+-- capability "hooks": transport/socket or timer handlers only. Returns true when
+-- queued, false on a duplicate ID or when no enabled rule listens to the hook (nothing
+-- is recorded then). A full queue raises "rate_limited": emit the same ID again later.
 export type HookEmission = { name: string, id: string, payload: { [string]: Json } }
 export type ResourceRef = { resourceType: string, id: string }
 export type Resource = { resourceType: string, id: string, name: string, parent: ResourceRef? }
@@ -149,7 +150,7 @@ export type ResourcePage = { items: { Resource }, nextPage: number? }
 
 export type HttpResponse = {
     status: number,
-    -- content-type, retry-after, link and x-* headers.
+    -- content-type, retry-after, link, etag, last-modified and x-* headers.
     headers: { [string]: string },
     json: Json?,
     text: string?,

@@ -1121,6 +1121,7 @@ pub async fn action(state: &Path, run: &str, delete: bool) -> Result<Vec<String>
     super::cleanup::check(state, run)?;
     let lease = environment::lock(state, run, DISK_BUSY).await?;
     if delete {
+        cleanup_legacy_directories(state, run).await?;
         let root = workspace::directory(state, run)?;
         let workload = workspace::workload(state, run)?;
         if workload.exists()
@@ -1132,11 +1133,7 @@ pub async fn action(state: &Path, run: &str, delete: bool) -> Result<Vec<String>
         super::spares::settle_for_retirement(state, run).await?;
         quota::retire(&root).await?;
     }
-    let grants = block::action_locked(&lease.directory, delete).await?;
-    if delete {
-        cleanup_legacy_directories(state, run).await?;
-    }
-    Ok(grants)
+    block::action_locked(&lease.directory, delete).await
 }
 
 pub async fn usage(state: &Path, run: &str) -> Result<(u64, u64)> {
@@ -1182,7 +1179,11 @@ async fn cleanup_legacy_directories(state: &Path, run: &str) -> Result<()> {
     let directory = base.join(run);
     let metadata = match tokio::fs::symlink_metadata(&directory).await {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A retry may have found an unlink that has yet to reach disk.
+            tokio::fs::File::open(base).await?.sync_all().await?;
+            return Ok(());
+        }
         Err(error) => return Err(error.into()),
     };
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -1190,18 +1191,29 @@ async fn cleanup_legacy_directories(state: &Path, run: &str) -> Result<()> {
             "Legacy attachment directory is not an owned directory.",
         ));
     }
-    for path in [directory.join("root"), directory] {
-        match tokio::fs::symlink_metadata(&path).await {
+    workspace::require_no_mounts(&directory)?;
+    let jail = directory.join("root");
+    for path in [&jail, &directory] {
+        match tokio::fs::symlink_metadata(path).await {
             Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
                 return Err(Error::conflict(
                     "Unrecognized legacy attachment alias; cleanup retained for recovery.",
                 ));
             }
-            Ok(_) => tokio::fs::remove_dir(path).await?,
+            Ok(_) => {
+                if path == &jail {
+                    block::retire_orphaned_attachment(state, run, &jail).await?;
+                }
+                tokio::fs::remove_dir(path).await.map_err(|error| {
+                    tracing::warn!(run, path = %path.display(), %error, "Native legacy directory could not be retired");
+                    error
+                })?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
+    tokio::fs::File::open(base).await?.sync_all().await?;
     Ok(())
 }
 
@@ -1345,6 +1357,14 @@ fn observe(volume: std::sync::Weak<Volume>) {
             let stop = current.stop.clone();
             drop(current);
             let sample = tokio::task::spawn_blocking(move || -> Result<bool> {
+                // Project statfs can report a virtual quota. Observe the whole
+                // pool here; the independent capacity monitor handles task limits.
+                let pool = workspace::data_root(&state);
+                if super::disk::active_allowances_only(&state) {
+                    let (_, free) = storage::policy::physical_space(&pool)?;
+                    return Ok(free <= super::disk::METADATA_RESERVE);
+                }
+                let (total, free) = storage::policy::space(&pool)?;
                 let policy = match std::fs::read(state.join("storage-policy.json")) {
                     Ok(bytes) => storage::policy::from_persisted(&bytes)?,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1352,11 +1372,8 @@ fn observe(volume: std::sync::Weak<Volume>) {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                // A project directory's statfs is quota-limited by ext4 and XFS.
-                // Node reserve pressure must use the unrestricted data pool;
-                // the independent capacity monitor handles task pressure.
-                let (total, free) = storage::policy::space(&workspace::data_root(&state))?;
-                Ok(free <= policy.reserve(total))
+                let reserve = super::disk::physical_reserve(&state, &pool, &policy, total);
+                Ok(free <= reserve.max(super::disk::MIB))
             });
             let result = tokio::select! {
                 () = stop.cancelled() => return,
@@ -1463,13 +1480,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replacement_admission_charges_retained_work_and_refreshes_budget_and_physical_reserve()
-    {
+    async fn replacement_admission_charges_retained_work_and_uses_physical_pool_space() {
         const CHILD: &str = "CAIRN_TEST_NATIVE_COPY_HEADROOM";
         if std::env::var_os(CHILD).is_none() {
             let status = tokio::process::Command::new(std::env::current_exe().unwrap())
                 .env_clear().env(CHILD, "1").env("TMPDIR", std::env::temp_dir())
-                .args(["--exact", "native::directory::tests::replacement_admission_charges_retained_work_and_refreshes_budget_and_physical_reserve", "--nocapture"])
+                .args(["--exact", "native::directory::tests::replacement_admission_charges_retained_work_and_uses_physical_pool_space", "--nocapture"])
                 .status().await.unwrap();
             assert!(status.success());
             return;
@@ -1516,11 +1532,19 @@ mod tests {
             serde_json::to_vec(&reserve).unwrap(),
         )
         .unwrap();
-        assert!(
+        assert_eq!(
             check_copy_headroom(state.path(), 0, &policy, 0, None)
                 .await
-                .is_err()
+                .unwrap_err()
+                .status,
+            507
         );
+        super::super::disk::use_active_allowances(state.path())
+            .await
+            .unwrap();
+        check_copy_headroom(state.path(), required, &policy, 0, None)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::metadata(data.path().join("retained-source"))
                 .unwrap()

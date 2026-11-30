@@ -14,42 +14,101 @@ use std::{
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt};
 
 const CHUNK: usize = 65536;
-const MAX_ENTRIES: u64 = 1_000_000;
-pub(super) const ENTRY_ALLOCATION: u64 = 5120;
+pub(super) const MAX_ENTRIES: u64 = 1_000_000;
+pub(super) const DEFAULT_ENTRY_BLOCK: u64 = 4096;
+const ENTRY_METADATA_BYTES: u64 = 1024;
+pub(super) const ENTRY_ALLOCATION: u64 = DEFAULT_ENTRY_BLOCK + ENTRY_METADATA_BYTES;
+pub(super) const AVAILABLE_BUDGET_EXHAUSTED: &str = "workspace_available_budget_exhausted";
+
+pub(super) fn entry_allocation(block_size: u64) -> u64 {
+    block_size
+        .max(DEFAULT_ENTRY_BLOCK)
+        .saturating_add(ENTRY_METADATA_BYTES)
+}
+
+fn seed_path(relative: &Path) -> Result<Option<&str>> {
+    let path = relative
+        .to_str()
+        .ok_or_else(|| Error::bad("Workspace path is not UTF-8."))?;
+    Ok((!path.ends_with(".codex/auth.json")).then_some(path))
+}
+
+fn seed_link(target: PathBuf) -> Result<String> {
+    target
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::bad("Workspace link target is not UTF-8."))
+}
+
+fn count_seed_frame(entries: &mut u64, emitted: bool, limit: u64) -> Result<()> {
+    *entries += u64::from(emitted);
+    if *entries > limit {
+        return Err(Error::bad("Too many workspace entries."));
+    }
+    Ok(())
+}
 
 /// An upper bound on the logical bytes and entry creation debits for a seed.
 /// A mutable source can grow afterwards, so the receiver enforces its own cap.
-pub(super) fn staging_size(root: &Path, include: impl Fn(&Path) -> bool) -> Result<u64> {
+#[cfg(test)]
+pub(super) fn staging_inventory(
+    root: &Path,
+    include: impl Fn(&Path) -> bool,
+) -> Result<(u64, u64)> {
+    staging_inventory_with(root, include, MAX_ENTRIES, |_, _| {})
+}
+
+pub(super) fn staging_inventory_with(
+    root: &Path,
+    include: impl Fn(&Path) -> bool,
+    scanned_limit: u64,
+    mut visit: impl FnMut(&Path, u64),
+) -> Result<(u64, u64)> {
     let mut pending = vec![root.to_owned()];
     let mut bytes = 0u64;
     let mut entries = 0u64;
     while let Some(path) = pending.pop() {
         let relative = path.strip_prefix(root).map_err(Error::internal)?;
-        if !relative.as_os_str().is_empty() && !include(relative) {
+        if !relative.as_os_str().is_empty()
+            && (!include(relative) || seed_path(relative)?.is_none())
+        {
             continue;
         }
-        entries += 1;
-        if entries > MAX_ENTRIES {
-            return Err(Error::bad("Too many workspace entries."));
-        }
         let metadata = std::fs::symlink_metadata(&path)?;
-        bytes = bytes.saturating_add(ENTRY_ALLOCATION);
+        if !metadata.is_file() && !metadata.is_dir() && !metadata.is_symlink() {
+            continue;
+        }
+        // The synthetic root needs blocks and an inode, but has no wire frame.
+        count_seed_frame(
+            &mut entries,
+            !relative.as_os_str().is_empty(),
+            scanned_limit,
+        )?;
+        let length = if metadata.is_file() {
+            metadata.len()
+        } else {
+            0
+        };
+        visit(relative, length);
+        bytes = bytes
+            .saturating_add(ENTRY_ALLOCATION)
+            .saturating_add(length);
         if metadata.is_dir() {
             for entry in std::fs::read_dir(path)? {
                 pending.push(entry?.path());
             }
-        } else if metadata.is_file() {
-            bytes = bytes.saturating_add(metadata.len());
+        } else if metadata.is_symlink() {
+            seed_link(std::fs::read_link(path)?)?;
         }
     }
-    Ok(bytes)
+    Ok((bytes, entries + 1))
 }
 
 /// The frame announcing one workspace entry. File contents follow as `data` frames.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Entry<'a> {
-    Link { path: &'a str, target: PathBuf },
+    Link { path: &'a str, target: String },
     Directory { path: &'a str, mode: u32 },
     File { path: &'a str, size: u64, mode: u32 },
 }
@@ -80,17 +139,14 @@ pub async fn send_filtered(
             if !include(relative) {
                 continue;
             }
-            let relative = relative
-                .to_str()
-                .ok_or_else(|| Error::bad("Workspace path is not UTF-8."))?;
-            if relative.ends_with(".codex/auth.json") {
+            let Some(relative) = seed_path(relative)? else {
                 continue;
-            }
+            };
             let metadata = tokio::fs::symlink_metadata(&path).await?;
             let kind = metadata.file_type();
             let mode = metadata.permissions().mode() & 0o777;
             if kind.is_symlink() {
-                let target = tokio::fs::read_link(&path).await?;
+                let target = seed_link(tokio::fs::read_link(&path).await?)?;
                 let link = Entry::Link {
                     path: relative,
                     target,
@@ -234,10 +290,7 @@ where
             }
             return Ok(());
         }
-        entries += 1;
-        if entries > MAX_ENTRIES {
-            return Err(Error::bad("Too many workspace entries."));
-        }
+        count_seed_frame(&mut entries, true, MAX_ENTRIES)?;
         let relative = relative_path(&entry)?;
         check_parents(root, relative).await?;
         let target = root.join(relative);
@@ -267,7 +320,11 @@ where
                         .min(maximum.saturating_sub(budget));
                     budget = budget.saturating_add(reclaimed);
                     if used > budget {
-                        return Err(Error::bad("Workspace exceeds node disk budget."));
+                        return Err(Error::coded(
+                            400,
+                            AVAILABLE_BUDGET_EXHAUSTED,
+                            "Workspace exceeds node disk budget.",
+                        ));
                     }
                 }
                 receive_file(reader, &target, size, mode, durability, admit).await?;
@@ -355,6 +412,20 @@ mod tests {
     };
     use tokio::{io::AsyncWrite, sync::oneshot};
 
+    #[test]
+    fn seed_root_is_budgeted_but_does_not_use_up_a_wire_entry() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            staging_inventory(root.path(), |_| true).unwrap(),
+            (ENTRY_ALLOCATION, 1)
+        );
+        let mut frames = MAX_ENTRIES - 1;
+        count_seed_frame(&mut frames, true, MAX_ENTRIES).unwrap();
+        count_seed_frame(&mut frames, false, MAX_ENTRIES).unwrap();
+        assert_eq!(frames, MAX_ENTRIES);
+        assert!(count_seed_frame(&mut frames, true, MAX_ENTRIES).is_err());
+    }
+
     struct BufferedWriter {
         started: Option<oneshot::Sender<()>>,
         release: oneshot::Receiver<()>,
@@ -383,6 +454,51 @@ mod tests {
 
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_inventory_rejects_the_same_invalid_utf8_as_the_wire_sender() {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+        let file = root.path().join(&invalid);
+        std::fs::write(&file, b"seed").unwrap();
+        assert!(staging_inventory(root.path(), |_| true).is_err());
+        assert!(send(root.path(), &mut Vec::new()).await.is_err());
+        std::fs::remove_file(file).unwrap();
+        symlink(invalid, root.path().join("link")).unwrap();
+        assert!(staging_inventory(root.path(), |_| true).is_err());
+        assert!(send(root.path(), &mut Vec::new()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn staging_budget_distinguishes_a_valid_seed_from_the_hard_transfer_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut stream = Vec::new();
+        wire::write(
+            &mut stream,
+            &json!({"path":"payload","kind":"file","size":8}),
+        )
+        .await
+        .unwrap();
+        for (maximum, code) in [(16, Some(AVAILABLE_BUDGET_EXHAUSTED)), (7, None)] {
+            let mut reader = stream.as_slice();
+            let error = receive_admitted(
+                &mut reader,
+                root.path(),
+                4,
+                maximum,
+                |_| std::future::ready(Ok(0)),
+                Durability::StagedTree,
+                &mut |_| Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, 400);
+            assert_eq!(error.code.as_deref(), code);
+            assert!(!root.path().join("payload").exists());
         }
     }
 

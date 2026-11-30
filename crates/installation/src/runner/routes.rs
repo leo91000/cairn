@@ -3,6 +3,7 @@ use super::broker::{Broker, ProjectImport, erase_attempt_content};
 use crate::runner::exclusive::Reservations;
 use crate::{
     auth::safe_equal,
+    background_jobs::controller::turn_receipt_unavailable,
     error::{Error, Result},
     execution::Backend,
     microvm::host,
@@ -12,6 +13,7 @@ use axum::{
     Json,
     body::Body,
     extract::{Request, State},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
@@ -354,7 +356,7 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
                 .await
                 .get(*id)
                 .map(|a| a.environment.clone())
-                .ok_or_else(|| Error::unavailable("Environment is not active."))?;
+                .ok_or_else(|| turn_receipt_unavailable("Environment is not active."))?;
             if segments.last() == Some(&"start") {
                 match tokio::time::timeout(Duration::from_secs(20), environment.start_offset(turn))
                     .await
@@ -365,6 +367,11 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
                         Json(json!({"pending":true})),
                     )
                         .into_response()),
+                }
+            } else if request.uri().query() == Some(super::CODEX_RECEIPT_QUERY) {
+                match environment.read_turn_receipt(turn).await? {
+                    Some(receipt) => Ok(Json(receipt).into_response()),
+                    None => Ok(StatusCode::ACCEPTED.into_response()),
                 }
             } else {
                 let result =
@@ -423,6 +430,14 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
             }
             Ok(logs(broker, (*id).to_owned()))
         }
+        ("POST", ["runs", id, "wait"])
+            if request.uri().query() == Some(crate::runner::CODEX_CLOSE_WAIT_QUERY) =>
+        {
+            match released_wait_status(&broker, id).await {
+                Some(status) => json_response(status),
+                None => Ok(StatusCode::ACCEPTED.into_response()),
+            }
+        }
         ("POST", ["runs", id, "wait"]) => Ok(wait(broker, (*id).to_owned())),
         _ => Err(Error::method_not_allowed("Method not allowed.")),
     }
@@ -432,6 +447,8 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
 #[serde(rename_all = "camelCase")]
 struct Lease {
     remaining_ms: Option<u64>,
+    #[serde(default)]
+    preserve_existing: bool,
 }
 
 async fn renew_lease(broker: &Broker, request: Request, id: &str) -> Result<Response> {
@@ -444,11 +461,18 @@ async fn renew_lease(broker: &Broker, request: Request, id: &str) -> Result<Resp
     if broker.has_stopped(id) {
         return Err(Error::conflict("Attempt stopped."));
     }
-    broker
-        .leases
-        .lock()
-        .await
-        .insert(id.to_owned(), crate::nodes::boot_ms() + remaining);
+    let until = crate::nodes::boot_ms() + remaining;
+    let mut leases = broker.leases.lock().await;
+    if lease.preserve_existing {
+        // A Codex recovery cap can use the run budget before pause credit is
+        // refreshed. It must never revoke time previously granted to this guest.
+        leases
+            .entry(id.to_owned())
+            .and_modify(|previous| *previous = (*previous).max(until))
+            .or_insert(until);
+    } else {
+        leases.insert(id.to_owned(), until);
+    }
     json_response(json!({ "ok": true }))
 }
 
@@ -553,22 +577,7 @@ fn wait(broker: Broker, id: String) -> Response {
             if done {
                 return None;
             }
-            // The exit marker is durable before attempt cleanup. Do not
-            // invite a resume while start() would still reject its workspace.
-            let released = broker
-                .active
-                .try_lock()
-                .is_ok_and(|active| !active.contains_key(&id));
-            if released
-                && let Ok(code) = tokio::fs::read_to_string(broker.state_file(&id, "exit")).await
-            {
-                let status = match code.parse::<i32>() {
-                    Ok(code) => json!({ "StatusCode": code }),
-                    Err(_) => match serde_json::from_str::<Value>(&code) {
-                        Ok(value) => value,
-                        Err(_) => json!({ "StatusCode": 1 }),
-                    },
-                };
+            if let Some(status) = released_wait_status(&broker, &id).await {
                 return Some((
                     Ok::<_, std::io::Error>(Bytes::from(status.to_string())),
                     (broker, id, true),
@@ -583,4 +592,22 @@ fn wait(broker: Broker, id: String) -> Response {
         Body::from_stream(stream),
     )
         .into_response()
+}
+
+/// The exit marker alone cannot authorize a resume while the old attempt still owns the disk.
+async fn released_wait_status(broker: &Broker, id: &str) -> Option<Value> {
+    if !broker
+        .active
+        .try_lock()
+        .is_ok_and(|active| !active.contains_key(id))
+    {
+        return None;
+    }
+    let code = tokio::fs::read_to_string(broker.state_file(id, "exit"))
+        .await
+        .ok()?;
+    Some(match code.parse::<i32>() {
+        Ok(code) => json!({ "StatusCode": code }),
+        Err(_) => serde_json::from_str(&code).unwrap_or_else(|_| json!({ "StatusCode": 1 })),
+    })
 }

@@ -1,6 +1,26 @@
 use super::*;
 
 #[tokio::test]
+async fn an_empty_negotiation_reply_replaces_a_previous_runtime_marker() {
+    let (_root, controller) = fixture().await;
+    let marker = controller.state.join("native-active-allowances-only");
+    tokio::fs::write(
+        &marker,
+        format!("{}-previous", crate::nodes::component_runtime()),
+    )
+    .await
+    .unwrap();
+    assert!(!disk::active_allowances_only(&controller.state));
+    controller
+        .apply_growth(&json!({
+            "protocol": 1, "nativePoolActiveAllowancesOnly": true, "grants": [],
+        }))
+        .await
+        .unwrap();
+    assert!(disk::active_allowances_only(&controller.state));
+}
+
+#[tokio::test]
 async fn inherited_output_writer_cannot_hold_finalization_open() {
     let (mut input, mut output) = tokio::io::duplex(16);
     let mut reader = tokio::spawn(async move {
@@ -27,11 +47,11 @@ async fn concurrent_copy_reservations_never_spend_the_same_pool_capacity() {
         ..Default::default()
     };
     let (first, first_bytes) = controller
-        .reserve_copy(requested, &controller.state, &policy)
+        .reserve_copy(requested, &controller.state, &policy, None)
         .await
         .unwrap();
     let (second, second_bytes) = controller
-        .reserve_copy(requested, &controller.state, &policy)
+        .reserve_copy(requested, &controller.state, &policy, None)
         .await
         .unwrap();
     assert_eq!(first_bytes, requested);
@@ -39,6 +59,120 @@ async fn concurrent_copy_reservations_never_spend_the_same_pool_capacity() {
     assert!(second_bytes < requested);
     drop((first, second));
     assert_eq!(controller.disk_growth().await.unwrap(), budget);
+
+    disk::use_active_allowances(&controller.state)
+        .await
+        .unwrap();
+    let active_budget = controller.disk_growth().await.unwrap();
+    let remaining = 128 * disk::MIB;
+    let active = crate::config::id();
+    controller.capacity.lock().await.register(
+        &active,
+        &crate::config::id(),
+        active_budget - remaining,
+    );
+    let (copy, independent) = controller
+        .reserve_copy(512 * disk::MIB, &controller.state, &policy, None)
+        .await
+        .unwrap();
+    assert_eq!(independent, remaining);
+    drop(copy);
+    let (_, within_grant) = controller
+        .reserve_copy(512 * disk::MIB, &controller.state, &policy, Some(&active))
+        .await
+        .unwrap();
+    assert_eq!(within_grant, 512 * disk::MIB);
+}
+
+#[tokio::test]
+async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
+    let (_root, controller) = fixture().await;
+    let active = crate::config::id();
+    let run = crate::config::id();
+    let reply = json!({
+        "protocol": 1,
+        "nativePoolActiveAllowancesOnly": true,
+        "grants": [{ "attemptId": active, "allowanceMiB": 768, "reason": "granted" }],
+    });
+    controller
+        .apply_growth(&json!({
+            "protocol": 1, "nativePoolActiveAllowancesOnly": true,
+        }))
+        .await
+        .unwrap();
+    {
+        let mut capacity = controller.capacity.lock().await;
+        capacity.register(&active, &run, 384 * disk::MIB);
+        capacity.observe(&active, 350 * disk::MIB, 0, 384 * disk::MIB);
+    }
+    let new_run = crate::config::id();
+    let project = controller
+        .data
+        .join("runs")
+        .join(&new_run)
+        .join("workspace");
+    private_dir(&project).await.unwrap();
+    let plan = json!({
+        "runId": new_run,
+        "projectRoot": project,
+        "resources": { "diskMiB": 384 },
+        "imports": [{ "source": project, "target": project }],
+    });
+    let (copy, bytes) = controller
+        .reserve_copy(
+            320 * disk::MIB,
+            &controller.state,
+            &storage::policy::Policy::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, 320 * disk::MIB);
+    {
+        let _storage = disk::lock(&controller.state).await.unwrap();
+        let error = controller
+            .check_preparation_space(&plan, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 507);
+        assert_eq!(
+            error.message,
+            crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
+        );
+        assert!(controller.staging_sample().await.unwrap().available_bytes < 320 * disk::MIB);
+        controller.apply_growth(&reply).await.unwrap();
+    }
+    controller.apply_growth(&reply).await.unwrap();
+    {
+        let capacity = controller.capacity.lock().await;
+        assert_eq!(capacity.attempts[&active].bytes, 384 * disk::MIB);
+        assert!(capacity.attempts[&active].requested);
+    }
+    drop(copy);
+
+    // The same-sized work copy is charged to the already active allowance.
+    let (owned, bytes) = controller
+        .reserve_copy(
+            320 * disk::MIB,
+            &controller.state,
+            &storage::policy::Policy::default(),
+            Some(&active),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, 320 * disk::MIB);
+    {
+        let _storage = disk::lock(&controller.state).await.unwrap();
+        controller
+            .check_preparation_space(&plan, true)
+            .await
+            .unwrap();
+    }
+    controller.apply_growth(&reply).await.unwrap();
+    let capacity = controller.capacity.lock().await;
+    assert_eq!(capacity.attempts[&active].bytes, 768 * disk::MIB);
+    assert!(!capacity.attempts[&active].requested);
+    drop(owned);
 }
 
 #[test]
@@ -321,7 +455,10 @@ async fn optional_base_limits_do_not_reject_valid_zip_preparation() {
             "imports": [{ "source": project_root, "target": project_root }],
             "nativeProjectArchives": archives
         });
-        controller.check_preparation_space(&plan).await.unwrap();
+        controller
+            .check_preparation_space(&plan, false)
+            .await
+            .unwrap();
         assert!(
             !controller
                 .bases()
@@ -356,7 +493,10 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
     };
 
     let before = disk::usage_scans_of(&controller.state);
-    controller.check_preparation_space(&plan(15)).await.unwrap();
+    controller
+        .check_preparation_space(&plan(15), false)
+        .await
+        .unwrap();
     assert_eq!(disk::usage_scans_of(&controller.state) - before, 1);
 
     // Reclamation changes the pool, so exactly one more sample follows it.
@@ -364,7 +504,7 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
     let huge = controller.disk_limit().await.unwrap() * 2;
     assert!(
         controller
-            .check_preparation_space(&plan(huge))
+            .check_preparation_space(&plan(huge), false)
             .await
             .is_err()
     );
@@ -372,7 +512,45 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
 }
 
 #[tokio::test]
-async fn physical_reserve_pressure_reclaims_unpinned_bases_with_logical_budget_to_spare() {
+async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits() {
+    let (_fixture, controller) = fixture().await;
+    let run = crate::config::id();
+    let project = controller.data.join("runs").join(&run).join("workspace");
+    private_dir(&project).await.unwrap();
+    std::fs::write(project.join("seed"), vec![1; 5 * disk::MIB as usize]).unwrap();
+    let mut plan = json!({
+        "runId": run,
+        "projectRoot": project,
+        "resources": { "diskMiB": 16 },
+        "imports": [{ "source": project, "target": project }],
+    });
+    controller.budget.lock().await["limits"]["diskMiB"] = 10.into();
+    let error = controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 507);
+    assert_eq!(
+        error.message,
+        crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
+    );
+    plan["resources"]["diskMiB"] = 4.into();
+    let error = controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 409);
+
+    plan["resources"]["diskMiB"] = 16.into();
+    controller.budget.lock().await["limits"]["diskMiB"] = 16.into();
+    controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn physical_shortfall_reclaims_only_unpinned_bases() {
     let (_fixture, controller) = fixture().await;
     let state = &controller.state;
     let pool = workspace::data_root(state).join(super::super::bases::POOL_DIRECTORY);
@@ -395,7 +573,7 @@ async fn physical_reserve_pressure_reclaims_unpinned_bases_with_logical_budget_t
     let project = controller.data.join("runs").join(&run).join("workspace");
     private_dir(&project).await.unwrap();
     std::fs::write(project.join("seed"), b"new work").unwrap();
-    let plan = json!({
+    let mut plan = json!({
         "runId": run,
         "projectRoot": project,
         "resources": { "diskMiB": 128 },
@@ -403,7 +581,32 @@ async fn physical_reserve_pressure_reclaims_unpinned_bases_with_logical_budget_t
         "storage": { "policy": { "reserveMiB": 16 * 1024 * 1024 } },
     });
     assert!(controller.disk_growth().await.unwrap() > disk::MIB);
-    let error = controller.check_preparation_space(&plan).await.unwrap_err();
+    // A negotiated pool does not count a configured percentage reserve.
+    disk::use_active_allowances(state).await.unwrap();
+    controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap();
+    assert!(pool.join(&evictable).is_dir());
+    let (_, free) = storage::policy::physical_space(&workspace::data_root(state)).unwrap();
+    let seed = free + 64 * disk::MIB;
+    // A sparse source models logical bytes allocated by preparation without
+    // filling the machine where this fixture runs.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(project.join("seed"))
+        .unwrap()
+        .set_len(seed)
+        .unwrap();
+    let limit = seed.div_ceil(disk::MIB) + 128;
+    plan["resources"]["diskMiB"] = limit.into();
+    // The logical budget must cover both the source and the incoming copy.
+    controller.budget.lock().await["limits"]["diskMiB"] = (limit + seed.div_ceil(disk::MIB)).into();
+    assert!(controller.disk_growth().await.unwrap() > seed);
+    let error = controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap_err();
     assert_eq!(error.status, 507);
     assert!(!pool.join(evictable).exists());
     assert!(pool.join(pinned).is_dir());
@@ -650,6 +853,8 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
         mounted: Arc::default(),
         leases: Arc::default(),
         admission: Arc::default(),
+        starting: Arc::default(),
+        disk_retirements: watch::channel(0).0,
         exclusive: Arc::default(),
         base_warmer: Arc::default(),
         mode: Arc::new(Mutex::new(
@@ -659,7 +864,7 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
             json!({ "slots": 1, "limits": { "cpu": 1, "memoryMiB": 1024, "diskMiB": 1024 } }),
         )),
         changed: Arc::default(),
-        log_lock: Arc::default(),
+        log_lock: Arc::new(Mutex::new(uuid::Uuid::new_v4())),
         telemetry: health::Telemetry::default(),
         stop: CancellationToken::new(),
         cleanup: crate::native::cleanup::Registry::default(),
@@ -2326,6 +2531,7 @@ async fn assert_interrupted_artifact_drain(request_timeout: bool) {
     tokio::fs::write(&path, b"preserved artifact bytes")
         .await
         .unwrap();
+    let generation = disk::independent_storage_generation(&controller.state).unwrap();
     let (opening, release) = crate::artifacts::file::tests::delay_open(&path);
     let expire_request = Arc::new(Notify::new());
     let export = tokio::spawn({
@@ -2406,6 +2612,7 @@ async fn assert_interrupted_artifact_drain(request_timeout: bool) {
     let drained_too_early = tokio::time::timeout(Duration::from_millis(100), entered.notified())
         .await
         .is_ok();
+    let generation_during_io = disk::independent_storage_generation(&controller.state);
     // Always release the actual blocking operation before an assertion.
     let _ = release.send(());
     let closed = tokio::time::timeout(Duration::from_secs(5), closing).await;
@@ -2424,6 +2631,11 @@ async fn assert_interrupted_artifact_drain(request_timeout: bool) {
     assert_eq!(
         tokio::fs::read(path).await.unwrap(),
         b"preserved artifact bytes"
+    );
+    assert_eq!(generation_during_io, None);
+    assert_ne!(
+        disk::independent_storage_generation(&controller.state).unwrap(),
+        generation
     );
     assert_eq!(
         std::fs::read_dir(controller.state.join("exports"))
@@ -2874,6 +3086,107 @@ async fn expired_or_stopped_attempts_cannot_start_or_regain_a_lease() {
 }
 
 #[tokio::test]
+async fn pending_disk_retirement_refuses_startup_before_activation() {
+    let (_fixture, controller) = fixture().await;
+    let (run, attempt, _) = busy_disk_fixture(&controller).await;
+    let stage = controller.data.join("runs").join(&run);
+    let workspace = stage.join("workspace");
+    let home = stage.join("home");
+    let plans = controller.data.join("runner-plans");
+    for directory in [&workspace, &home, &plans] {
+        private_dir(directory).await.unwrap();
+    }
+    let plan = json!({
+        "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true,
+        "cwd": workspace, "projectRoot": workspace, "sandbox": "workspace-write",
+        "args": [], "prompt": "fixture", "expires": null,
+        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
+        "imports": [
+            { "source": workspace, "target": workspace },
+            { "source": home, "target": "/home/node" },
+        ],
+    });
+    atomic_write(
+        &plans.join(format!("{attempt}.json")),
+        &serde_json::to_vec(&plan).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let victim = crate::config::id();
+    let retirement = crate::config::id();
+    let held = crate::file_lock::exclusive(&controller.state.join("storage.lock"), "fixture owner")
+        .unwrap();
+    let starting = tokio::spawn(route(
+        controller.clone(),
+        request(&format!("/runs/{attempt}"), &Value::Null),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while crate::file_lock::exclusive(
+            &controller.state.join("storage-foreground.lock"),
+            "fixture admission probe",
+        )
+        .is_ok()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let deleting = tokio::spawn(route(
+        controller.clone(),
+        request(
+            &format!("/disks/{victim}/delete"),
+            &json!({ "retirementId": retirement }),
+        ),
+    ));
+    let error = tokio::time::timeout(Duration::from_secs(2), starting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.status, 503);
+    assert_eq!(
+        error.code.as_deref(),
+        Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)
+    );
+
+    // A new start queued behind the serialization mutex still receives proof
+    // from the retirement intent, before it can take either lock.
+    let admission = controller.admission.lock().await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        route(
+            controller.clone(),
+            request(&format!("/runs/{attempt}"), &Value::Null),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.status, 503);
+    assert_eq!(
+        error.code.as_deref(),
+        Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)
+    );
+    assert!(!controller.active.lock().await.contains_key(&attempt));
+    assert!(!controller.file(&attempt, "active").exists());
+    assert!(!deleting.is_finished());
+
+    drop(admission);
+    drop(held);
+    let response = deleting.await.unwrap().unwrap();
+    assert_eq!(response.status(), 200);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(receipt["retirementId"], retirement);
+    assert_eq!(receipt["deleted"], true);
+    assert_eq!(*controller.disk_retirements.borrow(), 0);
+}
+
+#[tokio::test]
 async fn native_retirement_retries_attempt_cleanup_before_persisting_its_receipt() {
     for bad_log in [true, false] {
         let (_fixture, controller) = fixture().await;
@@ -3108,6 +3421,90 @@ async fn late_retirement_retry_preserves_the_next_native_environment() {
 }
 
 #[tokio::test]
+#[ignore = "requires privileged block-device and mount inventory access"]
+async fn native_retirement_recovers_an_orphaned_legacy_block_attachment() {
+    use std::{ffi::CString, os::unix::fs::FileTypeExt};
+
+    let (_fixture, controller) = fixture().await;
+    let run = crate::config::id();
+    let root = workspace::directory(&controller.state, &run).unwrap();
+    let jail = controller
+        .state
+        .join("native-block")
+        .join(&run)
+        .join("root");
+    private_dir(&root.join("data")).await.unwrap();
+    private_dir(&jail).await.unwrap();
+    tokio::fs::write(root.join("block-initialized"), b"1")
+        .await
+        .unwrap();
+    let attachment = jail.join("disk.blk");
+    let attachment_path = CString::new(attachment.as_os_str().as_encoded_bytes()).unwrap();
+    // Match a controller that lost its old device and journal before it
+    // could unlink the private attachment or write the retirement receipt.
+    let (major, minor) = (259, 1 << 19);
+    assert!(!Path::new(&format!("/sys/dev/block/{major}:{minor}")).exists());
+    assert_eq!(
+        unsafe {
+            libc::mknod(
+                attachment_path.as_ptr(),
+                libc::S_IFBLK | 0o600,
+                libc::makedev(major, minor),
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    assert!(
+        attachment
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_block_device()
+    );
+
+    let retirement = crate::config::id();
+    let path = format!("/disks/{run}/delete");
+    let body = json!({ "retirementId": retirement });
+    let owner = crate::file_lock::exclusive(&root.join("owner.lock"), "active").unwrap();
+    assert!(
+        route(controller.clone(), request(&path, &body))
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    assert!(attachment.symlink_metadata().is_ok());
+    assert!(
+        !controller
+            .state
+            .join("disk-retirements")
+            .join(&run)
+            .join(&retirement)
+            .exists()
+    );
+    drop(owner);
+
+    // A different receipt also exercises an interrupted unlink whose parent
+    // survives. The retry must synchronize it even though the run is gone.
+    let interrupted_after_unlink = crate::config::id();
+    for retirement in [&retirement, &retirement, &interrupted_after_unlink] {
+        let body = json!({ "retirementId": retirement });
+        let response = route(controller.clone(), request(&path, &body))
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt["deleted"], true);
+        assert_eq!(receipt["retirementId"], retirement.as_str());
+        assert!(receipt["poolStamp"].is_object());
+        assert!(!jail.parent().unwrap().exists());
+    }
+}
+
+#[tokio::test]
 async fn retirement_waits_for_the_conversations_staging_writer() {
     let (_root, controller) = fixture().await;
     let run = crate::config::id();
@@ -3157,15 +3554,33 @@ async fn deleting_a_managed_workspace_does_not_follow_its_symlink_or_remove_unre
     tokio::fs::write(directory.join("unrelated"), b"preserved")
         .await
         .unwrap();
-    route(
-        controller,
-        request(
-            &format!("/disks/{run}/delete"),
-            &json!({ "permanentlyDeleted": true }),
-        ),
-    )
-    .await
-    .unwrap();
+    let stale = directory.join("stale-legacy");
+    let stage = controller.data.join("runs").join(&run);
+    for tree in [&stale, &stage] {
+        tokio::fs::create_dir_all(tree).await.unwrap();
+        tokio::fs::write(tree.join("scratch"), b"retained bytes")
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        let response = route(
+            controller.clone(),
+            request(
+                &format!("/disks/{run}/delete"),
+                &json!({ "permanentlyDeleted": true }),
+            ),
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt["deleted"], true);
+        assert!(receipt["poolStamp"].is_object());
+        assert!(!stale.exists());
+        assert!(!stage.exists());
+    }
     assert_eq!(
         tokio::fs::read(outside.path().join("keep")).await.unwrap(),
         b"owner files"

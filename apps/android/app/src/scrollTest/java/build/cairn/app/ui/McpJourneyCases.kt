@@ -1814,6 +1814,67 @@ abstract class McpJourneyCases {
             )
         }
     }
+
+    @Test
+    fun showsCimdDomainAndSeparateRedirectBeforeConsent() {
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val response =
+                            when (request.path) {
+                                "/api/account/session" -> beaconAccountFixture("fixture-csrf")
+                                "/api/installations" -> beaconInstallationsFixture()
+                                "/api/mcp/oauth/preview" ->
+                                    """{"client":{"client_name":"Assistant","client_domain":"metadata.example","redirect_uri":"https://callback.example/return"},"scopes":["read"],"installations":[{"id":"fixture","name":"Maison","role":"owner","online":true}]}"""
+                                else -> return MockResponse().setResponseCode(404)
+                            }
+                        return MockResponse().setBody(response)
+                    }
+                }
+            server.start()
+            val origin = server.url("/").toString()
+            val vault =
+                object : SessionVault {
+                    override fun read(origin: String) = "cairn_session=fixture"
+
+                    override fun write(origin: String, cookie: String?) = Unit
+                }
+            val vm =
+                CairnViewModel(
+                    ApplicationProvider.getApplicationContext<Application>(),
+                    vault,
+                    beaconOrigin = origin,
+                )
+            val store = androidx.lifecycle.ViewModelStore().apply { put("cimd", vm) }
+            val authorizationUrl =
+                "${origin}authorize?client_id=https%3A%2F%2Fmetadata.example%2Fclient.json&redirect_uri=https%3A%2F%2Fcallback.example%2Freturn&response_type=code&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256"
+            var mounted by mutableStateOf(true)
+            compose.setContent {
+                if (mounted) {
+                    val state by vm.state.collectAsStateWithLifecycle()
+                    CairnTheme { AuthorizeScreen(vm, state, sharedUrl = authorizationUrl) }
+                }
+            }
+            try {
+                compose.waitUntil(10_000) {
+                    compose
+                        .onAllNodesWithText("metadata.example")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithText("metadata.example").performScrollTo().assertIsDisplayed()
+                compose
+                    .onNodeWithText("https://callback.example/return")
+                    .performScrollTo()
+                    .assertIsDisplayed()
+            } finally {
+                compose.runOnIdle { mounted = false }
+                compose.waitForIdle()
+                store.clear()
+            }
+        }
+    }
 }
 
 private class McpVault : SessionVault {

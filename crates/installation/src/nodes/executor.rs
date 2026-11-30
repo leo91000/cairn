@@ -384,11 +384,18 @@ impl Executor {
                     &home,
                 )
                 .await?;
-                let descriptor = fetch(client, master, token, attempt, "plan", &json!({}))
-                    .await?
-                    .json::<Value>()
-                    .await
-                    .map_err(Error::internal)?;
+                let descriptor = fetch(
+                    client,
+                    master,
+                    token,
+                    attempt,
+                    "plan",
+                    &json!({"credentialsOnly":true}),
+                )
+                .await?
+                .json::<Value>()
+                .await
+                .map_err(Error::internal)?;
                 let credentials = descriptor["credentialFiles"].clone();
                 if self.native {
                     let data = self.data.clone();
@@ -558,7 +565,17 @@ async fn stage_plan(
     plan["workspaceSeeded"] = seed_workspace.into();
     if let Some(archives) = archives {
         let base_size = plan["resources"]["diskMiB"].as_u64();
-        match crate::project_archives::stage(session, &root, &archives, base_size, stop).await {
+        let archive_only = plan["archiveOnly"] == true;
+        match crate::project_archives::stage(
+            session,
+            &root,
+            &archives,
+            base_size,
+            archive_only,
+            stop,
+        )
+        .await
+        {
             Ok(base) => {
                 if let Some(key) = base {
                     plan["nativeProjectBase"] = key.into();
@@ -566,7 +583,15 @@ async fn stage_plan(
                 plan["nativeProjectArchives"] = serde_json::to_value(archives)?;
             }
             Err(error) => {
-                fallback_seed(session, &root, error, stop, publication).await?;
+                fallback_seed(
+                    session,
+                    &root,
+                    error,
+                    plan["requiresProjectArchives"] == true,
+                    stop,
+                    publication,
+                )
+                .await?;
                 seed_workspace = true;
                 plan["workspaceSeeded"] = true.into();
             }
@@ -600,6 +625,7 @@ async fn fallback_seed(
     session: &Session,
     root: &Path,
     error: Error,
+    requires_archives: bool,
     stop: &CancellationToken,
     publication: Option<&Mutex<()>>,
 ) -> Result<()> {
@@ -607,11 +633,14 @@ async fn fallback_seed(
     if matches!(error.status, 401 | 403) {
         return Err(error);
     }
+    crate::project_archives::abandon_stage(root, error.status == 507, &session.attempt).await?;
+    if requires_archives {
+        return Err(error);
+    }
     tracing::warn!(
         status = error.status,
         "Archive staging unavailable; requesting the complete seed"
     );
-    crate::project_archives::abandon_stage(root, error.status == 507, &session.attempt).await?;
     session
         .seed_preparation(
             json!({ "kind": "initial", "workspace": true }),
@@ -1169,6 +1198,7 @@ mod tests {
                 &session,
                 &target,
                 Error::forbidden("revoked"),
+                false,
                 &CancellationToken::new(),
                 None,
             )
@@ -1176,10 +1206,23 @@ mod tests {
             .is_err()
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let required_error = fallback_seed(
+            &session,
+            &target,
+            Error::bad("archive checksum mismatch"),
+            true,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(required_error.message, "archive checksum mismatch");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         fallback_seed(
             &session,
             &target,
             Error::bad("archive checksum mismatch"),
+            false,
             &CancellationToken::new(),
             None,
         )

@@ -222,14 +222,21 @@ const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
                 <span class="shrink-0 text-subtle phone:hidden">·</span>
                 <span class="shrink-0 phone:hidden">{{ item.transport === 'stdio' ? 'Agent VM' : item.auth === 'oauth' ? 'OAuth' : item.auth === 'bearer' ? 'Token' : 'No sign-in' }}</span>
               </p>
-              <p
-                v-if="section.key === 'attention'"
-                class="mt-1.5 flex items-start gap-1.5 text-xs leading-snug"
-                :class="healthTones[connectionHealth(item)]"
-                role="status"
-              >
-                <Icon :name="connectionHealth(item) === 'error' ? TriangleAlert : connectionHealth(item) === 'sign-in' ? LogIn : connectionHealth(item) === 'credentials' ? KeyRound : RefreshCw" :size="13" class="mt-0.5 shrink-0" />{{ reason(item) }}
-              </p>
+              <template v-if="section.key === 'attention'">
+                <p
+                  class="mt-1.5 flex items-start gap-1.5 text-xs leading-snug"
+                  :class="healthTones[connectionHealth(item)]"
+                  role="status"
+                >
+                  <Icon :name="connectionHealth(item) === 'error' ? TriangleAlert : connectionHealth(item) === 'sign-in' ? LogIn : connectionHealth(item) === 'credentials' ? KeyRound : RefreshCw" :size="13" class="mt-0.5 shrink-0" />{{ reason(item) }}
+                </p>
+                <p v-if="item.auth === 'oauth' && !item.clientId && item.state !== 'connected'" class="relative z-1 mt-1 text-2xs leading-snug text-muted">
+                  If the provider stops sign-in, return here and enter its registered client ID in
+                  <button type="button" class="font-semibold text-accent hover:underline" @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in', oauthSettings: '1' } })">
+                    OAuth settings
+                  </button>.
+                </p>
+              </template>
               <p v-else class="mt-1.5 hidden items-center gap-2.5 text-2xs text-muted tablet:flex">
                 <span class="inline-flex items-center gap-1.5 font-semibold" :class="healthTones[connectionHealth(item)]"><span class="size-1.5 rounded-full bg-current" />{{ healthLabels[connectionHealth(item)] }}</span>
                 <span v-if="item.enabled">{{ enabledToolCount(item) }}/{{ item.tools.length }} tools</span>

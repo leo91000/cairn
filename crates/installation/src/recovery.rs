@@ -303,6 +303,41 @@ async fn fence_attempt_authorized(
         .and_then(|node| node.as_deref())
         .map(str::to_owned);
     authorize.recheck().await?;
+    if crate::nodes::placement::rejected_native_preparation_state(s, run_id, checkpoint.as_ref())
+        .await?
+        == Some(crate::nodes::placement::RejectedNativePreparation::Released)
+    {
+        return Ok(FenceDisposition::Fenced);
+    }
+    if checkpoint
+        .as_ref()
+        .is_some_and(RunCheckpoint::prepared_before_placement)
+    {
+        let expected = checkpoint.clone();
+        let id = run_id.to_owned();
+        let only_prepared = s
+            .store
+            .read(move |db| {
+                let current = RunCheckpoint::load_in(db, &id)?;
+                if !same_execution(current.as_ref(), expected.as_ref()) {
+                    return Err(Error::conflict(
+                        "Execution attempt changed during recovery.",
+                    ));
+                }
+                let Some(saved) = current.filter(RunCheckpoint::prepared_before_placement) else {
+                    return Ok(false);
+                };
+                let Some(run) = db.run_record(&id)? else {
+                    return Ok(false);
+                };
+                saved.before_first_attempt(db, &run)
+            })
+            .await?;
+        authorize.recheck().await?;
+        if only_prepared {
+            return Ok(FenceDisposition::Fenced);
+        }
+    }
     if let Some(process) = &process {
         fence_process(process).await?;
     }
@@ -430,7 +465,7 @@ async fn fence_attempt_authorized(
                                 saved.pending_native_cleanup = Some(pending);
                                 saved.process = None;
                                 saved.store_in(db, &id)?;
-                                crate::nodes::placement::release_in(db, &attempt)?;
+                                release_fenced_attempt(db, &id, &attempt)?;
                                 // A following turn can retain the fence as workspace evidence.
                                 // Its launch or cancellation still belongs to ordinary recovery.
                                 let disposition = if settles_completed_turn {
@@ -498,11 +533,21 @@ async fn fence_attempt_authorized(
                 saved.store_in(db, &id)?;
             }
             if let Some(attempt) = release {
-                crate::nodes::placement::release_in(db, &attempt)?;
+                release_fenced_attempt(db, &id, &attempt)?;
             }
             Ok(FenceDisposition::Fenced)
         })
         .await
+}
+
+fn release_fenced_attempt(db: &crate::store::Db<'_>, run: &str, attempt: &str) -> Result<()> {
+    crate::worker::jobs::unknown(
+        db,
+        run,
+        attempt,
+        "Background supervision ended before job completion was confirmed.",
+    )?;
+    crate::nodes::placement::release_in(db, attempt)
 }
 
 /// Fences the last execution of a detached environment. Its checkpoint has been reset,
@@ -866,14 +911,13 @@ async fn node_lease_expired(s: &Service, attempt: &str) -> Result<bool> {
     if !leased {
         return Ok(false);
     }
-    let lease_ms = owned.lease_duration_ms.unwrap_or(60000).min(300000);
     let deadline = s
         .node_lease_deadlines
         .lock()
         .await
         .get(attempt)
         .copied()
-        .unwrap_or_else(|| s.started + Duration::from_millis(lease_ms + 3000));
+        .unwrap_or_else(|| crate::nodes::restart_lease_deadline(s, &owned));
     Ok(tokio::time::Instant::now() >= deadline + Duration::from_secs(20))
 }
 

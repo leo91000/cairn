@@ -9,7 +9,7 @@ use common::relay_fixture::router;
 use axum::http::StatusCode;
 use cairn_installation::{
     auth::hex_digest,
-    config::{Config, MAIN_AGENT_ID, id},
+    config::{Config, MAIN_AGENT_ID, id, now},
     error::Error,
     run_status::RunStatus,
     service::Service,
@@ -826,6 +826,18 @@ async fn a_conversation_stream_carries_the_conversation_list_only_on_request() {
 
 #[tokio::test]
 async fn compact_streams_send_the_list_once_then_only_changed_conversations() {
+    // The list breaks ties on saved milliseconds by ID. Wait for the wall clock
+    // before a write that must sort ahead of an earlier save.
+    async fn next_persisted_millisecond() {
+        let previous = now();
+        common::eventually(
+            Duration::from_secs(3),
+            Duration::from_millis(1),
+            async || (now() > previous).then_some(()),
+        )
+        .await;
+    }
+
     /// The next list changes. A compact stream never sends the whole list again.
     async fn changes(stream: &mut Stream) -> Value {
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -851,7 +863,9 @@ async fn compact_streams_send_the_list_once_then_only_changed_conversations() {
     }
 
     let f = Fixture::new().await;
+    next_persisted_millisecond().await;
     let older = f.service.chat_create(json!({})).await.unwrap();
+    next_persisted_millisecond().await;
     let newer = f.service.chat_create(json!({})).await.unwrap();
     let (older_id, newer_id) = (text(&older, "id"), text(&newer, "id"));
 
@@ -895,6 +909,7 @@ async fn compact_streams_send_the_list_once_then_only_changed_conversations() {
     }
 
     // A conversation that moves also carries the new order.
+    next_persisted_millisecond().await;
     f.service.chat_pause(older_id, true).await.unwrap();
     for stream in [&mut conversation, &mut list] {
         let changes = changes(stream).await;

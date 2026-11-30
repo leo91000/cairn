@@ -1,6 +1,7 @@
 package build.cairn.app.data
 
 import build.cairn.contracts.HookRuleCatalog
+import build.cairn.contracts.RuleCatalogHook
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.ZoneId
@@ -80,6 +81,16 @@ val cairnHookTitles =
         "progress" to "Progression",
         "ended" to "Tour terminé",
     )
+
+/** A hook's title as people read it: the server names Cairn's own events in English. */
+fun ruleHookTitle(hook: RuleCatalogHook): String {
+    val trigger = wireJson.encodeToJsonElement(hook.trigger)
+    return when (trigger.text("type")) {
+        "cairn" -> cairnHookTitles[trigger.text("hook")] ?: hook.title
+        "clock" -> "Horloge"
+        else -> hook.title
+    }
+}
 
 val ruleBlockTitles =
     mapOf(
@@ -175,7 +186,7 @@ fun describeTrigger(trigger: JsonElement?, catalog: HookRuleCatalog?): Pair<Stri
         catalog?.hooks?.firstOrNull {
             triggerKey(wireJson.encodeToJsonElement(it.trigger)) == triggerKey(trigger)
         }
-    return (hook?.instanceName ?: "Plugin") to trigger.text("hook")
+    return (hook?.instanceName ?: "Plugin") to (hook?.title ?: trigger.text("hook"))
 }
 
 /** A value on one line: fixed text, text with insertions, or a formula. */

@@ -537,7 +537,7 @@ pub fn verify_stale_host_disk(state: &Path, run: &str) -> stdio::Result<HostDisk
             libc::major(address),
             libc::minor(address)
         );
-        if Path::new(&sysfs).exists() {
+        if Path::new(&sysfs).try_exists()? {
             return Err(stdio::Error::other(
                 "Native attachment device exists without a matching ownership receipt",
             ));

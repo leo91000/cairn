@@ -269,7 +269,7 @@ private fun McpPage(
         ) {
             oauthNotice?.let { (message, tone) -> DismissibleNotice(message, tone, dismissNotice) }
             if (oauth != null)
-                SignInProgress(state.busy) {
+                SignInProgress(state.busy, showClientIdHint = connection.clientId.isBlank()) {
                     vm.perform {
                         api.cancelMcpConnection(McpIdInput(connection.id))
                         stopSignIn()
@@ -594,14 +594,31 @@ private fun Overview(
                 style = MaterialTheme.typography.bodyMedium,
                 color = content,
             )
+            val showManualClientHint =
+                health != McpHealth.OFF &&
+                    connection.auth == "oauth" &&
+                    connection.clientId.isBlank() &&
+                    connection.state != "connected"
+            if (showManualClientHint) {
+                Text(
+                    "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             val fix = connectionFix(connection)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 if (fix == McpFix.SIGN_IN)
                     McpAction(fix.label, true, !busy && !dirty, CairnIcons.Key, signIn)
                 if (connection.state == "needs-auth" && connection.auth == "oauth")
                     McpAction("Annuler la connexion", false, !busy, onClick = cancelSignIn)
                 else if (fix != null && fix != McpFix.SIGN_IN)
                     McpAction(fix.label, true, icon = CairnIcons.Key) { open(McpSection.SignIn) }
+                if (showManualClientHint)
+                    McpAction("Réglages OAuth", false) { open(McpSection.SignIn) }
             }
         }
     }
@@ -957,6 +974,11 @@ private fun SignInSection(
             draft.clientId,
             { change(draft.copy(clientId = it)) },
             keyboardOptions = InputKeyboards.Literal,
+        )
+        Text(
+            "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         SecretField(
             if (connection.hasClientSecret && !endpointChanged) "Nouveau secret (vide = conserver)"

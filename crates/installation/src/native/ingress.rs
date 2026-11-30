@@ -11,6 +11,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const CAPACITY_REFUSAL: &str = "native_ingress_capacity";
+
+pub(crate) fn capacity_refusal() -> Error {
+    Error::coded(
+        507,
+        CAPACITY_REFUSAL,
+        "Native ingress exceeds the available physical space or shared allocated budget.",
+    )
+}
+
 /// An isolated runtime makes its blocking filesystem workers inherit the same
 /// quota boundary. Never drop capabilities on a reusable controller thread.
 /// The future must own its storage/access guards; dropping the receiver cannot
@@ -237,13 +247,18 @@ impl Admission {
         let peers = disk::physical_preparations(&self.state, &self.filesystem, None)?;
         let (total, free) = storage::policy::physical_space(&self.filesystem)?;
         let available = free
-            .saturating_sub(self.policy.reserve(total))
+            .saturating_sub(disk::physical_reserve(
+                &self.state,
+                &self.filesystem,
+                &self.policy,
+                total,
+            ))
             .saturating_sub(storage::cache::pending_write_bytes())
             .saturating_sub(peers);
         Ok(bytes.saturating_add(disk::MIB) <= available)
     }
 
-    pub(super) fn with_reservation(
+    pub(crate) fn with_reservation(
         mut self,
         reservation: &disk::Preparation,
         credit_progress: bool,
@@ -333,7 +348,12 @@ impl Admission {
             .saturating_add(allocation);
         let (total, free) = storage::policy::physical_space(&self.filesystem)?;
         let physical = free
-            .saturating_sub(policy.reserve(total))
+            .saturating_sub(disk::physical_reserve(
+                &self.state,
+                &self.filesystem,
+                &policy,
+                total,
+            ))
             .saturating_sub(pending)
             // Even a serialized fallback can overlap peers that released
             // storage.lock after reserving a bounded transfer.
@@ -348,10 +368,7 @@ impl Admission {
                 })?
                 .is_some_and(|headroom| required <= headroom);
         if !enough_physical || projected.saturating_add(pending) > limit.saturating_sub(disk::MIB) {
-            return Err(Error::new(
-                507,
-                "Native ingress exceeds the current physical reserve or shared allocated budget.",
-            ));
+            return Err(capacity_refusal());
         }
         self.submitted = self.submitted.saturating_add(allocation);
         Ok(())
@@ -374,10 +391,15 @@ impl Admission {
             if before == after {
                 let (total, free) = after;
                 return Ok(Some(
-                    free.saturating_sub(policy.reserve(total))
-                        .saturating_sub(storage::cache::pending_write_bytes())
-                        .saturating_sub(peers)
-                        .saturating_sub(self.submitted.saturating_sub(growth)),
+                    free.saturating_sub(disk::physical_reserve(
+                        &self.state,
+                        &self.filesystem,
+                        policy,
+                        total,
+                    ))
+                    .saturating_sub(storage::cache::pending_write_bytes())
+                    .saturating_sub(peers)
+                    .saturating_sub(self.submitted.saturating_sub(growth)),
                 ));
             }
         }
@@ -452,6 +474,7 @@ mod tests {
             reserve,
             &data,
             &first,
+            None,
         )
         .await
         .unwrap();
@@ -462,6 +485,7 @@ mod tests {
             reserve,
             &data,
             &second,
+            None,
         )
         .await
         .unwrap();
@@ -511,6 +535,7 @@ mod tests {
             promised,
             &data,
             &first,
+            None,
         )
         .await
         .unwrap();
@@ -525,6 +550,7 @@ mod tests {
             promised,
             &data,
             &second,
+            None,
         )
         .await
         .unwrap();

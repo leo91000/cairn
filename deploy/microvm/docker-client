@@ -1,0 +1,38 @@
+#!/bin/sh
+# The guest owns dockerd even when the first client runs inside a managed turn.
+set -eu
+uid=$(/usr/bin/id -u)
+if ( : </dev/tty ) 2>/dev/null ||
+   { [ "$uid" -ne 0 ] &&
+     { [ "$uid" -ne 1000 ] || [ "$(/usr/bin/id -g)" -ne 1000 ] || [ "$(/usr/bin/id -G)" != 1000 ]; }; }; then
+  # Manual terminals and identities retain the stock launcher.
+  exec /oldroot/usr/local/bin/docker "$@"
+fi
+if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
+  status=0
+  (
+    flock -x 9 || exit 1
+    if ! sudo -n /usr/bin/docker info >/dev/null 2>&1; then
+      # Authorize in the live caller through the same privileged Docker CLI.
+      /usr/bin/python3 -I -S /oldroot/mnt/docker-service.py start || exit "$?"
+      count=0
+      until sudo -n /usr/bin/docker info >/dev/null 2>&1; do
+        count=$((count + 1))
+        if [ "$count" -ge 200 ]; then
+          sudo -n /bin/cat /run/cairn-guest-docker/privileged/dockerd.log >&2
+          exit 1
+        fi
+        sleep 0.1
+      done
+    fi
+  ) 9>/tmp/cairn-docker.lock || status=$?
+  if [ "$status" -ne 0 ]; then
+    # A retained argument allowlist can reject the plugin before any request
+    # was sent. Release the lock and leave the stock command to live sudo.
+    if [ "$status" -eq 75 ]; then
+      exec /oldroot/usr/local/bin/docker "$@"
+    fi
+    exit 1
+  fi
+fi
+exec sudo -n /usr/bin/docker "$@"

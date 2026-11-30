@@ -68,12 +68,12 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "get_conversation_retention",
         scope: "read",
-        description: "Read the installation inactivity policy. Default 7 days; 0 disables automatic environment expiration. Conversations, uploaded attachments, published artifact versions and public links are retained.",
+        description: "Read the installation inactivity policy. The default is 7 days. Inactive working environments can expire earlier when a native node needs disk space. Zero disables both forms of automatic expiration. Conversations, uploaded attachments, published artifact versions and public links are retained.",
     },
     ChatOperation {
         name: "set_conversation_retention",
         scope: "manage",
-        description: "Set the installation inactivity delay, in whole days from 0 through 36500. Zero disables automatic environment expiration. Expiration removes working environments and unpushed changes; history, uploaded attachments and published artifacts with their public links are retained. Pending work is protected. Explicit deletion still removes the entire conversation.",
+        description: "Set the installation inactivity delay, in whole days from 0 through 36500. Inactive environments can expire earlier when a native node needs disk space. Zero disables automatic environment expiration, including under disk pressure. Expiration removes working files and unpushed changes. History, uploaded attachments and published artifacts with their public links are retained. Pending work is protected. Explicit deletion still removes the entire conversation.",
     },
     ChatOperation {
         name: "get_chat_coding_agent_options",

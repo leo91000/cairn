@@ -77,8 +77,16 @@ the URL shown under **OAuth client and scopes** when your provider requires a pr
 https://cairn.example/installations/INSTALLATION_ID/mcps/callback
 ```
 
-Providers with dynamic client registration need no manual client ID. For other
-providers, enter their registered client ID, optional client secret, and scopes.
+For a new authorization, Cairn uses a configured client ID first. Otherwise, when
+the provider advertises Client ID Metadata Documents (CIMD), Cairn verifies that
+Beacon serves the installation's document over public HTTPS and that it declares
+the callback above. Cairn uses dynamic client registration when CIMD is unavailable.
+If the provider refuses Cairn's CIMD identity, enter its registered
+client ID under **Sign-in → OAuth client and scopes** and connect again. Refreshes use the same client
+identity that obtained the tokens.
+
+For providers requiring a pre-registered client, enter their client ID, optional
+client secret, and scopes.
 Public clients and `client_secret_post` confidential clients are supported.
 Providers requiring another client authentication method need an adapter or
 additional implementation. Legacy HTTP+SSE endpoints are not supported.

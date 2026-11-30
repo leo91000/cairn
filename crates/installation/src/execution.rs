@@ -61,17 +61,21 @@ fn run_directory(run: &Value, config: &Config) -> PathBuf {
     config.data_dir.join("runs").join(text(run, "id"))
 }
 
+pub(crate) fn is_workspace_generation(name: &str) -> bool {
+    name == "workspace"
+        || name
+            .strip_prefix("workspace-")
+            .is_some_and(|suffix| !suffix.is_empty())
+}
+
 /// Validate the active plan's manager-side project path before mapping it onto a node.
 pub(crate) fn project_seed_path(root: &Path, plan: &Value, project: &str) -> Result<PathBuf> {
     crate::validation::uuid(project)?;
     let project_root = Path::new(text(plan, "projectRoot"));
-    let name = project_root.file_name().and_then(|name| name.to_str());
-    let managed = name.is_some_and(|name| {
-        name == "workspace"
-            || name
-                .strip_prefix("workspace-")
-                .is_some_and(|suffix| !suffix.is_empty())
-    });
+    let managed = project_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_workspace_generation);
     if !project_root.is_absolute() || project_root.parent() != Some(root) || !managed {
         return Err(Error::bad("Project seed is outside this run's workspace."));
     }

@@ -1,6 +1,9 @@
 use super::{
     Admission,
-    checkpoint::{Checkpoint, RetainedCompletion, RunCheckpoint, antigravity_execution_id},
+    checkpoint::{
+        Checkpoint, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
+        antigravity_execution_id,
+    },
     held::HELD_DEADLINE_CODE,
     output,
 };
@@ -109,9 +112,9 @@ async fn execute_inner(
         execution.mark_running().await?;
         timing.next("access");
         execution.refresh_access().await?;
-        execution.resolve_backend().await?;
+        let staged = execution.resolve_backend(existing).await?;
         timing.next("workspace");
-        let mut workspace = execution.prepare(existing).await?;
+        let mut workspace = execution.prepare(existing, staged).await?;
         timing.next("session_lookup");
         let mut resume = execution.resume_session(&workspace).await?;
         timing.finish();
@@ -135,7 +138,13 @@ async fn execute_inner(
     if let Some((runner, _)) = execution.reservation.take() {
         // No controller received this attempt: ownership did not reach its
         // durable checkpoint, so preparation must release the reservation.
-        placement::release(s, &runner).await?;
+        let revision = execution.admission_revision;
+        execution
+            .checkpoint
+            .decide(move |saved, db| {
+                placement::release_before_publication(db, &runner, &revision, saved)
+            })
+            .await?;
     }
     result
 }
@@ -184,6 +193,14 @@ struct Execution<'a> {
     turn: String,
     #[cfg(test)]
     output_probe: Option<stream_tests::OutputProbe>,
+}
+
+/// Prepared manager files and the authority under which they were created.
+struct StagedWorkspace {
+    prepared: Value,
+    state_home: PathBuf,
+    credentials: crate::plugins::run_credentials::RunCredentials,
+    authorization: crate::plugins::run_credentials::Authorization,
 }
 
 /// The prepared execution environment shared by every launch attempt.
@@ -257,6 +274,12 @@ struct RunnerPlan<'a> {
     storage: RunnerStorage<'a>,
     chat: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
+    requires_project_archives: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_native_seed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     environment_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     turn_id: Option<&'a str>,
@@ -268,20 +291,88 @@ struct RunnerStorage<'a> {
     policy: Policy,
 }
 
+/// The managed manager seed is shared by both isolated backends. A saved
+/// provisional descriptor follows the backend selected by durable admission.
+fn bind_prepared_backend(prepared: &mut Value, run: &Value) {
+    let backend = if crate::native::policy::native(&run["snapshot"]["agent"]) {
+        "native"
+    } else {
+        "firecracker"
+    };
+    prepared["backend"] = backend.into();
+    prepared
+        .as_object_mut()
+        .unwrap()
+        .remove(PREPARED_BEFORE_PLACEMENT);
+}
+
 impl Execution<'_> {
-    /// Reserve before preparing paths: VM and native environments differ. Binding
-    /// the concrete backend shares the atomic admission transaction, so retries
-    /// cannot turn an already-created environment into another execution kind.
-    async fn resolve_backend(&mut self) -> Result<()> {
+    /// Bind a concrete backend atomically with admission. If the preferred
+    /// native controller needs reclamation, prepare the manager files first
+    /// so the expiry decision uses this authorized seed.
+    async fn resolve_backend(&mut self, existing: bool) -> Result<Option<StagedWorkspace>> {
         let automatic = policy(&self.run["snapshot"]["agent"])["backend"] == "auto";
         let fresh_environment = self.run["environmentState"] == "expired";
         if !automatic && !fresh_environment {
-            return Ok(());
+            return Ok(None);
         }
+        let rebuild_workspace = fresh_environment
+            || self
+                .checkpoint
+                .read(|checkpoint| automatic && checkpoint.native_preparation_refused_at.is_some())
+                .await;
         let runner = crate::config::id();
         let mut admission = self.run.clone();
         admission["environmentAdmissionRevision"] = self.admission_revision.clone();
-        let placement = placement::reserve(self.s, &admission, &runner).await?;
+        let (placement, mut staged) =
+            match placement::reserve_before_preparation(self.s, &admission, &runner).await? {
+                Some(placement) => (placement, None),
+                None => {
+                    if rebuild_workspace
+                        && self
+                            .checkpoint
+                            .read(|checkpoint| {
+                                checkpoint
+                                    .prepared()
+                                    .is_some_and(|p| p[PREPARED_BEFORE_PLACEMENT] != true)
+                                    || checkpoint.generation.is_none()
+                            })
+                            .await
+                    {
+                        let revision = self.admission_revision.clone();
+                        let id = self.id.clone();
+                        self.checkpoint
+                            .update_and_publish(
+                                |checkpoint| {
+                                    checkpoint.prepared = None;
+                                    checkpoint.workspace_initialized = None;
+                                    checkpoint.generation = Some(crate::config::id());
+                                },
+                                move |db| {
+                                    let current = db
+                                        .run(&id)?
+                                        .ok_or_else(|| Error::not_found("Run not found"))?;
+                                    crate::environment_expiration::require_admission_revision(
+                                        &current, &revision,
+                                    )
+                                },
+                            )
+                            .await?;
+                    }
+                    let staged = self.stage_workspace(existing, true).await?;
+                    self.prepare_chat_inputs().await?;
+                    let placement = placement::reserve_prepared(
+                        self.s,
+                        &admission,
+                        &runner,
+                        &self.directory,
+                        &staged.prepared,
+                        &staged.authorization,
+                    )
+                    .await?;
+                    (placement, Some(staged))
+                }
+            };
         self.reservation = Some((runner.clone(), placement.clone()));
         *self.run = self.s.store.run(&self.id).await?;
         if !execution::uses_vm(self.run, &self.s.config) {
@@ -289,7 +380,7 @@ impl Execution<'_> {
             // Keep the selected backend, but never give recovery a node to contact.
             placement::release(self.s, &runner).await?;
             self.reservation = None;
-            if fresh_environment {
+            if rebuild_workspace || staged.is_some() {
                 let revision = self.admission_revision.clone();
                 let id = self.id.clone();
                 let generation = crate::config::id();
@@ -314,7 +405,7 @@ impl Execution<'_> {
                     )
                     .await?;
             }
-            return Ok(());
+            return Ok(None);
         }
         let saved_runner = runner.clone();
         let state = self.s.store.run_state(&self.id).await?;
@@ -323,10 +414,17 @@ impl Execution<'_> {
         let id = self.id.clone();
         let revision = self.admission_revision.clone();
         let generation = crate::config::id();
+        if let Some(staged) = staged.as_mut() {
+            bind_prepared_backend(&mut staged.prepared, self.run);
+        }
+        let prepared = staged.as_ref().map(|staged| staged.prepared.clone());
+        let publication = staged.as_ref().map(|staged| staged.authorization.clone());
         self.checkpoint
             .update_and_publish(
                 |checkpoint| {
-                    if fresh_environment {
+                    if let Some(prepared) = prepared {
+                        checkpoint.prepared = Some(Some(prepared));
+                    } else if rebuild_workspace {
                         checkpoint.prepared = None;
                         checkpoint.workspace_initialized = None;
                         checkpoint.generation = Some(generation);
@@ -347,11 +445,14 @@ impl Execution<'_> {
                     if !current["cancelRequestedAt"].is_null() {
                         return Err(Error::conflict("Execution stopped before preparation."));
                     }
+                    if let Some(authorization) = publication {
+                        authorization.authorize_in(db)?;
+                    }
                     Ok(())
                 },
             )
             .await?;
-        Ok(())
+        Ok(staged)
     }
 
     fn stopping(&self) -> bool {
@@ -479,15 +580,22 @@ impl Execution<'_> {
         Ok(())
     }
 
-    async fn prepare(&mut self, existing: bool) -> Result<Workspace> {
+    async fn prepare(
+        &mut self,
+        existing: bool,
+        staged: Option<StagedWorkspace>,
+    ) -> Result<Workspace> {
         let s = self.s;
         let mut timing = Operation::new("workspace_prepare", &self.id, "execution");
-        let (prepared, credentials, authorization) = self.prepare_execution(existing).await?;
-        // Plugin credentials written into the run are masked wherever they appear.
-        self.sensitive.extend(credentials.secrets.iter().cloned());
-        timing.next("account_home");
-        authorization.recheck().await?;
-        let state_home = self.prepare_state_home(&prepared).await?;
+        let StagedWorkspace {
+            prepared,
+            credentials,
+            authorization,
+            state_home,
+        } = match staged {
+            Some(staged) => staged,
+            None => self.stage_workspace(existing, false).await?,
+        };
         let patch = crate::runs::RunChanges {
             workspace: Some(serde_json::from_value(prepared["cwd"].clone())?),
             placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
@@ -579,14 +687,11 @@ impl Execution<'_> {
     }
 
     /// Prepares the workspace, or restores the one saved before a restart.
-    async fn prepare_execution(
-        &self,
+    async fn stage_workspace(
+        &mut self,
         existing: bool,
-    ) -> Result<(
-        Value,
-        crate::plugins::run_credentials::RunCredentials,
-        crate::plugins::run_credentials::Authorization,
-    )> {
+        before_placement: bool,
+    ) -> Result<StagedWorkspace> {
         let s = self.s;
         if existing && self.checkpoint.read(|c| c.prepared().is_none()).await {
             // A fresh generation keeps a half-prepared workspace from being reused.
@@ -610,9 +715,13 @@ impl Execution<'_> {
             crate::plugins::run_credentials::Authorization::new(s, authority, &credentials);
         let prepared = match saved.prepared() {
             Some(prepared) => {
+                let mut prepared = prepared.clone();
+                if prepared[PREPARED_BEFORE_PLACEMENT] == true {
+                    bind_prepared_backend(&mut prepared, self.run);
+                }
                 execution::restore_authorized(
                     self.run,
-                    prepared.clone(),
+                    prepared,
                     &s.config,
                     &credentials,
                     &authorization,
@@ -632,7 +741,10 @@ impl Execution<'_> {
                 .await?
             }
         };
-        let saved_prepared = prepared.clone();
+        let mut saved_prepared = prepared.clone();
+        if before_placement {
+            saved_prepared[PREPARED_BEFORE_PLACEMENT] = true.into();
+        }
         let publication = authorization.clone();
         let id = self.id.clone();
         let revision = self.admission_revision.clone();
@@ -648,8 +760,16 @@ impl Execution<'_> {
                 },
             )
             .await?;
+        // Plugin credentials written into the run are masked wherever they appear.
+        self.sensitive.extend(credentials.secrets.iter().cloned());
         authorization.recheck().await?;
-        Ok((prepared, credentials, authorization))
+        let state_home = self.prepare_state_home(&prepared).await?;
+        Ok(StagedWorkspace {
+            prepared,
+            state_home,
+            credentials,
+            authorization,
+        })
     }
 
     async fn prepare_state_home(&mut self, prepared: &Value) -> Result<PathBuf> {
@@ -770,13 +890,7 @@ impl Execution<'_> {
                     let message = error.message.clone();
                     self.checkpoint
                         .update_and_publish(
-                            |saved| {
-                                saved.completed = Some(false);
-                                saved.provider_failed = Some(true);
-                                saved.terminal_code = Some(None);
-                                saved.last_error = Some(Some(error.message.clone()));
-                                saved.retry_cause = Some(cause);
-                            },
+                            |saved| saved.record_manager_startup_failure(&error, cause),
                             move |db| {
                                 db.event(&id, &EventKind::TurnFailed, &message, Some(&failure))
                             },
@@ -927,7 +1041,7 @@ impl Execution<'_> {
                 Box::pin(self.supervise(workspace, launch, log_total, paid_retry)).await?;
             let receipt =
                 if workspace.env.contains_key("CAIRN_PROVIDER_TURN") && exit.code == Some(0) {
-                    let receipt = super::held::turn_receipt(s, &self.id, &self.turn).await?;
+                    let receipt = super::held::turn_receipt(s, &self.id, &self.turn, false).await?;
                     if receipt.code != 0 {
                         return Err(Error::unavailable(
                             "Provider turn failed despite successful client exit.",
@@ -975,8 +1089,7 @@ impl Execution<'_> {
                     // controller result. Nonzero process statuses are ambiguous: local
                     // errors, panics, signals and worker stops share the same channel.
                     // Only a read of this attempt can establish their provenance.
-                    c.terminal_code =
-                        (exit.code == Some(0) && receipt.is_none()).then_some(Some(0));
+                    c.record_relay_exit(exit.code, receipt.is_some());
                     if let Some(receipt) = &receipt {
                         c.held_environment = Some(super::checkpoint::HeldEnvironment {
                             attempt: receipt.attempt_id.clone(),

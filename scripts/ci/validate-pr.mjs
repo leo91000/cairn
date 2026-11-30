@@ -6,7 +6,10 @@ import { isolateTestCredentials } from '../dev/test-environment.mjs'
 const root = fileURLToPath(new URL('../..', import.meta.url))
 
 export const suites = {
-  quality: [['pnpm', 'check']],
+  quality: [
+    ['pnpm', 'check'],
+    ['python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-p', 'test_microvm_docker_service.py', '-v'],
+  ],
   contracts: [
     ['pnpm', 'check:contracts'],
     ['apps/android/gradlew', '-p', 'scripts/contracts-kotlin', 'spotlessCheck', 'test', '--no-daemon'],

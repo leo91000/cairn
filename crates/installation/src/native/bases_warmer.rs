@@ -36,9 +36,17 @@ struct Queue {
 #[derive(Default)]
 pub(crate) struct Warmer {
     queue: Mutex<Queue>,
+    capacity: Arc<Mutex<super::capacity::Capacity>>,
 }
 
 impl Warmer {
+    pub(super) fn new(capacity: Arc<Mutex<super::capacity::Capacity>>) -> Self {
+        Self {
+            queue: Mutex::default(),
+            capacity,
+        }
+    }
+
     pub async fn wait_idle(&self) {
         while self.queue.lock().await.running {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -172,6 +180,15 @@ impl Warmer {
             };
             drop(priority);
             drop(limits);
+            // A foreground startup registers its allowance under this same
+            // storage gate. Speculative copies must leave active grants intact.
+            if super::disk::active_allowances_only(&bases.state)
+                && !self.capacity.lock().await.attempts.is_empty()
+            {
+                drop(owner);
+                self.retry(job).await;
+                continue;
+            }
             let build_stop = stop.child_token();
             let cancellation = build_stop.clone().drop_guard();
             let (watched_state, watched_stop) = (bases.state.clone(), build_stop.clone());
@@ -189,6 +206,8 @@ impl Warmer {
                     if !worker.can_warm(&work.archives, work.disk_mib).await? {
                         return Ok(());
                     }
+                    let _background_write =
+                        super::disk::begin_independent_storage_write(&worker.state).await?;
                     let policy =
                         match tokio::fs::read(worker.state.join("storage-policy.json")).await {
                             Ok(bytes) => crate::storage::policy::from_persisted(&bytes)?,

@@ -37,7 +37,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -66,6 +66,34 @@ const DISK_RELEASE_WAIT: Duration = Duration::from_secs(120);
 
 const DISK_WAIT_TIMEOUT: &str =
     "Native disk ownership was not released before the preparation deadline.";
+
+fn disk_retirement_busy() -> Error {
+    Error::coded(
+        503,
+        crate::nodes::disk_capacity::NATIVE_DISK_RETIRING,
+        "Shared node resources are under pressure.",
+    )
+}
+
+async fn wait_for_disk_retirement(retirements: &mut watch::Receiver<usize>) {
+    drop(retirements.wait_for(|pending| *pending > 0).await);
+}
+
+/// Publish the intent before waiting for disk ownership and clear it on every exit.
+struct PendingDiskRetirement<'a>(&'a watch::Sender<usize>);
+
+impl<'a> PendingDiskRetirement<'a> {
+    fn begin(pending: &'a watch::Sender<usize>) -> Self {
+        pending.send_modify(|count| *count += 1);
+        Self(pending)
+    }
+}
+
+impl Drop for PendingDiskRetirement<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
 
 fn disk_admission_deadline(plan: &Value, wait: Duration) -> (tokio::time::Instant, bool) {
     let execution_wait = plan["expires"].as_i64().map(|until| {
@@ -159,7 +187,7 @@ struct Attempt {
 struct PreparationSpace {
     incoming: u64,
     spare: bool,
-    usage_sample: (u64, std::time::Instant),
+    usage_sample: (disk::Usage, std::time::Instant),
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -298,13 +326,15 @@ struct Controller {
     mounted: Arc<Mutex<HashMap<String, Arc<block::Handle>>>>,
     leases: Arc<Mutex<HashMap<String, u64>>>,
     admission: Arc<Mutex<()>>,
+    starting: Arc<crate::nodes::coordination::Coordination>,
+    disk_retirements: watch::Sender<usize>,
     exclusive: Arc<Mutex<Ledger>>,
     base_warmer: Arc<super::bases_warmer::Warmer>,
     budget: Arc<Mutex<Value>>,
     storage_policy: crate::storage::policy::Control,
     mode: Arc<Mutex<Value>>,
     changed: Arc<Notify>,
-    log_lock: Arc<Mutex<()>>,
+    log_lock: Arc<Mutex<uuid::Uuid>>,
     telemetry: health::Telemetry,
     bootstrap: bootstrap::Registry,
     stop: CancellationToken,
@@ -584,6 +614,7 @@ impl Controller {
     async fn start_storage(&self, id: &str, plan: &Value) -> Result<disk::StorageGuard> {
         let (deadline, time_limited) = disk_admission_deadline(plan, DISK_RELEASE_WAIT);
         let waiting = disk::observed_lock(&self.state, "native_storage_admission", id);
+        let mut retirements = self.disk_retirements.subscribe();
         tokio::pin!(waiting);
         let mut acquired = None;
         loop {
@@ -627,6 +658,9 @@ impl Controller {
                 () = tokio::time::sleep_until(deadline) => {
                     return Err(self.disk_admission_timeout(id, time_limited).await);
                 }
+                () = wait_for_disk_retirement(&mut retirements) => {
+                    return Err(disk_retirement_busy());
+                }
                 result = &mut waiting => acquired = Some(result?),
                 () = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
@@ -635,14 +669,20 @@ impl Controller {
 
     async fn start(&self, id: &str) -> Result<()> {
         uuid(id)?;
-        let waiting = self.bootstrap.begin(id);
-        let _admission = self.admission.lock().await;
-        // Drop this scope before releasing admission, including on cancellation.
-        // A queued duplicate may then observe the preceding rejected invocation.
-        let mut observation = waiting;
-        if observation.disabled() {
-            observation = self.bootstrap.begin(id);
-        }
+        // A duplicate must never receive a no-start proof while its predecessor
+        // may still activate this same attempt.
+        let _attempt = self.starting.lock(id).await;
+        let mut observation = self.bootstrap.begin(id);
+        let active = self.active.lock().await.contains_key(id);
+        let mut retirements = self.disk_retirements.subscribe();
+        let _admission = tokio::select! {
+            biased;
+            () = wait_for_disk_retirement(&mut retirements), if !active => {
+                observation.rejected();
+                return Err(disk_retirement_busy());
+            }
+            admission = self.admission.lock() => admission,
+        };
         let result = self.start_observed(id, &mut observation).await;
         if result.is_err() {
             observation.rejected();
@@ -667,7 +707,9 @@ impl Controller {
         if self.active.lock().await.len() as u64
             >= self.budget.lock().await["slots"].as_u64().unwrap_or(0)
         {
-            return Err(Error::unavailable("The native execution slot is occupied."));
+            return Err(Error::unavailable(
+                crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
+            ));
         }
         let trace = observation.trace();
         trace.phase(Phase::Plan);
@@ -676,7 +718,7 @@ impl Controller {
         observation.context(text(&plan, "runId"), plan["runtimeId"].as_str());
         mode::check_plan(&*self.mode.lock().await, &plan)?;
         let resources: crate::nodes::Resources = serde_json::from_value(plan["resources"].clone())?;
-        resources.validate().map_err(Error::bad)?;
+        super::validate_launch_resources(&resources)?;
         let budget: crate::nodes::Resources =
             serde_json::from_value(self.budget.lock().await["limits"].clone())?;
         if resources.cpu > budget.cpu
@@ -690,7 +732,7 @@ impl Controller {
         trace.phase(Phase::StorageAdmission);
         let disk = self.start_storage(id, &plan).await?;
         trace.phase(Phase::PoolAccounting);
-        let space = self.check_preparation_space(&plan).await?;
+        let space = self.check_preparation_space(&plan, true).await?;
         let pool = workspace::data_root(&self.state);
         let filesystem = if pool.try_exists()? {
             &pool
@@ -728,10 +770,10 @@ impl Controller {
         // are both visible. An admitted spare also keeps the gate until its
         // claim is recorded so a peer cannot claim or retire it.
         let spare_guard = space.spare.then_some(disk);
-        let (used, observed) = space.usage_sample;
+        let (usage, observed) = space.usage_sample;
         let ready_usage = space
             .spare
-            .then_some((used.saturating_add(space.incoming), observed));
+            .then_some((usage.total.saturating_add(space.incoming), observed));
         let (controller, id) = (self.clone(), id.to_owned());
         let observation = Arc::new(std::mem::take(observation));
         let (lease_controller, lease_id, lease_stop) =
@@ -1028,7 +1070,7 @@ impl Controller {
         bytes: &[u8],
         purpose: LogPurpose,
     ) -> Result<()> {
-        let _log = self.log_lock.lock().await;
+        let mut log = self.log_lock.clone().lock_owned().await;
         let mut file = tokio::fs::OpenOptions::new()
             .append(true)
             .open(self.file(id, "log"))
@@ -1037,28 +1079,44 @@ impl Controller {
             let reason = crate::runner::TerminalReason::NativeOutputLimit;
             // A failed best-effort diagnostic cannot become the initiating cause.
             // One fixed metadata write at an execution guard, never per frame.
-            if purpose == LogPurpose::Execution
-                && let Err(error) = self.record_terminal_reason(id, reason).await
-            {
-                tracing::warn!(
-                    status = error.status,
-                    "Native terminal reason could not be saved"
-                );
+            if purpose == LogPurpose::Execution {
+                *log = uuid::Uuid::new_v4();
+                let controller = self.clone();
+                let id = id.to_owned();
+                let saved = tokio::spawn(async move {
+                    let _log = log;
+                    controller.record_terminal_reason(&id, reason).await
+                })
+                .await
+                .map_err(Error::internal)
+                .and_then(std::convert::identity);
+                if let Err(error) = saved {
+                    tracing::warn!(
+                        status = error.status,
+                        "Native terminal reason could not be saved"
+                    );
+                }
             }
             // A metadata I/O failure must not replace the original budget error.
             return Err(Error::bad(reason.message()));
         }
-        wire::write(
-            &mut file,
-            &serde_json::to_value(Event::Output {
-                stderr,
-                data: STANDARD.encode(bytes),
-            })?,
-        )
-        .await?;
-        file.flush().await?;
-        self.changed.notify_waiters();
-        Ok(())
+
+        let event = Event::Output {
+            stderr,
+            data: STANDARD.encode(bytes),
+        };
+        let changed = self.changed.clone();
+        *log = uuid::Uuid::new_v4();
+        // Once admitted, keep the observation fence until the buffered write
+        // drains, including when a stop aborts the calling output reader.
+        tokio::spawn(async move {
+            let _log = log;
+            wire::write(&mut file, &event).await?;
+            changed.notify_waiters();
+            Ok(())
+        })
+        .await
+        .map_err(Error::internal)?
     }
 
     async fn output(
@@ -1161,7 +1219,7 @@ impl Controller {
             let result: Result<(bool, block::Mounted)> = async {
                 trace.phase(Phase::PoolAccounting);
                 if workspace_owner.is_none() {
-                    self.check_preparation_space(plan).await?;
+                    self.check_preparation_space(plan, false).await?;
                 }
                 trace.phase(Phase::FilesystemInitialize);
                 let from_base = self
@@ -2133,6 +2191,9 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         mode["error"] = error.message.into();
         atomic_write(&state.join(mode::FILE), &serde_json::to_vec(&mode)?).await?;
     }
+    let capacity = Arc::new(Mutex::new(
+        super::capacity::Capacity::with_reclamation_stop(stop.clone()),
+    ));
     let controller = Controller {
         bootstrap: bootstrap::Registry::new(
             crate::nodes::component_runtime(),
@@ -2146,16 +2207,18 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         data,
         state,
         active: Arc::default(),
-        capacity: Arc::default(),
+        capacity: Arc::clone(&capacity),
         mounted: Arc::default(),
         leases: Arc::default(),
         admission: Arc::default(),
+        starting: Arc::default(),
+        disk_retirements: watch::channel(0).0,
         exclusive: Arc::default(),
-        base_warmer: Arc::default(),
+        base_warmer: Arc::new(super::bases_warmer::Warmer::new(capacity)),
         budget: Arc::new(Mutex::new(budget)),
         mode: Arc::new(Mutex::new(mode)),
         changed: Arc::default(),
-        log_lock: Arc::default(),
+        log_lock: Arc::new(Mutex::new(uuid::Uuid::new_v4())),
         telemetry: health::Telemetry::default(),
         stop: stop.clone(),
         identity,

@@ -109,6 +109,12 @@ const toolQuery = ref('')
 const toolFilter = ref<'all' | 'on' | 'off'>('all')
 const effectFilter = ref<ToolEffect | 'any'>('any')
 const callbackUrl = computed(() => connection.value?.callbackUrl || mcpCallbackUrl())
+const oauthSettingsOpen = ref(route.query.oauthSettings === '1')
+
+watch(() => route.query.oauthSettings, (value) => {
+  if (value === '1')
+    oauthSettingsOpen.value = true
+})
 
 const titles: Record<Section, string> = {
   'server': 'Server',
@@ -459,8 +465,15 @@ async function copy(text: string, what: string) {
   }
 }
 
-function open(target?: Section) {
-  void router.push({ query: target ? { section: target } : {} })
+function open(target?: Section, showOAuthSettings = false) {
+  if (showOAuthSettings)
+    oauthSettingsOpen.value = true
+  const query: Record<string, string> = {}
+  if (target)
+    query.section = target
+  if (showOAuthSettings)
+    query.oauthSettings = '1'
+  void router.push({ query })
 }
 
 onBeforeRouteLeave((to) => {
@@ -677,6 +690,12 @@ const accountState = computed(() => {
               <template v-else>
                 {{ connection.error || 'The last check failed.' }}
               </template>
+              <span v-if="health !== 'off' && connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="mt-1.5 block text-xs text-muted">
+                If the provider stops sign-in, return here and enter its registered client ID in
+                <button type="button" class="font-semibold text-accent hover:underline" @click="open('sign-in', true)">
+                  OAuth settings
+                </button>.
+              </span>
             </p>
             <UiButton
               v-if="fix === 'sign-in'"
@@ -899,13 +918,26 @@ const accountState = computed(() => {
                 >
                   <Icon :name="LogIn" :size="14" />{{ connection.state === 'connected' ? 'Reconnect' : 'Sign in' }}
                 </UiButton>
+                <p v-if="connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="w-full text-xs text-muted">
+                  If the provider stops sign-in, enter its registered client ID in
+                  <button type="button" class="font-semibold text-accent hover:underline" @click="oauthSettingsOpen = true">
+                    OAuth settings
+                  </button>.
+                </p>
               </div>
-              <details class="rounded-xl border border-line px-4 py-3" :open="!!draft.clientId || !!draft.scopes">
+              <details
+                class="rounded-xl border border-line px-4 py-3"
+                :open="oauthSettingsOpen || !!draft.clientId || !!draft.scopes"
+                @toggle="oauthSettingsOpen = ($event.target as HTMLDetailsElement).open"
+              >
                 <summary class="cursor-pointer text-[13px] font-semibold text-muted">
                   OAuth client and scopes <span class="font-normal text-subtle">· automatic when empty</span>
                 </summary>
                 <div class="mt-3 grid gap-4">
-                  <label>Client ID<input v-model="draft.clientId" placeholder="Automatic registration when supported"></label>
+                  <div class="grid gap-1">
+                    <label>Client ID<input v-model="draft.clientId" placeholder="Automatic when supported"></label>
+                    <small class="text-2xs text-muted">If the provider refuses the automatic client, enter the client ID it issued.</small>
+                  </div>
                   <label>Client secret<input
                     v-model="draft.clientSecret"
                     type="password"
@@ -913,7 +945,7 @@ const accountState = computed(() => {
                     :placeholder="connection.hasClientSecret && !endpointChanged ? 'Saved · leave blank to keep' : 'Only if your provider requires it'"
                   ></label>
                   <label>Scopes<input v-model="draft.scopes" placeholder="Optional, separated by spaces"></label>
-                  <label>Callback URL
+                  <label v-if="callbackUrl">Callback URL
                     <span class="copy-field flex items-center rounded-lg border border-line pr-1.25"><input readonly :value="callbackUrl"><button
                       type="button"
                       :class="twMerge(iconButton, 'icon-button')"

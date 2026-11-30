@@ -30,7 +30,12 @@ const email = computed(() => props.email || '')
 
 const parameters = Object.fromEntries(new URLSearchParams(location.search))
 const details = ref<{
-  client: { client_id: string, client_name: string, redirect_uri: string }
+  client: {
+    client_id: string
+    client_name: string
+    client_domain?: string
+    redirect_uri: string
+  }
   scopes: string[]
   installations: Array<{ id: string, name: string, online: boolean }>
   confirmationRequired?: boolean
@@ -224,6 +229,12 @@ function handleConfirmed() {
             <span class="text-[11px] font-medium text-warning/90">
               Self-declared name · verify destination
             </span>
+          </div>
+          <div v-if="details.client.client_domain" class="mb-2 min-w-0 rounded-[9px] border border-line bg-surface px-3 py-2">
+            <div class="mb-1 text-xs text-muted">
+              Client domain
+            </div>
+            <bdi dir="ltr" class="block font-mono text-xs font-semibold text-ink wrap-anywhere">{{ details.client.client_domain }}</bdi>
           </div>
           <div class="min-w-0 rounded-[9px] border border-line bg-surface px-3 py-2">
             <div class="mb-1 flex flex-wrap items-center gap-1.5 text-xs text-muted">
