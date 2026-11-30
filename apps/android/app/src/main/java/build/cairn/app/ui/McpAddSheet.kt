@@ -319,6 +319,7 @@ internal fun McpAddSheet(
     fun needsPrivate(server: McpDraft) =
         server.transport == "http" &&
             (looksPrivate(server.url) ||
+                privateAllowed[server.key] == true ||
                 // While a server is probed again, its last answer keeps the switch in place.
                 (detected[server.key]?.privateNetwork ?: knownConfigPrivate[server.key]) == true)
 
@@ -375,7 +376,7 @@ internal fun McpAddSheet(
             .orEmpty()
     val privateAddress =
         single?.transport == "http" &&
-            (looksPrivate(single.url) || (probe?.privateNetwork ?: knownPrivate))
+            (looksPrivate(single.url) || allowPrivate || (probe?.privateNetwork ?: knownPrivate))
     val selected = drafts.filter { it.key in chosen && existing(it) == null && !it.unsupported() }
     val missingSingle = env.count { it.key.isNotBlank() && it.value.isEmpty() }
     val missingConfig = selected.sumOf { it.missing(detected[it.key]) }

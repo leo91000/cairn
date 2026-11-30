@@ -265,7 +265,7 @@ function needsToken(server: McpDraft) {
 }
 
 function needsPrivate(server: McpDraft) {
-  return server.transport === 'http' && (looksPrivate(server.url) || !!knownConfigPrivate.value[server.key])
+  return server.transport === 'http' && (looksPrivate(server.url) || !!knownConfigPrivate.value[server.key] || !!privateAllowed.value[server.key])
 }
 
 function allowPrivateFor(server: McpDraft, allowed: boolean) {
@@ -279,7 +279,7 @@ onBeforeUnmount(() => {
   clearTimeout(slowConfigTimer)
 })
 
-const privateAddress = computed(() => single.value?.transport === 'http' && (looksPrivate(single.value.url) || (probe.value?.privateNetwork ?? knownPrivate.value)))
+const privateAddress = computed(() => single.value?.transport === 'http' && (looksPrivate(single.value.url) || allowPrivate.value || (probe.value?.privateNetwork ?? knownPrivate.value)))
 const host = computed(() => {
   try {
     return single.value ? new URL(single.value.url).host : ''
