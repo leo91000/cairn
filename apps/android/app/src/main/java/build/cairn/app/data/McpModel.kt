@@ -61,7 +61,7 @@ fun groupTools(tools: List<McpTool>): List<ToolGroup> {
     val other = mutableListOf<McpTool>()
     val result = mutableListOf<ToolGroup>()
     for ((key, members) in groups) {
-        if (members.size < 2) other += members
+        if (key.isEmpty() || members.size < 2) other += members
         else result += ToolGroup(key, groupLabel(key), members)
     }
 

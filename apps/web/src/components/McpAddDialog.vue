@@ -106,10 +106,12 @@ let probeSequence = 0
 // A pasted configuration: each server keeps its own values and detected sign-in.
 const drafts = ref<McpDraft[]>([])
 const chosen = ref<string[]>([])
-const detected = reactive(new Map<string, ProbeMcpOutput | 'probing'>())
+const detected = reactive(new Map<string, ProbeMcpOutput | 'probing' | 'unavailable'>())
 const submittedConfigProbes = reactive(new Map<string, ProbeMcpOutput | null>())
 const configProbes = new Map<string, number>()
 let configSequence = 0
+const configProbeQueue: (() => Promise<void>)[] = []
+let activeConfigProbes = 0
 const slowConfig = ref(false)
 let slowConfigTimer: ReturnType<typeof setTimeout> | undefined
 const configNetworkProbes = reactive(new Map<string, ProbeMcpOutput>())
@@ -331,6 +333,7 @@ watch(allowPrivate, () => {
 watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts) : '', (key) => {
   // A new parse or leaving config mode invalidates every probe still running for the previous one.
   configProbes.clear()
+  configProbeQueue.length = 0
   detected.clear()
   privateAllowed.clear()
   configClientIds.clear()
@@ -348,6 +351,20 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
     detectConfig(server)
 })
 
+function runQueuedConfigProbe() {
+  // Keep the remaining relay slots available for saves and unrelated installation traffic.
+  if (activeConfigProbes >= 4)
+    return
+  const next = configProbeQueue.shift()
+  if (!next)
+    return
+  activeConfigProbes++
+  void next().finally(() => {
+    activeConfigProbes--
+    runQueuedConfigProbe()
+  })
+}
+
 /** Probes a pasted server, without private network access until the person grants it. */
 function detectConfig(server: McpDraft) {
   // Probes never send credentials: a server with a token is still checked for private access.
@@ -361,18 +378,26 @@ function detectConfig(server: McpDraft) {
   // Only the latest probe of a server counts, e.g. after private access was allowed.
   const sequence = ++configSequence
   configProbes.set(server.key, sequence)
-  void inspect(server.url, privateAllowed.get(server.key) === true)
-    .then((result) => {
-      if (!sameCreateScope() || configProbes.get(server.key) !== sequence || submittedConfigProbes.has(creationKey(server)))
-        return
-      detected.set(server.key, result)
-      // Kept while the server is probed again, so its private-network switch stays in place.
-      configNetworkProbes.set(server.key, result)
-    })
-    .catch(() => {
-      if (configProbes.get(server.key) === sequence)
-        detected.delete(server.key)
-    })
+  const allowed = privateAllowed.get(server.key) === true
+  const latest = () => sameCreateScope() && configProbes.get(server.key) === sequence
+    && !submittedConfigProbes.has(creationKey(server))
+  configProbeQueue.push(async () => {
+    if (!latest())
+      return
+    try {
+      const result = await inspect(server.url, allowed)
+      if (latest()) {
+        detected.set(server.key, result)
+        // Kept while the server is probed again, so its private-network switch stays in place.
+        configNetworkProbes.set(server.key, result)
+      }
+    }
+    catch {
+      if (latest())
+        detected.set(server.key, 'unavailable')
+    }
+  })
+  runQueuedConfigProbe()
 }
 
 /** Servers that need changes in the pasted configuration before they can be added. */
@@ -396,6 +421,8 @@ function detectedAuth(result: ProbeMcpOutput | null) {
 }
 
 function configProbeFailed(server: McpDraft) {
+  if (detected.get(server.key) === 'unavailable')
+    return true
   const result = probeOf(server)
   if ((server.token || server.tokenMissing || usesAnonymousImport(server)) && privateOAuthOnly(result))
     return false
@@ -464,6 +491,8 @@ onBeforeUnmount(() => {
   clearTimeout(probeTimer)
   clearTimeout(slowTimer)
   clearTimeout(slowConfigTimer)
+  configProbeQueue.length = 0
+  configProbes.clear()
 })
 
 const mayUseOAuth = computed(() => !authChosen.value || auth.value === 'oauth')
@@ -1268,6 +1297,7 @@ function endpoint(server: McpDraft) {
               <span v-else-if="requiresPrivateForImport(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
               <span v-else-if="configProbingFor(server)" class="text-muted">Checking…</span>
+              <span v-else-if="detected.get(server.key) === 'unavailable'" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Check unavailable</span>
               <span v-else-if="probeOf(server)?.skipped" class="text-muted">Test after adding</span>
               <span v-else-if="!server.token && !usesAnonymousImport(server) && detectedAuth(probeOf(server)) === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else-if="configProbeFailed(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning" :title="probeOf(server)?.error || undefined">Unreachable</span>
@@ -1284,7 +1314,7 @@ function endpoint(server: McpDraft) {
                 v-if="configProbeFailed(server) && !requiresPrivateForImport(server)"
                 class="col-span-2 col-start-3 m-0 text-2xs text-warning phone:col-span-3 phone:col-start-2"
               >
-                {{ probeOf(server)?.error || 'The server did not answer.' }}
+                {{ probeOf(server)?.error || 'Could not verify this server’s sign-in.' }}
               </p>
               <div v-for="variable in server.env.filter(item => item.missing)" :key="variable.key" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
                 <span class="shrink-0 font-mono text-2xs">{{ variable.key }}</span>

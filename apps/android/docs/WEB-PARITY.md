@@ -179,6 +179,8 @@ Both clients distinguish a private MCP address from a private OAuth provider, so
 a bearer token for a public MCP does not require access to unused OAuth endpoints.
 An imported server with an anonymously verified public catalogue also offers a per-row
 choice to add it without OAuth sign-in.
+Both clients inspect at most four pasted servers at a time and identify rows whose
+sign-in check was unavailable.
 Without CIMD, a private automatic OAuth registration endpoint prompts for private access
 or a registered client ID before an OAuth connection is added. Both the single-URL
 form and individual imported server rows support that choice.

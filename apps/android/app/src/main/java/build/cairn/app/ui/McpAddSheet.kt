@@ -43,6 +43,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -350,6 +352,8 @@ internal fun McpAddSheet(
     var configWindow by remember { mutableIntStateOf(0) }
     // The last answer about private access of each pasted server, kept while it is probed again.
     var configNetworkProbes by remember { mutableStateOf(emptyMap<String, ProbeMcpOutput>()) }
+    val configProbeSlots = remember { Semaphore(4) }
+    var unavailableConfigProbes by remember { mutableStateOf(emptySet<String>()) }
     var generation by remember { mutableIntStateOf(0) }
     // The latest probe of each pasted server: only it may set the server's detection.
     val probeSequences = remember { mutableMapOf<String, Int>() }
@@ -572,21 +576,28 @@ internal fun McpAddSheet(
                 probeSequences[server.key] == sequence &&
                 key !in submission.submittedConfigProbes
         detected = detected + (server.key to null)
+        unavailableConfigProbes = unavailableConfigProbes - server.key
         configWindow++
         scope.launch {
-            if (!vm.isCurrentMcpTarget(sheetTarget)) return@launch
-            try {
-                val result =
-                    sheetTarget.probeMcp(
-                        ProbeMcpInput(url = server.url, allowPrivateNetwork = allowed)
-                    )
-                if (vm.isCurrentMcpTarget(sheetTarget) && latest()) {
-                    detected = detected + (server.key to result)
-                    configNetworkProbes = configNetworkProbes + (server.key to result)
+            // Leave API capacity available for saves and unrelated installation traffic.
+            configProbeSlots.withPermit {
+                if (!vm.isCurrentMcpTarget(sheetTarget) || !latest()) return@withPermit
+                try {
+                    val result =
+                        sheetTarget.probeMcp(
+                            ProbeMcpInput(url = server.url, allowPrivateNetwork = allowed)
+                        )
+                    if (vm.isCurrentMcpTarget(sheetTarget) && latest()) {
+                        detected = detected + (server.key to result)
+                        configNetworkProbes = configNetworkProbes + (server.key to result)
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    if (vm.isCurrentMcpTarget(sheetTarget) && latest()) {
+                        detected = detected - server.key
+                        unavailableConfigProbes = unavailableConfigProbes + server.key
+                    }
                 }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (latest()) detected = detected - server.key
             }
         }
     }
@@ -652,6 +663,7 @@ internal fun McpAddSheet(
             drafts = emptyList()
             detected = emptyMap()
             configNetworkProbes = emptyMap()
+            unavailableConfigProbes = emptySet()
             chosen = emptySet()
             privateAllowed = emptyMap()
             configNames = emptyMap()
@@ -662,6 +674,7 @@ internal fun McpAddSheet(
         generation++
         detected = emptyMap()
         configNetworkProbes = emptyMap()
+        unavailableConfigProbes = emptySet()
         val signature =
             pasteIdentity(
                 wireJson.encodeToString(ListSerializer(McpDraft.serializer()), list),
@@ -1542,6 +1555,7 @@ internal fun McpAddSheet(
                                         else configAnonymous - server.key
                                 },
                                 checking = configProbingFor(server),
+                                checkUnavailable = server.key in unavailableConfigProbes,
                                 toggle = { on ->
                                     chosen = if (on) chosen + server.key else chosen - server.key
                                 },
@@ -1717,6 +1731,7 @@ private fun ImportRow(
     anonymous: Boolean?,
     setAnonymous: (Boolean) -> Unit,
     checking: Boolean,
+    checkUnavailable: Boolean,
     toggle: (Boolean) -> Unit,
     edit: ((McpDraft) -> McpDraft) -> Unit,
 ) {
@@ -1782,6 +1797,8 @@ private fun ImportRow(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                checkUnavailable ->
+                    Pill("Vérification indisponible", signal.warningSoft, signal.warning)
                 detection?.skipped == true -> Text("Test après l’ajout")
                 anonymous != true &&
                     server.token.isEmpty() &&

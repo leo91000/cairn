@@ -408,7 +408,7 @@ async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<
         if let Err(error) = negotiated {
             let recognized = crate::mcp_client::upstream_access_denied(&error)
                 || client.server_info.is_some();
-            if !recognized && initial_metadata.is_none() {
+            if network::requires_private_network(&error) {
                 return Err(error);
             }
             let candidate = ready_oauth_candidate(deadline, server, &endpoint, &resource, initial_metadata, authorize.clone()).await;

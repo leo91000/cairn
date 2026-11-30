@@ -570,7 +570,12 @@ impl Mcps {
             ..Default::default()
         };
         let id = existing.map_or_else(id, str::to_owned);
-        let _guard = self.lock(&id).await;
+        // Creates have no live connection to lock. The transaction serializes receipt lookups.
+        let _guard = if creating {
+            None
+        } else {
+            Some(self.lock(&id).await)
+        };
         authorize.recheck().await?;
         let previous = if creating {
             None

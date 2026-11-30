@@ -676,6 +676,53 @@ test('an import can stay anonymous after verifying an empty public tools catalog
   expect(saved.find(item => item.url === url)).toMatchObject({ auth: 'none', allowPrivateNetwork: false })
 })
 
+test('batch probes leave relay capacity available and report unavailable checks', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  let started = 0
+  let active = 0
+  let maximum = 0
+  await page.route('**/mcps/probe', async (route) => {
+    const request = route.request().postDataJSON()
+    started++
+    active++
+    maximum = Math.max(maximum, active)
+    await release.promise
+    active--
+    if (request.url.endsWith('/32'))
+      return route.fulfill({ status: 503, json: { error: 'Could not verify fixture.' } })
+    await route.fulfill({
+      json: {
+        auth: 'oauth',
+        error: '',
+        name: '',
+        privateNetwork: false,
+        reachable: true,
+        toolCount: 1,
+      },
+    })
+  })
+  try {
+    await page.goto(workspacePath('/mcps'))
+    await authenticateWorkspace(page)
+    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    const mcpServers = Object.fromEntries(Array.from({ length: 33 }, (_, index) => [
+      `fixture-${index}`,
+      { url: `https://batch-probe.example.test/mcp/${index}` },
+    ]))
+    await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({ mcpServers }))
+    await expect.poll(() => started).toBe(4)
+    release.resolve()
+    await expect.poll(() => started).toBe(33)
+    await expect(dialog.getByText('Check unavailable', { exact: true })).toBeVisible()
+    expect(maximum).toBe(4)
+  }
+  finally {
+    release.resolve()
+  }
+})
+
 test('a registered OAuth client bypasses private automatic registration', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.route('**/mcps/probe', route => route.fulfill({

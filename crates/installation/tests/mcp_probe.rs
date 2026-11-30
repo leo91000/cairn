@@ -675,6 +675,68 @@ async fn a_late_catalogue_challenge_does_not_replace_verified_discovery() {
 }
 
 #[tokio::test]
+async fn explicit_sign_in_can_use_well_known_metadata_before_anonymous_mcp_is_available() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route(
+            "/oauth/mcp",
+            post(|Json(request): Json<Value>| async move {
+                if request["method"] == "server/discover" {
+                    Json(json!({
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "error": { "code": -32601, "message": "Method not found" },
+                    }))
+                    .into_response()
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/oauth/mcp",
+            get(resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(authorization_metadata),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+    let endpoint = format!("{origin}/oauth/mcp");
+    let answer = probe(&s, endpoint.clone(), true).await;
+    assert!(!answer.reachable);
+    let item = s
+        .mcp_fixture(
+            json!({
+                "name": "Explicit OAuth",
+                "url": endpoint,
+                "auth": "oauth",
+                "allowPrivateNetwork": true,
+                "clientId": "catalogue-fixture",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let result = s
+        .mcps
+        .connect(&s, item["id"].as_str().unwrap(), "owner")
+        .await
+        .unwrap();
+    assert!(
+        result["url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{origin}/authorize"))
+    );
+}
+
+#[tokio::test]
 async fn explicit_sign_in_can_wait_for_delayed_well_known_metadata() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;

@@ -117,6 +117,12 @@ class McpModelTest {
                 )
                 .map { it.label },
         )
+        val separators =
+            listOf("_", "-", "x_get", "x_list", "y_get", "y_list", "misc").map { tool(it) }
+        assertEquals(
+            listOf("X" to 2, "Y" to 2, OTHER_TOOLS_GROUP to 3),
+            groupTools(separators).map { it.label to it.tools.size },
+        )
     }
 
     private fun agent(

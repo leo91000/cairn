@@ -54,7 +54,7 @@ export function groupTools(tools: McpTool[]): ToolGroup[] {
   const other: McpTool[] = []
   const result: ToolGroup[] = []
   for (const [key, members] of groups) {
-    if (members.length < 2)
+    if (!key || members.length < 2)
       other.push(...members)
     else
       result.push({ key, label: label(key), tools: members })
