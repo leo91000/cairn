@@ -5,7 +5,7 @@ use crate::{
     error::{Error, Result, required},
     mcp_client::Client,
     mcps::{
-        Mcps, callback_url, cancel_pending,
+        Mcps, PROBE_DEADLINE, callback_url, cancel_pending,
         record::{ConnectionState, McpServer, OAuthDiscovery, PendingAuthorization},
     },
     network,
@@ -37,7 +37,6 @@ mod tests;
 
 /// Pending authorizations expire after ten minutes.
 const PENDING_TTL_MS: i64 = 600_000;
-const CATALOGUE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const EXPIRED: &str = "Authorization session expired. Start again from MCPs.";
 pub(crate) const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
 pub(crate) const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider, then replace its OAuth client credentials or remove the saved credentials before connecting again.";
@@ -427,7 +426,7 @@ async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<
             deadline, server, &endpoint, &resource, initial_metadata.clone(), authorize.clone(),
         );
         let inspect_catalogue = async {
-            let result = timeout_at(started + CATALOGUE_DISCOVERY_TIMEOUT, client.discover_anonymous()).await;
+            let result = timeout_at(started + PROBE_DEADLINE, client.discover_anonymous()).await;
             Ok::<_, Error>(CatalogueAdvertisement {
                 metadata: client.auth_challenge().map(advertised_metadata).transpose()?.flatten(),
                 denied: matches!(result, Ok(Err(error)) if crate::mcp_client::upstream_access_denied(&error)),
@@ -435,33 +434,36 @@ async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<
             })
         };
         tokio::pin!(verify_initial, inspect_catalogue);
-        let (initial, observed) = tokio::select! {
+        let (initial, initial_preferred, observed) = tokio::select! {
             initial = &mut verify_initial => {
-                let observed = if initial.is_ok() {
+                let initial_preferred = initial.is_ok() && Instant::now() <= metadata_preference_deadline;
+                let observed = if initial_preferred {
                     timeout_at(preferred_until, &mut inspect_catalogue).await.ok().transpose()?
                 } else {
                     Some(inspect_catalogue.await?)
                 };
-                (Some(initial), observed)
+                (Some(initial), initial_preferred, observed)
             }
             observed = &mut inspect_catalogue => {
                 let observed = observed?;
-                let initial = if !observed.requires_new_metadata(&initial_metadata) {
+                let (initial, initial_preferred) = if !observed.requires_new_metadata(&initial_metadata) {
                     // The initial metadata is the only candidate. An explicit Sign in can wait
                     // longer for that candidate than a best-effort form probe.
-                    Some(verify_initial.await)
+                    (Some(verify_initial.await), false)
                 } else if observed.in_window {
-                    None
+                    (None, false)
                 } else {
-                    timeout_at(metadata_preference_deadline, &mut verify_initial).await.ok()
+                    let result = timeout_at(metadata_preference_deadline, &mut verify_initial).await.ok();
+                    let preferred = result.as_ref().is_some_and(Result::is_ok);
+                    (result, preferred)
                 };
-                (initial, Some(observed))
+                (initial, initial_preferred, Some(observed))
             }
         };
         if let Some(initial) = initial
             && observed.as_ref().is_none_or(|catalogue| {
                 !catalogue.requires_new_metadata(&initial_metadata)
-                    || (initial.is_ok() && !catalogue.in_window)
+                    || (initial_preferred && !catalogue.in_window)
             })
         {
             return initial;

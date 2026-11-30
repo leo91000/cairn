@@ -740,6 +740,72 @@ async fn sign_in_uses_an_explicit_catalogue_challenge_before_stalled_well_known_
 }
 
 #[tokio::test]
+async fn probe_and_sign_in_select_the_same_provider_when_discovery_metadata_answers_late() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route(
+            "/catalogue/mcp",
+            post(|state: State<String>, request: Json<Value>| async {
+                if request["method"] == "tools/list" {
+                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                }
+                protected_catalogue(state, request).await
+            }),
+        )
+        .route(
+            "/catalogue/stale-resource",
+            get(|state: State<String>| async {
+                tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+                catalogue_fallback(state).await
+            }),
+        )
+        .route("/catalogue/resource", get(slow_catalogue_resource))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(authorization_metadata),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/catalogue-issuer",
+            get(|State(origin): State<String>| async move {
+                let Json(mut issuer) = authorization_metadata(State(origin.clone())).await;
+                issuer["issuer"] = json!(format!("{origin}/catalogue-issuer"));
+                issuer["registration_endpoint"] = json!(format!("{origin}/register"));
+                Json(issuer)
+            }),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+    let endpoint = format!("{origin}/catalogue/mcp");
+    let item = s
+        .mcp_fixture(
+            json!({
+                "name": "Late initial metadata", "url": endpoint, "auth": "oauth",
+                "allowPrivateNetwork": true, "clientId": "catalogue-fixture",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (preview, consent) = tokio::join!(
+        probe(&s, endpoint, true),
+        s.mcps.connect(&s, item["id"].as_str().unwrap(), "owner"),
+    );
+    assert_eq!(preview.auth, AuthKind::OAuth);
+    assert_eq!(preview.registration_private_network, Some(true));
+    let consent = consent.unwrap();
+    let url = url::Url::parse(consent["url"].as_str().unwrap()).unwrap();
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "scope" && value == "catalogue")
+    );
+}
+
+#[tokio::test]
 async fn a_late_catalogue_challenge_does_not_replace_verified_discovery() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;

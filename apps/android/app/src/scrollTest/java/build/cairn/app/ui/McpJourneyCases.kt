@@ -1569,7 +1569,7 @@ abstract class McpJourneyCases {
 
     @Test
     fun anActiveEffectFilterCanBeClearedAfterATestRemovesAnnotations() =
-        journey("mcps/${files.id}?section=Tools&oauth=", mcps = listOf(files)) { _, _ ->
+        journey("mcps/${files.id}?section=Tools&oauth=", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-tool-delete_file")
             compose
                 .onNode(
@@ -1579,7 +1579,9 @@ abstract class McpJourneyCases {
                 )
                 .performScrollTo()
                 .performClick()
-            compose.onNodeWithText("Tester").performClick()
+            fixture.mcps[0] =
+                files.copy(tools = listOf(tool("ping")), checkedAt = System.currentTimeMillis())
+            compose.mainClock.advanceTimeBy(3500)
             waitForText("Aucun outil ne correspond.")
             compose.onNodeWithText("Tout effet").performScrollTo().performClick()
             waitForTag("mcp-tool-ping")

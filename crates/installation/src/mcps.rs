@@ -38,7 +38,7 @@ const RESERVED_ENV: [&str; 6] = [
 ];
 
 /// Leave the enclosing relay enough time to return the partial result.
-const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+pub(crate) const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 const OAUTH_METADATA_TIMED_OUT: &str = "The advertised OAuth metadata took too long to answer.";
 
 const PROBE_TIMED_OUT: &str = "The server took too long to answer.";
