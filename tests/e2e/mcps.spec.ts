@@ -1502,6 +1502,42 @@ test('probe errors keep verified sign-in distinct from an undetected one', async
   await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeEnabled()
 })
 
+test('an active effect filter remains clearable when a retest removes annotations', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const created = await workspace.api('/api/mcps', 'POST', {
+    name: 'Effect filter fixture',
+    url: 'https://effects.example.test/mcp',
+  })
+  const tool = {
+    name: 'reset',
+    title: 'Reset',
+    description: null,
+    inputSchema: {},
+  }
+  let tools: (typeof tool & { annotations?: { destructiveHint: boolean } })[] = [{ ...tool, annotations: { destructiveHint: true } }]
+  await page.route(/\/api\/mcps$/, route => route.fulfill({ json: { mcps: [{ ...created, tools }] } }))
+  await page.route('**/test-at-revision', (route) => {
+    tools = [tool]
+    return route.fulfill({
+      json: {
+        ...created,
+        tools,
+        state: 'connected',
+        checkedAt: Date.now(),
+      },
+    })
+  })
+  await page.goto(workspacePath(`/mcps/${created.id}?section=tools`))
+  await authenticateWorkspace(page)
+  const effect = page.getByLabel('Effect', { exact: true })
+  await effect.selectOption('destructive')
+  await expect(page.getByRole('checkbox', { name: /Reset/ })).toBeVisible()
+  await page.getByRole('button', { name: 'Test now', exact: true }).click()
+  await expect(page.getByText('No matching tools.')).toBeVisible()
+  await effect.selectOption('any')
+  await expect(page.getByRole('checkbox', { name: /Reset/ })).toBeVisible()
+})
+
 test('a filtered family control describes and changes the matching tools', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const created = await workspace.api('/api/mcps', 'POST', {

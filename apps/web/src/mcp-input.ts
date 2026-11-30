@@ -130,11 +130,14 @@ function packageName(command: string, args: string[]) {
       .replace(/\.(m?js|ts|py)$/, '')
       .replace(/^(mcp-server-|server-|mcp-)/, '')
       .replace(/(-mcp-server|-mcp|-server)$/, '')
+    if (confidentialNamePart(segment) || confidentialNamePart(stripped))
+      return 'MCP'
     if (stripped && stripped !== 'mcp' && stripped !== 'server')
       return words(stripped)
   }
 
-  return words(segments[0] ?? candidate)
+  const fallback = segments[0] ?? candidate
+  return confidentialNamePart(fallback) ? 'MCP' : words(fallback)
 }
 
 /** A name to start from: the configuration key, the package or the host. */

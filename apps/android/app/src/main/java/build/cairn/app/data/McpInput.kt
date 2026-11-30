@@ -225,11 +225,13 @@ private fun packageName(command: String, args: List<String>): String {
                 .replaceFirst(Regex("\\.(m?js|ts|py)$"), "")
                 .replaceFirst(Regex("^(mcp-server-|server-|mcp-)"), "")
                 .replaceFirst(Regex("(-mcp-server|-mcp|-server)$"), "")
+        if (confidentialNamePart(segment) || confidentialNamePart(stripped)) return "MCP"
         if (stripped.isNotEmpty() && stripped != "mcp" && stripped != "server")
             return words(stripped)
     }
 
-    return words(segments.firstOrNull() ?: candidate)
+    val fallback = segments.firstOrNull() ?: candidate
+    return if (confidentialNamePart(fallback)) "MCP" else words(fallback)
 }
 
 /** A name to start from: the configuration key, the package or the host. */

@@ -1568,6 +1568,20 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun anActiveEffectFilterCanBeClearedAfterATestRemovesAnnotations() =
+        journey("mcps/${files.id}?section=Tools&oauth=", mcps = listOf(files)) { _, _ ->
+            waitForTag("mcp-tool-delete_file")
+            compose
+                .onNode(hasText("Destructif") and hasClickAction())
+                .performScrollTo()
+                .performClick()
+            compose.onNodeWithText("Tester").performClick()
+            waitForText("Aucun outil ne correspond.")
+            compose.onNodeWithText("Tout effet").performScrollTo().performClick()
+            waitForTag("mcp-tool-ping")
+        }
+
+    @Test
     fun toolsFollowAnExplicitPolicyAndAreSavedWithTheRevision() =
         journey("mcps/00000000-0000-4000-8000-00000000b004?section=&oauth=") { fixture, _ ->
             waitForTag("mcp-page")

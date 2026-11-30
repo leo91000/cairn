@@ -88,6 +88,9 @@ class McpInputTest {
             files.args,
         )
         assertEquals("Filesystem", files.name)
+        val credentialPath = "/tmp/abc123def456ghi789jkl012"
+        assertEquals("MCP", command(credentialPath).name)
+        assertNull(savedMcpPaste(credentialPath))
     }
 
     @Test

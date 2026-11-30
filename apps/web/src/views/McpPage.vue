@@ -1198,7 +1198,7 @@ const accountState = computed(() => {
                 compact
               />
               <select
-                v-if="annotated"
+                v-if="annotated || effectFilter !== 'any'"
                 v-model="effectFilter"
                 aria-label="Effect"
                 class="h-9 w-auto py-0!"

@@ -1255,7 +1255,7 @@ private fun ToolsSection(
             }
         }
     }
-    if (tools.any { toolEffect(it) != null })
+    if (effect != null || tools.any { toolEffect(it) != null })
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),

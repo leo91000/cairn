@@ -66,6 +66,9 @@ describe('parseMcpInput', () => {
     expect(parseMcpInput('node -- DEMO12345678901234567890')).toMatchObject({
       draft: { name: 'Node' },
     })
+    expect(parseMcpInput('/tmp/abc123def456ghi789jkl012')).toMatchObject({
+      draft: { name: 'MCP' },
+    })
   })
 
   it('imports every server of a client configuration and asks for placeholders', () => {
