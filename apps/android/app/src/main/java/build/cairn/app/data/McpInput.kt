@@ -282,7 +282,7 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
     if (value !is JsonObject) return null
     val url =
         listOf(value["url"], value["serverUrl"], value["httpUrl"]).firstNotNullOfOrNull {
-            it.string
+            it.string?.trim()?.ifEmpty { null }
         }
     val command = value["command"].string
     val server =

@@ -1971,6 +1971,75 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun privateNetworkGrantsResetWhenSwitchingHostsOrLeavingConfigMode() =
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                probes["http://127.0.0.1:9001/mcp"] =
+                    ProbeMcpOutput(
+                        auth = "none",
+                        error = "",
+                        name = "One",
+                        privateNetwork = true,
+                        reachable = true,
+                        toolCount = 1,
+                    )
+                probes["http://127.0.0.1:9002/mcp"] =
+                    ProbeMcpOutput(
+                        auth = "none",
+                        error = "Private network access is disabled for this connection.",
+                        name = "",
+                        privateNetwork = true,
+                        reachable = false,
+                        toolCount = null,
+                    )
+            },
+        ) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+
+            // Single URL: allowing one private origin must not grant private access to another.
+            compose.onNodeWithTag("mcp-paste").performTextInput("http://127.0.0.1:9001/mcp")
+            waitForText("Autoriser le réseau privé")
+            compose.onNodeWithText("Autoriser le réseau privé").performScrollTo().performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                fixture.bodies("POST /mcps/probe").any {
+                    it["url"]?.jsonPrimitive?.content == "http://127.0.0.1:9001/mcp" &&
+                        it["allowPrivateNetwork"]?.jsonPrimitive?.boolean == true
+                }
+            }
+            compose.onNodeWithTag("mcp-paste").performTextReplacement("http://127.0.0.1:9002/mcp")
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                fixture.bodies("POST /mcps/probe").any {
+                    it["url"]?.jsonPrimitive?.content == "http://127.0.0.1:9002/mcp"
+                }
+            }
+            assertTrue(
+                fixture
+                    .bodies("POST /mcps/probe")
+                    .filter { it["url"]?.jsonPrimitive?.content == "http://127.0.0.1:9002/mcp" }
+                    .all { it["allowPrivateNetwork"]?.jsonPrimitive?.boolean == false }
+            )
+
+            // Config mode: leaving config mode and re-pasting resets privateAllowed.
+            val config = """{"mcpServers":{"local":{"url":"http://127.0.0.1:9001/mcp"}}}"""
+            compose.onNodeWithTag("mcp-paste").performTextReplacement(config)
+            waitForText("Réseau privé")
+            compose
+                .onNodeWithContentDescription("Autoriser le réseau privé pour Local")
+                .performScrollTo()
+                .performClick()
+            waitForText("Prêt")
+            compose.onNodeWithTag("mcp-paste").performTextReplacement("")
+            compose.onNodeWithTag("mcp-paste").performTextReplacement(config)
+            waitForText("Réseau privé")
+        }
+
+    @Test
     fun showsCimdDomainAndSeparateRedirectBeforeConsent() {
         MockWebServer().use { server ->
             server.dispatcher =

@@ -256,7 +256,10 @@ private fun McpPage(
                 test = ::test,
                 available = { draft = draft.copy(enabled = it) },
                 signIn = ::signIn,
-                remove = { removing = it },
+                remove = {
+                    vm.clearMessage()
+                    removing = it
+                },
             )
         else DetailHeader(current.title, draft.name.ifBlank { connection.name }, ::leave) {}
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -313,7 +316,10 @@ private fun McpPage(
                             connection.callbackUrl.ifBlank { mcpCallbackUrl(vm).orEmpty() },
                         change = { draft = it },
                         signIn = ::signIn,
-                        removeCredentials = { removing = "credentials" },
+                        removeCredentials = {
+                            vm.clearMessage()
+                            removing = "credentials"
+                        },
                     )
                 McpSection.Tools ->
                     ToolsSection(connection, draft, enabledCount, busy, test = ::test) {

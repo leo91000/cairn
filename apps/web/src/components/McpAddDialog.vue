@@ -61,6 +61,7 @@ const clientId = ref('')
 const clientSecret = ref('')
 const scopes = ref('')
 const allowPrivate = ref(false)
+const privateOrigin = ref('')
 // Variables of a command: `pasted` rows come from the command line, the others were added here.
 const env = ref<(McpVariable & { pasted: boolean })[]>([])
 
@@ -135,11 +136,22 @@ function scheduleProbe() {
   }, 450)
 }
 
+function urlOrigin(url: string) {
+  try {
+    return new URL(url).origin
+  }
+  catch {
+    return ''
+  }
+}
+
 watch(() => JSON.stringify(single.value), () => {
   const server = single.value
   knownPrivate.value = false
   if (!server) {
     // Nothing to probe any more: an earlier URL must not be probed after all.
+    allowPrivate.value = false
+    privateOrigin.value = ''
     scheduleProbe()
     return
   }
@@ -159,26 +171,37 @@ watch(() => JSON.stringify(single.value), () => {
 
   if (!authChosen.value)
     auth.value = 'none'
-  allowPrivate.value = server.transport === 'http' && looksPrivate(server.url) && allowPrivate.value
+  const origin = server.transport === 'http' ? urlOrigin(server.url) : ''
+  allowPrivate.value = !!origin && allowPrivate.value && origin === privateOrigin.value
+  if (!allowPrivate.value)
+    privateOrigin.value = ''
   scheduleProbe()
 })
 
-watch(allowPrivate, () => {
+watch(allowPrivate, (allowed) => {
+  privateOrigin.value = allowed && single.value?.transport === 'http' ? urlOrigin(single.value.url) : ''
   if (single.value?.transport === 'http')
     scheduleProbe()
 })
 
 watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts) : '', async (key) => {
-  if (!key || parsed.value.kind !== 'config')
+  // A new parse or leaving config mode invalidates every probe still running for the previous one.
+  for (const probeKey of Object.keys(configProbes))
+    configProbes[probeKey]! += 1
+  if (!key || parsed.value.kind !== 'config') {
+    drafts.value = []
+    chosen.value = []
+    detected.value = {}
+    privateAllowed.value = {}
+    knownConfigPrivate.value = {}
     return
+  }
+
   drafts.value = parsed.value.drafts.map(server => ({ ...server, env: server.env.map(variable => ({ ...variable })) }))
   chosen.value = drafts.value.filter(server => !existing(server) && !unsupported(server)).map(server => server.key)
   detected.value = {}
   privateAllowed.value = {}
   knownConfigPrivate.value = {}
-  // A new parse invalidates every probe still running for the previous one.
-  for (const key of Object.keys(configProbes))
-    configProbes[key]! += 1
   for (const server of drafts.value.filter(item => item.transport === 'http'))
     detectConfig(server)
 })
@@ -506,7 +529,7 @@ function endpoint(server: McpDraft) {
 </script>
 
 <template>
-  <Modal title="Add MCP" wide @close="emit('close')">
+  <Modal title="Add MCP" wide @close="!busy && emit('close')">
     <form @submit.prevent="submit">
       <div class="modal-body grid gap-5 px-6.5 py-6 phone:p-5">
         <UiAlert v-if="error" class="my-0">
@@ -765,7 +788,7 @@ function endpoint(server: McpDraft) {
       </div>
       <footer class="modal-actions sticky bottom-0 flex items-center justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
         <span class="mr-auto text-xs text-muted phone:w-full">{{ busy || footerHint }}</span>
-        <UiButton type="button" @click="emit('close')">
+        <UiButton type="button" :disabled="!!busy" @click="emit('close')">
           Cancel
         </UiButton>
         <UiButton variant="primary" type="submit" :disabled="blocked || !!busy">

@@ -100,6 +100,16 @@ private fun McpDraft.missing(detection: ProbeMcpOutput?) =
     env.count { it.missing && it.value.isEmpty() } +
         if (needsToken(detection) && token.isEmpty()) 1 else 0
 
+private fun sha256(value: String): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString(
+        ""
+    ) {
+        "%02x".format(it)
+    }
+
+private fun urlOrigin(url: String): String =
+    url.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}:${it.port}" }.orEmpty()
+
 private val pasteSaver =
     Saver<MutableState<String>, String>(
         save = { it.value.takeUnless(::pasteHoldsSecret) },
@@ -138,6 +148,7 @@ internal fun McpAddSheet(
     var scopes by rememberSaveable { mutableStateOf("") }
     var oauthDetails by rememberSaveable { mutableStateOf(false) }
     var allowPrivate by rememberSaveable { mutableStateOf(false) }
+    var privateOrigin by rememberSaveable { mutableStateOf("") }
     var appliedSingle by rememberSaveable { mutableStateOf<String?>(null) }
     var env by rememberInMemory("${SHEET_STATE}env") { emptyList<McpVariable>() }
     var envInitialized by rememberInMemory("${SHEET_STATE}envInit") { false }
@@ -195,6 +206,8 @@ internal fun McpAddSheet(
         val server = single
         if (server == null) {
             appliedSingle = null
+            allowPrivate = false
+            privateOrigin = ""
             knownPrivate = false
             return@LaunchedEffect
         }
@@ -210,15 +223,12 @@ internal fun McpAddSheet(
             append(server.env.joinToString("\u0000") { "${it.key}=${it.value}" })
         }
         // Hash the paste identity so saved state never stores raw URLs or secrets.
-        val signature =
-            java.security.MessageDigest.getInstance("SHA-256")
-                .digest(raw.toByteArray())
-                .joinToString("") { "%02x".format(it) }
+        val signature = sha256(raw)
         if (appliedSingle == signature) {
             // Same paste after rotation or process death: keep saved choices and in-memory edits,
             // only repopulating command variables if process death cleared memory.
             if (server.transport == "stdio" && !envInitialized) {
-                env = server.env
+                env = mergeCommandVariables(emptyList(), server.env)
                 envInitialized = true
             }
             return@LaunchedEffect
@@ -232,7 +242,9 @@ internal fun McpAddSheet(
             envInitialized = true
         }
         if (!authChosen) auth = "none"
-        allowPrivate = server.transport == "http" && looksPrivate(server.url) && allowPrivate
+        val origin = if (server.transport == "http") urlOrigin(server.url) else ""
+        allowPrivate = origin.isNotEmpty() && allowPrivate && sha256(origin) == privateOrigin
+        if (!allowPrivate) privateOrigin = ""
         knownPrivate = false
     }
 
@@ -298,7 +310,18 @@ internal fun McpAddSheet(
 
     val configured = (parsed as? McpPaste.Config)?.drafts
     LaunchedEffect(configured) {
-        val list = configured ?: return@LaunchedEffect
+        val list = configured
+        if (list == null) {
+            generation++
+            appliedConfig = null
+            drafts = emptyList()
+            detected = emptyMap()
+            knownConfigPrivate = emptyMap()
+            chosen = emptySet()
+            privateAllowed = emptyMap()
+            configNames = emptyMap()
+            return@LaunchedEffect
+        }
         generation++
         detected = emptyMap()
         knownConfigPrivate = emptyMap()
@@ -611,8 +634,9 @@ internal fun McpAddSheet(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = signal.warning,
                             )
-                            SwitchRow("Autoriser le réseau privé", "", allowPrivate) {
-                                allowPrivate = it
+                            SwitchRow("Autoriser le réseau privé", "", allowPrivate) { allowed ->
+                                allowPrivate = allowed
+                                privateOrigin = if (allowed) sha256(urlOrigin(single.url)) else ""
                             }
                         }
                     Row(verticalAlignment = Alignment.CenterVertically) {

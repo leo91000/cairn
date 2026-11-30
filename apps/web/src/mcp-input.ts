@@ -219,7 +219,7 @@ function configDraft(key: string, value: unknown): McpDraft | null {
   if (!value || typeof value !== 'object')
     return null
   const entry = value as Record<string, unknown>
-  const url = [entry.url, entry.serverUrl, entry.httpUrl].find(item => typeof item === 'string') as string | undefined
+  const url = [entry.url, entry.serverUrl, entry.httpUrl].find(item => typeof item === 'string' && item.trim()) as string | undefined
   let server: McpDraft
   if (url) {
     const { token, unsupported } = headerCredentials(entry.headers)
