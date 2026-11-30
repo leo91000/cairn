@@ -19,6 +19,10 @@ const PRIVATE_NETWORK: &str = "Private network access is disabled for this conne
 /// Answers MCP anonymously on `/open/mcp`, asks for OAuth on `/oauth/mcp` and
 /// for an unspecified token on `/token/mcp`.
 async fn upstream() -> String {
+    upstream_with_catalogue_fallback(false).await
+}
+
+async fn upstream_with_catalogue_fallback(valid_discovery: bool) -> String {
     let (listener, address) = common::bind().await;
     let origin = format!("http://{address}");
     let app = Router::new()
@@ -31,7 +35,11 @@ async fn upstream() -> String {
         .route("/catalogue/resource", get(catalogue_resource))
         .route(
             "/catalogue/stale-resource",
-            get(inaccessible_catalogue_issuer),
+            if valid_discovery {
+                get(catalogue_fallback)
+            } else {
+                get(inaccessible_catalogue_issuer)
+            },
         )
         .route(
             "/.well-known/oauth-protected-resource/catalogue/mcp",
@@ -403,11 +411,13 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
     let s = service(&root).await;
     common::relay_fixture::claimed(&s).await.unwrap();
     let origin = upstream().await;
-    for path in [
-        "catalogue/mcp",
-        "legacy-oauth/mcp",
-        "legacy-advertised/mcp",
-        "legacy-notification/mcp",
+    let valid_discovery = upstream_with_catalogue_fallback(true).await;
+    for (origin, path) in [
+        (&origin, "catalogue/mcp"),
+        (&origin, "legacy-oauth/mcp"),
+        (&origin, "legacy-advertised/mcp"),
+        (&origin, "legacy-notification/mcp"),
+        (&valid_discovery, "catalogue/mcp"),
     ] {
         let endpoint = format!("{origin}/{path}");
         let answer = probe(&s, endpoint.clone(), true).await;

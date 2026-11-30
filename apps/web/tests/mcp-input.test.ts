@@ -69,9 +69,14 @@ describe('parseMcpInput', () => {
   })
 
   it('imports every server of a client configuration and asks for placeholders', () => {
-    expect(parseMcpInput('{"mcpServers":{"x":{"command":"node","env":{"INTERVAL":1e3}}}}')).toMatchObject({
+    expect(parseMcpInput('{"mcpServers":{"x":{"command":"node","env":{"INTERVAL":1e3,"LARGE":1000000000000000100}}}}')).toMatchObject({
       kind: 'config',
-      drafts: [{ env: [{ key: 'INTERVAL', value: '1000', missing: false }] }],
+      drafts: [{
+        env: [
+          { key: 'INTERVAL', value: '1000', missing: false },
+          { key: 'LARGE', value: '1000000000000000100', missing: false },
+        ],
+      }],
     })
     const pasted = JSON.stringify({
       mcpServers: {

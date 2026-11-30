@@ -567,6 +567,7 @@ test('a public bearer connection does not require access to a private OAuth prov
   const paste = dialog.getByLabel('Server URL, command or JSON config')
   const direct = 'https://mixed-auth.example.test/direct'
   const imported = 'https://mixed-auth.example.test/imported'
+  const bearer = 'https://mixed-auth.example.test/bearer-imported'
 
   await open.click()
   await paste.fill(direct)
@@ -582,13 +583,20 @@ test('a public bearer connection does not require access to a private OAuth prov
   await paste.fill(JSON.stringify({ mcpServers: { imported: { url: imported } } }))
   await expect(dialog.getByRole('switch', { name: 'Allow private network for Imported' })).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Add MCP', exact: true })).toBeDisabled()
-  await paste.fill(JSON.stringify({ mcpServers: { imported: { url: imported, headers: { Authorization: 'Bearer fixture-token' } } } }))
+  await dialog.getByRole('switch', { name: 'Use Imported without signing in' }).check()
+  await expect(dialog.getByRole('switch', { name: 'Allow private network for Imported' })).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  await expect(dialog).toBeHidden()
+
+  await open.click()
+  await paste.fill(JSON.stringify({ mcpServers: { imported: { url: bearer, headers: { Authorization: 'Bearer fixture-token' } } } }))
   await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
   await expect(dialog).toBeHidden()
   const connections = await workspace.api('/api/mcps') as { url: string, auth: string, allowPrivateNetwork: boolean }[]
-  expect(connections.filter(item => [direct, imported].includes(item.url))).toEqual(expect.arrayContaining([
+  expect(connections.filter(item => [direct, imported, bearer].includes(item.url))).toEqual(expect.arrayContaining([
     expect.objectContaining({ url: direct, auth: 'bearer', allowPrivateNetwork: false }),
-    expect.objectContaining({ url: imported, auth: 'bearer', allowPrivateNetwork: false }),
+    expect.objectContaining({ url: imported, auth: 'none', allowPrivateNetwork: false }),
+    expect.objectContaining({ url: bearer, auth: 'bearer', allowPrivateNetwork: false }),
   ]))
 })
 

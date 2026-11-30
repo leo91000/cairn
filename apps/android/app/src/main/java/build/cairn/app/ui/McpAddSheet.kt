@@ -331,6 +331,11 @@ internal fun McpAddSheet(
             mutableStateOf(emptyMap())
         }
     var configClientIds by rememberInMemory("${SHEET_STATE}config-client-ids", savedConfigClientIds)
+    val savedConfigAnonymous =
+        rememberSaveable(saver = jsonStateSaver(SetSerializer(String.serializer()))) {
+            mutableStateOf(emptySet())
+        }
+    var configAnonymous by rememberInMemory("${SHEET_STATE}config-anonymous", savedConfigAnonymous)
     var appliedConfig by rememberSaveable { mutableStateOf<String?>(null) }
     // Bumped whenever a pasted server's probe starts: the 8 s window counts from the latest.
     var configWindow by remember { mutableIntStateOf(0) }
@@ -574,12 +579,30 @@ internal fun McpAddSheet(
             detected.containsKey(server.key) &&
             detected[server.key] == null
 
+    fun configNetworkProbe(server: McpDraft): ProbeMcpOutput? =
+        if (server.creationKey() in submission.submittedConfigProbes) configProbeFor(server)
+        else configProbeFor(server) ?: configNetworkProbes[server.key]
+
+    fun offersAnonymousImport(server: McpDraft): Boolean {
+        val result = configNetworkProbe(server)
+        return server.token.isEmpty() &&
+            !server.needsToken(result) &&
+            result?.endpointPrivateNetwork == false &&
+            (result.privateNetwork || result.registrationPrivateNetwork == true) &&
+            (result.toolCount ?: 0) > 0
+    }
+
+    fun usesAnonymousImport(server: McpDraft): Boolean =
+        server.key in configAnonymous && offersAnonymousImport(server)
+
     fun needsPrivate(server: McpDraft): Boolean {
-        val result =
-            if (server.creationKey() in submission.submittedConfigProbes) configProbeFor(server)
-            else configProbeFor(server) ?: configNetworkProbes[server.key]
+        val result = configNetworkProbe(server)
         val found = result?.detectedAuth()
-        val mayUseOAuth = server.token.isEmpty() && !server.tokenMissing && found != "bearer"
+        val mayUseOAuth =
+            server.token.isEmpty() &&
+                !server.tokenMissing &&
+                found != "bearer" &&
+                !usesAnonymousImport(server)
         return server.transport == "http" &&
             (looksPrivate(server.url) ||
                 privateAllowed[server.key] == true ||
@@ -606,6 +629,7 @@ internal fun McpAddSheet(
             privateAllowed = emptyMap()
             configNames = emptyMap()
             configClientIds = emptyMap()
+            configAnonymous = emptySet()
             return@LaunchedEffect
         }
         generation++
@@ -626,6 +650,7 @@ internal fun McpAddSheet(
             drafts = list
             configNames = emptyMap()
             configClientIds = emptyMap()
+            configAnonymous = emptySet()
             chosen = list.filter(::canImport).map { it.key }.toSet()
             privateAllowed = emptyMap()
         }
@@ -977,7 +1002,12 @@ internal fun McpAddSheet(
             submission =
                 submission.copy(plannedStanzas = submission.plannedStanzas + server.creationKey())
             val found = detection?.detectedAuth()
-            val kind = if (server.token.isNotEmpty()) "bearer" else found ?: "none"
+            val kind =
+                when {
+                    server.token.isNotEmpty() -> "bearer"
+                    usesAnonymousImport(server) -> "none"
+                    else -> found ?: "none"
+                }
             Triple(
                 server,
                 detection,
@@ -1446,6 +1476,15 @@ internal fun McpAddSheet(
                                 setRegistrationClientId = { id ->
                                     configClientIds = configClientIds + (server.key to id)
                                 },
+                                anonymous =
+                                    usesAnonymousImport(server).takeIf {
+                                        offersAnonymousImport(server)
+                                    },
+                                setAnonymous = { use ->
+                                    configAnonymous =
+                                        if (use) configAnonymous + server.key
+                                        else configAnonymous - server.key
+                                },
                                 checking = configProbingFor(server),
                                 toggle = { on ->
                                     chosen = if (on) chosen + server.key else chosen - server.key
@@ -1619,6 +1658,8 @@ private fun ImportRow(
     detection: ProbeMcpOutput?,
     registrationClientId: String,
     setRegistrationClientId: (String) -> Unit,
+    anonymous: Boolean?,
+    setAnonymous: (Boolean) -> Unit,
     checking: Boolean,
     toggle: (Boolean) -> Unit,
     edit: ((McpDraft) -> McpDraft) -> Unit,
@@ -1669,7 +1710,7 @@ private fun ImportRow(
                 detection != null &&
                     !detection.skipped &&
                     !detection.usable() &&
-                    !(usesBearer && detection.privateOAuthOnly())
+                    !((usesBearer || anonymous == true) && detection.privateOAuthOnly())
             when {
                 unavailable != null ->
                     Pill(
@@ -1686,7 +1727,9 @@ private fun ImportRow(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 detection?.skipped == true -> Text("Test après l’ajout")
-                server.token.isEmpty() && detection?.detectedAuth() == "oauth" ->
+                anonymous != true &&
+                    server.token.isEmpty() &&
+                    detection?.detectedAuth() == "oauth" ->
                     Pill(
                         "Connexion après",
                         MaterialTheme.colorScheme.secondaryContainer,
@@ -1707,15 +1750,27 @@ private fun ImportRow(
                 !privateRequired &&
                 detection != null &&
                 !detection.skipped &&
-                !detection.usable()
+                !detection.usable() &&
+                !((server.token.isNotEmpty() || server.tokenMissing || anonymous == true) &&
+                    detection.privateOAuthOnly())
         )
             Text(
                 detection.error.ifBlank { "Le serveur n’a pas répondu." },
                 style = MaterialTheme.typography.bodySmall,
                 color = signal.warning,
             )
+        if (!already && anonymous != null)
+            SwitchRow(
+                "Utiliser les outils publics sans se connecter",
+                "Le catalogue est accessible sans connexion OAuth.",
+                anonymous,
+                enabled = enabled,
+                description = "Utiliser ${server.name} sans se connecter",
+                change = setAnonymous,
+            )
         if (
             !already &&
+                anonymous != true &&
                 detection?.registrationPrivateNetwork == true &&
                 server.token.isEmpty() &&
                 !server.needsToken(detection)

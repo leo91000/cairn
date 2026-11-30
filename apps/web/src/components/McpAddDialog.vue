@@ -114,6 +114,7 @@ const slowConfig = ref(false)
 let slowConfigTimer: ReturnType<typeof setTimeout> | undefined
 const configNetworkProbes = reactive(new Map<string, ProbeMcpOutput>())
 const configClientIds = reactive(new Map<string, string>())
+const configAnonymous = reactive(new Set<string>())
 // Private network access each pasted server was explicitly granted, by key.
 const privateAllowed = reactive(new Map<string, boolean>())
 const createCheckKey = mcpCreateCheckKey()
@@ -330,6 +331,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
   detected.clear()
   privateAllowed.clear()
   configClientIds.clear()
+  configAnonymous.clear()
   configNetworkProbes.clear()
   if (!key || parsed.value.kind !== 'config') {
     drafts.value = []
@@ -392,7 +394,7 @@ function detectedAuth(result: ProbeMcpOutput | null) {
 
 function configProbeFailed(server: McpDraft) {
   const result = probeOf(server)
-  if ((server.token || server.tokenMissing) && privateOAuthOnly(result))
+  if ((server.token || server.tokenMissing || usesAnonymousImport(server)) && privateOAuthOnly(result))
     return false
   return result !== null && !result.skipped && (!result.reachable || !!result.error)
 }
@@ -418,12 +420,27 @@ function probeNeedsPrivate(result: ProbeMcpOutput | null | undefined, mayUseOAut
   return mayUseOAuth || (result.endpointPrivateNetwork ?? result.toolCount == null)
 }
 
-function needsPrivate(server: McpDraft) {
-  const result = submittedConfigProbes.has(creationKey(server))
+function configNetworkProbe(server: McpDraft) {
+  return submittedConfigProbes.has(creationKey(server))
     ? probeOf(server)
     : probeOf(server) ?? configNetworkProbes.get(server.key)
+}
+
+function offersAnonymousImport(server: McpDraft) {
+  const result = configNetworkProbe(server)
+  return !server.token && !needsToken(server) && result?.endpointPrivateNetwork === false
+    && (result.privateNetwork || result.registrationPrivateNetwork === true)
+    && (result.toolCount ?? 0) > 0
+}
+
+function usesAnonymousImport(server: McpDraft) {
+  return configAnonymous.has(server.key) && offersAnonymousImport(server)
+}
+
+function needsPrivate(server: McpDraft) {
+  const result = configNetworkProbe(server)
   const found = detectedAuth(result ?? null)
-  const mayUseOAuth = !server.token && !server.tokenMissing && found !== 'bearer'
+  const mayUseOAuth = !server.token && !server.tokenMissing && found !== 'bearer' && !usesAnonymousImport(server)
   return server.transport === 'http' && (looksPrivate(server.url)
     || probeNeedsPrivate(result, mayUseOAuth)
     || (mayUseOAuth && result?.registrationPrivateNetwork === true && !configClientIds.get(server.key)?.trim())
@@ -870,7 +887,7 @@ async function addConfig() {
   const requests = selectedDrafts.value.map((server) => {
     const detection = probeOf(server)
     plannedStanzas.add(creationKey(server))
-    const authKind = server.token ? 'bearer' : detectedAuth(detection) ?? 'none'
+    const authKind = server.token ? 'bearer' : usesAnonymousImport(server) ? 'none' : detectedAuth(detection) ?? 'none'
     return {
       server,
       detection,
@@ -1214,7 +1231,7 @@ function endpoint(server: McpDraft) {
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
               <span v-else-if="configProbingFor(server)" class="text-muted">Checking…</span>
               <span v-else-if="probeOf(server)?.skipped" class="text-muted">Test after adding</span>
-              <span v-else-if="!server.token && detectedAuth(probeOf(server)) === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
+              <span v-else-if="!server.token && !usesAnonymousImport(server) && detectedAuth(probeOf(server)) === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else-if="configProbeFailed(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning" :title="probeOf(server)?.error || undefined">Unreachable</span>
               <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
             </span>
@@ -1253,7 +1270,11 @@ function endpoint(server: McpDraft) {
                   placeholder="Paste the token · stored encrypted"
                 >
               </div>
-              <label v-if="probeOf(server)?.registrationPrivateNetwork && !needsToken(server) && !server.token" class="col-span-2 col-start-3 min-w-0 phone:col-span-3 phone:col-start-2">
+              <div v-if="offersAnonymousImport(server)" class="col-span-2 col-start-3 flex items-center justify-between gap-2 text-xs phone:col-span-3 phone:col-start-2">
+                Use the public tools without signing in
+                <UiSwitch :model-value="usesAnonymousImport(server)" :label="`Use ${server.name} without signing in`" @update:model-value="$event ? configAnonymous.add(server.key) : configAnonymous.delete(server.key)" />
+              </div>
+              <label v-if="probeOf(server)?.registrationPrivateNetwork && !needsToken(server) && !server.token && !usesAnonymousImport(server)" class="col-span-2 col-start-3 min-w-0 phone:col-span-3 phone:col-start-2">
                 Registered client ID
                 <input
                   :value="configClientIds.get(server.key)"

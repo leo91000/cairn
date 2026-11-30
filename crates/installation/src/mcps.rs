@@ -1006,16 +1006,15 @@ impl Mcps {
                             output.error = failure_message(error).to_owned();
                         }
                     }
+                    let new_advertisement = final_advertisement.is_some()
+                        && final_advertisement != initial_advertisement;
+                    let required_advertisement = denied && new_advertisement;
                     let replaces_initial_metadata = initially_private_metadata
                         && !catalogue_requires_private
-                        && final_advertisement.is_some()
-                        && final_advertisement != initial_advertisement;
-                    if !initial_oauth_ready
+                        && new_advertisement;
+                    if (!initial_oauth_ready || required_advertisement)
                         && (!initially_private_metadata || replaces_initial_metadata)
-                        && (denied
-                            || (output.reachable
-                                && final_advertisement.is_some()
-                                && final_advertisement != initial_advertisement))
+                        && (denied || (output.reachable && new_advertisement))
                     {
                         let verify = crate::mcp_oauth::verify_oauth_metadata(
                             s,
@@ -1034,10 +1033,11 @@ impl Mcps {
                             let ready = verified
                                 .as_ref()
                                 .is_ok_and(|probe| probe.token_error.is_none());
-                            if ready
-                                && (replaces_initial_metadata
-                                    || output.auth == AuthKind::OAuth
-                                    || output.error == OAUTH_METADATA_TIMED_OUT)
+                            if required_advertisement
+                                || (ready
+                                    && (replaces_initial_metadata
+                                        || output.auth == AuthKind::OAuth
+                                        || output.error == OAUTH_METADATA_TIMED_OUT))
                             {
                                 output.private_network = private_network;
                                 output.error = catalogue_error
@@ -1045,6 +1045,10 @@ impl Mcps {
                                     .map(failure_message)
                                     .unwrap_or_default()
                                     .to_owned();
+                            }
+                            if required_advertisement {
+                                output.auth = AuthKind::None;
+                                output.registration_private_network = None;
                             }
                             if ready || output.auth != AuthKind::OAuth {
                                 record_probe_sign_in(&mut output, verified, denied);

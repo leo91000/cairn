@@ -1177,7 +1177,21 @@ abstract class McpJourneyCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
-            paste.performTextReplacement(url)
+            compose
+                .onNodeWithContentDescription("Utiliser Mixed sans se connecter")
+                .performScrollTo()
+                .performClick()
+            compose.onNodeWithText("Ajouter le MCP").assertIsEnabled().performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
+            }
+            val anonymous = fixture.bodies("POST /mcps").single()
+            assertEquals(JsonPrimitive("none"), anonymous["auth"])
+            assertEquals(JsonPrimitive(false), anonymous["allowPrivateNetwork"])
+
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            paste.performTextInput(url)
             waitForText("Autoriser le réseau privé")
             compose.onNodeWithText("Jeton d’API").performScrollTo().performClick()
             compose
@@ -1187,7 +1201,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Autoriser le réseau privé").assertDoesNotExist()
             compose.onNodeWithText("Ajouter et tester").performClick()
             waitForTag("mcp-page")
-            val created = fixture.bodies("POST /mcps").single()
+            val created = fixture.bodies("POST /mcps").last()
             assertEquals(JsonPrimitive("bearer"), created["auth"])
             assertEquals(JsonPrimitive(false), created["allowPrivateNetwork"])
         }

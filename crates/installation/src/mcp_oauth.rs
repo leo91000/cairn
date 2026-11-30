@@ -396,50 +396,65 @@ fn reachable_oauth_candidate(
 
 async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<OAuthDiscovery> {
     let (endpoint, resource) = resource_endpoint(server)?;
-    let (initial_metadata, initial_error) = match probe(server, &resource, authorize.clone()).await
-    {
-        Ok(DiscoveryAdvertisement {
-            metadata,
-            denied: true,
-        }) => {
-            return load_oauth_candidate(server, &endpoint, &resource, metadata, authorize)
-                .await
-                .and_then(reachable_oauth_candidate);
-        }
-        Ok(DiscoveryAdvertisement { metadata, .. }) => {
-            // Verified discovery is enough to start consent. A public tool catalogue is
-            // optional and can be slower than the client's sign-in request deadline.
-            match load_oauth_candidate(
-                server,
-                &endpoint,
-                &resource,
-                metadata.clone(),
-                authorize.clone(),
-            )
-            .await
-            .and_then(reachable_oauth_candidate)
-            {
-                Ok(discovery) => return Ok(discovery),
-                Err(error) => (metadata, Some(error)),
+    let (initial_metadata, initial_error, initial_discovery) =
+        match probe(server, &resource, authorize.clone()).await {
+            Ok(DiscoveryAdvertisement {
+                metadata,
+                denied: true,
+            }) => {
+                return load_oauth_candidate(server, &endpoint, &resource, metadata, authorize)
+                    .await
+                    .and_then(reachable_oauth_candidate);
             }
-        }
-        Err(error) => (None, Some(error)),
-    };
+            Ok(DiscoveryAdvertisement { metadata, .. }) => {
+                match load_oauth_candidate(
+                    server,
+                    &endpoint,
+                    &resource,
+                    metadata.clone(),
+                    authorize.clone(),
+                )
+                .await
+                .and_then(reachable_oauth_candidate)
+                {
+                    Ok(discovery) => (metadata, None, Some(discovery)),
+                    Err(error) => (metadata, Some(error), None),
+                }
+            }
+            Err(error) => (None, Some(error), None),
+        };
 
     // A server may advertise metadata only on legacy initialize or a protected
     // catalogue request. Reproduce that request anonymously, as the pre-save probe does.
     let mut client = Client::anonymous(server, authorize.clone())?;
-    let deadline = Instant::now() + CATALOGUE_DISCOVERY_TIMEOUT;
+    // Verified discovery can start consent even when the optional anonymous catalogue is slow.
+    // Give a fast, explicit protected-catalogue challenge the opportunity to supersede it.
+    let catalogue_limit = if initial_discovery.is_some() {
+        std::time::Duration::from_secs(2)
+    } else {
+        CATALOGUE_DISCOVERY_TIMEOUT
+    };
+    let deadline = Instant::now() + catalogue_limit;
     let result = timeout_at(deadline, async {
         client.negotiate_http().await?;
         client.discover_anonymous().await
     })
     .await;
     let challenge = client.take_auth_challenge();
-    let _ = timeout_at(deadline, client.close_catalog_refresh()).await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        client.close_catalog_refresh(),
+    )
+    .await;
     let denied =
         matches!(result, Ok(Err(error)) if crate::mcp_client::upstream_access_denied(&error));
-    let advertised = advertised_metadata(&challenge)?.or(initial_metadata);
+    let observed = advertised_metadata(&challenge)?;
+    if let Some(discovery) = initial_discovery
+        && (!denied || observed.is_none() || observed == initial_metadata)
+    {
+        return Ok(discovery);
+    }
+    let advertised = observed.or(initial_metadata);
     if !denied
         && advertised.is_none()
         && let Some(error) = initial_error
