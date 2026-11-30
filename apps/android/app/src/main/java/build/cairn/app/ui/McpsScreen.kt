@@ -173,12 +173,25 @@ internal fun McpHealth.tone(): Color =
 internal fun Mcp.signInLabel() =
     if (transport == "stdio") "VM de l’agent" else MCP_AUTH_LABELS[auth] ?: auth
 
+internal fun Throwable.isMissingMcpRevisionTest() =
+    this is ApiException && status == 404 && message == "Not found"
+
 /** Tests a connection, refreshes the workspace and says what it found. */
 internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? = null): Mcp {
     val result =
-        if (revision == null) api.testMcp(McpIdInput(id))
-        else api.testMcpAtRevision(TestMcpAtRevisionInput(id, revision))
-    refresh()
+        try {
+            if (revision == null) api.testMcp(McpIdInput(id))
+            else api.testMcpAtRevision(TestMcpAtRevisionInput(id, revision))
+        } catch (e: ApiException) {
+            if (revision != null && e.isMissingMcpRevisionTest())
+                notify("MCP enregistré. Utilisez Tester pour vérifier sa connexion.")
+            throw e
+        }
+    try {
+        refresh()
+    } catch (e: Exception) {
+        if (revision == null || e is kotlinx.coroutines.CancellationException) throw e
+    }
     notify(
         if (result.state == "connected")
             "${plural(result.tools.size, "outil")} disponible${if (result.tools.size == 1) "" else "s"}"
@@ -188,10 +201,27 @@ internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? =
 }
 
 /** Opens the provider's sign-in page; the screen then watches for its completion. */
-internal suspend fun CairnViewModel.beginSignIn(context: Context, id: String) {
+internal suspend fun CairnViewModel.beginSignIn(
+    context: Context,
+    id: String,
+    revision: Long? = null,
+) {
     check(mcpSignIn.value?.id == null) { "Terminez la connexion OAuth en cours." }
     val connection = api
-    val result = connection.beginMcpConnection(BeginMcpInput(id = id, native = true))
+    val result =
+        try {
+            connection.beginMcpConnection(
+                BeginMcpInput(id = id, native = true, revision = revision)
+            )
+        } catch (e: ApiException) {
+            if (
+                revision != null &&
+                    e.status == 400 &&
+                    e.message?.startsWith("unknown field `revision`") == true
+            )
+                error("MCP enregistré. Connectez-vous depuis la page du serveur.")
+            throw e
+        }
     browse(context, result.url)
     if (runCatching { api === connection }.getOrDefault(false)) mcpSignIn.value = McpSignIn(id)
 }
@@ -214,13 +244,31 @@ internal fun CairnViewModel.clearMcpSignIn(id: String) {
     if (attempt?.id == id) mcpSignIn.compareAndSet(attempt, McpSignIn(null))
 }
 
+internal suspend fun CairnViewModel.cancelMcpSignIn(id: String) {
+    try {
+        api.cancelMcpConnection(McpIdInput(id))
+    } catch (e: ApiException) {
+        if (e.status != 404) throw e
+    }
+    clearMcpSignIn(id)
+    refresh()
+}
+
 /** Checks a browser sign-in in progress. Both MCP destinations share one pending attempt. */
 internal suspend fun CairnViewModel.signInOutcome(id: String): Pair<String, NoticeTone>? {
     val attempt = mcpSignIn.value?.takeIf { it.id == id } ?: return null
     if (!mcpSignInLock.tryLock()) return null
     try {
         if (mcpSignIn.value !== attempt) return null
-        val result = api.mcpConnectionStatus(McpIdInput(id))
+        val result =
+            try {
+                api.mcpConnectionStatus(McpIdInput(id))
+            } catch (e: ApiException) {
+                if (e.status != 404) throw e
+                return if (mcpSignIn.compareAndSet(attempt, McpSignIn(null)))
+                    "Cette connexion n’est plus disponible." to NoticeTone.WARNING
+                else null
+            }
         if (result.pending || !mcpSignIn.compareAndSet(attempt, McpSignIn(null))) return null
         return when (result.result) {
             "connected" -> "MCP connecté." to NoticeTone.SUCCESS
@@ -313,7 +361,10 @@ private enum class McpFilter(val label: String) {
 internal fun attentionReason(item: Mcp): String =
     when (connectionHealth(item)) {
         McpHealth.SIGN_IN ->
-            "Connectez-vous à ${item.name} pour que les agents découvrent et appellent ses outils."
+            oauthSignInReason(
+                item,
+                "Connectez-vous à ${item.name} pour que les agents découvrent et appellent ses outils.",
+            )
         McpHealth.UNTESTED -> "Testez la connexion pour découvrir ses outils."
         McpHealth.CREDENTIALS -> credentialsReason(item)
         else ->
@@ -418,11 +469,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
                 state.busy,
                 showClientIdHint = items.any { it.id == oauth && it.clientId.isBlank() },
             ) {
-                vm.perform {
-                    api.cancelMcpConnection(McpIdInput(oauth))
-                    clearMcpSignIn(oauth)
-                    refresh()
-                }
+                vm.perform { cancelMcpSignIn(oauth) }
             }
         if (items.isEmpty()) {
             if (!loaded) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -473,7 +520,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
                             open = { openItem(item) },
                             test = { test(item) },
                             signIn = { signIn(item) },
-                            chooseSignIn = { openItem(item, McpSection.SignIn) },
+                            settings = { openItem(item, it) },
                         )
                     }
                 }
@@ -505,7 +552,7 @@ private fun McpRow(
     open: () -> Unit,
     test: () -> Unit,
     signIn: () -> Unit,
-    chooseSignIn: () -> Unit,
+    settings: (McpSection) -> Unit,
 ) {
     val health = connectionHealth(item)
     val access = agentsWithAccess(agents, item)
@@ -544,7 +591,10 @@ private fun McpRow(
                     color = health.tone(),
                 )
                 val showManualClientHint =
-                    item.auth == "oauth" && item.clientId.isBlank() && item.state != "connected"
+                    item.auth == "oauth" &&
+                        item.clientId.isBlank() &&
+                        item.state != "connected" &&
+                        !oauthClientRefused(item)
                 if (showManualClientHint) {
                     Text(
                         "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
@@ -562,7 +612,7 @@ private fun McpRow(
                     when (val fix = connectionFix(item)) {
                         McpFix.SIGN_IN -> McpAction(fix.label, true, !busy, CairnIcons.Key, signIn)
                         null -> {}
-                        else -> McpAction(fix.label, true, onClick = chooseSignIn)
+                        else -> McpAction(fix.label, true, onClick = { settings(fix.section) })
                     }
                     McpAction(
                         if (health == McpHealth.UNTESTED) "Tester" else "Réessayer",
@@ -571,7 +621,11 @@ private fun McpRow(
                         onClick = test,
                     )
                     if (showManualClientHint)
-                        McpAction("Réglages OAuth", false, onClick = chooseSignIn)
+                        McpAction(
+                            "Réglages OAuth",
+                            false,
+                            onClick = { settings(McpSection.SignIn) },
+                        )
                 }
             } else {
                 FlowRow(

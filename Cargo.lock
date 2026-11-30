@@ -857,6 +857,7 @@ dependencies = [
  "lru",
  "mail-builder",
  "mime_guess",
+ "percent-encoding",
  "rand 0.9.5",
  "rcgen",
  "regex",

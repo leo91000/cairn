@@ -91,6 +91,8 @@ it('names connection health and endpoints the way the list shows them', () => {
   expect(health({ auth: 'oauth' })).toBe('sign-in')
   // Saving resets the state; a signed-in connection only needs a new test.
   expect(health({ auth: 'oauth', signedIn: true })).toBe('untested')
+  expect(health({ auth: 'oauth', signedIn: undefined })).toBe('untested')
+  expect(health({ auth: 'oauth', signedIn: undefined, state: 'needs-auth' })).toBe('sign-in')
   expect(health({ auth: 'oauth', signedIn: true, state: 'needs-auth' })).toBe('sign-in')
   expect(health({ auth: 'bearer' })).toBe('untested')
   expect(health({ auth: 'bearer', hasToken: false })).toBe('credentials')
@@ -107,6 +109,8 @@ it('names connection health and endpoints the way the list shows them', () => {
     error: '',
     ...fields,
   })
+  expect(fix({ state: 'error', error: 'Private network access is disabled for this connection.' })).toBe('network-settings')
+  expect(fix({ state: 'error', error: 'The endpoint redirects. Configure its final URL.' })).toBe('server-settings')
   expect(fix({ auth: 'bearer' })).toBe('replace-token')
   expect(fix({ auth: 'none' })).toBe('choose-sign-in')
   expect(fix({ auth: 'oauth' })).toBe('sign-in')

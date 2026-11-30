@@ -52,11 +52,15 @@ retain their values. The main agent always receives every enabled connection.
 A create retry that returns a previously saved connection includes
 `replayedCreation: true`. The apps open or acknowledge the saved connection.
 You can run its test or sign-in from the connection page.
-If the connection was deleted after creation, the original identity returns a
-conflict. An intentional new connection uses a fresh creation identity.
+Retry with the original settings and credentials. Changes to the submitted
+request return a conflict and existing connections can be edited from their
+connection page. If the connection was deleted after creation, the original
+identity returns a conflict. An intentional new connection uses a fresh identity.
 
-For OAuth, creation returns a `managementUrl`. Open it in a signed-in browser
-and choose **Connect** on the saved connection. Consent stays bound to that
+For OAuth, call `begin_mcp_connection` with the created connection's ID.
+An optional revision rejects sign-in if the saved configuration has changed. For
+tool callers, its `url` opens MCP settings in a signed-in browser so the person
+can connect the saved server. Consent stays bound to that
 Cairn account; MCP clients cannot bypass it. Refreshes are automatic after
 authorization. The callback page sends its parameters through the authenticated
 installation API and removes them from browser history. Bearer tokens, client secrets and command environment values
@@ -107,9 +111,10 @@ OAuth uses PKCE, a ten-minute, single-use state bound to the signed-in Cairn acc
 Concurrent calls share serialized refresh handling. Reconnect starts fresh
 consent; cancelling it leaves the connection requiring sign-in.
 
-Private HTTP/DNS addresses require explicit **Allow private network**, which the
-form asks for only when the address is private or plain HTTP, also per server of a
-pasted configuration; probes do not reach private addresses before it is allowed.
+Private DNS or IP addresses and plain HTTP endpoints require explicit
+**Allow private network** for the exact URL, including each server of a pasted
+configuration. A replacement URL requires its own consent. The probe waits for
+consent before making requests to private addresses.
 This permission also applies to OAuth discovery and token endpoints. Connections
 pin the validated DNS address and reject redirects; instance metadata addresses
 are always blocked. Use the final server URL rather than a redirecting URL.

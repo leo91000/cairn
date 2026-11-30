@@ -42,6 +42,18 @@ describe('parseMcpInput', () => {
     })
   })
 
+  it('derives the name without Docker environment assignments or option values', () => {
+    expect(parseMcpInput('docker run --env npm_token=fixture-value -e other_token=fixture-value ghcr.io/vendor/mcp-server')).toMatchObject({
+      draft: { name: 'Vendor' },
+    })
+    expect(parseMcpInput('node --api-key fixture-value example.js')).toMatchObject({
+      draft: { name: 'Example' },
+    })
+    expect(parseMcpInput('node -- DEMO12345678901234567890')).toMatchObject({
+      draft: { name: 'Node' },
+    })
+  })
+
   it('imports every server of a client configuration and asks for placeholders', () => {
     const pasted = JSON.stringify({
       mcpServers: {
@@ -103,6 +115,7 @@ describe('parseMcpInput', () => {
     expect(parseMcpInput('{"mcpServers": {')).toMatchObject({ kind: 'invalid' })
     expect(parseMcpInput('{"theme":"dark"}')).toMatchObject({ kind: 'invalid' })
     expect(parseMcpInput('ftp://files.example.com')).toMatchObject({ kind: 'invalid', message: 'Use an http:// or https:// URL.' })
+    expect(parseMcpInput('API_TOKEN=fixture-value SECOND=fixture-value')).toMatchObject({ kind: 'invalid' })
   })
 })
 
@@ -110,9 +123,21 @@ it('splits command lines like a shell', () => {
   expect(splitCommand(`node "server one.js" --flag='a b' c\\ d ""`)).toEqual(['node', 'server one.js', '--flag=a b', 'c d', ''])
 })
 
+it('requires quotes and final escapes to be complete before importing a command', () => {
+  for (const text of ['npx "example', 'npx --config \'some path', 'node example.js \\'])
+    expect(parseMcpInput(text)).toMatchObject({ kind: 'invalid' })
+})
+
 it('keeps backslashes before ordinary characters inside double quotes', () => {
   expect(splitCommand(String.raw`node "C:\work\server.js" "a\nb" "a\"b"`)).toEqual(['node', 'C:\\work\\server.js', 'a\\nb', 'a"b'])
   expect(splitCommand(['node server.js \\', ' --stdio'].join('\n'))).toEqual(['node', 'server.js', '--stdio'])
+})
+
+it('preserves an escaped final space in the pasted command', () => {
+  expect(parseMcpInput('  node example.js --profile Team\\ ')).toMatchObject({
+    kind: 'command',
+    draft: { args: ['example.js', '--profile', 'Team '] },
+  })
 })
 
 it('uses the final assignment for variables repeated in the pasted shell line', () => {

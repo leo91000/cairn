@@ -98,7 +98,7 @@ configuration, read as strictly as `JSON.parse` (bare words are refused): URLs a
 detected sign-in, the private-network switch appears for private server or OAuth metadata addresses and blocks
 adding until allowed, and adding waits for the probe since the detected sign-in decides what is
 saved, for at most 8 seconds: a slow server can then be added with the sign-in chosen, and a
-late answer still updates the detection; a URL edited or replaced before its probe is not
+late answer can update the draft until that server's creation is submitted. A URL edited or replaced before its probe is not
 probed. URLs with a query or token-shaped path are tested after adding. A probe error is shown even when the server answered, and the private-network switch stays
 visible while a new probe runs. A URL or command already used by a connection the list shows gets
 a warning that adding it creates a
@@ -108,21 +108,29 @@ URL never carries variables. Configurations become a checklist that disables ser
 already added (as the list shows them), carrying headers other than `Authorization: Bearer`
 (« En-têtes non pris en charge ») or configured for the legacy SSE transport (« SSE non pris en
 charge », not probed). Fill in environment values and bearer tokens in the form
-and replace URL or command placeholders in the pasted JSON. The form requires
+and replace placeholders in pasted URLs and command arguments before adding. The form requires
 unique variable names and a name for each server. Private access is explicit: servers
 are probed without it, even when they carry a token (probes never send credentials), and those on
 a private address or reported private need their own
-« Autoriser le réseau privé » switch before adding; a server's last answer keeps that switch in
+« Autoriser le réseau privé » switch before adding. A replacement URL needs its own consent,
+including when editing a saved connection. A server's last answer keeps that switch in
 place while it is probed again. Adding waits until every selected server's
 probe has answered, for at most 8 seconds after the latest probe started (a probe started by
 allowing private access blocks again), after which slow servers are added
 without a detected sign-in (only a server's latest probe counts), and a server whose probe asks for a
 token needs one before it is added, then is saved with it. One button adds and
 signs in, adds and tests (then opens the page), or adds every chosen server. The
-form says that command tests run in the installation manager’s home directory.
-A retry never
-creates a server twice: once created, a failed list refresh does not keep the form open; a failed sign-in start opens the created connection's page with the
-error, and an import drops each created server from the selection as it goes. The paste parser
+form says that command tests run in the installation manager’s home directory. During a
+deployment, a previous manager's explicit rejection of the new creation field lets the
+first request fall back to its older form. When the manager cannot bind the follow-up
+test or OAuth sign-in to the saved revision, the apps invite the person to start it
+from the connection page. A lost response to that older form
+requires checking the list before trying again. For current managers a retry retains its
+creation ID and the probe result that informed its settings. On Android, if the process
+dies with no reply to a create on a credential-bearing endpoint, the sheet asks the person
+to check the list before submitting again. A failed sign-in start opens
+the created connection's page with the error, and an import acknowledges each successful
+stanza separately. The paste parser
 (`McpInput.kt`) and connection rules (`McpModel.kt`) mirror `mcp-input.ts` and `mcp-tools.ts`
 and are tested case for case, including the suggested names.
 
@@ -145,12 +153,14 @@ typed again, and a new variable left without its value blocks saving (« À rens
 than being saved empty. The add sheet's pasted text follows the same rule: it is kept in memory
 across a configuration change, and in saved state only when a heuristic finds no credential in
 it: no `Authorization` token or other header, no non-placeholder environment value or leading
-`NAME=value`, no value after or attached to a flag whose name mentions a token, key, secret,
+`NAME=value`, no literal environment assignments in command arguments, no value after or attached to a flag whose name mentions a token, key, secret,
 password, auth, API or credential or to `--header`/`-H`, no argument holding `Authorization:` or
 starting with `Bearer `, no argument or URL path segment shaped like a generated key (20 or more
-letters, digits, `-` or `_`, mixing letters and digits), and no URL query or user info, whether
-pasted or given as an argument; unreadable text is not kept. A secret of another shape, such as
-a short positional argument, is not recognised and may be kept. The web keeps no draft
+characters with mixed letters and digits, including JWT and Base64 punctuation), and no URL query or user info, whether
+pasted or given as an argument. The app saves only parsed JSON without unsupported fields,
+so raw values dropped by parsing stay in memory. Unreadable text is not kept. A secret of another shape, such as
+a short positional argument, is not recognised and may be kept. Identities derived from
+recognized credentials use a key held only for the life of the process. The web keeps no draft
 across a reload. Public MCP and `cairn_installation` operations and
 authorization are unchanged: `probe_mcp` and the tool annotations were added with the backend
 change.

@@ -51,7 +51,7 @@ pub(crate) const MCP_OPERATIONS: &[McpOperation] = &[
     McpOperation {
         name: "begin_mcp_connection",
         scope: "manage",
-        description: "Begin OAuth sign-in. Agents receive the human management URL; only an authenticated human session can authorize.",
+        description: "Begin OAuth sign-in for the current configuration or the specified revision. Agents receive the human management URL; only an authenticated human session can authorize.",
     },
     McpOperation {
         name: "mcp_connection_status",
@@ -195,13 +195,18 @@ impl McpOperation {
                 let input: BeginMcpInput = decode(input)?;
                 s.mcps.assert_management(s, &input.id).await?;
                 if let Some(binding) = binding {
-                    return if input.native {
-                        s.mcps.connect_native(s, &input.id, &binding).await
-                    } else {
-                        s.mcps.connect(s, &input.id, &binding).await
-                    };
+                    return s
+                        .mcps
+                        .connect_mode(s, &input.id, &binding, input.native, input.revision)
+                        .await;
                 }
                 let server = s.mcps.server(s, &input.id).await?;
+                if input
+                    .revision
+                    .is_some_and(|revision| revision != server.revision)
+                {
+                    return Err(Error::conflict(crate::mcp_oauth::SIGN_IN_CHANGED));
+                }
                 if !server.uses_oauth() || !server.is_http() {
                     return Err(Error::bad("This connection does not use OAuth."));
                 }

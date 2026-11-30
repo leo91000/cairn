@@ -36,6 +36,8 @@ import {
   credentialsReason,
   enabledToolCount,
   endpointLabel,
+  fixLabel,
+  fixSection,
   needsAttention,
 } from '../mcp-tools'
 
@@ -136,7 +138,7 @@ async function run(item: McpView, kind: 'test' | 'connect') {
 function reason(item: McpView) {
   const health = connectionHealth(item)
   if (health === 'sign-in')
-    return `Sign in to ${item.name} so agents can discover and call its tools.`
+    return item.error || `Sign in to ${item.name} so agents can discover and call its tools.`
   if (health === 'untested')
     return 'Test the connection to discover its tools.'
   if (health === 'credentials')
@@ -147,6 +149,12 @@ function reason(item: McpView) {
 }
 
 const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
+
+function openFixSettings(item: McpView) {
+  const fix = connectionFix(item)
+  const oauthSettings = fix === 'oauth-settings' ? '1' : undefined
+  return router.push({ path: `/mcps/${item.id}`, query: { section: fixSection(fix), oauthSettings } })
+}
 </script>
 
 <template>
@@ -228,7 +236,7 @@ const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
                 >
                   <Icon :name="connectionHealth(item) === 'error' ? TriangleAlert : connectionHealth(item) === 'sign-in' ? LogIn : connectionHealth(item) === 'credentials' ? KeyRound : RefreshCw" :size="13" class="mt-0.5 shrink-0" />{{ reason(item) }}
                 </p>
-                <p v-if="item.auth === 'oauth' && !item.clientId && item.state !== 'connected'" class="relative z-1 mt-1 text-2xs leading-snug text-muted">
+                <p v-if="connectionFix(item) !== 'oauth-settings' && item.auth === 'oauth' && !item.clientId && item.state !== 'connected'" class="relative z-1 mt-1 text-2xs leading-snug text-muted">
                   If the provider stops sign-in, return here and enter its registered client ID in
                   <button type="button" class="font-semibold text-accent hover:underline" @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in', oauthSettings: '1' } })">
                     OAuth settings
@@ -255,9 +263,9 @@ const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
                   v-else-if="connectionFix(item)"
                   size="small"
                   variant="primary"
-                  @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in' } })"
+                  @click="openFixSettings(item)"
                 >
-                  <Icon :name="KeyRound" :size="14" />{{ connectionFix(item) === 'replace-token' ? 'Replace token' : 'Choose sign-in' }}
+                  <Icon :name="KeyRound" :size="14" />{{ fixLabel(connectionFix(item)) }}
                 </UiButton>
                 <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test')">
                   <Icon
@@ -293,9 +301,9 @@ const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
               v-else-if="connectionFix(item)"
               size="small"
               variant="primary"
-              @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in' } })"
+              @click="openFixSettings(item)"
             >
-              <Icon :name="KeyRound" :size="14" />{{ connectionFix(item) === 'replace-token' ? 'Replace token' : 'Choose sign-in' }}
+              <Icon :name="KeyRound" :size="14" />{{ fixLabel(connectionFix(item)) }}
             </UiButton>
           </div>
           <template v-else>

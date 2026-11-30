@@ -121,7 +121,8 @@ fun connectionHealth(connection: Mcp): McpHealth =
         connection.state == "error" -> McpHealth.ERROR
         connection.auth == "oauth" &&
             (connection.state == "needs-auth" ||
-                (connection.state == "untested" && !connection.signedIn)) -> McpHealth.SIGN_IN
+                (connection.state == "untested" && connection.signedIn == false)) ->
+            McpHealth.SIGN_IN
         // A rejected token, or a server that started asking for credentials: OAuth cannot fix it.
         connection.state == "needs-auth" -> McpHealth.CREDENTIALS
         connection.state == "connected" -> McpHealth.CONNECTED
@@ -134,15 +135,32 @@ fun needsAttention(connection: Mcp) =
         setOf(McpHealth.ERROR, McpHealth.SIGN_IN, McpHealth.CREDENTIALS, McpHealth.UNTESTED)
 
 /** The action that repairs a connection's sign-in, besides testing it again. */
-enum class McpFix(val label: String) {
+enum class McpFix(val label: String, val section: McpSection = McpSection.SignIn) {
     SIGN_IN("Se connecter"),
     REPLACE_TOKEN("Remplacer le jeton"),
     CHOOSE_SIGN_IN("Choisir la connexion"),
+    OAUTH_SETTINGS("Réglages OAuth"),
+    NETWORK_SETTINGS("Réglages réseau", McpSection.Network),
+    SERVER_SETTINGS("Modifier l’adresse", McpSection.Server),
 }
+
+fun oauthClientRefused(connection: Mcp) =
+    connection.auth == "oauth" &&
+        connection.error.startsWith("The provider rejected Cairn's OAuth client metadata.")
+
+fun oauthSignInReason(connection: Mcp, fallback: String) =
+    if (oauthClientRefused(connection))
+        "Le fournisseur a refusé le client OAuth de Cairn. Saisissez un identifiant client enregistré dans les réglages OAuth."
+    else connection.error.ifBlank { fallback }
 
 fun connectionFix(connection: Mcp): McpFix? {
     val health = connectionHealth(connection)
     if (connection.transport == "stdio" || health == McpHealth.OFF) return null
+    if (connection.error == "Private network access is disabled for this connection.")
+        return McpFix.NETWORK_SETTINGS
+    if (connection.error == "The endpoint redirects. Configure its final URL.")
+        return McpFix.SERVER_SETTINGS
+    if (oauthClientRefused(connection)) return McpFix.OAUTH_SETTINGS
     if (connection.error == "The MCP server refused access.") {
         if (connection.auth == "bearer") return McpFix.REPLACE_TOKEN
         if (connection.auth == "none") return McpFix.CHOOSE_SIGN_IN
@@ -172,9 +190,12 @@ fun accountState(connection: Mcp): String =
     when {
         connection.auth != "oauth" -> ""
         connection.state == "connected" -> "Connecté. Les jetons se renouvellent seuls."
-        connection.state == "needs-auth" || !connection.signedIn ->
-            if (connection.signedIn) "Le fournisseur demande de se reconnecter."
-            else "Pas encore connecté."
+        oauthClientRefused(connection) -> oauthSignInReason(connection, "")
+        connection.state == "needs-auth" ->
+            if (connection.signedIn == true) "Le fournisseur demande de se reconnecter."
+            else "Connexion requise."
+        connection.signedIn == false -> "Pas encore connecté."
+        connection.signedIn == null -> "Testez la connexion pour la vérifier."
         connection.state == "error" -> "Connecté, mais le dernier test a échoué."
         else -> "Connecté. Testez pour vérifier la connexion."
     }
@@ -394,10 +415,20 @@ private fun McpPageDraft.credentialEndpoint() =
     credentialEndpoint(transport, url, auth, clientId, scopes)
 
 /** Typed replacements belong to the remote endpoint where they were entered. */
-fun McpPageDraft.clearCredentialsForChangedEndpoint(previous: McpPageDraft): McpPageDraft =
-    if (credentialEndpoint() == previous.credentialEndpoint()) this
+fun McpPageDraft.clearCredentialsForChangedEndpoint(previous: McpPageDraft): McpPageDraft {
+    val unchangedAddress =
+        transport == previous.transport &&
+            (transport != "http" || url.trim() == previous.url.trim())
+    val next = if (unchangedAddress) this else copy(allowPrivateNetwork = false)
+    return if (credentialEndpoint() == previous.credentialEndpoint()) next
     else
-        copy(token = "", clientSecret = "", tokenNeedsValue = false, clientSecretNeedsValue = false)
+        next.copy(
+            token = "",
+            clientSecret = "",
+            tokenNeedsValue = false,
+            clientSecretNeedsValue = false,
+        )
+}
 
 /** Scopes as the server stores them: words separated by single spaces. */
 fun scopeWords(scopes: String) =

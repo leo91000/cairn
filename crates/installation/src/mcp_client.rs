@@ -647,9 +647,16 @@ impl HttpTransport {
                     && headers.contains_key(WWW_AUTHENTICATE)
                     && let Some(challenge) = auth_challenge
                 {
-                    challenge.clear();
+                    let mut observed = HeaderMap::new();
                     for value in headers.get_all(WWW_AUTHENTICATE) {
-                        challenge.append(WWW_AUTHENTICATE, value.clone());
+                        observed.append(WWW_AUTHENTICATE, value.clone());
+                    }
+                    // A protected request may return only a realm after discovery advertised
+                    // the metadata URL. Prefer the latest challenge that carries that URL.
+                    if crate::mcp_oauth::has_oauth_advertisement(&observed)
+                        || !crate::mcp_oauth::has_oauth_advertisement(challenge)
+                    {
+                        *challenge = observed;
                     }
                 }
                 if legacy_initialize

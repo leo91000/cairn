@@ -479,12 +479,17 @@ export async function refreshSkills() {
 }
 
 let mcpRefresh = 0
+let appliedMcpRefresh = 0
 export async function refreshMcps() {
   const request = ++mcpRefresh
   const scope = connectionScope()
-  const mcps = state.installationRole === 'owner' ? (await listMcps(api, {})).mcps : []
-  if (request === mcpRefresh && connectionScope() === scope && state.authenticated && !state.signingOut)
+  const owner = state.installationRole === 'owner'
+  const mcps = owner ? (await listMcps(api, {})).mcps : []
+  if (request > appliedMcpRefresh && connectionScope() === scope && state.authenticated
+    && !state.signingOut && owner === (state.installationRole === 'owner')) {
+    appliedMcpRefresh = request
     state.mcps = mcps
+  }
 }
 
 export async function refresh() {

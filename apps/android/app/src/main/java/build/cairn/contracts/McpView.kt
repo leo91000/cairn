@@ -26,7 +26,8 @@ data class McpView(
     val replayedCreation: Boolean? = null,
     val revision: Long = 0,
     val scopes: String = "",
-    val signedIn: Boolean = false,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val signedIn: Boolean? = null,
     val state: String = "untested",
     val tools: List<McpTool> = listOf(),
     val transport: String = "http",

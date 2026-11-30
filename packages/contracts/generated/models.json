@@ -1280,6 +1280,16 @@
         "native": {
           "default": false,
           "type": "boolean"
+        },
+        "revision": {
+          "description": "Begin authorization only for this saved revision when provided.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7832,9 +7842,11 @@
           "type": "string"
         },
         "signedIn": {
-          "default": false,
-          "description": "OAuth tokens are stored: the connection has been signed in.",
-          "type": "boolean"
+          "description": "Whether OAuth tokens are stored. Older installations omit this field.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "state": {
           "default": "untested",
@@ -7880,7 +7892,6 @@
         "error",
         "hasToken",
         "hasClientSecret",
-        "signedIn",
         "envKeys",
         "callbackUrl"
       ],

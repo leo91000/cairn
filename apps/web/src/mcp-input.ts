@@ -34,6 +34,7 @@ export type McpPaste
     | { kind: 'invalid', message: string }
 
 const RUNNERS = new Set(['npx', 'pnpm', 'pnpx', 'dlx', 'exec', 'bunx', 'bun', 'uvx', 'uv', 'run', 'tool', 'pipx', 'deno', 'node', 'python', 'python3', 'docker', 'podman', 'npm', 'yarn', 'x', 'jsr'])
+const OPTIONS_WITHOUT_VALUES = new Set(['--', '-y', '--yes', '-i', '-t', '-it', '-ti', '--interactive', '--tty', '--rm', '-q', '--quiet', '--stdio'])
 const GENERIC_HOST_LABELS = new Set(['mcp', 'api', 'www', 'server', 'servers', 'gateway', 'app'])
 const SECOND_LEVEL = new Set(['co', 'com', 'org', 'net', 'gov', 'ac', 'edu'])
 
@@ -94,11 +95,25 @@ function hostName(url: string) {
   return words(meaningful.at(-1) ?? labels.at(-1) ?? host)
 }
 
+function confidentialNamePart(value: string) {
+  return /^[a-z][\w+.-]*:\/\//i.test(value) || /authorization:|^bearer\s/i.test(value)
+    || /^[A-Z_]\w*=/i.test(value)
+    || (/^[\w.~+%=-]{20,}$/.test(value) && /[a-z]/i.test(value) && /\d/.test(value))
+}
+
 function packageName(command: string, args: string[]) {
-  const tokens = [command, ...args].filter(token => token && !token.startsWith('-'))
-  const candidate = tokens.find(token => !RUNNERS.has(token.toLowerCase()) && !/^[A-Z_]\w*=/.test(token))
-  if (!candidate)
-    return words(command.split('/').at(-1) ?? command)
+  const tokens = [command, ...args]
+  const candidate = tokens.find((token, index) => {
+    const preceding = tokens[index - 1]
+    const optionValue = preceding?.startsWith('-') && !preceding.includes('=') && !OPTIONS_WITHOUT_VALUES.has(preceding)
+    return token && !token.startsWith('-') && !optionValue
+      && !RUNNERS.has(token.toLowerCase()) && !/^[A-Z_]\w*=/i.test(token)
+      && !isPlaceholder(token) && !confidentialNamePart(token)
+  })
+  if (!candidate) {
+    const executable = command.split('/').at(-1) ?? command
+    return confidentialNamePart(command) || confidentialNamePart(executable) ? 'MCP' : words(executable)
+  }
 
   const withoutVersion = candidate.replace(/(?!^)@[^/@]*$/, '').replace(/:[^/:]+$/, '')
   const segments = withoutVersion.replace(/^@/, '').split('/').filter(Boolean)
@@ -122,7 +137,7 @@ export function suggestedName(server: McpDraft) {
 }
 
 /** Splits a command line like a POSIX shell: quotes group words, backslashes escape. */
-export function splitCommand(line: string) {
+export function splitCommand(line: string): string[] | null {
   const parts: string[] = []
   let current = ''
   let started = false
@@ -150,7 +165,9 @@ export function splitCommand(line: string) {
       quote = char
       started = true
     }
-    else if (char === '\\' && index + 1 < line.length) {
+    else if (char === '\\') {
+      if (index + 1 === line.length)
+        return null
       const next = line[++index]!
       if (next !== '\n') {
         current += next
@@ -169,6 +186,8 @@ export function splitCommand(line: string) {
     }
   }
 
+  if (quote)
+    return null
   if (started)
     parts.push(current)
   return parts
@@ -181,10 +200,9 @@ export function formatMcpCommand(command: string, args: string[]) {
   ).join(' ')
 }
 
-function commandDraft(line: string) {
-  const parts = splitCommand(line)
+function commandDraft(parts: string[]) {
   const env = new Map<string, McpVariable>()
-  while (parts.length > 1 && /^[A-Z_]\w*=/i.test(parts[0]!)) {
+  while (parts.length && /^[A-Z_]\w*=/i.test(parts[0]!)) {
     const [key, ...value] = parts.shift()!.split('=')
     const text = value.join('=')
     const missing = !!text.trim() && isPlaceholder(text)
@@ -275,9 +293,9 @@ function configDraft(key: string, value: unknown): McpDraft | null {
   return server
 }
 
-/** Values that must be replaced in the source configuration before importing it. */
-export function hasConfigPlaceholders(server: McpDraft) {
-  const template = /\$\{[^\s{}]+\}|<[A-Z][A-Z0-9_-]+>/
+/** Values that must be replaced in a pasted endpoint or command before adding it. */
+export function hasEndpointPlaceholders(server: McpDraft) {
+  const template = /\$\{[^\s{}]+\}|<[A-Z][\w-]*>/i
   return [server.url, server.command, ...server.args].some(value => template.test(value))
 }
 
@@ -334,7 +352,13 @@ export function parseMcpInput(text: string): McpPaste {
   if (/^[a-z][\w+.-]*:\/\//i.test(input))
     return { kind: 'invalid', message: 'Use an http:// or https:// URL.' }
 
-  return { kind: 'command', draft: commandDraft(input) }
+  const parts = splitCommand(text)
+  if (!parts)
+    return { kind: 'invalid', message: 'Complete the quoted or escaped text in the command.' }
+  const server = commandDraft(parts)
+  return server.command
+    ? { kind: 'command', draft: server }
+    : { kind: 'invalid', message: 'Enter the command that starts the server.' }
 }
 
 /** The address is a local or private network one, by name: the server confirms after resolving it. */

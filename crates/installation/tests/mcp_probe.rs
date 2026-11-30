@@ -34,6 +34,11 @@ async fn upstream() -> String {
             get(catalogue_fallback),
         )
         .route("/legacy-oauth/mcp", post(legacy_oauth))
+        .route("/legacy-advertised/mcp", post(legacy_advertised))
+        .route(
+            "/legacy-advertised/resource",
+            get(legacy_advertised_resource),
+        )
         .route("/paginated/mcp", post(paginated))
         .route(
             "/.well-known/oauth-authorization-server",
@@ -132,7 +137,15 @@ async fn oauth(State(origin): State<String>) -> Response {
 
 async fn protected_catalogue(State(origin): State<String>, request: Json<Value>) -> Response {
     if request["method"] != "tools/list" {
-        return modern(request).await;
+        let discovery = request["method"] == "server/discover";
+        let mut response = modern(request).await;
+        if discovery {
+            let stale = format!(r#"Bearer resource_metadata="{origin}/catalogue/stale-resource""#);
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, stale.parse().unwrap());
+        }
+        return response;
     }
     let mut headers = HeaderMap::new();
     let challenge = format!(r#"Bearer resource_metadata="{origin}/catalogue/resource""#);
@@ -167,6 +180,34 @@ async fn legacy_oauth(Json(request): Json<Value>) -> StatusCode {
 async fn legacy_resource(State(origin): State<String>) -> Json<Value> {
     Json(json!({
         "resource": format!("{origin}/legacy-oauth/mcp"),
+        "authorization_servers": [origin],
+    }))
+}
+
+async fn legacy_advertised(State(origin): State<String>, request: Json<Value>) -> Response {
+    let method = request["method"].as_str().unwrap_or_default();
+    if method == "tools/list" {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, r#"Bearer realm="legacy""#)],
+        )
+            .into_response();
+    }
+    let initialize = method == "initialize";
+    let mut response = open(request).await;
+    if initialize {
+        let challenge =
+            format!(r#"Bearer resource_metadata="{origin}/legacy-advertised/resource""#);
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
+    }
+    response
+}
+
+async fn legacy_advertised_resource(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "resource": format!("{origin}/legacy-advertised/mcp"),
         "authorization_servers": [origin],
     }))
 }
@@ -302,7 +343,7 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
     let s = service(&root).await;
     common::relay_fixture::claimed(&s).await.unwrap();
     let origin = upstream().await;
-    for path in ["catalogue/mcp", "legacy-oauth/mcp"] {
+    for path in ["catalogue/mcp", "legacy-oauth/mcp", "legacy-advertised/mcp"] {
         let endpoint = format!("{origin}/{path}");
         let answer = probe(&s, endpoint.clone(), true).await;
         assert!(answer.reachable, "{path}");
@@ -342,14 +383,33 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
 async fn probe_defers_urls_with_credential_shapes_until_creation() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
-    let origin = upstream().await;
-    for suffix in ["/open/mcp?token=fixture", "/open/fixture_a1b2c3d4e5f6g7h8"] {
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = requests.clone();
+    let (origin, _server) = common::serve_locally(Router::new().fallback(move || {
+        let observed = observed.clone();
+        async move {
+            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            StatusCode::NOT_FOUND
+        }
+    }))
+    .await;
+    let encoded = b"A1B2C3D4E5F6A7B8C9D0"
+        .iter()
+        .map(|byte| format!("%{byte:02X}"))
+        .collect::<String>();
+    let encoded_path = format!("/open/{encoded}");
+    for suffix in [
+        "/open/mcp?token=fixture",
+        "/open/fixture_a1b2c3d4e5f6g7h8",
+        &encoded_path,
+    ] {
         let result = probe(&s, format!("{origin}{suffix}"), true).await;
         assert!(result.skipped);
         assert!(!result.reachable);
         assert_eq!(result.tool_count, None);
         assert!(result.private_network);
     }
+    assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -488,6 +548,7 @@ async fn a_creation_id_deduplicates_concurrent_retries() {
         "transport": "stdio",
         "command": "node",
         "args": ["fixture.js"],
+        "env": { "API_TOKEN": "fixture-original" },
     });
     let (first, second) = tokio::join!(
         s.mcp_fixture(input.clone(), None),
@@ -505,14 +566,19 @@ async fn a_creation_id_deduplicates_concurrent_retries() {
     assert_eq!(replayed, 1);
     assert_eq!(s.mcps.list(&s).await.unwrap().len(), 1);
 
-    let mut changed = input.clone();
-    changed["command"] = json!("printf");
-    assert!(
-        s.mcp_fixture(changed, None)
-            .await
-            .unwrap_err()
-            .is_conflict()
-    );
+    for (field, value) in [
+        ("command", json!("printf")),
+        ("env", json!({ "API_TOKEN": "fixture-replacement" })),
+    ] {
+        let mut changed = input.clone();
+        changed[field] = value;
+        assert!(
+            s.mcp_fixture(changed, None)
+                .await
+                .unwrap_err()
+                .is_conflict()
+        );
+    }
 
     s.mcps
         .disconnect(&s, first["id"].as_str().unwrap(), true)

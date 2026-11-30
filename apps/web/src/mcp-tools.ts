@@ -113,7 +113,7 @@ export function connectionHealth(connection: HealthFields): ConnectionHealth {
     return 'credentials'
   if (connection.state === 'error')
     return 'error'
-  if (connection.auth === 'oauth' && (connection.state === 'needs-auth' || (connection.state === 'untested' && !connection.signedIn)))
+  if (connection.auth === 'oauth' && (connection.state === 'needs-auth' || (connection.state === 'untested' && connection.signedIn === false)))
     return 'sign-in'
   // A rejected token, or a server that started asking for credentials: OAuth sign-in cannot fix it.
   if (connection.state === 'needs-auth')
@@ -126,13 +126,40 @@ export function needsAttention(connection: HealthFields) {
   return ['error', 'sign-in', 'credentials', 'untested'].includes(connectionHealth(connection))
 }
 
-export type ConnectionFix = 'sign-in' | 'replace-token' | 'choose-sign-in'
+export type ConnectionFix = 'sign-in' | 'replace-token' | 'choose-sign-in' | 'oauth-settings' | 'network-settings' | 'server-settings'
+
+const fixLabels: Record<ConnectionFix, string> = {
+  'sign-in': 'Sign in',
+  'replace-token': 'Replace token',
+  'choose-sign-in': 'Choose sign-in',
+  'oauth-settings': 'OAuth settings',
+  'network-settings': 'Network settings',
+  'server-settings': 'Edit server URL',
+}
+
+export function fixLabel(fix: ConnectionFix | null) {
+  return fix ? fixLabels[fix] : ''
+}
+
+export function fixSection(fix: ConnectionFix | null) {
+  if (fix === 'network-settings')
+    return 'network'
+  if (fix === 'server-settings')
+    return 'server'
+  return 'sign-in'
+}
 
 /** The action that repairs a connection's sign-in, besides testing it again. */
 export function connectionFix(connection: HealthFields & Pick<McpView, 'transport' | 'error'>): ConnectionFix | null {
   const health = connectionHealth(connection)
   if (connection.transport === 'stdio' || health === 'off')
     return null
+  if (connection.error === 'Private network access is disabled for this connection.')
+    return 'network-settings'
+  if (connection.error === 'The endpoint redirects. Configure its final URL.')
+    return 'server-settings'
+  if (connection.auth === 'oauth' && connection.error.startsWith('The provider rejected Cairn\'s OAuth client metadata.'))
+    return 'oauth-settings'
   if (connection.error === 'The MCP server refused access.') {
     if (connection.auth === 'bearer')
       return 'replace-token'

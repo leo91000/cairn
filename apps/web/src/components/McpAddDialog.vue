@@ -15,6 +15,7 @@ import { createMcp } from '../../../../packages/contracts/generated/createMcp'
 import { probeMcp } from '../../../../packages/contracts/generated/probeMcp'
 import {
   api,
+  ApiError,
   notify,
   refreshMcps,
   state,
@@ -33,10 +34,15 @@ import {
   TriangleAlert,
   X,
 } from '../icons'
-import { mcpCallbackUrl, signIn, testConnection } from '../mcp-actions'
 import {
-  hasConfigPlaceholders,
+  mcpCallbackUrl,
+  MissingRevisionTest,
+  signIn,
+  testConnection,
+} from '../mcp-actions'
+import {
   hasDuplicateEnvironment,
+  hasEndpointPlaceholders,
   looksPrivate,
   parseMcpInput,
 } from '../mcp-input'
@@ -57,6 +63,7 @@ const callbackUrl = computed(() => mcpCallbackUrl())
 const text = ref('')
 const parsed = computed(() => parseMcpInput(text.value))
 const single = computed(() => parsed.value.kind === 'url' || parsed.value.kind === 'command' ? parsed.value.draft : null)
+const unresolvedSingle = computed(() => single.value !== null && hasEndpointPlaceholders(single.value))
 
 const name = ref('')
 const nameEdited = ref(false)
@@ -66,8 +73,11 @@ const token = ref('')
 const clientId = ref('')
 const clientSecret = ref('')
 const scopes = ref('')
-const allowPrivate = ref(false)
-const privateOrigin = ref('')
+const privateUrl = ref('')
+const allowPrivate = computed({
+  get: () => single.value?.transport === 'http' && single.value.url === privateUrl.value,
+  set: allowed => privateUrl.value = allowed && single.value?.transport === 'http' ? single.value.url : '',
+})
 // Variables of a command: `pasted` rows come from the command line, the others were added here.
 const env = ref<(McpVariable & { pasted: boolean })[]>([])
 
@@ -86,6 +96,7 @@ let probeSequence = 0
 const drafts = ref<McpDraft[]>([])
 const chosen = ref<string[]>([])
 const detected = reactive(new Map<string, ProbeMcpOutput | 'probing'>())
+const submittedConfigProbes = reactive(new Map<string, ProbeMcpOutput | null>())
 const configProbes = new Map<string, number>()
 let configSequence = 0
 const slowConfig = ref(false)
@@ -93,16 +104,23 @@ let slowConfigTimer: ReturnType<typeof setTimeout> | undefined
 const knownConfigPrivate = reactive(new Map<string, boolean>())
 // Private network access each pasted server was explicitly granted, by key.
 const privateAllowed = reactive(new Map<string, boolean>())
-const createdEndpoints = reactive(new Set<string>())
 const creationIds = new Map<string, string>()
+const plannedStanzas = reactive(new Set<string>())
+const acknowledgedStanzas = reactive(new Map<string, { id: string, endpoint: string }>())
+const sentCreationIds = reactive(new Set<string>())
+const legacyCreations = new Set<string>()
 
 const busy = ref('')
 const error = ref('')
 
-function existing(server: McpDraft): McpView | undefined {
-  return state.mcps.find(item => server.transport === 'http'
+function sameEndpoint(server: McpDraft, item: McpView) {
+  return server.transport === 'http'
     ? item.transport === 'http' && item.url === server.url
-    : item.transport === 'stdio' && item.command === server.command && item.args.join('\u0000') === server.args.join('\u0000'))
+    : item.transport === 'stdio' && item.command === server.command && item.args.join('\u0000') === server.args.join('\u0000')
+}
+
+function existing(server: McpDraft): McpView | undefined {
+  return state.mcps.find(item => sameEndpoint(server, item))
 }
 
 function endpointKey(server: McpDraft) {
@@ -114,7 +132,17 @@ function creationKey(server: McpDraft) {
 }
 
 function alreadyAdded(server: McpDraft) {
-  return createdEndpoints.has(endpointKey(server)) || !!existing(server)
+  const key = creationKey(server)
+  if (acknowledgedStanzas.has(key))
+    return true
+  const creationId = creationIds.get(key)
+  if (creationId && sentCreationIds.has(creationId))
+    return false
+
+  const acknowledged = [...acknowledgedStanzas.values()]
+  if (state.mcps.some(item => sameEndpoint(server, item) && !acknowledged.some(added => added.id === item.id)))
+    return true
+  return !plannedStanzas.has(key) && acknowledged.some(added => added.endpoint === endpointKey(server))
 }
 
 function existingDuplicate(server: McpDraft) {
@@ -130,7 +158,7 @@ function scheduleProbe() {
   probe.value = null
   const server = single.value
   const sequence = ++probeSequence
-  if (!server || server.transport !== 'http') {
+  if (!server || server.transport !== 'http' || unresolvedSingle.value) {
     probing.value = false
     return
   }
@@ -142,11 +170,12 @@ function scheduleProbe() {
   probeTimer = setTimeout(async () => {
     try {
       const result = await inspect(server.url, allowPrivate.value)
-      if (sequence !== probeSequence)
+      // An uncertain create must be retried with the fields already submitted.
+      if (sequence !== probeSequence || creationIds.has(creationKey(server)))
         return
       probe.value = result
       knownPrivate.value = result.privateNetwork
-      if (result.reachable && !result.error && !authChosen.value)
+      if (usableProbe(result) && !authChosen.value)
         auth.value = result.auth
       if (result.name && !nameEdited.value)
         name.value = result.name.slice(0, 100)
@@ -159,15 +188,6 @@ function scheduleProbe() {
         probing.value = false
     }
   }, 450)
-}
-
-function urlOrigin(url: string) {
-  try {
-    return new URL(url).origin
-  }
-  catch {
-    return ''
-  }
 }
 
 watch(() => parsed.value.kind, (kind) => {
@@ -194,7 +214,6 @@ watch(() => JSON.stringify(single.value), (_, previous) => {
   if (!server) {
     // Nothing to probe any more: an earlier URL must not be probed after all.
     allowPrivate.value = false
-    privateOrigin.value = ''
     scheduleProbe()
     return
   }
@@ -221,15 +240,12 @@ watch(() => JSON.stringify(single.value), (_, previous) => {
     ]
   }
 
-  const origin = server.transport === 'http' ? urlOrigin(server.url) : ''
-  allowPrivate.value = !!origin && allowPrivate.value && origin === privateOrigin.value
   if (!allowPrivate.value)
-    privateOrigin.value = ''
+    privateUrl.value = ''
   scheduleProbe()
 })
 
-watch(allowPrivate, (allowed) => {
-  privateOrigin.value = allowed && single.value?.transport === 'http' ? urlOrigin(single.value.url) : ''
+watch(allowPrivate, () => {
   if (single.value?.transport === 'http')
     scheduleProbe()
 })
@@ -255,7 +271,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
 /** Probes a pasted server, without private network access until the person grants it. */
 function detectConfig(server: McpDraft) {
   // Probes never send credentials: a server with a token is still checked for private access.
-  if (unsupported(server) || alreadyAdded(server))
+  if (unsupported(server) || alreadyAdded(server) || submittedConfigProbes.has(creationKey(server)))
     return
   detected.set(server.key, 'probing')
   // The 8 s window counts from the latest probe, e.g. one started by allowing private access.
@@ -267,7 +283,7 @@ function detectConfig(server: McpDraft) {
   configProbes.set(server.key, sequence)
   void inspect(server.url, privateAllowed.get(server.key) === true)
     .then((result) => {
-      if (configProbes.get(server.key) !== sequence)
+      if (configProbes.get(server.key) !== sequence || submittedConfigProbes.has(creationKey(server)))
         return
       detected.set(server.key, result)
       // Kept while the server is probed again, so its private-network switch stays in place.
@@ -281,23 +297,44 @@ function detectConfig(server: McpDraft) {
 
 /** Servers that need changes in the pasted configuration before they can be added. */
 function unsupported(server: McpDraft) {
-  return server.unsupportedHeaders.length > 0 || server.legacySse || hasConfigPlaceholders(server) || hasDuplicateEnvironment(server.env)
+  return server.unsupportedHeaders.length > 0 || server.legacySse || hasEndpointPlaceholders(server) || hasDuplicateEnvironment(server.env)
 }
 
 /** Finished probe answer for a pasted server, if any. */
-function probeOf(key: string): ProbeMcpOutput | null {
-  const detection = detected.get(key)
+function probeOf(server: McpDraft): ProbeMcpOutput | null {
+  const key = creationKey(server)
+  if (submittedConfigProbes.has(key))
+    return submittedConfigProbes.get(key) ?? null
+  const detection = detected.get(server.key)
   return typeof detection === 'object' ? detection : null
+}
+
+function usableProbe(result: ProbeMcpOutput | null): result is ProbeMcpOutput {
+  return !!result && !result.skipped && result.reachable && !result.error
+}
+
+function configProbeFailed(server: McpDraft) {
+  const result = probeOf(server)
+  return result !== null && !result.skipped && (!result.reachable || !!result.error)
+}
+
+function configProbingFor(server: McpDraft) {
+  return !submittedConfigProbes.has(creationKey(server)) && detected.get(server.key) === 'probing'
 }
 
 /** A token is needed: the configuration left a placeholder, or the server asks for one. */
 function needsToken(server: McpDraft) {
-  const detection = probeOf(server.key)
-  return server.tokenMissing || (!!detection && detection.reachable && detection.auth === 'bearer')
+  const detection = probeOf(server)
+  return server.tokenMissing || (usableProbe(detection) && detection.auth === 'bearer')
 }
 
 function needsPrivate(server: McpDraft) {
-  return server.transport === 'http' && (looksPrivate(server.url) || knownConfigPrivate.get(server.key) === true || privateAllowed.get(server.key) === true)
+  const privateNetwork = submittedConfigProbes.has(creationKey(server))
+    ? probeOf(server)?.privateNetwork
+    : knownConfigPrivate.get(server.key)
+  return server.transport === 'http' && (looksPrivate(server.url)
+    || privateNetwork === true
+    || privateAllowed.get(server.key) === true)
 }
 
 function allowPrivateFor(server: McpDraft, allowed: boolean) {
@@ -409,7 +446,7 @@ const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value
 const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
 const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0), 0))
 // The detected sign-in decides what is saved for each server: wait for it.
-const probingConfig = computed(() => selectedDrafts.value.some(server => detected.get(server.key) === 'probing'))
+const probingConfig = computed(() => selectedDrafts.value.some(configProbingFor))
 const privateConfig = computed(() => selectedDrafts.value.filter(server => needsPrivate(server) && !privateAllowed.get(server.key)).length)
 
 const blocked = computed(() => {
@@ -417,6 +454,8 @@ const blocked = computed(() => {
   if (kind === 'config')
     return selectedDrafts.value.length === 0 || missingConfig.value > 0 || privateConfig.value > 0 || (probingConfig.value && !slowConfig.value) || selectedDrafts.value.some(server => !server.name.trim())
   if (kind !== 'url' && kind !== 'command')
+    return true
+  if (unresolvedSingle.value)
     return true
   if (!name.value.trim())
     return true
@@ -450,6 +489,8 @@ const footerHint = computed(() => {
     return 'Each server is tested right after it is added.'
   }
 
+  if (unresolvedSingle.value)
+    return 'Replace the placeholders in the URL or command.'
   if (kind === 'url' && auth.value === 'oauth')
     return `${name.value || 'The provider'} opens to approve access, then you come back here.`
   if (kind === 'command' && duplicateSingle.value)
@@ -466,13 +507,12 @@ function chooseAuth(value: Auth) {
   authChosen.value = true
 }
 
-function input(server: McpDraft, fields: Partial<McpInput>): McpInput {
+function input(server: McpDraft, fields: Partial<McpInput>): McpInput & { creationId: string } {
   const variables = server.env.filter(variable => variable.key.trim())
   const key = creationKey(server)
   const creationId = creationIds.get(key) ?? crypto.randomUUID()
   creationIds.set(key, creationId)
   return {
-    creationId,
     name: server.name.trim().slice(0, 100),
     transport: server.transport,
     url: server.url,
@@ -487,6 +527,46 @@ function input(server: McpDraft, fields: Partial<McpInput>): McpInput {
     removeEnv: [],
     ...(variables.length ? { env: Object.fromEntries(variables.map(variable => [variable.key.trim(), variable.value])) } : {}),
     ...fields,
+    creationId,
+  }
+}
+
+async function createConnection(input: McpInput & { creationId: string }) {
+  const { creationId, ...legacyInput } = input
+  const uncertain = 'The previous request may have saved this connection. Check the MCP list before adding it again.'
+  if (legacyCreations.has(creationId))
+    throw new Error(uncertain)
+  const first = !sentCreationIds.has(creationId)
+  sentCreationIds.add(creationId)
+  try {
+    return { created: await createMcp(api, input), guardsRevision: true }
+  }
+  catch (error) {
+    if (!(error instanceof ApiError && error.status === 400))
+      throw error
+    if (!error.message.startsWith('unknown field `creationId`')) {
+      if (first)
+        sentCreationIds.delete(creationId)
+      throw error
+    }
+
+    // An earlier request may have committed, including before an installation rollback.
+    if (!first)
+      throw new Error(uncertain)
+    // Even a newly upgraded manager could duplicate an unresolved write without a receipt.
+    legacyCreations.add(creationId)
+    try {
+      return { created: await createMcp(api, legacyInput), guardsRevision: false }
+    }
+    catch (legacyError) {
+      // The create operation reports decode and settings validation failures before it writes.
+      if (legacyError instanceof ApiError && legacyError.status === 400) {
+        legacyCreations.delete(creationId)
+        sentCreationIds.delete(creationId)
+      }
+
+      throw legacyError
+    }
   }
 }
 
@@ -494,7 +574,7 @@ async function addSingle() {
   // Only a command takes environment variables: a URL pasted after one never carries them.
   const server = { ...single.value!, name: name.value, env: single.value!.transport === 'stdio' ? env.value : [] }
   const http = server.transport === 'http'
-  const created = await createMcp(api, input(server, http
+  const { created, guardsRevision } = await createConnection(input(server, http
     ? {
         auth: auth.value,
         allowPrivateNetwork: allowPrivate.value,
@@ -511,10 +591,19 @@ async function addSingle() {
     return
   }
 
+  if (!guardsRevision) {
+    notify(created.auth === 'oauth'
+      ? 'Connection saved. Select Sign in from the connection page.'
+      : 'Connection saved. Select Test to check it on this installation.')
+    emit('close')
+    await router.push(`/mcps/${created.id}`)
+    return
+  }
+
   if (created.auth === 'oauth') {
     busy.value = 'Opening sign-in…'
     try {
-      await signIn(created.id)
+      await signIn(created.id, created.revision)
     }
     catch (e) {
       // The connection exists: continue on its page rather than offering to create it again.
@@ -542,27 +631,44 @@ async function addSingle() {
 async function addConfig() {
   // Take the import choices together, before a pending probe can update another row.
   const requests = selectedDrafts.value.map((server) => {
-    const detection = probeOf(server.key)
-    const authKind = server.token ? 'bearer' : detection?.reachable ? detection.auth : 'none'
+    const detection = probeOf(server)
+    plannedStanzas.add(creationKey(server))
+    const authKind = server.token ? 'bearer' : usableProbe(detection) ? detection.auth : 'none'
     return {
-      key: server.key,
-      endpoint: endpointKey(server),
+      server,
+      detection,
       payload: input(server, authKind === 'bearer' ? { auth: authKind, token: server.token } : { auth: authKind }),
     }
   })
 
   const added: string[] = []
+  let manualTest = false
   try {
-    for (const { key, endpoint, payload } of requests) {
-      const created = await createMcp(api, payload)
+    for (const { server, detection, payload } of requests) {
+      if (alreadyAdded(server))
+        continue
+      if (server.transport === 'http')
+        submittedConfigProbes.set(creationKey(server), detection)
+      const { created, guardsRevision } = await createConnection(payload)
       if (!created.replayedCreation)
         added.push(created.id)
-      createdEndpoints.add(endpoint)
+      acknowledgedStanzas.set(creationKey(server), { id: created.id, endpoint: endpointKey(server) })
       // A retry after a failure must not create this server again.
-      chosen.value = chosen.value.filter(item => item !== key)
+      chosen.value = chosen.value.filter(item => item !== server.key)
       if (!created.replayedCreation && created.auth !== 'oauth') {
-        busy.value = `Testing ${payload.name}…`
-        await testConnection(created.id, created.revision).catch(() => {})
+        if (guardsRevision) {
+          busy.value = `Testing ${payload.name}…`
+          try {
+            await testConnection(created.id, created.revision)
+          }
+          catch (error) {
+            if (error instanceof MissingRevisionTest)
+              manualTest = true
+          }
+        }
+        else {
+          manualTest = true
+        }
       }
     }
   }
@@ -570,7 +676,8 @@ async function addConfig() {
     await refreshMcps().catch(() => {})
   }
 
-  notify(added.length ? `${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added` : 'Selected connections were already saved.')
+  const summary = added.length ? `${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added` : 'Selected connections were already saved.'
+  notify(manualTest ? `${summary}. Select Test to check them on this installation.` : summary)
   emit('close')
 }
 
@@ -711,7 +818,7 @@ function endpoint(server: McpDraft) {
               >
                 <span class="flex items-center gap-1.5 text-[12.5px] font-semibold">
                   <Icon :name="choice.icon" :size="14" />{{ choice.title }}
-                  <span v-if="probe?.reachable && probe.auth === choice.value" class="ml-auto rounded-[5px] bg-[light-dark(#dff3ee,#163a33)] px-1.5 py-0.5 text-micro font-bold uppercase tracking-[.06em] text-success">Detected</span>
+                  <span v-if="usableProbe(probe) && probe.auth === choice.value" class="ml-auto rounded-[5px] bg-[light-dark(#dff3ee,#163a33)] px-1.5 py-0.5 text-micro font-bold uppercase tracking-[.06em] text-success">Detected</span>
                 </span>
                 <span class="text-2xs leading-snug text-muted phone:hidden">{{ choice.detail }}</span>
               </button>
@@ -822,18 +929,18 @@ function endpoint(server: McpDraft) {
             <span class="text-2xs font-semibold">
               <span v-if="alreadyAdded(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
               <span v-else-if="server.legacySse" class="rounded-full bg-hover px-2 py-0.75 text-muted" title="Cairn connects to Streamable HTTP servers; this one uses the legacy SSE transport.">SSE not supported</span>
-              <span v-else-if="hasConfigPlaceholders(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Placeholders</span>
+              <span v-else-if="hasEndpointPlaceholders(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Placeholders</span>
               <span v-else-if="hasDuplicateEnvironment(server.env)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Duplicate variables</span>
               <span v-else-if="unsupported(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
               <span v-else-if="needsPrivate(server) && !privateAllowed.get(server.key)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
-              <span v-else-if="detected.get(server.key) === 'probing'" class="text-muted">Checking…</span>
-              <span v-else-if="probeOf(server.key)?.skipped" class="text-muted">Test after adding</span>
-              <span v-else-if="probeOf(server.key) && (!probeOf(server.key)!.reachable || probeOf(server.key)!.error)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning" :title="probeOf(server.key)!.error || undefined">Unreachable</span>
-              <span v-else-if="!server.token && probeOf(server.key)?.reachable && probeOf(server.key)?.auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
+              <span v-else-if="configProbingFor(server)" class="text-muted">Checking…</span>
+              <span v-else-if="probeOf(server)?.skipped" class="text-muted">Test after adding</span>
+              <span v-else-if="configProbeFailed(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning" :title="probeOf(server)?.error || undefined">Unreachable</span>
+              <span v-else-if="!server.token && probeOf(server)?.reachable && probeOf(server)?.auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
             </span>
-            <p v-if="!alreadyAdded(server) && hasConfigPlaceholders(server)" class="col-span-2 col-start-3 text-2xs text-muted">
+            <p v-if="!alreadyAdded(server) && hasEndpointPlaceholders(server)" class="col-span-2 col-start-3 text-2xs text-muted">
               Replace URL or command placeholders in the pasted JSON.
             </p>
             <p v-else-if="!alreadyAdded(server) && hasDuplicateEnvironment(server.env)" class="col-span-2 col-start-3 text-2xs text-muted">
@@ -841,10 +948,10 @@ function endpoint(server: McpDraft) {
             </p>
             <template v-if="!alreadyAdded(server) && !unsupported(server)">
               <p
-                v-if="probeOf(server.key) && (!probeOf(server.key)!.reachable || probeOf(server.key)!.error) && !(needsPrivate(server) && !privateAllowed.get(server.key))"
+                v-if="configProbeFailed(server) && !(needsPrivate(server) && !privateAllowed.get(server.key))"
                 class="col-span-2 col-start-3 m-0 text-2xs text-warning phone:col-span-3 phone:col-start-2"
               >
-                {{ probeOf(server.key)!.error || 'The server did not answer.' }}
+                {{ probeOf(server)?.error || 'The server did not answer.' }}
               </p>
               <div v-for="variable in server.env.filter(item => item.missing)" :key="variable.key" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
                 <span class="shrink-0 font-mono text-2xs">{{ variable.key }}</span>

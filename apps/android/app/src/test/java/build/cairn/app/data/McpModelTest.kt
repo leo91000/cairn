@@ -35,7 +35,7 @@ class McpModelTest {
         command: String = "",
         args: List<String> = emptyList(),
         envKeys: List<String> = emptyList(),
-        signedIn: Boolean = false,
+        signedIn: Boolean? = false,
     ) =
         Mcp(
             id = id,
@@ -169,6 +169,17 @@ class McpModelTest {
             McpHealth.UNTESTED,
             connectionHealth(connection(auth = "oauth", signedIn = true)),
         )
+        val older =
+            wireJson.decodeFromString(
+                Mcp.serializer(),
+                wireJson.encodeToString(
+                    Mcp.serializer(),
+                    connection(auth = "oauth", signedIn = null),
+                ),
+            )
+        assertNull(older.signedIn)
+        assertEquals(McpHealth.UNTESTED, connectionHealth(older))
+        assertNull(connectionFix(older))
         assertEquals(
             McpHealth.SIGN_IN,
             connectionHealth(connection(auth = "oauth", signedIn = true, state = "needs-auth")),
@@ -190,6 +201,22 @@ class McpModelTest {
         assertEquals(McpFix.REPLACE_TOKEN, fix(auth = "bearer"))
         assertEquals(McpFix.CHOOSE_SIGN_IN, fix(auth = "none"))
         assertEquals(McpFix.SIGN_IN, fix(auth = "oauth"))
+        assertEquals(
+            McpSection.Network,
+            connectionFix(
+                    connection(state = "error")
+                        .copy(error = "Private network access is disabled for this connection.")
+                )
+                ?.section,
+        )
+        assertEquals(
+            McpSection.Server,
+            connectionFix(
+                    connection(state = "error")
+                        .copy(error = "The endpoint redirects. Configure its final URL.")
+                )
+                ?.section,
+        )
         // A plain error is a network or server failure: no sign-in fixes it.
         assertNull(fix(auth = "oauth", state = "error"))
         assertNull(fix(auth = "bearer", state = "error"))

@@ -45,7 +45,11 @@ fun mergeCommandVariables(
                 previousValue.missing == variable.missing) ||
                 (previousValue == null && variable.missing && draft?.pasted == false)
         val value = if (keep) draft?.value ?: variable.value else variable.value
-        variable.copy(value = value, pasted = true)
+        variable.copy(
+            value = value,
+            missing = variable.missing || (keep && draft?.missing == true),
+            pasted = true,
+        )
     } + current.filter { !it.pasted && it.key.trim() !in keys }
 }
 
@@ -113,8 +117,23 @@ private val TEMPLATE_PLACEHOLDER = Regex("\\$\\{[^}]*\\}")
 private val YOUR_PLACEHOLDER = Regex("^your[-_ ]", RegexOption.IGNORE_CASE)
 private val HERE_PLACEHOLDER = Regex("[-_ ]here$", RegexOption.IGNORE_CASE)
 private val X_PLACEHOLDER = Regex("^x{4,}$", RegexOption.IGNORE_CASE)
-private val ENV_ASSIGNMENT = Regex("^[A-Z_]\\w*=")
 private val ENV_ASSIGNMENT_ANY_CASE = Regex("^[A-Z_]\\w*=", RegexOption.IGNORE_CASE)
+private val OPTIONS_WITHOUT_VALUES =
+    setOf(
+        "--",
+        "-y",
+        "--yes",
+        "-i",
+        "-t",
+        "-it",
+        "-ti",
+        "--interactive",
+        "--tty",
+        "--rm",
+        "-q",
+        "--quiet",
+        "--stdio",
+    )
 
 /** Placeholders that documentation leaves for the reader to replace. */
 fun isPlaceholder(value: String): Boolean {
@@ -152,11 +171,37 @@ private fun hostName(url: String): String {
     return words(meaningful.lastOrNull() ?: labels.lastOrNull() ?: host)
 }
 
+private fun confidentialNamePart(value: String) =
+    Regex("^[a-z][\\w+.-]*://", RegexOption.IGNORE_CASE).containsMatchIn(value) ||
+        AUTHORIZATION.containsMatchIn(value) ||
+        ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(value) ||
+        looksLikeKey(value)
+
 private fun packageName(command: String, args: List<String>): String {
-    val tokens = (listOf(command) + args).filter { it.isNotEmpty() && !it.startsWith("-") }
+    val tokens = listOf(command) + args
     val candidate =
-        tokens.find { it.lowercase() !in RUNNERS && !ENV_ASSIGNMENT.containsMatchIn(it) }
-            ?: return words(command.split('/').last())
+        tokens
+            .withIndex()
+            .find { (index, token) ->
+                val preceding = tokens.getOrNull(index - 1)
+                val optionValue =
+                    preceding?.startsWith("-") == true &&
+                        '=' !in preceding &&
+                        preceding !in OPTIONS_WITHOUT_VALUES
+                token.isNotEmpty() &&
+                    !token.startsWith("-") &&
+                    !optionValue &&
+                    token.lowercase() !in RUNNERS &&
+                    !ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(token) &&
+                    !isPlaceholder(token) &&
+                    !confidentialNamePart(token)
+            }
+            ?.value
+            ?: run {
+                val executable = command.split('/').last()
+                return if (confidentialNamePart(command) || confidentialNamePart(executable)) "MCP"
+                else words(executable)
+            }
 
     val withoutVersion =
         candidate.replaceFirst(Regex("(?!^)@[^/@]*$"), "").replaceFirst(Regex(":[^/:]+$"), "")
@@ -182,7 +227,7 @@ fun suggestedName(server: McpDraft): String {
 }
 
 /** Splits a command line like a POSIX shell: quotes group words, backslashes escape. */
-fun splitCommand(line: String): List<String> {
+fun splitCommand(line: String): List<String>? {
     val parts = mutableListOf<String>()
     val current = StringBuilder()
     var started = false
@@ -205,7 +250,8 @@ fun splitCommand(line: String): List<String> {
         } else if (char == '"' || char == '\'') {
             quote = char
             started = true
-        } else if (char == '\\' && index + 1 < line.length) {
+        } else if (char == '\\') {
+            if (index + 1 == line.length) return null
             val next = line[++index]
             if (next != '\n') {
                 current.append(next)
@@ -222,6 +268,7 @@ fun splitCommand(line: String): List<String> {
         index++
     }
 
+    if (quote != null) return null
     if (started) parts += current.toString()
     return parts
 }
@@ -239,10 +286,10 @@ private fun variable(key: String, text: String, missingFromConfig: Boolean = fal
     return McpVariable(key, if (missing) "" else text, missing)
 }
 
-private fun commandDraft(line: String): McpDraft {
-    val parts = splitCommand(line).toMutableList()
+private fun commandDraft(arguments: List<String>): McpDraft {
+    val parts = arguments.toMutableList()
     val env = mutableMapOf<String, McpVariable>()
-    while (parts.size > 1 && ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(parts[0])) {
+    while (parts.isNotEmpty() && ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(parts[0])) {
         val assignment = parts.removeAt(0)
         val key = assignment.substringBefore('=')
         env[key] = variable(key, assignment.substringAfter('='))
@@ -284,8 +331,11 @@ private fun headerCredentials(headers: JsonElement?): Pair<String?, List<String>
 private fun JsonObject.describesServer() =
     "command" in this || "url" in this || "serverUrl" in this || "httpUrl" in this
 
+private val SERVER_MAP_KEYS = listOf("mcpServers", "servers", "mcp_servers", "context_servers")
+private val REMOTE_URL_KEYS = listOf("url", "serverUrl", "httpUrl")
+
 private fun serverMap(root: JsonObject): Map<String, JsonElement>? {
-    for (key in listOf("mcpServers", "servers", "mcp_servers", "context_servers")) {
+    for (key in SERVER_MAP_KEYS) {
         val value = root[key]
         if (value is JsonObject) return value
     }
@@ -309,10 +359,9 @@ private fun text(value: JsonElement): String =
 
 private fun configDraft(key: String, value: JsonElement): McpDraft? {
     if (value !is JsonObject) return null
-    val url =
-        listOf(value["url"], value["serverUrl"], value["httpUrl"]).firstNotNullOfOrNull {
-            it.string?.trim()?.ifEmpty { null }
-        }
+    val url = REMOTE_URL_KEYS.firstNotNullOfOrNull {
+        value[it].string?.trim()?.ifEmpty { null }
+    }
     val command = value["command"].string
     val server =
         if (!url.isNullOrEmpty()) {
@@ -345,10 +394,10 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
     return server.copy(name = suggestedName(server))
 }
 
-private val CONFIG_PLACEHOLDER = Regex("\\$\\{[^\\s{}]+\\}|<[A-Z][A-Z0-9_-]+>")
+private val CONFIG_PLACEHOLDER = Regex("\\$\\{[^\\s{}]+\\}|<[A-Za-z][A-Za-z0-9_-]*>")
 
-/** Values that must be replaced in the source configuration before importing it. */
-fun McpDraft.hasConfigPlaceholders(): Boolean =
+/** Values that must be replaced in a pasted endpoint or command before adding it. */
+fun McpDraft.hasEndpointPlaceholders(): Boolean =
     (listOf(url, command) + args).any(CONFIG_PLACEHOLDER::containsMatchIn)
 
 fun hasDuplicateEnvironment(variables: List<McpVariable>): Boolean {
@@ -398,19 +447,27 @@ fun parseMcpInput(text: String): McpPaste {
     if (Regex("^[a-z][\\w+.-]*://", RegexOption.IGNORE_CASE).containsMatchIn(input))
         return McpPaste.Invalid("Utilisez une URL http:// ou https://.")
 
-    return McpPaste.Command(commandDraft(input))
+    val parts =
+        splitCommand(text)
+            ?: return McpPaste.Invalid(
+                "Complétez le texte entre guillemets ou échappé dans la commande."
+            )
+    val server = commandDraft(parts)
+    return if (server.command.isEmpty())
+        McpPaste.Invalid("Saisissez la commande qui lance le serveur.")
+    else McpPaste.Command(server)
 }
 
 /**
- * Whether pasted text may hold a credential, so it must not be kept in saved instance state: an
- * `Authorization` token or another header value, an environment value or a leading `NAME=value`
- * that is not a placeholder, an argument following or attached to a credential-named flag or to
- * `--header`/`-H`, an argument holding `Authorization:` or starting with `Bearer `, an argument or
- * URL path segment shaped like a generated key, or a URL (pasted or as an argument) carrying a
- * query or user info. Text that cannot be read is treated as holding one. This is a heuristic: a
- * secret of another shape (a short positional argument, say) is not recognised.
+ * The copy that may survive process death. Keep pastes with recognized credentials in memory,
+ * including an `Authorization` token or another header value, an environment value or a leading
+ * `NAME=value` that is not a placeholder, an argument following or attached to a credential-named
+ * flag or to `--header`/`-H`, an argument holding `Authorization:` or starting with `Bearer `, an
+ * argument or URL path segment shaped like a generated key, or a URL (pasted or as an argument)
+ * carrying a query or user info. Text that cannot be read is treated as holding one. This is a
+ * heuristic: a secret of another shape (a short positional argument, say) is not recognised.
  */
-fun pasteHoldsSecret(text: String): Boolean {
+fun savedMcpPaste(text: String): String? {
     fun McpDraft.holdsSecret(): Boolean {
         return token.isNotEmpty() ||
             unsupportedHeaders.isNotEmpty() ||
@@ -418,11 +475,59 @@ fun pasteHoldsSecret(text: String): Boolean {
             endpointHoldsSecret(url, command, args)
     }
     return when (val parsed = parseMcpInput(text)) {
-        McpPaste.Empty -> false
-        is McpPaste.Invalid -> true
-        is McpPaste.Url -> parsed.draft.holdsSecret()
-        is McpPaste.Command -> parsed.draft.holdsSecret()
-        is McpPaste.Config -> parsed.skipped.isNotEmpty() || parsed.drafts.any { it.holdsSecret() }
+        McpPaste.Empty -> text
+        is McpPaste.Invalid -> null
+        is McpPaste.Url -> text.takeUnless { parsed.draft.holdsSecret() }
+        is McpPaste.Command -> {
+            val parts = splitCommand(text)
+            text.takeUnless {
+                parts == null || parsed.draft.holdsSecret() || argumentsHoldSecret(parts)
+            }
+        }
+        is McpPaste.Config -> {
+            val source = wireJson.parseToJsonElement(text.trim()) as JsonObject
+            if (
+                !verifiableConfigShape(source) ||
+                    parsed.skipped.isNotEmpty() ||
+                    parsed.drafts.any { it.holdsSecret() }
+            )
+                null
+            // Store the checked JSON tree. The original text may contain duplicate keys
+            // whose discarded values were never part of the parsed definition.
+            else source.toString()
+        }
+    }
+}
+
+/** Keep only JSON configurations whose structure the draft's secret check can verify. */
+private fun verifiableConfigShape(root: JsonObject): Boolean {
+    val wrapper = (SERVER_MAP_KEYS + "mcp").firstOrNull { root[it] is JsonObject }
+    if (wrapper != null && root.size != 1) return false
+    if (wrapper == "mcp") return verifiableConfigShape(root.getValue(wrapper) as JsonObject)
+    val definitions = serverMap(root) ?: return false
+    return definitions.values.all { raw ->
+        val server = raw as? JsonObject ?: return@all false
+        val urlKeys = REMOTE_URL_KEYS.filter(server::containsKey)
+        val common = setOf("type", "transport")
+        val transportNames = setOf("http", "stdio", "sse", "streamable-http", "streamableHttp")
+        if (common.any { key -> key in server && server[key].string !in transportNames })
+            return@all false
+        if (urlKeys.isEmpty()) {
+            val args = server["args"]
+            val env = server["env"]
+            (server.keys - common - setOf("command", "args", "env")).isEmpty() &&
+                (args == null || (args is JsonArray && args.all { it.string != null })) &&
+                (env == null ||
+                    (env is JsonObject && env.values.all { it is JsonNull || it.string != null }))
+        } else {
+            val headers = server["headers"]
+            urlKeys.size == 1 &&
+                (server.keys - common - urlKeys.toSet() - "headers").isEmpty() &&
+                (headers == null ||
+                    (headers is JsonObject &&
+                        headers.size <= 1 &&
+                        headers.values.all { it.string != null }))
+        }
     }
 }
 
@@ -430,15 +535,15 @@ private val SECRET_FLAG =
     Regex("token|key|secret|passw|auth|api|credential|bearer", RegexOption.IGNORE_CASE)
 private val AUTHORIZATION = Regex("authorization:|^bearer\\s", RegexOption.IGNORE_CASE)
 private val FLAG = Regex("^--?([A-Za-z0-9_.-]+)(?:=(.*))?$", RegexOption.DOT_MATCHES_ALL)
+private val KEY_CHARACTERS = Regex("[A-Za-z0-9_.~+%=-]+")
 
 /**
- * A value shaped like a generated key: 20 or more letters, digits, `-` or `_`, mixing letters and
- * digits. Package names, image references and paths contain `/`, `.`, `@` or `:` and do not match;
- * a UUID does, which only means the paste is not kept.
+ * A value shaped like a generated key, including JWT and Base64 characters. The manager's anonymous
+ * probe uses the same conservative check for URL paths.
  */
 private fun looksLikeKey(value: String) =
     value.length >= 20 &&
-        Regex("[A-Za-z0-9_-]+").matches(value) &&
+        KEY_CHARACTERS.matches(value) &&
         value.any { it.isDigit() } &&
         value.any { it.isLetter() }
 
@@ -447,11 +552,17 @@ private fun urlHoldsSecret(value: String): Boolean =
         url.query != null ||
             url.username.isNotEmpty() ||
             url.password.isNotEmpty() ||
+            url.encodedPathSegments.any(::looksLikeKey) ||
             url.pathSegments.any(::looksLikeKey)
     } == true
 
 fun endpointHoldsSecret(url: String, command: String, args: List<String>): Boolean =
-    urlHoldsSecret(url) || urlHoldsSecret(command) || argumentsHoldSecret(args)
+    urlHoldsSecret(url) ||
+        urlHoldsSecret(command) ||
+        AUTHORIZATION.containsMatchIn(command) ||
+        ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(command) ||
+        looksLikeKey(command.substringAfterLast('/')) ||
+        argumentsHoldSecret(args)
 
 /**
  * Whether command arguments may carry a credential: the value of a flag whose name mentions a
@@ -465,11 +576,16 @@ private fun argumentsHoldSecret(args: List<String>): Boolean =
         val inline = flag?.groups?.get(2)?.value
         val next = args.getOrNull(index + 1)
         val header = name.equals("header", ignoreCase = true) || name == "H"
+        val environment = name == "e" || name.equals("env", ignoreCase = true)
+        val assignment = if (environment) inline ?: next else argument
         when {
             looksLikeKey(argument) -> true
             // An `Authorization: Bearer …` header in any form.
             AUTHORIZATION.containsMatchIn(argument) -> true
             urlHoldsSecret(inline ?: argument) -> true
+            assignment != null &&
+                ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(assignment) &&
+                !isPlaceholder(assignment.substringAfter('=')) -> true
             header && inline != null -> !isPlaceholder(inline)
             header -> next != null && !isPlaceholder(next)
             flag == null || !SECRET_FLAG.containsMatchIn(name) -> false

@@ -153,8 +153,10 @@ pub struct McpView {
     pub server: McpServer,
     pub has_token: bool,
     pub has_client_secret: bool,
-    /// OAuth tokens are stored: the connection has been signed in.
-    pub signed_in: bool,
+    /// Whether OAuth tokens are stored. Older installations omit this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub signed_in: Option<bool>,
     pub env_keys: Vec<String>,
     pub callback_url: String,
     /// This create request returned a connection committed by an earlier attempt.
@@ -378,6 +380,15 @@ pub struct BeginMcpInput {
     pub id: String,
     #[serde(default)]
     pub native: bool,
+    /// Begin authorization only for this saved revision when provided.
+    #[serde(
+        default,
+        deserialize_with = "optional_mcp_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(optional, type = "number")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]

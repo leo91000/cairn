@@ -7,6 +7,8 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -156,15 +158,24 @@ class McpInputTest {
                 "https://mcp.example.com/v1/mcp",
                 "npx -y mcp-remote https://x.example.com/sse",
                 "npx -y mcp-remote https://x.example.com/sse --transport http-only",
-            )) assertFalse(text, pasteHoldsSecret(text))
+            )) assertNotNull(text, savedMcpPaste(text))
         for (text in
             listOf(
                 "GITHUB_TOKEN=ghp_real docker run -i ghcr.io/github/github-mcp-server",
+                "TOKEN=fixture-secret TOKEN=<placeholder> npx mcp-server",
+                "TOKEN=fixture-secret TOKEN= npx mcp-server",
+                "docker run --env npm_token=fixture-value ghcr.io/vendor/mcp-server",
+                "docker run --env=npm_token=fixture-value ghcr.io/vendor/mcp-server",
+                "docker run -e npm_token=fixture-value ghcr.io/vendor/mcp-server",
                 "https://mcp.example.com/mcp?api_key=abc",
                 "https://user:pass@mcp.example.com/mcp",
                 """{"mcpServers":{"a":{"command":"npx","env":{"TOKEN":"real"}}}}""",
                 """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"Authorization":"Bearer real"}}}}""",
                 """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"X-API-Key":"abc"}}}}""",
+                """{"mcpServers":{"a":{"command":"npx","headers":{"Authorization":"Bearer fixture-secret"}}}}""",
+                """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","env":{"API_TOKEN":"fixture-secret"}}}}""",
+                """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","serverUrl":"https://s.example.com?token=fixture-secret"}}}""",
+                """{"servers":{"s":{"url":"https://s.example.com/mcp"}},"settings":{"token":"fixture-secret"}}""",
                 """{"mcpServers":{"a":{"command":"npx","env":{"TOKEN":"real"}""",
                 // Arguments: the value of a credential-named flag, or anything shaped like a key.
                 "npx -y @upstash/context7-mcp --api-key ctx7sk-123",
@@ -172,6 +183,9 @@ class McpInputTest {
                 "npx server -p ghp_abcdefghijklmnop1234",
                 """{"mcpServers":{"a":{"command":"npx","args":["srv","--api-key","abc"]}}}""",
                 "https://mcp.example.com/mcp/a1b2c3d4e5f6g7h8i9j0k1",
+                "https://mcp.example.com/mcp/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.sig123abc",
+                "https://mcp.example.com/mcp/a1b2c3d4e5f6g7h8i9j0k1%2B%3D",
+                "npx mcp-remote https://mcp.example.com/mcp/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.sig123abc",
                 "npx mcp-remote https://x.example.com/mcp/a1b2c3d4e5f6g7h8i9j0k1",
                 "npx connector --url=https://x.example.com/mcp/a1b2c3d4e5f6g7h8i9j0k1",
                 // Headers and addresses given as arguments.
@@ -180,7 +194,34 @@ class McpInputTest {
                 "npx mcp-remote https://x.example.com/mcp -H X-Team:abc",
                 "npx mcp-remote https://x.example.com/mcp --header=X-Team:abc",
                 "npx srv \"Bearer abc\"",
-            )) assertTrue(text, pasteHoldsSecret(text))
+            )) assertNull(text, savedMcpPaste(text))
+
+        val duplicate =
+            """{"servers":{"s":{"url":"https://s.example.com/mcp?key=fixture-secret","url":"https://s.example.com/mcp"}}}"""
+        assertEquals(
+            """{"servers":{"s":{"url":"https://s.example.com/mcp"}}}""",
+            savedMcpPaste(duplicate),
+        )
+    }
+
+    @Test
+    fun commandNamesExcludeEnvironmentAssignmentsAndOptionValues() {
+        val docker =
+            command(
+                "docker run --env npm_token=fixture-value -e other_token=fixture-value ghcr.io/vendor/mcp-server"
+            )
+        assertEquals("Vendor", docker.name)
+        assertEquals("Example", command("node --api-key fixture-value example.js").name)
+        assertEquals("Node", command("node -- DEMO12345678901234567890").name)
+        assertNull(savedMcpPaste("node -- DEMO12345678901234567890"))
+    }
+
+    @Test
+    fun editingTheCommandKeepsTheRequiredReentryOfARestoredValue() {
+        val previous = command("MY_KEY= node first.js").env
+        val restored = listOf(McpVariable("MY_KEY", "", missing = true, pasted = true))
+        val replacement = command("MY_KEY= node second.js").env
+        assertEquals(restored, mergeCommandVariables(restored, replacement, previous))
     }
 
     @Test
@@ -244,6 +285,9 @@ class McpInputTest {
         assertEquals(McpPaste.Empty, parseMcpInput(""))
         assertTrue(parseMcpInput("""{"mcpServers": {""") is McpPaste.Invalid)
         assertTrue(parseMcpInput("""{"theme":"dark"}""") is McpPaste.Invalid)
+        val assignmentsOnly = "API_TOKEN=fixture-value SECOND=fixture-value"
+        assertTrue(parseMcpInput(assignmentsOnly) is McpPaste.Invalid)
+        assertNull(savedMcpPaste(assignmentsOnly))
         // Read as strictly as JSON.parse: a bare word is not a value.
         assertEquals(
             McpPaste.Invalid(
@@ -272,6 +316,14 @@ class McpInputTest {
     }
 
     @Test
+    fun incompleteQuotesAndEscapesDoNotMakeRunnableCommands() {
+        for (text in listOf("npx \"example", "npx --config 'some path", "node example.js \\")) {
+            assertTrue(parseMcpInput(text) is McpPaste.Invalid)
+            assertNull(savedMcpPaste(text))
+        }
+    }
+
+    @Test
     fun preservesBackslashesBeforeOrdinaryCharactersInsideDoubleQuotes() {
         assertEquals(
             listOf("node", "C:\\work\\server.js", "a\\nb", "a\"b"),
@@ -281,6 +333,12 @@ class McpInputTest {
             listOf("node", "server.js", "--stdio"),
             splitCommand("node server.js \\" + "\n --stdio"),
         )
+    }
+
+    @Test
+    fun pastedCommandsPreserveAnEscapedFinalSpace() {
+        val parsed = parseMcpInput("  node example.js --profile Team\\ ") as McpPaste.Command
+        assertEquals(listOf("example.js", "--profile", "Team "), parsed.draft.args)
     }
 
     @Test

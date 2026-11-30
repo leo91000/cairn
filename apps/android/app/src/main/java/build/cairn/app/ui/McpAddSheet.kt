@@ -36,11 +36,15 @@ import build.cairn.contracts.TestMcpAtRevisionInput
 import build.cairn.contracts.createMcp
 import build.cairn.contracts.probeMcp
 import build.cairn.contracts.testMcpAtRevision
+import java.security.SecureRandom
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.SetSerializer
@@ -55,6 +59,19 @@ internal const val SLOW_PROBE_MS = 8_000L
 
 private const val EXAMPLE_URL = "https://mcp.linear.app/mcp"
 private const val EXAMPLE_COMMAND = "npx -y @playwright/mcp@latest"
+
+@Serializable private data class ImportAcknowledgment(val id: String, val endpoint: String)
+
+@Serializable
+private data class McpAddSubmission(
+    val creationIds: Map<String, String> = emptyMap(),
+    val plannedStanzas: Set<String> = emptySet(),
+    val acknowledgedStanzas: Map<String, ImportAcknowledgment> = emptyMap(),
+    val sentCreationIds: Set<String> = emptySet(),
+    val legacyCreations: Set<String> = emptySet(),
+    val unresolvedConfidentialCreations: Set<String> = emptySet(),
+    val submittedConfigProbes: Map<String, ProbeMcpOutput?> = emptyMap(),
+)
 
 private fun McpDraft.input(
     creationId: String,
@@ -93,42 +110,55 @@ private fun McpDraft.input(
 private fun McpDraft.unsupported() =
     unsupportedHeaders.isNotEmpty() ||
         legacySse ||
-        hasConfigPlaceholders() ||
+        hasEndpointPlaceholders() ||
         hasDuplicateEnvironment(env)
 
 private fun McpDraft.endpoint() =
     if (transport == "http") url else (listOf(command) + args).joinToString(" ")
 
 /** A token is needed: the configuration left a placeholder, or the server's probe asks for one. */
+private fun ProbeMcpOutput.usable() = !skipped && reachable && error.isBlank()
+
 private fun McpDraft.needsToken(detection: ProbeMcpOutput?) =
-    tokenMissing || (detection?.reachable == true && detection.auth == "bearer")
+    tokenMissing || (detection?.usable() == true && detection.auth == "bearer")
 
 private fun McpDraft.missing(detection: ProbeMcpOutput?) =
     env.count { it.missing && it.value.isEmpty() } +
         if (needsToken(detection) && token.isEmpty()) 1 else 0
 
-private fun sha256(value: String): String =
-    java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString(
-        ""
-    ) {
-        "%02x".format(it)
-    }
+private val privatePasteIdentityKey by lazy {
+    SecretKeySpec(ByteArray(32).also(SecureRandom()::nextBytes), "HmacSHA256")
+}
+
+private fun pasteIdentity(value: String, confidential: Boolean = false): String {
+    val bytes = value.toByteArray()
+    val digest =
+        if (confidential)
+            Mac.getInstance("HmacSHA256").run {
+                init(privatePasteIdentityKey)
+                doFinal(bytes)
+            }
+        else java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+    return digest.joinToString("") { "%02x".format(it) }
+}
 
 private fun McpDraft.endpointKey(): String {
     val parts =
         if (transport == "http") listOf(transport, url) else listOf(transport, command) + args
-    return sha256(wireJson.encodeToString(ListSerializer(String.serializer()), parts))
+    return pasteIdentity(
+        wireJson.encodeToString(ListSerializer(String.serializer()), parts),
+        confidential = endpointHoldsSecret(url, command, args),
+    )
 }
 
 private fun McpDraft.creationKey(): String =
-    sha256(wireJson.encodeToString(ListSerializer(String.serializer()), listOf(key, endpointKey())))
-
-private fun urlOrigin(url: String): String =
-    url.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}:${it.port}" }.orEmpty()
+    pasteIdentity(
+        wireJson.encodeToString(ListSerializer(String.serializer()), listOf(key, endpointKey()))
+    )
 
 private val pasteSaver =
     Saver<MutableState<String>, String>(
-        save = { it.value.takeUnless(::pasteHoldsSecret) },
+        save = { savedMcpPaste(it.value) },
         restore = { mutableStateOf(it) },
     )
 
@@ -148,12 +178,23 @@ internal fun McpAddSheet(
 ) {
     val context = LocalContext.current
     val editable = !state.busy
+    var currentConnections by rememberInMemory("${SHEET_STATE}connections") { connections }
+    SideEffect { currentConnections = connections }
     // Choices survive process death; typed secrets (and a paste holding one) only survive a
     // configuration change, in memory.
     val savedText = rememberSaveable(saver = pasteSaver) { mutableStateOf("") }
     var text by rememberInMemory("${SHEET_STATE}text", savedText)
     val parsed = remember(text) { parseMcpInput(text) }
+    val confidentialPaste = remember(text) { savedMcpPaste(text) == null }
     val single = (parsed as? McpPaste.Url)?.draft ?: (parsed as? McpPaste.Command)?.draft
+    val unresolvedSingle = single?.hasEndpointPlaceholders() == true
+    val probed = single?.takeIf { it.transport == "http" && !unresolvedSingle }?.url
+    val urlHash =
+        remember(probed) {
+            probed
+                ?.let { pasteIdentity(it, confidential = endpointHoldsSecret(it, "", emptyList())) }
+                .orEmpty()
+        }
 
     var name by rememberSaveable { mutableStateOf("") }
     var nameEdited by rememberSaveable { mutableStateOf(false) }
@@ -162,12 +203,33 @@ internal fun McpAddSheet(
     var token by rememberInMemory("${SHEET_STATE}token") { "" }
     var clientId by rememberSaveable { mutableStateOf("") }
     var clientSecret by rememberInMemory("${SHEET_STATE}clientSecret") { "" }
+    var clientSecretWasEntered by rememberSaveable { mutableStateOf(false) }
     var scopes by rememberSaveable { mutableStateOf("") }
     var oauthDetails by rememberSaveable { mutableStateOf(false) }
-    var allowPrivate by rememberSaveable { mutableStateOf(false) }
-    var privateOrigin by rememberSaveable { mutableStateOf("") }
+    var privateUrlHash by rememberSaveable { mutableStateOf("") }
+    val allowPrivate = urlHash.isNotEmpty() && privateUrlHash == urlHash
     var appliedSingle by rememberSaveable { mutableStateOf<String?>(null) }
-    var env by rememberInMemory("${SHEET_STATE}env") { emptyList<McpVariable>() }
+    val savedEnv =
+        rememberSaveable(
+            saver =
+                Saver<MutableState<List<McpVariable>>, String>(
+                    save = { state ->
+                        val rows =
+                            state.value.map {
+                                it.copy(value = "", missing = it.missing || it.value.isNotEmpty())
+                            }
+                        wireJson.encodeToString(ListSerializer(McpVariable.serializer()), rows)
+                    },
+                    restore = {
+                        mutableStateOf(
+                            wireJson.decodeFromString(ListSerializer(McpVariable.serializer()), it)
+                        )
+                    },
+                )
+        ) {
+            mutableStateOf(emptyList<McpVariable>())
+        }
+    var env by rememberInMemory("${SHEET_STATE}env", savedEnv)
     var pastedEnv by rememberInMemory("${SHEET_STATE}pastedEnv") { emptyList<McpVariable>() }
     var envInitialized by rememberInMemory("${SHEET_STATE}envInit") { false }
 
@@ -188,16 +250,15 @@ internal fun McpAddSheet(
         rememberSaveable(saver = jsonStateSaver(SetSerializer(String.serializer()))) {
             mutableStateOf(emptySet())
         }
-    // Keep acknowledgements when a partial import cannot refresh or the paste is edited.
-    var createdEndpoints by
-        rememberSaveable(saver = jsonStateSaver(SetSerializer(String.serializer()))) {
-            mutableStateOf(emptySet())
+    // A write may finish after rotation. Share its state with the recreated sheet.
+    val savedSubmission =
+        rememberSaveable(saver = jsonStateSaver(McpAddSubmission.serializer())) {
+            mutableStateOf(McpAddSubmission())
         }
-    var creationIds by
-        rememberSaveable(
-            saver = jsonStateSaver(MapSerializer(String.serializer(), String.serializer()))
-        ) {
-            mutableStateOf(emptyMap())
+    var submission by rememberInMemory("${SHEET_STATE}submission", savedSubmission)
+    var confidentialCreationsInThisProcess by
+        rememberInMemory("${SHEET_STATE}confidential-creations") {
+            emptySet<String>()
         }
     var detected by remember { mutableStateOf(emptyMap<String, ProbeMcpOutput?>()) }
     // Private network access each pasted server was explicitly granted, by key: never implied.
@@ -226,19 +287,34 @@ internal fun McpAddSheet(
 
     var progress by remember { mutableStateOf("") }
 
-    fun existing(server: McpDraft): Mcp? = connections.find {
-        if (server.transport == "http") it.transport == "http" && it.url == server.url
-        else it.transport == "stdio" && it.command == server.command && it.args == server.args
-    }
+    fun sameEndpoint(server: McpDraft, item: Mcp) =
+        if (server.transport == "http") item.transport == "http" && item.url == server.url
+        else item.transport == "stdio" && item.command == server.command && item.args == server.args
 
-    fun alreadyAdded(server: McpDraft) =
-        server.endpointKey() in createdEndpoints || existing(server) != null
+    fun existing(server: McpDraft): Mcp? = currentConnections.find { sameEndpoint(server, it) }
+
+    fun alreadyAdded(server: McpDraft): Boolean {
+        val key = server.creationKey()
+        if (key in submission.acknowledgedStanzas) return true
+        val creationId = submission.creationIds[key]
+        if (creationId != null && creationId in submission.sentCreationIds) return false
+
+        val acknowledged = submission.acknowledgedStanzas.values
+        if (
+            currentConnections.any { item ->
+                sameEndpoint(server, item) && acknowledged.none { it.id == item.id }
+            }
+        )
+            return true
+        return key !in submission.plannedStanzas &&
+            acknowledged.any { it.endpoint == server.endpointKey() }
+    }
 
     fun creationId(server: McpDraft): String {
         val key = server.creationKey()
-        return creationIds[key]
+        return submission.creationIds[key]
             ?: java.util.UUID.randomUUID().toString().also {
-                creationIds = creationIds + (key to it)
+                submission = submission.copy(creationIds = submission.creationIds + (key to it))
             }
     }
 
@@ -248,6 +324,7 @@ internal fun McpAddSheet(
         token = ""
         clientId = ""
         clientSecret = ""
+        clientSecretWasEntered = false
         scopes = ""
         oauthDetails = false
     }
@@ -265,8 +342,7 @@ internal fun McpAddSheet(
             resetSignIn()
             pastedEnv = emptyList()
             appliedSingle = null
-            allowPrivate = false
-            privateOrigin = ""
+            privateUrlHash = ""
             knownPrivate = false
             return@LaunchedEffect
         }
@@ -281,13 +357,13 @@ internal fun McpAddSheet(
             append('\u0000')
             append(server.env.joinToString("\u0000") { "${it.key}=${it.value}" })
         }
-        // Hash the paste identity so saved state never stores raw URLs or secrets.
-        val signature = sha256(raw)
+        // A process-local key also protects low-entropy credentials from guessing.
+        val signature = pasteIdentity(raw, confidentialPaste)
         if (appliedSingle == signature) {
             // Same paste after rotation or process death: keep saved choices and in-memory edits,
             // only repopulating command variables if process death cleared memory.
             if (server.transport == "stdio" && !envInitialized) {
-                env = mergeCommandVariables(emptyList(), server.env)
+                if (env.isEmpty()) env = mergeCommandVariables(emptyList(), server.env)
                 pastedEnv = server.env
                 envInitialized = true
             }
@@ -306,13 +382,10 @@ internal fun McpAddSheet(
         } else {
             pastedEnv = emptyList()
         }
-        val origin = if (server.transport == "http") urlOrigin(server.url) else ""
-        allowPrivate = origin.isNotEmpty() && allowPrivate && sha256(origin) == privateOrigin
-        if (!allowPrivate) privateOrigin = ""
+        if (!allowPrivate) privateUrlHash = ""
         knownPrivate = false
     }
 
-    val probed = single?.takeIf { it.transport == "http" }?.url
     // Restarting cancels the pending probe: a URL edited or replaced by other text is not probed.
     LaunchedEffect(probed, allowPrivate) {
         probe = null
@@ -327,10 +400,13 @@ internal fun McpAddSheet(
             delay(450)
             val result =
                 vm.api.probeMcp(ProbeMcpInput(url = probed, allowPrivateNetwork = allowPrivate))
-            probe = result
-            knownPrivate = result.privateNetwork
-            if (result.reachable && result.error.isBlank() && !authChosen) auth = result.auth
-            if (result.name.isNotBlank() && !nameEdited) name = result.name.take(100)
+            // An uncertain create must be retried with the fields already submitted.
+            if (single != null && single.creationKey() !in submission.creationIds) {
+                probe = result
+                knownPrivate = result.privateNetwork
+                if (result.usable() && !authChosen) auth = result.auth
+                if (result.name.isNotBlank() && !nameEdited) name = result.name.take(100)
+            }
         } catch (e: Exception) {
             // Detection is a convenience: the person can still choose and save.
             if (e is CancellationException) throw e
@@ -344,11 +420,21 @@ internal fun McpAddSheet(
     fun detectConfig(server: McpDraft, allowed: Boolean) {
         // Probes never send credentials: a server with a token is still checked for private
         // access. Already-added servers and servers Cairn cannot connect to are not probed.
-        if (server.transport != "http" || server.unsupported() || alreadyAdded(server)) return
+        val key = server.creationKey()
+        if (
+            server.transport != "http" ||
+                server.unsupported() ||
+                alreadyAdded(server) ||
+                key in submission.submittedConfigProbes
+        )
+            return
         val current = generation
         val sequence = (probeSequences[server.key] ?: 0) + 1
         probeSequences[server.key] = sequence
-        fun latest() = current == generation && probeSequences[server.key] == sequence
+        fun latest() =
+            current == generation &&
+                probeSequences[server.key] == sequence &&
+                key !in submission.submittedConfigProbes
         detected = detected + (server.key to null)
         configWindow++
         scope.launch {
@@ -366,15 +452,31 @@ internal fun McpAddSheet(
         }
     }
 
-    fun needsPrivate(server: McpDraft) =
-        server.transport == "http" &&
+    fun configProbeFor(server: McpDraft): ProbeMcpOutput? {
+        val key = server.creationKey()
+        return if (key in submission.submittedConfigProbes) submission.submittedConfigProbes[key]
+        else detected[server.key]
+    }
+
+    fun configProbingFor(server: McpDraft) =
+        server.creationKey() !in submission.submittedConfigProbes &&
+            detected.containsKey(server.key) &&
+            detected[server.key] == null
+
+    fun needsPrivate(server: McpDraft): Boolean {
+        val privateNetwork =
+            if (server.creationKey() in submission.submittedConfigProbes)
+                configProbeFor(server)?.privateNetwork
+            else knownConfigPrivate[server.key]
+        return server.transport == "http" &&
             (looksPrivate(server.url) ||
                 privateAllowed[server.key] == true ||
                 // While a server is probed again, its last answer keeps the switch in place.
-                (detected[server.key]?.privateNetwork ?: knownConfigPrivate[server.key]) == true)
+                privateNetwork == true)
+    }
 
     val configured = (parsed as? McpPaste.Config)?.drafts
-    LaunchedEffect(configured) {
+    LaunchedEffect(configured, confidentialPaste) {
         val list = configured
         if (list == null) {
             generation++
@@ -390,7 +492,11 @@ internal fun McpAddSheet(
         generation++
         detected = emptyMap()
         knownConfigPrivate = emptyMap()
-        val signature = sha256(wireJson.encodeToString(ListSerializer(McpDraft.serializer()), list))
+        val signature =
+            pasteIdentity(
+                wireJson.encodeToString(ListSerializer(McpDraft.serializer()), list),
+                confidentialPaste,
+            )
         if (appliedConfig == signature) {
             // The same paste on a recreated screen: its choices stay. After process death only
             // the names were saved; typed secrets must be filled in again.
@@ -431,27 +537,35 @@ internal fun McpAddSheet(
     val testsCommands = single?.transport == "stdio" || selected.any { it.transport == "stdio" }
     val duplicateSingle = hasDuplicateEnvironment(env)
     val missingSingle = env.count { it.key.isNotBlank() && it.missing && it.value.isEmpty() }
-    val missingConfig = selected.sumOf { it.missing(detected[it.key]) }
+    val missingConfig = selected.sumOf { it.missing(configProbeFor(it)) }
     // The detected sign-in decides what is saved for each server: wait for it.
-    val probingConfig = selected.any { detected.containsKey(it.key) && detected[it.key] == null }
+    val probingConfig = selected.any(::configProbingFor)
     val privateConfig = selected.count { needsPrivate(it) && privateAllowed[it.key] != true }
-    val blocked =
-        when (parsed) {
-            is McpPaste.Config ->
-                selected.isEmpty() ||
-                    missingConfig > 0 ||
-                    privateConfig > 0 ||
-                    (probingConfig && !slowConfig) ||
-                    selected.any { it.name.isBlank() }
-            is McpPaste.Url ->
-                name.isBlank() ||
-                    (auth == "bearer" && token.isEmpty()) ||
-                    (privateAddress && !allowPrivate) ||
-                    // The detected sign-in decides what is saved: wait for it, but not forever.
-                    ((probing || settled != (parsed.draft.url to allowPrivate)) && !slowProbe)
-            is McpPaste.Command -> name.isBlank() || missingSingle > 0 || duplicateSingle
-            else -> true
+    val missingClientSecret = auth == "oauth" && clientSecretWasEntered && clientSecret.isEmpty()
+    val checkPreviousCreation =
+        submission.unresolvedConfidentialCreations.any {
+            it !in confidentialCreationsInThisProcess
         }
+    val blocked =
+        checkPreviousCreation ||
+            unresolvedSingle ||
+            when (parsed) {
+                is McpPaste.Config ->
+                    selected.isEmpty() ||
+                        missingConfig > 0 ||
+                        privateConfig > 0 ||
+                        (probingConfig && !slowConfig) ||
+                        selected.any { it.name.isBlank() }
+                is McpPaste.Url ->
+                    name.isBlank() ||
+                        (auth == "bearer" && token.isEmpty()) ||
+                        missingClientSecret ||
+                        (privateAddress && !allowPrivate) ||
+                        // The detected sign-in decides what is saved: wait for it, but not forever.
+                        ((probing || settled != (parsed.draft.url to allowPrivate)) && !slowProbe)
+                is McpPaste.Command -> name.isBlank() || missingSingle > 0 || duplicateSingle
+                else -> true
+            }
     val signsIn = parsed is McpPaste.Url && auth == "oauth"
     val otherSignInPending = rememberMcpSignInId(vm) != null
     val submitLabel =
@@ -463,6 +577,8 @@ internal fun McpAddSheet(
         }
     val hint =
         when {
+            checkPreviousCreation ->
+                "Une demande envoyée avant le redémarrage a peut-être enregistré un MCP. Fermez ce formulaire et vérifiez la liste."
             parsed is McpPaste.Config ->
                 when {
                     selected.isEmpty() -> "Sélectionnez un serveur prêt à être importé."
@@ -475,6 +591,7 @@ internal fun McpAddSheet(
                     probingConfig -> "Vérification de la connexion de chaque serveur…"
                     else -> "Chaque serveur est testé juste après son ajout."
                 }
+            unresolvedSingle -> "Remplacez les paramètres d’exemple de l’adresse ou de la commande."
             signsIn && otherSignInPending -> "Terminez la connexion OAuth en cours."
             signsIn ->
                 "${name.ifBlank { "Le fournisseur" }} s’ouvre pour approuver l’accès, puis vous revenez ici."
@@ -488,6 +605,63 @@ internal fun McpAddSheet(
     val callbackUrl =
         connections.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } } ?: mcpCallbackUrl(vm)
 
+    suspend fun CairnViewModel.createConnection(input: McpInput): Pair<Mcp, Boolean> {
+        val id = requireNotNull(input.creationId)
+        val uncertain =
+            "La demande précédente a peut-être enregistré ce MCP. Vérifiez la liste avant de l’ajouter à nouveau."
+        check(id !in submission.legacyCreations) { uncertain }
+        val first = id !in submission.sentCreationIds
+        submission = submission.copy(sentCreationIds = submission.sentCreationIds + id)
+        if (endpointHoldsSecret(input.url, input.command, input.args)) {
+            submission =
+                submission.copy(
+                    unresolvedConfidentialCreations =
+                        submission.unresolvedConfidentialCreations + id
+                )
+            confidentialCreationsInThisProcess = confidentialCreationsInThisProcess + id
+        }
+        fun confirmed() {
+            submission =
+                submission.copy(
+                    unresolvedConfidentialCreations =
+                        submission.unresolvedConfidentialCreations - id
+                )
+            confidentialCreationsInThisProcess = confidentialCreationsInThisProcess - id
+        }
+
+        val result =
+            try {
+                api.createMcp(input) to true
+            } catch (e: ApiException) {
+                if (e.status != 400 || !e.explained) throw e
+                if (e.message?.startsWith("unknown field `creationId`") != true) {
+                    if (first) {
+                        submission =
+                            submission.copy(sentCreationIds = submission.sentCreationIds - id)
+                        confirmed()
+                    }
+                    throw e
+                }
+                check(first) { uncertain }
+                submission = submission.copy(legacyCreations = submission.legacyCreations + id)
+                try {
+                    api.createMcp(input.copy(creationId = null)) to false
+                } catch (legacyError: ApiException) {
+                    // Decode and settings validation reject before writing the connection.
+                    if (legacyError.status == 400 && legacyError.explained) {
+                        submission =
+                            submission.copy(
+                                legacyCreations = submission.legacyCreations - id,
+                                sentCreationIds = submission.sentCreationIds - id,
+                            )
+                        confirmed()
+                    }
+                    throw legacyError
+                }
+            }
+        return result.also { confirmed() }
+    }
+
     suspend fun CairnViewModel.addSingle() {
         // Only a command takes environment variables: a URL pasted after one never carries them.
         val server =
@@ -495,8 +669,8 @@ internal fun McpAddSheet(
         val http = server.transport == "http"
         val id = creationId(server)
         progress = "Ajout…"
-        val created =
-            api.createMcp(
+        val (created, guardsRevision) =
+            createConnection(
                 if (!http) server.input(id)
                 else
                     server.input(
@@ -521,10 +695,19 @@ internal fun McpAddSheet(
             opened(mcpRoute(created.id))
             return
         }
+        if (!guardsRevision) {
+            notify(
+                if (created.auth == "oauth")
+                    "MCP enregistré. Connectez-vous depuis la page du serveur."
+                else "MCP enregistré. Utilisez Tester pour vérifier sa connexion."
+            )
+            opened(mcpRoute(created.id))
+            return
+        }
         if (created.auth == "oauth") {
             progress = "Ouverture de la connexion…"
             try {
-                beginSignIn(context, created.id)
+                beginSignIn(context, created.id, created.revision)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 // The connection exists: continue on its page rather than offering to create it
@@ -550,11 +733,14 @@ internal fun McpAddSheet(
     suspend fun CairnViewModel.addConfig() {
         // Take the import choices together, before a pending probe can update another row.
         val requests = selected.map { server ->
-            val found = detected[server.key]?.takeIf { it.reachable }?.auth
+            val detection = configProbeFor(server)
+            submission =
+                submission.copy(plannedStanzas = submission.plannedStanzas + server.creationKey())
+            val found = detection?.takeIf { it.usable() }?.auth
             val kind = if (server.token.isNotEmpty()) "bearer" else found ?: "none"
             Triple(
-                server.key,
-                server.endpointKey(),
+                server,
+                detection,
                 server.input(
                     creationId(server),
                     auth = kind,
@@ -566,20 +752,47 @@ internal fun McpAddSheet(
         }
 
         val added = mutableListOf<String>()
+        var manualTest = false
         try {
-            for ((key, endpoint, payload) in requests) {
+            for ((server, detection, payload) in requests) {
+                if (alreadyAdded(server)) continue
+                if (server.transport == "http") {
+                    // Saved state only keeps the decisions used by the submitted form.
+                    val submitted =
+                        detection?.copy(
+                            name = "",
+                            error =
+                                if (detection.error.isBlank()) "" else "Vérification indisponible.",
+                            toolCount = null,
+                        )
+                    submission =
+                        submission.copy(
+                            submittedConfigProbes =
+                                submission.submittedConfigProbes +
+                                    (server.creationKey() to submitted)
+                        )
+                }
                 progress = "Ajout de ${payload.name}…"
-                val created = api.createMcp(payload)
+                val (created, guardsRevision) = createConnection(payload)
                 if (created.replayedCreation != true) added += created.id
-                createdEndpoints = createdEndpoints + endpoint
+                submission =
+                    submission.copy(
+                        acknowledgedStanzas =
+                            submission.acknowledgedStanzas +
+                                (server.creationKey() to
+                                    ImportAcknowledgment(created.id, server.endpointKey()))
+                    )
                 // A retry after a failure must not create this server again.
-                chosen = chosen - key
-                if (created.replayedCreation != true && created.auth != "oauth") {
+                chosen = chosen - server.key
+                if (!guardsRevision && created.auth != "oauth") {
+                    manualTest = true
+                } else if (created.replayedCreation != true && created.auth != "oauth") {
                     progress = "Test de ${payload.name}…"
                     try {
                         api.testMcpAtRevision(TestMcpAtRevisionInput(created.id, created.revision))
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
+                        if (e.isMissingMcpRevisionTest()) manualTest = true
                     }
                 }
             }
@@ -587,9 +800,11 @@ internal fun McpAddSheet(
             withContext(NonCancellable) { runCatching { refresh() } }
         }
 
-        notify(
+        val summary =
             if (added.isEmpty()) "Les connexions sélectionnées étaient déjà enregistrées."
             else plural(added.size, "MCP ajouté", "MCP ajoutés")
+        notify(
+            if (manualTest) "$summary. Utilisez Tester pour vérifier leur connexion." else summary
         )
         close()
     }
@@ -711,7 +926,7 @@ internal fun McpAddSheet(
 
                 if (single != null) {
                     existing(single)
-                        ?.takeUnless { single.creationKey() in creationIds }
+                        ?.takeUnless { single.creationKey() in submission.creationIds }
                         ?.let { same ->
                             Text(
                                 "${same.name} utilise déjà cette ${if (single.transport == "http") "URL" else "commande"}. L’ajouter crée une deuxième connexion.",
@@ -741,8 +956,7 @@ internal fun McpAddSheet(
                                 allowPrivate,
                                 enabled = editable,
                             ) { allowed ->
-                                allowPrivate = allowed
-                                privateOrigin = if (allowed) sha256(urlOrigin(single.url)) else ""
+                                privateUrlHash = if (allowed) urlHash else ""
                             }
                         }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -795,7 +1009,7 @@ internal fun McpAddSheet(
                                         title,
                                         detail,
                                         auth == value,
-                                        detected = probe?.reachable == true && probe?.auth == value,
+                                        detected = probe?.usable() == true && probe?.auth == value,
                                         enabled = editable,
                                     ) {
                                         auth = value
@@ -825,12 +1039,21 @@ internal fun McpAddSheet(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 SecretField(
-                                    "Secret du client (facultatif)",
+                                    if (missingClientSecret) "Secret du client à ressaisir"
+                                    else "Secret du client (facultatif)",
                                     clientSecret,
                                     enabled = editable,
                                 ) {
                                     clientSecret = it
+                                    clientSecretWasEntered = it.isNotEmpty()
                                 }
+                                if (missingClientSecret)
+                                    TextButton(
+                                        enabled = editable,
+                                        onClick = { clientSecretWasEntered = false },
+                                    ) {
+                                        Text("Continuer sans secret")
+                                    }
                                 Field(
                                     "Scopes (facultatifs, séparés par des espaces)",
                                     scopes,
@@ -902,7 +1125,7 @@ internal fun McpAddSheet(
                                     when {
                                         alreadyAdded(server) -> "Déjà ajouté"
                                         server.legacySse -> "SSE non pris en charge"
-                                        server.hasConfigPlaceholders() -> "Valeurs à remplacer"
+                                        server.hasEndpointPlaceholders() -> "Valeurs à remplacer"
                                         hasDuplicateEnvironment(server.env) -> "Variables en double"
                                         server.unsupportedHeaders.isNotEmpty() ->
                                             "En-têtes non pris en charge"
@@ -918,10 +1141,8 @@ internal fun McpAddSheet(
                                     server.key in chosen &&
                                         !alreadyAdded(server) &&
                                         !server.unsupported(),
-                                detection = detected[server.key],
-                                checking =
-                                    detected.containsKey(server.key) &&
-                                        detected[server.key] == null,
+                                detection = configProbeFor(server),
+                                checking = configProbingFor(server),
                                 toggle = { on ->
                                     chosen = if (on) chosen + server.key else chosen - server.key
                                 },
@@ -1120,8 +1341,7 @@ private fun ImportRow(
             }
             Spacer(Modifier.width(8.dp))
             val missing = server.missing(detection)
-            val probeFailed =
-                detection != null && (!detection.reachable || detection.error.isNotBlank())
+            val probeFailed = detection != null && !detection.skipped && !detection.usable()
             when {
                 unavailable != null ->
                     Pill(
@@ -1151,7 +1371,7 @@ private fun ImportRow(
                 else -> Pill("Prêt", signal.success.copy(alpha = 0.14f), signal.success)
             }
         }
-        if (server.hasConfigPlaceholders())
+        if (server.hasEndpointPlaceholders())
             Note("Remplacez les valeurs d’exemple de l’URL ou de la commande dans le JSON collé.")
         else if (hasDuplicateEnvironment(server.env))
             Note(
@@ -1161,7 +1381,8 @@ private fun ImportRow(
             !already &&
                 !(needsPrivate && !privateAllowed) &&
                 detection != null &&
-                (!detection.reachable || detection.error.isNotBlank())
+                !detection.skipped &&
+                !detection.usable()
         )
             Text(
                 detection.error.ifBlank { "Le serveur n’a pas répondu." },

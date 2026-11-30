@@ -212,6 +212,10 @@ internal constructor(
         mutable.update { it.copy(notice = message) }
     }
 
+    internal fun forgetDeletedMcp(id: String) {
+        mutable.update { state -> state.copy(mcps = state.mcps.filterNot { it.id == id }) }
+    }
+
     fun clearMessage() {
         mutable.update { it.copy(error = null, notice = null) }
     }

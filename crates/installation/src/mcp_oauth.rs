@@ -326,12 +326,16 @@ async fn protected_resource_of(
     authorize: Authorization,
 ) -> Result<ProtectedResourceMetadata> {
     let (endpoint, resource) = resource_endpoint(server)?;
-    let initial_error = match probe(server, &resource, authorize.clone()).await {
-        Ok(DiscoveryAdvertisement { metadata, denied }) if denied || metadata.is_some() => {
+    let (initial_metadata, initial_error) = match probe(server, &resource, authorize.clone()).await
+    {
+        Ok(DiscoveryAdvertisement {
+            metadata,
+            denied: true,
+        }) => {
             return protected_resource(server, &endpoint, &resource, metadata, authorize).await;
         }
-        Ok(_) => None,
-        Err(error) => Some(error),
+        Ok(DiscoveryAdvertisement { metadata, .. }) => (metadata, None),
+        Err(error) => (None, Some(error)),
     };
 
     // A server may advertise metadata only on legacy initialize or a protected
@@ -347,7 +351,7 @@ async fn protected_resource_of(
     let _ = timeout_at(deadline, client.close_catalog_refresh()).await;
     let denied =
         matches!(result, Ok(Err(error)) if crate::mcp_client::upstream_access_denied(&error));
-    let advertised = advertised_metadata(&challenge)?;
+    let advertised = advertised_metadata(&challenge)?.or(initial_metadata);
     if !denied
         && advertised.is_none()
         && let Some(error) = initial_error
@@ -864,6 +868,8 @@ fn authorization_url(
 
 use cairn_contracts::McpConnectionStatus as NativeCallback;
 
+pub(crate) const SIGN_IN_CHANGED: &str = "This connection changed before sign-in could start.";
+
 pub(crate) struct CallbackOutcome {
     pub(crate) result: String,
     pub(crate) connection_id: String,
@@ -871,22 +877,26 @@ pub(crate) struct CallbackOutcome {
 
 impl Mcps {
     pub async fn connect(&self, s: &Service, id: &str, session: &str) -> Result<Value> {
-        self.connect_mode(s, id, session, false).await
+        self.connect_mode(s, id, session, false, None).await
     }
 
     pub async fn connect_native(&self, s: &Service, id: &str, session: &str) -> Result<Value> {
-        self.connect_mode(s, id, session, true).await
+        self.connect_mode(s, id, session, true, None).await
     }
 
-    async fn connect_mode(
+    pub(crate) async fn connect_mode(
         &self,
         s: &Service,
         id: &str,
         session: &str,
         native: bool,
+        revision: Option<u64>,
     ) -> Result<Value> {
         let _guard = self.lock(id).await;
         let mut server = self.server(s, id).await?;
+        if revision.is_some_and(|revision| revision != server.revision) {
+            return Err(Error::conflict(SIGN_IN_CHANGED));
+        }
         if !server.uses_oauth() || !server.is_http() {
             return Err(Error::bad("This connection does not use OAuth."));
         }

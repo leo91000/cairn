@@ -3,7 +3,7 @@ pub mod record;
 pub mod sql;
 
 use crate::{
-    auth::{hex_digest, token},
+    auth::{hex_digest, safe_equal, token},
     config::{id, now},
     error::{Error, Result, required},
     network::{PRIVATE_NETWORK_DISABLED, requires_private_network},
@@ -38,6 +38,12 @@ const RESERVED_ENV: [&str; 6] = [
 const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 const PROBE_TIMED_OUT: &str = "The server took too long to answer.";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CreationReceipt {
+    id: String,
+    request_hash: String,
+}
 
 /// Failures whose message is safe and useful to show as the connection error.
 const KNOWN_FAILURES: &[&str] = &[
@@ -123,17 +129,25 @@ fn announced_name(server_info: &Value) -> String {
 }
 
 fn url_may_contain_credentials(url: &url::Url) -> bool {
+    let looks_like_key = |bytes: &[u8]| {
+        bytes.len() >= 20
+            && bytes.iter().any(u8::is_ascii_alphabetic)
+            && bytes.iter().any(u8::is_ascii_digit)
+            && bytes.iter().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(*byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'=' | b'%')
+            })
+    };
     url.query().is_some()
         || url.path_segments().is_some_and(|mut segments| {
             segments.any(|segment| {
-                let bytes = segment.as_bytes();
-                bytes.len() >= 20
-                    && bytes.iter().any(u8::is_ascii_alphabetic)
-                    && bytes.iter().any(u8::is_ascii_digit)
-                    && bytes.iter().all(|byte| {
-                        byte.is_ascii_alphanumeric()
-                            || matches!(*byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'=' | b'%')
-                    })
+                looks_like_key(segment.as_bytes())
+                    || (segment.contains('%')
+                        && looks_like_key(
+                            percent_encoding::percent_decode_str(segment)
+                                .decode_utf8_lossy()
+                                .as_bytes(),
+                        ))
             })
         })
 }
@@ -398,7 +412,9 @@ impl Mcps {
         let view = McpView {
             server: public,
             has_token: !secrets.token().is_empty(),
-            signed_in: !secrets.access_token().is_empty() || !secrets.refresh_token().is_empty(),
+            signed_in: Some(
+                !secrets.access_token().is_empty() || !secrets.refresh_token().is_empty(),
+            ),
             has_client_secret: !secrets.client_secret().is_empty(),
             env_keys: secrets.env_keys(),
             callback_url: callback_url(s).await.unwrap_or_default(),
@@ -484,6 +500,17 @@ impl Mcps {
         if existing.is_some() && expected.is_none() {
             return Err(Error::bad("The current connection revision is required."));
         }
+        let creating = existing.is_none();
+        let creation_request = if creating && let Some(key) = &input.creation_id {
+            // Include credential fields in the comparison. The receipt encrypts this hash
+            // so a persisted digest cannot be used to verify guesses at low-entropy secrets.
+            Some((
+                format!("mcp-creation:{key}"),
+                hex_digest(&serde_json::to_string(&input)?),
+            ))
+        } else {
+            None
+        };
         let mut server = McpServer {
             name: input.name,
             transport: input.transport,
@@ -497,12 +524,6 @@ impl Mcps {
             enabled: input.enabled,
             enabled_tools: input.enabled_tools,
             ..Default::default()
-        };
-        let creating = existing.is_none();
-        let creation_key = if creating {
-            input.creation_id.map(|key| format!("mcp-creation:{key}"))
-        } else {
-            None
         };
         let id = existing.map_or_else(id, str::to_owned);
         let _guard = self.lock(&id).await;
@@ -557,25 +578,19 @@ impl Mcps {
         server.tools = previous.map(|p| p.tools).unwrap_or_default();
         server.reset_state(ConnectionState::Untested);
         let secrets = s.vault.encrypt_bytes(&id, &serde_json::to_vec(&secrets)?)?;
+        let vault = s.vault.clone();
         authorize.recheck().await?;
         let (server, replayed_creation) = s.store
             .transaction(move |db| {
                 authorize.authorize(db)?;
-                if let Some(key) = &creation_key
-                    && let Some(previous_id) = db.kv_as::<String>(key)?
+                if let Some((key, request_hash)) = &creation_request
+                    && let Some(encrypted) = db.kv(key)?
                 {
-                    let previous = db.mcp_server(&previous_id)?.ok_or_else(|| {
+                    let receipt: CreationReceipt = serde_json::from_value(vault.decrypt(key, &encrypted)?)?;
+                    let previous = db.mcp_server(&receipt.id)?.ok_or_else(|| {
                         Error::conflict("This connection was already created and then deleted.")
                     })?;
-                    if previous.revision != 1
-                        || !previous.same_endpoint(&server)
-                        || previous.name != server.name
-                        || previous.command != server.command
-                        || previous.args != server.args
-                        || previous.allow_private_network != server.allow_private_network
-                        || previous.enabled != server.enabled
-                        || previous.enabled_tools != server.enabled_tools
-                    {
+                    if previous.revision != 1 || !safe_equal(&receipt.request_hash, request_hash) {
                         return Err(Error::conflict(
                             "This connection was already created and has different settings. Open it before making changes.",
                         ));
@@ -584,8 +599,12 @@ impl Mcps {
                 }
                 db.save_mcp_server(&server)?;
                 db.save_mcp_credentials(&id, &secrets)?;
-                if let Some(key) = &creation_key {
-                    db.set_as(key, &id, None)?;
+                if let Some((key, request_hash)) = &creation_request {
+                    let receipt = CreationReceipt {
+                        id: id.clone(),
+                        request_hash: request_hash.clone(),
+                    };
+                    db.set(key, &vault.encrypt(key, &serde_json::to_value(receipt)?)?, None)?;
                 }
                 cancel_pending(db, &id)?;
                 db.audit("mcp.saved", &json!({ "id": id }))?;

@@ -67,6 +67,8 @@ import {
   credentialsReason,
   enabledToolCount,
   endpointLabel,
+  fixLabel,
+  fixSection,
   groupTools,
   MAX_PICKED_TOOLS,
   toolEffect,
@@ -98,8 +100,17 @@ interface Draft {
 const route = useRoute()
 const router = useRouter()
 const id = computed(() => String(route.params.id))
-const connection = computed(() => state.mcps.find(item => item.id === id.value))
+const connection = ref<McpView>()
+
+function observeConnection(item: McpView | undefined) {
+  const previous = connection.value
+  if (!item || previous?.id !== item.id || item.revision >= previous.revision)
+    connection.value = item
+}
+
+watch(() => state.mcps.find(item => item.id === id.value), observeConnection, { immediate: true, flush: 'sync' })
 const loaded = ref(false)
+const loadError = ref('')
 const error = ref('')
 const busy = ref('')
 const draft = ref<Draft>(blank())
@@ -237,6 +248,25 @@ const endpointChanged = computed(() => {
   return !!saved && credentialEndpoint(draft.value) !== credentialEndpoint(saved)
 })
 
+function editNetworkAddress(change: Partial<Pick<Draft, 'transport' | 'url'>>) {
+  const current = draft.value
+  if ((change.transport !== undefined && change.transport !== current.transport)
+    || (change.url !== undefined && change.url.trim() !== current.url.trim())) {
+    current.allowPrivateNetwork = false
+  }
+
+  Object.assign(current, change)
+}
+
+const serverUrl = computed({
+  get: () => draft.value.url,
+  set: url => editNetworkAddress({ url }),
+})
+const serverTransport = computed({
+  get: () => draft.value.transport,
+  set: transport => editNetworkAddress({ transport }),
+})
+
 watch(() => credentialEndpoint(draft.value), () => {
   // Typed replacements belong to the remote endpoint where they were entered.
   draft.value.token = ''
@@ -265,11 +295,13 @@ function sameTools(a: string[] | null, b: string[] | null) {
 }
 
 watch(connection, (item) => {
-  // A late refresh never takes the page back to an older revision than it already has.
-  const stale = item && base.value?.id === item.id && item.revision < base.value.revision
-  // A refresh adopts the new version unless the person is editing the one they opened.
-  if (item && !stale && (base.value?.id !== item.id || !dirty.value))
-    reset(item)
+  if (item) {
+    loadError.value = ''
+    loaded.value = true
+    // A refresh adopts the new version unless the person is editing the one they opened.
+    if (base.value?.id !== item.id || !dirty.value)
+      reset(item)
+  }
 }, { immediate: true })
 
 const health = computed<ConnectionHealth>(() => connection.value ? connectionHealth(connection.value) : 'untested')
@@ -415,14 +447,18 @@ async function save() {
   const retest = draft.value.enabled && draft.value.transport === 'http' && (saved.state === 'connected' || (draft.value.auth === 'bearer' && !!draft.value.token))
   try {
     const updated = await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
+    if (id.value !== updated.id)
+      return
+    observeConnection(updated)
+    const latest = connection.value!
     const index = state.mcps.findIndex(item => item.id === updated.id)
     if (index >= 0)
-      state.mcps.splice(index, 1, updated)
-    reset(updated)
+      state.mcps.splice(index, 1, latest)
+    reset(latest)
     notify('MCP saved')
     await refreshMcps().catch(() => {})
-    if (retest && !(updated.auth === 'oauth' && !updated.signedIn))
-      await testConnection(updated.id, updated.revision).catch(() => {})
+    if (retest && !(updated.auth === 'oauth' && updated.signedIn === false))
+      await testConnection(updated.id, updated.revision).catch(error => notify((error as Error).message))
   }
   catch (e) {
     error.value = (e as Error).message
@@ -474,13 +510,15 @@ async function confirmRemoval() {
     if (removing.value === 'delete') {
       await deleteMcp(api, { id: saved.id })
       leaving.value = true
-      await refreshMcps()
+      removing.value = null
+      state.mcps = state.mcps.filter(item => item.id !== saved.id)
       notify('MCP deleted')
       await router.replace('/mcps')
     }
     else {
       await disconnectMcp(api, { id: saved.id })
-      await refreshMcps()
+      removing.value = null
+      await refreshMcps().catch(() => {})
       // Only advance the draft past our own removal. An intervening edit must still conflict.
       const fresh = connection.value
       if (dirty.value && fresh && base.value && fresh.revision === base.value.revision + 1) {
@@ -494,8 +532,6 @@ async function confirmRemoval() {
 
       notify('Credentials removed')
     }
-
-    removing.value = null
   }
   catch (e) {
     removalError.value = (e as Error).message
@@ -552,7 +588,19 @@ watch(section, async () => {
   heading.value?.focus()
 })
 
-onMounted(async () => {
+async function loadConnection() {
+  loadError.value = ''
+  try {
+    await refreshMcps()
+    loaded.value = true
+  }
+  catch (e) {
+    if (!connection.value)
+      loadError.value = (e as Error).message || 'The connection could not be loaded.'
+  }
+}
+
+onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
   const message = oauthMessages[String(route.query.oauth ?? '')]
   if (message) {
@@ -560,15 +608,7 @@ onMounted(async () => {
     void router.replace({ query: {} })
   }
 
-  try {
-    await refreshMcps()
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
-  finally {
-    loaded.value = true
-  }
+  void loadConnection()
 })
 onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
 
@@ -598,8 +638,12 @@ const accountState = computed(() => {
     return ''
   if (saved.state === 'connected')
     return 'Signed in. Tokens refresh on their own.'
-  if (saved.state === 'needs-auth' || !saved.signedIn)
-    return saved.signedIn ? 'The provider asks to sign in again.' : 'Not signed in yet.'
+  if (saved.state === 'needs-auth')
+    return saved.signedIn === true ? 'The provider asks to sign in again.' : 'Sign in is required.'
+  if (saved.signedIn === false)
+    return 'Not signed in yet.'
+  if (saved.signedIn == null)
+    return 'Test to check the connection.'
   return saved.state === 'error' ? 'Signed in, but the last check failed.' : 'Signed in. Test to check the connection.'
 })
 </script>
@@ -656,9 +700,9 @@ const accountState = computed(() => {
               role="menuitem"
               :disabled="!!busy || dirty"
               :title="dirty ? 'Save your changes first' : undefined"
-              @click="select(() => act('connect'))"
+              @click="select(() => fix === 'oauth-settings' ? open('sign-in', true) : act('connect'))"
             >
-              <Icon :name="LogIn" :size="15" />{{ connection.state === 'connected' ? 'Reconnect account' : 'Sign in' }}
+              <Icon :name="LogIn" :size="15" />{{ fix === 'oauth-settings' ? fixLabel(fix) : connection.state === 'connected' ? 'Reconnect account' : 'Sign in' }}
             </button><button class="menu-item" role="menuitem" @click="select(() => openRemoval('credentials'))">
               <Icon :name="KeyRound" :size="15" />Remove credentials
             </button><button class="menu-item text-danger!" role="menuitem" @click="select(() => openRemoval('delete'))">
@@ -673,7 +717,13 @@ const accountState = computed(() => {
       {{ error }}
     </UiAlert>
 
-    <div v-if="loaded && !connection" class="rounded-xl border border-dashed border-line p-6 text-sm text-muted">
+    <UiAlert v-if="loadError && !connection" class="mb-4">
+      {{ loadError }}
+      <UiButton size="small" class="ml-2" @click="loadConnection">
+        Retry
+      </UiButton>
+    </UiAlert>
+    <div v-else-if="loaded && !connection" class="rounded-xl border border-dashed border-line p-6 text-sm text-muted">
       This MCP no longer exists. <RouterLink to="/mcps" class="text-accent hover:underline">
         Back to MCPs
       </RouterLink>
@@ -734,7 +784,7 @@ const accountState = computed(() => {
                 Turned off: agents keep their selection but cannot call this MCP until it is available again.
               </template>
               <template v-else-if="health === 'sign-in'">
-                Sign in so agents can discover and call the tools of {{ connection.name }}.
+                {{ connection.error || `Sign in so agents can discover and call the tools of ${connection.name}.` }}
               </template>
               <template v-else-if="health === 'untested'">
                 Test the connection to discover its tools.
@@ -745,7 +795,7 @@ const accountState = computed(() => {
               <template v-else>
                 {{ connection.error || 'The last check failed.' }}
               </template>
-              <span v-if="health !== 'off' && connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="mt-1.5 block text-xs text-muted">
+              <span v-if="fix !== 'oauth-settings' && health !== 'off' && connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="mt-1.5 block text-xs text-muted">
                 If the provider stops sign-in, return here and enter its registered client ID in
                 <button type="button" class="font-semibold text-accent hover:underline" @click="open('sign-in', true)">
                   OAuth settings
@@ -762,7 +812,7 @@ const accountState = computed(() => {
               <Icon :name="LogIn" :size="14" />Sign in
             </UiButton>
             <UiButton
-              v-if="connection.state === 'needs-auth' && connection.auth === 'oauth'"
+              v-if="connection.state === 'needs-auth' && connection.auth === 'oauth' && (!fix || fix === 'sign-in')"
               size="small"
               :disabled="!!busy"
               @click="act('cancel')"
@@ -770,12 +820,12 @@ const accountState = computed(() => {
               Cancel sign-in
             </UiButton>
             <UiButton
-              v-else-if="fix && fix !== 'sign-in'"
+              v-if="fix && fix !== 'sign-in'"
               size="small"
               variant="primary"
-              @click="open('sign-in')"
+              @click="open(fixSection(fix), fix === 'oauth-settings')"
             >
-              <Icon :name="KeyRound" :size="14" />{{ fix === 'replace-token' ? 'Replace token' : 'Choose sign-in' }}
+              <Icon :name="KeyRound" :size="14" />{{ fixLabel(fix) }}
             </UiButton>
           </div>
 
@@ -860,19 +910,24 @@ const accountState = computed(() => {
           <template v-if="section === 'server'">
             <label>Name<input v-model="draft.name" required maxlength="100"></label>
             <UiSegments
-              v-model="draft.transport"
+              v-model="serverTransport"
               label="Connection type"
               :options="[{ value: 'http', label: 'Remote URL', icon: Server }, { value: 'stdio', label: 'Command in the agent VM', icon: Terminal }]"
               compact
             />
             <label v-if="draft.transport === 'http'">Server URL<input
-              v-model="draft.url"
+              v-model="serverUrl"
               type="url"
               required
               placeholder="https://example.com/mcp"
               class="font-mono"
             ></label>
-            <template v-else>
+            <p v-if="draft.transport === 'http' && base?.allowPrivateNetwork && draft.url.trim() !== base.url.trim() && !draft.allowPrivateNetwork" class="text-sm text-warning">
+              Review <button type="button" class="font-semibold underline" @click="open('network')">
+                Network
+              </button> if the new URL requires private access.
+            </p>
+            <template v-if="draft.transport === 'stdio'">
               <label>Command<input
                 v-model="draft.command"
                 required
@@ -967,13 +1022,16 @@ const accountState = computed(() => {
                 <UiButton
                   :variant="connection.state === 'connected' ? 'default' : 'primary'"
                   size="small"
-                  :disabled="!!busy || dirty || connection.auth !== 'oauth'"
+                  :disabled="!!busy || dirty || connection.auth !== 'oauth' || fix === 'oauth-settings'"
                   :title="dirty ? 'Save your changes first' : undefined"
                   @click="act('connect')"
                 >
                   <Icon :name="LogIn" :size="14" />{{ connection.state === 'connected' ? 'Reconnect' : 'Sign in' }}
                 </UiButton>
-                <p v-if="connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="w-full text-xs text-muted">
+                <p v-if="fix === 'oauth-settings'" class="w-full text-xs text-warning">
+                  {{ connection.error }}
+                </p>
+                <p v-else-if="connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="w-full text-xs text-muted">
                   If the provider stops sign-in, enter its registered client ID in
                   <button type="button" class="font-semibold text-accent hover:underline" @click="oauthSettingsOpen = true">
                     OAuth settings

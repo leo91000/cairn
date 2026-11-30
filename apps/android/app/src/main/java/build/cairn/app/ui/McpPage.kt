@@ -34,7 +34,6 @@ import build.cairn.app.data.*
 import build.cairn.contracts.ListMcpsInput
 import build.cairn.contracts.McpIdInput
 import build.cairn.contracts.UpdateMcpInput
-import build.cairn.contracts.cancelMcpConnection
 import build.cairn.contracts.deleteMcp
 import build.cairn.contracts.disconnectMcp
 import build.cairn.contracts.listMcps
@@ -101,7 +100,6 @@ fun McpScreen(
         oauth,
         pending != null,
         oauthNotice,
-        stopSignIn = { vm.clearMcpSignIn(id) },
         dismissNotice = { oauthNotice = null },
         back = back,
         navigate = navigate,
@@ -112,24 +110,26 @@ fun McpScreen(
 private fun McpPage(
     vm: CairnViewModel,
     state: Workspace,
-    connection: Mcp,
+    incoming: Mcp,
     initialSection: String,
     oauth: String?,
     signInPending: Boolean,
     oauthNotice: Pair<String, NoticeTone>?,
-    stopSignIn: () -> Unit,
     dismissNotice: () -> Unit,
     back: () -> Unit,
     navigate: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val resourceKey = "${state.origin}${state.installation?.id.orEmpty()}/${incoming.id}"
     val savedEdit =
         rememberSaveable(saver = editSaver) {
-            mutableStateOf(McpPageEdit(connection, McpPageDraft.of(connection)))
+            mutableStateOf(McpPageEdit(incoming, McpPageDraft.of(incoming)))
         }
     // Keep the baseline and draft together across rotation and process death.
-    var editing by rememberInMemory("mcp-page-draft-${connection.id}", savedEdit)
+    var editing by rememberInMemory("mcp-page-draft-$resourceKey", savedEdit)
     val (baseline, draft) = editing
+    var latestSaved by rememberInMemory("mcp-page-latest-$resourceKey") { baseline }
+    val connection = if (incoming.revision >= latestSaved.revision) incoming else latestSaved
     val missing = draft.missingValues()
     var section by rememberSaveable {
         mutableStateOf(McpSection.entries.find { it.name == initialSection }?.name)
@@ -143,21 +143,20 @@ private fun McpPage(
     // against its revision, so a change made elsewhere meanwhile is a conflict, not a silent
     // overwrite. A refresh adopts the new version unless the person is editing.
     fun reset(to: Mcp) {
-        editing = McpPageEdit(to, McpPageDraft.of(to))
+        val latest = if (to.revision >= latestSaved.revision) to else latestSaved
+        latestSaved = latest
+        editing = McpPageEdit(latest, McpPageDraft.of(latest))
     }
     // A late list refresh never takes the page back to an older revision than it already has.
-    val stale = connection.id == baseline.id && connection.revision < baseline.revision
     LaunchedEffect(connection) {
+        if (connection.revision < latestSaved.revision) return@LaunchedEffect
+        latestSaved = connection
         if (
             connection != baseline &&
-                !stale &&
                 (connection.id != baseline.id || draft.changes(baseline).isEmpty())
         )
             reset(connection)
     }
-
-    /** The newest saved version known: what discarding the draft goes back to. */
-    fun newest() = if (stale) baseline else connection
 
     val changes = draft.changes(baseline)
     val endpointChanged = draft.endpointChanged(baseline)
@@ -169,7 +168,7 @@ private fun McpPage(
     val enabledCount = withDraft.enabledToolCount()
     val access = agentsWithAccess(state.agents, withDraft)
     val busy = state.busy || oauth != null
-    val canSignIn = !busy && !dirty && !signInPending
+    val canSignIn = !busy && !dirty && !signInPending && !oauthClientRefused(connection)
     val http = draft.transport == "http"
 
     fun open(target: McpSection?) {
@@ -229,11 +228,12 @@ private fun McpPage(
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
         }
-        if (retest && !(saved.auth == "oauth" && !saved.signedIn))
+        if (retest && !(saved.auth == "oauth" && saved.signedIn == false))
             try {
                 testConnection(saved.id, saved.revision)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                if (!e.isMissingMcpRevisionTest()) report(e)
             }
     }
 
@@ -276,11 +276,7 @@ private fun McpPage(
             oauthNotice?.let { (message, tone) -> DismissibleNotice(message, tone, dismissNotice) }
             if (oauth != null)
                 SignInProgress(state.busy, showClientIdHint = connection.clientId.isBlank()) {
-                    vm.perform {
-                        api.cancelMcpConnection(McpIdInput(connection.id))
-                        stopSignIn()
-                        refresh()
-                    }
+                    vm.perform { cancelMcpSignIn(connection.id) }
                 }
             when (current) {
                 null ->
@@ -298,21 +294,29 @@ private fun McpPage(
                         signIn = ::signIn,
                         cancelSignIn = {
                             vm.perform {
-                                api.cancelMcpConnection(McpIdInput(connection.id))
-                                clearMcpSignIn(connection.id)
-                                refresh()
+                                cancelMcpSignIn(connection.id)
                                 notify("Connexion annulée")
                             }
                         },
                         open = ::open,
                     )
-                McpSection.Server ->
+                McpSection.Server -> {
                     ServerSection(
                         draft,
                         endpointNotice.takeIf { endpointChanged },
                         !busy,
                         change = ::edit,
                     )
+                    if (
+                        http &&
+                            baseline.allowPrivateNetwork &&
+                            draft.url.trim() != baseline.url.trim() &&
+                            !draft.allowPrivateNetwork
+                    ) {
+                        Note("Si la nouvelle adresse est privée, autorisez-la dans Réseau.")
+                        TextButton(onClick = { open(McpSection.Network) }) { Text("Réseau") }
+                    }
+                }
                 McpSection.SignIn ->
                     SignInSection(
                         connection,
@@ -376,7 +380,7 @@ private fun McpPage(
                             )
                     }
                     TextButton(
-                        onClick = { reset(newest()) },
+                        onClick = { reset(connection) },
                         enabled = !state.busy,
                     ) {
                         Text("Annuler")
@@ -409,14 +413,19 @@ private fun McpPage(
             vm.perform {
                 if (deleting) {
                     api.deleteMcp(McpIdInput(connection.id))
+                    forgetDeletedMcp(connection.id)
+                    clearMcpSignIn(connection.id)
                     removing = null
-                    refresh()
                     notify("MCP supprimé")
                     back()
                 } else {
                     api.disconnectMcp(McpIdInput(connection.id))
                     removing = null
-                    refresh()
+                    try {
+                        refresh()
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                    }
                     // Only advance the draft past our own removal. An intervening edit must
                     // still conflict.
                     val fresh = vm.state.value.mcps.find { it.id == connection.id }
@@ -448,7 +457,7 @@ private fun McpPage(
                 TextButton(
                     onClick = {
                         discarding = false
-                        reset(newest())
+                        reset(connection)
                         leavingTo?.let(navigate) ?: back()
                     }
                 ) {
@@ -616,7 +625,10 @@ private fun Overview(
                     McpHealth.OFF ->
                         "Désactivé : les agents gardent leur sélection mais ne peuvent pas appeler ce MCP tant qu’il n’est pas de nouveau disponible."
                     McpHealth.SIGN_IN ->
-                        "Connectez-vous pour que les agents découvrent et appellent les outils de ${connection.name}."
+                        oauthSignInReason(
+                            connection,
+                            "Connectez-vous pour que les agents découvrent et appellent les outils de ${connection.name}.",
+                        )
                     McpHealth.UNTESTED -> "Testez la connexion pour découvrir ses outils."
                     McpHealth.CREDENTIALS -> credentialsReason(connection)
                     else -> connection.error.ifBlank { "La dernière vérification a échoué." }
@@ -628,7 +640,8 @@ private fun Overview(
                 health != McpHealth.OFF &&
                     connection.auth == "oauth" &&
                     connection.clientId.isBlank() &&
-                    connection.state != "connected"
+                    connection.state != "connected" &&
+                    !oauthClientRefused(connection)
             if (showManualClientHint) {
                 Text(
                     "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
@@ -643,10 +656,14 @@ private fun Overview(
             ) {
                 if (fix == McpFix.SIGN_IN)
                     McpAction(fix.label, true, canSignIn, CairnIcons.Key, signIn)
-                if (connection.state == "needs-auth" && connection.auth == "oauth")
+                if (
+                    connection.state == "needs-auth" &&
+                        connection.auth == "oauth" &&
+                        (fix == null || fix == McpFix.SIGN_IN)
+                )
                     McpAction("Annuler la connexion", false, !busy, onClick = cancelSignIn)
-                else if (fix != null && fix != McpFix.SIGN_IN)
-                    McpAction(fix.label, true, icon = CairnIcons.Key) { open(McpSection.SignIn) }
+                if (fix != null && fix != McpFix.SIGN_IN)
+                    McpAction(fix.label, true, icon = CairnIcons.Key) { open(fix.section) }
                 if (showManualClientHint)
                     McpAction("Réglages OAuth", false) { open(McpSection.SignIn) }
             }
