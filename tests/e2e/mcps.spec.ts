@@ -110,6 +110,37 @@ test('a failed MCP OAuth callback explains the failure and returns to MCPs', asy
   await expect(page.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
 })
 
+test('offers manual settings when reconnect stops before the OAuth callback', async ({ page }) => {
+  let refuse = false
+  const provider = await mcpProvider({ clientMetadata: true, refuseWithoutCallback: () => refuse })
+  try {
+    await page.goto(workspacePath('/mcps'))
+    await authenticateWorkspace(page)
+    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('Name', { exact: true }).fill('Refusing provider')
+    await dialog.getByLabel('Server URL', { exact: true }).fill(`${provider.origin}/mcp`)
+    await dialog.getByRole('combobox', { name: 'Authentication', exact: true }).click()
+    await page.getByRole('option', { name: 'OAuth · sign in with your account', exact: true }).click()
+    await dialog.getByLabel('Allow private network endpoints').check()
+    await dialog.locator('summary').filter({ hasText: 'OAuth settings' }).click()
+    await expect(dialog.getByLabel('Callback URL', { exact: true })).toHaveCount(0)
+    await dialog.getByRole('button', { name: 'Save MCP' }).click()
+    const card = page.locator('.mcp-card').filter({ hasText: 'Refusing provider' })
+    await card.getByRole('button', { name: 'Connect', exact: true }).click()
+    await expect(card.getByText('Connected', { exact: true })).toBeVisible()
+    await expect(card.getByRole('button', { name: 'OAuth settings', exact: true })).toHaveCount(0)
+    refuse = true
+    await card.getByRole('button', { name: 'Reconnect', exact: true }).click()
+    await expect(page.getByText('Provider could not read the client metadata')).toBeVisible()
+    await page.goBack()
+    await card.getByRole('button', { name: 'OAuth settings', exact: true }).click()
+    await expect(dialog.getByLabel('Client ID', { exact: true })).toBeVisible()
+    await expect(dialog.getByLabel('Callback URL', { exact: true })).toHaveValue(/\/installations\/[0-9a-f-]+\/mcps\/callback$/)
+  }
+  finally { await provider.close() }
+})
+
 for (const pending of ['authorization', 'offer'] as const) {
   test(`OAuth navigation does not leave background polls running in the departing page (${pending} pending)`, async ({ page, workspace, browserName }) => {
     const name = `Slow OAuth (${pending})`

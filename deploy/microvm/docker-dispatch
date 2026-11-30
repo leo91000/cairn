@@ -1,0 +1,7 @@
+#!/bin/sh
+# Installed over the stock wrapper. A rolled-back controller can still use
+# the original client from the retained root image.
+if [ -x /oldroot/mnt/docker-client ]; then
+  exec /oldroot/mnt/docker-client "$@"
+fi
+exec /oldroot/usr/local/bin/docker "$@"

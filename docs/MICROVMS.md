@@ -80,8 +80,20 @@ publication and read-only policy.
 
 Each VM boots the current controller’s kernel and read-only root image. A sparse 32 GiB ext4
 private disk supplies the writable overlay, repositories, home, sessions, installed
-tools and Docker cache. Docker and containerd data are mounted directly from that disk. The daemon
-starts only when the `docker` command first needs it. VM recreation retains the disk;
+tools and Docker cache. Docker and containerd data are mounted directly from that disk.
+The guest starts Docker on the first client request and owns the daemon for the VM's
+lifetime. Managed turns and jobs can finish without stopping the daemon. At boot,
+the current control disk upgrades an untouched stock wrapper in the writable
+overlay, including for retained guest images.
+If the overlay cannot install the dispatcher, the guest uses a read-only copy
+for that boot. The next boot can install it once the overlay accepts writes.
+The managed launcher uses the guest's Docker CLI and daemon sudo rules. A retained
+argument allowlist that authorizes the stock daemon command can keep the original
+launcher when it refuses the managed activation command. In that case the
+invoking workload owns Docker as it did under the original launcher.
+The environment can check whether containers are running through a read-only
+guest socket. That check leaves Docker stopped until a client requests startup.
+VM recreation retains the disk;
 VMs boot normally or come from the ready VM pool. RAM snapshots are not supported;
 disk checkpoints and publication provide recovery.
 Docker Engine, Buildx and Compose come from Docker's signed Debian repository.

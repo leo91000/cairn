@@ -6,6 +6,7 @@
 use self::run_fixture::DbRunFixture;
 
 pub mod github;
+pub mod mcp_oauth_fixture;
 pub mod policy_read_fault;
 
 use axum::{

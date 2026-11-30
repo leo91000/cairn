@@ -531,6 +531,9 @@ describe('parallel CI coverage', () => {
       'VITE_CAIRN_TEST_RESUME_DIAGNOSTICS=true pnpm exec vite build --config apps/web/vite.config.ts',
     ])
 
+    const ruleHistoryJourneys = browser.steps.find(step => step.name === 'Run rule editor and history journeys')
+    expect(ruleHistoryJourneys['timeout-minutes']).toBe(7)
+
     const existingRuleEditorJourneys = browser.steps.find(step => step.name === 'Run existing rule editor journeys')
     expect(existingRuleEditorJourneys['timeout-minutes']).toBe(7)
 
@@ -916,10 +919,11 @@ describe('parallel CI coverage', () => {
   it('keeps the browser execution deadline independent of slow preparation and evidence upload', () => {
     const job = quality.jobs.browser
     const tests = job.steps.find(step => step.run?.includes('pnpm test:e2e'))
-    const executionMinutes = tests['timeout-minutes']
-    expect(Number.isInteger(executionMinutes)).toBe(true)
-    expect(executionMinutes).toBeGreaterThan(0)
-    expect(executionMinutes).toBeLessThanOrEqual(10)
+    expect(tests['timeout-minutes']).toBe(`\${{ matrix.test-timeout-minutes || 10 }}`)
+    const groups = job.strategy.matrix.include
+    const overrides = groups.filter(group => Object.hasOwn(group, 'test-timeout-minutes'))
+    expect(overrides.map(group => [group.group, group['test-timeout-minutes']])).toEqual([['journeys-1', 14]])
+    const executionMinutes = Math.max(...groups.map(group => group['test-timeout-minutes'] ?? 10))
 
     // Run 41079506538 reached its first test after this preparation interval.
     // Replaying that delay must leave the complete execution budget and time
