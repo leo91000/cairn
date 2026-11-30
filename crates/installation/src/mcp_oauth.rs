@@ -253,14 +253,7 @@ pub(crate) async fn verify_oauth_metadata(
     authorize: Authorization,
 ) -> Result<bool> {
     let (endpoint, resource) = resource_endpoint(server)?;
-    let advertised = match advertised_metadata(challenge)? {
-        Some(url) => Some(url),
-        // A public discovery response can advertise OAuth independently of the denial.
-        None => probe(server, &resource, authorize.clone())
-            .await
-            .ok()
-            .and_then(|advertisement| advertisement.metadata),
-    };
+    let advertised = advertised_metadata(challenge)?;
     let metadata =
         protected_resource(server, &endpoint, &resource, advertised, authorize.clone()).await?;
     authorize.recheck().await?;
@@ -334,26 +327,22 @@ async fn protected_resource_of(
         }) => {
             return protected_resource(server, &endpoint, &resource, metadata, authorize).await;
         }
-        Ok(DiscoveryAdvertisement {
-            metadata: Some(url),
-            ..
-        }) => {
+        Ok(DiscoveryAdvertisement { metadata, .. }) => {
             // Verified discovery is enough to start consent. A public tool catalogue is
             // optional and can be slower than the client's sign-in request deadline.
             match protected_resource(
                 server,
                 &endpoint,
                 &resource,
-                Some(url.clone()),
+                metadata.clone(),
                 authorize.clone(),
             )
             .await
             {
                 Ok(metadata) => return Ok(metadata),
-                Err(error) => (Some(url), Some(error)),
+                Err(error) => (metadata, Some(error)),
             }
         }
-        Ok(_) => (None, None),
         Err(error) => (None, Some(error)),
     };
 

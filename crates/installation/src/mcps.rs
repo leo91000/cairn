@@ -36,6 +36,7 @@ const RESERVED_ENV: [&str; 6] = [
 
 /// How long a probe may take in all, from resolving the address to its OAuth checks.
 const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+const WELL_KNOWN_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 const PROBE_TIMED_OUT: &str = "The server took too long to answer.";
 
@@ -916,16 +917,24 @@ impl Mcps {
                         Ok(()) => {
                             output.reachable = true;
                             output.name = announced_name(&client.server_info);
-                            if let Some(challenge) = client.auth_challenge()
-                                && crate::mcp_oauth::has_oauth_advertisement(challenge)
-                            {
-                                let verified = crate::mcp_oauth::verify_oauth_metadata(
+                            if let Some(challenge) = client.auth_challenge() {
+                                let verification = crate::mcp_oauth::verify_oauth_metadata(
                                     &server,
                                     challenge,
                                     authorize.clone(),
-                                )
-                                .await;
-                                record_probe_sign_in(&mut output, verified, false);
+                                );
+                                let verified =
+                                    if crate::mcp_oauth::has_oauth_advertisement(challenge) {
+                                        Some(verification.await)
+                                    } else {
+                                        // A public server need not implement OAuth metadata.
+                                        tokio::time::timeout(WELL_KNOWN_PROBE_LIMIT, verification)
+                                            .await
+                                            .ok()
+                                    };
+                                if let Some(verified) = verified {
+                                    record_probe_sign_in(&mut output, verified, false);
+                                }
                                 if output.error == PRIVATE_NETWORK_DISABLED {
                                     return;
                                 }
