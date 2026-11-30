@@ -27,6 +27,8 @@ async fn upstream() -> String {
         .route("/oauth/mcp", post(oauth))
         .route("/catalogue/mcp", post(protected_catalogue))
         .route("/catalogue/resource", get(catalogue_resource))
+        .route("/legacy-oauth/mcp", post(legacy_oauth))
+        .route("/paginated/mcp", post(paginated))
         .route(
             "/.well-known/oauth-authorization-server",
             get(authorization_metadata),
@@ -35,6 +37,10 @@ async fn upstream() -> String {
         .route(
             "/.well-known/oauth-protected-resource/oauth/mcp",
             get(resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/legacy-oauth/mcp",
+            get(legacy_resource),
         )
         .with_state(origin.clone());
     common::serve(listener, app);
@@ -113,6 +119,40 @@ async fn catalogue_resource(State(origin): State<String>) -> Json<Value> {
         "resource": format!("{origin}/catalogue/mcp"),
         "authorization_servers": [origin],
     }))
+}
+
+async fn legacy_oauth(Json(request): Json<Value>) -> StatusCode {
+    if request["method"] == "server/discover" {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
+}
+
+async fn legacy_resource(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "resource": format!("{origin}/legacy-oauth/mcp"),
+        "authorization_servers": [origin],
+    }))
+}
+
+async fn paginated(request: Json<Value>) -> Response {
+    if request["method"] != "tools/list" {
+        return modern(request).await;
+    }
+    let page = request["params"]["cursor"]
+        .as_str()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or_default();
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {
+            "tools": [],
+            "nextCursor": (page + 1).to_string(),
+        },
+    }))
+    .into_response()
 }
 
 async fn authorization_metadata(State(origin): State<String>) -> Json<Value> {
@@ -209,39 +249,51 @@ async fn probe_tells_oauth_from_token_sign_in() {
 }
 
 #[tokio::test]
-async fn probe_and_sign_in_use_the_protected_catalogues_challenge() {
+async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     common::relay_fixture::claimed(&s).await.unwrap();
     let origin = upstream().await;
-    let endpoint = format!("{origin}/catalogue/mcp");
+    for path in ["catalogue/mcp", "legacy-oauth/mcp"] {
+        let endpoint = format!("{origin}/{path}");
+        let answer = probe(&s, endpoint.clone(), true).await;
+        assert!(answer.reachable, "{path}");
+        assert_eq!(answer.auth, AuthKind::OAuth, "{path}");
 
-    let answer = probe(&s, endpoint.clone(), true).await;
-    assert!(answer.reachable);
-    assert_eq!(answer.name, "modern-fixture");
-    assert_eq!(answer.auth, AuthKind::OAuth);
+        let item = s
+            .mcp_fixture(
+                json!({
+                    "name": path,
+                    "url": endpoint,
+                    "auth": answer.auth,
+                    "allowPrivateNetwork": true,
+                    "clientId": "catalogue-fixture",
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let id = item["id"].as_str().unwrap();
+        let consent = s.mcps.connect(&s, id, "owner").await.unwrap();
+        let url = url::Url::parse(consent["url"].as_str().unwrap()).unwrap();
+        assert_eq!(url.path(), "/authorize");
+        assert!(
+            url.query_pairs()
+                .any(|(key, value)| key == "resource" && value == endpoint)
+        );
+    }
+}
 
-    let item = s
-        .mcp_fixture(
-            json!({
-                "name": answer.name,
-                "url": endpoint,
-                "auth": answer.auth,
-                "allowPrivateNetwork": true,
-                "clientId": "catalogue-fixture",
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    let id = item["id"].as_str().unwrap();
-    let consent = s.mcps.connect(&s, id, "owner").await.unwrap();
-    let url = url::Url::parse(consent["url"].as_str().unwrap()).unwrap();
-    assert_eq!(url.path(), "/authorize");
-    assert!(
-        url.query_pairs()
-            .any(|(key, value)| key == "resource" && value == endpoint)
-    );
+#[tokio::test]
+async fn probe_stops_a_catalogue_with_continuous_empty_pages() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let origin = upstream().await;
+    let endless = probe(&s, format!("{origin}/paginated/mcp"), true).await;
+
+    assert!(endless.reachable);
+    assert_eq!(endless.tool_count, None);
+    assert!(!endless.error.is_empty());
 }
 
 #[tokio::test]

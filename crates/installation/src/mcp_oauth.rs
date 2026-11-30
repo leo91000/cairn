@@ -3,7 +3,7 @@ use crate::{
     auth::{digest, hex_digest, token},
     config::now,
     error::{Error, Result, required},
-    mcp_client::{Client, MODERN, modern_meta},
+    mcp_client::{Client, MAX_CATALOG_BYTES, MODERN, modern_meta},
     mcps::{
         Mcps, callback_url, cancel_pending,
         record::{ConnectionState, McpServer, OAuthDiscovery, PendingAuthorization},
@@ -126,12 +126,14 @@ async fn probe(
     });
     let mut headers = crate::mcp_client::headers("", MODERN, None)?;
     headers.insert("mcp-method", HeaderValue::from_static("server/discover"));
-    let response = network::fetch(
+    let response = network::fetch_with_response_limit(
         endpoint,
         Method::POST,
         headers,
         Some(serde_json::to_vec(&probe)?),
         server.allow_private_network,
+        Some(MAX_CATALOG_BYTES),
+        |_, _| {},
     )
     .await?;
     // Discovery can be public even when individual tools require OAuth.
@@ -237,7 +239,13 @@ pub(crate) async fn offers_oauth(
 ) -> bool {
     let resource = async {
         let (endpoint, resource) = resource_endpoint(server)?;
-        let advertised = advertised_metadata(challenge)?;
+        let advertised = match advertised_metadata(challenge)? {
+            Some(url) => Some(url),
+            // A public discovery response can advertise OAuth independently of the denial.
+            None => probe(server, &resource, authorize.clone())
+                .await
+                .unwrap_or_default(),
+        };
         protected_resource(s, server, &endpoint, &resource, advertised, authorize).await
     }
     .await;
@@ -269,14 +277,15 @@ async fn protected_resource_of(
     authorize: Authorization,
 ) -> Result<ProtectedResourceMetadata> {
     let (endpoint, resource) = resource_endpoint(server)?;
-    let initial = match probe(server, &resource, authorize.clone()).await {
+    let (initial, tried_well_known) = match probe(server, &resource, authorize.clone()).await {
         Ok(Some(url)) => {
             return protected_resource(s, server, &endpoint, &resource, Some(url), authorize).await;
         }
-        Ok(None) => {
-            protected_resource(s, server, &endpoint, &resource, None, authorize.clone()).await
-        }
-        Err(error) => Err(error),
+        Ok(None) => (
+            protected_resource(s, server, &endpoint, &resource, None, authorize.clone()).await,
+            true,
+        ),
+        Err(error) => (Err(error), false),
     };
     if initial.is_ok() {
         return initial;
@@ -287,18 +296,19 @@ async fn protected_resource_of(
     let mut client = Client::anonymous(server, authorize.clone())?;
     let result = async {
         client.negotiate_http().await?;
-        client.discover().await
+        client.discover_anonymous().await
     }
     .await;
     let challenge = client.take_auth_challenge();
-    client.close().await;
+    client.close_catalog_refresh().await;
     if !result.is_err_and(|error| crate::mcp_client::upstream_access_denied(&error)) {
         return initial;
     }
-    let Some(url) = advertised_metadata(&challenge)? else {
+    let advertised = advertised_metadata(&challenge)?;
+    if advertised.is_none() && tried_well_known {
         return initial;
-    };
-    protected_resource(s, server, &endpoint, &resource, Some(url), authorize).await
+    }
+    protected_resource(s, server, &endpoint, &resource, advertised, authorize).await
 }
 
 async fn discover(

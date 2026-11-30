@@ -31,12 +31,12 @@ pub(crate) const MCP_OPERATIONS: &[McpOperation] = &[
     McpOperation {
         name: "probe_mcp",
         scope: "manage",
-        description: "Inspect an unsaved HTTP endpoint without credentials: whether it answers, the sign-in it asks for and its name. Nothing is stored.",
+        description: "Inspect an unsaved HTTP endpoint without credentials: whether it answers, the sign-in it asks for and its name. Records an audit entry and creates no connection.",
     },
     McpOperation {
         name: "test_mcp",
         scope: "manage",
-        description: "Discover tools using the connection's current credentials.",
+        description: "Discover tools using the connection's current credentials. Specify a revision to test only that saved configuration.",
     },
     McpOperation {
         name: "disconnect_mcp",
@@ -89,7 +89,7 @@ impl McpOperation {
                 schema_for::<ProbeMcpOutput>(Contract::Serialize),
             ),
             "test_mcp" => (
-                schema_for::<McpIdInput>(Contract::Deserialize),
+                schema_for::<TestMcpInput>(Contract::Deserialize),
                 schema_for::<McpView>(Contract::Serialize),
             ),
             "begin_mcp_connection" => (
@@ -182,6 +182,15 @@ impl McpOperation {
                     s.mcps.probe_live(s, input, authorize).await?,
                 )?)
             }
+            "test_mcp" => {
+                let input: TestMcpInput = decode(input)?;
+                s.mcps.assert_management(s, &input.id).await?;
+                Ok(serde_json::to_value(
+                    s.mcps
+                        .test_live(s, &input.id, input.revision, authorize)
+                        .await?,
+                )?)
+            }
             "begin_mcp_connection" => {
                 let input: BeginMcpInput = decode(input)?;
                 s.mcps.assert_management(s, &input.id).await?;
@@ -207,9 +216,6 @@ impl McpOperation {
                 let input: McpIdInput = decode(input)?;
                 s.mcps.assert_management(s, &input.id).await?;
                 match self.name {
-                    "test_mcp" => Ok(serde_json::to_value(
-                        s.mcps.test_live(s, &input.id, authorize).await?,
-                    )?),
                     "mcp_connection_status" => {
                         if let Some(binding) = binding {
                             return s.mcps.finish_native_callback(s, &input.id, &binding).await;

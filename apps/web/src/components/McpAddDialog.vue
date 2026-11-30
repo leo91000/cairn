@@ -409,7 +409,7 @@ const footerHint = computed(() => {
     return `${name.value || 'The provider'} opens to approve access, then you come back here.`
   if (kind === 'url' || kind === 'command')
     return 'Cairn tests the connection right after adding it.'
-  return 'Agents get no access until you grant it on their page.'
+  return 'Agents with access to all MCPs can use new connections.'
 })
 
 function chooseAuth(value: Auth) {
@@ -468,7 +468,7 @@ async function addSingle() {
 
   busy.value = 'Testing…'
   try {
-    await testConnection(created.id)
+    await testConnection(created.id, created.revision)
   }
   catch (e) {
     notify((e as Error).message)
@@ -499,7 +499,7 @@ async function addConfig() {
       chosen.value = chosen.value.filter(item => item !== key)
       if (created.auth !== 'oauth') {
         busy.value = `Testing ${payload.name}…`
-        await testConnection(created.id).catch(() => {})
+        await testConnection(created.id, created.revision).catch(() => {})
       }
     }
   }

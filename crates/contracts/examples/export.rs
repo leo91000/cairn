@@ -651,6 +651,7 @@ fn main() {
     ])).unwrap() + "\n").unwrap();
     export::<McpInput>(root, &mut generator, Contract::Deserialize);
     export::<McpIdInput>(root, &mut generator, Contract::Deserialize);
+    export::<TestMcpInput>(root, &mut generator, Contract::Deserialize);
     export::<UpdateMcpInput>(root, &mut generator, Contract::Deserialize);
     export::<ListMcpsInput>(root, &mut generator, Contract::Deserialize);
     export::<BeginMcpInput>(root, &mut generator, Contract::Deserialize);
@@ -732,6 +733,13 @@ fn main() {
             "output": "McpView",
             "method": "POST",
             "path": "/mcps/{id}/test"
+        },
+        {
+            "name": "testMcpAtRevision",
+            "input": "TestMcpInput",
+            "output": "McpView",
+            "method": "POST",
+            "path": "/mcps/{id}/test-at-revision"
         },
         {
             "name": "disconnectMcp",

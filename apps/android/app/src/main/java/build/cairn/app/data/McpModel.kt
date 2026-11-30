@@ -327,15 +327,40 @@ fun McpPageDraft.missingValues(): List<String> =
  * the server drops the saved credentials (`same_endpoint`).
  */
 fun McpPageDraft.endpointChanged(saved: Mcp): Boolean {
-    // A command and a URL keep different secrets: switching drops every saved one.
-    if (transport != saved.transport) return true
-    return transport == "http" &&
-        (url.trim() != saved.url ||
-            auth != saved.auth ||
-            (auth == "oauth" &&
-                (clientId.trim() != saved.clientId ||
-                    scopeWords(scopes) != scopeWords(saved.scopes))))
+    return credentialEndpoint() !=
+        credentialEndpoint(saved.transport, saved.url, saved.auth, saved.clientId, saved.scopes)
 }
+
+private data class HttpCredentialEndpoint(
+    val url: String,
+    val auth: String,
+    val clientId: String?,
+    val scopes: String?,
+)
+
+private fun credentialEndpoint(
+    transport: String,
+    url: String,
+    auth: String,
+    clientId: String,
+    scopes: String,
+): HttpCredentialEndpoint? =
+    if (transport != "http") null
+    else
+        HttpCredentialEndpoint(
+            url.trim(),
+            auth,
+            clientId.trim().takeIf { auth == "oauth" },
+            scopeWords(scopes).takeIf { auth == "oauth" },
+        )
+
+private fun McpPageDraft.credentialEndpoint() =
+    credentialEndpoint(transport, url, auth, clientId, scopes)
+
+/** Typed replacements belong to the remote endpoint where they were entered. */
+fun McpPageDraft.clearCredentialsForChangedEndpoint(previous: McpPageDraft): McpPageDraft =
+    if (credentialEndpoint() == previous.credentialEndpoint()) this
+    else copy(token = "", clientSecret = "")
 
 /** Scopes as the server stores them: words separated by single spaces. */
 fun scopeWords(scopes: String) =

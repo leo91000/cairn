@@ -33,6 +33,8 @@ pub const VERSIONS: &[&str] = &[
 /// Offered to servers without the modern protocol, and chosen for legacy clients.
 pub const LEGACY: &str = "2025-11-25";
 const MAX_TOOLS: usize = 1000;
+pub(crate) const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CATALOG_PAGES: usize = 64;
 const UPSTREAM_ACCESS_DENIED: &str = "mcp-upstream-access-denied";
 
 pub(crate) fn upstream_access_denied(error: &Error) -> bool {
@@ -310,6 +312,7 @@ impl Client {
         }
         let mut http = HttpTransport::new(server, "");
         http.auth_challenge = Some(HeaderMap::new());
+        http.response_budget = Some(MAX_CATALOG_BYTES);
         Ok(Self::new(Transport::Http(http), MODERN, Some(authorize)))
     }
 
@@ -492,6 +495,11 @@ impl Client {
         pages: usize,
     ) -> Result<Vec<Value>> {
         self.discover_tools(Some((bytes, pages))).await
+    }
+
+    pub(crate) async fn discover_anonymous(&mut self) -> Result<Vec<Value>> {
+        self.discover_catalog(MAX_CATALOG_BYTES, MAX_CATALOG_PAGES)
+            .await
     }
 
     async fn discover_tools(&mut self, mut budget: Option<(usize, usize)>) -> Result<Vec<Value>> {

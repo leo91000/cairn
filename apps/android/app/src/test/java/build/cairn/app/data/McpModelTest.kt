@@ -381,6 +381,34 @@ class McpModelTest {
     }
 
     @Test
+    fun typedRemoteCredentialsFollowTheDraftEndpoint() {
+        val bearer =
+            McpPageDraft.of(connection(url = "https://api.example.com/one", auth = "bearer"))
+                .copy(token = "fixture-token")
+        assertEquals(
+            "fixture-token",
+            bearer.copy(name = "Renamed").clearCredentialsForChangedEndpoint(bearer).token,
+        )
+        assertEquals(
+            "",
+            bearer
+                .copy(url = "https://api.example.com/two")
+                .clearCredentialsForChangedEndpoint(bearer)
+                .token,
+        )
+
+        val oauth =
+            bearer.copy(auth = "oauth", clientId = "first-client", clientSecret = "fixture-secret")
+        assertEquals(
+            "",
+            oauth
+                .copy(clientId = "second-client")
+                .clearCredentialsForChangedEndpoint(oauth)
+                .clientSecret,
+        )
+    }
+
+    @Test
     fun anEndpointChangeSaysWhichSavedCredentialsGo() {
         val saved =
             connection(url = "https://a.example.com/mcp", auth = "oauth")

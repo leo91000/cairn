@@ -30,10 +30,10 @@ Agents and external clients can use the manager's own MCP tools:
 | Tool | Scope | Purpose |
 | --- | --- | --- |
 | `list_mcps` | `read` | Inspect connections, authentication state and discovered tools |
-| `probe_mcp` | `manage` | Inspect an unsaved HTTP URL without credentials: whether it answers, the sign-in it asks for, its name, anonymous tool count and private network need. Nothing is stored |
+| `probe_mcp` | `manage` | Inspect an unsaved HTTP URL without credentials. Reports whether it answers, its sign-in mode, its name, its anonymous tool count and whether it needs private network access. Creates no connection and records an audit entry |
 | `create_mcp` | `manage` | Add an HTTP or command server |
 | `update_mcp` | `manage` | Replace connection settings, preserving omitted secrets |
-| `test_mcp` | `manage` | Connect and discover tools; command servers execute during testing |
+| `test_mcp` | `manage` | Connect and discover tools. Command servers execute during testing. An optional revision restricts the test to one saved configuration |
 | `disconnect_mcp` | `manage` | Clear local credentials and invalidate remote grants |
 | `delete_mcp` | `manage` | Delete a connection and remove agent selections |
 | `update_agent` | `manage` | Assign connections and tool permissions to an existing agent |

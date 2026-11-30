@@ -219,17 +219,26 @@ const dirty = computed(() => changed.value.length > 0)
 // The server forgets saved credentials when the endpoint's identity changes (same_endpoint).
 // Scopes compare as the server stores them: words separated by single spaces.
 const scopeWords = (scopes: string) => scopes.split(/\s+/).filter(Boolean).join(' ')
+
+function credentialEndpoint(value: Pick<Draft, 'transport' | 'url' | 'auth' | 'clientId' | 'scopes'>) {
+  if (value.transport !== 'http')
+    return ''
+  return JSON.stringify([
+    value.url.trim(),
+    value.auth,
+    ...(value.auth === 'oauth' ? [value.clientId.trim(), scopeWords(value.scopes)] : []),
+  ])
+}
+
 const endpointChanged = computed(() => {
   const saved = base.value
-  const value = draft.value
-  if (!saved)
-    return false
-  if (value.transport !== saved.transport)
-    return true
-  return value.transport === 'http'
-    && (value.url.trim() !== saved.url
-      || value.auth !== saved.auth
-      || (value.auth === 'oauth' && (value.clientId.trim() !== saved.clientId || scopeWords(value.scopes) !== scopeWords(saved.scopes))))
+  return !!saved && credentialEndpoint(draft.value) !== credentialEndpoint(saved)
+})
+
+watch(() => credentialEndpoint(draft.value), () => {
+  // Typed replacements belong to the remote endpoint where they were entered.
+  draft.value.token = ''
+  draft.value.clientSecret = ''
 })
 const endpointNotice = computed(() => {
   if (draft.value.transport !== base.value?.transport) {
@@ -406,7 +415,7 @@ async function save() {
     notify('MCP saved')
     await refreshMcps().catch(() => {})
     if (retest && !(updated.auth === 'oauth' && !updated.signedIn))
-      await testConnection(saved.id).catch(() => {})
+      await testConnection(updated.id, updated.revision).catch(() => {})
   }
   catch (e) {
     error.value = (e as Error).message

@@ -1661,6 +1661,20 @@ async fn typed_mcp_commands_share_revisions_secret_redaction_and_human_oauth_bou
         let (_, saved) =
             node_management_call(&app, endpoint, token, "update_mcp", command.clone()).await;
         assert_eq!(result(&saved)["revision"], 2);
+        let (_, stale_test) = node_management_call(
+            &app,
+            endpoint,
+            token,
+            "test_mcp",
+            json!({ "id": id, "revision": 1 }),
+        )
+        .await;
+        assert_eq!(stale_test["result"]["isError"], true, "{stale_test}");
+        assert!(
+            stale_test
+                .to_string()
+                .contains("changed before it could be tested")
+        );
         let (_, stale) = node_management_call(&app, endpoint, token, "update_mcp", command).await;
         assert_eq!(stale["result"]["isError"], true, "{stale}");
         assert!(stale.to_string().contains("changed elsewhere"));

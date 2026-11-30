@@ -42,6 +42,13 @@
     "path": "/mcps/{id}/test"
   },
   {
+    "input": "TestMcpInput",
+    "method": "POST",
+    "name": "testMcpAtRevision",
+    "output": "McpView",
+    "path": "/mcps/{id}/test-at-revision"
+  },
+  {
     "input": "McpIdInput",
     "method": "POST",
     "name": "disconnectMcp",

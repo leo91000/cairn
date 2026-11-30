@@ -70,11 +70,12 @@ tool off and on again leaves nothing to save. Leaving the page with unsaved edit
 a link to an agent, asks before discarding them. A saved variable removed and typed again is replaced, not deleted. Changing the endpoint's
 identity (connection type, address, sign-in, OAuth client or scopes, the latter compared as the
 server stores them) says, in the Server and Sign-in sections,
-which saved credentials it removes, and the token and client secret fields then no longer offer
-to keep the saved value. Removing
-the credentials from the page moves unsaved edits onto the new revision it makes, dropping saved
-variables that no longer exist. A remote connection that was connected, or that received a new token,
-is tested again after saving (unless saving left an OAuth connection unsigned in), since saving resets its state; a command is never run implicitly.
+which saved credentials it removes and clears any token or client secret typed for the old
+endpoint. Removing credentials advances the draft by one revision when it was current. Untouched
+saved variables are dropped and entered replacements stay in the draft. A remote connection that
+was connected, or that received a new token, is tested again after saving when its sign-in is
+ready. Each automatic test is bound to the configuration just saved or added. Testing a command
+requires an explicit test or add action.
 Health follows the same rules on both platforms: OAuth connections without stored tokens
 (`signedIn`) or asked to sign in again need a sign-in; any other `needs-auth` connection shows
 « Identifiants refusés » and is fixed in the Connexion section (« Remplacer le jeton » for a

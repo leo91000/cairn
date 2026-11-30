@@ -1,6 +1,7 @@
 import type { McpView } from '../../../packages/contracts/mcp'
 import { beginMcpConnection } from '../../../packages/contracts/generated/beginMcpConnection'
 import { testMcp } from '../../../packages/contracts/generated/testMcp'
+import { testMcpAtRevision } from '../../../packages/contracts/generated/testMcpAtRevision'
 import {
   api,
   notify,
@@ -21,8 +22,10 @@ export function mcpCallbackUrl() {
 }
 
 /** Tests a connection, refreshes the list and says what it found. */
-export async function testConnection(id: string): Promise<McpView> {
-  const result = await testMcp(api, { id })
+export async function testConnection(id: string, revision?: number): Promise<McpView> {
+  const result = revision === undefined
+    ? await testMcp(api, { id })
+    : await testMcpAtRevision(api, { id, revision })
   await refreshMcps()
   notify(result.state === 'connected' ? `${result.tools.length} ${result.tools.length === 1 ? 'tool' : 'tools'} available` : result.error || 'Connection failed')
   return result

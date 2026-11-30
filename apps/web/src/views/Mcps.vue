@@ -237,10 +237,11 @@ const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
                   </button>.
                 </p>
               </template>
-              <p v-else class="mt-1.5 hidden items-center gap-2.5 text-2xs text-muted tablet:flex">
+              <p v-else class="mt-1.5 hidden flex-wrap items-center gap-x-2.5 gap-y-1 text-2xs text-muted tablet:flex">
                 <span class="inline-flex items-center gap-1.5 font-semibold" :class="healthTones[connectionHealth(item)]"><span class="size-1.5 rounded-full bg-current" />{{ healthLabels[connectionHealth(item)] }}</span>
                 <span v-if="item.enabled">{{ enabledToolCount(item) }}/{{ item.tools.length }} tools</span>
                 <span v-if="agentsOf(item).length">{{ agentsOf(item).length }} {{ agentsOf(item).length === 1 ? 'agent' : 'agents' }}</span>
+                <span v-if="item.checkedAt" class="text-subtle">{{ checkedLabel(item.checkedAt) }}</span>
               </p>
               <div v-if="section.key === 'attention'" class="relative z-1 mt-2.5 hidden gap-2 tablet:flex">
                 <UiButton

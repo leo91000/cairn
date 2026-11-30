@@ -713,14 +713,20 @@ impl Mcps {
     where
         F: Fn(&Db<'_>) -> Result<()> + Clone + Send + Sync + 'static,
     {
-        self.test_live(s, id, crate::authorization::Authorization::local(authorize))
-            .await
+        self.test_live(
+            s,
+            id,
+            None,
+            crate::authorization::Authorization::local(authorize),
+        )
+        .await
     }
 
     pub(crate) async fn test_live(
         &self,
         s: &Service,
         id: &str,
+        revision: Option<u64>,
         authorize: crate::authorization::Authorization,
     ) -> Result<McpView> {
         authorize.recheck().await?;
@@ -733,6 +739,11 @@ impl Mcps {
                 move |db| authorize.authorize(db)
             })
             .await?;
+        if revision.is_some_and(|revision| revision != server.revision) {
+            return Err(Error::conflict(
+                "This connection changed before it could be tested.",
+            ));
+        }
         let tools = crate::mcp_client::Client::list_tools_live(s, &server, authorize.clone()).await;
         self.record_discovery_live(s, server, tools, authorize)
             .await?;
@@ -795,28 +806,20 @@ impl Mcps {
                 ..ProbeMcpOutput::default()
             },
             Ok(Ok(private_network)) => {
+                let mut client = crate::mcp_client::Client::anonymous(&server, authorize.clone())?;
                 let inspected = tokio::time::timeout_at(deadline, async {
                     let mut output = ProbeMcpOutput {
                         private_network,
                         ..ProbeMcpOutput::default()
                     };
-                    let mut client =
-                        match crate::mcp_client::Client::anonymous(&server, authorize.clone()) {
-                            Ok(client) => client,
-                            Err(error) => {
-                                output.error = failure_message(&error).to_owned();
-                                return output;
-                            }
-                        };
                     let tools = async {
                         client.negotiate_http().await?;
                         output.reachable = true;
                         output.name = announced_name(&client.server_info);
-                        client.discover().await
+                        client.discover_anonymous().await
                     }
                     .await;
                     let challenge = client.take_auth_challenge();
-                    client.close().await;
 
                     match tools {
                         Ok(tools) => {
@@ -845,6 +848,8 @@ impl Mcps {
                     output
                 })
                 .await;
+                // Attempt to close any upstream session even after a catalogue error.
+                let _ = tokio::time::timeout_at(deadline, client.close_catalog_refresh()).await;
                 inspected.unwrap_or_else(|_| ProbeMcpOutput {
                     private_network,
                     error: PROBE_TIMED_OUT.to_owned(),

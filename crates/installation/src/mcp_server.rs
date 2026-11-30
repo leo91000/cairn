@@ -1273,6 +1273,17 @@ pub async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
                 }
                 ("DELETE", ["mcps", id]) => ("delete_mcp", json!({"id":id})),
                 ("POST", ["mcps", id, "test"]) => ("test_mcp", json!({"id":id})),
+                ("POST", ["mcps", id, "test-at-revision"]) => {
+                    let command: cairn_contracts::TestMcpInput =
+                        serde_json::from_value(input.body.clone())
+                            .map_err(|e| Error::bad(e.to_string()))?;
+                    if command.id != *id || command.revision.is_none() {
+                        return Err(Error::bad(
+                            "Provide the connection ID and revision to test.",
+                        ));
+                    }
+                    ("test_mcp", input.body.clone())
+                }
                 ("POST", ["mcps", id, "disconnect"]) => ("disconnect_mcp", json!({"id":id})),
                 ("POST", ["mcps", id, "connect"]) => {
                     let mut body = input.body.clone();

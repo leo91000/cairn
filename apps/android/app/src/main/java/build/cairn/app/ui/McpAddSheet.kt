@@ -29,18 +29,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 import build.cairn.contracts.McpEnvironment
-import build.cairn.contracts.McpIdInput
 import build.cairn.contracts.McpInput
 import build.cairn.contracts.ProbeMcpInput
 import build.cairn.contracts.ProbeMcpOutput
+import build.cairn.contracts.TestMcpInput
 import build.cairn.contracts.createMcp
 import build.cairn.contracts.probeMcp
-import build.cairn.contracts.testMcp
+import build.cairn.contracts.testMcpAtRevision
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.SetSerializer
 import kotlinx.serialization.builtins.serializer
@@ -185,7 +186,7 @@ internal fun McpAddSheet(
         ) {
             mutableStateOf(emptyMap())
         }
-    var appliedConfig by rememberSaveable { mutableStateOf<Int?>(null) }
+    var appliedConfig by rememberSaveable { mutableStateOf<String?>(null) }
     // Bumped whenever a pasted server's probe starts: the 8 s window counts from the latest.
     var configWindow by remember { mutableIntStateOf(0) }
     // The last answer about private access of each pasted server, kept while it is probed again.
@@ -345,13 +346,14 @@ internal fun McpAddSheet(
         generation++
         detected = emptyMap()
         knownConfigPrivate = emptyMap()
-        if (appliedConfig == list.hashCode()) {
+        val signature = sha256(wireJson.encodeToString(ListSerializer(McpDraft.serializer()), list))
+        if (appliedConfig == signature) {
             // The same paste on a recreated screen: its choices stay. After process death only
             // the names were saved; typed secrets must be filled in again.
             if (drafts.map { it.key } != list.map { it.key })
                 drafts = list.map { it.copy(name = configNames[it.key] ?: it.name) }
         } else {
-            appliedConfig = list.hashCode()
+            appliedConfig = signature
             drafts = list
             configNames = emptyMap()
             chosen =
@@ -429,7 +431,8 @@ internal fun McpAddSheet(
             signsIn ->
                 "${name.ifBlank { "Le fournisseur" }} s’ouvre pour approuver l’accès, puis vous revenez ici."
             single != null -> "Cairn teste la connexion juste après l’ajout."
-            else -> "Les agents n’ont aucun accès tant que vous ne l’accordez pas sur leur page."
+            else ->
+                "Les agents qui ont accès à tous les MCP peuvent utiliser les nouvelles connexions."
         }
     val callbackUrl =
         connections.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } } ?: mcpCallbackUrl(vm)
@@ -478,7 +481,7 @@ internal fun McpAddSheet(
 
         progress = "Test…"
         try {
-            testConnection(created.id)
+            testConnection(created.id, created.revision)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             report(e)
@@ -511,7 +514,7 @@ internal fun McpAddSheet(
                 if (created.auth != "oauth") {
                     progress = "Test de ${payload.name}…"
                     try {
-                        api.testMcp(McpIdInput(created.id))
+                        api.testMcpAtRevision(TestMcpInput(created.id, created.revision))
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                     }

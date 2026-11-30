@@ -16023,6 +16023,29 @@
       ],
       "type": "object"
     },
+    "TestMcpInput": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Test only the configuration at this revision when provided.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
     "TimeCondition": {
       "oneOf": [
         {

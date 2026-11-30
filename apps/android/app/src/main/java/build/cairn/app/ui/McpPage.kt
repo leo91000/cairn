@@ -209,6 +209,10 @@ private fun McpPage(
         dismissNotice()
     }
 
+    fun edit(next: McpPageDraft) {
+        draft = next.clearCredentialsForChangedEndpoint(draft)
+    }
+
     fun save() = vm.perform {
         val base = baseline
         val payload = draft.payload(base)
@@ -224,11 +228,15 @@ private fun McpPage(
                 UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
             )
         reset(saved)
-        refresh()
         notify("MCP enregistré")
+        try {
+            refresh()
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
         if (retest && !(saved.auth == "oauth" && !saved.signedIn))
             try {
-                testConnection(saved.id)
+                testConnection(saved.id, saved.revision)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
             }
@@ -303,7 +311,7 @@ private fun McpPage(
                         open = ::open,
                     )
                 McpSection.Server ->
-                    ServerSection(draft, endpointNotice.takeIf { endpointChanged }) { draft = it }
+                    ServerSection(draft, endpointNotice.takeIf { endpointChanged }, change = ::edit)
                 McpSection.SignIn ->
                     SignInSection(
                         connection,
@@ -314,7 +322,7 @@ private fun McpPage(
                         endpointNotice.takeIf { endpointChanged },
                         callbackUrl =
                             connection.callbackUrl.ifBlank { mcpCallbackUrl(vm).orEmpty() },
-                        change = { draft = it },
+                        change = ::edit,
                         signIn = ::signIn,
                         removeCredentials = {
                             vm.clearMessage()

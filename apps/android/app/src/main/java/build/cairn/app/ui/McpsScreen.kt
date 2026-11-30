@@ -34,11 +34,13 @@ import build.cairn.app.data.*
 import build.cairn.contracts.BeginMcpInput
 import build.cairn.contracts.ListMcpsInput
 import build.cairn.contracts.McpIdInput
+import build.cairn.contracts.TestMcpInput
 import build.cairn.contracts.beginMcpConnection
 import build.cairn.contracts.cancelMcpConnection
 import build.cairn.contracts.listMcps
 import build.cairn.contracts.mcpConnectionStatus
 import build.cairn.contracts.testMcp
+import build.cairn.contracts.testMcpAtRevision
 
 internal fun browse(context: Context, url: String) {
     val uri = url.toUri()
@@ -165,8 +167,10 @@ internal fun Mcp.signInLabel() =
     if (transport == "stdio") "VM de l’agent" else MCP_AUTH_LABELS[auth] ?: auth
 
 /** Tests a connection, refreshes the workspace and says what it found. */
-internal suspend fun CairnViewModel.testConnection(id: String): Mcp {
-    val result = api.testMcp(McpIdInput(id))
+internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? = null): Mcp {
+    val result =
+        if (revision == null) api.testMcp(McpIdInput(id))
+        else api.testMcpAtRevision(TestMcpInput(id, revision))
     refresh()
     notify(
         if (result.state == "connected")

@@ -447,6 +447,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await expect(page.locator('.mcp-row').filter({ hasText: 'Local tooling' })).not.toHaveAttribute('data-health', 'connected')
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 1440 ? 1000 : 844 })
+      await expect(row.getByText(/^Checked /).filter({ visible: true })).toBeVisible()
       await page.screenshot({ path: testInfo.outputPath(`dark-${width}-list-states.png`), fullPage: true, animations: 'disabled' })
     }
 
@@ -555,7 +556,7 @@ test('a late probe leaves an import in progress on the submitted sign-in setting
 
     await route.continue()
   })
-  await page.route(/\/mcps\/[^/]+\/test$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
+  await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
 
   try {
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
@@ -629,4 +630,54 @@ test('removing credentials preserves pending values and still detects concurrent
   await save.click()
   await expect(page.getByText('This connection was changed elsewhere. Reload it before saving.')).toBeVisible()
   expect(await stored()).toMatchObject({ name: settings.name, command: 'echo' })
+})
+
+test('a replacement token follows its endpoint and automatic tests follow the saved revision', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.setViewportSize({ width: 1200, height: 900 })
+  const created = await workspace.api('/api/mcps', 'POST', {
+    name: 'Saved endpoint',
+    url: 'https://endpoint.example.test/first',
+    auth: 'bearer',
+    token: 'stored-fixture-token',
+  })
+  await page.goto(workspacePath(`/mcps/${created.id}?section=sign-in`))
+  await authenticateWorkspace(page)
+  const nav = page.getByRole('navigation', { name: 'MCP sections' })
+  const token = page.getByLabel('API token', { exact: true })
+  await token.fill('first-endpoint-fixture-token')
+  await nav.getByRole('button', { name: /^Server/ }).click()
+  await page.getByLabel('Server URL', { exact: true }).fill('https://endpoint.example.test/second')
+  await nav.getByRole('button', { name: /^Sign-in/ }).click()
+  await expect(token).toHaveValue('')
+  await token.fill('second-endpoint-fixture-token')
+
+  await page.route('**/test-at-revision', async (route) => {
+    const request = route.request().postDataJSON()
+    expect(request).toEqual({ id: created.id, revision: created.revision + 1 })
+    await workspace.api(`/api/mcps/${created.id}`, 'PUT', {
+      id: created.id,
+      revision: request.revision,
+      connection: {
+        name: 'Concurrent command',
+        transport: 'stdio',
+        url: '',
+        command: 'printf',
+        args: ['fixture'],
+        auth: 'none',
+        clientId: '',
+        scopes: '',
+        allowPrivateNetwork: false,
+        enabled: true,
+        enabledTools: null,
+      },
+    })
+    await route.continue()
+  })
+
+  const response = page.waitForResponse(response => response.url().endsWith('/test-at-revision'))
+  await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
+  expect((await response).status()).toBe(409)
+  const saved = (await workspace.api('/api/mcps')).find((item: { id: string }) => item.id === created.id)
+  expect(saved).toMatchObject({ transport: 'stdio', state: 'untested', checkedAt: null })
 })

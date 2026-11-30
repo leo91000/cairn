@@ -301,6 +301,23 @@ pub struct McpIdInput {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestMcpInput {
+    #[serde(deserialize_with = "mcp_id")]
+    #[schemars(with = "Uuid")]
+    pub id: String,
+    /// Test only the configuration at this revision when provided.
+    #[serde(
+        default,
+        deserialize_with = "optional_mcp_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(optional, type = "number")]
+    pub revision: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateMcpInput {
     #[serde(deserialize_with = "mcp_id")]
     #[schemars(with = "Uuid")]
@@ -390,11 +407,20 @@ fn mcp_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D
 }
 
 fn mcp_revision<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    let revision = u64::deserialize(deserializer)?;
+    checked_revision(u64::deserialize(deserializer)?)
+}
+
+fn optional_mcp_revision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    Option::<u64>::deserialize(deserializer)?
+        .map(checked_revision)
+        .transpose()
+}
+
+fn checked_revision<E: serde::de::Error>(revision: u64) -> Result<u64, E> {
     if revision > 9007199254740991 {
-        return Err(serde::de::Error::custom(
-            "Revision exceeds the wire integer range.",
-        ));
+        return Err(E::custom("Revision exceeds the wire integer range."));
     }
     Ok(revision)
 }
