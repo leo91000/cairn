@@ -150,12 +150,13 @@ class McpInputTest {
         assertFalse(parsed.drafts[3].tokenMissing)
         val numeric =
             config(
-                """{"mcpServers":{"x":{"command":"node","env":{"INTERVAL":1e3,"LARGE":1000000000000000100}}}}"""
+                """{"mcpServers":{"x":{"command":"node","env":{"INTERVAL":1e3,"LARGE":1000000000000000100,"TINY":5e-324}}}}"""
             )
         assertEquals(
             listOf(
                 McpVariable("INTERVAL", "1000", false),
                 McpVariable("LARGE", "1000000000000000100", false),
+                McpVariable("TINY", "5e-324", false),
             ),
             numeric.drafts.single().env,
         )

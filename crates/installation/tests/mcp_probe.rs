@@ -19,10 +19,10 @@ const PRIVATE_NETWORK: &str = "Private network access is disabled for this conne
 /// Answers MCP anonymously on `/open/mcp`, asks for OAuth on `/oauth/mcp` and
 /// for an unspecified token on `/token/mcp`.
 async fn upstream() -> String {
-    upstream_with_catalogue_fallback(false).await
+    upstream_with_catalogue_fallback(false, false).await
 }
 
-async fn upstream_with_catalogue_fallback(valid_discovery: bool) -> String {
+async fn upstream_with_catalogue_fallback(valid_discovery: bool, slow_challenge: bool) -> String {
     let (listener, address) = common::bind().await;
     let origin = format!("http://{address}");
     let app = Router::new()
@@ -31,8 +31,31 @@ async fn upstream_with_catalogue_fallback(valid_discovery: bool) -> String {
         .route("/public-oauth/mcp", post(public_oauth))
         .route("/public-oauth/resource", get(public_oauth_resource))
         .route("/oauth/mcp", post(oauth))
-        .route("/catalogue/mcp", post(protected_catalogue))
-        .route("/catalogue/resource", get(catalogue_resource))
+        .route(
+            "/catalogue/mcp",
+            if slow_challenge {
+                post(slow_protected_catalogue)
+            } else {
+                post(protected_catalogue)
+            },
+        )
+        .route(
+            "/catalogue/resource",
+            if slow_challenge {
+                get(slow_catalogue_resource)
+            } else {
+                get(catalogue_resource)
+            },
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/catalogue-issuer",
+            get(|State(origin): State<String>| async move {
+                let Json(mut issuer) = authorization_metadata(State(origin.clone())).await;
+                issuer["issuer"] = json!(format!("{origin}/catalogue-issuer"));
+                issuer["registration_endpoint"] = json!(format!("{origin}/register"));
+                Json(issuer)
+            }),
+        )
         .route(
             "/catalogue/stale-resource",
             if valid_discovery {
@@ -177,6 +200,19 @@ async fn protected_catalogue(State(origin): State<String>, request: Json<Value>)
     let challenge = format!(r#"Bearer resource_metadata="{origin}/catalogue/resource""#);
     headers.insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
     (StatusCode::FORBIDDEN, headers).into_response()
+}
+
+async fn slow_protected_catalogue(state: State<String>, request: Json<Value>) -> Response {
+    if request["method"] == "tools/list" {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+    protected_catalogue(state, request).await
+}
+
+async fn slow_catalogue_resource(State(origin): State<String>) -> Json<Value> {
+    let Json(mut document) = catalogue_resource(State(origin.clone())).await;
+    document["authorization_servers"] = json!([format!("{origin}/catalogue-issuer")]);
+    Json(document)
 }
 
 async fn catalogue_resource(State(origin): State<String>) -> Json<Value> {
@@ -411,7 +447,7 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
     let s = service(&root).await;
     common::relay_fixture::claimed(&s).await.unwrap();
     let origin = upstream().await;
-    let valid_discovery = upstream_with_catalogue_fallback(true).await;
+    let valid_discovery = upstream_with_catalogue_fallback(true, false).await;
     for (origin, path) in [
         (&origin, "catalogue/mcp"),
         (&origin, "legacy-oauth/mcp"),
@@ -455,6 +491,39 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
                 .any(|(key, value)| key == "resource" && value == endpoint)
         );
     }
+}
+
+#[tokio::test]
+async fn a_late_catalogue_challenge_does_not_replace_verified_discovery() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let origin = upstream_with_catalogue_fallback(true, true).await;
+    let endpoint = format!("{origin}/catalogue/mcp");
+
+    let answer = probe(&s, endpoint.clone(), true).await;
+    assert_eq!(answer.auth, AuthKind::OAuth);
+    assert_eq!(answer.registration_private_network, None);
+    let item = s
+        .mcp_fixture(
+            json!({
+                "name": "Verified discovery", "url": endpoint, "auth": "oauth",
+                "allowPrivateNetwork": true, "clientId": "catalogue-fixture",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let result = s
+        .mcps
+        .connect(&s, item["id"].as_str().unwrap(), "owner")
+        .await
+        .unwrap();
+    let url = url::Url::parse(result["url"].as_str().unwrap()).unwrap();
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "scope" && value == "fallback")
+    );
 }
 
 #[tokio::test]
@@ -577,23 +646,17 @@ async fn slow_catalogues_do_not_hide_verified_oauth_or_delay_starting_sign_in() 
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     common::relay_fixture::claimed(&s).await.unwrap();
-    let listing = std::sync::Arc::new(tokio::sync::Notify::new());
     let (listener, address) = common::bind().await;
     let origin = format!("http://{address}");
     let slow_catalogue = |advertises_metadata| {
-        let listing = listing.clone();
-        move |State(origin): State<String>, request: Json<Value>| {
-            let listing = listing.clone();
-            async move {
-                if request["method"] == "tools/list" {
-                    listing.notify_one();
-                    return std::future::pending::<Response>().await;
-                }
-                if advertises_metadata {
-                    public_oauth(State(origin), request).await
-                } else {
-                    modern(request).await
-                }
+        move |State(origin): State<String>, request: Json<Value>| async move {
+            if request["method"] == "tools/list" {
+                return std::future::pending::<Response>().await;
+            }
+            if advertises_metadata {
+                public_oauth(State(origin), request).await
+            } else {
+                modern(request).await
             }
         }
     };
@@ -616,50 +679,139 @@ async fn slow_catalogues_do_not_hide_verified_oauth_or_delay_starting_sign_in() 
         )
         .with_state(origin.clone());
     common::serve(listener, app);
-    for path in ["public-oauth/mcp", "well-known-only/mcp"] {
-        let endpoint = format!("{origin}/{path}");
-        let item = s
-            .mcp_fixture(
-                json!({
-                    "name": "Slow catalogue",
-                    "url": endpoint,
-                    "auth": "oauth",
-                    "allowPrivateNetwork": true,
-                    "clientId": "fixture",
-                }),
-                None,
+    let check = |path| {
+        let s = &s;
+        let origin = &origin;
+        async move {
+            let endpoint = format!("{origin}/{path}");
+            let item = s
+                .mcp_fixture(
+                    json!({
+                        "name": "Slow catalogue",
+                        "url": endpoint,
+                        "auth": "oauth",
+                        "allowPrivateNetwork": true,
+                        "clientId": "fixture",
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let id = item["id"].as_str().unwrap();
+            let consent = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                s.mcps.connect(s, id, "owner"),
             )
             .await
+            .unwrap()
             .unwrap();
-        let id = item["id"].as_str().unwrap();
-        let consent = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            s.mcps.connect(&s, id, "owner"),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(
-            consent["url"]
-                .as_str()
-                .unwrap()
-                .starts_with(&format!("{origin}/authorize")),
-            "{path}"
-        );
+            assert!(
+                consent["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{origin}/authorize")),
+                "{path}"
+            );
 
-        let inspecting = tokio::spawn({
-            let s = s.clone();
-            async move { probe(&s, endpoint, true).await }
-        });
-        listing.notified().await;
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(31)).await;
-        let answer = inspecting.await.unwrap();
-        tokio::time::resume();
-        assert!(answer.reachable, "{path}");
-        assert_eq!(answer.auth, AuthKind::OAuth, "{path}");
-        assert_eq!(answer.tool_count, None);
-        assert_eq!(answer.error, "The server took too long to answer.");
+            let answer = probe(s, endpoint, true).await;
+            assert!(answer.reachable, "{path}");
+            assert_eq!(answer.auth, AuthKind::OAuth, "{path}");
+            assert_eq!(answer.tool_count, None);
+            assert_eq!(answer.error, "The server took too long to answer.");
+        }
+    };
+    tokio::join!(check("public-oauth/mcp"), check("well-known-only/mcp"));
+}
+
+#[tokio::test]
+async fn a_denied_probe_keeps_advertised_oauth_when_metadata_never_answers() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route("/oauth/mcp", post(oauth))
+        .route(
+            "/.well-known/oauth-protected-resource/oauth/mcp",
+            get({
+                let started = started.clone();
+                move || {
+                    let started = started.clone();
+                    async move {
+                        started.notify_one();
+                        std::future::pending::<Response>().await
+                    }
+                }
+            }),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+    let request = tokio::spawn(async move { probe(&s, format!("{origin}/oauth/mcp"), true).await });
+    started.notified().await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    let answer = request.await.unwrap();
+    tokio::time::resume();
+    assert!(answer.reachable);
+    assert_eq!(answer.auth, AuthKind::OAuth);
+    assert_eq!(
+        answer.error,
+        "The advertised OAuth metadata took too long to answer."
+    );
+}
+
+#[tokio::test]
+async fn unavailable_advertised_oauth_metadata_does_not_require_a_bearer_token() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route("/oauth/mcp", post(oauth))
+        .route(
+            "/.well-known/oauth-protected-resource/oauth/mcp",
+            get(resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+
+    let answer = probe(&s, format!("{origin}/oauth/mcp"), true).await;
+    assert!(answer.reachable);
+    assert_eq!(answer.auth, AuthKind::OAuth);
+    assert_eq!(
+        answer.error,
+        "Unable to verify the advertised OAuth metadata."
+    );
+}
+
+#[tokio::test]
+async fn a_replayed_creation_keeps_the_credentials_of_its_returned_revision() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let input = json!({
+        "creationId": "c0f24481-74b4-40d1-92e3-97015ea24340",
+        "name": "Token fixture",
+        "url": "https://replay.example.test/mcp",
+        "auth": "bearer",
+        "token": "synthetic-token",
+    });
+    let created = s.mcp_fixture(input.clone(), None).await.unwrap();
+    let id = created["id"].as_str().unwrap();
+    let (replay, disconnected) =
+        tokio::join!(s.mcp_fixture(input, None), s.mcps.disconnect(&s, id, false),);
+    disconnected.unwrap();
+    match replay {
+        Ok(view) => {
+            assert_eq!(view["revision"], 1);
+            assert_eq!(view["hasToken"], true);
+            assert_eq!(view["replayedCreation"], true);
+        }
+        Err(conflict) => assert!(conflict.is_conflict()),
     }
 }
 

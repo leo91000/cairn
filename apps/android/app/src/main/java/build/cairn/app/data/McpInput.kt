@@ -68,6 +68,8 @@ data class McpDraft(
     /** Headers of a pasted configuration that Cairn cannot send (only `Authorization: Bearer`). */
     val unsupportedHeaders: List<String> = emptyList(),
     val invalidArguments: Boolean = false,
+    val invalidEnvironment: Boolean = false,
+    val invalidHeaders: Boolean = false,
     /** The configuration names the legacy HTTP+SSE transport, which Cairn does not speak. */
     val legacySse: Boolean = false,
 )
@@ -353,14 +355,12 @@ private fun serverMap(root: JsonObject): Map<String, JsonElement>? {
 }
 
 /** How JavaScript's `String()` writes a configuration value that is not text. */
-private fun text(value: JsonElement): String =
+private fun text(value: JsonPrimitive): String =
     when (value) {
         is JsonNull -> ""
-        is JsonPrimitive ->
+        else ->
             if (value.isString) value.content
             else value.content.toDoubleOrNull()?.let(::jsNumberString) ?: value.content
-        is JsonObject -> "[object Object]"
-        is JsonArray -> value.joinToString(",") { text(it) }
     }
 
 private fun configDraft(key: String, value: JsonElement): McpDraft? {
@@ -371,13 +371,16 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
     val command = value["command"].string
     val server =
         if (!url.isNullOrEmpty()) {
-            val (token, unsupported) = headerCredentials(value["headers"])
+            val headers = value["headers"]
+            val invalidHeaders = headers != null && headers != JsonNull && headers !is JsonObject
+            val (token, unsupported) = headerCredentials(headers)
             McpDraft(
                 key = key,
                 url = url.trim(),
                 token = if (token != null && !isPlaceholder(token)) token else "",
                 tokenMissing = token != null && isPlaceholder(token),
                 unsupportedHeaders = unsupported,
+                invalidHeaders = invalidHeaders,
                 legacySse = value["type"].string == "sse" || value["transport"].string == "sse",
             )
         } else if (command != null && command.isNotBlank()) {
@@ -389,17 +392,26 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
                         rawArgs.mapNotNull { it.string }.takeIf { it.size == rawArgs.size }
                     else -> null
                 }
-            val environment = (value["env"] as? JsonObject)?.entries.orEmpty()
+            val rawEnvironment = value["env"]
+            val environment = rawEnvironment as? JsonObject
+            val invalidEnvironment =
+                rawEnvironment != null &&
+                    rawEnvironment != JsonNull &&
+                    (environment == null || environment.values.any { it !is JsonPrimitive })
             McpDraft(
                 key = key,
                 transport = "stdio",
                 command = command.trim(),
                 args = args.orEmpty(),
                 invalidArguments = args == null,
+                invalidEnvironment = invalidEnvironment,
                 env =
-                    environment.map { (name, text) ->
-                        variable(name, text(text), text is JsonNull)
-                    },
+                    environment
+                        .takeUnless { invalidEnvironment }
+                        .orEmpty()
+                        .map { (name, atom) ->
+                            variable(name, text(atom as JsonPrimitive), atom is JsonNull)
+                        },
             )
         } else {
             return null
@@ -486,6 +498,8 @@ fun savedMcpPaste(text: String): String? {
     fun McpDraft.holdsSecret(): Boolean {
         return token.isNotEmpty() ||
             invalidArguments ||
+            invalidEnvironment ||
+            invalidHeaders ||
             unsupportedHeaders.isNotEmpty() ||
             env.any { it.value.isNotEmpty() && !it.missing } ||
             endpointHoldsSecret(url, command, args)

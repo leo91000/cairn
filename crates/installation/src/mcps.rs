@@ -120,6 +120,12 @@ fn failure_message(error: &Error) -> &str {
     }
 }
 
+fn decode_credentials(s: &Service, id: &str, ciphertext: &[u8]) -> Result<McpSecrets> {
+    Ok(serde_json::from_slice(
+        &s.vault.decrypt_bytes(id, ciphertext)?,
+    )?)
+}
+
 /// The name a server announced for itself, preferring its display title.
 fn announced_name(server_info: &Value) -> String {
     let title = text(server_info, "title").trim();
@@ -159,6 +165,7 @@ fn record_probe_sign_in(
     output: &mut ProbeMcpOutput,
     verified: Result<crate::mcp_oauth::OAuthProbe>,
     denied: bool,
+    advertised: bool,
 ) {
     match verified {
         Ok(probe) => {
@@ -172,6 +179,12 @@ fn record_probe_sign_in(
         Err(error) if requires_private_network(&error) => {
             output.private_network = true;
             output.error = PRIVATE_NETWORK_DISABLED.to_owned();
+        }
+        Err(_) if denied && advertised => {
+            output.auth = AuthKind::OAuth;
+            if output.error.is_empty() {
+                output.error = "Unable to verify the advertised OAuth metadata.".to_owned();
+            }
         }
         Err(_) if denied => output.auth = AuthKind::Bearer,
         Err(_) => {}
@@ -359,7 +372,7 @@ impl Mcps {
             .await?;
         match ciphertext {
             Some(bytes) => Ok((
-                serde_json::from_slice(&s.vault.decrypt_bytes(&id, &bytes)?)?,
+                decode_credentials(s, &id, &bytes)?,
                 Some(blake3::hash(&bytes)),
             )),
             None => Ok((McpSecrets::default(), None)),
@@ -418,6 +431,10 @@ impl Mcps {
 
     async fn view(&self, s: &Service, server: &McpServer) -> Result<McpView> {
         let secrets = self.server_secrets(s, &server.id).await?;
+        Ok(Self::view_with_secrets(s, server, &secrets).await)
+    }
+
+    async fn view_with_secrets(s: &Service, server: &McpServer, secrets: &McpSecrets) -> McpView {
         let mut public = server.clone();
         public.tools = server
             .tools
@@ -435,7 +452,7 @@ impl Mcps {
                 public
             })
             .collect();
-        let view = McpView {
+        McpView {
             server: public,
             has_token: !secrets.token().is_empty(),
             signed_in: Some(
@@ -445,8 +462,7 @@ impl Mcps {
             env_keys: secrets.env_keys(),
             callback_url: callback_url(s).await.unwrap_or_default(),
             replayed_creation: false,
-        };
-        Ok(view)
+        }
     }
 
     pub async fn list(&self, s: &Service) -> Result<Vec<McpView>> {
@@ -606,7 +622,7 @@ impl Mcps {
         let secrets = s.vault.encrypt_bytes(&id, &serde_json::to_vec(&secrets)?)?;
         let vault = s.vault.clone();
         authorize.recheck().await?;
-        let (server, replayed_creation) = s.store
+        let (server, ciphertext, replayed_creation) = s.store
             .transaction(move |db| {
                 authorize.authorize(db)?;
                 if let Some((key, request_hash)) = &creation_request
@@ -621,7 +637,8 @@ impl Mcps {
                             "This connection was already created and has different settings. Open it before making changes.",
                         ));
                     }
-                    return Ok((previous, true));
+                    let ciphertext = db.mcp_credentials(&receipt.id)?;
+                    return Ok((previous, ciphertext, true));
                 }
                 db.save_mcp_server(&server)?;
                 db.save_mcp_credentials(&id, &secrets)?;
@@ -634,10 +651,15 @@ impl Mcps {
                 }
                 cancel_pending(db, &id)?;
                 db.audit("mcp.saved", &json!({ "id": id }))?;
-                Ok((server, false))
+                Ok((server, Some(secrets), false))
             })
             .await?;
-        let mut view = self.view(s, &server).await?;
+        let secrets = ciphertext
+            .as_deref()
+            .map(|bytes| decode_credentials(s, &server.id, bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let mut view = Self::view_with_secrets(s, &server, &secrets).await;
         view.replayed_creation = replayed_creation;
         Ok(view)
     }
@@ -926,9 +948,13 @@ impl Mcps {
                     ..ProbeMcpOutput::default()
                 };
                 let mut catalogue_count = None;
+                let mut waiting_for_advertised_oauth = false;
                 let inspected = tokio::time::timeout_at(deadline, async {
                     let mut initial_advertisement = None;
                     let mut initial_oauth_ready = false;
+                    let mut catalogue_in_window = false;
+                    let catalogue_deadline = tokio::time::Instant::now()
+                        + crate::mcp_oauth::VERIFIED_OAUTH_CATALOGUE_WINDOW;
                     let tools = match client.negotiate_http().await {
                         Ok(()) => {
                             output.reachable = true;
@@ -958,7 +984,12 @@ impl Mcps {
                                         initial_oauth_ready = verified
                                             .as_ref()
                                             .is_ok_and(|probe| probe.token_error.is_none());
-                                        record_probe_sign_in(&mut output, verified, false);
+                                        record_probe_sign_in(
+                                            &mut output,
+                                            verified,
+                                            false,
+                                            initial_advertisement.is_some(),
+                                        );
                                     }
                                     Err(_) if initial_advertisement.is_some() => {
                                         output.error = OAUTH_METADATA_TIMED_OUT.to_owned();
@@ -968,6 +999,8 @@ impl Mcps {
                             };
                             let catalogue = async {
                                 let tools = client.discover_anonymous().await;
+                                catalogue_in_window =
+                                    tokio::time::Instant::now() <= catalogue_deadline;
                                 if let Ok(tools) = &tools {
                                     catalogue_count =
                                         Some(tools.len().try_into().unwrap_or(u32::MAX));
@@ -1008,7 +1041,9 @@ impl Mcps {
                     }
                     let new_advertisement = final_advertisement.is_some()
                         && final_advertisement != initial_advertisement;
-                    let required_advertisement = denied && new_advertisement;
+                    let required_advertisement = denied
+                        && new_advertisement
+                        && (!initial_oauth_ready || catalogue_in_window);
                     let replaces_initial_metadata = initially_private_metadata
                         && !catalogue_requires_private
                         && new_advertisement;
@@ -1023,7 +1058,10 @@ impl Mcps {
                             authorize.clone(),
                         );
                         let verified = if denied {
-                            Some(verify.await)
+                            waiting_for_advertised_oauth = final_advertisement.is_some();
+                            let verified = verify.await;
+                            waiting_for_advertised_oauth = false;
+                            Some(verified)
                         } else {
                             tokio::time::timeout(ADVERTISED_OAUTH_PROBE_LIMIT, verify)
                                 .await
@@ -1051,7 +1089,12 @@ impl Mcps {
                                 output.registration_private_network = None;
                             }
                             if ready || output.auth != AuthKind::OAuth {
-                                record_probe_sign_in(&mut output, verified, denied);
+                                record_probe_sign_in(
+                                    &mut output,
+                                    verified,
+                                    denied,
+                                    final_advertisement.is_some(),
+                                );
                             }
                         } else if output.auth != AuthKind::OAuth && output.error.is_empty() {
                             output.error = OAUTH_METADATA_TIMED_OUT.to_owned();
@@ -1066,7 +1109,12 @@ impl Mcps {
                 }
                 // Attempt to close any upstream session even after a catalogue error.
                 let _ = tokio::time::timeout_at(deadline, client.close_catalog_refresh()).await;
-                if inspected.is_err() && output.error.is_empty() {
+                if inspected.is_err() && waiting_for_advertised_oauth {
+                    output.auth = AuthKind::OAuth;
+                    if output.error.is_empty() {
+                        output.error = OAUTH_METADATA_TIMED_OUT.to_owned();
+                    }
+                } else if inspected.is_err() && output.error.is_empty() {
                     output.error = PROBE_TIMED_OUT.to_owned();
                 }
                 output

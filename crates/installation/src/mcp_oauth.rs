@@ -23,6 +23,10 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::LazyLock, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
+/// Prefer a protected catalogue's newer challenge when it answers during this session window.
+pub(crate) const VERIFIED_OAUTH_CATALOGUE_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
 #[cfg(test)]
 mod tests;
 
@@ -430,7 +434,7 @@ async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<
     // Verified discovery can start consent even when the optional anonymous catalogue is slow.
     // Give a fast, explicit protected-catalogue challenge the opportunity to supersede it.
     let catalogue_limit = if initial_discovery.is_some() {
-        std::time::Duration::from_secs(2)
+        VERIFIED_OAUTH_CATALOGUE_WINDOW
     } else {
         CATALOGUE_DISCOVERY_TIMEOUT
     };

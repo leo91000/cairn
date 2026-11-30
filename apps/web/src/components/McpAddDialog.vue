@@ -374,7 +374,7 @@ function detectConfig(server: McpDraft) {
 
 /** Servers that need changes in the pasted configuration before they can be added. */
 function unsupported(server: McpDraft) {
-  return server.invalidArguments || server.unsupportedHeaders.length > 0 || server.legacySse || hasEndpointPlaceholders(server) || hasDuplicateEnvironment(server.env)
+  return server.invalidArguments || server.invalidEnvironment || server.invalidHeaders || server.unsupportedHeaders.length > 0 || server.legacySse || hasEndpointPlaceholders(server) || hasDuplicateEnvironment(server.env)
 }
 
 /** Finished probe answer for a pasted server, if any. */
@@ -1226,6 +1226,8 @@ function endpoint(server: McpDraft) {
               <span v-else-if="hasEndpointPlaceholders(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Placeholders</span>
               <span v-else-if="hasDuplicateEnvironment(server.env)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Duplicate variables</span>
               <span v-else-if="server.invalidArguments" class="rounded-full bg-hover px-2 py-0.75 text-muted">Arguments must be an array of strings</span>
+              <span v-else-if="server.invalidEnvironment" class="rounded-full bg-hover px-2 py-0.75 text-muted">Environment must be a name-value object</span>
+              <span v-else-if="server.invalidHeaders" class="rounded-full bg-hover px-2 py-0.75 text-muted">Headers must be a name-value object</span>
               <span v-else-if="unsupported(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
               <span v-else-if="requiresPrivateForImport(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>

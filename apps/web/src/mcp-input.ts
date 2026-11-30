@@ -23,6 +23,8 @@ export interface McpDraft {
   /** Headers of a pasted configuration that Cairn cannot send (only `Authorization: Bearer`). */
   unsupportedHeaders: string[]
   invalidArguments: boolean
+  invalidEnvironment: boolean
+  invalidHeaders: boolean
   /** The configuration names the legacy HTTP+SSE transport, which Cairn does not speak. */
   legacySse: boolean
 }
@@ -52,6 +54,8 @@ function draft(fields: Partial<McpDraft>): McpDraft {
     tokenMissing: false,
     unsupportedHeaders: [],
     invalidArguments: false,
+    invalidEnvironment: false,
+    invalidHeaders: false,
     legacySse: false,
     ...fields,
   }
@@ -281,13 +285,15 @@ function configDraft(key: string, value: unknown): McpDraft | null {
   const url = [entry.url, entry.serverUrl, entry.httpUrl].find(item => typeof item === 'string' && item.trim()) as string | undefined
   let server: McpDraft
   if (url) {
-    const { token, unsupported } = headerCredentials(entry.headers)
+    const invalidHeaders = entry.headers != null && (typeof entry.headers !== 'object' || Array.isArray(entry.headers))
+    const { token, unsupported } = headerCredentials(invalidHeaders ? null : entry.headers)
     server = draft({
       key,
       url: url.trim(),
       token: token && !isPlaceholder(token) ? token : '',
       tokenMissing: token !== null && isPlaceholder(token),
       unsupportedHeaders: unsupported,
+      invalidHeaders,
       legacySse: entry.type === 'sse' || entry.transport === 'sse',
     })
   }
@@ -295,14 +301,17 @@ function configDraft(key: string, value: unknown): McpDraft | null {
     const args = entry.args === undefined
       ? []
       : Array.isArray(entry.args) && entry.args.every(arg => typeof arg === 'string') ? entry.args as string[] : null
-    const environment = entry.env && typeof entry.env === 'object' ? Object.entries(entry.env) : []
+    const environment = entry.env && typeof entry.env === 'object' && !Array.isArray(entry.env) ? Object.entries(entry.env) : []
+    const invalidEnvironment = entry.env != null && (typeof entry.env !== 'object' || Array.isArray(entry.env)
+      || environment.some(([, value]) => value !== null && typeof value === 'object'))
     server = draft({
       key,
       transport: 'stdio',
       command: entry.command.trim(),
       args: args ?? [],
       invalidArguments: args === null,
-      env: environment.map(([name, text]) => {
+      invalidEnvironment,
+      env: (invalidEnvironment ? [] : environment).map(([name, text]) => {
         const valueText = typeof text === 'string' ? text : String(text ?? '')
         const missing = text == null || (!!valueText.trim() && isPlaceholder(valueText))
         return { key: name, value: missing ? '' : valueText, missing }

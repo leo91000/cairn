@@ -119,6 +119,8 @@ private fun McpDraft.input(
 /** Servers that need changes in the pasted configuration before they can be added. */
 private fun McpDraft.unsupported() =
     invalidArguments ||
+        invalidEnvironment ||
+        invalidHeaders ||
         unsupportedHeaders.isNotEmpty() ||
         legacySse ||
         hasEndpointPlaceholders() ||
@@ -1459,6 +1461,10 @@ internal fun McpAddSheet(
                                         hasDuplicateEnvironment(server.env) -> "Variables en double"
                                         server.invalidArguments ->
                                             "Les arguments doivent être un tableau de chaînes"
+                                        server.invalidEnvironment ->
+                                            "L’environnement doit être un objet nom-valeur"
+                                        server.invalidHeaders ->
+                                            "Les en-têtes doivent être un objet nom-valeur"
                                         server.unsupportedHeaders.isNotEmpty() ->
                                             "En-têtes non pris en charge"
                                         else -> null

@@ -491,14 +491,21 @@ test('imports the servers of a pasted client configuration', async ({ page, work
       'keyed': { url: 'https://keyed.example.com/mcp', headers: { 'X-API-Key': 'synthetic' } },
       'wrong-port': { command: 'printf', args: ['--port', 8080] },
       'wrong-container': { command: 'printf', args: '--port 8080' },
+      'array-env': { command: 'printf', env: ['SETTING=fixture'] },
+      'object-env-value': { command: 'printf', env: { SETTING: { toString: 'fixture' } } },
+      'array-headers': { url: 'https://bad-headers.example.test/mcp', headers: [{ Authorization: 'Bearer fixture' }] },
     },
   }, null, 2))
-  await expect(dialog.getByTestId('mcp-detection')).toContainText('6 servers found')
+  await expect(dialog.getByTestId('mcp-detection')).toContainText('9 servers found')
   await expect(dialog.getByText('Headers not supported', { exact: true })).toBeVisible()
   await expect(dialog.getByLabel('Add Keyed', { exact: true })).toBeDisabled()
   await expect(dialog.getByText('Arguments must be an array of strings')).toHaveCount(2)
   await expect(dialog.getByLabel('Add Wrong Port', { exact: true })).toBeDisabled()
   await expect(dialog.getByLabel('Add Wrong Container', { exact: true })).toBeDisabled()
+  await expect(dialog.getByText('Environment must be a name-value object')).toHaveCount(2)
+  await expect(dialog.getByText('Headers must be a name-value object')).toBeVisible()
+  for (const server of ['Array Env', 'Object Env Value', 'Array Headers'])
+    await expect(dialog.getByLabel(`Add ${server}`, { exact: true })).toBeDisabled()
   const add = dialog.getByRole('button', { name: 'Add 3 MCPs', exact: true })
   await dialog.getByLabel('NOTES_TOKEN for Secret Notes').fill('synthetic-notes-token')
   // A private address is never granted network access silently.
@@ -513,7 +520,7 @@ test('imports the servers of a pasted client configuration', async ({ page, work
   expect(added).toEqual(expect.arrayContaining([['Notes', []], ['Secret Notes', ['NOTES_TOKEN']], ['Constructor', []]]))
   expect(saved.find((item: { name: string }) => item.name === 'Constructor').allowPrivateNetwork).toBe(true)
   expect(saved.some((item: { name: string }) => item.name === 'Keyed')).toBe(false)
-  expect(saved.some((item: { name: string }) => ['Wrong Port', 'Wrong Container'].includes(item.name))).toBe(false)
+  expect(saved.some((item: { name: string }) => ['Wrong Port', 'Wrong Container', 'Array Env', 'Object Env Value', 'Array Headers'].includes(item.name))).toBe(false)
   for (const name of ['Notes', 'Secret Notes'])
     await expect(page.locator('.mcp-row').filter({ has: page.getByRole('link', { name, exact: true }) })).toBeVisible()
 })
