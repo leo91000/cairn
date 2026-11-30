@@ -3,7 +3,7 @@
   "description": "What an endpoint answered without credentials.",
   "properties": {
     "auth": {
-      "description": "The sign-in the server asks for: none when it answered anonymously.",
+      "description": "The advertised sign-in mode. OAuth metadata can coexist with anonymous tools.",
       "pattern": "^(none|bearer|oauth)$",
       "type": "string"
     },
@@ -15,7 +15,7 @@
       "type": "string"
     },
     "privateNetwork": {
-      "description": "The endpoint uses plain HTTP or resolves to a private address.",
+      "description": "The endpoint or its OAuth setup requires permission for HTTP or private addresses.",
       "type": "boolean"
     },
     "reachable": {
@@ -28,7 +28,7 @@
       "type": "boolean"
     },
     "toolCount": {
-      "description": "Tools listed anonymously; null when the server asks for credentials.",
+      "description": "Tools listed anonymously, or null when the catalogue could not be counted.",
       "format": "uint32",
       "maximum": 1000,
       "minimum": 0,

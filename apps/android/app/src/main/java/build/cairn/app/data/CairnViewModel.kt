@@ -7,6 +7,7 @@ import build.cairn.app.BuildConfig
 import build.cairn.contracts.AccountSignInMethod
 import build.cairn.contracts.ConversationSnoozeAction
 import build.cairn.contracts.GetInstallationOverviewInput
+import build.cairn.contracts.ListMcpsInput
 import build.cairn.contracts.ListModelsInput
 import build.cairn.contracts.ListProjectsInput
 import build.cairn.contracts.ListSkillsInput
@@ -26,6 +27,7 @@ import build.cairn.contracts.listUsableAgents
 import build.cairn.contracts.markRead
 import build.cairn.contracts.snoozeChat
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -179,6 +181,9 @@ internal constructor(
     // Null means there is no in-process tracking yet. McpSignIn(null) means it has settled.
     internal val mcpSignIn = MutableStateFlow<McpSignIn?>(null)
     internal val mcpSignInLock = Mutex()
+    private val mcpReadSequence = AtomicLong()
+    private val mcpReadLock = Any()
+    private var lastMcpRead = 0L
     private var recovery: kotlinx.coroutines.Job? = null
     private var connection: CairnApi? = null
         set(value) {
@@ -213,7 +218,14 @@ internal constructor(
     }
 
     internal fun forgetDeletedMcp(id: String) {
+        fenceMcpRefresh()
         mutable.update { state -> state.copy(mcps = state.mcps.filterNot { it.id == id }) }
+    }
+
+    internal fun fenceMcpRefresh() {
+        synchronized(mcpReadLock) {
+            lastMcpRead = mcpReadSequence.incrementAndGet()
+        }
     }
 
     fun clearMessage() {
@@ -801,14 +813,42 @@ internal constructor(
         }
     }
 
+    private fun applyMcpList(target: CairnApi, owner: Boolean, request: Long, items: List<Mcp>) {
+        synchronized(mcpReadLock) {
+            val current = state.value
+            if (
+                connection !== target ||
+                    !current.session.authenticated ||
+                    current.isOwner != owner ||
+                    request <= lastMcpRead
+            )
+                return
+            lastMcpRead = request
+            mutable.update {
+                if (connection === target && it.session.authenticated && it.isOwner == owner)
+                    it.copy(mcps = items)
+                else it
+            }
+        }
+    }
+
+    internal suspend fun refreshMcps() {
+        val target = api
+        val owner = state.value.isOwner
+        val request = mcpReadSequence.incrementAndGet()
+        val items = if (owner) target.listMcps(ListMcpsInput()).mcps else emptyList()
+        applyMcpList(target, owner, request, items)
+    }
+
     suspend fun refresh() = coroutineScope {
         val target = api
         val owner = state.value.isOwner
         val agents = async { target.listAgents(build.cairn.contracts.ListAgentsInput()).agents }
         val projects = async { target.listProjects(ListProjectsInput()).projects }
         val skills = async { target.listSkills(ListSkillsInput()) }
+        val mcpRequest = mcpReadSequence.incrementAndGet()
         val mcps = async {
-            if (owner) target.listMcps(build.cairn.contracts.ListMcpsInput()).mcps else emptyList()
+            if (owner) target.listMcps(ListMcpsInput()).mcps else emptyList()
         }
         // An older installation without the route offers every agent: the server decides.
         // Any other failure fails the refresh like the other lists, offering nothing more.
@@ -850,17 +890,18 @@ internal constructor(
                 usableAgents = usable.await(),
                 modelCatalogs = catalogs.mapValues { (_, catalog) -> catalog.await() },
             )
-        if (connection === target && state.value.session.authenticated)
+        if (connection === target && state.value.session.authenticated) {
             mutable.update {
                 it.copy(
                     agents = updated.agents,
                     projects = updated.projects,
                     skills = updated.skills,
-                    mcps = updated.mcps,
                     usableAgents = updated.usableAgents,
                     modelCatalogs = updated.modelCatalogs,
                 )
             }
+            applyMcpList(target, owner, mcpRequest, updated.mcps)
+        }
     }
 
     /** A member's usable agents change whenever the owner gives or removes access (ADR-0075). */

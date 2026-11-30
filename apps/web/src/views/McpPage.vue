@@ -20,6 +20,7 @@ import {
   api,
   fenceMcpRefresh,
   notify,
+  refresh,
   refreshMcps,
   state,
 } from '../api'
@@ -336,7 +337,9 @@ const healthTones: Record<ConnectionHealth, string> = {
 const authLabels: Record<Auth, string> = { oauth: 'OAuth', bearer: 'API token', none: 'No sign-in' }
 
 const enabledCount = computed(() => connection.value ? enabledToolCount({ enabledTools: draft.value.enabledTools, tools: connection.value.tools }) : 0)
-const access = computed(() => connection.value ? agentsWithAccess(state.agents, { ...connection.value, enabledTools: draft.value.enabledTools }) : [])
+const access = computed(() => connection.value
+  ? agentsWithAccess(state.agents, { ...connection.value, enabled: draft.value.enabled, enabledTools: draft.value.enabledTools })
+  : [])
 const summaries = computed<Record<Section, string>>(() => ({
   'server': draft.value.transport === 'http' ? 'Remote' : 'Agent VM',
   'sign-in': authLabels[draft.value.auth],
@@ -531,6 +534,7 @@ async function confirmRemoval() {
       state.mcps = state.mcps.filter(item => item.id !== saved.id)
       notify('MCP deleted')
       await router.replace('/mcps')
+      await refresh().catch(() => {})
     }
     else {
       const removed = await disconnectMcp(api, { id: saved.id })

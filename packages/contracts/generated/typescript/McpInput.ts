@@ -5,7 +5,7 @@ import type { Transport } from './Transport'
 
 export interface McpInput {
 /**
- * A stable UUID for retrying creation when the response may have been lost.
+ * A stable version-4 UUID for retrying creation when the response may have been lost.
  */
   creationId?: string
   name: string

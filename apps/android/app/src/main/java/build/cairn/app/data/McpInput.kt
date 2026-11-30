@@ -554,6 +554,7 @@ private fun looksLikeKey(value: String) =
 private fun urlHoldsSecret(value: String): Boolean =
     value.toHttpUrlOrNull()?.let { url ->
         url.query != null ||
+            url.fragment != null ||
             url.username.isNotEmpty() ||
             url.password.isNotEmpty() ||
             url.encodedPathSegments.any(::looksLikeKey) ||

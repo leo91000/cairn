@@ -156,7 +156,7 @@ it: no `Authorization` token or other header, no non-placeholder environment val
 `NAME=value`, no literal environment assignments in command arguments, no value after or attached to a flag whose name mentions a token, key, secret,
 password, auth, API or credential or to `--header`/`-H`, no argument holding `Authorization:` or
 starting with `Bearer `, no argument or URL path segment shaped like a generated key (20 or more
-characters with mixed letters and digits, including JWT and Base64 punctuation), and no URL query or user info, whether
+characters with mixed letters and digits, including JWT and Base64 punctuation), and no URL query, fragment or user info, whether
 pasted or given as an argument. The app saves only parsed JSON without unsupported fields,
 so raw values dropped by parsing stay in memory. Unreadable text is not kept. A secret of another shape, such as
 a short positional argument, is not recognised and may be kept. Identities derived from

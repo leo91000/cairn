@@ -913,11 +913,16 @@ impl Mcps {
                     ..ProbeMcpOutput::default()
                 };
                 let inspected = tokio::time::timeout_at(deadline, async {
+                    let mut initial_advertisement = None;
                     let tools = match client.negotiate_http().await {
                         Ok(()) => {
                             output.reachable = true;
                             output.name = announced_name(&client.server_info);
                             if let Some(challenge) = client.auth_challenge() {
+                                initial_advertisement =
+                                    crate::mcp_oauth::advertised_metadata(challenge)
+                                        .ok()
+                                        .flatten();
                                 let verification = crate::mcp_oauth::verify_oauth_metadata(
                                     &server,
                                     challenge,
@@ -941,30 +946,39 @@ impl Mcps {
                         Err(error) => Err(error),
                     };
                     let challenge = client.take_auth_challenge();
+                    let final_advertisement = crate::mcp_oauth::advertised_metadata(&challenge)
+                        .ok()
+                        .flatten();
+                    let initially_private_metadata = output.error == PRIVATE_NETWORK_DISABLED;
 
-                    let denied = match tools {
+                    let (denied, catalogue_error) = match tools {
                         Ok(tools) => {
                             output.tool_count = Some(tools.len().try_into().unwrap_or(u32::MAX));
-                            false
+                            (false, None)
                         }
                         // Discovery can be public while the catalogue asks for credentials.
                         Err(error) if crate::mcp_client::upstream_access_denied(&error) => {
                             output.reachable = true;
-                            true
+                            (true, None)
                         }
-                        Err(error) => {
-                            output.private_network |= requires_private_network(&error);
-                            if output.error.is_empty() {
-                                output.error = failure_message(&error).to_owned();
-                            }
-                            false
-                        }
+                        Err(error) => (false, Some(error)),
                     };
+                    let catalogue_requires_private = catalogue_error
+                        .as_ref()
+                        .is_some_and(requires_private_network);
+                    if let Some(error) = &catalogue_error {
+                        output.private_network |= catalogue_requires_private;
+                        if output.error.is_empty() {
+                            output.error = failure_message(error).to_owned();
+                        }
+                    }
+                    let replaces_initial_metadata = initially_private_metadata
+                        && !catalogue_requires_private
+                        && final_advertisement.is_some()
+                        && final_advertisement != initial_advertisement;
                     if output.auth != AuthKind::OAuth
-                        && output.error != PRIVATE_NETWORK_DISABLED
-                        && (denied
-                            || (output.reachable
-                                && crate::mcp_oauth::has_oauth_advertisement(&challenge)))
+                        && (!initially_private_metadata || replaces_initial_metadata)
+                        && (denied || (output.reachable && final_advertisement.is_some()))
                     {
                         let verified = crate::mcp_oauth::verify_oauth_metadata(
                             &server,
@@ -972,6 +986,14 @@ impl Mcps {
                             authorize.clone(),
                         )
                         .await;
+                        if replaces_initial_metadata && verified.is_ok() {
+                            output.private_network = private_network;
+                            output.error = catalogue_error
+                                .as_ref()
+                                .map(failure_message)
+                                .unwrap_or_default()
+                                .to_owned();
+                        }
                         record_probe_sign_in(&mut output, verified, denied);
                     }
                 })

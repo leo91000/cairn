@@ -85,7 +85,7 @@ fn valid_url(server: &McpServer, value: &str) -> Result<url::Url> {
     Ok(url)
 }
 
-fn advertised_metadata(headers: &HeaderMap) -> Result<Option<String>> {
+pub(crate) fn advertised_metadata(headers: &HeaderMap) -> Result<Option<String>> {
     let quoted = headers
         .get_all("www-authenticate")
         .iter()

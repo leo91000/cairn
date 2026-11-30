@@ -31,12 +31,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
-import build.cairn.contracts.ListMcpsInput
 import build.cairn.contracts.McpIdInput
 import build.cairn.contracts.UpdateMcpInput
 import build.cairn.contracts.deleteMcp
 import build.cairn.contracts.disconnectMcp
-import build.cairn.contracts.listMcps
 import build.cairn.contracts.updateMcp
 
 private val editSaver =
@@ -59,7 +57,7 @@ fun McpScreen(
     back: () -> Unit,
     navigate: (String) -> Unit,
 ) {
-    var items by remember { mutableStateOf(state.mcps) }
+    val items = state.mcps
     var loaded by remember { mutableStateOf(state.mcps.any { it.id == id }) }
     val resourceKey = "${state.origin}${state.installation?.id.orEmpty()}/$id"
     var deletionCompleted by rememberInMemory("mcp-page-deleted-$resourceKey") { false }
@@ -72,7 +70,6 @@ fun McpScreen(
     val pending = rememberMcpSignInId(vm, if (signingIn) id else null)
     val oauth = pending?.takeIf { it == id }
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
-    LaunchedEffect(state.mcps) { items = state.mcps }
     // A sign-in that starts or ends is checked at once, then every few seconds.
     Poll("mcp-$id-${pending.orEmpty()}", 3000) {
         try {
@@ -81,7 +78,7 @@ fun McpScreen(
                     if (connectionId == id) oauthNotice = it else vm.notify(it.first)
                 }
             }
-            items = vm.api.listMcps(ListMcpsInput()).mcps
+            vm.refreshMcps()
             loaded = true
         } catch (e: Exception) {
             vm.report(e)
@@ -174,7 +171,7 @@ private fun McpPage(
     val dirty = changes.isNotEmpty()
     val current = McpSection.entries.find { it.name == section }
     val health = connectionHealth(connection)
-    val withDraft = connection.copy(enabledTools = draft.enabledTools)
+    val withDraft = connection.copy(enabled = draft.enabled, enabledTools = draft.enabledTools)
     val enabledCount = withDraft.enabledToolCount()
     val access = agentsWithAccess(state.agents, withDraft)
     val busy = state.busy || oauth != null
@@ -231,6 +228,7 @@ private fun McpPage(
             api.updateMcp(
                 UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
             )
+        fenceMcpRefresh()
         reset(saved)
         notify("MCP enregistré")
         try {
@@ -428,8 +426,14 @@ private fun McpPage(
                     removing = null
                     notify("MCP supprimé")
                     deleted()
+                    try {
+                        refresh()
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                    }
                 } else {
                     val removed = api.disconnectMcp(McpIdInput(connection.id))
+                    fenceMcpRefresh()
                     removing = null
                     // Only advance the draft past our own removal. An intervening edit must
                     // still conflict.

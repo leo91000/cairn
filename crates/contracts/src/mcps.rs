@@ -177,13 +177,18 @@ pub struct McpEnvironment(
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpInput {
-    /// A stable UUID for retrying creation when the response may have been lost.
+    /// A stable version-4 UUID for retrying creation when the response may have been lost.
     #[serde(
         default,
         deserialize_with = "mcp_creation_id",
         skip_serializing_if = "Option::is_none"
     )]
-    #[schemars(with = "Option<Uuid>")]
+    #[schemars(
+        with = "Option<Uuid>",
+        pattern(
+            "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+        )
+    )]
     #[ts(optional)]
     pub creation_id: Option<String>,
     #[schemars(length(min = 1, max = 100))]
@@ -425,16 +430,16 @@ pub struct ProbeMcpOutput {
     pub skipped: bool,
     /// The server answered the MCP handshake or asked for credentials.
     pub reachable: bool,
-    /// The sign-in the server asks for: none when it answered anonymously.
+    /// The advertised sign-in mode. OAuth metadata can coexist with anonymous tools.
     #[schemars(with = "String", pattern("^(none|bearer|oauth)$"))]
     pub auth: AuthKind,
     /// The display name the server gives itself, when it answered.
     pub name: String,
-    /// Tools listed anonymously; null when the server asks for credentials.
+    /// Tools listed anonymously, or null when the catalogue could not be counted.
     #[schemars(range(min = 0, max = 1000))]
     #[ts(type = "number | null")]
     pub tool_count: Option<u32>,
-    /// The endpoint uses plain HTTP or resolves to a private address.
+    /// The endpoint or its OAuth setup requires permission for HTTP or private addresses.
     pub private_network: bool,
     pub error: String,
 }
@@ -460,8 +465,11 @@ fn mcp_creation_id<'de, D: serde::Deserializer<'de>>(
     let Some(id) = Option::<Uuid>::deserialize(deserializer)? else {
         return Ok(None);
     };
-    if id.get_version() != Some(uuid::Version::Random) {
-        return Err(serde::de::Error::custom("creationId must be a random UUID"));
+    if id.get_version() != Some(uuid::Version::Random) || id.get_variant() != uuid::Variant::RFC4122
+    {
+        return Err(serde::de::Error::custom(
+            "creationId must be a version-4 UUID",
+        ));
     }
     Ok(Some(id.to_string()))
 }

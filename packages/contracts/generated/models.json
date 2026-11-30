@@ -7467,8 +7467,9 @@
           "type": "string"
         },
         "creationId": {
-          "description": "A stable UUID for retrying creation when the response may have been lost.",
+          "description": "A stable version-4 UUID for retrying creation when the response may have been lost.",
           "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
           "type": [
             "string",
             "null"
@@ -11409,7 +11410,7 @@
       "description": "What an endpoint answered without credentials.",
       "properties": {
         "auth": {
-          "description": "The sign-in the server asks for: none when it answered anonymously.",
+          "description": "The advertised sign-in mode. OAuth metadata can coexist with anonymous tools.",
           "pattern": "^(none|bearer|oauth)$",
           "type": "string"
         },
@@ -11421,7 +11422,7 @@
           "type": "string"
         },
         "privateNetwork": {
-          "description": "The endpoint uses plain HTTP or resolves to a private address.",
+          "description": "The endpoint or its OAuth setup requires permission for HTTP or private addresses.",
           "type": "boolean"
         },
         "reachable": {
@@ -11434,7 +11435,7 @@
           "type": "boolean"
         },
         "toolCount": {
-          "description": "Tools listed anonymously; null when the server asks for credentials.",
+          "description": "Tools listed anonymously, or null when the catalogue could not be counted.",
           "format": "uint32",
           "maximum": 1000,
           "minimum": 0,

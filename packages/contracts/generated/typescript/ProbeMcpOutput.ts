@@ -14,7 +14,7 @@ export interface ProbeMcpOutput {
    */
   reachable: boolean
   /**
-   * The sign-in the server asks for: none when it answered anonymously.
+   * The advertised sign-in mode. OAuth metadata can coexist with anonymous tools.
    */
   auth: AuthKind
   /**
@@ -22,11 +22,11 @@ export interface ProbeMcpOutput {
    */
   name: string
   /**
-   * Tools listed anonymously; null when the server asks for credentials.
+   * Tools listed anonymously, or null when the catalogue could not be counted.
    */
   toolCount: number | null
   /**
-   * The endpoint uses plain HTTP or resolves to a private address.
+   * The endpoint or its OAuth setup requires permission for HTTP or private addresses.
    */
   privateNetwork: boolean
   error: string

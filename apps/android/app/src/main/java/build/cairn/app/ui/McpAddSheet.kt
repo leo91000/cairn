@@ -690,7 +690,10 @@ internal fun McpAddSheet(
                     throw legacyError
                 }
             }
-        return result.also { confirmed() }
+        return result.also {
+            fenceMcpRefresh()
+            confirmed()
+        }
     }
 
     suspend fun CairnViewModel.addSingle() {

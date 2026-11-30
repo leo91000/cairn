@@ -13,6 +13,7 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import build.cairn.contracts.BeginMcpOutput
@@ -28,6 +29,7 @@ import build.cairn.contracts.TestMcpAtRevisionInput
 import build.cairn.contracts.UpdateMcpInput
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
 import org.junit.Assert.*
@@ -158,6 +160,11 @@ abstract class McpJourneyCases {
         )
 
     /** The fixture's connections and every write the screens send, as "METHOD path body". */
+    private class HeldMcpList {
+        val started = java.util.concurrent.atomic.AtomicBoolean(false)
+        val release = java.util.concurrent.CountDownLatch(1)
+    }
+
     private class Fixture(initial: List<Mcp>) {
         val mcps = CopyOnWriteArrayList(initial)
         val writes = CopyOnWriteArrayList<Pair<String, String>>()
@@ -177,9 +184,12 @@ abstract class McpJourneyCases {
         @Volatile var failListAfterUpdate = false
         @Volatile var failListAfterDelete = false
         var holdDelete: java.util.concurrent.CountDownLatch? = null
+        var agentsAfterDelete: List<Agent>? = null
+        @Volatile var updatedAgents: List<Agent>? = null
         @Volatile var failList = false
         /** A list the server keeps answering, as a late refresh would. */
         @Volatile var frozenList: List<Mcp>? = null
+        val holdNextList = java.util.concurrent.atomic.AtomicReference<HeldMcpList?>()
         /** Probes that wait for their latch before answering, by URL. */
         val heldProbes =
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
@@ -223,17 +233,26 @@ abstract class McpJourneyCases {
                         path == "/api/installations" -> beaconInstallationsFixture()
                         path == "/api/account/session" -> beaconAccountFixture("fixture-csrf")
                         path == "/api/installations/fixture/api/agents" ->
-                            wireJson.encodeToString(build.cairn.contracts.ListAgentsOutput(agents))
+                            wireJson.encodeToString(
+                                build.cairn.contracts.ListAgentsOutput(
+                                    fixture.updatedAgents ?: agents
+                                )
+                            )
                         path == "/api/installations/fixture/api/mcps" &&
                             request.method == "GET" &&
                             fixture.failList ->
                             return MockResponse()
                                 .setResponseCode(502)
                                 .setBody("""{"error":"Liste indisponible."}""")
-                        path == "/api/installations/fixture/api/mcps" && request.method == "GET" ->
-                            wireJson.encodeToString(
-                                ListMcpsOutput(fixture.frozenList ?: fixture.mcps.toList())
-                            )
+                        path == "/api/installations/fixture/api/mcps" &&
+                            request.method == "GET" -> {
+                            val snapshot = fixture.frozenList ?: fixture.mcps.toList()
+                            fixture.holdNextList.getAndSet(null)?.let { held ->
+                                held.started.set(true)
+                                held.release.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                            }
+                            wireJson.encodeToString(ListMcpsOutput(snapshot))
+                        }
                         path == "/api/installations/fixture/api/mcps" -> {
                             val input = wireJson.decodeFromString(McpInput.serializer(), body)
                             if (fixture.legacyCreate && input.creationId != null) {
@@ -381,6 +400,7 @@ abstract class McpJourneyCases {
                                         java.util.concurrent.TimeUnit.SECONDS,
                                     )
                                     fixture.mcps.removeAt(index)
+                                    fixture.updatedAgents = fixture.agentsAfterDelete
                                     if (fixture.failListAfterDelete) fixture.failList = true
                                     wireJson.encodeToString(McpMutationOutput(true))
                                 }
@@ -667,6 +687,39 @@ abstract class McpJourneyCases {
             waitForTag("mcp-${linear.id}")
             fixture.holdCallback = false
             waitForText("MCP connecté.")
+        }
+
+    @Test
+    fun aListReadStartedBeforeTestingCannotRestoreTheUntestedResult() =
+        journey("mcps", mcps = listOf(notes)) { fixture, _ ->
+            val held = HeldMcpList()
+            val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+            try {
+                waitForTag("mcp-${notes.id}")
+                compose.runOnUiThread {
+                    fixture.holdNextList.set(held)
+                    model.viewModelScope.launch {
+                        model.refreshMcps()
+                        finished.set(true)
+                    }
+                }
+                compose.waitUntil(15000) { held.started.get() }
+                compose.onNodeWithText("Tester").performClick()
+                waitForTag("mcps-Connected")
+                assertFalse(finished.get())
+                held.release.countDown()
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    finished.get()
+                }
+                val item = model.state.value.mcps.single()
+                assertEquals(notes.revision, item.revision)
+                assertEquals("connected", item.state)
+                assertEquals(listOf("ping"), item.tools.map { it.name })
+                compose.onNodeWithTag("mcps-Connected").assertExists()
+            } finally {
+                held.release.countDown()
+            }
         }
 
     @Test
@@ -1647,7 +1700,10 @@ abstract class McpJourneyCases {
             waitForTag("mcp-page")
             // The list keeps answering revision 4, as a refresh started before saving would.
             fixture.frozenList = fixture.mcps.toList()
+            val agentCount = compose.onNodeWithTag("mcp-tile-agents")
+            agentCount.assert(!hasText("0"))
             compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
+            agentCount.assert(hasText("0"))
             compose.onNodeWithText("Enregistrer").performClick()
             waitForWrite(fixture, "PUT /mcps/$id")
             compose.waitUntil(15000) {
@@ -1676,13 +1732,13 @@ abstract class McpJourneyCases {
         }
 
     @Test
-    fun aServerTheListShowsIsADuplicateEvenBeforeTheWorkspaceRefreshes() =
+    fun aServerFromTheLatestMcpPollShowsADuplicateWarning() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            // Added elsewhere: only the list's own refresh shows it.
+            // Added elsewhere: the MCP-only poll updates the shared connection list.
             fixture.mcps += linear
             waitForTag("mcp-00000000-0000-4000-8000-00000000b001")
-            assertTrue(model.state.value.mcps.none { it.id == linear.id })
+            assertTrue(model.state.value.mcps.any { it.id == linear.id })
             compose.onNodeWithText("Ajouter").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("https://mcp.linear.app/mcp")
@@ -2576,6 +2632,31 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("URL distante").performScrollTo().performClick()
             waitForText(
                 "Passer à une URL distante retire les variables d’environnement enregistrées."
+            )
+        }
+    }
+
+    @Test
+    fun deletingAConnectionRefreshesAffectedAgentGrants() {
+        val revised = agent(writer, "Rédactrice", emptyList()).copy(revision = "after-removal")
+        journey(
+            "mcps/${files.id}?section=&oauth=",
+            mcps = listOf(files),
+            prepare = { agentsAfterDelete = agents.map { if (it.id == writer) revised else it } },
+        ) { _, _ ->
+            waitForTag("mcp-page")
+            compose.onNodeWithContentDescription("Plus d’actions").performClick()
+            compose.onNodeWithText("Supprimer le MCP").performClick()
+            waitForText("Supprimer ${files.name} ?")
+            compose.onNodeWithText("Confirmer").performClick()
+            waitForTag("mcps")
+            compose.waitUntil(15000) {
+                model.state.value.agents.firstOrNull { it.id == writer }?.revision ==
+                    "after-removal"
+            }
+            assertEquals(
+                emptyList<String>(),
+                model.state.value.agents.single { it.id == writer }.access.mcps,
             )
         }
     }

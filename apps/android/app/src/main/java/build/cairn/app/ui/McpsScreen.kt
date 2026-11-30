@@ -33,12 +33,10 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import build.cairn.app.data.*
 import build.cairn.contracts.BeginMcpInput
-import build.cairn.contracts.ListMcpsInput
 import build.cairn.contracts.McpIdInput
 import build.cairn.contracts.TestMcpAtRevisionInput
 import build.cairn.contracts.beginMcpConnection
 import build.cairn.contracts.cancelMcpConnection
-import build.cairn.contracts.listMcps
 import build.cairn.contracts.mcpConnectionStatus
 import build.cairn.contracts.testMcp
 import build.cairn.contracts.testMcpAtRevision
@@ -187,6 +185,7 @@ internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? =
                 notify("MCP enregistré. Utilisez Tester pour vérifier sa connexion.")
             throw e
         }
+    fenceMcpRefresh()
     try {
         refresh()
     } catch (e: Exception) {
@@ -222,6 +221,7 @@ internal suspend fun CairnViewModel.beginSignIn(
                 error("MCP enregistré. Connectez-vous depuis la page du serveur.")
             throw e
         }
+    fenceMcpRefresh()
     browse(context, result.url)
     if (runCatching { api === connection }.getOrDefault(false)) mcpSignIn.value = McpSignIn(id)
 }
@@ -251,6 +251,7 @@ internal suspend fun CairnViewModel.cancelMcpSignIn(id: String) {
         if (e.status != 404) throw e
     }
     clearMcpSignIn(id)
+    fenceMcpRefresh()
     refresh()
 }
 
@@ -270,6 +271,7 @@ internal suspend fun CairnViewModel.signInOutcome(id: String): Pair<String, Noti
                 else null
             }
         if (result.pending || !mcpSignIn.compareAndSet(attempt, McpSignIn(null))) return null
+        fenceMcpRefresh()
         return when (result.result) {
             "connected" -> "MCP connecté." to NoticeTone.SUCCESS
             "denied" -> "Autorisation annulée." to NoticeTone.WARNING
@@ -378,7 +380,7 @@ internal fun attentionReason(item: Mcp): String =
  */
 @Composable
 fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
-    var items by remember { mutableStateOf(state.mcps) }
+    val items = state.mcps
     var loaded by remember { mutableStateOf(state.mcps.isNotEmpty()) }
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(McpFilter.All) }
@@ -387,7 +389,6 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
     val oauth = rememberMcpSignInId(vm)
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
     val context = LocalContext.current
-    LaunchedEffect(state.mcps) { items = state.mcps }
     // A sign-in that starts or ends is checked at once, then every few seconds.
     Poll("mcps-${oauth.orEmpty()}", 3000) {
         try {
@@ -396,7 +397,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
                     oauthNotice = it
                 }
             }
-            items = vm.api.listMcps(ListMcpsInput()).mcps
+            vm.refreshMcps()
             loaded = true
         } catch (e: Exception) {
             vm.report(e)

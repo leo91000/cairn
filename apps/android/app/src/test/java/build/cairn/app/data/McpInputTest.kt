@@ -187,6 +187,8 @@ class McpInputTest {
                 "docker run --env=npm_token=fixture-value ghcr.io/vendor/mcp-server",
                 "docker run -e npm_token=fixture-value ghcr.io/vendor/mcp-server",
                 "https://mcp.example.com/mcp?api_key=abc",
+                "https://mcp.example.com/mcp#access_token=fixture",
+                "npx mcp-remote --url=https://mcp.example.com/mcp#access_token=fixture",
                 "https://user:pass@mcp.example.com/mcp",
                 """{"mcpServers":{"a":{"command":"npx","env":{"TOKEN":"real"}}}}""",
                 """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"Authorization":"Bearer real"}}}}""",
