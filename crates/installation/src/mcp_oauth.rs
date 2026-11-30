@@ -231,9 +231,15 @@ async fn protected_resource(
         return candidate;
     }
     let root_with_slash = format!("{origin}/");
-    resource_document(server, &root, origin, Some(&root_with_slash), authorize)
-        .await
-        .or(candidate)
+    let fallback =
+        resource_document(server, &root, origin, Some(&root_with_slash), authorize).await;
+    if fallback
+        .as_ref()
+        .is_err_and(network::requires_private_network)
+    {
+        return fallback;
+    }
+    fallback.or(candidate)
 }
 
 /// Verify the OAuth metadata and report whether its endpoints need private network access.
@@ -254,10 +260,38 @@ pub(crate) async fn verify_oauth_metadata(
     let metadata =
         protected_resource(server, &endpoint, &resource, advertised, authorize.clone()).await?;
     authorize.recheck().await?;
-    let private_network = metadata.private_network
+    let mut private_network = metadata.private_network
         || network::private_endpoint(&metadata.authorization_server)
             .await
             .is_ok_and(|private| private);
+    if !private_network {
+        match authorization_metadata(server, &metadata.authorization_server, authorize.clone())
+            .await
+        {
+            Ok(issuer) => {
+                for key in [
+                    "authorization_endpoint",
+                    "token_endpoint",
+                    "registration_endpoint",
+                ] {
+                    let url = text(&issuer, key);
+                    if url.is_empty() {
+                        continue;
+                    }
+                    authorize.recheck().await?;
+                    if network::private_endpoint(url)
+                        .await
+                        .is_ok_and(|private| private)
+                    {
+                        private_network = true;
+                        break;
+                    }
+                }
+            }
+            Err(error) if network::requires_private_network(&error) => return Err(error),
+            Err(_) => {}
+        }
+    }
     if private_network && !server.allow_private_network {
         return Err(network::private_network_disabled());
     }
@@ -362,12 +396,16 @@ async fn authorization_metadata(
     ];
     let mut metadata = None;
     for url in urls {
-        if let Ok(value) = get(server, &url, authorize.clone())
+        match get(server, &url, authorize.clone())
             .await
             .and_then(|response| response.json())
         {
-            metadata = Some(value);
-            break;
+            Ok(value) => {
+                metadata = Some(value);
+                break;
+            }
+            Err(error) if network::requires_private_network(&error) => return Err(error),
+            Err(_) => {}
         }
     }
     let metadata = required(metadata, "OAuth authorization metadata is unavailable.")?;

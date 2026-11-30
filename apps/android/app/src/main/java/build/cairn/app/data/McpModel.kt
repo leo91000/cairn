@@ -236,6 +236,8 @@ data class McpPageDraft(
     val enabledTools: List<String>?,
     val token: String = "",
     val clientSecret: String = "",
+    val tokenNeedsValue: Boolean = false,
+    val clientSecretNeedsValue: Boolean = false,
     val env: List<McpEnvRow> = emptyList(),
 ) {
     companion object {
@@ -272,14 +274,21 @@ fun savedMcpPageEdit(edit: McpPageEdit): String? {
         draft.env.map { row ->
             row.copy(
                 value = "",
-                needsValue = row.needsValue || (!row.saved && row.value.isNotEmpty()),
+                needsValue = row.needsValue || row.value.isNotEmpty(),
             )
         }
     return wireJson.encodeToString(
         McpPageEdit.serializer(),
         McpPageEdit(
             baseline.copy(tools = emptyList()),
-            draft.copy(token = "", clientSecret = "", env = variables),
+            draft.copy(
+                token = "",
+                clientSecret = "",
+                tokenNeedsValue = draft.tokenNeedsValue || draft.token.isNotEmpty(),
+                clientSecretNeedsValue =
+                    draft.clientSecretNeedsValue || draft.clientSecret.isNotEmpty(),
+                env = variables,
+            ),
         ),
     )
 }
@@ -297,7 +306,7 @@ fun McpPageDraft.rebased(fresh: Mcp): McpPageDraft =
             env.mapNotNull { row ->
                 when {
                     !row.saved || row.key in fresh.envKeys -> row
-                    row.value.isNotEmpty() -> row.copy(saved = false)
+                    row.value.isNotEmpty() || row.needsValue -> row.copy(saved = false)
                     else -> null
                 }
             }
@@ -308,7 +317,7 @@ fun McpPageDraft.changes(saved: Mcp): List<McpChange> {
     val stdio = transport == "stdio"
     val envChanged =
         stdio &&
-            (env.any { !it.saved || it.value.isNotEmpty() } ||
+            (env.any { !it.saved || it.value.isNotEmpty() || it.needsValue } ||
                 saved.envKeys.any { key -> env.none { it.saved && it.key == key } })
     return buildList {
         if (
@@ -324,8 +333,9 @@ fun McpPageDraft.changes(saved: Mcp): List<McpChange> {
                     (auth == "oauth" &&
                         (clientId != saved.clientId ||
                             scopes != saved.scopes ||
-                            clientSecret.isNotEmpty())) ||
-                    (auth == "bearer" && token.isNotEmpty()))
+                            clientSecret.isNotEmpty() ||
+                            clientSecretNeedsValue)) ||
+                    (auth == "bearer" && (token.isNotEmpty() || tokenNeedsValue)))
         )
             add(McpChange.SignIn)
         if (!sameTools(enabledTools, saved.enabledTools)) add(McpChange.Tools)
@@ -336,15 +346,17 @@ fun McpPageDraft.changes(saved: Mcp): List<McpChange> {
 
 private val ENV_NAME = Regex("[A-Za-z_]\\w*")
 
-/**
- * New variables without a value: after a restore the typed values are gone (they are never kept in
- * saved state), and an empty value would be stored instead of the one typed.
- */
+/** Re-enter pending replacements after restoring a draft from saved instance state. */
 fun McpPageDraft.missingValues(): List<String> =
-    if (transport != "stdio") emptyList()
-    else
-        env.filter { it.needsValue && it.key.isNotBlank() && it.value.isEmpty() }
-            .map { it.key.trim() }
+    when {
+        transport == "stdio" ->
+            env.filter { it.needsValue && it.key.isNotBlank() && it.value.isEmpty() }
+                .map { it.key.trim() }
+        auth == "bearer" && tokenNeedsValue && token.isEmpty() -> listOf("Jeton d’API")
+        auth == "oauth" && clientSecretNeedsValue && clientSecret.isEmpty() ->
+            listOf("Secret client OAuth")
+        else -> emptyList()
+    }
 
 /**
  * Whether the edit changes the endpoint's identity (address, sign-in, client or scopes), for which
@@ -384,7 +396,8 @@ private fun McpPageDraft.credentialEndpoint() =
 /** Typed replacements belong to the remote endpoint where they were entered. */
 fun McpPageDraft.clearCredentialsForChangedEndpoint(previous: McpPageDraft): McpPageDraft =
     if (credentialEndpoint() == previous.credentialEndpoint()) this
-    else copy(token = "", clientSecret = "")
+    else
+        copy(token = "", clientSecret = "", tokenNeedsValue = false, clientSecretNeedsValue = false)
 
 /** Scopes as the server stores them: words separated by single spaces. */
 fun scopeWords(scopes: String) =
@@ -422,9 +435,9 @@ fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
     val sameMode = transport == saved.transport && authKind == saved.auth
     val endpointUrl = url.trim()
     val rows = if (stdio) env.filter { it.key.isNotBlank() } else emptyList()
+    val missing = missingValues()
+    require(missing.isEmpty()) { "Renseignez la valeur de ${missing.joinToString(", ")}." }
     if (stdio) {
-        val missing = missingValues()
-        require(missing.isEmpty()) { "Renseignez la valeur de ${missing.joinToString(", ")}." }
         require(rows.map { it.key.trim() }.toSet().size == rows.size) {
             "Les noms des variables doivent être uniques."
         }

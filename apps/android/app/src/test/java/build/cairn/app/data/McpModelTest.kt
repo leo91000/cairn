@@ -328,9 +328,32 @@ class McpModelTest {
         assertEquals("Renamed", restored.name)
         assertEquals("", restored.token)
         assertEquals(
-            listOf(McpEnvRow("TOKEN", saved = true), McpEnvRow("NEW", needsValue = true)),
+            listOf(
+                McpEnvRow("TOKEN", saved = true, needsValue = true),
+                McpEnvRow("NEW", needsValue = true),
+            ),
             restored.env,
         )
+    }
+
+    @Test
+    fun restoredTokenAndClientSecretReplacementsRequireAChoice() {
+        val bearer = connection(auth = "bearer").copy(revision = 8)
+        val withToken = McpPageDraft.of(bearer).copy(name = "Renamed", token = "fixture-token")
+        val tokenDraft =
+            restoredMcpPageEdit(savedMcpPageEdit(McpPageEdit(bearer, withToken))!!).draft
+        assertEquals(listOf("Jeton d’API"), tokenDraft.missingValues())
+        assertTrue(runCatching { tokenDraft.payload(bearer) }.isFailure)
+        assertNull(tokenDraft.copy(tokenNeedsValue = false).payload(bearer).token)
+
+        val oauth = connection(auth = "oauth").copy(hasClientSecret = true)
+        val withSecret =
+            McpPageDraft.of(oauth).copy(name = "Renamed", clientSecret = "fixture-secret")
+        val oauthDraft =
+            restoredMcpPageEdit(savedMcpPageEdit(McpPageEdit(oauth, withSecret))!!).draft
+        assertEquals(listOf("Secret client OAuth"), oauthDraft.missingValues())
+        assertTrue(runCatching { oauthDraft.payload(oauth) }.isFailure)
+        assertNull(oauthDraft.copy(clientSecretNeedsValue = false).payload(oauth).clientSecret)
     }
 
     @Test

@@ -57,6 +57,7 @@ private const val EXAMPLE_URL = "https://mcp.linear.app/mcp"
 private const val EXAMPLE_COMMAND = "npx -y @playwright/mcp@latest"
 
 private fun McpDraft.input(
+    creationId: String,
     auth: String = "none",
     allowPrivateNetwork: Boolean = false,
     token: String? = null,
@@ -66,6 +67,7 @@ private fun McpDraft.input(
 ): McpInput {
     val variables = env.filter { it.key.isNotBlank() }
     return McpInput(
+        creationId = creationId,
         name = name.trim().take(100),
         transport = transport,
         url = url,
@@ -117,6 +119,9 @@ private fun McpDraft.endpointKey(): String {
         if (transport == "http") listOf(transport, url) else listOf(transport, command) + args
     return sha256(wireJson.encodeToString(ListSerializer(String.serializer()), parts))
 }
+
+private fun McpDraft.creationKey(): String =
+    sha256(wireJson.encodeToString(ListSerializer(String.serializer()), listOf(key, endpointKey())))
 
 private fun urlOrigin(url: String): String =
     url.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}:${it.port}" }.orEmpty()
@@ -188,6 +193,12 @@ internal fun McpAddSheet(
         rememberSaveable(saver = jsonStateSaver(SetSerializer(String.serializer()))) {
             mutableStateOf(emptySet())
         }
+    var creationIds by
+        rememberSaveable(
+            saver = jsonStateSaver(MapSerializer(String.serializer(), String.serializer()))
+        ) {
+            mutableStateOf(emptyMap())
+        }
     var detected by remember { mutableStateOf(emptyMap<String, ProbeMcpOutput?>()) }
     // Private network access each pasted server was explicitly granted, by key: never implied.
     var privateAllowed by
@@ -222,6 +233,14 @@ internal fun McpAddSheet(
 
     fun alreadyAdded(server: McpDraft) =
         server.endpointKey() in createdEndpoints || existing(server) != null
+
+    fun creationId(server: McpDraft): String {
+        val key = server.creationKey()
+        return creationIds[key]
+            ?: java.util.UUID.randomUUID().toString().also {
+                creationIds = creationIds + (key to it)
+            }
+    }
 
     fun resetSignIn() {
         auth = "none"
@@ -310,7 +329,7 @@ internal fun McpAddSheet(
                 vm.api.probeMcp(ProbeMcpInput(url = probed, allowPrivateNetwork = allowPrivate))
             probe = result
             knownPrivate = result.privateNetwork
-            if (result.reachable && !authChosen) auth = result.auth
+            if (result.reachable && result.error.isBlank() && !authChosen) auth = result.auth
             if (result.name.isNotBlank() && !nameEdited) name = result.name.take(100)
         } catch (e: Exception) {
             // Detection is a convenience: the person can still choose and save.
@@ -472,12 +491,14 @@ internal fun McpAddSheet(
         val server =
             single!!.copy(name = name, env = if (single.transport == "stdio") env else emptyList())
         val http = server.transport == "http"
+        val id = creationId(server)
         progress = "Ajout…"
         val created =
             api.createMcp(
-                if (!http) server.input()
+                if (!http) server.input(id)
                 else
                     server.input(
+                        id,
                         auth = auth,
                         allowPrivateNetwork = allowPrivate,
                         token = token.takeIf { auth == "bearer" },
@@ -492,6 +513,11 @@ internal fun McpAddSheet(
             refresh()
         } catch (e: Exception) {
             if (e is CancellationException) throw e
+        }
+        if (created.replayedCreation == true) {
+            notify("Connexion déjà enregistrée.")
+            opened(mcpRoute(created.id))
+            return
         }
         if (created.auth == "oauth") {
             progress = "Ouverture de la connexion…"
@@ -528,6 +554,7 @@ internal fun McpAddSheet(
                 server.key,
                 server.endpointKey(),
                 server.input(
+                    creationId(server),
                     auth = kind,
                     allowPrivateNetwork =
                         server.transport == "http" && privateAllowed[server.key] == true,
@@ -541,11 +568,11 @@ internal fun McpAddSheet(
             for ((key, endpoint, payload) in requests) {
                 progress = "Ajout de ${payload.name}…"
                 val created = api.createMcp(payload)
-                added += created.id
+                if (created.replayedCreation != true) added += created.id
                 createdEndpoints = createdEndpoints + endpoint
                 // A retry after a failure must not create this server again.
                 chosen = chosen - key
-                if (created.auth != "oauth") {
+                if (created.replayedCreation != true && created.auth != "oauth") {
                     progress = "Test de ${payload.name}…"
                     try {
                         api.testMcpAtRevision(TestMcpAtRevisionInput(created.id, created.revision))
@@ -558,7 +585,10 @@ internal fun McpAddSheet(
             withContext(NonCancellable) { runCatching { refresh() } }
         }
 
-        notify(plural(added.size, "MCP ajouté", "MCP ajoutés"))
+        notify(
+            if (added.isEmpty()) "Les connexions sélectionnées étaient déjà enregistrées."
+            else plural(added.size, "MCP ajouté", "MCP ajoutés")
+        )
         close()
     }
 
@@ -678,17 +708,19 @@ internal fun McpAddSheet(
                 }
 
                 if (single != null) {
-                    existing(single)?.let { same ->
-                        Text(
-                            "${same.name} utilise déjà cette ${if (single.transport == "http") "URL" else "commande"}. L’ajouter crée une deuxième connexion.",
-                            Modifier.fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(signal.warningSoft)
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = signal.warning,
-                        )
-                    }
+                    existing(single)
+                        ?.takeUnless { it.id == creationIds[single.creationKey()] }
+                        ?.let { same ->
+                            Text(
+                                "${same.name} utilise déjà cette ${if (single.transport == "http") "URL" else "commande"}. L’ajouter crée une deuxième connexion.",
+                                Modifier.fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(signal.warningSoft)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = signal.warning,
+                            )
+                        }
                     if (privateAddress)
                         Column(
                             Modifier.fillMaxWidth()

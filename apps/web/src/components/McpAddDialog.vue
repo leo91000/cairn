@@ -94,6 +94,7 @@ const knownConfigPrivate = reactive(new Map<string, boolean>())
 // Private network access each pasted server was explicitly granted, by key.
 const privateAllowed = reactive(new Map<string, boolean>())
 const createdEndpoints = reactive(new Set<string>())
+const creationIds = new Map<string, string>()
 
 const busy = ref('')
 const error = ref('')
@@ -108,8 +109,17 @@ function endpointKey(server: McpDraft) {
   return JSON.stringify(server.transport === 'http' ? ['http', server.url] : ['stdio', server.command, ...server.args])
 }
 
+function creationKey(server: McpDraft) {
+  return JSON.stringify([server.key, endpointKey(server)])
+}
+
 function alreadyAdded(server: McpDraft) {
   return createdEndpoints.has(endpointKey(server)) || !!existing(server)
+}
+
+function existingDuplicate(server: McpDraft) {
+  const item = existing(server)
+  return item && item.id !== creationIds.get(creationKey(server)) ? item : undefined
 }
 
 async function inspect(url: string, allowPrivateNetwork: boolean) {
@@ -137,7 +147,7 @@ function scheduleProbe() {
         return
       probe.value = result
       knownPrivate.value = result.privateNetwork
-      if (result.reachable && !authChosen.value)
+      if (result.reachable && !result.error && !authChosen.value)
         auth.value = result.auth
       if (result.name && !nameEdited.value)
         name.value = result.name.slice(0, 100)
@@ -459,7 +469,11 @@ function chooseAuth(value: Auth) {
 
 function input(server: McpDraft, fields: Partial<McpInput>): McpInput {
   const variables = server.env.filter(variable => variable.key.trim())
+  const key = creationKey(server)
+  const creationId = creationIds.get(key) ?? crypto.randomUUID()
+  creationIds.set(key, creationId)
   return {
+    creationId,
     name: server.name.trim().slice(0, 100),
     transport: server.transport,
     url: server.url,
@@ -491,6 +505,13 @@ async function addSingle() {
     : {}))
   // The connection exists from here: never offer to create it again, even if refreshing fails.
   await refreshMcps().catch(() => {})
+  if (created.replayedCreation) {
+    notify('Connection already saved.')
+    emit('close')
+    await router.push(`/mcps/${created.id}`)
+    return
+  }
+
   if (created.auth === 'oauth') {
     busy.value = 'Opening sign-in…'
     try {
@@ -535,11 +556,12 @@ async function addConfig() {
   try {
     for (const { key, endpoint, payload } of requests) {
       const created = await createMcp(api, payload)
-      added.push(created.id)
+      if (!created.replayedCreation)
+        added.push(created.id)
       createdEndpoints.add(endpoint)
       // A retry after a failure must not create this server again.
       chosen.value = chosen.value.filter(item => item !== key)
-      if (created.auth !== 'oauth') {
+      if (!created.replayedCreation && created.auth !== 'oauth') {
         busy.value = `Testing ${payload.name}…`
         await testConnection(created.id, created.revision).catch(() => {})
       }
@@ -549,7 +571,7 @@ async function addConfig() {
     await refreshMcps().catch(() => {})
   }
 
-  notify(`${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added`)
+  notify(added.length ? `${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added` : 'Selected connections were already saved.')
   emit('close')
 }
 
@@ -646,8 +668,8 @@ function endpoint(server: McpDraft) {
         </div>
 
         <template v-if="single">
-          <p v-if="existing(single)" class="flex items-center gap-2 rounded-xl bg-warning-surface px-4 py-3 text-xs text-warning" role="status">
-            <Icon :name="TriangleAlert" :size="14" class="shrink-0" />{{ existing(single)!.name }} already uses this {{ single.transport === 'http' ? 'URL' : 'command' }}. Adding it again creates a second connection.
+          <p v-if="existingDuplicate(single)" class="flex items-center gap-2 rounded-xl bg-warning-surface px-4 py-3 text-xs text-warning" role="status">
+            <Icon :name="TriangleAlert" :size="14" class="shrink-0" />{{ existingDuplicate(single)!.name }} already uses this {{ single.transport === 'http' ? 'URL' : 'command' }}. Adding it again creates a second connection.
           </p>
           <div v-if="privateAddress" class="grid gap-2.5 rounded-xl bg-warning-surface px-4 py-3 text-xs leading-relaxed text-warning">
             <p class="flex gap-2.5">

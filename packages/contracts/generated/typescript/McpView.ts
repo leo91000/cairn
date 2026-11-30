@@ -13,6 +13,10 @@ export interface McpView {
   signedIn: boolean
   envKeys: Array<string>
   callbackUrl: string
+  /**
+   * This create request returned a connection committed by an earlier attempt.
+   */
+  replayedCreation?: boolean
   id: string
   name: string
   transport: Transport

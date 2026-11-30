@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import build.cairn.app.data.*
 import build.cairn.contracts.BeginMcpInput
 import build.cairn.contracts.ListMcpsInput
@@ -188,18 +189,45 @@ internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? =
 
 /** Opens the provider's sign-in page; the screen then watches for its completion. */
 internal suspend fun CairnViewModel.beginSignIn(context: Context, id: String) {
-    val result = api.beginMcpConnection(BeginMcpInput(id = id, native = true))
+    val connection = api
+    val result = connection.beginMcpConnection(BeginMcpInput(id = id, native = true))
     browse(context, result.url)
+    if (runCatching { api === connection }.getOrDefault(false)) mcpSignIn.value = McpSignIn(id)
 }
 
-/** Checks a browser sign-in in progress; [finished] receives what to tell the person. */
+@Composable
+internal fun rememberMcpSignInId(vm: CairnViewModel, initial: String? = null): String? {
+    var saved by rememberSaveable { mutableStateOf(initial) }
+    val current by vm.mcpSignIn.collectAsStateWithLifecycle()
+    LaunchedEffect(current) {
+        val attempt = current
+        if (attempt == null) saved?.let { vm.mcpSignIn.compareAndSet(null, McpSignIn(it)) }
+        else saved = attempt.id
+    }
+    val attempt = current
+    return if (attempt == null) saved else attempt.id
+}
+
+internal fun CairnViewModel.clearMcpSignIn(id: String) {
+    val attempt = mcpSignIn.value
+    if (attempt?.id == id) mcpSignIn.compareAndSet(attempt, McpSignIn(null))
+}
+
+/** Checks a browser sign-in in progress. Both MCP destinations share one pending attempt. */
 internal suspend fun CairnViewModel.signInOutcome(id: String): Pair<String, NoticeTone>? {
-    val result = api.mcpConnectionStatus(McpIdInput(id))
-    if (result.pending) return null
-    return when (result.result) {
-        "connected" -> "MCP connecté." to NoticeTone.SUCCESS
-        "denied" -> "Autorisation annulée." to NoticeTone.WARNING
-        else -> "Autorisation expirée ou échouée. Réessayez la connexion." to NoticeTone.ERROR
+    val attempt = mcpSignIn.value?.takeIf { it.id == id } ?: return null
+    if (!mcpSignInLock.tryLock()) return null
+    try {
+        if (mcpSignIn.value !== attempt) return null
+        val result = api.mcpConnectionStatus(McpIdInput(id))
+        if (result.pending || !mcpSignIn.compareAndSet(attempt, McpSignIn(null))) return null
+        return when (result.result) {
+            "connected" -> "MCP connecté." to NoticeTone.SUCCESS
+            "denied" -> "Autorisation annulée." to NoticeTone.WARNING
+            else -> "Autorisation expirée ou échouée. Réessayez la connexion." to NoticeTone.ERROR
+        }
+    } finally {
+        mcpSignInLock.unlock()
     }
 }
 
@@ -304,7 +332,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
     var filter by rememberSaveable { mutableStateOf(McpFilter.All) }
     var adding by rememberSaveable { mutableStateOf(false) }
     val retained = mcpRetained()
-    var oauth by rememberSaveable { mutableStateOf<String?>(null) }
+    val oauth = rememberMcpSignInId(vm)
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
     val context = LocalContext.current
     LaunchedEffect(state.mcps) { items = state.mcps }
@@ -313,7 +341,6 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
         try {
             oauth?.let { id ->
                 vm.signInOutcome(id)?.let {
-                    oauth = null
                     oauthNotice = it
                 }
             }
@@ -328,8 +355,12 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
 
     fun signIn(item: Mcp) = vm.perform {
         beginSignIn(context, item.id)
-        oauth = item.id
         oauthNotice = null
+    }
+
+    fun openItem(item: Mcp, section: McpSection? = null) {
+        val signingIn = oauth == item.id
+        open(mcpRoute(item.id, section, signingIn = signingIn))
     }
 
     val text = query.trim().lowercase()
@@ -387,8 +418,8 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
                 showClientIdHint = items.any { it.id == oauth && it.clientId.isBlank() },
             ) {
                 vm.perform {
-                    oauth?.let { api.cancelMcpConnection(McpIdInput(it)) }
-                    oauth = null
+                    api.cancelMcpConnection(McpIdInput(oauth))
+                    clearMcpSignIn(oauth)
                     refresh()
                 }
             }
@@ -438,10 +469,10 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
                             state.agents,
                             attention = key == McpFilter.Attention,
                             busy = state.busy || oauth != null,
-                            open = { open(mcpRoute(item.id)) },
+                            open = { openItem(item) },
                             test = { test(item) },
                             signIn = { signIn(item) },
-                            chooseSignIn = { open(mcpRoute(item.id, McpSection.SignIn)) },
+                            chooseSignIn = { openItem(item, McpSection.SignIn) },
                         )
                     }
                 }

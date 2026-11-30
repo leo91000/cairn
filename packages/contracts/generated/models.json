@@ -7456,6 +7456,14 @@
           "maxLength": 1000,
           "type": "string"
         },
+        "creationId": {
+          "description": "A stable UUID for retrying creation when the response may have been lost.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "enabled": {
           "default": true,
           "type": "boolean"
@@ -7807,6 +7815,10 @@
         "name": {
           "default": "",
           "type": "string"
+        },
+        "replayedCreation": {
+          "description": "This create request returned a connection committed by an earlier attempt.",
+          "type": "boolean"
         },
         "revision": {
           "default": 0,

@@ -62,16 +62,16 @@ fun McpScreen(
 ) {
     var items by remember { mutableStateOf(state.mcps) }
     var loaded by remember { mutableStateOf(state.mcps.any { it.id == id }) }
-    var oauth by rememberSaveable { mutableStateOf(if (signingIn) id else null) }
+    val pending = rememberMcpSignInId(vm, if (signingIn) id else null)
+    val oauth = pending?.takeIf { it == id }
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
     LaunchedEffect(state.mcps) { items = state.mcps }
     // A sign-in that starts or ends is checked at once, then every few seconds.
-    Poll("mcp-$id-${oauth.orEmpty()}", 3000) {
+    Poll("mcp-$id-${pending.orEmpty()}", 3000) {
         try {
-            oauth?.let { pending ->
-                vm.signInOutcome(pending)?.let {
-                    oauth = null
-                    oauthNotice = it
+            pending?.let { connectionId ->
+                vm.signInOutcome(connectionId)?.let {
+                    if (connectionId == id) oauthNotice = it else vm.notify(it.first)
                 }
             }
             items = vm.api.listMcps(ListMcpsInput()).mcps
@@ -100,8 +100,7 @@ fun McpScreen(
         initialSection,
         oauth,
         oauthNotice,
-        startSignIn = { oauth = id },
-        stopSignIn = { oauth = null },
+        stopSignIn = { vm.clearMcpSignIn(id) },
         dismissNotice = { oauthNotice = null },
         back = back,
         navigate = navigate,
@@ -116,7 +115,6 @@ private fun McpPage(
     initialSection: String,
     oauth: String?,
     oauthNotice: Pair<String, NoticeTone>?,
-    startSignIn: () -> Unit,
     stopSignIn: () -> Unit,
     dismissNotice: () -> Unit,
     back: () -> Unit,
@@ -199,7 +197,6 @@ private fun McpPage(
 
     fun signIn() = vm.perform {
         beginSignIn(context, connection.id)
-        startSignIn()
         dismissNotice()
     }
 
@@ -299,6 +296,7 @@ private fun McpPage(
                         cancelSignIn = {
                             vm.perform {
                                 api.cancelMcpConnection(McpIdInput(connection.id))
+                                clearMcpSignIn(connection.id)
                                 refresh()
                                 notify("Connexion annulée")
                             }
@@ -908,8 +906,8 @@ private fun ServerSection(
         )
         SecretField(
             when {
-                row.saved -> "Valeur (vide = conserver)"
                 row.needsValue -> "Valeur à renseigner"
+                row.saved -> "Valeur (vide = conserver)"
                 else -> "Valeur"
             },
             row.value,
@@ -917,6 +915,13 @@ private fun ServerSection(
         ) {
             edit(row.copy(value = it, needsValue = false))
         }
+        if (row.saved && row.needsValue)
+            TextButton(
+                enabled = enabled,
+                onClick = { edit(row.copy(needsValue = false)) },
+            ) {
+                Text("Conserver la valeur enregistrée")
+            }
         TextButton(
             enabled = enabled,
             onClick = { change(draft.copy(env = draft.env.filterIndexed { i, _ -> i != index })) },
@@ -977,15 +982,23 @@ private fun SignInSection(
                 }
             }
     }
-    if (draft.auth == "bearer")
+    if (draft.auth == "bearer") {
         SecretField(
-            if (connection.hasToken && !endpointChanged) "Nouveau jeton (vide = conserver)"
-            else "Jeton d’API",
+            when {
+                draft.tokenNeedsValue -> "Jeton d’API à renseigner"
+                connection.hasToken && !endpointChanged -> "Nouveau jeton (vide = conserver)"
+                else -> "Jeton d’API"
+            },
             draft.token,
             enabled = !busy,
         ) {
-            change(draft.copy(token = it))
+            change(draft.copy(token = it, tokenNeedsValue = false))
         }
+        if (draft.tokenNeedsValue && connection.hasToken && !endpointChanged)
+            TextButton(enabled = !busy, onClick = { change(draft.copy(tokenNeedsValue = false)) }) {
+                Text("Conserver le jeton enregistré")
+            }
+    }
     if (draft.auth == "oauth") {
         SignalCard(Modifier.fillMaxWidth()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1025,13 +1038,24 @@ private fun SignInSection(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         SecretField(
-            if (connection.hasClientSecret && !endpointChanged) "Nouveau secret (vide = conserver)"
-            else "Secret du client (facultatif)",
+            when {
+                draft.clientSecretNeedsValue -> "Secret client OAuth à renseigner"
+                connection.hasClientSecret && !endpointChanged ->
+                    "Nouveau secret (vide = conserver)"
+                else -> "Secret du client (facultatif)"
+            },
             draft.clientSecret,
             enabled = !busy,
         ) {
-            change(draft.copy(clientSecret = it))
+            change(draft.copy(clientSecret = it, clientSecretNeedsValue = false))
         }
+        if (draft.clientSecretNeedsValue && connection.hasClientSecret && !endpointChanged)
+            TextButton(
+                enabled = !busy,
+                onClick = { change(draft.copy(clientSecretNeedsValue = false)) },
+            ) {
+                Text("Conserver le secret enregistré")
+            }
         Field(
             "Scopes (facultatifs, séparés par des espaces)",
             draft.scopes,

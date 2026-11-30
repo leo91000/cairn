@@ -630,6 +630,68 @@ test('editing a partial import keeps acknowledged servers out of the retry', asy
   expect(saved.filter(item => ['Import Committed', 'Import Alias', 'Import Fixed'].includes(item.name)).map(item => item.name).sort()).toEqual(['Import Committed', 'Import Fixed'])
 })
 
+test('retrying an ambiguous creation reopens the same connection', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const creationIds: string[] = []
+  await page.route(/\/mcps$/, async (route) => {
+    if (route.request().method() !== 'POST')
+      return route.continue()
+    creationIds.push(route.request().postDataJSON().creationId)
+    if (creationIds.length === 1) {
+      const response = await route.fetch()
+      expect(response.ok()).toBe(true)
+      return route.fulfill({ status: 502, json: { error: 'Creation response unavailable' } })
+    }
+
+    await route.continue()
+  })
+  let tests = 0
+  await page.route(/\/mcps\/[^/]+\/test-at-revision$/, (route) => {
+    tests++
+    return route.fulfill({ json: { state: 'connected', tools: [] } })
+  })
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Server URL, command or JSON config').fill('printf retry-fixture')
+  await dialog.getByLabel('Name', { exact: true }).fill('Unknown create result')
+  const add = dialog.getByRole('button', { name: 'Add and test', exact: true })
+  await add.click()
+  await expect(dialog.getByText('Creation response unavailable')).toBeVisible()
+  await add.click()
+  await expect(page.getByRole('heading', { name: 'Unknown create result', level: 1 })).toBeVisible()
+  expect(creationIds).toEqual([expect.any(String), creationIds[0]])
+  const matches = (await workspace.api('/api/mcps') as { id: string, name: string }[])
+    .filter(item => item.name === 'Unknown create result')
+  expect(matches.map(item => item.id)).toEqual([creationIds[0]])
+  expect(tests).toBe(0)
+})
+
+test('distinct entries in a pasted configuration keep separate creation identities', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const endpoint = { command: 'printf', args: ['shared-fixture'] }
+  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+    mcpServers: {
+      'shared-first': { ...endpoint, env: { FIRST: 'first' } },
+      'shared-second': { ...endpoint, env: { SECOND: 'second' } },
+    },
+  }))
+  await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  const saved = await workspace.api('/api/mcps') as { name: string, envKeys: string[] }[]
+  expect(saved.filter(item => ['Shared First', 'Shared Second'].includes(item.name)))
+    .toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'Shared First', envKeys: ['FIRST'] }),
+      expect.objectContaining({ name: 'Shared Second', envKeys: ['SECOND'] }),
+    ]))
+})
+
 test('a large catalogue requires the explicit tool policy before editing individual tools', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const created = await workspace.api('/api/mcps', 'POST', {

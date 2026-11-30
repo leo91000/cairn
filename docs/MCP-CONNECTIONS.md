@@ -37,7 +37,7 @@ Agents and external clients can use the manager's own MCP tools:
 | --- | --- | --- |
 | `list_mcps` | `read` | Inspect connections, authentication state and discovered tools |
 | `probe_mcp` | `manage` | Inspect an unsaved HTTP URL without credentials. Reports whether it answers, its sign-in mode, its name, its anonymous tool count and whether it needs private network access. Creates no connection and records an audit entry |
-| `create_mcp` | `manage` | Add an HTTP or command server |
+| `create_mcp` | `manage` | Add an HTTP or command server. Reuse the same random `creationId` when retrying an uncertain creation |
 | `update_mcp` | `manage` | Replace connection settings, preserving omitted secrets |
 | `test_mcp` | `manage` | Connect and discover tools. Command servers execute during testing. An optional revision restricts the test to one saved configuration |
 | `disconnect_mcp` | `manage` | Clear local credentials and invalidate remote grants |
@@ -48,6 +48,10 @@ Create a connection, test it, and assign its ID through `update_agent` with
 `access.mcps`. Read the agent first and preserve its other access fields: an
 explicit `access` replaces the complete policy. Omitted top-level agent fields
 retain their values. The main agent always receives every enabled connection.
+
+A create retry that returns a previously saved connection includes
+`replayedCreation: true`. The apps open or acknowledge the saved connection.
+You can run its test or sign-in from the connection page.
 
 For OAuth, creation returns a `managementUrl`. Open it in a signed-in browser
 and choose **Connect** on the saved connection. Consent stays bound to that

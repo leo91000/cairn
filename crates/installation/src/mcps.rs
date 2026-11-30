@@ -402,6 +402,7 @@ impl Mcps {
             has_client_secret: !secrets.client_secret().is_empty(),
             env_keys: secrets.env_keys(),
             callback_url: callback_url(s).await.unwrap_or_default(),
+            replayed_creation: false,
         };
         Ok(view)
     }
@@ -497,10 +498,22 @@ impl Mcps {
             enabled_tools: input.enabled_tools,
             ..Default::default()
         };
-        let id = existing.map_or_else(id, str::to_owned);
-        let _guard = self.lock(&id).await;
+        let creating = existing.is_none();
+        let id = existing
+            .map(str::to_owned)
+            .or(input.creation_id)
+            .unwrap_or_else(id);
+        let _guard = if creating {
+            None
+        } else {
+            Some(self.lock(&id).await)
+        };
         authorize.recheck().await?;
-        let previous = s.store.mcp_server(&id).await?;
+        let previous = if creating {
+            None
+        } else {
+            s.store.mcp_server(&id).await?
+        };
         if existing.is_some() && previous.is_none() {
             return Err(Error::not_found(NOT_FOUND));
         }
@@ -516,7 +529,7 @@ impl Mcps {
         let endpoint_changed = previous
             .as_ref()
             .is_some_and(|previous| !previous.same_endpoint(&server));
-        let mut secrets = if endpoint_changed {
+        let mut secrets = if creating || endpoint_changed {
             McpSecrets::default()
         } else {
             self.server_secrets(s, &id).await?
@@ -545,19 +558,37 @@ impl Mcps {
         server.revision = previous.as_ref().map_or(0, |p| p.revision) + 1;
         server.tools = previous.map(|p| p.tools).unwrap_or_default();
         server.reset_state(ConnectionState::Untested);
-        let record = server.clone();
         let secrets = s.vault.encrypt_bytes(&id, &serde_json::to_vec(&secrets)?)?;
         authorize.recheck().await?;
-        s.store
+        let (server, replayed_creation) = s.store
             .transaction(move |db| {
                 authorize.authorize(db)?;
-                db.save_mcp_server(&record)?;
+                if creating && let Some(previous) = db.mcp_server(&id)? {
+                    if previous.revision != 1
+                        || !previous.same_endpoint(&server)
+                        || previous.name != server.name
+                        || previous.command != server.command
+                        || previous.args != server.args
+                        || previous.allow_private_network != server.allow_private_network
+                        || previous.enabled != server.enabled
+                        || previous.enabled_tools != server.enabled_tools
+                    {
+                        return Err(Error::conflict(
+                            "This connection was already created and has different settings. Open it before making changes.",
+                        ));
+                    }
+                    return Ok((previous, true));
+                }
+                db.save_mcp_server(&server)?;
                 db.save_mcp_credentials(&id, &secrets)?;
                 cancel_pending(db, &id)?;
-                db.audit("mcp.saved", &json!({ "id": id }))
+                db.audit("mcp.saved", &json!({ "id": id }))?;
+                Ok((server, false))
             })
             .await?;
-        self.view(s, &server).await
+        let mut view = self.view(s, &server).await?;
+        view.replayed_creation = replayed_creation;
+        Ok(view)
     }
 
     pub async fn disconnect(&self, s: &Service, id: &str, remove: bool) -> Result<()> {
@@ -832,11 +863,11 @@ impl Mcps {
             },
             Ok(Ok(private_network)) => {
                 let mut client = crate::mcp_client::Client::anonymous(&server, authorize.clone())?;
+                let mut output = ProbeMcpOutput {
+                    private_network,
+                    ..ProbeMcpOutput::default()
+                };
                 let inspected = tokio::time::timeout_at(deadline, async {
-                    let mut output = ProbeMcpOutput {
-                        private_network,
-                        ..ProbeMcpOutput::default()
-                    };
                     let tools = async {
                         client.negotiate_http().await?;
                         output.reachable = true;
@@ -876,16 +907,14 @@ impl Mcps {
                             output.error = failure_message(&error).to_owned();
                         }
                     }
-                    output
                 })
                 .await;
                 // Attempt to close any upstream session even after a catalogue error.
                 let _ = tokio::time::timeout_at(deadline, client.close_catalog_refresh()).await;
-                inspected.unwrap_or_else(|_| ProbeMcpOutput {
-                    private_network,
-                    error: PROBE_TIMED_OUT.to_owned(),
-                    ..ProbeMcpOutput::default()
-                })
+                if inspected.is_err() {
+                    output.error = PROBE_TIMED_OUT.to_owned();
+                }
+                output
             }
             Ok(Err(error)) => ProbeMcpOutput {
                 error: failure_message(&error).to_owned(),

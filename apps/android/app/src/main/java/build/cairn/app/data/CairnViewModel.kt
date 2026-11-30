@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
@@ -51,6 +52,8 @@ fun segment(value: String): String = java.net.URLEncoder.encode(value, "UTF-8").
 
 private fun ModelCatalog.withCachedInventory(cached: ModelCatalog): ModelCatalog =
     if (connected == true && stale && models.isEmpty()) copy(models = cached.models) else this
+
+internal class McpSignIn(val id: String?)
 
 data class Workspace(
     val ready: Boolean = false,
@@ -173,6 +176,9 @@ internal constructor(
 
     private val mutable = MutableStateFlow(Workspace())
     val state = mutable.asStateFlow()
+    // Null means there is no in-process tracking yet. McpSignIn(null) means it has settled.
+    internal val mcpSignIn = MutableStateFlow<McpSignIn?>(null)
+    internal val mcpSignInLock = Mutex()
     private var recovery: kotlinx.coroutines.Job? = null
     private var connection: CairnApi? = null
         set(value) {
@@ -277,6 +283,7 @@ internal constructor(
         routeCollection = null
         clearReads()
         clearDrafts()
+        if (mcpSignIn.value != null) mcpSignIn.value = McpSignIn(null)
 
         if (forgetSession) {
             connection?.clearSession()

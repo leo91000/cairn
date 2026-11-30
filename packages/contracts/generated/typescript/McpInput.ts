@@ -4,6 +4,10 @@ import type { McpEnvironment } from './McpEnvironment'
 import type { Transport } from './Transport'
 
 export interface McpInput {
+/**
+ * A stable UUID for retrying creation when the response may have been lost.
+ */
+  creationId?: string
   name: string
   transport: Transport
   url: string
@@ -19,4 +23,5 @@ export interface McpInput {
   clientSecret?: string
   env?: McpEnvironment
   removeEnv: Array<string>
+
 }

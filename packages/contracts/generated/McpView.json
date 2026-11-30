@@ -156,6 +156,10 @@
       "default": "",
       "type": "string"
     },
+    "replayedCreation": {
+      "description": "This create request returned a connection committed by an earlier attempt.",
+      "type": "boolean"
+    },
     "revision": {
       "default": 0,
       "format": "uint64",

@@ -157,6 +157,9 @@ pub struct McpView {
     pub signed_in: bool,
     pub env_keys: Vec<String>,
     pub callback_url: String,
+    /// This create request returned a connection committed by an earlier attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed_creation: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
@@ -172,6 +175,15 @@ pub struct McpEnvironment(
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpInput {
+    /// A stable UUID for retrying creation when the response may have been lost.
+    #[serde(
+        default,
+        deserialize_with = "mcp_creation_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Uuid>")]
+    #[ts(optional)]
+    pub creation_id: Option<String>,
     #[schemars(length(min = 1, max = 100))]
     pub name: String,
     #[serde(default)]
@@ -268,6 +280,7 @@ fn explicit_tools<'de, D: serde::Deserializer<'de>>(
 impl From<McpReplacementInput> for McpInput {
     fn from(input: McpReplacementInput) -> Self {
         Self {
+            creation_id: None,
             name: input.name,
             transport: input.transport,
             url: input.url,
@@ -419,6 +432,18 @@ fn mcp_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D
     let id = String::deserialize(deserializer)?;
     Uuid::parse_str(&id).map_err(serde::de::Error::custom)?;
     Ok(id)
+}
+
+fn mcp_creation_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let Some(id) = Option::<Uuid>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if id.get_version() != Some(uuid::Version::Random) {
+        return Err(serde::de::Error::custom("creationId must be a random UUID"));
+    }
+    Ok(Some(id.to_string()))
 }
 
 fn mcp_revision<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {

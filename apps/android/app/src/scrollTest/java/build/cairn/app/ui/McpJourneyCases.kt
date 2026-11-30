@@ -164,6 +164,9 @@ abstract class McpJourneyCases {
         val requests = CopyOnWriteArrayList<String>()
         /** Starting a browser sign-in fails, after the connection was created. */
         @Volatile var failConnect = false
+        @Volatile var holdCallback = false
+        @Volatile var failReplyAfterCreate = false
+        val createdByRequest = java.util.concurrent.ConcurrentHashMap<String, Mcp>()
         /** After a creation, listing connections fails until a test clears it. */
         @Volatile var failListAfterCreate = false
         @Volatile var failListAfterUpdate = false
@@ -226,6 +229,14 @@ abstract class McpJourneyCases {
                             )
                         path == "/api/installations/fixture/api/mcps" -> {
                             val input = wireJson.decodeFromString(McpInput.serializer(), body)
+                            val previous = input.creationId?.let(fixture.createdByRequest::get)
+                            if (previous != null)
+                                return MockResponse()
+                                    .setBody(
+                                        wireJson.encodeToString(
+                                            previous.copy(replayedCreation = true)
+                                        )
+                                    )
                             fixture.heldCreates[input.url]?.await(
                                 30,
                                 java.util.concurrent.TimeUnit.SECONDS,
@@ -254,6 +265,13 @@ abstract class McpJourneyCases {
                                     revision = 1,
                                 )
                             fixture.mcps += created
+                            input.creationId?.let { fixture.createdByRequest[it] = created }
+                            if (fixture.failReplyAfterCreate) {
+                                fixture.failReplyAfterCreate = false
+                                return MockResponse()
+                                    .setResponseCode(502)
+                                    .setBody("""{"error":"Réponse de création perdue."}""")
+                            }
                             if (fixture.failListAfterCreate) fixture.failList = true
                             wireJson.encodeToString(created)
                         }
@@ -309,6 +327,8 @@ abstract class McpJourneyCases {
                                     wireJson.encodeToString(
                                         BeginMcpOutput("https://provider.example/authorize")
                                     )
+                                action == "callback" && fixture.holdCallback ->
+                                    wireJson.encodeToString(McpConnectionStatus(true, null))
                                 action == "callback" -> {
                                     fixture.mcps[index] = current.copy(state = "connected")
                                     wireJson.encodeToString(McpConnectionStatus(false, "connected"))
@@ -590,6 +610,42 @@ abstract class McpJourneyCases {
             assertEquals("mcps/00000000-0000-4000-8000-00000000b002?section=&oauth=", opened.last())
             waitForTag("mcp-page")
             compose.onNodeWithText("401 Unauthorized").assertExists()
+        }
+
+    @Test
+    fun aPendingSignInSurvivesOpeningTheConnectionAndGoingBack() =
+        journey("mcps", mcps = listOf(linear), prepare = { holdCallback = true }) { fixture, opened
+            ->
+            waitForTag("mcp-${linear.id}")
+            compose.onNodeWithText("Se connecter").performClick()
+            waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+            compose.onNodeWithTag("mcp-${linear.id}").performClick()
+            waitForTag("mcp-page")
+            assertEquals(mcpRoute(linear.id, signingIn = true), opened.last())
+            compose.onNodeWithContentDescription("Retour").performClick()
+            waitForTag("mcp-${linear.id}")
+            fixture.holdCallback = false
+            waitForText("MCP connecté.")
+        }
+
+    @Test
+    fun retryingALostCreationReplyUsesTheSameIdentity() =
+        journey("mcps", mcps = listOf(files), prepare = { failReplyAfterCreate = true }) {
+            fixture,
+            _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput("printf retry-fixture")
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForText("Réponse de création perdue.")
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForTag("mcp-page")
+            val identities = fixture.bodies("POST /mcps").map { it["creationId"] }
+            assertEquals(2, identities.size)
+            assertNotNull(identities.first())
+            assertEquals(identities.first(), identities.last())
+            assertEquals(2, fixture.mcps.size)
         }
 
     @Test

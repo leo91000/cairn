@@ -332,6 +332,40 @@ async fn probe_stops_a_catalogue_with_continuous_empty_pages() {
 }
 
 #[tokio::test]
+async fn a_probe_deadline_keeps_a_completed_handshake() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let listing = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (origin, _server) = common::serve_locally(Router::new().route(
+        "/mcp",
+        post({
+            let listing = listing.clone();
+            move |request: Json<Value>| {
+                let listing = listing.clone();
+                async move {
+                    if request["method"] == "tools/list" {
+                        listing.notify_one();
+                        return std::future::pending::<Response>().await;
+                    }
+                    modern(request).await
+                }
+            }
+        }),
+    ))
+    .await;
+    let inspecting = tokio::spawn(async move { probe(&s, format!("{origin}/mcp"), true).await });
+    listing.notified().await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+
+    let answer = inspecting.await.unwrap();
+    assert!(answer.reachable);
+    assert_eq!(answer.name, "modern-fixture");
+    assert_eq!(answer.tool_count, None);
+    assert_eq!(answer.error, "The server took too long to answer.");
+}
+
+#[tokio::test]
 async fn probe_reports_private_endpoints_before_connecting() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
@@ -408,4 +442,41 @@ async fn a_refused_token_remains_a_connection_error_with_an_access_reason() {
     let view = s.mcps.test(&s, item["id"].as_str().unwrap()).await.unwrap();
     assert_eq!(view.server.state, cairn_contracts::ConnectionState::Error);
     assert_eq!(view.server.error, "The MCP server refused access.");
+}
+
+#[tokio::test]
+async fn a_creation_id_deduplicates_concurrent_retries() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let id = uuid::Uuid::new_v4();
+    let input = json!({
+        "creationId": id,
+        "name": "Retried connection",
+        "transport": "stdio",
+        "command": "node",
+        "args": ["fixture.js"],
+    });
+    let (first, second) = tokio::join!(
+        s.mcp_fixture(input.clone(), None),
+        s.mcp_fixture(input.clone(), None),
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first["id"], id.to_string());
+    assert_eq!(second["revision"], 1);
+    let replayed = [first, second]
+        .iter()
+        .filter(|view| view["replayedCreation"] == true)
+        .count();
+    assert_eq!(replayed, 1);
+    assert_eq!(s.mcps.list(&s).await.unwrap().len(), 1);
+
+    let mut changed = input;
+    changed["command"] = json!("printf");
+    assert!(
+        s.mcp_fixture(changed, None)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
 }
