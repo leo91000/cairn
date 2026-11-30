@@ -344,6 +344,27 @@ class McpInputTest {
             parseMcpInput("""{"mcpServers":{"a":{"command":"npx","args":["-y", pkg]}}}"""),
         )
         assertTrue(
+            parseMcpInput("""{"mcpServers":{"a":{"command": BAD, "command":"server"}}}""")
+                is McpPaste.Invalid
+        )
+        assertTrue(
+            parseMcpInput("""{"mcpServers":{"a":{"command": 01, "command":"server"}}}""")
+                is McpPaste.Invalid
+        )
+        for (separator in listOf('\n', '\t')) {
+            assertTrue(
+                parseMcpInput(
+                    """{"mcpServers":{"a":{"command":"npx","args":["before${separator}after"]}}}"""
+                )
+                    is McpPaste.Invalid
+            )
+        }
+        val escaped =
+            config(
+                """{"mcpServers":{"a":{"command":"npx","args":["before\nafter","before\tafter"]}}}"""
+            )
+        assertEquals(listOf("before\nafter", "before\tafter"), escaped.drafts.single().args)
+        assertTrue(
             parseMcpInput(
                 """{"mcpServers":{"a":{"command":"npx","args":["-y"],"timeout":1.5e3,"disabled":false,"cwd":null}}}"""
             )

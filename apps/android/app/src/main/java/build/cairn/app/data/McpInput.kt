@@ -462,7 +462,7 @@ fun parseMcpInput(text: String): McpPaste {
     if (input.startsWith("{")) {
         val root =
             try {
-                wireJson.parseToJsonElement(input).takeIf(::strictJson)
+                input.takeIf(::strictJsonTokens)?.let(wireJson::parseToJsonElement)
             } catch (_: Exception) {
                 null
             }
@@ -665,18 +665,64 @@ private fun argumentsHoldSecret(args: List<String>): Boolean =
         }
     }
 
-/** A JSON tree with only proper literals, as `JSON.parse` requires: no bare words. */
-private fun strictJson(element: JsonElement): Boolean =
-    when (element) {
-        is JsonObject -> element.values.all(::strictJson)
-        is JsonArray -> element.all(::strictJson)
-        is JsonNull -> true
-        is JsonPrimitive ->
-            element.isString ||
-                element.content == "true" ||
-                element.content == "false" ||
-                Regex("-?(0|[1-9]\\d*)(\\.\\d+)?([eE][+-]?\\d+)?").matches(element.content)
+private val JSON_NUMBER = Regex("-?(0|[1-9]\\d*)(\\.\\d+)?([eE][+-]?\\d+)?")
+private const val JSON_VALUE_END = " \t\r\n,]}"
+
+/** Validate original tokens before Kotlin JSON parsing can replace duplicate keys. */
+private fun strictJsonTokens(text: String): Boolean {
+    var cursor = 0
+    while (cursor < text.length) {
+        when (text[cursor]) {
+            in " \t\r\n{}[],:" -> cursor++
+            '"' -> cursor = jsonStringEnd(text, cursor + 1) ?: return false
+            else -> {
+                val end =
+                    when (text[cursor]) {
+                        't' -> if (text.startsWith("true", cursor)) cursor + 4 else return false
+                        'f' -> if (text.startsWith("false", cursor)) cursor + 5 else return false
+                        'n' -> if (text.startsWith("null", cursor)) cursor + 4 else return false
+                        '-',
+                        in '0'..'9' ->
+                            JSON_NUMBER.matchAt(text, cursor)?.range?.last?.plus(1) ?: return false
+                        else -> return false
+                    }
+                if (end < text.length && text[end] !in JSON_VALUE_END) return false
+                cursor = end
+            }
+        }
     }
+    return true
+}
+
+private fun jsonStringEnd(text: String, start: Int): Int? {
+    var cursor = start
+    while (cursor < text.length) {
+        when (text[cursor++]) {
+            '"' -> return cursor
+            in '\u0000'..'\u001f' -> return null
+            '\\' -> {
+                when (text.getOrNull(cursor++)) {
+                    '"',
+                    '\\',
+                    '/',
+                    'b',
+                    'f',
+                    'n',
+                    'r',
+                    't' -> Unit
+                    'u' ->
+                        repeat(4) {
+                            val digit = text.getOrNull(cursor++) ?: return null
+                            if (digit !in '0'..'9' && digit.lowercaseChar() !in 'a'..'f')
+                                return null
+                        }
+                    else -> return null
+                }
+            }
+        }
+    }
+    return null
+}
 
 /**
  * The address is a local or private network one, by name: the server confirms after resolving it.

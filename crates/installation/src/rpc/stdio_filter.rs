@@ -1,9 +1,22 @@
 use super::{BufReader, Error, ReadFailure, Result, read_frame_with_limit};
 use serde_json::{Value, json};
-use std::{collections::HashSet, os::fd::AsFd, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::HashSet,
+    fs::File,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::fs::FileTypeExt,
+    },
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncWrite, AsyncWriteExt},
-    net::unix::pipe::{Receiver, Sender},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::{
+        UnixStream,
+        unix::pipe::{Receiver, Sender},
+    },
     process::Command,
     sync::Mutex,
 };
@@ -36,6 +49,28 @@ fn transport_error(error: ReadFailure) -> Error {
     }
 }
 
+fn socket(file: File) -> Result<UnixStream> {
+    let stream = std::os::unix::net::UnixStream::from(OwnedFd::from(file));
+    stream.set_nonblocking(true)?;
+    Ok(UnixStream::from_std(stream)?)
+}
+
+fn inherited_input() -> Result<Box<dyn AsyncRead + Unpin + Send>> {
+    let file = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    if file.metadata()?.file_type().is_socket() {
+        return Ok(Box::new(socket(file)?));
+    }
+    Ok(Box::new(Receiver::from_file(file)?))
+}
+
+fn inherited_output() -> Result<Box<dyn AsyncWrite + Unpin + Send>> {
+    let file = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+    if file.metadata()?.file_type().is_socket() {
+        return Ok(Box::new(socket(file)?));
+    }
+    Ok(Box::new(Sender::from_file(file)?))
+}
+
 /// Run a command MCP in the caller's environment while enforcing its saved live tool allowlist.
 pub async fn serve_filtered_mcp(
     selection: &Path,
@@ -44,10 +79,8 @@ pub async fn serve_filtered_mcp(
     stop: CancellationToken,
 ) -> Result<i32> {
     let allowed: HashSet<String> = serde_json::from_slice(&tokio::fs::read(selection).await?)?;
-    let input = Receiver::from_owned_fd(std::io::stdin().as_fd().try_clone_to_owned()?)?;
-    let replies = Mutex::new(Sender::from_owned_fd(
-        std::io::stdout().as_fd().try_clone_to_owned()?,
-    )?);
+    let input = inherited_input()?;
+    let replies = Mutex::new(inherited_output()?);
     let mut child = Command::new(executable)
         .args(args)
         .stdin(Stdio::piped())

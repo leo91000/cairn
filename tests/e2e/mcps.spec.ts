@@ -889,11 +889,10 @@ test('a late probe keeps an uncertain batch creation on the original settings', 
       return route.fulfill({ status: 502, json: { error: 'List unavailable' } })
     if (request.method() === 'POST') {
       const input = request.postDataJSON()
-      if (input.name === 'Import First')
-        await releaseCreate.promise
       if (input.name === 'Import Second') {
         secondAttempts.push(input)
         if (secondAttempts.length === 1) {
+          await releaseCreate.promise
           const response = await route.fetch()
           expect(response.ok()).toBe(true)
           listUnavailable = true
@@ -917,12 +916,15 @@ test('a late probe keeps an uncertain batch creation on the original settings', 
     }))
     await expect(dialog.getByText('Checking how each server signs in…')).toBeVisible()
     await page.clock.fastForward(8000)
-    const firstCreation = page.waitForRequest(request => request.url().endsWith('/mcps') && request.method() === 'POST')
+    const secondCreation = page.waitForRequest(request => request.url().endsWith('/mcps')
+      && request.method() === 'POST' && request.postDataJSON().name === 'Import Second')
     await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
-    await firstCreation
+    await secondCreation
     await expect(dialog.getByLabel('Server URL, command or JSON config')).toBeDisabled()
+    const probeReply = page.waitForResponse(response => response.url().endsWith('/mcps/probe'))
     releaseProbe.resolve()
-    await expect(dialog.getByText('1 to fill', { exact: true })).toBeVisible()
+    await probeReply
+    await expect(dialog.getByText('1 to fill', { exact: true })).toBeHidden()
     releaseCreate.resolve()
     await expect(dialog.getByText('Creation response unavailable')).toBeVisible()
     await expect(dialog.getByText('1 to fill', { exact: true })).toBeHidden()

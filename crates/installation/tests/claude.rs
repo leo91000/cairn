@@ -1089,8 +1089,19 @@ fn explicit_provider_and_sandbox_arguments_preserve_boundaries() {
 
 #[tokio::test]
 async fn selected_claude_command_mcp_tools_filter_the_live_catalogue_and_calls() {
-    use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    verify_stdio_tool_selection(false).await;
+    verify_stdio_tool_selection(true).await;
+}
+
+async fn verify_stdio_tool_selection(use_sockets: bool) {
+    use std::{
+        os::{fd::OwnedFd, unix::net::UnixStream as StdUnixStream},
+        process::Stdio,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+        net::UnixStream,
+    };
 
     let root = TempDir::new().unwrap();
     let selection = root.path().join("tools.json");
@@ -1106,17 +1117,40 @@ async fn selected_claude_command_mcp_tools_filter_the_live_catalogue_and_calls()
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\n')
         })
     "#;
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"));
+    command
         .arg("mcp-stdio-allowlist")
         .arg(&selection)
         .args(["node", "--eval", fixture])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        .kill_on_drop(true);
+    let sockets = if use_sockets {
+        let (input, child_input) = StdUnixStream::pair().unwrap();
+        let (output, child_output) = StdUnixStream::pair().unwrap();
+        input.set_nonblocking(true).unwrap();
+        output.set_nonblocking(true).unwrap();
+        command
+            .stdin(Stdio::from(OwnedFd::from(child_input)))
+            .stdout(Stdio::from(OwnedFd::from(child_output)));
+        Some((input, output))
+    } else {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        None
+    };
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let (mut input, output): (Box<dyn AsyncWrite + Unpin>, Box<dyn AsyncRead + Unpin>) =
+        if let Some((input, output)) = sockets {
+            (
+                Box::new(UnixStream::from_std(input).unwrap()),
+                Box::new(UnixStream::from_std(output).unwrap()),
+            )
+        } else {
+            (
+                Box::new(child.stdin.take().unwrap()),
+                Box::new(child.stdout.take().unwrap()),
+            )
+        };
+    let mut output = BufReader::new(output).lines();
     for (request, expected) in [
         (
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
