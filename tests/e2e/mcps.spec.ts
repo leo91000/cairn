@@ -756,6 +756,44 @@ test('a late probe preserves the settings for retrying an ambiguous creation', a
   }
 })
 
+isolatedWorkspaceTest('switching away from an uncertain single create requires checking the list before retry', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let posts = 0
+  await page.route('**/mcps/probe', route => route.fulfill({
+    json: {
+      auth: 'oauth',
+      error: '',
+      name: 'Detected OAuth',
+      privateNetwork: false,
+      reachable: true,
+      toolCount: 1,
+    },
+  }))
+  await page.route(/\/api\/mcps$/, async (route) => {
+    if (route.request().method() !== 'POST')
+      return route.continue()
+    posts++
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    return route.fulfill({ status: 502, json: { error: 'Creation response unavailable' } })
+  })
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const first = 'https://interrupted.example.test/first'
+  await paste.fill(first)
+  await dialog.getByRole('button', { name: 'Add and sign in', exact: true }).click()
+  await expect(dialog.getByText('Creation response unavailable')).toBeVisible()
+  await paste.fill('https://interrupted.example.test/second')
+  await expect(dialog.getByRole('button', { name: 'Add and sign in', exact: true })).toBeEnabled()
+  await paste.fill(first)
+  await expect(dialog.getByText(/Close the form and check the MCP list/)).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeDisabled()
+  expect(posts).toBe(1)
+})
+
 test('distinct entries in a pasted configuration keep separate creation identities', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   let secondAttempt = false
@@ -1338,6 +1376,44 @@ isolatedWorkspaceTest('discarding a draft continues the original browser Back na
   await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
 })
 
+isolatedWorkspaceTest('a created connection page can render before the list recovers', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let listUnavailable = false
+  let created: Record<string, unknown> | undefined
+  await page.route(/\/api\/mcps$/, async (route) => {
+    if (route.request().method() === 'GET') {
+      if (listUnavailable)
+        return route.fulfill({ status: 502, json: { error: 'List unavailable' } })
+      return route.continue()
+    }
+
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    created = await response.json()
+    listUnavailable = true
+    return route.fulfill({ response })
+  })
+  await page.route('**/test-at-revision', route => route.fulfill({
+    json: {
+      ...created,
+      state: 'connected',
+      checkedAt: Date.now(),
+      tools: [],
+    },
+  }))
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Server URL, command or JSON config').fill('printf detail-fixture')
+  await dialog.getByLabel('Name', { exact: true }).fill('Created during list outage')
+  await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Created during list outage', level: 1 })).toBeVisible()
+  await expect(connectionState(page)).toHaveText('Connected')
+  await page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Server/ }).click()
+  await expect(page.getByLabel('Command', { exact: true })).toHaveValue('printf')
+})
+
 test('a lower-revision list does not change the displayed settings or the discard baseline', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.setViewportSize({ width: 1200, height: 900 })
@@ -1390,6 +1466,7 @@ isolatedWorkspaceTest('a replacement token follows its endpoint and automatic te
   const nav = page.getByRole('navigation', { name: 'MCP sections' })
   const token = page.getByLabel('API token', { exact: true })
   await token.fill('first-endpoint-fixture-token')
+  await expect(page.getByRole('button', { name: 'Test now', exact: true })).toBeDisabled()
   await nav.getByRole('button', { name: /^Server/ }).click()
   await expect(page.getByLabel('Command', { exact: true })).toHaveCount(0)
   await page.getByLabel('Server URL', { exact: true }).fill('https://endpoint.example.test/second')
@@ -1420,13 +1497,18 @@ isolatedWorkspaceTest('a replacement token follows its endpoint and automatic te
       },
     })
     await route.continue()
-  })
+  }, { times: 1 })
 
   const response = page.waitForResponse(response => response.url().endsWith('/test-at-revision'))
   await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
   expect((await response).status()).toBe(409)
   const saved = (await workspace.api('/api/mcps')).find((item: { id: string }) => item.id === created.id)
   expect(saved).toMatchObject({ transport: 'stdio', state: 'untested', checkedAt: null })
+  const manual = page.waitForResponse(response => response.url().endsWith('/test-at-revision'))
+  await page.getByRole('button', { name: 'Test now', exact: true }).click()
+  const refused = await manual
+  expect(refused.status()).toBe(409)
+  expect(refused.request().postDataJSON().revision).toBe(created.revision + 1)
 })
 
 isolatedWorkspaceTest('automatic sign-in stops if the new connection was replaced before it starts', async ({ page, workspace }) => {

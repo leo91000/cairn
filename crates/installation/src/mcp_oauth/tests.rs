@@ -25,16 +25,34 @@ async fn advertised_private_metadata_requires_the_private_network_grant() {
         .unwrap_err();
     assert!(network::requires_private_network(&error));
 
-    let (origin, _task) = common::serve_locally(axum::Router::new().route(
-        "/metadata",
-        axum::routing::get(|| async {
-            axum::Json(json!({
-                "resource": "https://public.example.test/mcp",
-                "authorization_servers": ["https://issuer.example.test/"],
-            }))
-        }),
-    ))
-    .await;
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = axum::Router::new()
+        .route(
+            "/metadata",
+            axum::routing::get(
+                |axum::extract::State(origin): axum::extract::State<String>| async move {
+                    axum::Json(json!({
+                        "resource": "https://public.example.test/mcp",
+                        "authorization_servers": [origin],
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            axum::routing::get(
+                |axum::extract::State(origin): axum::extract::State<String>| async move {
+                    axum::Json(json!({
+                        "issuer": origin,
+                        "authorization_endpoint": format!("{origin}/authorize"),
+                        "token_endpoint": format!("{origin}/token"),
+                    }))
+                },
+            ),
+        )
+        .with_state(origin.clone());
+    let _task = common::serve(listener, app);
     challenge.insert(
         reqwest::header::WWW_AUTHENTICATE,
         format!(r#"Bearer resource_metadata="{origin}/metadata""#)

@@ -27,7 +27,12 @@ import {
   Search,
   TriangleAlert,
 } from '../icons'
-import { oauthMessages, signIn, testConnection } from '../mcp-actions'
+import {
+  mcpActionRevision,
+  oauthMessages,
+  signIn,
+  testConnection,
+} from '../mcp-actions'
 import {
   agentsWithAccess,
   checkedLabel,
@@ -123,9 +128,9 @@ async function run(item: McpView, kind: 'test' | 'connect') {
   error.value = ''
   try {
     if (kind === 'connect')
-      await signIn(item.id)
+      await signIn(item.id, mcpActionRevision(item))
     else
-      await testConnection(item.id)
+      await testConnection(item.id, mcpActionRevision(item))
   }
   catch (e) {
     error.value = (e as Error).message

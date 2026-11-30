@@ -254,41 +254,20 @@ pub(crate) async fn verify_oauth_metadata(
 ) -> Result<bool> {
     let (endpoint, resource) = resource_endpoint(server)?;
     let advertised = advertised_metadata(challenge)?;
-    let metadata =
-        protected_resource(server, &endpoint, &resource, advertised, authorize.clone()).await?;
-    authorize.recheck().await?;
-    let mut private_network = metadata.private_network
-        || network::private_endpoint(&metadata.authorization_server)
-            .await
-            .is_ok_and(|private| private);
-    if !private_network {
-        match authorization_metadata(server, &metadata.authorization_server, authorize.clone())
-            .await
-        {
-            Ok(issuer) => {
-                // Registration is an optional client path. Its network policy is enforced
-                // only when sign-in selects dynamic client registration.
-                for key in ["authorization_endpoint", "token_endpoint"] {
-                    let url = text(&issuer, key);
-                    if url.is_empty() {
-                        continue;
-                    }
-                    authorize.recheck().await?;
-                    if network::private_endpoint(url)
-                        .await
-                        .is_ok_and(|private| private)
-                    {
-                        private_network = true;
-                        break;
-                    }
-                }
-            }
-            Err(error) if network::requires_private_network(&error) => return Err(error),
-            Err(_) => {}
-        }
-    }
-    if private_network && !server.allow_private_network {
-        return Err(network::private_network_disabled());
+    let (_, private_network) =
+        load_oauth_candidate(server, &endpoint, &resource, advertised, authorize).await?;
+    Ok(private_network)
+}
+
+async fn authorization_endpoints_are_private(
+    issuer: &Value,
+    authorize: &Authorization,
+) -> Result<bool> {
+    // Registration is optional. Its policy is enforced when the client uses that path.
+    let mut private_network = false;
+    for key in ["authorization_endpoint", "token_endpoint"] {
+        authorize.recheck().await?;
+        private_network |= network::private_endpoint(text(issuer, key)).await?;
     }
     Ok(private_network)
 }
@@ -312,10 +291,36 @@ fn resource_endpoint(server: &McpServer) -> Result<(url::Url, String)> {
     Ok((endpoint, resource))
 }
 
-async fn protected_resource_of(
+async fn load_oauth_candidate(
     server: &McpServer,
+    endpoint: &url::Url,
+    resource: &str,
+    advertised: Option<String>,
     authorize: Authorization,
-) -> Result<ProtectedResourceMetadata> {
+) -> Result<(OAuthDiscovery, bool)> {
+    let resource =
+        protected_resource(server, endpoint, resource, advertised, authorize.clone()).await?;
+    let issuer =
+        authorization_metadata(server, &resource.authorization_server, authorize.clone()).await?;
+    authorize.recheck().await?;
+    let private_issuer = network::private_endpoint(&resource.authorization_server).await?;
+    let private_endpoints = authorization_endpoints_are_private(&issuer, &authorize).await?;
+    let private_network = resource.private_network || private_issuer || private_endpoints;
+    if private_network && !server.allow_private_network {
+        return Err(network::private_network_disabled());
+    }
+    Ok((
+        OAuthDiscovery {
+            authorization_server_url: resource.authorization_server,
+            resource_metadata_url: resource.url,
+            resource_metadata: resource.document,
+            authorization_server_metadata: issuer,
+        },
+        private_network,
+    ))
+}
+
+async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<OAuthDiscovery> {
     let (endpoint, resource) = resource_endpoint(server)?;
     let (initial_metadata, initial_error) = match probe(server, &resource, authorize.clone()).await
     {
@@ -323,12 +328,14 @@ async fn protected_resource_of(
             metadata,
             denied: true,
         }) => {
-            return protected_resource(server, &endpoint, &resource, metadata, authorize).await;
+            return load_oauth_candidate(server, &endpoint, &resource, metadata, authorize)
+                .await
+                .map(|(discovery, _)| discovery);
         }
         Ok(DiscoveryAdvertisement { metadata, .. }) => {
             // Verified discovery is enough to start consent. A public tool catalogue is
             // optional and can be slower than the client's sign-in request deadline.
-            match protected_resource(
+            match load_oauth_candidate(
                 server,
                 &endpoint,
                 &resource,
@@ -337,7 +344,7 @@ async fn protected_resource_of(
             )
             .await
             {
-                Ok(metadata) => return Ok(metadata),
+                Ok((discovery, _)) => return Ok(discovery),
                 Err(error) => (metadata, Some(error)),
             }
         }
@@ -364,7 +371,9 @@ async fn protected_resource_of(
     {
         return Err(error);
     }
-    protected_resource(server, &endpoint, &resource, advertised, authorize).await
+    load_oauth_candidate(server, &endpoint, &resource, advertised, authorize)
+        .await
+        .map(|(discovery, _)| discovery)
 }
 
 async fn discover(
@@ -372,15 +381,7 @@ async fn discover(
     server: &McpServer,
     authorize: Authorization,
 ) -> Result<OAuthDiscovery> {
-    let resource = protected_resource_of(server, authorize.clone()).await?;
-    let metadata =
-        authorization_metadata(server, &resource.authorization_server, authorize.clone()).await?;
-    let discovery = OAuthDiscovery {
-        authorization_server_url: resource.authorization_server,
-        resource_metadata_url: resource.url,
-        resource_metadata: resource.document,
-        authorization_server_metadata: metadata,
-    };
+    let discovery = discover_oauth(server, authorize.clone()).await?;
     let stored = discovery.clone();
     authorize.recheck().await?;
     s.mcps

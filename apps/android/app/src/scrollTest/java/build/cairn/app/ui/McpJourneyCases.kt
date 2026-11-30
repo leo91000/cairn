@@ -886,6 +886,45 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun returningToAnUncertainUrlRequiresCheckingTheList() {
+        val first = "https://interrupted.example.test/first"
+        val second = "https://interrupted.example.test/second"
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                failReplyAfterCreate = true
+                val detected =
+                    ProbeMcpOutput(
+                        auth = "oauth",
+                        error = "",
+                        name = "OAuth détecté",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = 1,
+                    )
+                probes[first] = detected
+                probes[second] = detected
+            },
+        ) { fixture, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            val paste = compose.onNodeWithTag("mcp-paste")
+            paste.performTextInput(first)
+            waitForText("Ajouter et se connecter")
+            compose.onNodeWithText("Ajouter et se connecter").performClick()
+            waitForText("Réponse de création perdue.")
+            paste.performTextReplacement(second)
+            waitForText("Ajouter et se connecter")
+            paste.performTextReplacement(first)
+            waitForText("Fermez ce formulaire et vérifiez la liste.", substring = true)
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            assertEquals(1, fixture.bodies("POST /mcps").size)
+        }
+    }
+
+    @Test
     fun aLateProbePreservesTheSettingsForRetryingALostCreationReply() {
         val url = "https://retry-fixture.example.com/mcp"
         val release = java.util.concurrent.CountDownLatch(1)
@@ -1604,6 +1643,9 @@ abstract class McpJourneyCases {
                 !model.state.value.busy
             }
             assertNull(model.state.value.error)
+            val tested = model.state.value.mcps.single()
+            assertEquals("connected", tested.state)
+            assertEquals(listOf("ping"), tested.tools.map { it.name })
         }
 
     @Test
@@ -1686,6 +1728,7 @@ abstract class McpJourneyCases {
                 fixture.focusedContent
             }
             compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithText("Tester").assertIsNotEnabled()
             compose.onNodeWithTag("mcp-tile-agents").performClick()
             waitForTag("mcp-agent-$writer")
             val before = opened.size
@@ -2514,8 +2557,9 @@ abstract class McpJourneyCases {
             }
             assertEquals("mcps/00000000-0000-4000-8000-0000000c0001?section=&oauth=", opened.last())
             assertEquals(1, fixture.bodies("POST /mcps").size)
-            fixture.failList = false
             waitForTag("mcp-page")
+            waitForText("Playwright")
+            fixture.failList = false
         }
 
     @Test

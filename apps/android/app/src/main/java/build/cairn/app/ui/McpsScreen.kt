@@ -40,6 +40,7 @@ import build.cairn.contracts.cancelMcpConnection
 import build.cairn.contracts.mcpConnectionStatus
 import build.cairn.contracts.testMcp
 import build.cairn.contracts.testMcpAtRevision
+import kotlinx.serialization.builtins.serializer
 
 internal fun browse(context: Context, url: String) {
     val uri = url.toUri()
@@ -111,9 +112,17 @@ internal fun <T> rememberInMemory(key: String, saved: MutableState<T>): MutableS
     return state
 }
 
-internal fun <T> jsonStateSaver(serializer: kotlinx.serialization.KSerializer<T>) =
+internal fun <T> jsonStateSaver(
+    serializer: kotlinx.serialization.KSerializer<T>,
+    fallback: (T) -> T? = { null },
+) =
     androidx.compose.runtime.saveable.Saver<MutableState<T>, String>(
-        save = { wireJson.encodeToString(serializer, it.value) },
+        save = { state ->
+            boundedMcpSavedText(wireJson.encodeToString(serializer, state.value))
+                ?: fallback(state.value)?.let {
+                    boundedMcpSavedText(wireJson.encodeToString(serializer, it))
+                }
+        },
         restore = { mutableStateOf(wireJson.decodeFromString(serializer, it)) },
     )
 
@@ -174,18 +183,22 @@ internal fun Mcp.signInLabel() =
 internal fun Throwable.isMissingMcpRevisionTest() =
     this is ApiException && status == 404 && message == "Not found"
 
+/** Previous managers omit signedIn and use the original direct action routes. */
+internal fun Mcp.actionRevision() = revision.takeIf { signedIn != null }
+
 /** Tests a connection, refreshes the workspace and says what it found. */
 internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? = null): Mcp {
+    val target = api
     val result =
         try {
-            if (revision == null) api.testMcp(McpIdInput(id))
-            else api.testMcpAtRevision(TestMcpAtRevisionInput(id, revision))
+            if (revision == null) target.testMcp(McpIdInput(id))
+            else target.testMcpAtRevision(TestMcpAtRevisionInput(id, revision))
         } catch (e: ApiException) {
             if (revision != null && e.isMissingMcpRevisionTest())
                 notify("MCP enregistré. Utilisez Tester pour vérifier sa connexion.")
             throw e
         }
-    fenceMcpRefresh()
+    if (result.id == id) rememberMcpView(target, result)
     try {
         refresh()
     } catch (e: Exception) {
@@ -382,7 +395,8 @@ internal fun attentionReason(item: Mcp): String =
 fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
     val items = state.mcps
     var loaded by remember { mutableStateOf(state.mcps.isNotEmpty()) }
-    var query by rememberSaveable { mutableStateOf("") }
+    var query by
+        rememberSaveable(saver = jsonStateSaver(String.serializer())) { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(McpFilter.All) }
     var adding by rememberSaveable { mutableStateOf(false) }
     val retained = mcpRetained()
@@ -404,10 +418,10 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
         }
     }
 
-    fun test(item: Mcp) = vm.perform { testConnection(item.id) }
+    fun test(item: Mcp) = vm.perform { testConnection(item.id, item.actionRevision()) }
 
     fun signIn(item: Mcp) = vm.perform {
-        beginSignIn(context, item.id)
+        beginSignIn(context, item.id, item.actionRevision())
         oauthNotice = null
     }
 

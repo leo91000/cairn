@@ -222,6 +222,29 @@ internal constructor(
         mutable.update { state -> state.copy(mcps = state.mcps.filterNot { it.id == id }) }
     }
 
+    internal fun rememberMcpView(target: CairnApi, view: Mcp) {
+        synchronized(mcpReadLock) {
+            if (connection !== target || !state.value.isOwner || !state.value.session.authenticated)
+                return
+            lastMcpRead = mcpReadSequence.incrementAndGet()
+            mutable.update { workspace ->
+                if (connection !== target || !workspace.isOwner || !workspace.session.authenticated)
+                    return@update workspace
+                val previous = workspace.mcps.find { it.id == view.id }
+                val mcps =
+                    when {
+                        previous == null -> workspace.mcps + view
+                        previous.revision < view.revision ||
+                            (previous.revision == view.revision &&
+                                (previous.checkedAt ?: 0) <= (view.checkedAt ?: 0)) ->
+                            workspace.mcps.map { if (it.id == view.id) view else it }
+                        else -> workspace.mcps
+                    }
+                workspace.copy(mcps = mcps)
+            }
+        }
+    }
+
     internal fun fenceMcpRefresh() {
         synchronized(mcpReadLock) {
             lastMcpRead = mcpReadSequence.incrementAndGet()

@@ -75,8 +75,9 @@ which saved credentials it removes and clears any token or client secret typed f
 endpoint. Removing credentials advances the draft by one revision when it was current. Untouched
 saved variables are dropped and entered replacements stay in the draft. A remote connection that
 was connected, or that received a new token, is tested again after saving when its sign-in is
-ready. Each automatic test is bound to the configuration just saved or added. Testing a command
-requires an explicit test or add action.
+ready. Each automatic test is bound to the configuration just saved or added. Test and
+sign-in are disabled while the editor has unsaved settings. With current managers, direct
+actions also use the displayed revision. Testing a command requires an explicit test or add action.
 An explicit empty environment value can be saved. Android asks again for newly
 typed values removed from a restored draft. Android keeps edits whose endpoint
 or arguments look like credentials in memory across rotation and clears them
@@ -126,7 +127,9 @@ first request fall back to its older form. When the manager cannot bind the foll
 test or OAuth sign-in to the saved revision, the apps invite the person to start it
 from the connection page. A lost response to that older form
 requires checking the list before trying again. For current managers a retry retains its
-creation ID and the probe result that informed its settings. On Android, if the process
+creation ID and the probe result that informed its settings. Leaving and returning to a
+single endpoint after a lost response asks the person to check the list before resubmitting.
+On Android, if the process
 dies with no reply to a create on a credential-bearing endpoint, the sheet asks the person
 to check the list before submitting again. A failed sign-in start opens
 the created connection's page with the error, and an import acknowledges each successful
@@ -147,7 +150,8 @@ arguments containing line breaks are kept as they are, where the web edits one a
 line. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through
 an optional `section` route argument. Android keeps the page's draft and the add sheet's choices (name, chosen sign-in, client
 ID, scopes, private-network grants, a pasted configuration's selection and names) in saved
-state, so they survive process death; that saved state never holds the tool catalogue or typed
+state, so they survive process death. Oversized pastes, drafts and serialized choices stay in
+memory across rotation. Saved state never holds the tool catalogue or typed
 secrets (token, client secret, variable values). Typed secrets are kept in memory only: they
 survive a configuration change such as a rotation, not process death, after which they must be
 typed again, and a new variable left without its value blocks saving (« À renseigner ») rather

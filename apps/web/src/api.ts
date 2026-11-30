@@ -485,6 +485,21 @@ export function fenceMcpRefresh() {
   appliedMcpRefresh = ++mcpRefresh
 }
 
+export function rememberMcpView(view: McpView) {
+  fenceMcpRefresh()
+  const index = state.mcps.findIndex(item => item.id === view.id)
+  if (index < 0) {
+    state.mcps.push(view)
+  }
+  else {
+    const previous = state.mcps[index]!
+    if (previous.revision < view.revision || (previous.revision === view.revision
+      && (previous.checkedAt ?? 0) <= (view.checkedAt ?? 0))) {
+      state.mcps.splice(index, 1, view)
+    }
+  }
+}
+
 export async function refreshMcps() {
   const request = ++mcpRefresh
   const scope = connectionScope()

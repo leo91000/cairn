@@ -71,6 +71,8 @@ private data class McpAddSubmission(
     val legacyCreations: Set<String> = emptySet(),
     val unresolvedConfidentialCreations: Set<String> = emptySet(),
     val submittedConfigProbes: Map<String, ProbeMcpOutput?> = emptyMap(),
+    val inspectAfterRestore: Boolean = false,
+    val interruptedSingles: Set<String> = emptySet(),
 )
 
 private sealed interface McpAddCompletion {
@@ -211,14 +213,23 @@ internal fun McpAddSheet(
     var auth by rememberSaveable { mutableStateOf("none") }
     var authChosen by rememberSaveable { mutableStateOf(false) }
     var token by rememberInMemory("${SHEET_STATE}token") { "" }
-    var clientId by rememberSaveable { mutableStateOf("") }
+    val savedClientId =
+        rememberSaveable(saver = jsonStateSaver(String.serializer())) {
+            mutableStateOf("")
+        }
+    var clientId by rememberInMemory("${SHEET_STATE}client-id", savedClientId)
     var clientSecret by rememberInMemory("${SHEET_STATE}clientSecret") { "" }
     var clientSecretWasEntered by rememberSaveable { mutableStateOf(false) }
-    var scopes by rememberSaveable { mutableStateOf("") }
+    val savedScopes =
+        rememberSaveable(saver = jsonStateSaver(String.serializer())) {
+            mutableStateOf("")
+        }
+    var scopes by rememberInMemory("${SHEET_STATE}scopes", savedScopes)
     var oauthDetails by rememberSaveable { mutableStateOf(false) }
     var privateUrlHash by rememberSaveable { mutableStateOf("") }
     val allowPrivate = urlHash.isNotEmpty() && privateUrlHash == urlHash
     var appliedSingle by rememberSaveable { mutableStateOf<String?>(null) }
+    var previousSingleKey by rememberSaveable { mutableStateOf<String?>(null) }
     val savedEnv =
         rememberSaveable(
             saver =
@@ -228,7 +239,9 @@ internal fun McpAddSheet(
                             state.value.map {
                                 it.copy(value = "", missing = it.missing || it.value.isNotEmpty())
                             }
-                        wireJson.encodeToString(ListSerializer(McpVariable.serializer()), rows)
+                        boundedMcpSavedText(
+                            wireJson.encodeToString(ListSerializer(McpVariable.serializer()), rows)
+                        )
                     },
                     restore = {
                         mutableStateOf(
@@ -256,13 +269,19 @@ internal fun McpAddSheet(
     // A pasted configuration: each server keeps its own values and detected sign-in; a key mapped
     // to null is still being checked.
     var drafts by rememberInMemory("${SHEET_STATE}drafts") { emptyList<McpDraft>() }
-    var chosen by
+    val savedChosen =
         rememberSaveable(saver = jsonStateSaver(SetSerializer(String.serializer()))) {
             mutableStateOf(emptySet())
         }
+    var chosen by rememberInMemory("${SHEET_STATE}chosen", savedChosen)
     // A write may finish after rotation. Share its state with the recreated sheet.
     val savedSubmission =
-        rememberSaveable(saver = jsonStateSaver(McpAddSubmission.serializer())) {
+        rememberSaveable(
+            saver =
+                jsonStateSaver(McpAddSubmission.serializer()) {
+                    McpAddSubmission(inspectAfterRestore = it.sentCreationIds.isNotEmpty())
+                }
+        ) {
             mutableStateOf(McpAddSubmission())
         }
     var submission by rememberInMemory("${SHEET_STATE}submission", savedSubmission)
@@ -272,19 +291,21 @@ internal fun McpAddSheet(
         }
     var detected by remember { mutableStateOf(emptyMap<String, ProbeMcpOutput?>()) }
     // Private network access each pasted server was explicitly granted, by key: never implied.
-    var privateAllowed by
+    val savedPrivateAllowed =
         rememberSaveable(
             saver = jsonStateSaver(MapSerializer(String.serializer(), Boolean.serializer()))
         ) {
             mutableStateOf(emptyMap())
         }
+    var privateAllowed by rememberInMemory("${SHEET_STATE}private-allowed", savedPrivateAllowed)
     // The names given to pasted servers, and which paste the choices belong to.
-    var configNames by
+    val savedConfigNames =
         rememberSaveable(
             saver = jsonStateSaver(MapSerializer(String.serializer(), String.serializer()))
         ) {
             mutableStateOf(emptyMap())
         }
+    var configNames by rememberInMemory("${SHEET_STATE}config-names", savedConfigNames)
     var appliedConfig by rememberSaveable { mutableStateOf<String?>(null) }
     // Bumped whenever a pasted server's probe starts: the 8 s window counts from the latest.
     var configWindow by remember { mutableIntStateOf(0) }
@@ -357,6 +378,15 @@ internal fun McpAddSheet(
 
     LaunchedEffect(single) {
         val server = single
+        val key = server?.creationKey()
+        val previous = previousSingleKey
+        if (previous != null && previous != key) {
+            val id = submission.creationIds[previous]
+            if (id != null && id in submission.sentCreationIds)
+                submission =
+                    submission.copy(interruptedSingles = submission.interruptedSingles + previous)
+        }
+        previousSingleKey = key
         if (server == null) {
             resetSignIn()
             pastedEnv = emptyList()
@@ -391,7 +421,7 @@ internal fun McpAddSheet(
         // Typed credentials belong to the exact URL, even when it is replaced in one paste.
         resetSignIn()
         appliedSingle = signature
-        if (!nameEdited) name = server.name
+        if (!nameEdited) name = limitMcpName(server.name)
         if (server.transport == "stdio") {
             // Editing the command line keeps values already typed for its variables, and the rows
             // added by hand; variables of an earlier command line go away with it.
@@ -574,9 +604,11 @@ internal fun McpAddSheet(
     val privateConfig = selected.count(::requiresPrivateForImport)
     val missingClientSecret = auth == "oauth" && clientSecretWasEntered && clientSecret.isEmpty()
     val checkPreviousCreation =
-        submission.unresolvedConfidentialCreations.any {
-            it !in confidentialCreationsInThisProcess
-        }
+        submission.inspectAfterRestore ||
+            single?.creationKey()?.let { it in submission.interruptedSingles } == true ||
+            submission.unresolvedConfidentialCreations.any {
+                it !in confidentialCreationsInThisProcess
+            }
     val blocked =
         checkPreviousCreation ||
             unresolvedSingle ||
@@ -609,7 +641,7 @@ internal fun McpAddSheet(
     val hint =
         when {
             checkPreviousCreation ->
-                "Une demande envoyée avant le redémarrage a peut-être enregistré un MCP. Fermez ce formulaire et vérifiez la liste."
+                "Une demande précédente a peut-être déjà enregistré ce MCP. Fermez ce formulaire et vérifiez la liste."
             parsed is McpPaste.Config ->
                 when {
                     selected.isEmpty() -> "Sélectionnez un serveur prêt à être importé."
@@ -637,6 +669,7 @@ internal fun McpAddSheet(
         connections.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } } ?: mcpCallbackUrl(vm)
 
     suspend fun CairnViewModel.createConnection(input: McpInput): Pair<Mcp, Boolean> {
+        val target = api
         val id = requireNotNull(input.creationId)
         val uncertain =
             "La demande précédente a peut-être enregistré ce MCP. Vérifiez la liste avant de l’ajouter à nouveau."
@@ -662,7 +695,7 @@ internal fun McpAddSheet(
 
         val result =
             try {
-                api.createMcp(input) to true
+                target.createMcp(input) to true
             } catch (e: ApiException) {
                 if (e.status != 400 || !e.explained) throw e
                 if (e.message?.startsWith("unknown field `creationId`") != true) {
@@ -676,7 +709,7 @@ internal fun McpAddSheet(
                 check(first) { uncertain }
                 submission = submission.copy(legacyCreations = submission.legacyCreations + id)
                 try {
-                    api.createMcp(input.copy(creationId = null)) to false
+                    target.createMcp(input.copy(creationId = null)) to false
                 } catch (legacyError: ApiException) {
                     // Decode and settings validation reject before writing the connection.
                     if (legacyError.status == 400 && legacyError.explained) {
@@ -691,7 +724,7 @@ internal fun McpAddSheet(
                 }
             }
         return result.also {
-            fenceMcpRefresh()
+            rememberMcpView(target, it.first)
             confirmed()
         }
     }

@@ -22,6 +22,7 @@ import {
   notify,
   refresh,
   refreshMcps,
+  rememberMcpView,
   state,
 } from '../api'
 import AgentAvatar from '../components/AgentAvatar.vue'
@@ -55,6 +56,7 @@ import {
   X,
 } from '../icons'
 import {
+  mcpActionRevision,
   mcpCallbackUrl,
   oauthMessages,
   signIn,
@@ -115,9 +117,7 @@ function observeConnection(item: McpView | undefined) {
 function rememberMutation(item: McpView) {
   observeConnection(item)
   const latest = connection.value ?? item
-  const index = state.mcps.findIndex(current => current.id === item.id)
-  if (index >= 0)
-    state.mcps.splice(index, 1, latest)
+  rememberMcpView(latest)
   return latest
 }
 
@@ -471,7 +471,6 @@ async function save() {
     const updated = await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
     if (id.value !== updated.id)
       return
-    fenceMcpRefresh()
     reset(rememberMutation(updated))
     notify('MCP saved')
     await refreshMcps().catch(() => {})
@@ -488,16 +487,16 @@ async function save() {
 
 async function act(kind: 'test' | 'connect' | 'cancel') {
   const saved = connection.value
-  if (!saved)
+  if (!saved || ((kind === 'test' || kind === 'connect') && dirty.value))
     return
   busy.value = kind
   error.value = ''
   try {
     if (kind === 'test') {
-      await testConnection(saved.id)
+      await testConnection(saved.id, mcpActionRevision(saved))
     }
     else if (kind === 'connect') {
-      await signIn(saved.id)
+      await signIn(saved.id, mcpActionRevision(saved))
     }
     else {
       await cancelMcpConnection(api, { id: saved.id })
@@ -713,7 +712,12 @@ const accountState = computed(() => {
         </p>
       </div>
       <div v-if="connection" class="flex shrink-0 items-center gap-2 phone:w-full">
-        <UiButton :disabled="!!busy" class="phone:flex-1" @click="act('test')">
+        <UiButton
+          :disabled="!!busy || dirty"
+          :title="dirty ? 'Save your changes before testing' : undefined"
+          class="phone:flex-1"
+          @click="act('test')"
+        >
           <Icon :name="busy === 'test' ? LoaderCircle : Activity" :size="15" :class="{ 'animate-spin motion-reduce:animate-none': busy === 'test' }" />Test now
         </UiButton>
         <span class="flex h-9 items-center gap-1 rounded-lg border border-line pl-3 text-xs font-semibold whitespace-nowrap phone:flex-1 phone:justify-between">
@@ -1178,7 +1182,12 @@ const accountState = computed(() => {
 
             <div v-if="!connection.tools.length" class="grid justify-items-start gap-3 rounded-xl border border-dashed border-line p-6 text-sm text-muted">
               No tools yet. Test the connection to discover them.
-              <UiButton size="small" :disabled="!!busy" @click="act('test')">
+              <UiButton
+                size="small"
+                :disabled="!!busy || dirty"
+                :title="dirty ? 'Save your changes before testing' : undefined"
+                @click="act('test')"
+              >
                 <Icon :name="Activity" :size="14" />Test now
               </UiButton>
             </div>

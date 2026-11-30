@@ -36,6 +36,7 @@ import build.cairn.contracts.UpdateMcpInput
 import build.cairn.contracts.deleteMcp
 import build.cairn.contracts.disconnectMcp
 import build.cairn.contracts.updateMcp
+import kotlinx.serialization.builtins.serializer
 
 private val editSaver =
     Saver<MutableState<McpPageEdit>, String>(
@@ -180,6 +181,7 @@ private fun McpPage(
     val enabledCount = withDraft.enabledToolCount()
     val access = agentsWithAccess(state.agents, withDraft)
     val busy = state.busy || oauth != null
+    val canTest = !busy && !dirty
     val canSignIn = !busy && !dirty && !signInPending && !oauthSettingsRequired(connection)
     val http = draft.transport == "http"
 
@@ -207,10 +209,12 @@ private fun McpPage(
     }
     BackHandler { leave() }
 
-    fun test() = vm.perform { testConnection(connection.id) }
+    fun test() {
+        if (canTest) vm.perform { testConnection(connection.id, connection.actionRevision()) }
+    }
 
     fun signIn() = vm.perform {
-        beginSignIn(context, connection.id)
+        beginSignIn(context, connection.id, connection.actionRevision())
         dismissNotice()
     }
 
@@ -268,6 +272,7 @@ private fun McpPage(
                 health,
                 busy,
                 canSignIn,
+                canTest,
                 back = ::leave,
                 test = ::test,
                 available = { edit(draft.copy(enabled = it)) },
@@ -354,6 +359,7 @@ private fun McpPage(
                         draft,
                         enabledCount,
                         busy,
+                        canTest,
                         test = ::test,
                         change = ::edit,
                     )
@@ -498,6 +504,7 @@ private fun McpHeader(
     health: McpHealth,
     busy: Boolean,
     canSignIn: Boolean,
+    canTest: Boolean,
     back: () -> Unit,
     test: () -> Unit,
     available: (Boolean) -> Unit,
@@ -584,7 +591,7 @@ private fun McpHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            McpAction("Tester", false, !busy, CairnIcons.Retry, test)
+            McpAction("Tester", false, canTest, CairnIcons.Retry, test)
             Row(
                 Modifier.weight(1f)
                     .heightIn(min = 48.dp)
@@ -1134,10 +1141,12 @@ private fun ToolsSection(
     draft: McpPageDraft,
     enabledCount: Int,
     busy: Boolean,
+    canTest: Boolean,
     test: () -> Unit,
     change: (McpPageDraft) -> Unit,
 ) {
-    var query by rememberSaveable { mutableStateOf("") }
+    var query by
+        rememberSaveable(saver = jsonStateSaver(String.serializer())) { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(ToolFilter.All) }
     var effect by rememberSaveable { mutableStateOf<ToolEffect?>(null) }
     val tools = connection.tools
@@ -1197,7 +1206,7 @@ private fun ToolsSection(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("Aucun outil pour l’instant. Testez la connexion pour les découvrir.")
-            McpAction("Tester", false, !busy, CairnIcons.Retry, test)
+            McpAction("Tester", false, canTest, CairnIcons.Retry, test)
         }
         return
     }

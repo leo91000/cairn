@@ -15,6 +15,13 @@ import org.junit.Test
 /** Mirrors apps/web/tests/mcp-tools.test.ts case for case, plus the connection page's draft. */
 class McpModelTest {
     @Test
+    fun largeDetailDraftsStayOutOfSavedState() {
+        val server =
+            connection(transport = "stdio", command = "node", args = List(100) { "a".repeat(4000) })
+        assertNull(savedMcpPageEdit(McpPageEdit(server, McpPageDraft.of(server))))
+    }
+
+    @Test
     fun scopesUseTheManagersWhitespaceSet() {
         assertEquals("repo read\uFEFF", scopeWords("\u0085repo\u00A0read\uFEFF"))
     }

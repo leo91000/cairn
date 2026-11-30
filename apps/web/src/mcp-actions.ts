@@ -9,6 +9,7 @@ import {
   notify,
   redirect,
   refreshMcps,
+  rememberMcpView,
   state,
 } from './api'
 import { beaconOrigin } from './beacon-location'
@@ -17,6 +18,11 @@ export class MissingRevisionTest extends Error {
   constructor() {
     super('Connection saved. Select Test to check it on this installation.')
   }
+}
+
+/** Previous managers omit signedIn and use the original direct action routes. */
+export function mcpActionRevision(connection: Pick<McpView, 'signedIn' | 'revision'>) {
+  return connection.signedIn == null ? undefined : connection.revision
 }
 
 /** Where providers send people back after OAuth: one URL per installation. */
@@ -29,6 +35,8 @@ export function mcpCallbackUrl() {
 
 /** Tests a connection, refreshes the list and says what it found. */
 export async function testConnection(id: string, revision?: number): Promise<McpView> {
+  const installation = state.installationId
+  const account = state.accountId
   let result: McpView
   try {
     result = revision === undefined
@@ -41,7 +49,14 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
     throw error
   }
 
-  fenceMcpRefresh()
+  if (state.installationId === installation && state.accountId === account
+    && state.authenticated && state.installationRole === 'owner' && !state.signingOut) {
+    if (result.id === id)
+      rememberMcpView(result)
+    else
+      fenceMcpRefresh()
+  }
+
   try {
     await refreshMcps()
   }

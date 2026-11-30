@@ -16,9 +16,9 @@ import { probeMcp } from '../../../../packages/contracts/generated/probeMcp'
 import {
   api,
   ApiError,
-  fenceMcpRefresh,
   notify,
   refreshMcps,
+  rememberMcpView,
   state,
 } from '../api'
 import {
@@ -113,6 +113,8 @@ const plannedStanzas = reactive(new Set<string>())
 const acknowledgedStanzas = reactive(new Map<string, { id: string, endpoint: string }>())
 const sentCreationIds = reactive(new Set<string>())
 const legacyCreations = new Set<string>()
+const interruptedSingles = reactive(new Set<string>())
+const checkPreviousSingle = computed(() => single.value !== null && interruptedSingles.has(creationKey(single.value)))
 
 const busy = ref('')
 const error = ref('')
@@ -215,6 +217,14 @@ watch(() => single.value?.transport === 'http' ? single.value.url : '', () => {
 
 watch(() => JSON.stringify(single.value), (_, previous) => {
   const server = single.value
+  const previousServer = JSON.parse(previous) as McpDraft | null
+  if (previousServer) {
+    const previousKey = creationKey(previousServer)
+    const previousId = creationIds.get(previousKey)
+    if (previousId && sentCreationIds.has(previousId) && (!server || previousKey !== creationKey(server)))
+      interruptedSingles.add(previousKey)
+  }
+
   knownPrivate.value = false
   if (!server) {
     // Nothing to probe any more: an earlier URL must not be probed after all.
@@ -229,7 +239,6 @@ watch(() => JSON.stringify(single.value), (_, previous) => {
     // Editing the command line keeps values already typed for its variables, and the rows added
     // by hand; variables of an earlier command line go away with it.
     const typed = new Map(env.value.map(variable => [variable.key.trim(), variable]))
-    const previousServer = JSON.parse(previous) as McpDraft | null
     const pastedValues = new Map(previousServer?.env.map(variable => [variable.key, variable]))
     const parsedKeys = new Set(server.env.map(variable => variable.key))
     env.value = [
@@ -469,6 +478,8 @@ const probingConfig = computed(() => selectedDrafts.value.some(configProbingFor)
 const privateConfig = computed(() => selectedDrafts.value.filter(requiresPrivateForImport).length)
 
 const blocked = computed(() => {
+  if (checkPreviousSingle.value)
+    return true
   const kind = parsed.value.kind
   if (kind === 'config')
     return selectedDrafts.value.length === 0 || missingConfig.value > 0 || privateConfig.value > 0 || (probingConfig.value && !slowConfig.value) || selectedDrafts.value.some(server => !server.name.trim())
@@ -495,6 +506,8 @@ const submitLabel = computed(() => {
 })
 
 const footerHint = computed(() => {
+  if (checkPreviousSingle.value)
+    return 'The previous request may have saved this connection. Close the form and check the MCP list.'
   const kind = parsed.value.kind
   if (kind === 'config') {
     if (!selectedDrafts.value.length)
@@ -552,13 +565,25 @@ function input(server: McpDraft, fields: Partial<McpInput>): McpInput & { creati
 
 async function createConnection(input: McpInput & { creationId: string }) {
   const { creationId, ...legacyInput } = input
+  const installation = state.installationId
+  const account = state.accountId
+
+  function acknowledge(created: McpView, guardsRevision: boolean) {
+    if (state.installationId === installation && state.accountId === account
+      && state.authenticated && state.installationRole === 'owner' && !state.signingOut) {
+      rememberMcpView(created)
+    }
+
+    return { created, guardsRevision }
+  }
+
   const uncertain = 'The previous request may have saved this connection. Check the MCP list before adding it again.'
   if (legacyCreations.has(creationId))
     throw new Error(uncertain)
   const first = !sentCreationIds.has(creationId)
   sentCreationIds.add(creationId)
   try {
-    return { created: await createMcp(api, input), guardsRevision: true }
+    return acknowledge(await createMcp(api, input), true)
   }
   catch (error) {
     if (!(error instanceof ApiError && error.status === 400))
@@ -575,7 +600,7 @@ async function createConnection(input: McpInput & { creationId: string }) {
     // Even a newly upgraded manager could duplicate an unresolved write without a receipt.
     legacyCreations.add(creationId)
     try {
-      return { created: await createMcp(api, legacyInput), guardsRevision: false }
+      return acknowledge(await createMcp(api, legacyInput), false)
     }
     catch (legacyError) {
       // The create operation reports decode and settings validation failures before it writes.
@@ -601,7 +626,6 @@ async function addSingle() {
         ...(auth.value === 'oauth' ? { clientId: clientId.value.trim(), scopes: scopeWords(scopes.value), ...(clientSecret.value ? { clientSecret: clientSecret.value } : {}) } : {}),
       }
     : {}))
-  fenceMcpRefresh()
   // The connection exists from here: never offer to create it again, even if refreshing fails.
   await refreshMcps().catch(() => {})
   if (created.replayedCreation) {
@@ -670,7 +694,6 @@ async function addConfig() {
       if (server.transport === 'http')
         submittedConfigProbes.set(creationKey(server), detection)
       const { created, guardsRevision } = await createConnection(payload)
-      fenceMcpRefresh()
       if (!created.replayedCreation)
         added.push(created.id)
       acknowledgedStanzas.set(creationKey(server), { id: created.id, endpoint: endpointKey(server) })

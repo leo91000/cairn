@@ -30,6 +30,10 @@ async fn upstream() -> String {
         .route("/catalogue/mcp", post(protected_catalogue))
         .route("/catalogue/resource", get(catalogue_resource))
         .route(
+            "/catalogue/stale-resource",
+            get(inaccessible_catalogue_issuer),
+        )
+        .route(
             "/.well-known/oauth-protected-resource/catalogue/mcp",
             get(catalogue_fallback),
         )
@@ -158,6 +162,13 @@ async fn catalogue_resource(State(origin): State<String>) -> Json<Value> {
         "resource": format!("{origin}/catalogue/mcp"),
         "authorization_servers": [origin],
         "scopes_supported": ["catalogue"],
+    }))
+}
+
+async fn inaccessible_catalogue_issuer(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "resource": format!("{origin}/catalogue/mcp"),
+        "authorization_servers": ["https://169.254.169.254"],
     }))
 }
 

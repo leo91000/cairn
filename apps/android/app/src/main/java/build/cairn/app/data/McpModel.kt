@@ -319,19 +319,21 @@ fun savedMcpPageEdit(edit: McpPageEdit): String? {
                 needsValue = row.needsValue || row.value.isNotEmpty(),
             )
         }
-    return wireJson.encodeToString(
-        McpPageEdit.serializer(),
-        McpPageEdit(
-            baseline.copy(tools = emptyList()),
-            draft.copy(
-                token = "",
-                clientSecret = "",
-                tokenNeedsValue = draft.tokenNeedsValue || draft.token.isNotEmpty(),
-                clientSecretNeedsValue =
-                    draft.clientSecretNeedsValue || draft.clientSecret.isNotEmpty(),
-                env = variables,
+    return boundedMcpSavedText(
+        wireJson.encodeToString(
+            McpPageEdit.serializer(),
+            McpPageEdit(
+                baseline.copy(tools = emptyList()),
+                draft.copy(
+                    token = "",
+                    clientSecret = "",
+                    tokenNeedsValue = draft.tokenNeedsValue || draft.token.isNotEmpty(),
+                    clientSecretNeedsValue =
+                        draft.clientSecretNeedsValue || draft.clientSecret.isNotEmpty(),
+                    env = variables,
+                ),
             ),
-        ),
+        )
     )
 }
 

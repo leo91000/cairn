@@ -472,6 +472,7 @@ fun parseMcpInput(text: String): McpPaste {
  * heuristic: a secret of another shape (a short positional argument, say) is not recognised.
  */
 fun savedMcpPaste(text: String): String? {
+    if (boundedMcpSavedText(text) == null) return null
     fun McpDraft.holdsSecret(): Boolean {
         return token.isNotEmpty() ||
             unsupportedHeaders.isNotEmpty() ||
@@ -498,10 +499,13 @@ fun savedMcpPaste(text: String): String? {
                 null
             // Store the checked JSON tree. The original text may contain duplicate keys
             // whose discarded values were never part of the parsed definition.
-            else source.toString()
+            else boundedMcpSavedText(source.toString())
         }
     }
 }
+
+// A bundle can hold several MCP fields alongside the rest of the activity state.
+internal fun boundedMcpSavedText(value: String): String? = value.takeIf { it.length <= 24 * 1024 }
 
 /** Keep only JSON configurations whose structure the draft's secret check can verify. */
 private fun verifiableConfigShape(root: JsonObject): Boolean {

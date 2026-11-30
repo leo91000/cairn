@@ -15,6 +15,14 @@ import org.junit.Test
 /** Mirrors apps/web/tests/mcp-input.test.ts case for case. */
 class McpInputTest {
     @Test
+    fun largeNonsecretImportsStayOutOfSavedState() {
+        val args = List(100) { "\"" + "a".repeat(4000) + "\"" }.joinToString(",")
+        val text = """{"mcpServers":{"large":{"command":"node","args":[$args]}}}"""
+        assertTrue(parseMcpInput(text) is McpPaste.Config)
+        assertNull(savedMcpPaste(text))
+    }
+
+    @Test
     fun aBearerSchemeWithoutACredentialPromptsForAToken() {
         val remote =
             config(
