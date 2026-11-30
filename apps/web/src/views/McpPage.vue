@@ -182,7 +182,13 @@ function reset(to = connection.value) {
     draft.value = fromConnection(to)
 }
 
-const args = computed(() => draft.value.argsText ? draft.value.argsText.split('\n') : [])
+const args = computed(() => {
+  const saved = base.value
+  const text = draft.value.argsText
+  if (saved && text === saved.args.join('\n'))
+    return saved.args
+  return text ? text.split('\n') : []
+})
 const changed = computed(() => {
   const saved = base.value
   if (!saved)
@@ -459,10 +465,15 @@ async function confirmRemoval() {
     else {
       await disconnectMcp(api, { id: saved.id })
       await refreshMcps()
-      // Removing credentials makes a new revision: unsaved edits move onto it instead of conflicting.
-      if (dirty.value && connection.value) {
-        base.value = connection.value
-        draft.value.env = draft.value.env.filter(row => !row.saved || connection.value!.envKeys.includes(row.key))
+      // Only advance the draft past our own removal. An intervening edit must still conflict.
+      const fresh = connection.value
+      if (dirty.value && fresh && base.value && fresh.revision === base.value.revision + 1) {
+        base.value = fresh
+        draft.value.env = draft.value.env.flatMap((row) => {
+          if (!row.saved || fresh.envKeys.includes(row.key))
+            return [row]
+          return row.value ? [{ ...row, saved: false }] : []
+        })
       }
 
       notify('Credentials removed')

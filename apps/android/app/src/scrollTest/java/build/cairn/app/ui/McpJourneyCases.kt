@@ -171,6 +171,8 @@ abstract class McpJourneyCases {
         /** Probes that wait for their latch before answering, by URL. */
         val heldProbes =
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
+        val heldCreates =
+            java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
         /** Names whose next creation fails once. */
         val failCreate: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
@@ -220,6 +222,10 @@ abstract class McpJourneyCases {
                             )
                         path == "/api/installations/fixture/api/mcps" -> {
                             val input = wireJson.decodeFromString(McpInput.serializer(), body)
+                            fixture.heldCreates[input.url]?.await(
+                                30,
+                                java.util.concurrent.TimeUnit.SECONDS,
+                            )
                             if (fixture.failCreate.remove(input.name))
                                 return MockResponse()
                                     .setResponseCode(502)
@@ -1108,6 +1114,12 @@ abstract class McpJourneyCases {
             )
         journey("mcps/${tool.id}?section=&oauth=", mcps = listOf(tool)) { fixture, _ ->
             waitForTag("mcp-page")
+            compose.onNodeWithText("Serveur").performClick()
+            compose
+                .onNodeWithText("Valeur (vide = conserver)")
+                .performScrollTo()
+                .performTextInput("replacement-fixture")
+            compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
             compose.onNodeWithContentDescription("Plus d’actions").performClick()
             compose.onNodeWithText("Retirer les identifiants").performClick()
@@ -1124,7 +1136,7 @@ abstract class McpJourneyCases {
                         .isEmpty()
             }
 
-            compose.onNodeWithText("● 1 modification non enregistrée").assertExists()
+            compose.onNodeWithTag("mcp-save-bar").assertExists()
             compose.onNodeWithText("Enregistrer").performClick()
             waitForWrite(fixture, "PUT /mcps/${tool.id}")
             val command = fixture.bodies("PUT /mcps/${tool.id}").single()
@@ -1133,6 +1145,10 @@ abstract class McpJourneyCases {
             val payload = command["connection"]!!.jsonObject
             assertEquals(JsonPrimitive(false), payload["enabled"])
             assertEquals(JsonArray(emptyList()), payload["removeEnv"])
+            assertEquals(
+                buildJsonObject { put("TOKEN", "replacement-fixture") },
+                payload["env"],
+            )
             compose.waitUntil(15000) {
                 compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
             }
@@ -1439,6 +1455,95 @@ abstract class McpJourneyCases {
             }
             // The late answer still pre-selects the detected sign-in.
             waitForText("Ajouter et se connecter")
+        }
+    }
+
+    @Test
+    fun replacingAPastedUrlRequiresTheNewServersToken() {
+        val first = "https://token.example.com/first"
+        val second = "https://token.example.com/second"
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                for (url in listOf(first, second)) {
+                    probes[url] =
+                        ProbeMcpOutput(
+                            auth = "bearer",
+                            error = "",
+                            name = "",
+                            privateNetwork = false,
+                            reachable = true,
+                            toolCount = null,
+                        )
+                }
+            },
+        ) { _, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            val paste = compose.onNodeWithTag("mcp-paste")
+            val add = compose.onNodeWithText("Ajouter et tester")
+            paste.performTextInput(first)
+            waitForText("Serveur distant · token.example.com a répondu · demande un jeton")
+            compose
+                .onNode(hasText("Jeton d’API") and hasSetTextAction())
+                .performScrollTo()
+                .performTextInput("first-endpoint-fixture-token")
+            add.assertIsEnabled()
+            paste.performScrollTo().performTextReplacement(second)
+            waitForText("Serveur distant · token.example.com a répondu · demande un jeton")
+            add.assertIsNotEnabled()
+        }
+    }
+
+    @Test
+    fun aLateProbeDoesNotChangeWhatHappensAfterCreation() {
+        val url = "https://late.example.com/mcp"
+        val probe = java.util.concurrent.CountDownLatch(1)
+        val create = java.util.concurrent.CountDownLatch(1)
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                heldProbes[url] = probe
+                heldCreates[url] = create
+                probes[url] =
+                    ProbeMcpOutput(
+                        auth = "oauth",
+                        error = "",
+                        name = "",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = null,
+                    )
+            },
+        ) { fixture, _ ->
+            try {
+                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+                compose.onNodeWithText("Ajouter").performClick()
+                waitForTag("mcp-paste")
+                compose.onNodeWithTag("mcp-paste").performTextInput(url)
+                waitForWrite(fixture, "POST /mcps/probe")
+                compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 100)
+                compose.onNodeWithText("Ajouter et tester").assertIsEnabled().performClick()
+                waitForWrite(fixture, "POST /mcps")
+                probe.countDown()
+                waitForText(
+                    "Serveur distant · late.example.com a répondu · demande une connexion OAuth"
+                )
+                create.countDown()
+                val id = "00000000-0000-4000-8000-0000000c0001"
+                waitForWrite(fixture, "POST /mcps/$id/test")
+                assertEquals(
+                    "none",
+                    fixture.bodies("POST /mcps").single()["auth"]?.jsonPrimitive?.content,
+                )
+                assertTrue(fixture.bodies("POST /mcps/$id/connect").isEmpty())
+            } finally {
+                probe.countDown()
+                create.countDown()
+            }
         }
     }
 

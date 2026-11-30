@@ -202,10 +202,7 @@ internal fun McpAddSheet(
         else it.transport == "stdio" && it.command == server.command && it.args == server.args
     }
 
-    LaunchedEffect(parsed is McpPaste.Empty) {
-        if (parsed !is McpPaste.Empty) return@LaunchedEffect
-        name = ""
-        nameEdited = false
+    fun resetSignIn() {
         auth = "none"
         authChosen = false
         token = ""
@@ -213,12 +210,19 @@ internal fun McpAddSheet(
         clientSecret = ""
         scopes = ""
         oauthDetails = false
+    }
+
+    LaunchedEffect(parsed is McpPaste.Empty) {
+        if (parsed !is McpPaste.Empty) return@LaunchedEffect
+        name = ""
+        nameEdited = false
         env = env.filter { !it.pasted }
     }
 
     LaunchedEffect(single) {
         val server = single
         if (server == null) {
+            resetSignIn()
             appliedSingle = null
             allowPrivate = false
             privateOrigin = ""
@@ -247,6 +251,8 @@ internal fun McpAddSheet(
             }
             return@LaunchedEffect
         }
+        // Typed credentials belong to the exact URL, even when it is replaced in one paste.
+        resetSignIn()
         appliedSingle = signature
         if (!nameEdited) name = server.name
         if (server.transport == "stdio") {
@@ -255,7 +261,6 @@ internal fun McpAddSheet(
             env = mergeCommandVariables(env, server.env)
             envInitialized = true
         }
-        if (!authChosen) auth = "none"
         val origin = if (server.transport == "http") urlOrigin(server.url) else ""
         allowPrivate = origin.isNotEmpty() && allowPrivate && sha256(origin) == privateOrigin
         if (!allowPrivate) privateOrigin = ""
@@ -455,7 +460,7 @@ internal fun McpAddSheet(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
         }
-        if (http && auth == "oauth") {
+        if (created.auth == "oauth") {
             progress = "Ouverture de la connexion…"
             try {
                 beginSignIn(context, created.id)
@@ -482,26 +487,29 @@ internal fun McpAddSheet(
     }
 
     suspend fun CairnViewModel.addConfig() {
+        // Take the import choices together, before a pending probe can update another row.
+        val requests = selected.map { server ->
+            val found = detected[server.key]?.takeIf { it.reachable }?.auth
+            val kind = if (server.token.isNotEmpty()) "bearer" else found ?: "none"
+            server.key to
+                server.input(
+                    auth = kind,
+                    allowPrivateNetwork =
+                        server.transport == "http" && privateAllowed[server.key] == true,
+                    token = server.token.takeIf { kind == "bearer" },
+                )
+        }
+
         val added = mutableListOf<String>()
         try {
-            for (server in selected) {
-                val found = detected[server.key]?.takeIf { it.reachable }?.auth
-                val kind = if (server.token.isNotEmpty()) "bearer" else found ?: "none"
-                progress = "Ajout de ${server.name}…"
-                val created =
-                    api.createMcp(
-                        server.input(
-                            auth = kind,
-                            allowPrivateNetwork =
-                                server.transport == "http" && privateAllowed[server.key] == true,
-                            token = server.token.takeIf { kind == "bearer" },
-                        )
-                    )
+            for ((key, payload) in requests) {
+                progress = "Ajout de ${payload.name}…"
+                val created = api.createMcp(payload)
                 added += created.id
                 // A retry after a failure must not create this server again.
-                chosen = chosen - server.key
-                if (kind != "oauth") {
-                    progress = "Test de ${server.name}…"
+                chosen = chosen - key
+                if (created.auth != "oauth") {
+                    progress = "Test de ${payload.name}…"
                     try {
                         api.testMcp(McpIdInput(created.id))
                     } catch (e: Exception) {

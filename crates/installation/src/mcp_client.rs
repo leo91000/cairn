@@ -13,7 +13,7 @@ use crate::{
 };
 use reqwest::{
     Method,
-    header::{HeaderMap, HeaderValue},
+    header::{HeaderMap, HeaderValue, WWW_AUTHENTICATE},
 };
 use serde_json::{Map, Value, json};
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -93,6 +93,7 @@ struct HttpTransport {
     session: Option<String>,
     response_budget: Option<usize>,
     on_access_denied: Option<DenialCallback>,
+    auth_challenge: Option<HeaderMap>,
     catalogue_credential: Option<CatalogueCredential>,
 }
 
@@ -186,7 +187,7 @@ impl Client {
         .map_err(|_| Error::timeout("MCP catalogue connection timed out."))?
     }
 
-    pub(crate) async fn negotiate_catalog_refresh(&mut self) -> Result<()> {
+    pub(crate) async fn negotiate_http(&mut self) -> Result<()> {
         if !self.probe_modern().await? {
             self.open_legacy_session().await?;
         }
@@ -301,19 +302,22 @@ impl Client {
             .await
     }
 
-    /// Connects to an unsaved HTTP endpoint without credentials, to see what it
-    /// answers before it becomes a connection.
-    pub(crate) async fn connect_anonymous(
-        s: &Service,
-        server: &McpServer,
-        authorize: Authorization,
-    ) -> Result<Self> {
-        let secrets = McpSecrets::default();
-        let authorization = Some(authorize);
-        let transport = Self::transport(s, server, &secrets, &authorization).await?;
-        Self::new(transport, MODERN, authorization)
-            .negotiate(s, server, &secrets)
-            .await
+    /// Opens an HTTP client that never uses stored credentials and keeps auth
+    /// challenges from the upstream requests it makes.
+    pub(crate) fn anonymous(server: &McpServer, authorize: Authorization) -> Result<Self> {
+        if !server.is_http() {
+            return Err(Error::bad("Anonymous inspection requires HTTP."));
+        }
+        let mut http = HttpTransport::new(server, "");
+        http.auth_challenge = Some(HeaderMap::new());
+        Ok(Self::new(Transport::Http(http), MODERN, Some(authorize)))
+    }
+
+    pub(crate) fn take_auth_challenge(&mut self) -> HeaderMap {
+        match &mut self.transport {
+            Transport::Http(http) => http.auth_challenge.take().unwrap_or_default(),
+            Transport::Stdio(_) => HeaderMap::new(),
+        }
     }
 
     async fn negotiate(
@@ -407,15 +411,7 @@ impl Client {
                 AuthKind::OAuth => secrets.access_token(),
                 AuthKind::None => "",
             };
-            return Ok(Transport::Http(HttpTransport {
-                url: server.url.clone(),
-                allow_private: server.allow_private_network,
-                bearer: bearer.into(),
-                session: None,
-                response_budget: None,
-                on_access_denied: None,
-                catalogue_credential: None,
-            }));
+            return Ok(Transport::Http(HttpTransport::new(server, bearer)));
         }
         let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
         let env = Environment::from([
@@ -599,6 +595,19 @@ fn response_result(reply: &Value, id: u64) -> Result<Value> {
 }
 
 impl HttpTransport {
+    fn new(server: &McpServer, bearer: &str) -> Self {
+        Self {
+            url: server.url.clone(),
+            allow_private: server.allow_private_network,
+            bearer: bearer.into(),
+            session: None,
+            response_budget: None,
+            on_access_denied: None,
+            auth_challenge: None,
+            catalogue_credential: None,
+        }
+    }
+
     fn headers(&self, protocol: &str) -> Result<HeaderMap> {
         headers(&self.bearer, protocol, self.session.as_deref())
     }
@@ -612,6 +621,7 @@ impl HttpTransport {
         let body = serde_json::to_vec(frame)?;
         let session = &mut self.session;
         let on_access_denied = &self.on_access_denied;
+        let auth_challenge = &mut self.auth_challenge;
         let response = network::fetch_with_response_limit(
             &self.url,
             Method::POST,
@@ -621,6 +631,14 @@ impl HttpTransport {
             self.response_budget,
             |status, headers| {
                 report_access_denied(on_access_denied, status);
+                if matches!(status, 401 | 403)
+                    && let Some(challenge) = auth_challenge
+                {
+                    challenge.clear();
+                    for value in headers.get_all(WWW_AUTHENTICATE) {
+                        challenge.append(WWW_AUTHENTICATE, value.clone());
+                    }
+                }
                 if legacy_initialize
                     && (200..300).contains(&status)
                     && let Some(value) = headers

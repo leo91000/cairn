@@ -135,7 +135,7 @@ async fn probe(
     )
     .await?;
     // Discovery can be public even when individual tools require OAuth.
-    if !(200..300).contains(&response.status) && response.status != 401 {
+    if !(200..300).contains(&response.status) && !matches!(response.status, 401 | 403) {
         return Err(Error::bad(
             "The server did not request OAuth. Use Test connection or choose no authentication.",
         ));
@@ -232,16 +232,19 @@ async fn protected_resource(
 pub(crate) async fn offers_oauth(
     s: &Service,
     server: &McpServer,
+    challenge: &HeaderMap,
     authorize: Authorization,
 ) -> bool {
-    protected_resource_of(s, server, authorize).await.is_ok()
+    let resource = async {
+        let (endpoint, resource) = resource_endpoint(server)?;
+        let advertised = advertised_metadata(challenge)?;
+        protected_resource(s, server, &endpoint, &resource, advertised, authorize).await
+    }
+    .await;
+    resource.is_ok()
 }
 
-async fn protected_resource_of(
-    s: &Service,
-    server: &McpServer,
-    authorize: Authorization,
-) -> Result<ProtectedResourceMetadata> {
+fn resource_endpoint(server: &McpServer) -> Result<(url::Url, String)> {
     let endpoint = valid_url(server, &server.url)?;
     let configured_without_query = server.url.split('?').next().unwrap_or(&server.url);
     let configured_has_path = configured_without_query
@@ -256,9 +259,46 @@ async fn protected_resource_of(
     } else {
         path_and_query
     };
-    let probe_url = format!("{origin}{resource_suffix}");
-    let advertised = probe(server, &probe_url, authorize.clone()).await?;
-    protected_resource(s, server, &endpoint, &probe_url, advertised, authorize).await
+    let resource = format!("{origin}{resource_suffix}");
+    Ok((endpoint, resource))
+}
+
+async fn protected_resource_of(
+    s: &Service,
+    server: &McpServer,
+    authorize: Authorization,
+) -> Result<ProtectedResourceMetadata> {
+    let (endpoint, resource) = resource_endpoint(server)?;
+    let initial = match probe(server, &resource, authorize.clone()).await {
+        Ok(Some(url)) => {
+            return protected_resource(s, server, &endpoint, &resource, Some(url), authorize).await;
+        }
+        Ok(None) => {
+            protected_resource(s, server, &endpoint, &resource, None, authorize.clone()).await
+        }
+        Err(error) => Err(error),
+    };
+    if initial.is_ok() {
+        return initial;
+    }
+
+    // A server may advertise metadata only on legacy initialize or a protected
+    // catalogue request. Reproduce that request anonymously, as the pre-save probe does.
+    let mut client = Client::anonymous(server, authorize.clone())?;
+    let result = async {
+        client.negotiate_http().await?;
+        client.discover().await
+    }
+    .await;
+    let challenge = client.take_auth_challenge();
+    client.close().await;
+    if !result.is_err_and(|error| crate::mcp_client::upstream_access_denied(&error)) {
+        return initial;
+    }
+    let Some(url) = advertised_metadata(&challenge)? else {
+        return initial;
+    };
+    protected_resource(s, server, &endpoint, &resource, Some(url), authorize).await
 }
 
 async fn discover(

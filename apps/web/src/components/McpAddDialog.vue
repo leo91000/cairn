@@ -6,6 +6,7 @@ import { twMerge } from 'tailwind-merge'
 import {
   computed,
   onBeforeUnmount,
+  reactive,
   ref,
   watch,
 } from 'vue'
@@ -79,13 +80,14 @@ let probeSequence = 0
 // A pasted configuration: each server keeps its own values and detected sign-in.
 const drafts = ref<McpDraft[]>([])
 const chosen = ref<string[]>([])
-const detected = ref<Record<string, ProbeMcpOutput | 'probing'>>({})
-const configProbes: Record<string, number> = {}
+const detected = reactive(new Map<string, ProbeMcpOutput | 'probing'>())
+const configProbes = new Map<string, number>()
+let configSequence = 0
 const slowConfig = ref(false)
 let slowConfigTimer: ReturnType<typeof setTimeout> | undefined
-const knownConfigPrivate = ref<Record<string, boolean>>({})
+const knownConfigPrivate = reactive(new Map<string, boolean>())
 // Private network access each pasted server was explicitly granted, by key.
-const privateAllowed = ref<Record<string, boolean>>({})
+const privateAllowed = reactive(new Map<string, boolean>())
 
 const busy = ref('')
 const error = ref('')
@@ -150,13 +152,17 @@ watch(() => parsed.value.kind, (kind) => {
     return
   name.value = ''
   nameEdited.value = false
+  env.value = env.value.filter(variable => !variable.pasted)
+})
+
+// A token or OAuth client belongs to the exact URL for which it was entered.
+watch(() => single.value?.transport === 'http' ? single.value.url : '', () => {
   auth.value = 'none'
   authChosen.value = false
   token.value = ''
   clientId.value = ''
   clientSecret.value = ''
   scopes.value = ''
-  env.value = env.value.filter(variable => !variable.pasted)
 })
 
 watch(() => JSON.stringify(single.value), () => {
@@ -183,8 +189,6 @@ watch(() => JSON.stringify(single.value), () => {
     ]
   }
 
-  if (!authChosen.value)
-    auth.value = 'none'
   const origin = server.transport === 'http' ? urlOrigin(server.url) : ''
   allowPrivate.value = !!origin && allowPrivate.value && origin === privateOrigin.value
   if (!allowPrivate.value)
@@ -198,24 +202,20 @@ watch(allowPrivate, (allowed) => {
     scheduleProbe()
 })
 
-watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts) : '', async (key) => {
+watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts) : '', (key) => {
   // A new parse or leaving config mode invalidates every probe still running for the previous one.
-  for (const probeKey of Object.keys(configProbes))
-    configProbes[probeKey]! += 1
+  configProbes.clear()
+  detected.clear()
+  privateAllowed.clear()
+  knownConfigPrivate.clear()
   if (!key || parsed.value.kind !== 'config') {
     drafts.value = []
     chosen.value = []
-    detected.value = {}
-    privateAllowed.value = {}
-    knownConfigPrivate.value = {}
     return
   }
 
   drafts.value = parsed.value.drafts.map(server => ({ ...server, env: server.env.map(variable => ({ ...variable })) }))
   chosen.value = drafts.value.filter(server => !existing(server) && !unsupported(server)).map(server => server.key)
-  detected.value = {}
-  privateAllowed.value = {}
-  knownConfigPrivate.value = {}
   for (const server of drafts.value.filter(item => item.transport === 'http'))
     detectConfig(server)
 })
@@ -225,25 +225,25 @@ function detectConfig(server: McpDraft) {
   // Probes never send credentials: a server with a token is still checked for private access.
   if (unsupported(server) || existing(server))
     return
-  detected.value[server.key] = 'probing'
+  detected.set(server.key, 'probing')
   // The 8 s window counts from the latest probe, e.g. one started by allowing private access.
   slowConfig.value = false
   clearTimeout(slowConfigTimer)
   slowConfigTimer = setTimeout(() => slowConfig.value = true, SLOW_PROBE_MS)
   // Only the latest probe of a server counts, e.g. after private access was allowed.
-  const sequence = (configProbes[server.key] ?? 0) + 1
-  configProbes[server.key] = sequence
-  void inspect(server.url, !!privateAllowed.value[server.key])
+  const sequence = ++configSequence
+  configProbes.set(server.key, sequence)
+  void inspect(server.url, privateAllowed.get(server.key) === true)
     .then((result) => {
-      if (configProbes[server.key] !== sequence)
+      if (configProbes.get(server.key) !== sequence)
         return
-      detected.value[server.key] = result
+      detected.set(server.key, result)
       // Kept while the server is probed again, so its private-network switch stays in place.
-      knownConfigPrivate.value[server.key] = result.privateNetwork
+      knownConfigPrivate.set(server.key, result.privateNetwork)
     })
     .catch(() => {
-      if (configProbes[server.key] === sequence)
-        delete detected.value[server.key]
+      if (configProbes.get(server.key) === sequence)
+        detected.delete(server.key)
     })
 }
 
@@ -254,7 +254,7 @@ function unsupported(server: McpDraft) {
 
 /** Finished probe answer for a pasted server, if any. */
 function probeOf(key: string): ProbeMcpOutput | null {
-  const detection = detected.value[key]
+  const detection = detected.get(key)
   return typeof detection === 'object' ? detection : null
 }
 
@@ -265,11 +265,11 @@ function needsToken(server: McpDraft) {
 }
 
 function needsPrivate(server: McpDraft) {
-  return server.transport === 'http' && (looksPrivate(server.url) || !!knownConfigPrivate.value[server.key] || !!privateAllowed.value[server.key])
+  return server.transport === 'http' && (looksPrivate(server.url) || knownConfigPrivate.get(server.key) === true || privateAllowed.get(server.key) === true)
 }
 
 function allowPrivateFor(server: McpDraft, allowed: boolean) {
-  privateAllowed.value[server.key] = allowed
+  privateAllowed.set(server.key, allowed)
   detectConfig(server)
 }
 
@@ -366,8 +366,8 @@ const missingSingle = computed(() => env.value.filter(variable => variable.key.t
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && !existing(server) && !unsupported(server)))
 const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0), 0))
 // The detected sign-in decides what is saved for each server: wait for it.
-const probingConfig = computed(() => selectedDrafts.value.some(server => detected.value[server.key] === 'probing'))
-const privateConfig = computed(() => selectedDrafts.value.filter(server => needsPrivate(server) && !privateAllowed.value[server.key]).length)
+const probingConfig = computed(() => selectedDrafts.value.some(server => detected.get(server.key) === 'probing'))
+const privateConfig = computed(() => selectedDrafts.value.filter(server => needsPrivate(server) && !privateAllowed.get(server.key)).length)
 
 const blocked = computed(() => {
   const kind = parsed.value.kind
@@ -428,7 +428,7 @@ function input(server: McpDraft, fields: Partial<McpInput>): McpInput {
     auth: 'none',
     clientId: '',
     scopes: '',
-    allowPrivateNetwork: server.transport === 'http' && !!privateAllowed.value[server.key],
+    allowPrivateNetwork: server.transport === 'http' && privateAllowed.get(server.key) === true,
     enabled: true,
     enabledTools: null,
     removeEnv: [],
@@ -451,7 +451,7 @@ async function addSingle() {
     : {}))
   // The connection exists from here: never offer to create it again, even if refreshing fails.
   await refreshMcps().catch(() => {})
-  if (http && auth.value === 'oauth') {
+  if (created.auth === 'oauth') {
     busy.value = 'Opening sign-in…'
     try {
       await signIn(created.id)
@@ -480,18 +480,25 @@ async function addSingle() {
 }
 
 async function addConfig() {
+  // Take the import choices together, before a pending probe can update another row.
+  const requests = selectedDrafts.value.map((server) => {
+    const detection = probeOf(server.key)
+    const authKind = server.token ? 'bearer' : detection?.reachable ? detection.auth : 'none'
+    return {
+      key: server.key,
+      payload: input(server, authKind === 'bearer' ? { auth: authKind, token: server.token } : { auth: authKind }),
+    }
+  })
+
   const added: string[] = []
   try {
-    for (const server of selectedDrafts.value) {
-      const detection = detected.value[server.key]
-      const found = detection && detection !== 'probing' && detection.reachable ? detection.auth : null
-      const authKind: Auth = server.token ? 'bearer' : found ?? 'none'
-      const created = await createMcp(api, input(server, authKind === 'bearer' ? { auth: authKind, token: server.token } : { auth: authKind }))
+    for (const { key, payload } of requests) {
+      const created = await createMcp(api, payload)
       added.push(created.id)
       // A retry after a failure must not create this server again.
-      chosen.value = chosen.value.filter(key => key !== server.key)
-      if (authKind !== 'oauth') {
-        busy.value = `Testing ${server.name}…`
+      chosen.value = chosen.value.filter(item => item !== key)
+      if (created.auth !== 'oauth') {
+        busy.value = `Testing ${payload.name}…`
         await testConnection(created.id).catch(() => {})
       }
     }
@@ -753,16 +760,16 @@ function endpoint(server: McpDraft) {
               <span v-if="existing(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
               <span v-else-if="server.legacySse" class="rounded-full bg-hover px-2 py-0.75 text-muted" title="Cairn connects to Streamable HTTP servers; this one uses the legacy SSE transport.">SSE not supported</span>
               <span v-else-if="unsupported(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
-              <span v-else-if="needsPrivate(server) && !privateAllowed[server.key]" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
+              <span v-else-if="needsPrivate(server) && !privateAllowed.get(server.key)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
-              <span v-else-if="detected[server.key] === 'probing'" class="text-muted">Checking…</span>
+              <span v-else-if="detected.get(server.key) === 'probing'" class="text-muted">Checking…</span>
               <span v-else-if="probeOf(server.key) && (!probeOf(server.key)!.reachable || probeOf(server.key)!.error)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning" :title="probeOf(server.key)!.error || undefined">Unreachable</span>
               <span v-else-if="!server.token && probeOf(server.key)?.reachable && probeOf(server.key)?.auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
             </span>
             <template v-if="!existing(server) && !unsupported(server)">
               <p
-                v-if="probeOf(server.key) && (!probeOf(server.key)!.reachable || probeOf(server.key)!.error) && !(needsPrivate(server) && !privateAllowed[server.key])"
+                v-if="probeOf(server.key) && (!probeOf(server.key)!.reachable || probeOf(server.key)!.error) && !(needsPrivate(server) && !privateAllowed.get(server.key))"
                 class="col-span-2 col-start-3 m-0 text-2xs text-warning phone:col-span-3 phone:col-start-2"
               >
                 {{ probeOf(server.key)!.error || 'The server did not answer.' }}
@@ -791,7 +798,7 @@ function endpoint(server: McpDraft) {
               </div>
               <div v-if="needsPrivate(server)" class="col-span-2 col-start-3 flex min-w-0 items-center justify-between gap-2 rounded-lg bg-warning-surface px-3 py-2 text-2xs text-warning phone:col-span-3 phone:col-start-2">
                 <span class="flex items-center gap-1.5"><Icon :name="Shield" :size="13" />Private address or plain HTTP</span>
-                <UiSwitch :model-value="!!privateAllowed[server.key]" :label="`Allow private network for ${server.name}`" @update:model-value="allowPrivateFor(server, $event)" />
+                <UiSwitch :model-value="privateAllowed.get(server.key) === true" :label="`Allow private network for ${server.name}`" @update:model-value="allowPrivateFor(server, $event)" />
               </div>
             </template>
           </div>

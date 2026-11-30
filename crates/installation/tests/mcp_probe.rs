@@ -25,6 +25,12 @@ async fn upstream() -> String {
         .route("/open/mcp", post(open))
         .route("/modern/mcp", post(modern))
         .route("/oauth/mcp", post(oauth))
+        .route("/catalogue/mcp", post(protected_catalogue))
+        .route("/catalogue/resource", get(catalogue_resource))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(authorization_metadata),
+        )
         .route("/token/mcp", post(token))
         .route(
             "/.well-known/oauth-protected-resource/oauth/mcp",
@@ -90,6 +96,32 @@ async fn oauth(State(origin): State<String>) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
     (StatusCode::UNAUTHORIZED, headers).into_response()
+}
+
+async fn protected_catalogue(State(origin): State<String>, request: Json<Value>) -> Response {
+    if request["method"] != "tools/list" {
+        return modern(request).await;
+    }
+    let mut headers = HeaderMap::new();
+    let challenge = format!(r#"Bearer resource_metadata="{origin}/catalogue/resource""#);
+    headers.insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
+    (StatusCode::FORBIDDEN, headers).into_response()
+}
+
+async fn catalogue_resource(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "resource": format!("{origin}/catalogue/mcp"),
+        "authorization_servers": [origin],
+    }))
+}
+
+async fn authorization_metadata(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "issuer": origin,
+        "authorization_endpoint": format!("{origin}/authorize"),
+        "token_endpoint": format!("{origin}/token"),
+        "code_challenge_methods_supported": ["S256"],
+    }))
 }
 
 async fn resource(State(origin): State<String>) -> Json<Value> {
@@ -174,6 +206,42 @@ async fn probe_tells_oauth_from_token_sign_in() {
     assert_eq!(token.auth, AuthKind::Bearer);
     assert_eq!(oauth.tool_count, None);
     assert!(oauth.error.is_empty() && token.error.is_empty());
+}
+
+#[tokio::test]
+async fn probe_and_sign_in_use_the_protected_catalogues_challenge() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let origin = upstream().await;
+    let endpoint = format!("{origin}/catalogue/mcp");
+
+    let answer = probe(&s, endpoint.clone(), true).await;
+    assert!(answer.reachable);
+    assert_eq!(answer.name, "modern-fixture");
+    assert_eq!(answer.auth, AuthKind::OAuth);
+
+    let item = s
+        .mcp_fixture(
+            json!({
+                "name": answer.name,
+                "url": endpoint,
+                "auth": answer.auth,
+                "allowPrivateNetwork": true,
+                "clientId": "catalogue-fixture",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let id = item["id"].as_str().unwrap();
+    let consent = s.mcps.connect(&s, id, "owner").await.unwrap();
+    let url = url::Url::parse(consent["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.path(), "/authorize");
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "resource" && value == endpoint)
+    );
 }
 
 #[tokio::test]

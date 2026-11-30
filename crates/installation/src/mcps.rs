@@ -800,51 +800,47 @@ impl Mcps {
                         private_network,
                         ..ProbeMcpOutput::default()
                     };
-                    let denied = |error: &Error| crate::mcp_client::upstream_access_denied(error);
-                    let answered =
-                        crate::mcp_client::Client::connect_anonymous(s, &server, authorize.clone())
-                            .await;
-                    let refusal = match answered {
-                        Ok(mut client) => {
-                            output.reachable = true;
-                            output.name = announced_name(&client.server_info);
-                            let tools = client.discover().await;
-                            client.close().await;
-                            match tools {
-                                Ok(tools) => {
-                                    output.tool_count =
-                                        Some(tools.len().try_into().unwrap_or(u32::MAX));
-                                    None
-                                }
-                                // Discovery can be public while the catalogue asks for credentials.
-                                Err(error) if denied(&error) => Some(error),
-                                Err(error) => {
-                                    output.error = failure_message(&error).to_owned();
-                                    None
-                                }
+                    let mut client =
+                        match crate::mcp_client::Client::anonymous(&server, authorize.clone()) {
+                            Ok(client) => client,
+                            Err(error) => {
+                                output.error = failure_message(&error).to_owned();
+                                return output;
                             }
+                        };
+                    let tools = async {
+                        client.negotiate_http().await?;
+                        output.reachable = true;
+                        output.name = announced_name(&client.server_info);
+                        client.discover().await
+                    }
+                    .await;
+                    let challenge = client.take_auth_challenge();
+                    client.close().await;
+
+                    match tools {
+                        Ok(tools) => {
+                            output.tool_count = Some(tools.len().try_into().unwrap_or(u32::MAX));
                         }
-                        Err(error) if denied(&error) => {
+                        // Discovery can be public while the catalogue asks for credentials.
+                        Err(error) if crate::mcp_client::upstream_access_denied(&error) => {
                             output.reachable = true;
-                            Some(error)
+                            output.auth = if crate::mcp_oauth::offers_oauth(
+                                s,
+                                &server,
+                                &challenge,
+                                authorize.clone(),
+                            )
+                            .await
+                            {
+                                AuthKind::OAuth
+                            } else {
+                                AuthKind::Bearer
+                            };
                         }
                         Err(error) => {
                             output.error = failure_message(&error).to_owned();
-                            None
                         }
-                    };
-                    if refusal.is_some() {
-                        output.auth = if crate::mcp_oauth::offers_oauth(
-                            s,
-                            &server,
-                            authorize.clone(),
-                        )
-                        .await
-                        {
-                            AuthKind::OAuth
-                        } else {
-                            AuthKind::Bearer
-                        };
                     }
                     output
                 })

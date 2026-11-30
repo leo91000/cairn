@@ -401,10 +401,14 @@ private fun McpPage(
                     api.disconnectMcp(McpIdInput(connection.id))
                     removing = null
                     refresh()
-                    // Removing credentials makes a new revision: unsaved edits move onto it
-                    // instead of conflicting on the next save.
+                    // Only advance the draft past our own removal. An intervening edit must
+                    // still conflict.
                     val fresh = vm.state.value.mcps.find { it.id == connection.id }
-                    if (fresh != null && draft.changes(baseline).isNotEmpty()) {
+                    if (
+                        fresh != null &&
+                            fresh.revision == baseline.revision + 1 &&
+                            draft.changes(baseline).isNotEmpty()
+                    ) {
                         baseline = fresh
                         draft = draft.rebased(fresh)
                     }

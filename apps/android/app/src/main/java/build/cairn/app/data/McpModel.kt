@@ -267,10 +267,19 @@ fun restoredDraft(saved: String): McpPageDraft =
 
 /**
  * After this page removed the credentials (a new revision without environment secrets), unsaved
- * edits move onto [fresh]: saved variables it no longer has are dropped, the rest is kept.
+ * edits move onto [fresh]. Removed variables stay only if a replacement value was entered.
  */
 fun McpPageDraft.rebased(fresh: Mcp): McpPageDraft =
-    copy(env = env.filter { !it.saved || it.key in fresh.envKeys })
+    copy(
+        env =
+            env.mapNotNull { row ->
+                when {
+                    !row.saved || row.key in fresh.envKeys -> row
+                    row.value.isNotEmpty() -> row.copy(saved = false)
+                    else -> null
+                }
+            }
+    )
 
 fun McpPageDraft.changes(saved: Mcp): List<McpChange> {
     val http = transport == "http"

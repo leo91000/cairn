@@ -405,7 +405,7 @@ fn refresh_in_background(
             let (client, result) = match session {
                 Ok(mut client) => {
                     let tools = timeout_at(deadline, async {
-                        client.negotiate_catalog_refresh().await?;
+                        client.negotiate_http().await?;
                         timing.next("list");
                         client
                             .discover_catalog(MAX_CATALOG_BYTES, MAX_REFRESH_PAGES)
@@ -647,7 +647,7 @@ mod tests {
         )
         .await
         .unwrap();
-        bounded.negotiate_catalog_refresh().await.unwrap();
+        bounded.negotiate_http().await.unwrap();
         let wire_limit = bounded.discover_catalog(4096, 4).await.unwrap_err();
         assert_eq!(
             wire_limit.message,

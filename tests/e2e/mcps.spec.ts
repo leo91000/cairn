@@ -476,7 +476,7 @@ test('imports the servers of a pasted client configuration', async ({ page, work
     mcpServers: {
       'notes': { command: 'printf', args: ['notes'] },
       'secret-notes': { command: 'printf', args: ['secret'], env: { NOTES_TOKEN: '<YOUR_TOKEN>' } },
-      'local-docs': { url: 'http://127.0.0.1:9/mcp' },
+      'constructor': { url: 'http://127.0.0.1:9/mcp' },
       'keyed': { url: 'https://keyed.example.com/mcp', headers: { 'X-API-Key': 'synthetic' } },
     },
   }, null, 2))
@@ -486,15 +486,147 @@ test('imports the servers of a pasted client configuration', async ({ page, work
   const add = dialog.getByRole('button', { name: 'Add 3 MCPs', exact: true })
   await dialog.getByLabel('NOTES_TOKEN for Secret Notes').fill('synthetic-notes-token')
   // A private address is never granted network access silently.
+  const privateSwitch = dialog.getByRole('switch', { name: 'Allow private network for Constructor' })
+  await expect(privateSwitch).not.toBeChecked()
   await expect(add).toBeDisabled()
-  await dialog.getByRole('switch', { name: 'Allow private network for Local Docs' }).check()
+  await privateSwitch.check()
   await add.click()
   await expect(dialog).toBeHidden()
   const saved = await workspace.api('/api/mcps')
   const added = saved.map((item: { name: string, envKeys: string[] }) => [item.name, item.envKeys])
-  expect(added).toEqual(expect.arrayContaining([['Notes', []], ['Secret Notes', ['NOTES_TOKEN']], ['Local Docs', []]]))
-  expect(saved.find((item: { name: string }) => item.name === 'Local Docs').allowPrivateNetwork).toBe(true)
+  expect(added).toEqual(expect.arrayContaining([['Notes', []], ['Secret Notes', ['NOTES_TOKEN']], ['Constructor', []]]))
+  expect(saved.find((item: { name: string }) => item.name === 'Constructor').allowPrivateNetwork).toBe(true)
   expect(saved.some((item: { name: string }) => item.name === 'Keyed')).toBe(false)
   for (const name of ['Notes', 'Secret Notes'])
     await expect(page.locator('.mcp-row').filter({ has: page.getByRole('link', { name, exact: true }) })).toBeVisible()
+})
+
+test('replacing a pasted URL clears the previous API token', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.route('**/mcps/probe', route => route.fulfill({
+    json: {
+      auth: 'bearer',
+      error: '',
+      name: '',
+      privateNetwork: false,
+      reachable: true,
+      toolCount: null,
+    },
+  }))
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const token = dialog.getByLabel('API token', { exact: true })
+  const add = dialog.getByRole('button', { name: 'Add and test', exact: true })
+
+  await paste.fill('https://mcp.example.test/first')
+  await token.fill('first-endpoint-fixture-token')
+  await expect(add).toBeEnabled()
+  await paste.fill('https://mcp.example.test/second')
+  await expect(token).toHaveValue('')
+  await expect(add).toBeDisabled()
+})
+
+test('a late probe leaves an import in progress on the submitted sign-in settings', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.clock.install()
+  const releaseProbe = Promise.withResolvers<void>()
+  const releaseCreate = Promise.withResolvers<void>()
+  await page.route('**/mcps/probe', async (route) => {
+    await releaseProbe.promise
+    await route.fulfill({
+      json: {
+        auth: 'bearer',
+        error: '',
+        name: '',
+        privateNetwork: false,
+        reachable: true,
+        toolCount: null,
+      },
+    })
+  })
+  await page.route(/\/mcps$/, async (route) => {
+    if (route.request().method() === 'POST' && route.request().postDataJSON().name === 'Import First')
+      await releaseCreate.promise
+
+    await route.continue()
+  })
+  await page.route(/\/mcps\/[^/]+\/test$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
+
+  try {
+    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+      mcpServers: {
+        'import-first': { command: 'printf', args: ['import-first'] },
+        'import-second': { url: 'https://import.example.test/mcp' },
+      },
+    }))
+    await expect(dialog.getByText('Checking how each server signs in…')).toBeVisible()
+    await page.clock.fastForward(8000)
+    const firstCreation = page.waitForRequest(request => request.url().endsWith('/mcps') && request.method() === 'POST')
+    await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+    await firstCreation
+    releaseProbe.resolve()
+    await expect(dialog.getByText('1 to fill', { exact: true })).toBeVisible()
+    releaseCreate.resolve()
+    await expect(dialog).toBeHidden()
+    expect((await workspace.api('/api/mcps')).find((item: { name: string }) => item.name === 'Import Second')).toMatchObject({ auth: 'none' })
+  }
+  finally {
+    releaseProbe.resolve()
+    releaseCreate.resolve()
+  }
+})
+
+test('removing credentials preserves pending values and still detects concurrent edits', async ({ page, workspace }) => {
+  const settings = {
+    name: 'Revision fixture',
+    transport: 'stdio',
+    url: '',
+    command: 'printf',
+    args: ['', 'line one\nline two'],
+    auth: 'none',
+    clientId: '',
+    scopes: '',
+    allowPrivateNetwork: false,
+    enabled: true,
+    enabledTools: null,
+  }
+  const created = await workspace.api('/api/mcps', 'POST', { ...settings, env: { EXAMPLE_TOKEN: 'original-fixture' } })
+  const removeCredentials = async () => {
+    await page.getByRole('button', { name: 'Actions for Revision fixture' }).click()
+    await page.getByRole('menuitem', { name: 'Remove credentials', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('button', { name: 'Remove credentials', exact: true }).click()
+    await expect(dialog).toBeHidden()
+  }
+
+  const save = page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true })
+  const stored = async () => (await workspace.api('/api/mcps')).find((item: { id: string }) => item.id === created.id)
+  await page.goto(workspacePath(`/mcps/${created.id}?section=server`))
+  await authenticateWorkspace(page)
+  const replacement = page.getByLabel('Variable 1 value')
+  await replacement.fill('replacement-fixture')
+  await removeCredentials()
+  await expect(replacement).toHaveValue('replacement-fixture')
+  await save.click()
+  await expect(save).toBeHidden()
+  const saved = await stored()
+  expect(saved).toMatchObject({ args: settings.args, envKeys: ['EXAMPLE_TOKEN'] })
+
+  await page.getByLabel('Name', { exact: true }).fill('Pending rename')
+  await workspace.api(`/api/mcps/${created.id}`, 'PUT', {
+    id: created.id,
+    revision: saved.revision,
+    connection: { ...settings, command: 'echo' },
+  })
+  await removeCredentials()
+  await save.click()
+  await expect(page.getByText('This connection was changed elsewhere. Reload it before saving.')).toBeVisible()
+  expect(await stored()).toMatchObject({ name: settings.name, command: 'echo' })
 })
