@@ -42,10 +42,10 @@ private fun groupLabel(key: String) =
 
 /**
  * Groups a catalogue by the word after the prefix every tool shares (`acme_blog_get` and
- * `acme_blog_delete` make « Blog »). Small catalogues and single tools stay together.
+ * `acme_blog_delete` make « Blog »). A family needs at least two tools.
  */
 fun groupTools(tools: List<McpTool>): List<ToolGroup> {
-    if (tools.size < 8) return listOf(ToolGroup("", ALL_TOOLS_GROUP, tools))
+    if (tools.size < 4) return listOf(ToolGroup("", ALL_TOOLS_GROUP, tools))
 
     val split = tools.map { toolWords(it.name) }
     var shared = 0

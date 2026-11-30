@@ -113,6 +113,7 @@ let configSequence = 0
 const slowConfig = ref(false)
 let slowConfigTimer: ReturnType<typeof setTimeout> | undefined
 const configNetworkProbes = reactive(new Map<string, ProbeMcpOutput>())
+const configClientIds = reactive(new Map<string, string>())
 // Private network access each pasted server was explicitly granted, by key.
 const privateAllowed = reactive(new Map<string, boolean>())
 const createCheckKey = mcpCreateCheckKey()
@@ -328,6 +329,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
   configProbes.clear()
   detected.clear()
   privateAllowed.clear()
+  configClientIds.clear()
   configNetworkProbes.clear()
   if (!key || parsed.value.kind !== 'config') {
     drafts.value = []
@@ -424,7 +426,7 @@ function needsPrivate(server: McpDraft) {
   const mayUseOAuth = !server.token && !server.tokenMissing && found !== 'bearer'
   return server.transport === 'http' && (looksPrivate(server.url)
     || probeNeedsPrivate(result, mayUseOAuth)
-    || (mayUseOAuth && result?.registrationPrivateNetwork === true)
+    || (mayUseOAuth && result?.registrationPrivateNetwork === true && !configClientIds.get(server.key)?.trim())
     || privateAllowed.get(server.key) === true)
 }
 
@@ -872,7 +874,11 @@ async function addConfig() {
     return {
       server,
       detection,
-      payload: input(server, authKind === 'bearer' ? { auth: authKind, token: server.token } : { auth: authKind }),
+      payload: input(server, {
+        auth: authKind,
+        ...(authKind === 'bearer' ? { token: server.token } : {}),
+        ...(authKind === 'oauth' ? { clientId: configClientIds.get(server.key)?.trim() ?? '' } : {}),
+      }),
     }
   })
 
@@ -1247,6 +1253,15 @@ function endpoint(server: McpDraft) {
                   placeholder="Paste the token · stored encrypted"
                 >
               </div>
+              <label v-if="probeOf(server)?.registrationPrivateNetwork && !needsToken(server) && !server.token" class="col-span-2 col-start-3 min-w-0 phone:col-span-3 phone:col-start-2">
+                Registered client ID
+                <input
+                  :value="configClientIds.get(server.key)"
+                  :aria-label="`Client ID for ${server.name}`"
+                  placeholder="Bypass private OAuth registration"
+                  @input="configClientIds.set(server.key, ($event.target as HTMLInputElement).value)"
+                >
+              </label>
               <div v-if="needsPrivate(server)" class="col-span-2 col-start-3 flex min-w-0 items-center justify-between gap-2 rounded-lg bg-warning-surface px-3 py-2 text-2xs text-warning phone:col-span-3 phone:col-start-2">
                 <span class="flex items-center gap-1.5"><Icon :name="Shield" :size="13" />Private address or plain HTTP</span>
                 <UiSwitch :model-value="privateAllowed.get(server.key) === true" :label="`Allow private network for ${server.name}`" @update:model-value="allowPrivateFor(server, $event)" />

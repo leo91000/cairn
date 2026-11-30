@@ -329,6 +329,13 @@ internal fun McpAddSheet(
             mutableStateOf(emptyMap())
         }
     var configNames by rememberInMemory("${SHEET_STATE}config-names", savedConfigNames)
+    val savedConfigClientIds =
+        rememberSaveable(
+            saver = jsonStateSaver(MapSerializer(String.serializer(), String.serializer()))
+        ) {
+            mutableStateOf(emptyMap())
+        }
+    var configClientIds by rememberInMemory("${SHEET_STATE}config-client-ids", savedConfigClientIds)
     var appliedConfig by rememberSaveable { mutableStateOf<String?>(null) }
     // Bumped whenever a pasted server's probe starts: the 8 s window counts from the latest.
     var configWindow by remember { mutableIntStateOf(0) }
@@ -583,7 +590,9 @@ internal fun McpAddSheet(
                 privateAllowed[server.key] == true ||
                 // While a server is probed again, its last answer keeps the switch in place.
                 result.needsPrivate(mayUseOAuth) ||
-                (mayUseOAuth && result?.registrationPrivateNetwork == true))
+                (mayUseOAuth &&
+                    result?.registrationPrivateNetwork == true &&
+                    configClientIds[server.key].isNullOrBlank()))
     }
 
     fun requiresPrivateForImport(server: McpDraft): Boolean =
@@ -601,6 +610,7 @@ internal fun McpAddSheet(
             chosen = emptySet()
             privateAllowed = emptyMap()
             configNames = emptyMap()
+            configClientIds = emptyMap()
             return@LaunchedEffect
         }
         generation++
@@ -620,6 +630,7 @@ internal fun McpAddSheet(
             appliedConfig = signature
             drafts = list
             configNames = emptyMap()
+            configClientIds = emptyMap()
             chosen = list.filter(::canImport).map { it.key }.toSet()
             privateAllowed = emptyMap()
         }
@@ -991,6 +1002,8 @@ internal fun McpAddSheet(
                     allowPrivateNetwork =
                         server.transport == "http" && privateAllowed[server.key] == true,
                     token = server.token.takeIf { kind == "bearer" },
+                    clientId =
+                        if (kind == "oauth") configClientIds[server.key].orEmpty().trim() else "",
                 ),
             )
         }
@@ -1444,6 +1457,10 @@ internal fun McpAddSheet(
                                 },
                                 checked = server.key in chosen && canImport(server),
                                 detection = configProbeFor(server),
+                                registrationClientId = configClientIds[server.key].orEmpty(),
+                                setRegistrationClientId = { id ->
+                                    configClientIds = configClientIds + (server.key to id)
+                                },
                                 checking = configProbingFor(server),
                                 toggle = { on ->
                                     chosen = if (on) chosen + server.key else chosen - server.key
@@ -1615,6 +1632,8 @@ private fun ImportRow(
     allowPrivate: (Boolean) -> Unit,
     checked: Boolean,
     detection: ProbeMcpOutput?,
+    registrationClientId: String,
+    setRegistrationClientId: (String) -> Unit,
     checking: Boolean,
     toggle: (Boolean) -> Unit,
     edit: ((McpDraft) -> McpDraft) -> Unit,
@@ -1709,6 +1728,19 @@ private fun ImportRow(
                 detection.error.ifBlank { "Le serveur n’a pas répondu." },
                 style = MaterialTheme.typography.bodySmall,
                 color = signal.warning,
+            )
+        if (
+            !already &&
+                detection?.registrationPrivateNetwork == true &&
+                server.token.isEmpty() &&
+                !server.needsToken(detection)
+        )
+            Field(
+                "Identifiant client pour ${server.name}",
+                registrationClientId,
+                setRegistrationClientId,
+                enabled = enabled,
+                keyboardOptions = InputKeyboards.Literal,
             )
         if (!already && needsPrivate)
             Column(

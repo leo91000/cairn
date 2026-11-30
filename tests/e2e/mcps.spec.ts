@@ -592,7 +592,7 @@ test('a public bearer connection does not require access to a private OAuth prov
   ]))
 })
 
-test('a registered OAuth client bypasses private automatic registration', async ({ page }) => {
+test('a registered OAuth client bypasses private automatic registration', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.route('**/mcps/probe', route => route.fulfill({
     json: {
@@ -611,13 +611,30 @@ test('a registered OAuth client bypasses private automatic registration', async 
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   const add = dialog.getByRole('button', { name: 'Add and sign in', exact: true })
-  await dialog.getByLabel('Server URL, command or JSON config').fill('https://private-registration.example.test/mcp')
+  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const url = 'https://private-registration.example.test/mcp'
+  await paste.fill(url)
   await expect(dialog.getByText('Automatic OAuth registration needs private network access.')).toBeVisible()
   await expect(add).toBeDisabled()
   await dialog.getByText(/OAuth client and scopes/).click()
   await dialog.getByLabel('Client ID', { exact: true }).fill('registered-client')
   await expect(dialog.getByRole('switch', { name: 'Allow private network' })).toHaveCount(0)
   await expect(add).toBeEnabled()
+
+  await paste.fill(JSON.stringify({ mcpServers: { imported: { url } } }))
+  const importButton = dialog.getByRole('button', { name: 'Add MCP', exact: true })
+  await expect(dialog.getByRole('switch', { name: 'Allow private network for Imported' })).toBeVisible()
+  await expect(importButton).toBeDisabled()
+  await dialog.getByLabel('Client ID for Imported', { exact: true }).fill('registered-import-client')
+  await expect(dialog.getByRole('switch', { name: 'Allow private network for Imported' })).toHaveCount(0)
+  await importButton.click()
+  await expect(dialog).toBeHidden()
+  const connections = await workspace.api('/api/mcps') as { url: string }[]
+  expect(connections.find(item => item.url === url)).toMatchObject({
+    auth: 'oauth',
+    clientId: 'registered-import-client',
+    allowPrivateNetwork: false,
+  })
 })
 
 test('a different path on the same host requires its own private-network consent', async ({ page }) => {

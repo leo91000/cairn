@@ -37,6 +37,8 @@ const RESERVED_ENV: [&str; 6] = [
 /// How long a probe may take in all, from resolving the address to its OAuth checks.
 const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 const OPTIONAL_OAUTH_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+const ADVERTISED_OAUTH_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(6);
+const OAUTH_METADATA_TIMED_OUT: &str = "The advertised OAuth metadata took too long to answer.";
 
 const PROBE_TIMED_OUT: &str = "The server took too long to answer.";
 
@@ -945,13 +947,22 @@ impl Mcps {
                                     authorize.clone(),
                                 );
                                 // Public discovery can list tools without waiting for OAuth.
-                                if let Ok(verified) =
-                                    tokio::time::timeout(OPTIONAL_OAUTH_PROBE_LIMIT, verify).await
-                                {
-                                    initial_oauth_ready = verified
-                                        .as_ref()
-                                        .is_ok_and(|probe| probe.token_error.is_none());
-                                    record_probe_sign_in(&mut output, verified, false);
+                                let limit = if initial_advertisement.is_some() {
+                                    ADVERTISED_OAUTH_PROBE_LIMIT
+                                } else {
+                                    OPTIONAL_OAUTH_PROBE_LIMIT
+                                };
+                                match tokio::time::timeout(limit, verify).await {
+                                    Ok(verified) => {
+                                        initial_oauth_ready = verified
+                                            .as_ref()
+                                            .is_ok_and(|probe| probe.token_error.is_none());
+                                        record_probe_sign_in(&mut output, verified, false);
+                                    }
+                                    Err(_) if initial_advertisement.is_some() => {
+                                        output.error = OAUTH_METADATA_TIMED_OUT.to_owned();
+                                    }
+                                    Err(_) => {}
                                 }
                             };
                             let catalogue = async {
@@ -1013,7 +1024,7 @@ impl Mcps {
                         let verified = if denied {
                             Some(verify.await)
                         } else {
-                            tokio::time::timeout(OPTIONAL_OAUTH_PROBE_LIMIT, verify)
+                            tokio::time::timeout(ADVERTISED_OAUTH_PROBE_LIMIT, verify)
                                 .await
                                 .ok()
                         };
@@ -1022,7 +1033,9 @@ impl Mcps {
                                 .as_ref()
                                 .is_ok_and(|probe| probe.token_error.is_none());
                             if ready
-                                && (replaces_initial_metadata || output.auth == AuthKind::OAuth)
+                                && (replaces_initial_metadata
+                                    || output.auth == AuthKind::OAuth
+                                    || output.error == OAUTH_METADATA_TIMED_OUT)
                             {
                                 output.private_network = private_network;
                                 output.error = catalogue_error
@@ -1034,6 +1047,8 @@ impl Mcps {
                             if ready || output.auth != AuthKind::OAuth {
                                 record_probe_sign_in(&mut output, verified, denied);
                             }
+                        } else if output.auth != AuthKind::OAuth && output.error.is_empty() {
+                            output.error = OAUTH_METADATA_TIMED_OUT.to_owned();
                         }
                     }
                 })

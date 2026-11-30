@@ -178,7 +178,8 @@ across a reload. Imported command arguments must be an array of strings on both 
 Both clients distinguish a private MCP address from a private OAuth provider, so choosing
 a bearer token for a public MCP does not require access to unused OAuth endpoints.
 Without CIMD, a private automatic OAuth registration endpoint prompts for private access
-or a registered client ID before an OAuth connection is added.
+or a registered client ID before an OAuth connection is added. Both the single-URL
+form and individual imported server rows support that choice.
 The HTTP API, public MCP and `cairn_installation` provide the probe, tool annotations,
 optional creation retry and revision checks, and the committed revision after removing
 credentials. All three keep the existing management authorization.

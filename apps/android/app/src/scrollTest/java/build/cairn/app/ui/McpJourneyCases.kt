@@ -1170,7 +1170,7 @@ abstract class McpJourneyCases {
                         registrationPrivateNetwork = true,
                     )
             },
-        ) { _, _ ->
+        ) { fixture, _ ->
             waitForTag("mcp-${files.id}")
             compose.onNodeWithText("Ajouter").performClick()
             waitForTag("mcp-paste")
@@ -1190,6 +1190,22 @@ abstract class McpJourneyCases {
                 .performTextInput("registered-client")
             compose.onNodeWithText("Autoriser le réseau privé").assertDoesNotExist()
             compose.onNodeWithText("Ajouter et se connecter").assertIsEnabled()
+
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextReplacement("""{"mcpServers":{"imported":{"url":"$url"}}}""")
+            waitForText("Identifiant client pour Imported")
+            compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
+            compose
+                .onNodeWithText("Identifiant client pour Imported")
+                .performScrollTo()
+                .performTextInput("registered-import-client")
+            compose.onNodeWithText("Ajouter le MCP").performClick()
+            waitForWrite(fixture, "POST /mcps")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals(JsonPrimitive("oauth"), created["auth"])
+            assertEquals(JsonPrimitive("registered-import-client"), created["clientId"])
+            assertEquals(JsonPrimitive(false), created["allowPrivateNetwork"])
         }
     }
 

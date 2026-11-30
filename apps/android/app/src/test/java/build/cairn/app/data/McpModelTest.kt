@@ -108,6 +108,15 @@ class McpModelTest {
             listOf(ToolGroup("", ALL_TOOLS_GROUP, names.take(3).map { tool(it) })),
             groupTools(names.take(3).map { tool(it) }),
         )
+        assertEquals(
+            listOf("Issues", "Users"),
+            groupTools(
+                    listOf("users_list", "users_create", "issues_get", "issues_update").map {
+                        tool(it)
+                    }
+                )
+                .map { it.label },
+        )
     }
 
     private fun agent(

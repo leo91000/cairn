@@ -35,10 +35,10 @@ function label(key: string) {
 
 /**
  * Groups a catalogue by the word after the prefix every tool shares (`acme_blog_get` and
- * `acme_blog_delete` make « Blog »). Small catalogues and single tools stay together.
+ * `acme_blog_delete` make « Blog »). A family needs at least two tools.
  */
 export function groupTools(tools: McpTool[]): ToolGroup[] {
-  if (tools.length < 8)
+  if (tools.length < 4)
     return [{ key: '', label: 'Tools', tools }]
 
   const split = tools.map(tool => words(tool.name))

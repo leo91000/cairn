@@ -48,6 +48,7 @@ it('groups a large catalogue by the word after the shared prefix', () => {
     ['Other', 1],
   ])
   expect(groupTools(names.slice(0, 3).map(name => tool(name)))).toEqual([{ key: '', label: 'Tools', tools: names.slice(0, 3).map(name => tool(name)) }])
+  expect(groupTools(['users_list', 'users_create', 'issues_get', 'issues_update'].map(name => tool(name))).map(group => group.label)).toEqual(['Issues', 'Users'])
 })
 
 function agent(id: string, mcps: string[] | null, mcpTools: Record<string, string[]> = {}) {

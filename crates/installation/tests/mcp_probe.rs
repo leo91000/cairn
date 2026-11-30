@@ -676,6 +676,37 @@ async fn slow_oauth_metadata_does_not_hide_an_anonymous_catalogue() {
     .unwrap();
     assert!(result.reachable);
     assert_eq!(result.tool_count, Some(1));
+    assert_eq!(
+        result.error,
+        "The advertised OAuth metadata took too long to answer."
+    );
+}
+
+#[tokio::test]
+async fn advertised_oauth_is_verified_when_public_tools_answer_first() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route("/public-oauth/mcp", post(public_oauth))
+        .route(
+            "/public-oauth/resource",
+            get(|state: State<String>| async {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                public_oauth_resource(state).await
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(authorization_metadata),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+
+    let result = probe(&s, format!("{origin}/public-oauth/mcp"), true).await;
+    assert_eq!(result.tool_count, Some(1));
+    assert_eq!(result.auth, AuthKind::OAuth);
     assert!(result.error.is_empty(), "{}", result.error);
 }
 
