@@ -5,6 +5,7 @@ import {
   limitMcpName,
   looksPrivate,
   parseMcpInput,
+  scopeWords,
   splitCommand,
 } from '../src/mcp-input'
 
@@ -135,6 +136,10 @@ describe('parseMcpInput', () => {
 it('limits names without splitting a Unicode character', () => {
   const name = `${'a'.repeat(99)}😀`
   expect(limitMcpName(`${name}extra`)).toBe(name)
+})
+
+it('normalizes scopes with the manager’s whitespace set', () => {
+  expect(scopeWords('\u0085repo\u00A0read\uFEFF')).toBe('repo read\uFEFF')
 })
 
 it('splits command lines like a shell', () => {

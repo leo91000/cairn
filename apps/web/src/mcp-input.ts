@@ -140,6 +140,11 @@ export function limitMcpName(value: string) {
   return [...value].slice(0, 100).join('')
 }
 
+/** OAuth scopes as the manager stores them, separated by Unicode whitespace. */
+export function scopeWords(value: string) {
+  return value.split(/\p{White_Space}+/u).filter(Boolean).join(' ')
+}
+
 export function editedMcpName(event: Event) {
   const input = event.target as HTMLInputElement
   const limited = limitMcpName(input.value)

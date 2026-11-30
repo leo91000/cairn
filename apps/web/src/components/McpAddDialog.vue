@@ -48,6 +48,7 @@ import {
   limitMcpName,
   looksPrivate,
   parseMcpInput,
+  scopeWords,
 } from '../mcp-input'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
@@ -597,7 +598,7 @@ async function addSingle() {
         auth: auth.value,
         allowPrivateNetwork: allowPrivate.value,
         ...(auth.value === 'bearer' ? { token: token.value } : {}),
-        ...(auth.value === 'oauth' ? { clientId: clientId.value.trim(), scopes: scopes.value.trim(), ...(clientSecret.value ? { clientSecret: clientSecret.value } : {}) } : {}),
+        ...(auth.value === 'oauth' ? { clientId: clientId.value.trim(), scopes: scopeWords(scopes.value), ...(clientSecret.value ? { clientSecret: clientSecret.value } : {}) } : {}),
       }
     : {}))
   fenceMcpRefresh()

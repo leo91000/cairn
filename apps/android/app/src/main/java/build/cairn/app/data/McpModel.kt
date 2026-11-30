@@ -450,9 +450,14 @@ fun McpPageDraft.clearCredentialsForChangedEndpoint(previous: McpPageDraft): Mcp
         )
 }
 
-/** Scopes as the server stores them: words separated by single spaces. */
+private val SCOPE_WHITESPACE =
+    Regex(
+        "[\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]+"
+    )
+
+/** Scopes as the manager stores them, separated by Unicode whitespace. */
 fun scopeWords(scopes: String) =
-    scopes.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+    scopes.split(SCOPE_WHITESPACE).filter { it.isNotEmpty() }.joinToString(" ")
 
 /** What an endpoint change removes: per connection type, then for the sign-in the draft uses. */
 fun McpPageDraft.endpointNotice(saved: Mcp): String =
@@ -516,7 +521,8 @@ fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
         auth = authKind,
         clientId =
             if (authKind == "oauth") clientId.trim() else if (sameMode) saved.clientId else "",
-        scopes = if (authKind == "oauth") scopes.trim() else if (sameMode) saved.scopes else "",
+        scopes =
+            if (authKind == "oauth") scopeWords(scopes) else if (sameMode) saved.scopes else "",
         allowPrivateNetwork = http && allowPrivateNetwork,
         enabled = enabled,
         enabledTools = enabledTools,

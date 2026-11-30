@@ -713,7 +713,7 @@ internal fun McpAddSheet(
                         allowPrivateNetwork = allowPrivate,
                         token = token.takeIf { auth == "bearer" },
                         clientId = if (auth == "oauth") clientId.trim() else "",
-                        scopes = if (auth == "oauth") scopes.trim() else "",
+                        scopes = if (auth == "oauth") scopeWords(scopes) else "",
                         clientSecret = clientSecret.takeIf { auth == "oauth" && it.isNotEmpty() },
                     )
             )

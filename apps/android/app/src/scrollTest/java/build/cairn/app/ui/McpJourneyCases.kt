@@ -1673,9 +1673,10 @@ abstract class McpJourneyCases {
 
     @Test
     fun leavingForAnAgentWithUnsavedEditsAsksFirst() =
-        journey("mcps/00000000-0000-4000-8000-00000000b004?section=&oauth=") { _, opened ->
-            waitForTag("mcp-page")
-            compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
+        journey("mcps/00000000-0000-4000-8000-00000000b004?section=Server&oauth=") { _, opened ->
+            waitForText("Nom")
+            compose.onNodeWithText("Nom").performTextReplacement("Nom provisoire")
+            compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithTag("mcp-tile-agents").performClick()
             waitForTag("mcp-agent-$writer")
             val before = opened.size
@@ -2651,6 +2652,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Confirmer").performClick()
             waitForTag("mcps")
             compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                 model.state.value.agents.firstOrNull { it.id == writer }?.revision ==
                     "after-removal"
             }

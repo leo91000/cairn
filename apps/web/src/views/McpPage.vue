@@ -60,7 +60,7 @@ import {
   signIn,
   testConnection,
 } from '../mcp-actions'
-import { editedMcpName, formatMcpCommand } from '../mcp-input'
+import { editedMcpName, formatMcpCommand, scopeWords } from '../mcp-input'
 import {
   afterCredentialRemoval,
   agentsWithAccess,
@@ -128,7 +128,7 @@ const busy = ref('')
 const draft = ref<Draft>(blank())
 const removing = ref<'delete' | 'credentials' | null>(null)
 const removalError = ref('')
-const pendingLeave = ref<string | null>(null)
+const pendingLeave = ref<((discard: boolean) => void) | null>(null)
 const leaving = ref(false)
 const heading = ref<HTMLElement>()
 const toolQuery = ref('')
@@ -243,7 +243,6 @@ const dirty = computed(() => changed.value.length > 0)
 
 // The server forgets saved credentials when the endpoint's identity changes (same_endpoint).
 // Scopes compare as the server stores them: words separated by single spaces.
-const scopeWords = (scopes: string) => scopes.split(/\s+/).filter(Boolean).join(' ')
 
 function credentialEndpoint(value: Pick<Draft, 'transport' | 'url' | 'auth' | 'clientId' | 'scopes'>) {
   if (value.transport !== 'http')
@@ -446,7 +445,7 @@ function payload(): McpReplacementInput {
     args: stdio ? args.value : [],
     auth,
     clientId: auth === 'oauth' ? value.clientId.trim() : sameMode ? saved.clientId : '',
-    scopes: auth === 'oauth' ? value.scopes.trim() : sameMode ? saved.scopes : '',
+    scopes: auth === 'oauth' ? scopeWords(value.scopes) : sameMode ? saved.scopes : '',
     allowPrivateNetwork: http ? value.allowPrivateNetwork : false,
     enabled: value.enabled,
     enabledTools: value.enabledTools,
@@ -588,20 +587,22 @@ function open(target?: Section, showOAuthSettings = false) {
   void router.push({ query })
 }
 
-onBeforeRouteLeave((to) => {
+onBeforeRouteLeave(() => {
   // Deleting sets `leaving`; any other navigation with unsaved edits asks, even during an action.
   if (leaving.value || !dirty.value)
     return true
-  pendingLeave.value = to.fullPath
-  return false
+  return new Promise<boolean>((resolve) => {
+    pendingLeave.value?.(false)
+    pendingLeave.value = resolve
+  })
 })
 
-function confirmLeave() {
-  const target = pendingLeave.value
+function resolveLeave(discard: boolean) {
+  const resolve = pendingLeave.value
   pendingLeave.value = null
-  leaving.value = true
-  if (target)
-    void router.push(target)
+  if (discard)
+    reset()
+  resolve?.(discard)
 }
 
 function beforeUnload(event: BeforeUnloadEvent) {
@@ -636,7 +637,10 @@ onMounted(() => {
 
   void loadConnection()
 })
-onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', beforeUnload)
+  resolveLeave(false)
+})
 
 const signInChoices = computed(() => [
   {
@@ -1318,17 +1322,17 @@ const accountState = computed(() => {
         </UiButton>
       </footer>
     </Modal>
-    <Modal v-if="pendingLeave" title="Discard unsaved changes?" @close="pendingLeave = null">
+    <Modal v-if="pendingLeave" title="Discard unsaved changes?" @close="resolveLeave(false)">
       <div class="px-6.5 py-6 phone:p-5">
         <p class="text-sm">
           {{ changed.length }} unsaved {{ changed.length === 1 ? 'change' : 'changes' }} to this MCP will be lost.
         </p>
       </div>
       <footer class="modal-actions sticky bottom-0 flex justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
-        <UiButton @click="pendingLeave = null">
+        <UiButton @click="resolveLeave(false)">
           Keep editing
         </UiButton>
-        <UiButton variant="danger" @click="confirmLeave">
+        <UiButton variant="danger" @click="resolveLeave(true)">
           Discard changes
         </UiButton>
       </footer>

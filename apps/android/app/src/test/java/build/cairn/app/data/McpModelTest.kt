@@ -14,6 +14,11 @@ import org.junit.Test
 
 /** Mirrors apps/web/tests/mcp-tools.test.ts case for case, plus the connection page's draft. */
 class McpModelTest {
+    @Test
+    fun scopesUseTheManagersWhitespaceSet() {
+        assertEquals("repo read\uFEFF", scopeWords("\u0085repo\u00A0read\uFEFF"))
+    }
+
     private fun tool(name: String, annotations: McpToolAnnotations? = null) =
         McpTool(
             name = name,

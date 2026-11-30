@@ -1317,6 +1317,27 @@ test('an OAuth callback returns to the connection named by its state', async ({ 
   }
 })
 
+isolatedWorkspaceTest('discarding a draft continues the original browser Back navigation', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const name = 'History fixture'
+  await workspace.api('/api/mcps', 'POST', {
+    name,
+    transport: 'stdio',
+    command: 'node',
+    args: ['history.js'],
+  })
+  await page.goto(workspacePath('/agents'))
+  await authenticateWorkspace(page)
+  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('link', { name, exact: true }).click()
+  await page.getByRole('switch', { name: 'Available to agents' }).click()
+  await page.evaluate(() => history.back())
+  await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard changes' }).click()
+  await expect(page).toHaveURL(url => url.pathname.endsWith('/mcps'))
+  await page.evaluate(() => history.back())
+  await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+})
+
 test('a lower-revision list does not change the displayed settings or the discard baseline', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.setViewportSize({ width: 1200, height: 900 })
