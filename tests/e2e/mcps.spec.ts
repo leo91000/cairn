@@ -483,6 +483,40 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
   finally { await provider.close() }
 })
 
+test('a slow catalogue still returns partial OAuth detection through the real relay', async ({ page }) => {
+  test.setTimeout(60000)
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  const provider = await mcpProvider({
+    perToolAuthorization: true,
+    resourceMetadata: 'advertised',
+    beforeToolsList: () => release.promise,
+  })
+  try {
+    await page.goto(workspacePath('/mcps'))
+    await authenticateWorkspace(page)
+    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('Server URL, command or JSON config').fill(`${provider.origin}/mcp`)
+    const waiting = page.waitForResponse(response => response.url().endsWith('/mcps/probe')
+      && response.request().postDataJSON().allowPrivateNetwork === true, { timeout: 29000 })
+    await dialog.getByRole('switch', { name: 'Allow private network' }).check()
+    const response = await waiting
+    expect(response.status()).toBe(200)
+    expect(await response.json()).toMatchObject({
+      reachable: true,
+      auth: 'oauth',
+      toolCount: null,
+      error: 'The server took too long to answer.',
+    })
+    await expect(dialog.getByRole('button', { name: 'Add and sign in', exact: true })).toBeVisible()
+  }
+  finally {
+    release.resolve()
+    await provider.close()
+  }
+})
+
 test('imports the servers of a pasted client configuration', async ({ page, workspace }) => {
   await page.goto(workspacePath('/mcps'))
   await authenticateWorkspace(page)
@@ -490,6 +524,7 @@ test('imports the servers of a pasted client configuration', async ({ page, work
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
     mcpServers: {
+      'bad-ftp': { url: 'ftp://example.com/mcp' },
       'notes': { command: 'printf', args: ['notes'] },
       'secret-notes': { command: 'printf', args: ['secret'], env: { NOTES_TOKEN: '<YOUR_TOKEN>' } },
       'constructor': { url: 'http://127.0.0.1:9/mcp' },
@@ -501,7 +536,7 @@ test('imports the servers of a pasted client configuration', async ({ page, work
       'array-headers': { url: 'https://bad-headers.example.test/mcp', headers: [{ Authorization: 'Bearer fixture' }] },
     },
   }, null, 2))
-  await expect(dialog.getByTestId('mcp-detection')).toContainText('9 servers found')
+  await expect(dialog.getByTestId('mcp-detection')).toContainText('10 servers found')
   await expect(dialog.getByText('Headers not supported', { exact: true })).toBeVisible()
   await expect(dialog.getByLabel('Add Keyed', { exact: true })).toBeDisabled()
   await expect(dialog.getByText('Arguments must be an array of strings')).toHaveCount(2)
@@ -509,6 +544,7 @@ test('imports the servers of a pasted client configuration', async ({ page, work
   await expect(dialog.getByLabel('Add Wrong Container', { exact: true })).toBeDisabled()
   await expect(dialog.getByText('Environment must be a name-value object')).toHaveCount(2)
   await expect(dialog.getByText('Headers must be a name-value object')).toBeVisible()
+  await expect(dialog.getByLabel('Add Bad Ftp', { exact: true })).toBeDisabled()
   for (const server of ['Array Env', 'Object Env Value', 'Array Headers'])
     await expect(dialog.getByLabel(`Add ${server}`, { exact: true })).toBeDisabled()
   const add = dialog.getByRole('button', { name: 'Add 3 MCPs', exact: true })

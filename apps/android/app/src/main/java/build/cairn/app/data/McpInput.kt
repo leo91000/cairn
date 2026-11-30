@@ -70,6 +70,7 @@ data class McpDraft(
     val invalidArguments: Boolean = false,
     val invalidEnvironment: Boolean = false,
     val invalidHeaders: Boolean = false,
+    val invalidUrl: Boolean = false,
     /** The configuration names the legacy HTTP+SSE transport, which Cairn does not speak. */
     val legacySse: Boolean = false,
 )
@@ -387,6 +388,7 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
             McpDraft(
                 key = key,
                 url = url.trim(),
+                invalidUrl = !validHttpEndpoint(url.trim()),
                 token = if (token != null && !isPlaceholder(token)) token else "",
                 tokenMissing = token != null && isPlaceholder(token),
                 unsupportedHeaders = unsupported,
@@ -428,6 +430,16 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
         }
 
     return server.copy(name = suggestedName(server))
+}
+
+private fun validHttpEndpoint(value: String): Boolean {
+    if (
+        !Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(value) ||
+            value.codePointCount(0, value.length) > 2000
+    )
+        return false
+    val url = value.toHttpUrlOrNull() ?: return false
+    return url.username.isEmpty() && url.password.isEmpty() && url.fragment == null
 }
 
 private val CONFIG_PLACEHOLDER = Regex("\\$\\{[^\\s{}]+\\}|<[A-Za-z][A-Za-z0-9_-]*>")
@@ -475,7 +487,10 @@ fun parseMcpInput(text: String): McpPaste {
 
     if (Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(input)) {
         // Kept as typed: a bare origin and its `/` are different OAuth resources.
-        if (input.toHttpUrlOrNull() == null) return McpPaste.Invalid("Cette URL n’est pas valide.")
+        if (!validHttpEndpoint(input))
+            return McpPaste.Invalid(
+                "Saisissez une URL HTTP(S) sans identifiants intégrés ni fragment."
+            )
         val server = McpDraft(url = input)
         return McpPaste.Url(server.copy(name = suggestedName(server)))
     }
@@ -510,6 +525,7 @@ fun savedMcpPaste(text: String): String? {
             invalidArguments ||
             invalidEnvironment ||
             invalidHeaders ||
+            invalidUrl ||
             unsupportedHeaders.isNotEmpty() ||
             env.any { it.value.isNotEmpty() && !it.missing } ||
             endpointHoldsSecret(url, command, args)

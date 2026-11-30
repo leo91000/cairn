@@ -27,6 +27,12 @@ use tokio::time::{Instant, timeout_at};
 pub(crate) const VERIFIED_OAUTH_CATALOGUE_WINDOW: std::time::Duration =
     std::time::Duration::from_secs(2);
 
+pub(crate) const OPTIONAL_OAUTH_PROBE_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(3);
+
+pub(crate) const ADVERTISED_OAUTH_PROBE_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(6);
+
 #[cfg(test)]
 mod tests;
 
@@ -398,78 +404,133 @@ fn reachable_oauth_candidate(
     }
 }
 
+struct CatalogueAdvertisement {
+    metadata: Option<String>,
+    denied: bool,
+    negotiated: bool,
+    in_window: bool,
+}
+
+impl CatalogueAdvertisement {
+    fn requires_new_metadata(&self, discovery: &Option<String>) -> bool {
+        self.denied && self.metadata.is_some() && self.metadata != *discovery
+    }
+}
+
 async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<OAuthDiscovery> {
     let (endpoint, resource) = resource_endpoint(server)?;
-    let (initial_metadata, initial_error, initial_discovery) =
-        match probe(server, &resource, authorize.clone()).await {
-            Ok(DiscoveryAdvertisement {
-                metadata,
-                denied: true,
-            }) => {
-                return load_oauth_candidate(server, &endpoint, &resource, metadata, authorize)
-                    .await
-                    .and_then(reachable_oauth_candidate);
+    let (initial_metadata, initial_error) = match probe(server, &resource, authorize.clone()).await
+    {
+        Ok(DiscoveryAdvertisement {
+            metadata,
+            denied: true,
+        }) => {
+            return load_oauth_candidate(server, &endpoint, &resource, metadata, authorize)
+                .await
+                .and_then(reachable_oauth_candidate);
+        }
+        Ok(DiscoveryAdvertisement { metadata, .. }) => (metadata, None),
+        Err(error) => (None, Some(error)),
+    };
+    let initial_reached = initial_error.is_none();
+    let mut client = Client::anonymous(server, authorize.clone())?;
+    let started = Instant::now();
+    let preferred_until = started + VERIFIED_OAUTH_CATALOGUE_WINDOW;
+    let (initial, observed) = {
+        let verify_initial = async {
+            if let Some(error) = initial_error {
+                return Err(error);
             }
-            Ok(DiscoveryAdvertisement { metadata, .. }) => {
-                match load_oauth_candidate(
+            let limit = if initial_metadata.is_some() {
+                ADVERTISED_OAUTH_PROBE_LIMIT
+            } else {
+                OPTIONAL_OAUTH_PROBE_LIMIT
+            };
+            tokio::time::timeout(
+                limit,
+                load_oauth_candidate(
                     server,
                     &endpoint,
                     &resource,
-                    metadata.clone(),
+                    initial_metadata.clone(),
                     authorize.clone(),
-                )
-                .await
-                .and_then(reachable_oauth_candidate)
-                {
-                    Ok(discovery) => (metadata, None, Some(discovery)),
-                    Err(error) => (metadata, Some(error), None),
-                }
-            }
-            Err(error) => (None, Some(error), None),
+                ),
+            )
+            .await
+            .map_err(|_| Error::gateway_timeout("OAuth metadata took too long to answer."))?
+            .and_then(reachable_oauth_candidate)
         };
-
-    // A server may advertise metadata only on legacy initialize or a protected
-    // catalogue request. Reproduce that request anonymously, as the pre-save probe does.
-    let mut client = Client::anonymous(server, authorize.clone())?;
-    // Verified discovery can start consent even when the optional anonymous catalogue is slow.
-    // Give a fast, explicit protected-catalogue challenge the opportunity to supersede it.
-    let catalogue_limit = if initial_discovery.is_some() {
-        VERIFIED_OAUTH_CATALOGUE_WINDOW
-    } else {
-        CATALOGUE_DISCOVERY_TIMEOUT
+        let inspect_catalogue = async {
+            let result = timeout_at(started + CATALOGUE_DISCOVERY_TIMEOUT, async {
+                client.negotiate_http().await?;
+                client.discover_anonymous().await
+            })
+            .await;
+            Ok::<_, Error>(CatalogueAdvertisement {
+                metadata: client
+                    .auth_challenge()
+                    .map(advertised_metadata)
+                    .transpose()?
+                    .flatten(),
+                denied: matches!(result, Ok(Err(error)) if crate::mcp_client::upstream_access_denied(&error)),
+                negotiated: client.server_info.is_some(),
+                in_window: Instant::now() <= preferred_until,
+            })
+        };
+        tokio::pin!(verify_initial, inspect_catalogue);
+        tokio::select! {
+            initial = &mut verify_initial => {
+                let observed = if initial.is_ok() {
+                    timeout_at(preferred_until, &mut inspect_catalogue).await.ok().transpose()?
+                } else {
+                    Some(inspect_catalogue.await?)
+                };
+                (Some(initial), observed)
+            }
+            observed = &mut inspect_catalogue => {
+                let observed = observed?;
+                // An explicit protected catalogue challenge wins without waiting for unrelated
+                // well-known metadata, provided it arrives within the shared precedence window.
+                let initial = if observed.in_window && observed.requires_new_metadata(&initial_metadata) {
+                    None
+                } else {
+                    Some(verify_initial.await)
+                };
+                (initial, Some(observed))
+            }
+        }
     };
-    let deadline = Instant::now() + catalogue_limit;
-    let result = timeout_at(deadline, async {
-        client.negotiate_http().await?;
-        client.discover_anonymous().await
-    })
-    .await;
-    let challenge = client.take_auth_challenge();
-    let negotiated = client.server_info.is_some();
     let _ = tokio::time::timeout(
         std::time::Duration::from_millis(400),
         client.close_catalog_refresh(),
     )
     .await;
-    let denied =
-        matches!(result, Ok(Err(error)) if crate::mcp_client::upstream_access_denied(&error));
-    let observed = advertised_metadata(&challenge)?;
-    if let Some(discovery) = initial_discovery
-        && (!denied || observed.is_none() || observed == initial_metadata)
-    {
-        return Ok(discovery);
-    }
-    let advertised = observed.or(initial_metadata);
-    if !denied
-        && !negotiated
-        && advertised.is_none()
-        && let Some(error) = initial_error
-    {
-        return Err(error);
-    }
-    load_oauth_candidate(server, &endpoint, &resource, advertised, authorize)
+    match (initial, observed) {
+        (Some(Ok(discovery)), None) => Ok(discovery),
+        (Some(Ok(discovery)), Some(observed))
+            if !observed.in_window || !observed.requires_new_metadata(&initial_metadata) =>
+        {
+            Ok(discovery)
+        }
+        (Some(Err(error)), Some(observed))
+            if !observed.denied
+                && observed.metadata.is_none()
+                && (initial_reached || !observed.negotiated) =>
+        {
+            Err(error)
+        }
+        (_, Some(observed)) => load_oauth_candidate(
+            server,
+            &endpoint,
+            &resource,
+            observed.metadata.or(initial_metadata),
+            authorize,
+        )
         .await
-        .and_then(reachable_oauth_candidate)
+        .and_then(reachable_oauth_candidate),
+        (Some(Err(error)), None) => Err(error),
+        (None, None) => unreachable!("catalogue observation always supplies the fallback"),
+    }
 }
 
 async fn discover(

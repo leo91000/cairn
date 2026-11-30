@@ -1523,6 +1523,7 @@ abstract class McpJourneyCases {
             waitForTag("mcp-paste")
             val pasted =
                 """{"mcpServers":{""" +
+                    """"bad-ftp":{"url":"ftp://example.com/mcp"},""" +
                     """"playwright":{"command":"npx","args":["-y","@playwright/mcp@latest"]},""" +
                     """"github":{"command":"docker","args":["run","-i","ghcr.io/github/github-mcp-server"],"env":{"GITHUB_PERSONAL_ACCESS_TOKEN":"<YOUR_TOKEN>"}},""" +
                     """"sentry":{"url":"https://mcp.sentry.dev/mcp"},""" +
@@ -1532,7 +1533,7 @@ abstract class McpJourneyCases {
                     """"array-headers":{"url":"https://bad-headers.example.test/mcp","headers":[{"Authorization":"Bearer fixture"}]},""" +
                     """"linear":{"url":"https://mcp.linear.app/mcp"}}}"""
             compose.onNodeWithTag("mcp-paste").performTextInput(pasted)
-            waitForText("Configuration client · 8 serveurs trouvés")
+            waitForText("Configuration client · 9 serveurs trouvés")
             compose.onNodeWithText("Déjà ajouté").assertExists()
             compose
                 .onNodeWithText("Les arguments doivent être un tableau de chaînes")
@@ -1541,6 +1542,7 @@ abstract class McpJourneyCases {
                 .onAllNodesWithText("L’environnement doit être un objet nom-valeur")
                 .assertCountEquals(2)
             compose.onNodeWithText("Les en-têtes doivent être un objet nom-valeur").assertExists()
+            compose.onNodeWithContentDescription("Ajouter Bad Ftp").assertIsNotEnabled()
             waitForText("Connexion après")
             compose.onNodeWithText("Ajouter 3 MCP").assertIsNotEnabled()
             compose.onNodeWithText("Renseignez 1 valeur pour continuer.").assertExists()

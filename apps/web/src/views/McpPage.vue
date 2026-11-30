@@ -1269,7 +1269,7 @@ const accountState = computed(() => {
                       <strong class="text-[13px]">{{ tool.title || tool.name }}</strong>
                       <code v-if="tool.title" class="truncate text-2xs text-subtle">{{ tool.name }}</code>
                     </span>
-                    <span class="mt-0.5 line-clamp-2 text-xs leading-relaxed text-muted">{{ tool.description || 'No description provided.' }}</span>
+                    <span class="mt-0.5 block wrap-anywhere text-xs leading-relaxed text-muted">{{ tool.description || 'No description provided.' }}</span>
                   </span>
                   <span v-if="toolEffect(tool)" class="rounded-md px-1.75 py-0.5 text-3xs font-semibold whitespace-nowrap" :class="effectTones[toolEffect(tool)!]">{{ effectLabels[toolEffect(tool)!] }}</span>
                 </label>

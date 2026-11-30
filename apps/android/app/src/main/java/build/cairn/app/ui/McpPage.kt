@@ -1387,8 +1387,6 @@ private fun ToolRow(tool: McpTool, on: Boolean, enabled: Boolean, toggle: (Boole
                 tool.description?.ifBlank { null } ?: "Aucune description fournie.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
             )
         }
         toolEffect(tool)?.let { effect ->

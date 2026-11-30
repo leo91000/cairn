@@ -126,6 +126,7 @@ private fun McpDraft.unsupported() =
     invalidArguments ||
         invalidEnvironment ||
         invalidHeaders ||
+        invalidUrl ||
         unsupportedHeaders.isNotEmpty() ||
         legacySse ||
         hasEndpointPlaceholders() ||
@@ -1508,6 +1509,8 @@ internal fun McpAddSheet(
                                         hasDuplicateEnvironment(server.env) -> "Variables en double"
                                         server.invalidArguments ->
                                             "Les arguments doivent être un tableau de chaînes"
+                                        server.invalidUrl ->
+                                            "Saisissez une URL HTTP(S) sans identifiants intégrés ni fragment"
                                         server.invalidEnvironment ->
                                             "L’environnement doit être un objet nom-valeur"
                                         server.invalidHeaders ->

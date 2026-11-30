@@ -6,6 +6,7 @@ use crate::{
     auth::{hex_digest, safe_equal, token},
     config::{id, now},
     error::{Error, Result, required},
+    mcp_oauth::{ADVERTISED_OAUTH_PROBE_LIMIT, OPTIONAL_OAUTH_PROBE_LIMIT},
     network::{PRIVATE_NETWORK_DISABLED, requires_private_network},
     run_status::RunStatus,
     service::{Service, allowed, covers, policy},
@@ -34,10 +35,8 @@ const RESERVED_ENV: [&str; 6] = [
     "NODE_OPTIONS",
 ];
 
-/// How long a probe may take in all, from resolving the address to its OAuth checks.
-const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
-const OPTIONAL_OAUTH_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
-const ADVERTISED_OAUTH_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(6);
+/// Leave the enclosing relay enough time to return the partial result.
+const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 const OAUTH_METADATA_TIMED_OUT: &str = "The advertised OAuth metadata took too long to answer.";
 
 const PROBE_TIMED_OUT: &str = "The server took too long to answer.";

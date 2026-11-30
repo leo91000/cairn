@@ -25,6 +25,7 @@ export interface McpDraft {
   invalidArguments: boolean
   invalidEnvironment: boolean
   invalidHeaders: boolean
+  invalidUrl: boolean
   /** The configuration names the legacy HTTP+SSE transport, which Cairn does not speak. */
   legacySse: boolean
 }
@@ -56,6 +57,7 @@ function draft(fields: Partial<McpDraft>): McpDraft {
     invalidArguments: false,
     invalidEnvironment: false,
     invalidHeaders: false,
+    invalidUrl: false,
     legacySse: false,
     ...fields,
   }
@@ -290,6 +292,7 @@ function configDraft(key: string, value: unknown): McpDraft | null {
     server = draft({
       key,
       url: url.trim(),
+      invalidUrl: !validHttpEndpoint(url.trim()),
       token: token && !isPlaceholder(token) ? token : '',
       tokenMissing: token !== null && isPlaceholder(token),
       unsupportedHeaders: unsupported,
@@ -324,6 +327,18 @@ function configDraft(key: string, value: unknown): McpDraft | null {
 
   server.name = suggestedName(server)
   return server
+}
+
+function validHttpEndpoint(value: string) {
+  if (!/^https?:\/\//i.test(value) || value.includes('#') || [...value].length > 2000)
+    return false
+  try {
+    const url = new URL(value)
+    return !url.username && !url.password
+  }
+  catch {
+    return false
+  }
 }
 
 /** Values that must be replaced in a pasted endpoint or command before adding it. */
@@ -370,16 +385,12 @@ export function parseMcpInput(text: string): McpPaste {
   }
 
   if (/^https?:\/\//i.test(input)) {
-    try {
-      // Kept as typed: a bare origin and its `/` are different OAuth resources.
-      void new URL(input)
-      const server = draft({ url: input })
-      server.name = suggestedName(server)
-      return { kind: 'url', draft: server }
-    }
-    catch {
-      return { kind: 'invalid', message: 'This URL is not valid.' }
-    }
+    if (!validHttpEndpoint(input))
+      return { kind: 'invalid', message: 'Enter an HTTP(S) URL without embedded credentials or a fragment.' }
+    // Kept as typed: a bare origin and its `/` are different OAuth resources.
+    const server = draft({ url: input })
+    server.name = suggestedName(server)
+    return { kind: 'url', draft: server }
   }
 
   if (/^[a-z][\w+.-]*:\/\//i.test(input))

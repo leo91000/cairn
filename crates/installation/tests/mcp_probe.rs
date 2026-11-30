@@ -505,6 +505,65 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
 }
 
 #[tokio::test]
+async fn sign_in_uses_an_explicit_catalogue_challenge_before_stalled_well_known_metadata() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let pending = || async { std::future::pending::<Response>().await };
+    let app = Router::new()
+        .route(
+            "/catalogue/mcp",
+            post(|state: State<String>, request: Json<Value>| async {
+                if request["method"] == "tools/list" {
+                    protected_catalogue(state, request).await
+                } else {
+                    modern(request).await
+                }
+            }),
+        )
+        .route("/catalogue/resource", get(catalogue_resource))
+        .route(
+            "/.well-known/oauth-protected-resource/catalogue/mcp",
+            get(pending),
+        )
+        .route("/.well-known/oauth-protected-resource", get(pending))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(authorization_metadata),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+    let endpoint = format!("{origin}/catalogue/mcp");
+
+    let answer = probe(&s, endpoint.clone(), true).await;
+    assert_eq!(answer.auth, AuthKind::OAuth);
+    let item = s
+        .mcp_fixture(
+            json!({
+                "name": "Explicit catalogue OAuth", "url": endpoint, "auth": "oauth",
+                "allowPrivateNetwork": true, "clientId": "catalogue-fixture",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        s.mcps.connect(&s, item["id"].as_str().unwrap(), "owner"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let url = url::Url::parse(result["url"].as_str().unwrap()).unwrap();
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "scope" && value == "catalogue")
+    );
+}
+
+#[tokio::test]
 async fn a_late_catalogue_challenge_does_not_replace_verified_discovery() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
