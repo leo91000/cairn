@@ -215,10 +215,16 @@ function unsupported(server: McpDraft) {
   return server.unsupportedHeaders.length > 0 || server.legacySse
 }
 
+/** Finished probe answer for a pasted server, if any. */
+function probeOf(key: string): ProbeMcpOutput | null {
+  const detection = detected.value[key]
+  return typeof detection === 'object' ? detection : null
+}
+
 /** A token is needed: the configuration left a placeholder, or the server asks for one. */
 function needsToken(server: McpDraft) {
-  const detection = detected.value[server.key]
-  return server.tokenMissing || (typeof detection === 'object' && detection.reachable && detection.auth === 'bearer')
+  const detection = probeOf(server.key)
+  return server.tokenMissing || (!!detection && detection.reachable && detection.auth === 'bearer')
 }
 
 function needsPrivate(server: McpDraft) {
@@ -701,7 +707,7 @@ function endpoint(server: McpDraft) {
                 v-model="server.name"
                 class="h-auto! border-0! bg-transparent! p-0! text-[13px]! font-semibold shadow-none!"
                 :disabled="!!existing(server) || unsupported(server)"
-                :aria-label="`Name of ${server.key}`"
+                :aria-label="`Name of ${server.key || 'server'}`"
                 maxlength="100"
               >
               <span class="mt-0.5 block truncate font-mono text-2xs text-muted">{{ endpoint(server) }}</span>
@@ -710,12 +716,20 @@ function endpoint(server: McpDraft) {
               <span v-if="existing(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
               <span v-else-if="server.legacySse" class="rounded-full bg-hover px-2 py-0.75 text-muted" title="Cairn connects to Streamable HTTP servers; this one uses the legacy SSE transport.">SSE not supported</span>
               <span v-else-if="unsupported(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
+              <span v-else-if="needsPrivate(server) && !privateAllowed[server.key]" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
               <span v-else-if="detected[server.key] === 'probing'" class="text-muted">Checking…</span>
-              <span v-else-if="typeof detected[server.key] === 'object' && (detected[server.key] as ProbeMcpOutput).auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
+              <span v-else-if="probeOf(server.key) && (!probeOf(server.key)!.reachable || probeOf(server.key)!.error)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning" :title="probeOf(server.key)!.error || undefined">Unreachable</span>
+              <span v-else-if="!server.token && probeOf(server.key)?.reachable && probeOf(server.key)?.auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
             </span>
             <template v-if="!existing(server) && !unsupported(server)">
+              <p
+                v-if="probeOf(server.key) && (!probeOf(server.key)!.reachable || probeOf(server.key)!.error) && !(needsPrivate(server) && !privateAllowed[server.key])"
+                class="col-span-2 col-start-3 m-0 text-2xs text-warning phone:col-span-3 phone:col-start-2"
+              >
+                {{ probeOf(server.key)!.error || 'The server did not answer.' }}
+              </p>
               <div v-for="variable in server.env.filter(item => item.missing)" :key="variable.key" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
                 <span class="shrink-0 font-mono text-2xs">{{ variable.key }}</span>
                 <input

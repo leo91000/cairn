@@ -138,7 +138,9 @@ internal fun McpAddSheet(
     var scopes by rememberSaveable { mutableStateOf("") }
     var oauthDetails by rememberSaveable { mutableStateOf(false) }
     var allowPrivate by rememberSaveable { mutableStateOf(false) }
+    var appliedSingle by rememberSaveable { mutableStateOf<String?>(null) }
     var env by rememberInMemory("${SHEET_STATE}env") { emptyList<McpVariable>() }
+    var envInitialized by rememberInMemory("${SHEET_STATE}envInit") { false }
 
     var probe by remember { mutableStateOf<ProbeMcpOutput?>(null) }
     var probing by remember { mutableStateOf(false) }
@@ -190,12 +192,44 @@ internal fun McpAddSheet(
     }
 
     LaunchedEffect(single) {
-        val server = single ?: return@LaunchedEffect
+        val server = single
+        if (server == null) {
+            appliedSingle = null
+            knownPrivate = false
+            return@LaunchedEffect
+        }
+        val raw = buildString {
+            append(server.transport)
+            append('\u0000')
+            append(server.url)
+            append('\u0000')
+            append(server.command)
+            append('\u0000')
+            append(server.args.joinToString("\u0000"))
+            append('\u0000')
+            append(server.env.joinToString("\u0000") { "${it.key}=${it.value}" })
+        }
+        // Hash the paste identity so saved state never stores raw URLs or secrets.
+        val signature =
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(raw.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        if (appliedSingle == signature) {
+            // Same paste after rotation or process death: keep saved choices and in-memory edits,
+            // only repopulating command variables if process death cleared memory.
+            if (server.transport == "stdio" && !envInitialized) {
+                env = server.env
+                envInitialized = true
+            }
+            return@LaunchedEffect
+        }
+        appliedSingle = signature
         if (!nameEdited) name = server.name
         if (server.transport == "stdio") {
             // Editing the command line keeps values already typed for its variables, and the rows
             // added by hand; variables of an earlier command line go away with it.
             env = mergeCommandVariables(env, server.env)
+            envInitialized = true
         }
         if (!authChosen) auth = "none"
         allowPrivate = server.transport == "http" && looksPrivate(server.url) && allowPrivate
@@ -931,6 +965,8 @@ private fun ImportRow(
             }
             Spacer(Modifier.width(8.dp))
             val missing = server.missing(detection)
+            val probeFailed =
+                detection != null && (!detection.reachable || detection.error.isNotBlank())
             when {
                 unavailable != null ->
                     Pill(
@@ -938,6 +974,8 @@ private fun ImportRow(
                         MaterialTheme.colorScheme.surfaceVariant,
                         MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                needsPrivate && !privateAllowed ->
+                    Pill("Réseau privé", signal.warningSoft, signal.warning)
                 missing > 0 -> Pill("$missing à remplir", signal.warningSoft, signal.warning)
                 checking ->
                     Text(
@@ -945,7 +983,10 @@ private fun ImportRow(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                detection?.auth == "oauth" ->
+                probeFailed -> Pill("Injoignable", signal.warningSoft, signal.warning)
+                server.token.isEmpty() &&
+                    detection?.reachable == true &&
+                    detection.auth == "oauth" ->
                     Pill(
                         "Connexion après",
                         MaterialTheme.colorScheme.secondaryContainer,
@@ -954,6 +995,17 @@ private fun ImportRow(
                 else -> Pill("Prêt", signal.success.copy(alpha = 0.14f), signal.success)
             }
         }
+        if (
+            !already &&
+                !(needsPrivate && !privateAllowed) &&
+                detection != null &&
+                (!detection.reachable || detection.error.isNotBlank())
+        )
+            Text(
+                detection.error.ifBlank { "Le serveur n’a pas répondu." },
+                style = MaterialTheme.typography.bodySmall,
+                color = signal.warning,
+            )
         if (!already && needsPrivate)
             Column(
                 Modifier.fillMaxWidth()

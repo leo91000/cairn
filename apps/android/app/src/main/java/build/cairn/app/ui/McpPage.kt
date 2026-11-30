@@ -613,7 +613,11 @@ private fun Overview(
             ) {
                 if (fix == McpFix.SIGN_IN)
                     McpAction(fix.label, true, !busy && !dirty, CairnIcons.Key, signIn)
-                if (connection.state == "needs-auth" && connection.auth == "oauth")
+                if (
+                    health != McpHealth.OFF &&
+                        connection.state == "needs-auth" &&
+                        connection.auth == "oauth"
+                )
                     McpAction("Annuler la connexion", false, !busy, onClick = cancelSignIn)
                 else if (fix != null && fix != McpFix.SIGN_IN)
                     McpAction(fix.label, true, icon = CairnIcons.Key) { open(McpSection.SignIn) }
@@ -1055,7 +1059,7 @@ private fun ToolsSection(
         }
     }
     val picked = draft.enabledTools
-    if (picked != null && tools.size > MAX_PICKED_TOOLS) {
+    if (picked != null && (picked.size > MAX_PICKED_TOOLS || tools.size > MAX_PICKED_TOOLS)) {
         val over = picked.size > MAX_PICKED_TOOLS
         Text(
             "${picked.size} sur $MAX_PICKED_TOOLS outils au plus. Pour en donner davantage aux agents, choisissez « Tous les outils, y compris les nouveaux ».",

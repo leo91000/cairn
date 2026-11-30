@@ -102,6 +102,7 @@ const error = ref('')
 const busy = ref('')
 const draft = ref<Draft>(blank())
 const removing = ref<'delete' | 'credentials' | null>(null)
+const removalError = ref('')
 const pendingLeave = ref<string | null>(null)
 const leaving = ref(false)
 const heading = ref<HTMLElement>()
@@ -175,10 +176,10 @@ function fromConnection(item: McpView): Draft {
 // revision, so a change made elsewhere meanwhile is a conflict, not a silent overwrite.
 const base = ref<McpView>()
 
-function reset() {
-  base.value = connection.value
-  if (connection.value)
-    draft.value = fromConnection(connection.value)
+function reset(to = connection.value) {
+  base.value = to
+  if (to)
+    draft.value = fromConnection(to)
 }
 
 const args = computed(() => draft.value.argsText ? draft.value.argsText.split('\n') : [])
@@ -239,9 +240,11 @@ function sameTools(a: string[] | null, b: string[] | null) {
 }
 
 watch(connection, (item) => {
+  // A late refresh never takes the page back to an older revision than it already has.
+  const stale = item && base.value?.id === item.id && item.revision < base.value.revision
   // A refresh adopts the new version unless the person is editing the one they opened.
-  if (item && (base.value?.id !== item.id || !dirty.value))
-    reset()
+  if (item && !stale && (base.value?.id !== item.id || !dirty.value))
+    reset(item)
 }, { immediate: true })
 
 const health = computed<ConnectionHealth>(() => connection.value ? connectionHealth(connection.value) : 'untested')
@@ -377,11 +380,12 @@ async function save() {
   const retest = draft.value.enabled && draft.value.transport === 'http' && (saved.state === 'connected' || !!draft.value.token)
   try {
     const updated = await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
-    draft.value.token = ''
-    draft.value.clientSecret = ''
-    await refreshMcps()
-    reset()
+    const index = state.mcps.findIndex(item => item.id === updated.id)
+    if (index >= 0)
+      state.mcps.splice(index, 1, updated)
+    reset(updated)
     notify('MCP saved')
+    await refreshMcps().catch(() => {})
     if (retest && !(updated.auth === 'oauth' && !updated.signedIn))
       await testConnection(saved.id).catch(() => {})
   }
@@ -420,11 +424,17 @@ async function act(kind: 'test' | 'connect' | 'cancel') {
   }
 }
 
+function openRemoval(kind: 'delete' | 'credentials') {
+  removalError.value = ''
+  removing.value = kind
+}
+
 async function confirmRemoval() {
   const saved = connection.value
   if (!saved || !removing.value)
     return
   busy.value = 'remove'
+  removalError.value = ''
   try {
     if (removing.value === 'delete') {
       await deleteMcp(api, { id: saved.id })
@@ -448,7 +458,7 @@ async function confirmRemoval() {
     removing.value = null
   }
   catch (e) {
-    error.value = (e as Error).message
+    removalError.value = (e as Error).message
   }
   finally {
     busy.value = ''
@@ -609,9 +619,9 @@ const accountState = computed(() => {
               @click="select(() => act('connect'))"
             >
               <Icon :name="LogIn" :size="15" />{{ connection.state === 'connected' ? 'Reconnect account' : 'Sign in' }}
-            </button><button class="menu-item" role="menuitem" @click="select(() => removing = 'credentials')">
+            </button><button class="menu-item" role="menuitem" @click="select(() => openRemoval('credentials'))">
               <Icon :name="KeyRound" :size="15" />Remove credentials
-            </button><button class="menu-item text-danger!" role="menuitem" @click="select(() => removing = 'delete')">
+            </button><button class="menu-item text-danger!" role="menuitem" @click="select(() => openRemoval('delete'))">
               <Icon :name="Trash2" :size="15" />Delete MCP
             </button>
           </template>
@@ -707,7 +717,7 @@ const accountState = computed(() => {
               <Icon :name="LogIn" :size="14" />Sign in
             </UiButton>
             <UiButton
-              v-if="connection.state === 'needs-auth' && connection.auth === 'oauth'"
+              v-if="health !== 'off' && connection.state === 'needs-auth' && connection.auth === 'oauth'"
               size="small"
               :disabled="!!busy"
               @click="act('cancel')"
@@ -958,7 +968,7 @@ const accountState = computed(() => {
             </template>
             <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-line px-5 py-4 text-xs text-muted">
               Saved tokens and secrets stay encrypted on this installation.
-              <UiButton size="small" :disabled="!!busy" @click="removing = 'credentials'">
+              <UiButton size="small" :disabled="!!busy" @click="openRemoval('credentials')">
                 <Icon :name="KeyRound" :size="14" />Remove credentials
               </UiButton>
             </div>
@@ -986,7 +996,7 @@ const accountState = computed(() => {
             </div>
 
             <p
-              v-if="draft.enabledTools !== null && connection.tools.length > MAX_PICKED_TOOLS"
+              v-if="draft.enabledTools !== null && (overPicked || connection.tools.length > MAX_PICKED_TOOLS)"
               class="rounded-xl px-4 py-3 text-xs leading-relaxed"
               :class="overPicked ? 'bg-coral-soft text-coral' : 'bg-soft text-accent'"
               role="status"
@@ -1140,7 +1150,7 @@ const accountState = computed(() => {
         <span class="size-2 rounded-full bg-warning" />{{ changed.length }} unsaved {{ changed.length === 1 ? 'change' : 'changes' }}
       </p>
       <div class="flex shrink-0 gap-2 phone:w-full phone:justify-end">
-        <UiButton :disabled="!!busy" @click="reset">
+        <UiButton :disabled="!!busy" @click="reset()">
           Discard
         </UiButton>
         <UiButton variant="primary" :disabled="!!busy || !draft.name.trim()" @click="save">
@@ -1154,15 +1164,18 @@ const accountState = computed(() => {
       </div>
     </div>
 
-    <Modal v-if="removing && connection" :title="removing === 'delete' ? `Delete ${connection.name}?` : 'Remove credentials?'" @close="!busy && (removing = null)">
-      <div class="px-6.5 py-6 phone:p-5">
+    <Modal v-if="removing && connection" :title="removing === 'delete' ? `Delete ${connection.name}?` : 'Remove credentials?'" @close="!busy && (removing = null, removalError = '')">
+      <div class="grid gap-4 px-6.5 py-6 phone:p-5">
+        <UiAlert v-if="removalError" class="my-0">
+          {{ removalError }}
+        </UiAlert>
         <p class="text-sm leading-relaxed">
           {{ removing === 'delete' ? 'Agents lose access to this MCP and their selections of it are removed.' : 'Saved tokens and environment secrets are deleted. The connection settings stay.' }}
           {{ connection.transport === 'http' ? 'Active runs lose access to this remote server immediately.' : 'Commands already running keep their environment until the run ends.' }}
         </p>
       </div>
       <footer class="modal-actions sticky bottom-0 flex justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
-        <UiButton :disabled="!!busy" @click="removing = null">
+        <UiButton :disabled="!!busy" @click="removing = null; removalError = ''">
           Cancel
         </UiButton>
         <UiButton variant="danger" :disabled="!!busy" @click="confirmRemoval">

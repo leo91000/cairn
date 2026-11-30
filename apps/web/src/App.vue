@@ -123,8 +123,8 @@ const filPage = computed(() => route.path === '/')
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
 const place = computed(() => filPage.value || route.path.startsWith('/chats') ? 0 : route.path.startsWith('/rules') ? 1 : atelierPaths.some(path => route.path.startsWith(path)) ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.
-// The agent page keeps its own save bar at the bottom.
-const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || /^\/runs\/./.test(route.path) || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/'))
+// The agent and MCP pages keep their own save bar at the bottom.
+const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || /^\/runs\/./.test(route.path) || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/'))
 const chats = useChatList()
 const selectedChatId = computed(() => {
   if (!route.path.startsWith('/chats/'))
@@ -345,7 +345,7 @@ function openShortcuts() {
         'page-chat': route.path.startsWith('/chats'),
         'page-default': !filPage && !route.path.startsWith('/chats'),
         // These editors own the spacing around their sticky save bar.
-        'page-flush': route.path.startsWith('/agents/') || route.path.startsWith('/settings/coding-agents/'),
+        'page-flush': route.path.startsWith('/agents/') || (route.path.startsWith('/mcps/') && route.path !== '/mcps/callback') || route.path.startsWith('/settings/coding-agents/'),
       }"
     >
       <!-- Keep the Fil's filter, scroll and selection while its reading pane changes. -->

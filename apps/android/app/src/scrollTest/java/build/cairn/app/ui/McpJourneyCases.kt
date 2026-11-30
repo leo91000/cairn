@@ -1648,7 +1648,8 @@ abstract class McpJourneyCases {
                     compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                     fixture.bodies("POST /mcps/probe").size == 1
                 }
-                waitForText("Prêt")
+                waitForText("Réseau privé")
+                compose.onNodeWithText("Prêt").assertDoesNotExist()
                 // Well past the window of the paste.
                 compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 1_000)
 
@@ -1853,6 +1854,121 @@ abstract class McpJourneyCases {
             assertFalse(fixture.writes.any { it.first == "POST /mcps/${oauthConnected.id}/test" })
         }
     }
+
+    @Test
+    fun rotationPreservesPrivateDnsGrantAndEditedCommandVariables() {
+        val privateDnsUrl = "https://internal.company.example/mcp"
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                probes[privateDnsUrl] =
+                    ProbeMcpOutput(
+                        auth = "none",
+                        error = "Private network access is disabled for this connection.",
+                        name = "",
+                        privateNetwork = true,
+                        reachable = false,
+                        toolCount = null,
+                    )
+            },
+        ) { fixture, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput(privateDnsUrl)
+            waitForText("Autoriser le réseau privé")
+            fixture.probes[privateDnsUrl] =
+                ProbeMcpOutput(
+                    auth = "none",
+                    error = "",
+                    name = "Internal",
+                    privateNetwork = true,
+                    reachable = true,
+                    toolCount = 2,
+                )
+            compose.onNodeWithText("Autoriser le réseau privé").performScrollTo().performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                fixture.bodies("POST /mcps/probe").any {
+                    it["allowPrivateNetwork"]?.jsonPrimitive?.boolean == true
+                }
+            }
+
+            // A configuration change keeps the private-DNS grant instead of clearing allowPrivate.
+            rotate()
+            waitForTag("mcp-add-sheet")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+
+            // Pasting a command with an inline variable, editing it, and rotating keeps the edit.
+            compose.onNodeWithTag("mcp-paste").performTextReplacement("API_KEY=initial npx pkg")
+            waitForText("Valeur de API_KEY")
+            compose
+                .onNodeWithText("Valeur de API_KEY")
+                .performScrollTo()
+                .performTextReplacement("edited-secret")
+            rotate()
+            waitForTag("mcp-add-sheet")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForWrite(fixture, "POST /mcps")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals(
+                "edited-secret",
+                created["env"]!!.jsonObject["API_KEY"]!!.jsonPrimitive.content,
+            )
+        }
+    }
+
+    @Test
+    fun configImportShowsAccurateStatusForFailedProbesAndTokenBearingOAuthServers() =
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                probes["https://token-oauth.example/mcp"] =
+                    ProbeMcpOutput(
+                        auth = "oauth",
+                        error = "",
+                        name = "TokenOAuth",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = null,
+                    )
+                probes["https://offline.example/mcp"] =
+                    ProbeMcpOutput(
+                        auth = "none",
+                        error = "Le serveur distant est hors ligne.",
+                        name = "",
+                        privateNetwork = false,
+                        reachable = false,
+                        toolCount = null,
+                    )
+            },
+        ) { _, _ ->
+            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput(
+                    """{"mcpServers":{"bearer":{"url":"https://token-oauth.example/mcp","headers":{"Authorization":"Bearer real-secret"}},"offline":{"url":"https://offline.example/mcp"}}}"""
+                )
+            waitForText("Injoignable")
+            waitForText("Le serveur distant est hors ligne.")
+            waitForText("Prêt")
+            compose.onNodeWithText("Connexion après").assertDoesNotExist()
+        }
 
     @Test
     fun showsCimdDomainAndSeparateRedirectBeforeConsent() {
