@@ -168,7 +168,8 @@ fun connectionFix(connection: Mcp): McpFix? {
         return McpFix.SERVER_SETTINGS
     if (oauthSettingsRequired(connection)) return McpFix.OAUTH_SETTINGS
     if (connection.error == "The MCP server refused access.") {
-        if (connection.auth == "oauth" && connection.signedIn == false) return McpFix.SIGN_IN
+        if (connection.auth == "oauth")
+            return if (connection.signedIn == false) McpFix.SIGN_IN else McpFix.OAUTH_SETTINGS
         if (connection.auth == "bearer") return McpFix.REPLACE_TOKEN
         if (connection.auth == "none") return McpFix.CHOOSE_SIGN_IN
     }

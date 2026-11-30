@@ -169,6 +169,11 @@ private fun McpPage(
     val endpointChanged = draft.endpointChanged(baseline)
     val endpointNotice = draft.endpointNotice(baseline)
     val dirty = changes.isNotEmpty()
+    val focusMode = LocalFocusMode.current
+    DisposableEffect(dirty) {
+        focusMode(dirty)
+        onDispose { if (dirty) focusMode(false) }
+    }
     val current = McpSection.entries.find { it.name == section }
     val health = connectionHealth(connection)
     val withDraft = connection.copy(enabled = draft.enabled, enabledTools = draft.enabledTools)

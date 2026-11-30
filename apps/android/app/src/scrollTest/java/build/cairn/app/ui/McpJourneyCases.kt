@@ -166,6 +166,7 @@ abstract class McpJourneyCases {
     }
 
     private class Fixture(initial: List<Mcp>) {
+        @Volatile var focusedContent = false
         val mcps = CopyOnWriteArrayList(initial)
         val writes = CopyOnWriteArrayList<Pair<String, String>>()
         val probes = mutableMapOf<String, ProbeMcpOutput>()
@@ -528,7 +529,9 @@ abstract class McpJourneyCases {
                     }
                     // Like a navigation entry: kept across configuration changes.
                     CompositionLocalProvider(
-                        androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner provides owner
+                        androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner provides
+                            owner,
+                        LocalFocusMode provides { fixture.focusedContent = it },
                     ) {
                         CairnTheme {
                             Surface(Modifier.fillMaxSize()) {
@@ -1673,9 +1676,15 @@ abstract class McpJourneyCases {
 
     @Test
     fun leavingForAnAgentWithUnsavedEditsAsksFirst() =
-        journey("mcps/00000000-0000-4000-8000-00000000b004?section=Server&oauth=") { _, opened ->
+        journey("mcps/00000000-0000-4000-8000-00000000b004?section=Server&oauth=") { fixture, opened
+            ->
             waitForText("Nom")
+            assertFalse(fixture.focusedContent)
             compose.onNodeWithText("Nom").performTextReplacement("Nom provisoire")
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                fixture.focusedContent
+            }
             compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithTag("mcp-tile-agents").performClick()
             waitForTag("mcp-agent-$writer")
@@ -1692,6 +1701,10 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Abandonner").performClick()
             compose.waitUntil(15000) { opened.size > before }
             assertEquals("agents", opened.last())
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !fixture.focusedContent
+            }
         }
 
     @Test

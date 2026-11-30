@@ -242,7 +242,10 @@ class McpModelTest {
         assertEquals(McpFix.REPLACE_TOKEN, connectionFix(refused))
         assertEquals(McpFix.CHOOSE_SIGN_IN, connectionFix(refused.copy(auth = "none")))
         assertEquals(McpFix.SIGN_IN, connectionFix(refused.copy(auth = "oauth", signedIn = false)))
-        assertNull(connectionFix(refused.copy(auth = "oauth", signedIn = true)))
+        assertEquals(
+            McpFix.OAUTH_SETTINGS,
+            connectionFix(refused.copy(auth = "oauth", signedIn = true)),
+        )
         val missingToken = connection(auth = "bearer").copy(hasToken = false)
         assertEquals(McpHealth.CREDENTIALS, connectionHealth(missingToken))
         assertEquals(McpFix.REPLACE_TOKEN, connectionFix(missingToken))

@@ -136,7 +136,7 @@ it('names connection health and endpoints the way the list shows them', () => {
     state: 'error',
     signedIn: true,
     error: 'The MCP server refused access.',
-  })).toBeNull()
+  })).toBe('oauth-settings')
   expect(endpointLabel({
     transport: 'http',
     url: 'https://mcp.linear.app/mcp',

@@ -74,6 +74,7 @@ import {
   fixSection,
   groupTools,
   MAX_PICKED_TOOLS,
+  oauthSettingsRequired,
   toolEffect,
   toolEnabled,
 } from '../mcp-tools'
@@ -1052,7 +1053,7 @@ const accountState = computed(() => {
                 <UiButton
                   :variant="connection.state === 'connected' ? 'default' : 'primary'"
                   size="small"
-                  :disabled="!!busy || dirty || connection.auth !== 'oauth' || fix === 'oauth-settings'"
+                  :disabled="!!busy || dirty || connection.auth !== 'oauth' || oauthSettingsRequired(connection)"
                   :title="dirty ? 'Save your changes first' : undefined"
                   @click="act('connect')"
                 >

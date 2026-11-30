@@ -138,7 +138,8 @@ Platform differences: Android labels are French (« À traiter », « Prêts »,
 « Lecture seule » / « Écrit » / « Destructif »; the whole-catalogue and leftover tool groups are
 « Outils » and « Autres »), while suggested connection names stay identical to the web's. Adding
 uses a modal bottom sheet instead of a dialog, and the page uses pushed section screens with a
-system back that first returns to the overview, like the agent page. OAuth sign-in opens a
+system back that first returns to the overview, like the agent page. On wide screens, unsaved
+edits hide the navigation rail so leaving uses the discard confirmation. OAuth sign-in opens a
 Custom Tab and the list or connection page polls the native sign-in until it ends instead of
 redirecting the whole page; after « Ajouter et se connecter » Android opens the new connection's
 page already waiting for that sign-in. Command arguments are edited one field per argument, so
