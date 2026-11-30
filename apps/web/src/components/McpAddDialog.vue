@@ -118,8 +118,7 @@ function alreadyAdded(server: McpDraft) {
 }
 
 function existingDuplicate(server: McpDraft) {
-  const item = existing(server)
-  return item && item.id !== creationIds.get(creationKey(server)) ? item : undefined
+  return creationIds.has(creationKey(server)) ? undefined : existing(server)
 }
 
 async function inspect(url: string, allowPrivateNetwork: boolean) {

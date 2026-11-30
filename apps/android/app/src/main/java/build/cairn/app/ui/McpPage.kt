@@ -99,6 +99,7 @@ fun McpScreen(
         connection,
         initialSection,
         oauth,
+        pending != null,
         oauthNotice,
         stopSignIn = { vm.clearMcpSignIn(id) },
         dismissNotice = { oauthNotice = null },
@@ -114,6 +115,7 @@ private fun McpPage(
     connection: Mcp,
     initialSection: String,
     oauth: String?,
+    signInPending: Boolean,
     oauthNotice: Pair<String, NoticeTone>?,
     stopSignIn: () -> Unit,
     dismissNotice: () -> Unit,
@@ -167,6 +169,7 @@ private fun McpPage(
     val enabledCount = withDraft.enabledToolCount()
     val access = agentsWithAccess(state.agents, withDraft)
     val busy = state.busy || oauth != null
+    val canSignIn = !busy && !dirty && !signInPending
     val http = draft.transport == "http"
 
     fun open(target: McpSection?) {
@@ -251,7 +254,7 @@ private fun McpPage(
                 draft,
                 health,
                 busy,
-                dirty,
+                canSignIn,
                 back = ::leave,
                 test = ::test,
                 available = { edit(draft.copy(enabled = it)) },
@@ -288,7 +291,7 @@ private fun McpPage(
                         access,
                         accountState,
                         busy,
-                        dirty,
+                        canSignIn,
                         changes,
                         summaries,
                         http,
@@ -317,6 +320,7 @@ private fun McpPage(
                         accountState,
                         busy,
                         dirty,
+                        canSignIn,
                         endpointNotice.takeIf { endpointChanged },
                         callbackUrl =
                             connection.callbackUrl.ifBlank { mcpCallbackUrl(vm).orEmpty() },
@@ -463,8 +467,7 @@ private fun McpHeader(
     draft: McpPageDraft,
     health: McpHealth,
     busy: Boolean,
-    /** Unsaved edits: signing in would use the saved client and scopes, not the edited ones. */
-    dirty: Boolean,
+    canSignIn: Boolean,
     back: () -> Unit,
     test: () -> Unit,
     available: (Boolean) -> Unit,
@@ -521,7 +524,7 @@ private fun McpHeader(
                                     else "Se connecter"
                                 )
                             },
-                            enabled = !busy && !dirty,
+                            enabled = canSignIn,
                             onClick = {
                                 menu = false
                                 signIn()
@@ -583,7 +586,7 @@ private fun Overview(
     access: List<AgentAccess>,
     accountState: String,
     busy: Boolean,
-    dirty: Boolean,
+    canSignIn: Boolean,
     changes: List<McpChange>,
     summaries: Map<McpSection, String>,
     http: Boolean,
@@ -639,7 +642,7 @@ private fun Overview(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (fix == McpFix.SIGN_IN)
-                    McpAction(fix.label, true, !busy && !dirty, CairnIcons.Key, signIn)
+                    McpAction(fix.label, true, canSignIn, CairnIcons.Key, signIn)
                 if (connection.state == "needs-auth" && connection.auth == "oauth")
                     McpAction("Annuler la connexion", false, !busy, onClick = cancelSignIn)
                 else if (fix != null && fix != McpFix.SIGN_IN)
@@ -957,6 +960,7 @@ private fun SignInSection(
     accountState: String,
     busy: Boolean,
     dirty: Boolean,
+    canSignIn: Boolean,
     /** What saving removes because the endpoint changed; null when nothing. */
     endpointNotice: String?,
     callbackUrl: String,
@@ -1014,7 +1018,7 @@ private fun SignInSection(
                 McpAction(
                     if (connection.state == "connected") "Se reconnecter" else "Se connecter",
                     connection.state != "connected",
-                    !busy && !dirty && connection.auth == "oauth",
+                    canSignIn && connection.auth == "oauth",
                     CairnIcons.Key,
                     signIn,
                 )

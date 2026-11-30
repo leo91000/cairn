@@ -110,6 +110,10 @@ fn advertised_metadata(headers: &HeaderMap) -> Result<Option<String>> {
         .map_err(|_| Error::bad("Unsupported authorization URL."))
 }
 
+pub(crate) fn has_oauth_advertisement(headers: &HeaderMap) -> bool {
+    advertised_metadata(headers).is_ok_and(|metadata| metadata.is_some())
+}
+
 struct DiscoveryAdvertisement {
     metadata: Option<String>,
     denied: bool,
@@ -343,14 +347,13 @@ async fn protected_resource_of(
     let _ = timeout_at(deadline, client.close_catalog_refresh()).await;
     let denied =
         matches!(result, Ok(Err(error)) if crate::mcp_client::upstream_access_denied(&error));
-    if !denied && let Some(error) = initial_error {
+    let advertised = advertised_metadata(&challenge)?;
+    if !denied
+        && advertised.is_none()
+        && let Some(error) = initial_error
+    {
         return Err(error);
     }
-    let advertised = if denied {
-        advertised_metadata(&challenge)?
-    } else {
-        None
-    };
     protected_resource(server, &endpoint, &resource, advertised, authorize).await
 }
 

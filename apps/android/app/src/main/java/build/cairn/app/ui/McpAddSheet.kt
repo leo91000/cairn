@@ -453,6 +453,7 @@ internal fun McpAddSheet(
             else -> true
         }
     val signsIn = parsed is McpPaste.Url && auth == "oauth"
+    val otherSignInPending = rememberMcpSignInId(vm) != null
     val submitLabel =
         when {
             parsed is McpPaste.Config ->
@@ -474,6 +475,7 @@ internal fun McpAddSheet(
                     probingConfig -> "Vérification de la connexion de chaque serveur…"
                     else -> "Chaque serveur est testé juste après son ajout."
                 }
+            signsIn && otherSignInPending -> "Terminez la connexion OAuth en cours."
             signsIn ->
                 "${name.ifBlank { "Le fournisseur" }} s’ouvre pour approuver l’accès, puis vous revenez ici."
             parsed is McpPaste.Command && duplicateSingle ->
@@ -593,7 +595,7 @@ internal fun McpAddSheet(
     }
 
     fun submit() {
-        if (blocked || state.busy) return
+        if (blocked || state.busy || (signsIn && otherSignInPending)) return
         vm.clearMessage()
         vm.perform {
             try {
@@ -709,7 +711,7 @@ internal fun McpAddSheet(
 
                 if (single != null) {
                     existing(single)
-                        ?.takeUnless { it.id == creationIds[single.creationKey()] }
+                        ?.takeUnless { single.creationKey() in creationIds }
                         ?.let { same ->
                             Text(
                                 "${same.name} utilise déjà cette ${if (single.transport == "http") "URL" else "commande"}. L’ajouter crée une deuxième connexion.",
@@ -958,7 +960,10 @@ internal fun McpAddSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     TextButton(onClick = close, enabled = !state.busy) { Text("Annuler") }
-                    Button(onClick = ::submit, enabled = !blocked && !state.busy) {
+                    Button(
+                        onClick = ::submit,
+                        enabled = !blocked && !state.busy && !(signsIn && otherSignInPending),
+                    ) {
                         Text(submitLabel)
                     }
                 }

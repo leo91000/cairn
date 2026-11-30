@@ -630,6 +630,10 @@ impl HttpTransport {
         let session = &mut self.session;
         let on_access_denied = &self.on_access_denied;
         let auth_challenge = &mut self.auth_challenge;
+        let discovering = matches!(
+            &frame.message,
+            Message::Request { method, .. } if matches!(method.as_str(), "server/discover" | "initialize")
+        );
         let response = network::fetch_with_response_limit(
             &self.url,
             Method::POST,
@@ -639,7 +643,8 @@ impl HttpTransport {
             self.response_budget,
             |status, headers| {
                 report_access_denied(on_access_denied, status);
-                if matches!(status, 401 | 403)
+                if (matches!(status, 401 | 403) || (discovering && (200..300).contains(&status)))
+                    && headers.contains_key(WWW_AUTHENTICATE)
                     && let Some(challenge) = auth_challenge
                 {
                     challenge.clear();

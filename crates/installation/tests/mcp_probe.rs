@@ -24,6 +24,8 @@ async fn upstream() -> String {
     let app = Router::new()
         .route("/open/mcp", post(open))
         .route("/modern/mcp", post(modern))
+        .route("/public-oauth/mcp", post(public_oauth))
+        .route("/public-oauth/resource", get(public_oauth_resource))
         .route("/oauth/mcp", post(oauth))
         .route("/catalogue/mcp", post(protected_catalogue))
         .route("/catalogue/resource", get(catalogue_resource))
@@ -98,6 +100,25 @@ async fn modern(Json(request): Json<Value>) -> Response {
         _ => json!({}),
     };
     Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+async fn public_oauth(State(origin): State<String>, request: Json<Value>) -> Response {
+    let discovery = request["method"] == "server/discover";
+    let mut response = modern(request).await;
+    if discovery {
+        let challenge = format!(r#"Bearer resource_metadata="{origin}/public-oauth/resource""#);
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
+    }
+    response
+}
+
+async fn public_oauth_resource(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "resource": format!("{origin}/public-oauth/mcp"),
+        "authorization_servers": [origin],
+    }))
 }
 
 async fn oauth(State(origin): State<String>) -> Response {
@@ -261,6 +282,18 @@ async fn probe_tells_oauth_from_token_sign_in() {
     assert_eq!(token.auth, AuthKind::Bearer);
     assert_eq!(oauth.tool_count, None);
     assert!(oauth.error.is_empty() && token.error.is_empty());
+}
+
+#[tokio::test]
+async fn probe_reads_the_oauth_advertisement_on_public_discovery() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let origin = upstream().await;
+    let answer = probe(&s, format!("{origin}/public-oauth/mcp"), true).await;
+
+    assert!(answer.reachable);
+    assert_eq!(answer.tool_count, Some(1));
+    assert_eq!(answer.auth, AuthKind::OAuth);
 }
 
 #[tokio::test]
@@ -462,16 +495,17 @@ async fn a_creation_id_deduplicates_concurrent_retries() {
     );
     let first = first.unwrap();
     let second = second.unwrap();
-    assert_eq!(first["id"], id.to_string());
+    assert_ne!(first["id"], id.to_string());
+    assert_eq!(first["id"], second["id"]);
     assert_eq!(second["revision"], 1);
-    let replayed = [first, second]
+    let replayed = [&first, &second]
         .iter()
         .filter(|view| view["replayedCreation"] == true)
         .count();
     assert_eq!(replayed, 1);
     assert_eq!(s.mcps.list(&s).await.unwrap().len(), 1);
 
-    let mut changed = input;
+    let mut changed = input.clone();
     changed["command"] = json!("printf");
     assert!(
         s.mcp_fixture(changed, None)
@@ -479,4 +513,13 @@ async fn a_creation_id_deduplicates_concurrent_retries() {
             .unwrap_err()
             .is_conflict()
     );
+
+    s.mcps
+        .disconnect(&s, first["id"].as_str().unwrap(), true)
+        .await
+        .unwrap();
+    let error = s.mcp_fixture(input, None).await.unwrap_err();
+    assert!(error.is_conflict());
+    assert!(error.message.contains("then deleted"));
+    assert!(s.mcps.list(&s).await.unwrap().is_empty());
 }

@@ -52,6 +52,8 @@ retain their values. The main agent always receives every enabled connection.
 A create retry that returns a previously saved connection includes
 `replayedCreation: true`. The apps open or acknowledge the saved connection.
 You can run its test or sign-in from the connection page.
+If the connection was deleted after creation, the original identity returns a
+conflict. An intentional new connection uses a fresh creation identity.
 
 For OAuth, creation returns a `managementUrl`. Open it in a signed-in browser
 and choose **Connect** on the saved connection. Consent stays bound to that

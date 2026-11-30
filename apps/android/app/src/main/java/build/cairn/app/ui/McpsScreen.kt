@@ -189,6 +189,7 @@ internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? =
 
 /** Opens the provider's sign-in page; the screen then watches for its completion. */
 internal suspend fun CairnViewModel.beginSignIn(context: Context, id: String) {
+    check(mcpSignIn.value?.id == null) { "Terminez la connexion OAuth en cours." }
     val connection = api
     val result = connection.beginMcpConnection(BeginMcpInput(id = id, native = true))
     browse(context, result.url)

@@ -622,6 +622,13 @@ abstract class McpJourneyCases {
             compose.onNodeWithTag("mcp-${linear.id}").performClick()
             waitForTag("mcp-page")
             assertEquals(mcpRoute(linear.id, signingIn = true), opened.last())
+            val other = "00000000-0000-4000-8000-00000000b009"
+            val context = ApplicationProvider.getApplicationContext<Application>()
+            compose.runOnUiThread { model.perform { beginSignIn(context, other) } }
+            compose.waitUntil(15000) {
+                model.state.value.error == "Terminez la connexion OAuth en cours."
+            }
+            assertTrue(fixture.bodies("POST /mcps/$other/connect").isEmpty())
             compose.onNodeWithContentDescription("Retour").performClick()
             waitForTag("mcp-${linear.id}")
             fixture.holdCallback = false

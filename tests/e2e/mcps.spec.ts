@@ -633,6 +633,7 @@ test('editing a partial import keeps acknowledged servers out of the retry', asy
 test('retrying an ambiguous creation reopens the same connection', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const creationIds: string[] = []
+  let createdId: string
   await page.route(/\/mcps$/, async (route) => {
     if (route.request().method() !== 'POST')
       return route.continue()
@@ -640,6 +641,7 @@ test('retrying an ambiguous creation reopens the same connection', async ({ page
     if (creationIds.length === 1) {
       const response = await route.fetch()
       expect(response.ok()).toBe(true)
+      createdId = (await response.json()).id
       return route.fulfill({ status: 502, json: { error: 'Creation response unavailable' } })
     }
 
@@ -664,7 +666,7 @@ test('retrying an ambiguous creation reopens the same connection', async ({ page
   expect(creationIds).toEqual([expect.any(String), creationIds[0]])
   const matches = (await workspace.api('/api/mcps') as { id: string, name: string }[])
     .filter(item => item.name === 'Unknown create result')
-  expect(matches.map(item => item.id)).toEqual([creationIds[0]])
+  expect(matches.map(item => item.id)).toEqual([createdId!])
   expect(tests).toBe(0)
 })
 

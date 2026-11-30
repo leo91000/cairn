@@ -499,15 +499,13 @@ impl Mcps {
             ..Default::default()
         };
         let creating = existing.is_none();
-        let id = existing
-            .map(str::to_owned)
-            .or(input.creation_id)
-            .unwrap_or_else(id);
-        let _guard = if creating {
-            None
+        let creation_key = if creating {
+            input.creation_id.map(|key| format!("mcp-creation:{key}"))
         } else {
-            Some(self.lock(&id).await)
+            None
         };
+        let id = existing.map_or_else(id, str::to_owned);
+        let _guard = self.lock(&id).await;
         authorize.recheck().await?;
         let previous = if creating {
             None
@@ -563,7 +561,12 @@ impl Mcps {
         let (server, replayed_creation) = s.store
             .transaction(move |db| {
                 authorize.authorize(db)?;
-                if creating && let Some(previous) = db.mcp_server(&id)? {
+                if let Some(key) = &creation_key
+                    && let Some(previous_id) = db.kv_as::<String>(key)?
+                {
+                    let previous = db.mcp_server(&previous_id)?.ok_or_else(|| {
+                        Error::conflict("This connection was already created and then deleted.")
+                    })?;
                     if previous.revision != 1
                         || !previous.same_endpoint(&server)
                         || previous.name != server.name
@@ -581,6 +584,9 @@ impl Mcps {
                 }
                 db.save_mcp_server(&server)?;
                 db.save_mcp_credentials(&id, &secrets)?;
+                if let Some(key) = &creation_key {
+                    db.set_as(key, &id, None)?;
+                }
                 cancel_pending(db, &id)?;
                 db.audit("mcp.saved", &json!({ "id": id }))?;
                 Ok((server, false))
@@ -877,34 +883,44 @@ impl Mcps {
                     .await;
                     let challenge = client.take_auth_challenge();
 
-                    match tools {
+                    let denied = match tools {
                         Ok(tools) => {
                             output.tool_count = Some(tools.len().try_into().unwrap_or(u32::MAX));
+                            false
                         }
                         // Discovery can be public while the catalogue asks for credentials.
                         Err(error) if crate::mcp_client::upstream_access_denied(&error) => {
                             output.reachable = true;
-                            match crate::mcp_oauth::verify_oauth_metadata(
-                                &server,
-                                &challenge,
-                                authorize.clone(),
-                            )
-                            .await
-                            {
-                                Ok(private_network) => {
-                                    output.auth = AuthKind::OAuth;
-                                    output.private_network |= private_network;
-                                }
-                                Err(error) if requires_private_network(&error) => {
-                                    output.private_network = true;
-                                    output.error = PRIVATE_NETWORK_DISABLED.to_owned();
-                                }
-                                Err(_) => output.auth = AuthKind::Bearer,
-                            }
+                            true
                         }
                         Err(error) => {
                             output.private_network |= requires_private_network(&error);
                             output.error = failure_message(&error).to_owned();
+                            false
+                        }
+                    };
+                    if denied
+                        || (output.reachable
+                            && output.error.is_empty()
+                            && crate::mcp_oauth::has_oauth_advertisement(&challenge))
+                    {
+                        match crate::mcp_oauth::verify_oauth_metadata(
+                            &server,
+                            &challenge,
+                            authorize.clone(),
+                        )
+                        .await
+                        {
+                            Ok(private_network) => {
+                                output.auth = AuthKind::OAuth;
+                                output.private_network |= private_network;
+                            }
+                            Err(error) if requires_private_network(&error) => {
+                                output.private_network = true;
+                                output.error = PRIVATE_NETWORK_DISABLED.to_owned();
+                            }
+                            Err(_) if denied => output.auth = AuthKind::Bearer,
+                            Err(_) => {}
                         }
                     }
                 })
