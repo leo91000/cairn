@@ -18,6 +18,7 @@ import { disconnectMcp } from '../../../../packages/contracts/generated/disconne
 import { updateMcp } from '../../../../packages/contracts/generated/updateMcp'
 import {
   api,
+  ApiError,
   fenceMcpRefresh,
   notify,
   refresh,
@@ -57,6 +58,7 @@ import {
   X,
 } from '../icons'
 import {
+  captureMcpScope,
   mcpActionRevision,
   mcpCallbackUrl,
   oauthMessages,
@@ -99,6 +101,7 @@ interface Draft {
   allowPrivateNetwork: boolean
   enabled: boolean
   enabledTools: string[] | null
+  explicitToolPolicy: boolean
   token: string
   clientSecret: string
   env: { key: string, value: string, saved: boolean }[]
@@ -174,6 +177,7 @@ function blank(): Draft {
     allowPrivateNetwork: false,
     enabled: true,
     enabledTools: null,
+    explicitToolPolicy: false,
     token: '',
     clientSecret: '',
     env: [],
@@ -193,6 +197,7 @@ function fromConnection(item: McpView): Draft {
     allowPrivateNetwork: item.allowPrivateNetwork,
     enabled: item.enabled,
     enabledTools: item.enabledTools === null ? null : [...item.enabledTools],
+    explicitToolPolicy: item.enabledTools !== null,
     token: '',
     clientSecret: '',
     env: item.envKeys.map(key => ({ key, value: '', saved: true })),
@@ -301,7 +306,7 @@ function sameTools(a: string[] | null, b: string[] | null) {
   return set.size === new Set(b).size && b.every(name => set.has(name))
 }
 
-watch(connection, (item) => {
+watch([connection, dirty], ([item]) => {
   if (item) {
     loadError.value = ''
     loaded.value = true
@@ -389,6 +394,7 @@ function setPolicy(all: boolean) {
   if ((draft.value.enabledTools === null) === all)
     return
   const names = connection.value?.tools.map(tool => tool.name) ?? []
+  draft.value.explicitToolPolicy = !all
   // A large catalogue starts from nothing: a connection picks at most MAX_PICKED_TOOLS.
   draft.value.enabledTools = all ? null : names.length <= MAX_PICKED_TOOLS ? names : []
 }
@@ -402,6 +408,11 @@ function setTools(names: string[], on: boolean) {
   const catalogue = connection.value?.tools.map(tool => tool.name) ?? []
   const current = draft.value.enabledTools ?? catalogue
   const picked = new Set(on ? [...current, ...names] : current.filter(name => !names.includes(name)))
+  if (!draft.value.explicitToolPolicy && picked.size === new Set(catalogue).size && catalogue.every(name => picked.has(name))) {
+    draft.value.enabledTools = null
+    return
+  }
+
   // Catalogue order first, so turning a tool off and on again is no change.
   draft.value.enabledTools = [...catalogue.filter(name => picked.has(name)), ...[...picked].filter(name => !catalogue.includes(name))]
 }
@@ -462,18 +473,23 @@ async function save() {
   // Saving resets the state to « not tested »: check again a remote connection that worked.
   // A command is never run implicitly: its test stays an explicit choice.
   const retest = draft.value.enabled && draft.value.transport === 'http' && (saved.state === 'connected' || (draft.value.auth === 'bearer' && !!draft.value.token))
+  const sameScope = captureMcpScope()
   try {
     const updated = await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
-    if (id.value !== updated.id)
+    if (!sameScope() || id.value !== updated.id)
       return
     reset(rememberMutation(updated))
     notify('MCP saved')
     await refreshMcps().catch(() => {})
-    if (retest && !(updated.auth === 'oauth' && updated.signedIn === false))
+    if (sameScope() && retest && !(updated.auth === 'oauth' && updated.signedIn === false))
       await testConnection(updated.id, updated.revision).catch(error => notify((error as Error).message))
   }
   catch (e) {
-    error.value = (e as Error).message
+    if (sameScope()) {
+      error.value = (e as Error).message
+      if (e instanceof ApiError && e.status === 409)
+        void refreshMcps().catch(() => {})
+    }
   }
   finally {
     busy.value = ''

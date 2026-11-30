@@ -270,6 +270,7 @@ data class McpPageDraft(
     val allowPrivateNetwork: Boolean,
     val enabled: Boolean,
     val enabledTools: List<String>?,
+    val explicitToolPolicy: Boolean = enabledTools != null,
     val token: String = "",
     val clientSecret: String = "",
     val tokenNeedsValue: Boolean = false,
@@ -548,6 +549,7 @@ fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
 /** « Tous les outils, y compris les nouveaux » or an explicit list starting from every tool. */
 fun McpPageDraft.withPolicy(all: Boolean, tools: List<McpTool>) =
     copy(
+        explicitToolPolicy = !all,
         enabledTools =
             when {
                 all -> null
@@ -555,7 +557,7 @@ fun McpPageDraft.withPolicy(all: Boolean, tools: List<McpTool>) =
                 // MAX_PICKED_TOOLS.
                 tools.size <= MAX_PICKED_TOOLS -> tools.map { it.name }
                 else -> emptyList()
-            }
+            },
     )
 
 /** Turns [names] on or off; an open policy becomes the explicit list of what stays on. */
@@ -564,6 +566,7 @@ fun McpPageDraft.withTools(names: List<String>, on: Boolean, tools: List<McpTool
     val catalogue = tools.map { it.name }
     val current = enabledTools ?: catalogue
     val picked = (if (on) current + names else current.filter { it !in names }).toSet()
+    if (!explicitToolPolicy && picked == catalogue.toSet()) return copy(enabledTools = null)
     // Catalogue order first, so turning a tool off and on again is no change.
     return copy(
         enabledTools = catalogue.filter { it in picked } + picked.filter { it !in catalogue }

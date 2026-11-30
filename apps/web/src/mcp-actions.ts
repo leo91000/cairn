@@ -141,6 +141,8 @@ export async function signIn(id: string, revision?: number) {
     result = await beginMcpConnection(api, { id, native: false, ...(revision === undefined ? {} : { revision }) })
   }
   catch (error) {
+    if (sameScope())
+      void refreshMcps().catch(() => {})
     if (revision !== undefined && error instanceof ApiError && error.status === 400 && error.message.startsWith('unknown field `revision`'))
       throw new Error('Connection saved. Select Sign in from the connection page.')
     throw error

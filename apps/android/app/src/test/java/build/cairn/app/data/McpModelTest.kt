@@ -468,6 +468,19 @@ class McpModelTest {
             draft.withTools(listOf("read"), false, tools).withTools(listOf("read"), true, tools)
         assertEquals(listOf("read", "write", "delete"), again.enabledTools)
         assertEquals(emptyList<McpChange>(), again.changes(saved))
+        val open = saved.copy(enabledTools = null)
+        val restored =
+            McpPageDraft.of(open)
+                .withTools(listOf("read"), false, tools)
+                .withTools(listOf("read"), true, tools)
+        assertNull(restored.enabledTools)
+        assertTrue(restored.changes(open).isEmpty())
+        val deliberate =
+            McpPageDraft.of(open)
+                .withPolicy(false, tools)
+                .withTools(listOf("read"), false, tools)
+                .withTools(listOf("read"), true, tools)
+        assertEquals(listOf("read", "write", "delete"), deliberate.enabledTools)
         // Selections compare as sets; « all tools » differs from any list.
         assertTrue(sameTools(listOf("write", "read"), listOf("read", "write")))
         assertFalse(sameTools(null, listOf("read")))

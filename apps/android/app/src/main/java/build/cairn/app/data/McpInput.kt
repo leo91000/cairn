@@ -148,6 +148,16 @@ fun isPlaceholder(value: String): Boolean {
         X_PLACEHOLDER.containsMatchIn(text)
 }
 
+private val SAVED_PLACEHOLDER =
+    Regex(
+        """(?:<[A-Za-z_][\w-]*>|\$\{[A-Za-z_][\w-]*}|your[-_ ][\w-]+|[\w-]+[-_ ]here|x{4,})""",
+        RegexOption.IGNORE_CASE,
+    )
+
+/** Raw saved state may contain a complete placeholder, with no surrounding credential text. */
+private fun isSavedPlaceholder(value: String): Boolean =
+    value.isBlank() || SAVED_PLACEHOLDER.matches(value.trim())
+
 private fun words(text: String): String =
     text
         .split(Regex("[-_.\\s]+"))
@@ -551,7 +561,10 @@ private fun verifiableConfigShape(root: JsonObject): Boolean {
             (server.keys - common - setOf("command", "args", "env")).isEmpty() &&
                 (args == null || (args is JsonArray && args.all { it.string != null })) &&
                 (env == null ||
-                    (env is JsonObject && env.values.all { it is JsonNull || it.string != null }))
+                    (env is JsonObject &&
+                        env.values.all {
+                            it is JsonNull || it.string?.let(::isSavedPlaceholder) == true
+                        }))
         } else {
             val headers = server["headers"]
             urlKeys.size == 1 &&
@@ -559,7 +572,13 @@ private fun verifiableConfigShape(root: JsonObject): Boolean {
                 (headers == null ||
                     (headers is JsonObject &&
                         headers.size <= 1 &&
-                        headers.values.all { it.string != null }))
+                        headers.all { (key, value) ->
+                            key.equals("Authorization", ignoreCase = true) &&
+                                value.string
+                                    ?.trim()
+                                    ?.replaceFirst(BEARER, "")
+                                    ?.let(::isSavedPlaceholder) == true
+                        }))
         }
     }
 }
@@ -619,12 +638,12 @@ private fun argumentsHoldSecret(args: List<String>): Boolean =
             urlHoldsSecret(inline ?: argument) -> true
             assignment != null &&
                 ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(assignment) &&
-                !isPlaceholder(assignment.substringAfter('=')) -> true
-            header && inline != null -> !isPlaceholder(inline)
-            header -> next != null && !isPlaceholder(next)
+                !isSavedPlaceholder(assignment.substringAfter('=')) -> true
+            header && inline != null -> !isSavedPlaceholder(inline)
+            header -> next != null && !isSavedPlaceholder(next)
             flag == null || !SECRET_FLAG.containsMatchIn(name) -> false
-            inline != null -> !isPlaceholder(inline)
-            else -> next != null && !next.startsWith("-") && !isPlaceholder(next)
+            inline != null -> !isSavedPlaceholder(inline)
+            else -> next != null && !next.startsWith("-") && !isSavedPlaceholder(next)
         }
     }
 

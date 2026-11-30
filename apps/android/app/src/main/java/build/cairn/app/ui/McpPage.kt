@@ -163,8 +163,10 @@ private fun McpPage(
         latestSaved = latest
         editing = McpPageEdit(latest, McpPageDraft.of(latest))
     }
+    val changes = draft.changes(baseline)
+    val dirty = changes.isNotEmpty()
     // A late list refresh never takes the page back to an older revision than it already has.
-    LaunchedEffect(connection) {
+    LaunchedEffect(connection, dirty) {
         if (connection.revision < latestSaved.revision) return@LaunchedEffect
         latestSaved = connection
         if (
@@ -174,10 +176,8 @@ private fun McpPage(
             reset(connection)
     }
 
-    val changes = draft.changes(baseline)
     val endpointChanged = draft.endpointChanged(baseline)
     val endpointNotice = draft.endpointNotice(baseline)
-    val dirty = changes.isNotEmpty()
     val focusMode = LocalFocusMode.current
     DisposableEffect(dirty) {
         focusMode(dirty)

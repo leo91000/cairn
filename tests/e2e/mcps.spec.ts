@@ -356,6 +356,11 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     expect(provider.exchanges).toBe(1)
 
     await page.getByRole('button', { name: /^Tools/ }).click()
+    const resetWorkspace = page.locator('.mcp-tool').filter({ hasText: 'Reset workspace' }).getByRole('checkbox')
+    await resetWorkspace.uncheck()
+    await resetWorkspace.check()
+    await expect(page.getByRole('radio', { name: /All tools, including new ones/ })).toHaveAttribute('aria-checked', 'true')
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeHidden()
     await page.getByRole('radio', { name: /Only the tools I pick/ }).click()
     await page.locator('.mcp-tool').filter({ hasText: 'Reset workspace' }).getByRole('checkbox').uncheck()
     await expect(page.locator('.mcp-tool').filter({ hasText: 'Echo message' }).getByRole('checkbox')).toBeChecked()
@@ -1532,6 +1537,9 @@ test('removing credentials preserves pending values and still detects concurrent
   await save.click()
   await expect(page.getByText('This connection was changed elsewhere. Reload it before saving.')).toBeVisible()
   expect(await stored()).toMatchObject({ name: settings.name, command: 'echo' })
+  await name.fill(settings.name)
+  await expect(page.getByLabel('Command', { exact: true })).toHaveValue('echo')
+  await expect(save).toBeHidden()
 })
 
 test('editing a pasted command keeps edits to unchanged environment assignments', async ({ page }) => {
