@@ -33,12 +33,13 @@ const RESERVED_ENV: [&str; 6] = [
     "NODE_OPTIONS",
 ];
 
-/// Failures whose message is safe and useful to show as the connection error.
-/// How long a probe may take in all, across its handshake, catalogue and OAuth checks.
+/// How long a probe may take in all, from resolving the address to its OAuth checks.
 const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 const PRIVATE_NETWORK_DISABLED: &str = "Private network access is disabled for this connection.";
+const PROBE_TIMED_OUT: &str = "The server took too long to answer.";
 
+/// Failures whose message is safe and useful to show as the connection error.
 const KNOWN_FAILURES: [&str; 3] = [
     PRIVATE_NETWORK_DISABLED,
     "The endpoint redirects. Configure its final URL.",
@@ -774,11 +775,19 @@ impl Mcps {
             ..McpServer::default()
         };
         let mut output = ProbeMcpOutput::default();
+        // One deadline for every step a probe takes: people wait on it while typing.
+        let deadline = tokio::time::Instant::now() + PROBE_DEADLINE;
 
-        match crate::network::private_endpoint(&server.url).await {
-            Ok(private) => output.private_network = private,
-            Err(error) => {
+        let resolved =
+            tokio::time::timeout_at(deadline, crate::network::private_endpoint(&server.url)).await;
+        match resolved {
+            Ok(Ok(private)) => output.private_network = private,
+            Ok(Err(error)) => {
                 output.error = failure_message(&error).to_owned();
+                return Ok(output);
+            }
+            Err(_) => {
+                output.error = PROBE_TIMED_OUT.to_owned();
                 return Ok(output);
             }
         }
@@ -787,9 +796,8 @@ impl Mcps {
             return Ok(output);
         }
 
-        // One deadline for every request a probe makes: people wait on it while typing.
         let private_network = output.private_network;
-        let inspected = tokio::time::timeout(PROBE_DEADLINE, async {
+        let inspected = tokio::time::timeout_at(deadline, async {
             let mut output = ProbeMcpOutput {
                 private_network,
                 ..ProbeMcpOutput::default()
@@ -838,7 +846,7 @@ impl Mcps {
         .await;
         let output = inspected.unwrap_or_else(|_| ProbeMcpOutput {
             private_network,
-            error: "The server took too long to answer.".to_owned(),
+            error: PROBE_TIMED_OUT.to_owned(),
             ..ProbeMcpOutput::default()
         });
 
