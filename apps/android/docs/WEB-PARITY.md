@@ -109,8 +109,9 @@ URL never carries variables. Configurations become a checklist that disables ser
 already added (as the list shows them), carrying headers other than `Authorization: Bearer`
 (« En-têtes non pris en charge ») or configured for the legacy SSE transport (« SSE non pris en
 charge », not probed). Fill in environment values and bearer tokens in the form
-and replace placeholders in pasted URLs and command arguments before adding. The form requires
-unique variable names and a name for each server. Private access is explicit: servers
+and replace placeholders in pasted URLs and command arguments before adding. If a pasted shell
+command assigns a variable more than once, its final assignment fills one row. The editable
+environment rows must have unique names, and each server needs a name. Private access is explicit: servers
 are probed without it, even when they carry a token (probes never send credentials), and those on
 a private address or reported private need their own
 « Autoriser le réseau privé » switch before adding. A replacement URL needs its own consent,
@@ -181,6 +182,8 @@ An imported server with an anonymously verified public catalogue also offers a p
 choice to add it without OAuth sign-in.
 Both clients inspect at most four pasted servers at a time and identify rows whose
 sign-in check was unavailable.
+Each row uses the current probe result when its create starts. Retries reuse their
+original submitted settings. On Android the raw MCP search text stays in memory.
 Without CIMD, a private automatic OAuth registration endpoint prompts for private access
 or a registered client ID before an OAuth connection is added. Both the single-URL
 form and individual imported server rows support that choice.

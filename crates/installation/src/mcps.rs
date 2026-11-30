@@ -39,6 +39,7 @@ const RESERVED_ENV: [&str; 6] = [
 
 /// Leave the enclosing relay enough time to return the partial result.
 pub(crate) const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+const PROBE_CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_millis(400);
 const OAUTH_METADATA_TIMED_OUT: &str = "The advertised OAuth metadata took too long to answer.";
 
 const PROBE_TIMED_OUT: &str = "The server took too long to answer.";
@@ -930,7 +931,8 @@ impl Mcps {
             ..McpServer::default()
         };
         // One deadline for every step a probe takes: people wait on it while typing.
-        let deadline = tokio::time::Instant::now() + PROBE_DEADLINE;
+        let cleanup_deadline = tokio::time::Instant::now() + PROBE_DEADLINE;
+        let deadline = cleanup_deadline - PROBE_CLEANUP_LIMIT;
 
         let resolved =
             tokio::time::timeout_at(deadline, crate::network::private_endpoint(&server.url)).await;
@@ -1128,7 +1130,8 @@ impl Mcps {
                     output.name = announced_name(server_info);
                 }
                 // Attempt to close any upstream session even after a catalogue error.
-                let _ = tokio::time::timeout_at(deadline, client.close_catalog_refresh()).await;
+                let _ =
+                    tokio::time::timeout_at(cleanup_deadline, client.close_catalog_refresh()).await;
                 if inspected.is_err() && waiting_for_advertised_oauth {
                     output.auth = AuthKind::OAuth;
                     if output.error.is_empty() {

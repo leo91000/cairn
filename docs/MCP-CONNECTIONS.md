@@ -154,10 +154,10 @@ policy, and rejects expired or revoked grants. Provider credentials stay in the
 manager. Connection settings or credentials changed during a run invalidate its
 remote grant; rerun the task to use the new configuration.
 
-Command tool allowlists are passed to Codex. They control the tools exposed to
-the model, but are not an operating-system security boundary for a YOLO agent
-that can execute the same command itself. Use project restrictions and sandbox
-modes when an OS boundary is required.
+Command tool allowlists are passed to Codex. Cairn also filters the live
+catalogue and calls for selected command tools in Claude. These lists restrict
+the MCP tools exposed to the model. Project restrictions and sandbox modes
+enforce operating-system boundaries for commands.
 
 Resources, resource templates, and prompts on an allowed remote connection are
 forwarded too; tool checkboxes do not restrict those capabilities. The gateway

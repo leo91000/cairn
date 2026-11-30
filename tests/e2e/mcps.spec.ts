@@ -803,6 +803,64 @@ test('a different path on the same host requires its own private-network consent
   expect(calls.some(call => call.url === second && call.allowPrivateNetwork)).toBe(false)
 })
 
+test('a late probe can require credentials before an unsent import row is added', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.clock.install()
+  const releaseProbe = Promise.withResolvers<void>()
+  const firstTesting = Promise.withResolvers<void>()
+  const releaseTest = Promise.withResolvers<void>()
+  await page.route('**/mcps/probe', async (route) => {
+    await releaseProbe.promise
+    await route.fulfill({
+      json: {
+        auth: 'bearer',
+        error: '',
+        name: '',
+        privateNetwork: false,
+        reachable: true,
+        toolCount: null,
+      },
+    })
+  })
+  await page.route('**/test-at-revision', async (route) => {
+    firstTesting.resolve()
+    await releaseTest.promise
+    const connection = (await workspace.api('/api/mcps')).find((item: { id: string }) => item.id === route.request().postDataJSON().id)
+    await route.fulfill({ json: { ...connection, state: 'connected', tools: [] } })
+  })
+  try {
+    await page.goto(workspacePath('/mcps'))
+    await authenticateWorkspace(page)
+    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    const endpoint = 'https://late-token-import.example.test/mcp'
+    const probing = page.waitForRequest(request => request.url().endsWith('/mcps/probe'))
+    await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+      mcpServers: { first: { command: 'printf', args: ['first'] }, second: { url: endpoint } },
+    }))
+    await probing
+    await page.clock.fastForward(8000)
+    await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+    await firstTesting.promise
+    releaseProbe.resolve()
+    const token = dialog.getByLabel('Token for Second', { exact: true })
+    await expect(token).toBeVisible()
+    releaseTest.resolve()
+    await expect(dialog.getByText('Fill in the missing values for Second before adding it.')).toBeVisible()
+    const connections = await workspace.api('/api/mcps') as { url: string }[]
+    expect(connections.some(item => item.url === endpoint)).toBe(false)
+    await token.fill('synthetic-token')
+    await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
+    await expect(dialog).toBeHidden()
+    const saved = await workspace.api('/api/mcps') as { url: string }[]
+    expect(saved.find(item => item.url === endpoint)).toMatchObject({ auth: 'bearer' })
+  }
+  finally {
+    releaseProbe.resolve()
+    releaseTest.resolve()
+  }
+})
+
 test('a late probe keeps an uncertain batch creation on the original settings', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/mcps'))

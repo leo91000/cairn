@@ -178,6 +178,7 @@ abstract class McpJourneyCases {
         @Volatile var secondInstallationAvailable = false
         @Volatile var rejectPathOverride = false
         @Volatile var loseFirstRejectedCreate = false
+        var holdTest: java.util.concurrent.CountDownLatch? = null
         @Volatile var legacyCreate = false
         var holdLegacyRejection: java.util.concurrent.CountDownLatch? = null
         var missingRevisionTest = false
@@ -383,6 +384,10 @@ abstract class McpJourneyCases {
                                         if (input.revision != current.revision)
                                             return MockResponse().setResponseCode(409)
                                     }
+                                    fixture.holdTest?.await(
+                                        30,
+                                        java.util.concurrent.TimeUnit.SECONDS,
+                                    )
                                     val tested =
                                         current.copy(
                                             state = "connected",
@@ -918,6 +923,71 @@ abstract class McpJourneyCases {
             }
         }
     }
+
+    @Test
+    fun aLateProbeCanRequireCredentialsBeforeAddingAnUnsentImportRow() {
+        val url = "https://late-token-import.example.test/mcp"
+        val releaseProbe = java.util.concurrent.CountDownLatch(1)
+        val releaseTest = java.util.concurrent.CountDownLatch(1)
+        try {
+            journey(
+                "mcps",
+                mcps = listOf(files),
+                prepare = {
+                    heldProbes[url] = releaseProbe
+                    holdTest = releaseTest
+                    probes[url] =
+                        ProbeMcpOutput(
+                            auth = "bearer",
+                            error = "",
+                            name = "",
+                            privateNetwork = false,
+                            reachable = true,
+                            toolCount = null,
+                        )
+                },
+            ) { fixture, _ ->
+                waitForTag("mcp-${files.id}")
+                compose.onNodeWithText("Ajouter").performClick()
+                waitForTag("mcp-paste")
+                compose
+                    .onNodeWithTag("mcp-paste")
+                    .performTextInput(
+                        """{"mcpServers":{"first":{"command":"printf","args":["first"]},"second":{"url":"$url"}}}"""
+                    )
+                waitForWrite(fixture, "POST /mcps/probe")
+                compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 100)
+                compose.onNodeWithText("Ajouter 2 MCP").performClick()
+                waitForWrite(
+                    fixture,
+                    "POST /mcps/00000000-0000-4000-8000-0000000c0001/test-at-revision",
+                )
+                releaseProbe.countDown()
+                waitForText("Jeton pour Second")
+                releaseTest.countDown()
+                waitForText("Renseignez les valeurs manquantes pour Second avant son ajout.")
+                assertEquals(1, fixture.bodies("POST /mcps").size)
+            }
+        } finally {
+            releaseProbe.countDown()
+            releaseTest.countDown()
+        }
+    }
+
+    @Test
+    fun mcpSearchSurvivesRotationWithoutSavingTheRawQueryAcrossProcessDeath() =
+        journey("mcps", mcps = listOf(files)) { _, _ ->
+            waitForTag("mcp-${files.id}")
+            val label = "Rechercher un nom, une URL ou un outil"
+            val query = "https://files.example.com/mcp?token=search-fixture"
+            compose.onNodeWithText(label).performTextInput(query)
+            waitForText(query)
+            rotate()
+            waitForText(query)
+            restartProcess()
+            compose.onNodeWithText(query).assertDoesNotExist()
+            waitForTag("mcp-${files.id}")
+        }
 
     @Test
     fun anOldAddSheetCannotProbeWithAnotherInstallationsApi() =

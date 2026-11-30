@@ -1067,6 +1067,55 @@ async fn a_probe_deadline_keeps_a_completed_handshake() {
 }
 
 #[tokio::test]
+async fn a_catalogue_timeout_leaves_time_to_close_a_legacy_probe_session() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (origin, _server) = common::serve_locally(
+        Router::new().route(
+            "/mcp",
+            post(|request: Json<Value>| async {
+                if request["method"] == "tools/list" {
+                    return std::future::pending::<Response>().await;
+                }
+                let initialize = request["method"] == "initialize";
+                let mut response = open(request).await;
+                if initialize {
+                    response
+                        .headers_mut()
+                        .insert("mcp-session-id", "probe-session".parse().unwrap());
+                }
+                response
+            })
+            .delete({
+                let closed = closed.clone();
+                move |headers: HeaderMap| {
+                    let closed = closed.clone();
+                    async move {
+                        if headers
+                            .get("mcp-session-id")
+                            .is_some_and(|id| id == "probe-session")
+                        {
+                            closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        ),
+    )
+    .await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        probe(&s, format!("{origin}/mcp"), true),
+    )
+    .await
+    .unwrap();
+    assert!(result.reachable);
+    assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn slow_catalogues_do_not_hide_verified_oauth_or_delay_starting_sign_in() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;

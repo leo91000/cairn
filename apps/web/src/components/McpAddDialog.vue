@@ -609,7 +609,13 @@ const missingSingle = computed(() => env.value.filter(variable => variable.key.t
 const duplicateSingle = computed(() => hasDuplicateEnvironment(env.value))
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && canImport(server)))
 const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
-const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0), 0))
+
+function configMissing(server: McpDraft) {
+  return server.env.filter(variable => variable.missing && !variable.value).length
+    + (needsToken(server) && !server.token ? 1 : 0)
+}
+
+const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + configMissing(server), 0))
 // The detected sign-in decides what is saved for each server: wait for it.
 const probingConfig = computed(() => selectedDrafts.value.some(configProbingFor))
 const privateConfig = computed(() => selectedDrafts.value.filter(requiresPrivateForImport).length)
@@ -939,30 +945,33 @@ async function addSingle() {
 }
 
 async function addConfig() {
-  // Take the import choices together, before a pending probe can update another row.
-  const requests = selectedDrafts.value.map((server) => {
-    const detection = probeOf(server)
+  // Keep the selected rows, and snapshot each request only when it is sent.
+  const requests = selectedDrafts.value
+  for (const server of requests)
     plannedStanzas.add(creationKey(server))
-    const authKind = server.token ? 'bearer' : usesAnonymousImport(server) ? 'none' : detectedAuth(detection) ?? 'none'
-    return {
-      server,
-      detection,
-      payload: input(server, {
-        auth: authKind,
-        ...(authKind === 'bearer' ? { token: server.token } : {}),
-        ...(authKind === 'oauth' ? { clientId: configClientIds.get(server.key)?.trim() ?? '' } : {}),
-      }),
-    }
-  })
 
   const added: string[] = []
   let manualTest = false
   try {
-    for (const { server, detection, payload } of requests) {
+    for (const server of requests) {
       if (!sameCreateScope())
         return
       if (!canImport(server))
         continue
+      const detection = probeOf(server)
+      if (!pendingRequest(server)) {
+        if (requiresPrivateForImport(server))
+          throw new Error(`${server.name} needs private network access before it can be added.`)
+        if (configMissing(server) > 0)
+          throw new Error(`Fill in the missing values for ${server.name} before adding it.`)
+      }
+
+      const authKind = server.token ? 'bearer' : usesAnonymousImport(server) ? 'none' : detectedAuth(detection) ?? 'none'
+      const payload = input(server, {
+        auth: authKind,
+        ...(authKind === 'bearer' ? { token: server.token } : {}),
+        ...(authKind === 'oauth' ? { clientId: configClientIds.get(server.key)?.trim() ?? '' } : {}),
+      })
       if (server.transport === 'http')
         submittedConfigProbes.set(creationKey(server), detection)
       const { created, guardsRevision } = await createConnection(endpointKey(server), payload)

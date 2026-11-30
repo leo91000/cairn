@@ -404,17 +404,16 @@ internal fun attentionReason(item: Mcp): String =
 fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
     val items = state.mcps
     var loaded by remember { mutableStateOf(state.mcps.isNotEmpty()) }
-    var query by
-        rememberSaveable(saver = jsonStateSaver(String.serializer())) { mutableStateOf("") }
+    val scope = "${state.origin}|${state.installation?.id}|${state.session.account?.id}"
+    var query by rememberInMemory("mcp-list-query-$scope") { "" }
     var filter by rememberSaveable { mutableStateOf(McpFilter.All) }
     var adding by rememberSaveable { mutableStateOf(false) }
     val retained = mcpRetained()
     // Keep only the need for a fresh read when a dismissed form may have written a connection.
-    val createScope = "${state.origin}|${state.installation?.id}|${state.session.account?.id}"
-    val savedCreateCheck = rememberSaveable(createScope) { mutableStateOf(false) }
-    val createCheck = rememberInMemory("mcp-create-check-$createScope", savedCreateCheck)
+    val savedCreateCheck = rememberSaveable(scope) { mutableStateOf(false) }
+    val createCheck = rememberInMemory("mcp-create-check-$scope", savedCreateCheck)
     val pendingCreates =
-        rememberInMemory("mcp-pending-creates-$createScope") {
+        rememberInMemory("mcp-pending-creates-$scope") {
             emptyMap<String, PendingMcpCreate>()
         }
     val oauth = rememberMcpSignInId(vm)

@@ -1052,39 +1052,45 @@ internal fun McpAddSheet(
     }
 
     suspend fun CairnViewModel.addConfig(target: CairnApi) {
-        // Take the import choices together, before a pending probe can update another row.
-        val requests = selected.map { server ->
-            val detection = configProbeFor(server)
-            submission =
-                submission.copy(plannedStanzas = submission.plannedStanzas + server.creationKey())
-            val found = detection?.detectedAuth()
-            val kind =
-                when {
-                    server.token.isNotEmpty() -> "bearer"
-                    usesAnonymousImport(server) -> "none"
-                    else -> found ?: "none"
-                }
-            Triple(
-                server,
-                detection,
-                server.input(
-                    creationId(server),
-                    auth = kind,
-                    allowPrivateNetwork =
-                        server.transport == "http" && privateAllowed[server.key] == true,
-                    token = server.token.takeIf { kind == "bearer" },
-                    clientId =
-                        if (kind == "oauth") configClientIds[server.key].orEmpty().trim() else "",
-                ),
+        // Keep the selected rows, and snapshot each request only when it is sent.
+        val requests = selected
+        submission =
+            submission.copy(
+                plannedStanzas = submission.plannedStanzas + requests.map { it.creationKey() }
             )
-        }
 
         val added = mutableListOf<String>()
         var manualTest = false
         try {
-            for ((server, detection, payload) in requests) {
+            for (server in requests) {
                 if (!isCurrentMcpTarget(target)) return
                 if (!canImport(server)) continue
+                val detection = configProbeFor(server)
+                if (pending(server) == null) {
+                    check(!requiresPrivateForImport(server)) {
+                        "Autorisez le réseau privé pour ${server.name} avant son ajout."
+                    }
+                    check(server.missing(detection) == 0) {
+                        "Renseignez les valeurs manquantes pour ${server.name} avant son ajout."
+                    }
+                }
+                val kind =
+                    when {
+                        server.token.isNotEmpty() -> "bearer"
+                        usesAnonymousImport(server) -> "none"
+                        else -> detection?.detectedAuth() ?: "none"
+                    }
+                val payload =
+                    server.input(
+                        creationId(server),
+                        auth = kind,
+                        allowPrivateNetwork =
+                            server.transport == "http" && privateAllowed[server.key] == true,
+                        token = server.token.takeIf { kind == "bearer" },
+                        clientId =
+                            if (kind == "oauth") configClientIds[server.key].orEmpty().trim()
+                            else "",
+                    )
                 if (server.transport == "http") {
                     // Saved state only keeps the decisions used by the submitted form.
                     val submitted =
