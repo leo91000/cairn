@@ -266,11 +266,9 @@ pub(crate) async fn verify_oauth_metadata(
             .await
         {
             Ok(issuer) => {
-                for key in [
-                    "authorization_endpoint",
-                    "token_endpoint",
-                    "registration_endpoint",
-                ] {
+                // Registration is an optional client path. Its network policy is enforced
+                // only when sign-in selects dynamic client registration.
+                for key in ["authorization_endpoint", "token_endpoint"] {
                     let url = text(&issuer, key);
                     if url.is_empty() {
                         continue;
