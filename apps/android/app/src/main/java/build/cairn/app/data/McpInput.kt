@@ -385,7 +385,7 @@ fun pasteHoldsSecret(text: String): Boolean {
         is McpPaste.Invalid -> true
         is McpPaste.Url -> parsed.draft.holdsSecret()
         is McpPaste.Command -> parsed.draft.holdsSecret()
-        is McpPaste.Config -> parsed.drafts.any { it.holdsSecret() }
+        is McpPaste.Config -> parsed.skipped.isNotEmpty() || parsed.drafts.any { it.holdsSecret() }
     }
 }
 

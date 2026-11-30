@@ -349,7 +349,7 @@ const choices = computed(() => [
 ])
 
 const missingSingle = computed(() => env.value.filter(variable => variable.key.trim() && !variable.value).length)
-const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key)))
+const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && !existing(server) && !unsupported(server)))
 const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0), 0))
 // The detected sign-in decides what is saved for each server: wait for it.
 const probingConfig = computed(() => selectedDrafts.value.some(server => detected.value[server.key] === 'probing'))
@@ -719,7 +719,7 @@ function endpoint(server: McpDraft) {
             <input
               type="checkbox"
               class="size-4.25"
-              :checked="chosen.includes(server.key)"
+              :checked="chosen.includes(server.key) && !existing(server) && !unsupported(server)"
               :disabled="!!existing(server) || unsupported(server)"
               :aria-label="`Add ${server.name}`"
               @change="toggle(server.key)"

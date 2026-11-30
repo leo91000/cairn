@@ -480,5 +480,25 @@ class McpModelTest {
         val duplicate = draft.copy(env = listOf(McpEnvRow("A", "1"), McpEnvRow(" A", "2")))
         val refusal = runCatching { duplicate.payload(saved) }.exceptionOrNull()
         assertEquals("Les noms des variables doivent être uniques.", refusal?.message)
+
+        // Switching transport ignores hidden env errors/secrets and clears inactive fields.
+        val switchedToHttp =
+            draft.copy(
+                transport = "http",
+                url = "https://mcp.example.com/mcp",
+                auth = "none",
+                token = "stale-token",
+                clientSecret = "stale-secret",
+                env = listOf(McpEnvRow("EMPTY_VAR", ""), McpEnvRow("SECRET", "hidden")),
+            )
+        assertEquals(emptyList<String>(), switchedToHttp.missingValues())
+        val httpPayload = switchedToHttp.payload(saved)
+        assertEquals("http", httpPayload.transport)
+        assertNull(httpPayload.env)
+        assertEquals(emptyList<String>(), httpPayload.removeEnv)
+        assertNull(httpPayload.token)
+        assertNull(httpPayload.clientSecret)
+        assertEquals("", httpPayload.command)
+        assertEquals(emptyList<String>(), httpPayload.args)
     }
 }

@@ -188,15 +188,21 @@ const changed = computed(() => {
   if (!saved)
     return []
   const value = draft.value
+  const http = value.transport === 'http'
+  const stdio = value.transport === 'stdio'
   const list: string[] = []
-  const envChanged = value.env.some(row => !row.saved || row.value) || saved.envKeys.some(key => !value.env.some(row => row.saved && row.key === key))
-  if (value.name !== saved.name || value.transport !== saved.transport || value.url !== saved.url || value.command !== saved.command || args.value.join('\n') !== saved.args.join('\n') || envChanged)
+  const envChanged = stdio && (value.env.some(row => !row.saved || row.value) || saved.envKeys.some(key => !value.env.some(row => row.saved && row.key === key)))
+  const serverChanged = value.name !== saved.name
+    || value.transport !== saved.transport
+    || (http && value.url !== saved.url)
+    || (stdio && (value.command !== saved.command || args.value.join('\n') !== saved.args.join('\n') || envChanged))
+  if (serverChanged)
     list.push('server')
-  if (value.auth !== saved.auth || value.clientId !== saved.clientId || value.scopes !== saved.scopes || value.token || value.clientSecret)
+  if (http && (value.auth !== saved.auth || (value.auth === 'oauth' && (value.clientId !== saved.clientId || value.scopes !== saved.scopes || !!value.clientSecret)) || (value.auth === 'bearer' && !!value.token)))
     list.push('sign-in')
   if (!sameTools(value.enabledTools, saved.enabledTools))
     list.push('tools')
-  if (value.allowPrivateNetwork !== saved.allowPrivateNetwork)
+  if (http && value.allowPrivateNetwork !== saved.allowPrivateNetwork)
     list.push('network')
   if (value.enabled !== saved.enabled)
     list.push('availability')
@@ -338,34 +344,39 @@ function groupState(names: string[]) {
 function payload(): McpReplacementInput {
   const value = draft.value
   const saved = base.value!
-  const rows = value.env.filter(row => row.key.trim())
-  if (new Set(rows.map(row => row.key.trim())).size !== rows.length)
-    throw new Error('Environment variable names must be unique.')
+  const http = value.transport === 'http'
+  const stdio = value.transport === 'stdio'
+  const rows = stdio ? value.env.filter(row => row.key.trim()) : []
   if (overPicked.value)
     throw new Error(`Pick at most ${MAX_PICKED_TOOLS} tools, or choose « All tools, including new ones ».`)
-  const empty = rows.find(row => !row.saved && !row.value)
-  if (empty)
-    throw new Error(`Enter a value for ${empty.key.trim()}.`)
-  if (rows.some(row => !/^[A-Z_]\w*$/i.test(row.key.trim())))
-    throw new Error('Environment variable names use letters, digits and underscores, and cannot start with a digit.')
-  const env = Object.fromEntries(rows.filter(row => !row.saved || row.value).map(row => [row.key.trim(), row.value]))
+  if (stdio) {
+    if (new Set(rows.map(row => row.key.trim())).size !== rows.length)
+      throw new Error('Environment variable names must be unique.')
+    const empty = rows.find(row => !row.saved && !row.value)
+    if (empty)
+      throw new Error(`Enter a value for ${empty.key.trim()}.`)
+    if (rows.some(row => !/^[A-Z_]\w*$/i.test(row.key.trim())))
+      throw new Error('Environment variable names use letters, digits and underscores, and cannot start with a digit.')
+  }
+
+  const env = stdio ? Object.fromEntries(rows.filter(row => !row.saved || row.value).map(row => [row.key.trim(), row.value])) : {}
   return {
     name: value.name.trim(),
     transport: value.transport,
-    url: value.url.trim(),
-    command: value.command.trim(),
-    args: args.value,
-    auth: value.transport === 'stdio' ? 'none' : value.auth,
-    clientId: value.clientId.trim(),
-    scopes: value.scopes.trim(),
-    allowPrivateNetwork: value.allowPrivateNetwork,
+    url: http ? value.url.trim() : '',
+    command: stdio ? value.command.trim() : '',
+    args: stdio ? args.value : [],
+    auth: http ? value.auth : 'none',
+    clientId: http && value.auth === 'oauth' ? value.clientId.trim() : '',
+    scopes: http && value.auth === 'oauth' ? value.scopes.trim() : '',
+    allowPrivateNetwork: http ? value.allowPrivateNetwork : false,
     enabled: value.enabled,
     enabledTools: value.enabledTools,
     // A saved key removed and typed again is replaced, not removed after being set.
-    removeEnv: saved.envKeys.filter(key => !rows.some(row => row.key.trim() === key)),
+    removeEnv: stdio ? saved.envKeys.filter(key => !rows.some(row => row.key.trim() === key)) : [],
     ...(Object.keys(env).length ? { env } : {}),
-    ...(value.token ? { token: value.token } : {}),
-    ...(value.clientSecret ? { clientSecret: value.clientSecret } : {}),
+    ...(http && value.auth === 'bearer' && value.token ? { token: value.token } : {}),
+    ...(http && value.auth === 'oauth' && value.clientSecret ? { clientSecret: value.clientSecret } : {}),
   }
 }
 
@@ -377,7 +388,7 @@ async function save() {
   error.value = ''
   // Saving resets the state to « not tested »: check again a remote connection that worked.
   // A command is never run implicitly: its test stays an explicit choice.
-  const retest = draft.value.enabled && draft.value.transport === 'http' && (saved.state === 'connected' || !!draft.value.token)
+  const retest = draft.value.enabled && draft.value.transport === 'http' && (saved.state === 'connected' || (draft.value.auth === 'bearer' && !!draft.value.token))
   try {
     const updated = await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
     const index = state.mcps.findIndex(item => item.id === updated.id)

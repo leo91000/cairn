@@ -273,29 +273,32 @@ fun McpPageDraft.rebased(fresh: Mcp): McpPageDraft =
     copy(env = env.filter { !it.saved || it.key in fresh.envKeys })
 
 fun McpPageDraft.changes(saved: Mcp): List<McpChange> {
+    val http = transport == "http"
+    val stdio = transport == "stdio"
     val envChanged =
-        env.any { !it.saved || it.value.isNotEmpty() } ||
-            saved.envKeys.any { key -> env.none { it.saved && it.key == key } }
+        stdio &&
+            (env.any { !it.saved || it.value.isNotEmpty() } ||
+                saved.envKeys.any { key -> env.none { it.saved && it.key == key } })
     return buildList {
         if (
             name != saved.name ||
                 transport != saved.transport ||
-                url != saved.url ||
-                command != saved.command ||
-                args != saved.args ||
-                envChanged
+                (http && url != saved.url) ||
+                (stdio && (command != saved.command || args != saved.args || envChanged))
         )
             add(McpChange.Server)
         if (
-            auth != saved.auth ||
-                clientId != saved.clientId ||
-                scopes != saved.scopes ||
-                token.isNotEmpty() ||
-                clientSecret.isNotEmpty()
+            http &&
+                (auth != saved.auth ||
+                    (auth == "oauth" &&
+                        (clientId != saved.clientId ||
+                            scopes != saved.scopes ||
+                            clientSecret.isNotEmpty())) ||
+                    (auth == "bearer" && token.isNotEmpty()))
         )
             add(McpChange.SignIn)
         if (!sameTools(enabledTools, saved.enabledTools)) add(McpChange.Tools)
-        if (allowPrivateNetwork != saved.allowPrivateNetwork) add(McpChange.Network)
+        if (http && allowPrivateNetwork != saved.allowPrivateNetwork) add(McpChange.Network)
         if (enabled != saved.enabled) add(McpChange.Availability)
     }
 }
@@ -307,7 +310,8 @@ private val ENV_NAME = Regex("[A-Za-z_]\\w*")
  * saved state), and an empty value would be stored instead of the one typed.
  */
 fun McpPageDraft.missingValues(): List<String> =
-    env.filter { !it.saved && it.key.isNotBlank() && it.value.isEmpty() }.map { it.key.trim() }
+    if (transport != "stdio") emptyList()
+    else env.filter { !it.saved && it.key.isNotBlank() && it.value.isEmpty() }.map { it.key.trim() }
 
 /**
  * Whether the edit changes the endpoint's identity (address, sign-in, client or scopes), for which
@@ -351,34 +355,44 @@ fun McpPageDraft.payload(saved: Mcp): McpReplacementInput {
     require((enabledTools?.size ?: 0) <= MAX_PICKED_TOOLS) {
         "Choisissez au plus $MAX_PICKED_TOOLS outils, ou « Tous les outils, y compris les nouveaux »."
     }
-    val missing = missingValues()
-    require(missing.isEmpty()) { "Renseignez la valeur de ${missing.joinToString(", ")}." }
-    val rows = env.filter { it.key.isNotBlank() }
-    require(rows.map { it.key.trim() }.toSet().size == rows.size) {
-        "Les noms des variables doivent être uniques."
-    }
-    require(rows.all { ENV_NAME.matches(it.key.trim()) }) {
-        "Un nom de variable contient des caractères invalides."
+    val http = transport == "http"
+    val stdio = transport == "stdio"
+    val rows = if (stdio) env.filter { it.key.isNotBlank() } else emptyList()
+    if (stdio) {
+        val missing = missingValues()
+        require(missing.isEmpty()) { "Renseignez la valeur de ${missing.joinToString(", ")}." }
+        require(rows.map { it.key.trim() }.toSet().size == rows.size) {
+            "Les noms des variables doivent être uniques."
+        }
+        require(rows.all { ENV_NAME.matches(it.key.trim()) }) {
+            "Un nom de variable contient des caractères invalides."
+        }
     }
     val values =
-        rows.filter { !it.saved || it.value.isNotEmpty() }.associate { it.key.trim() to it.value }
+        if (stdio)
+            rows
+                .filter { !it.saved || it.value.isNotEmpty() }
+                .associate { it.key.trim() to it.value }
+        else emptyMap()
     return McpReplacementInput(
         name = name.trim(),
         transport = transport,
-        url = url.trim(),
-        command = command.trim(),
-        args = args,
-        auth = if (transport == "stdio") "none" else auth,
-        clientId = clientId.trim(),
-        scopes = scopes.trim(),
-        allowPrivateNetwork = allowPrivateNetwork,
+        url = if (http) url.trim() else "",
+        command = if (stdio) command.trim() else "",
+        args = if (stdio) args else emptyList(),
+        auth = if (http) auth else "none",
+        clientId = if (http && auth == "oauth") clientId.trim() else "",
+        scopes = if (http && auth == "oauth") scopes.trim() else "",
+        allowPrivateNetwork = http && allowPrivateNetwork,
         enabled = enabled,
         enabledTools = enabledTools,
         // A saved key removed and typed again is replaced, not removed after being set.
-        removeEnv = saved.envKeys.filter { key -> rows.none { it.key.trim() == key } },
+        removeEnv =
+            if (stdio) saved.envKeys.filter { key -> rows.none { it.key.trim() == key } }
+            else emptyList(),
         env = values.takeIf { it.isNotEmpty() }?.let(::McpEnvironment),
-        token = token.ifEmpty { null },
-        clientSecret = clientSecret.ifEmpty { null },
+        token = if (http && auth == "bearer") token.ifEmpty { null } else null,
+        clientSecret = if (http && auth == "oauth") clientSecret.ifEmpty { null } else null,
     )
 }
 

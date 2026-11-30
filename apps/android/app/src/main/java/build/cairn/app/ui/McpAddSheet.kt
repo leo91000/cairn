@@ -362,7 +362,7 @@ internal fun McpAddSheet(
     val privateAddress =
         single?.transport == "http" &&
             (looksPrivate(single.url) || (probe?.privateNetwork ?: knownPrivate))
-    val selected = drafts.filter { it.key in chosen }
+    val selected = drafts.filter { it.key in chosen && existing(it) == null && !it.unsupported() }
     val missingSingle = env.count { it.key.isNotBlank() && it.value.isEmpty() }
     val missingConfig = selected.sumOf { it.missing(detected[it.key]) }
     // The detected sign-in decides what is saved for each server: wait for it.
@@ -793,7 +793,10 @@ internal fun McpAddSheet(
                                     privateAllowed = privateAllowed + (server.key to allowed)
                                     detectConfig(server, allowed)
                                 },
-                                checked = server.key in chosen,
+                                checked =
+                                    server.key in chosen &&
+                                        existing(server) == null &&
+                                        !server.unsupported(),
                                 detection = detected[server.key],
                                 checking =
                                     detected.containsKey(server.key) &&

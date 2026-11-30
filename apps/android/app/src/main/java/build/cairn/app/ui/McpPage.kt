@@ -218,7 +218,7 @@ private fun McpPage(
         val retest =
             draft.enabled &&
                 draft.transport == "http" &&
-                (base.state == "connected" || draft.token.isNotEmpty())
+                (base.state == "connected" || (draft.auth == "bearer" && draft.token.isNotEmpty()))
         val saved =
             api.updateMcp(
                 UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
