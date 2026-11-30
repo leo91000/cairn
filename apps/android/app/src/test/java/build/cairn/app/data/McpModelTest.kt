@@ -187,8 +187,11 @@ class McpModelTest {
         assertEquals(McpHealth.UNTESTED, connectionHealth(connection(auth = "bearer")))
         assertEquals(
             McpHealth.CONNECTED,
-            connectionHealth(connection(auth = "oauth", state = "connected")),
+            connectionHealth(connection(auth = "oauth", state = "connected", signedIn = true)),
         )
+        val anonymous = connection(auth = "oauth", state = "connected", signedIn = false)
+        assertEquals(McpHealth.SIGN_IN, connectionHealth(anonymous))
+        assertEquals("Pas encore connecté.", accountState(anonymous))
         // A rejected token is not fixed by an OAuth sign-in.
         assertEquals(
             McpHealth.CREDENTIALS,
@@ -231,7 +234,8 @@ class McpModelTest {
         assertEquals(McpFix.REPLACE_TOKEN, connectionFix(missingToken))
         assertNull(fix(auth = "none", state = "error"))
         assertNull(fix(transport = "stdio"))
-        assertNull(fix(auth = "oauth", state = "connected"))
+        assertEquals(McpFix.SIGN_IN, fix(auth = "oauth", state = "connected"))
+        assertNull(connectionFix(connection(auth = "oauth", state = "connected", signedIn = true)))
         assertEquals(
             "mcp.linear.app/mcp",
             endpointLabel(connection(transport = "http", url = "https://mcp.linear.app/mcp")),

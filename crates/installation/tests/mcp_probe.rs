@@ -459,6 +459,78 @@ async fn a_probe_deadline_keeps_a_completed_handshake() {
 }
 
 #[tokio::test]
+async fn slow_catalogues_do_not_hide_verified_oauth_or_delay_starting_sign_in() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let listing = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route(
+            "/public-oauth/mcp",
+            post({
+                let listing = listing.clone();
+                move |State(origin): State<String>, request: Json<Value>| {
+                    let listing = listing.clone();
+                    async move {
+                        if request["method"] == "tools/list" {
+                            listing.notify_one();
+                            return std::future::pending::<Response>().await;
+                        }
+                        public_oauth(State(origin), request).await
+                    }
+                }
+            }),
+        )
+        .route("/public-oauth/resource", get(public_oauth_resource))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(authorization_metadata),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+    let endpoint = format!("{origin}/public-oauth/mcp");
+    let item = s
+        .mcp_fixture(
+            json!({
+                "name": "Slow catalogue",
+                "url": endpoint,
+                "auth": "oauth",
+                "allowPrivateNetwork": true,
+                "clientId": "fixture",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let id = item["id"].as_str().unwrap();
+    let consent = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        s.mcps.connect(&s, id, "owner"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        consent["url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{origin}/authorize"))
+    );
+
+    let inspecting = tokio::spawn(async move { probe(&s, endpoint, true).await });
+    listing.notified().await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    let answer = inspecting.await.unwrap();
+    assert!(answer.reachable);
+    assert_eq!(answer.auth, AuthKind::OAuth);
+    assert_eq!(answer.tool_count, None);
+    assert_eq!(answer.error, "The server took too long to answer.");
+}
+
+#[tokio::test]
 async fn probe_reports_private_endpoints_before_connecting() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;

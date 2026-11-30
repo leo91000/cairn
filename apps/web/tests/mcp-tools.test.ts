@@ -96,7 +96,8 @@ it('names connection health and endpoints the way the list shows them', () => {
   expect(health({ auth: 'oauth', signedIn: true, state: 'needs-auth' })).toBe('sign-in')
   expect(health({ auth: 'bearer' })).toBe('untested')
   expect(health({ auth: 'bearer', hasToken: false })).toBe('credentials')
-  expect(health({ auth: 'oauth', state: 'connected' })).toBe('connected')
+  expect(health({ auth: 'oauth', state: 'connected', signedIn: false })).toBe('sign-in')
+  expect(health({ auth: 'oauth', state: 'connected', signedIn: true })).toBe('connected')
   // A rejected token is not fixed by an OAuth sign-in.
   expect(health({ auth: 'bearer', state: 'needs-auth' })).toBe('credentials')
   const fix = (fields: Partial<Parameters<typeof connectionFix>[0]>) => connectionFix({
@@ -121,7 +122,8 @@ it('names connection health and endpoints the way the list shows them', () => {
   expect(fix({ auth: 'none', state: 'error' })).toBeNull()
   expect(fix({ auth: 'none', state: 'error', error: 'The MCP server refused access.' })).toBe('choose-sign-in')
   expect(fix({ transport: 'stdio' })).toBeNull()
-  expect(fix({ auth: 'oauth', state: 'connected' })).toBeNull()
+  expect(fix({ auth: 'oauth', state: 'connected' })).toBe('sign-in')
+  expect(fix({ auth: 'oauth', state: 'connected', signedIn: true })).toBeNull()
   expect(endpointLabel({
     transport: 'http',
     url: 'https://mcp.linear.app/mcp',

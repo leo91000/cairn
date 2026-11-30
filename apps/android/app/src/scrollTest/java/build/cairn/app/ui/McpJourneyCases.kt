@@ -1969,7 +1969,7 @@ abstract class McpJourneyCases {
     }
 
     @Test
-    fun skippedAndFailedProbesDoNotClaimAnAuthDetection() =
+    fun probeErrorsKeepVerifiedSignInDistinctFromAnUndetectedOne() =
         journey(
             "mcps",
             mcps = listOf(files),
@@ -1993,6 +1993,8 @@ abstract class McpJourneyCases {
                         reachable = true,
                         toolCount = null,
                     )
+                probes["https://oauth-timeout.example.test/mcp"] =
+                    probes.getValue("https://timeout.example.test/mcp").copy(auth = "oauth")
             },
         ) { _, _ ->
             waitForTag("mcp-${files.id}")
@@ -2007,6 +2009,10 @@ abstract class McpJourneyCases {
             paste.performTextReplacement("https://timeout.example.test/mcp")
             waitForText("Le serveur a mis trop de temps à répondre.", substring = true)
             compose.onNodeWithText("Détecté").assertDoesNotExist()
+            paste.performTextReplacement("https://oauth-timeout.example.test/mcp")
+            waitForText("Ajouter et se connecter")
+            compose.onNodeWithText("Ajouter et se connecter").assertIsEnabled()
+            waitForText("Le serveur a mis trop de temps à répondre.", substring = true)
         }
 
     @Test

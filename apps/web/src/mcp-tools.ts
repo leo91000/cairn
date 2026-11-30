@@ -113,7 +113,7 @@ export function connectionHealth(connection: HealthFields): ConnectionHealth {
     return 'credentials'
   if (connection.state === 'error')
     return 'error'
-  if (connection.auth === 'oauth' && (connection.state === 'needs-auth' || (connection.state === 'untested' && connection.signedIn === false)))
+  if (connection.auth === 'oauth' && (connection.state === 'needs-auth' || connection.signedIn === false))
     return 'sign-in'
   // A rejected token, or a server that started asking for credentials: OAuth sign-in cannot fix it.
   if (connection.state === 'needs-auth')

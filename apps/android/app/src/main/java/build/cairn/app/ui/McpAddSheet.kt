@@ -125,8 +125,12 @@ private fun McpDraft.endpoint() =
 /** A token is needed: the configuration left a placeholder, or the server's probe asks for one. */
 private fun ProbeMcpOutput.usable() = !skipped && reachable && error.isBlank()
 
+private fun ProbeMcpOutput.detectedAuth() = auth.takeIf {
+    !skipped && reachable && (error.isBlank() || auth == "oauth")
+}
+
 private fun McpDraft.needsToken(detection: ProbeMcpOutput?) =
-    tokenMissing || (detection?.usable() == true && detection.auth == "bearer")
+    tokenMissing || detection?.detectedAuth() == "bearer"
 
 private fun McpDraft.missing(detection: ProbeMcpOutput?) =
     env.count { it.missing && it.value.isEmpty() } +
@@ -419,7 +423,7 @@ internal fun McpAddSheet(
             if (single != null && single.creationKey() !in submission.creationIds) {
                 probe = result
                 knownPrivate = result.privateNetwork
-                if (result.usable() && !authChosen) auth = result.auth
+                if (!authChosen) result.detectedAuth()?.let { auth = it }
                 if (result.name.isNotBlank() && !nameEdited) name = limitMcpName(result.name)
             }
         } catch (e: Exception) {
@@ -751,7 +755,7 @@ internal fun McpAddSheet(
             val detection = configProbeFor(server)
             submission =
                 submission.copy(plannedStanzas = submission.plannedStanzas + server.creationKey())
-            val found = detection?.takeIf { it.usable() }?.auth
+            val found = detection?.detectedAuth()
             val kind = if (server.token.isNotEmpty()) "bearer" else found ?: "none"
             Triple(
                 server,
@@ -1024,7 +1028,7 @@ internal fun McpAddSheet(
                                         title,
                                         detail,
                                         auth == value,
-                                        detected = probe?.usable() == true && probe?.auth == value,
+                                        detected = probe?.detectedAuth() == value,
                                         enabled = editable,
                                     ) {
                                         auth = value
@@ -1374,15 +1378,13 @@ private fun ImportRow(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 detection?.skipped == true -> Text("Test après l’ajout")
-                probeFailed -> Pill("Injoignable", signal.warningSoft, signal.warning)
-                server.token.isEmpty() &&
-                    detection?.reachable == true &&
-                    detection.auth == "oauth" ->
+                server.token.isEmpty() && detection?.detectedAuth() == "oauth" ->
                     Pill(
                         "Connexion après",
                         MaterialTheme.colorScheme.secondaryContainer,
                         MaterialTheme.colorScheme.onSecondaryContainer,
                     )
+                probeFailed -> Pill("Injoignable", signal.warningSoft, signal.warning)
                 else -> Pill("Prêt", signal.success.copy(alpha = 0.14f), signal.success)
             }
         }

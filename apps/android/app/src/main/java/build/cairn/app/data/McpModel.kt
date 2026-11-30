@@ -120,9 +120,7 @@ fun connectionHealth(connection: Mcp): McpHealth =
         connection.auth == "bearer" && !connection.hasToken -> McpHealth.CREDENTIALS
         connection.state == "error" -> McpHealth.ERROR
         connection.auth == "oauth" &&
-            (connection.state == "needs-auth" ||
-                (connection.state == "untested" && connection.signedIn == false)) ->
-            McpHealth.SIGN_IN
+            (connection.state == "needs-auth" || connection.signedIn == false) -> McpHealth.SIGN_IN
         // A rejected token, or a server that started asking for credentials: OAuth cannot fix it.
         connection.state == "needs-auth" -> McpHealth.CREDENTIALS
         connection.state == "connected" -> McpHealth.CONNECTED
@@ -189,7 +187,8 @@ fun credentialsReason(connection: Mcp) =
 fun accountState(connection: Mcp): String =
     when {
         connection.auth != "oauth" -> ""
-        connection.state == "connected" -> "Connecté. Les jetons se renouvellent seuls."
+        connection.state == "connected" && connection.signedIn != false ->
+            "Connecté. Les jetons se renouvellent seuls."
         oauthClientRefused(connection) -> oauthSignInReason(connection, "")
         connection.state == "needs-auth" ->
             if (connection.signedIn == true) "Le fournisseur demande de se reconnecter."

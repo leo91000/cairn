@@ -334,7 +334,26 @@ async fn protected_resource_of(
         }) => {
             return protected_resource(server, &endpoint, &resource, metadata, authorize).await;
         }
-        Ok(DiscoveryAdvertisement { metadata, .. }) => (metadata, None),
+        Ok(DiscoveryAdvertisement {
+            metadata: Some(url),
+            ..
+        }) => {
+            // Verified discovery is enough to start consent. A public tool catalogue is
+            // optional and can be slower than the client's sign-in request deadline.
+            match protected_resource(
+                server,
+                &endpoint,
+                &resource,
+                Some(url.clone()),
+                authorize.clone(),
+            )
+            .await
+            {
+                Ok(metadata) => return Ok(metadata),
+                Err(error) => (Some(url), Some(error)),
+            }
+        }
+        Ok(_) => (None, None),
         Err(error) => (None, Some(error)),
     };
 

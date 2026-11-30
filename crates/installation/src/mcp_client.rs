@@ -316,6 +316,13 @@ impl Client {
         Ok(Self::new(Transport::Http(http), MODERN, Some(authorize)))
     }
 
+    pub(crate) fn auth_challenge(&self) -> Option<&HeaderMap> {
+        match &self.transport {
+            Transport::Http(http) => http.auth_challenge.as_ref(),
+            Transport::Stdio(_) => None,
+        }
+    }
+
     pub(crate) fn take_auth_challenge(&mut self) -> HeaderMap {
         match &mut self.transport {
             Transport::Http(http) => http.auth_challenge.take().unwrap_or_default(),

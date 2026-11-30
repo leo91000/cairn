@@ -480,6 +480,11 @@ export async function refreshSkills() {
 
 let mcpRefresh = 0
 let appliedMcpRefresh = 0
+
+export function fenceMcpRefresh() {
+  appliedMcpRefresh = ++mcpRefresh
+}
+
 export async function refreshMcps() {
   const request = ++mcpRefresh
   const scope = connectionScope()

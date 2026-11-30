@@ -16,6 +16,7 @@ import { probeMcp } from '../../../../packages/contracts/generated/probeMcp'
 import {
   api,
   ApiError,
+  fenceMcpRefresh,
   notify,
   refreshMcps,
   state,
@@ -177,8 +178,9 @@ function scheduleProbe() {
         return
       probe.value = result
       knownPrivate.value = result.privateNetwork
-      if (usableProbe(result) && !authChosen.value)
-        auth.value = result.auth
+      const detected = detectedAuth(result)
+      if (detected && !authChosen.value)
+        auth.value = detected
       if (result.name && !nameEdited.value)
         name.value = limitMcpName(result.name)
     }
@@ -311,8 +313,10 @@ function probeOf(server: McpDraft): ProbeMcpOutput | null {
   return typeof detection === 'object' ? detection : null
 }
 
-function usableProbe(result: ProbeMcpOutput | null): result is ProbeMcpOutput {
-  return !!result && !result.skipped && result.reachable && !result.error
+function detectedAuth(result: ProbeMcpOutput | null) {
+  // Verified OAuth can coexist with an error counting anonymous tools.
+  if (result?.reachable && !result.skipped && (!result.error || result.auth === 'oauth'))
+    return result.auth
 }
 
 function configProbeFailed(server: McpDraft) {
@@ -327,7 +331,7 @@ function configProbingFor(server: McpDraft) {
 /** A token is needed: the configuration left a placeholder, or the server asks for one. */
 function needsToken(server: McpDraft) {
   const detection = probeOf(server)
-  return server.tokenMissing || (usableProbe(detection) && detection.auth === 'bearer')
+  return server.tokenMissing || detectedAuth(detection) === 'bearer'
 }
 
 function needsPrivate(server: McpDraft) {
@@ -584,6 +588,7 @@ async function addSingle() {
         ...(auth.value === 'oauth' ? { clientId: clientId.value.trim(), scopes: scopes.value.trim(), ...(clientSecret.value ? { clientSecret: clientSecret.value } : {}) } : {}),
       }
     : {}))
+  fenceMcpRefresh()
   // The connection exists from here: never offer to create it again, even if refreshing fails.
   await refreshMcps().catch(() => {})
   if (created.replayedCreation) {
@@ -635,7 +640,7 @@ async function addConfig() {
   const requests = selectedDrafts.value.map((server) => {
     const detection = probeOf(server)
     plannedStanzas.add(creationKey(server))
-    const authKind = server.token ? 'bearer' : usableProbe(detection) ? detection.auth : 'none'
+    const authKind = server.token ? 'bearer' : detectedAuth(detection) ?? 'none'
     return {
       server,
       detection,
@@ -652,6 +657,7 @@ async function addConfig() {
       if (server.transport === 'http')
         submittedConfigProbes.set(creationKey(server), detection)
       const { created, guardsRevision } = await createConnection(payload)
+      fenceMcpRefresh()
       if (!created.replayedCreation)
         added.push(created.id)
       acknowledgedStanzas.set(creationKey(server), { id: created.id, endpoint: endpointKey(server) })
@@ -819,7 +825,7 @@ function endpoint(server: McpDraft) {
               >
                 <span class="flex items-center gap-1.5 text-[12.5px] font-semibold">
                   <Icon :name="choice.icon" :size="14" />{{ choice.title }}
-                  <span v-if="usableProbe(probe) && probe.auth === choice.value" class="ml-auto rounded-[5px] bg-[light-dark(#dff3ee,#163a33)] px-1.5 py-0.5 text-micro font-bold uppercase tracking-[.06em] text-success">Detected</span>
+                  <span v-if="detectedAuth(probe) === choice.value" class="ml-auto rounded-[5px] bg-[light-dark(#dff3ee,#163a33)] px-1.5 py-0.5 text-micro font-bold uppercase tracking-[.06em] text-success">Detected</span>
                 </span>
                 <span class="text-2xs leading-snug text-muted phone:hidden">{{ choice.detail }}</span>
               </button>
@@ -937,8 +943,8 @@ function endpoint(server: McpDraft) {
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
               <span v-else-if="configProbingFor(server)" class="text-muted">Checking…</span>
               <span v-else-if="probeOf(server)?.skipped" class="text-muted">Test after adding</span>
+              <span v-else-if="!server.token && detectedAuth(probeOf(server)) === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else-if="configProbeFailed(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning" :title="probeOf(server)?.error || undefined">Unreachable</span>
-              <span v-else-if="!server.token && probeOf(server)?.reachable && probeOf(server)?.auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
             </span>
             <p v-if="!alreadyAdded(server) && hasEndpointPlaceholders(server)" class="col-span-2 col-start-3 text-2xs text-muted">

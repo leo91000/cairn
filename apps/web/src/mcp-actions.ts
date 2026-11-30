@@ -5,6 +5,7 @@ import { testMcpAtRevision } from '../../../packages/contracts/generated/testMcp
 import {
   api,
   ApiError,
+  fenceMcpRefresh,
   notify,
   redirect,
   refreshMcps,
@@ -40,6 +41,7 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
     throw error
   }
 
+  fenceMcpRefresh()
   try {
     await refreshMcps()
   }
@@ -64,6 +66,7 @@ export async function signIn(id: string, revision?: number) {
     throw error
   }
 
+  fenceMcpRefresh()
   const item = state.mcps.find(entry => entry.id === id)
   if (item)
     item.state = 'needs-auth'

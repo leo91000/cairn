@@ -152,6 +152,21 @@ fn url_may_contain_credentials(url: &url::Url) -> bool {
         })
 }
 
+fn record_probe_sign_in(output: &mut ProbeMcpOutput, verified: Result<bool>, denied: bool) {
+    match verified {
+        Ok(private_network) => {
+            output.auth = AuthKind::OAuth;
+            output.private_network |= private_network;
+        }
+        Err(error) if requires_private_network(&error) => {
+            output.private_network = true;
+            output.error = PRIVATE_NETWORK_DISABLED.to_owned();
+        }
+        Err(_) if denied => output.auth = AuthKind::Bearer,
+        Err(_) => {}
+    }
+}
+
 fn validate_credentials(server: &McpServer, secrets: &McpSecrets) -> Result<()> {
     if server.auth == AuthKind::Bearer && secrets.token().is_empty() {
         return Err(Error::bad("Enter a bearer token."));
@@ -897,13 +912,28 @@ impl Mcps {
                     ..ProbeMcpOutput::default()
                 };
                 let inspected = tokio::time::timeout_at(deadline, async {
-                    let tools = async {
-                        client.negotiate_http().await?;
-                        output.reachable = true;
-                        output.name = announced_name(&client.server_info);
-                        client.discover_anonymous().await
-                    }
-                    .await;
+                    let tools = match client.negotiate_http().await {
+                        Ok(()) => {
+                            output.reachable = true;
+                            output.name = announced_name(&client.server_info);
+                            if let Some(challenge) = client.auth_challenge()
+                                && crate::mcp_oauth::has_oauth_advertisement(challenge)
+                            {
+                                let verified = crate::mcp_oauth::verify_oauth_metadata(
+                                    &server,
+                                    challenge,
+                                    authorize.clone(),
+                                )
+                                .await;
+                                record_probe_sign_in(&mut output, verified, false);
+                                if output.error == PRIVATE_NETWORK_DISABLED {
+                                    return;
+                                }
+                            }
+                            client.discover_anonymous().await
+                        }
+                        Err(error) => Err(error),
+                    };
                     let challenge = client.take_auth_challenge();
 
                     let denied = match tools {
@@ -922,29 +952,18 @@ impl Mcps {
                             false
                         }
                     };
-                    if denied
-                        || (output.reachable
-                            && output.error.is_empty()
-                            && crate::mcp_oauth::has_oauth_advertisement(&challenge))
+                    if output.auth != AuthKind::OAuth
+                        && (denied
+                            || (output.reachable
+                                && crate::mcp_oauth::has_oauth_advertisement(&challenge)))
                     {
-                        match crate::mcp_oauth::verify_oauth_metadata(
+                        let verified = crate::mcp_oauth::verify_oauth_metadata(
                             &server,
                             &challenge,
                             authorize.clone(),
                         )
-                        .await
-                        {
-                            Ok(private_network) => {
-                                output.auth = AuthKind::OAuth;
-                                output.private_network |= private_network;
-                            }
-                            Err(error) if requires_private_network(&error) => {
-                                output.private_network = true;
-                                output.error = PRIVATE_NETWORK_DISABLED.to_owned();
-                            }
-                            Err(_) if denied => output.auth = AuthKind::Bearer,
-                            Err(_) => {}
-                        }
+                        .await;
+                        record_probe_sign_in(&mut output, verified, denied);
                     }
                 })
                 .await;

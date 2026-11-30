@@ -18,6 +18,7 @@ import { disconnectMcp } from '../../../../packages/contracts/generated/disconne
 import { updateMcp } from '../../../../packages/contracts/generated/updateMcp'
 import {
   api,
+  fenceMcpRefresh,
   notify,
   refreshMcps,
   state,
@@ -449,6 +450,7 @@ async function save() {
     const updated = await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
     if (id.value !== updated.id)
       return
+    fenceMcpRefresh()
     observeConnection(updated)
     const latest = connection.value!
     const index = state.mcps.findIndex(item => item.id === updated.id)
@@ -483,6 +485,7 @@ async function act(kind: 'test' | 'connect' | 'cancel') {
     }
     else {
       await cancelMcpConnection(api, { id: saved.id })
+      fenceMcpRefresh()
       await refreshMcps()
       notify('Sign-in cancelled')
     }
@@ -509,6 +512,7 @@ async function confirmRemoval() {
   try {
     if (removing.value === 'delete') {
       await deleteMcp(api, { id: saved.id })
+      fenceMcpRefresh()
       leaving.value = true
       removing.value = null
       state.mcps = state.mcps.filter(item => item.id !== saved.id)
@@ -517,6 +521,7 @@ async function confirmRemoval() {
     }
     else {
       const removed = await disconnectMcp(api, { id: saved.id })
+      fenceMcpRefresh()
       removing.value = null
       const refreshed = await refreshMcps().then(() => true, () => false)
       // Only advance the draft past our own removal. An intervening edit must still conflict.
@@ -637,7 +642,7 @@ const accountState = computed(() => {
   const saved = connection.value
   if (!saved || saved.auth !== 'oauth')
     return ''
-  if (saved.state === 'connected')
+  if (saved.state === 'connected' && saved.signedIn !== false)
     return 'Signed in. Tokens refresh on their own.'
   if (saved.state === 'needs-auth')
     return saved.signedIn === true ? 'The provider asks to sign in again.' : 'Sign in is required.'

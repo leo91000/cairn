@@ -948,14 +948,16 @@ test('an import with no guarded test route offers a manual test', async ({ page 
   expect(unguarded).toBe(0)
 })
 
-test('a skipped probe defers the test and a failed probe leaves sign-in undetected', async ({ page }) => {
+test('probe errors keep verified sign-in distinct from an undetected one', async ({ page }) => {
   await useRelayForHttpMocks(page)
   await page.route('**/mcps/probe', (route) => {
-    const skipped = route.request().postDataJSON().url.includes('?')
+    const url = route.request().postDataJSON().url
+    const skipped = url.includes('?')
+    const auth = url.includes('oauth-timeout') ? 'oauth' : 'none'
     return route.fulfill({
       json: {
         skipped,
-        auth: 'none',
+        auth,
         error: skipped ? '' : 'The server took too long to answer.',
         name: '',
         privateNetwork: false,
@@ -975,6 +977,9 @@ test('a skipped probe defers the test and a failed probe leaves sign-in undetect
   await paste.fill('https://timeout.example.test/mcp')
   await expect(dialog.getByText('The server took too long to answer.')).toBeVisible()
   await expect(dialog.getByText('Detected', { exact: true })).toHaveCount(0)
+  await paste.fill('https://oauth-timeout.example.test/mcp')
+  await expect(dialog.getByRole('button', { name: 'Add and sign in', exact: true })).toBeEnabled()
+  await expect(dialog.getByText('The server took too long to answer.')).toBeVisible()
 })
 
 test('a large catalogue requires the explicit tool policy before editing individual tools', async ({ page, workspace }) => {
