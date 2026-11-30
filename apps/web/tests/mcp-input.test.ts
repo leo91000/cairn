@@ -69,6 +69,10 @@ describe('parseMcpInput', () => {
   })
 
   it('imports every server of a client configuration and asks for placeholders', () => {
+    expect(parseMcpInput('{"mcpServers":{"x":{"command":"node","env":{"INTERVAL":1e3}}}}')).toMatchObject({
+      kind: 'config',
+      drafts: [{ env: [{ key: 'INTERVAL', value: '1000', missing: false }] }],
+    })
     const pasted = JSON.stringify({
       mcpServers: {
         'playwright': { command: 'npx', args: ['-y', '@playwright/mcp@latest'] },

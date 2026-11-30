@@ -824,6 +824,48 @@ abstract class McpJourneyCases {
     }
 
     @Test
+    fun aLostCreationWithATypedTokenRequiresCheckingTheListAfterRestart() {
+        val url = "https://typed-token.example.test/mcp"
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                failReplyAfterCreate = true
+                failListAfterCreate = true
+                probes[url] =
+                    ProbeMcpOutput(
+                        auth = "bearer",
+                        error = "",
+                        name = "Typed token",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = null,
+                    )
+            },
+        ) { fixture, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput(url)
+            val secret = hasText("Jeton d’API") and hasSetTextAction()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(secret).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(secret).performScrollTo().performTextInput("first-token")
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForText("Réponse de création perdue.")
+            restartProcess()
+            waitForText("Fermez ce formulaire et vérifiez la liste.", substring = true)
+            compose.onNode(secret).performScrollTo().performTextInput("second-token")
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            compose.onNodeWithText("Annuler").performClick()
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForText("Vérifier la liste des MCP")
+            assertEquals(1, fixture.bodies("POST /mcps").size)
+        }
+    }
+
+    @Test
     fun upgradingAnInstallationDoesNotRepeatAnUncertainLegacyCreation() {
         val rejection = java.util.concurrent.CountDownLatch(1)
         journey(

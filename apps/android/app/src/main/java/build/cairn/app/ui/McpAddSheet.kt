@@ -72,7 +72,6 @@ private data class McpAddSubmission(
     val sentCreationIds: Set<String> = emptySet(),
     val unconfirmedCreations: Map<String, String> = emptyMap(),
     val legacyCreations: Set<String> = emptySet(),
-    val unresolvedConfidentialCreations: Set<String> = emptySet(),
     val submittedConfigProbes: Map<String, ProbeMcpOutput?> = emptyMap(),
     val inspectAfterRestore: Boolean = false,
     val interruptedSingles: Set<String> = emptySet(),
@@ -295,7 +294,7 @@ internal fun McpAddSheet(
         rememberSaveable(
             saver =
                 jsonStateSaver(McpAddSubmission.serializer()) {
-                    McpAddSubmission(inspectAfterRestore = it.sentCreationIds.isNotEmpty())
+                    McpAddSubmission(inspectAfterRestore = it.unconfirmedCreations.isNotEmpty())
                 }
         ) {
             val pending = pendingCreates.value
@@ -308,10 +307,6 @@ internal fun McpAddSheet(
             )
         }
     var submission by rememberInMemory("${SHEET_STATE}submission", savedSubmission)
-    var confidentialCreationsInThisProcess by
-        rememberInMemory("${SHEET_STATE}confidential-creations") {
-            emptySet<String>()
-        }
     var detected by remember { mutableStateOf(emptyMap<String, ProbeMcpOutput?>()) }
     // Private network access each pasted server was explicitly granted, by key: never implied.
     val savedPrivateAllowed =
@@ -679,16 +674,19 @@ internal fun McpAddSheet(
     val probingConfig = selected.any(::configProbingFor)
     val privateConfig = selected.count(::requiresPrivateForImport)
     val missingClientSecret = auth == "oauth" && clientSecretWasEntered && clientSecret.isEmpty()
+    val lostCreationPayload =
+        submission.inspectAfterRestore ||
+            submission.unconfirmedCreations.keys.any { it !in pendingCreates.value }
+    SideEffect {
+        if (lostCreationPayload) createCheck.value = true
+    }
     val checkPreviousCreation =
         needsListCheck ||
             confirmAfterCheck ||
-            submission.inspectAfterRestore ||
+            lostCreationPayload ||
             single?.let {
                 it.creationKey() in submission.interruptedSingles || hasUnconfirmedAlias(it)
-            } == true ||
-            submission.unresolvedConfidentialCreations.any {
-                it !in confidentialCreationsInThisProcess
-            }
+            } == true
     val blocked =
         checkPreviousCreation ||
             unresolvedSingle ||
@@ -758,12 +756,7 @@ internal fun McpAddSheet(
         connections.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } } ?: mcpCallbackUrl(vm)
 
     fun clearUnconfirmed(id: String) {
-        submission =
-            submission.copy(
-                unresolvedConfidentialCreations = submission.unresolvedConfidentialCreations - id,
-                unconfirmedCreations = submission.unconfirmedCreations - id,
-            )
-        confidentialCreationsInThisProcess = confidentialCreationsInThisProcess - id
+        submission = submission.copy(unconfirmedCreations = submission.unconfirmedCreations - id)
         pendingCreates.value = pendingCreates.value - id
         if (pendingCreates.value.isEmpty()) createCheck.value = false
     }
@@ -803,14 +796,6 @@ internal fun McpAddSheet(
         if (id !in pendingCreates.value)
             pendingCreates.value =
                 pendingCreates.value + (id to PendingMcpCreate(endpoint, input, legacy = false))
-        if (endpointHoldsSecret(input.url, input.command, input.args)) {
-            submission =
-                submission.copy(
-                    unresolvedConfidentialCreations =
-                        submission.unresolvedConfidentialCreations + id
-                )
-            confidentialCreationsInThisProcess = confidentialCreationsInThisProcess + id
-        }
         fun resumeDetection() {
             if (!isCurrentMcpTarget(target)) return
             val key = submission.creationIds.entries.firstOrNull { it.value == id }?.key ?: return

@@ -278,14 +278,19 @@ pub(crate) async fn verify_oauth_metadata(
         if probe.registration_private_network == Some(true)
             && discovery.server_flag("client_id_metadata_document_supported")
             && let Ok(callback) = callback_url(s).await
-            && let Ok(cimd) = tokio::time::timeout(
+        {
+            let cimd = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
                 published_cimd_client(s, &discovery, &callback, &authorize),
             )
-            .await
-            && cimd?.is_some()
-        {
-            probe.registration_private_network = None;
+            .await;
+            // A probe timeout cannot establish that sign-in will fall back to registration.
+            if match cimd {
+                Ok(result) => result?.is_some(),
+                Err(_) => true,
+            } {
+                probe.registration_private_network = None;
+            }
         }
     }
     Ok(probe)
@@ -300,14 +305,20 @@ async fn authorization_endpoints_are_private(
     let browser = valid_url(server, text(issuer, "authorization_endpoint"))?;
     // The browser resolves its own authorization host. For literals, the network
     // check classifies the address without making a DNS request.
-    let private_browser = if matches!(
-        browser.host(),
-        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))
-    ) {
-        authorize.recheck().await?;
-        network::private_endpoint(browser.as_str()).await?
-    } else {
-        browser.scheme() == "http"
+    let private_browser = match browser.host() {
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {
+            authorize.recheck().await?;
+            network::private_endpoint(browser.as_str()).await?
+        }
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            browser.scheme() == "http"
+                || matches!(host, "localhost" | "home.arpa")
+                || [".localhost", ".local", ".internal", ".home.arpa"]
+                    .into_iter()
+                    .any(|suffix| host.ends_with(suffix))
+        }
+        None => false,
     };
     authorize.recheck().await?;
     let token = valid_url(server, text(issuer, "token_endpoint"))?;

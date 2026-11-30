@@ -753,6 +753,7 @@ private fun Overview(
                 if (connection.transport == "http") "Copier l’URL du serveur"
                 else "Copier la commande",
                 endpoint,
+                sensitive = true,
             )
         }
         if (connection.transport == "http") {

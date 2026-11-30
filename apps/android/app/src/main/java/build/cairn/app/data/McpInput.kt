@@ -7,7 +7,6 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 // What people paste to add an MCP: a server URL, a command line, or a client configuration
@@ -357,7 +356,9 @@ private fun serverMap(root: JsonObject): Map<String, JsonElement>? {
 private fun text(value: JsonElement): String =
     when (value) {
         is JsonNull -> ""
-        is JsonPrimitive -> value.contentOrNull.orEmpty()
+        is JsonPrimitive ->
+            if (value.isString) value.content
+            else value.content.toDoubleOrNull()?.let(::jsNumberString) ?: value.content
         is JsonObject -> "[object Object]"
         is JsonArray -> value.joinToString(",") { text(it) }
     }

@@ -180,6 +180,7 @@ a bearer token for a public MCP does not require access to unused OAuth endpoint
 Without CIMD, a private automatic OAuth registration endpoint prompts for private access
 or a registered client ID before an OAuth connection is added. Both the single-URL
 form and individual imported server rows support that choice.
+Android marks copies of a server URL or command as sensitive to hide the system clipboard preview.
 The HTTP API, public MCP and `cairn_installation` provide the probe, tool annotations,
 optional creation retry and revision checks, and the committed revision after removing
 credentials. All three keep the existing management authorization.

@@ -86,6 +86,31 @@ async fn publish_fixture(s: &Service, origin: &str, installation: &str) -> Strin
 }
 
 #[tokio::test]
+async fn browser_local_oauth_hosts_are_private_without_manager_resolution() {
+    let root = TempDir::new().unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
+    let authorize = Authorization::new(&s, |_| Ok(()));
+    let server = McpServer::default();
+    for (host, expected_private) in [
+        ("localhost.", true),
+        ("login.localhost", true),
+        ("login.local", true),
+        ("login.internal", true),
+        ("login.home.arpa", true),
+        ("browser-only.invalid", false),
+    ] {
+        let issuer = json!({
+            "authorization_endpoint": format!("https://{host}/authorize"),
+            "token_endpoint": "https://8.8.8.8/token",
+        });
+        let probe = authorization_endpoints_are_private(&server, &issuer, &authorize)
+            .await
+            .unwrap();
+        assert_eq!(probe.private_network, expected_private, "{host}");
+    }
+}
+
+#[tokio::test]
 async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_original_client() {
     let (_provider, mut stdin, mut output) = oauth_provider("cimd");
     let origin = output.next_line().await.unwrap().unwrap();
@@ -162,6 +187,12 @@ async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_orig
     let client_id = publish_fixture(&s, beacon, &installation).await;
     let published = s.mcps.probe(&s, probe_input()).await.unwrap();
     assert_eq!(published.registration_private_network, None);
+    {
+        let _delay = s.mcps.cimd_fixture_documents.lock().await;
+        let pending = s.mcps.probe(&s, probe_input()).await.unwrap();
+        assert_eq!(pending.registration_private_network, None);
+        assert!(pending.error.is_empty(), "{}", pending.error);
+    }
     let cimd = s.mcps.connect(&s, id, session).await.unwrap();
     let consent = url::Url::parse(cimd["url"].as_str().unwrap()).unwrap();
     let query: HashMap<_, _> = consent.query_pairs().collect();
