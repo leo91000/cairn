@@ -61,6 +61,7 @@ import {
 } from '../mcp-actions'
 import { editedMcpName, formatMcpCommand } from '../mcp-input'
 import {
+  afterCredentialRemoval,
   agentsWithAccess,
   checkedLabel,
   connectionFix,
@@ -107,6 +108,15 @@ function observeConnection(item: McpView | undefined) {
   const previous = connection.value
   if (!item || previous?.id !== item.id || item.revision >= previous.revision)
     connection.value = item
+}
+
+function rememberMutation(item: McpView) {
+  observeConnection(item)
+  const latest = connection.value ?? item
+  const index = state.mcps.findIndex(current => current.id === item.id)
+  if (index >= 0)
+    state.mcps.splice(index, 1, latest)
+  return latest
 }
 
 watch(() => state.mcps.find(item => item.id === id.value), observeConnection, { immediate: true, flush: 'sync' })
@@ -350,7 +360,15 @@ const shownTools = computed(() => {
     return !text || `${tool.name} ${tool.title ?? ''} ${tool.description ?? ''}`.toLowerCase().includes(text)
   })
 })
-const groups = computed(() => groupTools(shownTools.value))
+const catalogueGroups = computed(() => groupTools(connection.value?.tools ?? []))
+const showToolGroups = computed(() => catalogueGroups.value.length > 1)
+const groups = computed(() => {
+  const visible = new Set(shownTools.value.map(tool => tool.name))
+  return catalogueGroups.value.map((group) => {
+    const tools = group.tools.filter(tool => visible.has(tool.name))
+    return { ...group, tools, filtered: tools.length !== group.tools.length }
+  }).filter(group => group.tools.length)
+})
 
 function accessLabel(entry: AgentAccess) {
   const count = enabledCount.value
@@ -451,12 +469,7 @@ async function save() {
     if (id.value !== updated.id)
       return
     fenceMcpRefresh()
-    observeConnection(updated)
-    const latest = connection.value!
-    const index = state.mcps.findIndex(item => item.id === updated.id)
-    if (index >= 0)
-      state.mcps.splice(index, 1, latest)
-    reset(latest)
+    reset(rememberMutation(updated))
     notify('MCP saved')
     await refreshMcps().catch(() => {})
     if (retest && !(updated.auth === 'oauth' && updated.signedIn === false))
@@ -523,20 +536,23 @@ async function confirmRemoval() {
       const removed = await disconnectMcp(api, { id: saved.id })
       fenceMcpRefresh()
       removing.value = null
-      const refreshed = await refreshMcps().then(() => true, () => false)
       // Only advance the draft past our own removal. An intervening edit must still conflict.
-      const fresh = connection.value
-      if (refreshed && dirty.value && fresh && base.value
-        && fresh.revision === removed.revision && removed.revision === base.value.revision + 1) {
-        base.value = fresh
-        draft.value.env = draft.value.env.flatMap((row) => {
-          if (!row.saved || fresh.envKeys.includes(row.key))
-            return [row]
-          return row.value ? [{ ...row, saved: false }] : []
-        })
+      const baseline = base.value
+      if (baseline?.id === saved.id && id.value === saved.id && removed.revision === baseline.revision + 1) {
+        const committed = afterCredentialRemoval(baseline, removed.revision)
+        const latest = rememberMutation(committed)
+        if (dirty.value) {
+          base.value = committed
+          draft.value.env = draft.value.env.flatMap(row =>
+            !row.saved ? [row] : row.value ? [{ ...row, saved: false }] : [])
+        }
+        else {
+          reset(latest)
+        }
       }
 
       notify('Credentials removed')
+      await refreshMcps().catch(() => {})
     }
   }
   catch (e) {
@@ -1162,18 +1178,18 @@ const accountState = computed(() => {
             </p>
             <div v-else class="overflow-hidden rounded-xl border border-line bg-surface">
               <component
-                :is="groups.length > 1 ? 'details' : 'div'"
+                :is="showToolGroups ? 'details' : 'div'"
                 v-for="group in groups"
                 :key="`${group.key}:${group.label}`"
-                :open="groups.length > 1 ? true : undefined"
+                :open="showToolGroups ? true : undefined"
                 class="mcp-tool-group border-b border-line last:border-b-0"
               >
-                <summary v-if="groups.length > 1" class="flex cursor-pointer list-none items-center gap-3 bg-inset px-4 py-2.5 text-[13px] font-bold [&::-webkit-details-marker]:hidden">
+                <summary v-if="showToolGroups" class="flex cursor-pointer list-none items-center gap-3 bg-inset px-4 py-2.5 text-[13px] font-bold [&::-webkit-details-marker]:hidden">
                   <input
                     type="checkbox"
                     :checked="groupState(group.tools.map(tool => tool.name)).checked"
                     :indeterminate="groupState(group.tools.map(tool => tool.name)).indeterminate"
-                    :aria-label="`All ${group.label} tools`"
+                    :aria-label="group.filtered ? `All matching ${group.label} tools` : `All ${group.label} tools`"
                     :disabled="!canToggleTools"
                     class="size-4"
                     @click.stop
@@ -1181,6 +1197,7 @@ const accountState = computed(() => {
                   >
                   {{ group.label }}
                   <span class="text-xs font-medium text-muted">{{ group.tools.filter(tool => toolEnabled(draft, tool.name)).length }} of {{ group.tools.length }}</span>
+                  <span v-if="group.filtered" class="text-xs font-medium text-muted">Matching tools</span>
                   <Icon :name="ChevronRight" :size="16" class="ml-auto text-subtle transition-transform [details[open]_&]:rotate-90" />
                 </summary>
                 <label v-for="tool in group.tools" :key="tool.name" class="mcp-tool grid cursor-pointer grid-cols-[16px_minmax(0,1fr)_auto] items-start gap-3.5 border-t border-line px-4 py-3 font-normal text-ink first:border-t-0 hover:bg-hover [summary+&]:border-t">

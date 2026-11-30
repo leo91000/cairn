@@ -494,6 +494,15 @@ internal fun McpAddSheet(
                 privateNetwork == true)
     }
 
+    fun requiresPrivateForImport(server: McpDraft): Boolean {
+        val result = configProbeFor(server)
+        return needsPrivate(server) &&
+            privateAllowed[server.key] != true &&
+            (looksPrivate(server.url) ||
+                result?.toolCount == null ||
+                (server.token.isEmpty() && result.detectedAuth() == "oauth"))
+    }
+
     val configured = (parsed as? McpPaste.Config)?.drafts
     LaunchedEffect(configured, confidentialPaste) {
         val list = configured
@@ -549,9 +558,12 @@ internal fun McpAddSheet(
                 else "${url.host}:${url.port}"
             }
             .orEmpty()
+    val usesPublicCatalogue = authChosen && auth != "oauth" && probe?.toolCount != null
     val privateAddress =
         single?.transport == "http" &&
-            (looksPrivate(single.url) || allowPrivate || (probe?.privateNetwork ?: knownPrivate))
+            (looksPrivate(single.url) ||
+                allowPrivate ||
+                (!usesPublicCatalogue && (probe?.privateNetwork ?: knownPrivate)))
     val selected = drafts.filter { it.key in chosen && !alreadyAdded(it) && !it.unsupported() }
     val testsCommands = single?.transport == "stdio" || selected.any { it.transport == "stdio" }
     val duplicateSingle = hasDuplicateEnvironment(env)
@@ -559,7 +571,7 @@ internal fun McpAddSheet(
     val missingConfig = selected.sumOf { it.missing(configProbeFor(it)) }
     // The detected sign-in decides what is saved for each server: wait for it.
     val probingConfig = selected.any(::configProbingFor)
-    val privateConfig = selected.count { needsPrivate(it) && privateAllowed[it.key] != true }
+    val privateConfig = selected.count(::requiresPrivateForImport)
     val missingClientSecret = auth == "oauth" && clientSecretWasEntered && clientSecret.isEmpty()
     val checkPreviousCreation =
         submission.unresolvedConfidentialCreations.any {
@@ -782,7 +794,6 @@ internal fun McpAddSheet(
                             name = "",
                             error =
                                 if (detection.error.isBlank()) "" else "Vérification indisponible.",
-                            toolCount = null,
                         )
                     submission =
                         submission.copy(
@@ -1151,6 +1162,7 @@ internal fun McpAddSheet(
                                         else -> null
                                     },
                                 needsPrivate = needsPrivate(server),
+                                privateRequired = requiresPrivateForImport(server),
                                 privateAllowed = privateAllowed[server.key] == true,
                                 allowPrivate = { allowed ->
                                     privateAllowed = privateAllowed + (server.key to allowed)
@@ -1311,6 +1323,7 @@ private fun ImportRow(
     /** Why the server cannot be added: already there, or headers Cairn cannot send. */
     unavailable: String?,
     needsPrivate: Boolean,
+    privateRequired: Boolean,
     privateAllowed: Boolean,
     allowPrivate: (Boolean) -> Unit,
     checked: Boolean,
@@ -1368,8 +1381,7 @@ private fun ImportRow(
                         MaterialTheme.colorScheme.surfaceVariant,
                         MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                needsPrivate && !privateAllowed ->
-                    Pill("Réseau privé", signal.warningSoft, signal.warning)
+                privateRequired -> Pill("Réseau privé", signal.warningSoft, signal.warning)
                 missing > 0 -> Pill("$missing à remplir", signal.warningSoft, signal.warning)
                 checking ->
                     Text(
@@ -1396,7 +1408,7 @@ private fun ImportRow(
             )
         if (
             !already &&
-                !(needsPrivate && !privateAllowed) &&
+                !privateRequired &&
                 detection != null &&
                 !detection.skipped &&
                 !detection.usable()

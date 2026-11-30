@@ -1995,6 +1995,15 @@ abstract class McpJourneyCases {
                     )
                 probes["https://oauth-timeout.example.test/mcp"] =
                     probes.getValue("https://timeout.example.test/mcp").copy(auth = "oauth")
+                probes["https://private-oauth.example.test/mcp"] =
+                    ProbeMcpOutput(
+                        auth = "none",
+                        error = "Private network access is disabled for this connection.",
+                        name = "",
+                        privateNetwork = true,
+                        reachable = true,
+                        toolCount = 1,
+                    )
             },
         ) { _, _ ->
             waitForTag("mcp-${files.id}")
@@ -2013,6 +2022,12 @@ abstract class McpJourneyCases {
             waitForText("Ajouter et se connecter")
             compose.onNodeWithText("Ajouter et se connecter").assertIsEnabled()
             waitForText("Le serveur a mis trop de temps à répondre.", substring = true)
+            paste.performTextReplacement("https://private-oauth.example.test/mcp")
+            waitForText("Autoriser le réseau privé")
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            click("Aucune")
+            compose.onNodeWithText("Autoriser le réseau privé").assertDoesNotExist()
+            compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
         }
 
     @Test
@@ -2063,6 +2078,55 @@ abstract class McpJourneyCases {
             } finally {
                 release.countDown()
             }
+        }
+    }
+
+    @Test
+    fun aPublicCatalogueCanRetryAnImportWithoutGrantingPrivateAccess() {
+        val url = "https://public-catalogue.example.test/mcp"
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                failReplyAfterCreate = true
+                failListAfterCreate = true
+                probes[url] =
+                    ProbeMcpOutput(
+                        auth = "none",
+                        error = "Private network access is disabled for this connection.",
+                        name = "",
+                        privateNetwork = true,
+                        reachable = true,
+                        toolCount = 1,
+                    )
+            },
+        ) { fixture, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput(
+                    """{"mcpServers":{"catalogue":{"url":"$url","headers":{"Authorization":"Bearer fixture-value"}}}}"""
+                )
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter le MCP") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText("Ajouter le MCP").performClick()
+            waitForText("Réponse de création perdue.")
+            rotate()
+            compose.onNodeWithText("Ajouter le MCP").assertIsEnabled().performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
+            }
+            val attempts = fixture.bodies("POST /mcps")
+            assertEquals(2, attempts.size)
+            assertEquals(JsonPrimitive(false), attempts.first()["allowPrivateNetwork"])
+            assertEquals(attempts.first(), attempts.last())
+            assertEquals(2, fixture.mcps.size)
         }
     }
 

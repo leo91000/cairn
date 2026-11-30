@@ -112,6 +112,7 @@ it('names connection health and endpoints the way the list shows them', () => {
   })
   expect(fix({ state: 'error', error: 'Private network access is disabled for this connection.' })).toBe('network-settings')
   expect(fix({ state: 'error', error: 'The endpoint redirects. Configure its final URL.' })).toBe('server-settings')
+  expect(fix({ auth: 'oauth', error: 'The OAuth issuer changed. Verify the provider.' })).toBe('oauth-settings')
   expect(fix({ auth: 'bearer' })).toBe('replace-token')
   expect(fix({ auth: 'none' })).toBe('choose-sign-in')
   expect(fix({ auth: 'oauth' })).toBe('sign-in')
@@ -124,6 +125,18 @@ it('names connection health and endpoints the way the list shows them', () => {
   expect(fix({ transport: 'stdio' })).toBeNull()
   expect(fix({ auth: 'oauth', state: 'connected' })).toBe('sign-in')
   expect(fix({ auth: 'oauth', state: 'connected', signedIn: true })).toBeNull()
+  expect(fix({
+    auth: 'oauth',
+    state: 'error',
+    signedIn: false,
+    error: 'The MCP server refused access.',
+  })).toBe('sign-in')
+  expect(fix({
+    auth: 'oauth',
+    state: 'error',
+    signedIn: true,
+    error: 'The MCP server refused access.',
+  })).toBeNull()
   expect(endpointLabel({
     transport: 'http',
     url: 'https://mcp.linear.app/mcp',

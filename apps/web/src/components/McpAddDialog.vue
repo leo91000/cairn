@@ -343,6 +343,12 @@ function needsPrivate(server: McpDraft) {
     || privateAllowed.get(server.key) === true)
 }
 
+function requiresPrivateForImport(server: McpDraft) {
+  const result = probeOf(server)
+  return needsPrivate(server) && !privateAllowed.get(server.key)
+    && (looksPrivate(server.url) || result?.toolCount == null || (!server.token && detectedAuth(result) === 'oauth'))
+}
+
 function allowPrivateFor(server: McpDraft, allowed: boolean) {
   privateAllowed.set(server.key, allowed)
   detectConfig(server)
@@ -354,7 +360,13 @@ onBeforeUnmount(() => {
   clearTimeout(slowConfigTimer)
 })
 
-const privateAddress = computed(() => single.value?.transport === 'http' && (looksPrivate(single.value.url) || allowPrivate.value || (probe.value?.privateNetwork ?? knownPrivate.value)))
+const privateAddress = computed(() => {
+  const server = single.value
+  if (server?.transport !== 'http')
+    return false
+  const usesPublicCatalogue = authChosen.value && auth.value !== 'oauth' && probe.value?.toolCount != null
+  return looksPrivate(server.url) || allowPrivate.value || (!usesPublicCatalogue && (probe.value?.privateNetwork ?? knownPrivate.value))
+})
 const host = computed(() => {
   try {
     return single.value ? new URL(single.value.url).host : ''
@@ -453,7 +465,7 @@ const testsCommands = computed(() => single.value?.transport === 'stdio' || sele
 const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0), 0))
 // The detected sign-in decides what is saved for each server: wait for it.
 const probingConfig = computed(() => selectedDrafts.value.some(configProbingFor))
-const privateConfig = computed(() => selectedDrafts.value.filter(server => needsPrivate(server) && !privateAllowed.get(server.key)).length)
+const privateConfig = computed(() => selectedDrafts.value.filter(requiresPrivateForImport).length)
 
 const blocked = computed(() => {
   const kind = parsed.value.kind
@@ -939,7 +951,7 @@ function endpoint(server: McpDraft) {
               <span v-else-if="hasEndpointPlaceholders(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Placeholders</span>
               <span v-else-if="hasDuplicateEnvironment(server.env)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Duplicate variables</span>
               <span v-else-if="unsupported(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
-              <span v-else-if="needsPrivate(server) && !privateAllowed.get(server.key)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
+              <span v-else-if="requiresPrivateForImport(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
               <span v-else-if="configProbingFor(server)" class="text-muted">Checking…</span>
               <span v-else-if="probeOf(server)?.skipped" class="text-muted">Test after adding</span>
@@ -955,7 +967,7 @@ function endpoint(server: McpDraft) {
             </p>
             <template v-if="!alreadyAdded(server) && !unsupported(server)">
               <p
-                v-if="configProbeFailed(server) && !(needsPrivate(server) && !privateAllowed.get(server.key))"
+                v-if="configProbeFailed(server) && !requiresPrivateForImport(server)"
                 class="col-span-2 col-start-3 m-0 text-2xs text-warning phone:col-span-3 phone:col-start-2"
               >
                 {{ probeOf(server)?.error || 'The server did not answer.' }}

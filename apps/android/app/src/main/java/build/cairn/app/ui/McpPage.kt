@@ -178,7 +178,7 @@ private fun McpPage(
     val enabledCount = withDraft.enabledToolCount()
     val access = agentsWithAccess(state.agents, withDraft)
     val busy = state.busy || oauth != null
-    val canSignIn = !busy && !dirty && !signInPending && !oauthClientRefused(connection)
+    val canSignIn = !busy && !dirty && !signInPending && !oauthSettingsRequired(connection)
     val http = draft.transport == "http"
 
     fun open(target: McpSection?) {
@@ -431,28 +431,25 @@ private fun McpPage(
                 } else {
                     val removed = api.disconnectMcp(McpIdInput(connection.id))
                     removing = null
-                    val refreshed =
-                        try {
-                            refresh()
-                            true
-                        } catch (e: Exception) {
-                            if (e is kotlinx.coroutines.CancellationException) throw e
-                            false
-                        }
                     // Only advance the draft past our own removal. An intervening edit must
                     // still conflict.
-                    val fresh = vm.state.value.mcps.find { it.id == connection.id }
                     val current = editing
-                    if (
-                        refreshed &&
-                            fresh != null &&
-                            fresh.revision == removed.revision &&
-                            removed.revision == current.baseline.revision + 1 &&
-                            current.draft.changes(current.baseline).isNotEmpty()
-                    ) {
-                        editing = McpPageEdit(fresh, current.draft.rebased(fresh))
+                    val revision = removed.revision
+                    if (revision != null && revision == current.baseline.revision + 1) {
+                        val committed = current.baseline.afterCredentialRemoval(revision)
+                        if (current.draft.changes(current.baseline).isNotEmpty()) {
+                            if (revision >= latestSaved.revision) latestSaved = committed
+                            editing = McpPageEdit(committed, current.draft.rebased(committed))
+                        } else {
+                            reset(committed)
+                        }
                     }
                     notify("Identifiants retirés")
+                    try {
+                        refresh()
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                    }
                 }
             }
         }
@@ -656,7 +653,7 @@ private fun Overview(
                     connection.auth == "oauth" &&
                     connection.clientId.isBlank() &&
                     connection.state != "connected" &&
-                    !oauthClientRefused(connection)
+                    !oauthSettingsRequired(connection)
             if (showManualClientHint) {
                 Text(
                     "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
@@ -1243,15 +1240,22 @@ private fun ToolsSection(
         Note("Aucun outil ne correspond.")
         return
     }
-    val groups = groupTools(shown)
+    val catalogueGroups = groupTools(tools)
+    val grouped = catalogueGroups.size > 1
+    val visible = shown.map { it.name }.toSet()
+    val groups = catalogueGroups.mapNotNull { group ->
+        val matching = group.tools.filter { it.name in visible }
+        if (matching.isEmpty()) null else group to matching
+    }
     SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
         // The internal key tells a family literally named « Autres » from the leftover group.
-        groups.forEachIndexed { index, group ->
+        groups.forEachIndexed { index, (group, matching) ->
             key("${group.key}:${group.label}") {
                 if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 var open by rememberSaveable { mutableStateOf(true) }
-                val names = group.tools.map { it.name }
-                if (groups.size > 1) {
+                val names = matching.map { it.name }
+                val filtered = names.size != group.tools.size
+                if (grouped) {
                     val on = names.count { toolEnabled(draft.enabledTools, it) }
                     Row(
                         Modifier.fillMaxWidth()
@@ -1270,7 +1274,9 @@ private fun ToolsSection(
                             },
                             onClick = { change(draft.withTools(names, on < names.size, tools)) },
                             Modifier.semantics {
-                                contentDescription = "Tous les outils ${group.label}"
+                                contentDescription =
+                                    if (filtered) "Outils correspondants dans ${group.label}"
+                                    else "Tous les outils ${group.label}"
                             },
                             enabled = !busy && canToggle,
                         )
@@ -1281,7 +1287,8 @@ private fun ToolsSection(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            "$on sur ${names.size}",
+                            if (filtered) "$on sur ${names.size} affichés"
+                            else "$on sur ${names.size}",
                             Modifier.weight(1f),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1294,8 +1301,8 @@ private fun ToolsSection(
                         )
                     }
                 }
-                if (open || groups.size == 1)
-                    group.tools.forEach { tool ->
+                if (open || !grouped)
+                    matching.forEach { tool ->
                         ToolRow(
                             tool,
                             toolEnabled(draft.enabledTools, tool.name),

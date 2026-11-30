@@ -205,6 +205,13 @@ class McpModelTest {
         assertEquals(McpFix.CHOOSE_SIGN_IN, fix(auth = "none"))
         assertEquals(McpFix.SIGN_IN, fix(auth = "oauth"))
         assertEquals(
+            McpFix.OAUTH_SETTINGS,
+            connectionFix(
+                connection(auth = "oauth", state = "needs-auth")
+                    .copy(error = "The OAuth issuer changed. Verify the provider.")
+            ),
+        )
+        assertEquals(
             McpSection.Network,
             connectionFix(
                     connection(state = "error")
@@ -229,6 +236,8 @@ class McpModelTest {
         assertEquals(McpHealth.ERROR, connectionHealth(refused))
         assertEquals(McpFix.REPLACE_TOKEN, connectionFix(refused))
         assertEquals(McpFix.CHOOSE_SIGN_IN, connectionFix(refused.copy(auth = "none")))
+        assertEquals(McpFix.SIGN_IN, connectionFix(refused.copy(auth = "oauth", signedIn = false)))
+        assertNull(connectionFix(refused.copy(auth = "oauth", signedIn = true)))
         val missingToken = connection(auth = "bearer").copy(hasToken = false)
         assertEquals(McpHealth.CREDENTIALS, connectionHealth(missingToken))
         assertEquals(McpFix.REPLACE_TOKEN, connectionFix(missingToken))

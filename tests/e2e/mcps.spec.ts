@@ -954,15 +954,16 @@ test('probe errors keep verified sign-in distinct from an undetected one', async
     const url = route.request().postDataJSON().url
     const skipped = url.includes('?')
     const auth = url.includes('oauth-timeout') ? 'oauth' : 'none'
+    const privateProvider = url.includes('private-oauth.example.test')
     return route.fulfill({
       json: {
         skipped,
         auth,
-        error: skipped ? '' : 'The server took too long to answer.',
+        error: privateProvider ? 'Private network access is disabled for this connection.' : skipped ? '' : 'The server took too long to answer.',
         name: '',
-        privateNetwork: false,
+        privateNetwork: privateProvider,
         reachable: !skipped,
-        toolCount: null,
+        toolCount: privateProvider ? 1 : null,
       },
     })
   })
@@ -980,6 +981,39 @@ test('probe errors keep verified sign-in distinct from an undetected one', async
   await paste.fill('https://oauth-timeout.example.test/mcp')
   await expect(dialog.getByRole('button', { name: 'Add and sign in', exact: true })).toBeEnabled()
   await expect(dialog.getByText('The server took too long to answer.')).toBeVisible()
+  await paste.fill('https://private-oauth.example.test/mcp')
+  await expect(dialog.getByRole('switch', { name: 'Allow private network' })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeDisabled()
+  await dialog.getByRole('radio', { name: /No sign-in/ }).click()
+  await expect(dialog.getByRole('switch', { name: 'Allow private network' })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeEnabled()
+})
+
+isolatedWorkspaceTest('a filtered family control describes and changes the matching tools', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const created = await workspace.api('/api/mcps', 'POST', {
+    name: 'Tool family fixture',
+    url: 'https://groups.example.test/mcp',
+  })
+  const tools = ['events', 'notes'].flatMap(family => ['read', 'write', 'archive', 'delete'].map(action => ({
+    name: `${family}_${action}`,
+    title: null,
+    description: null,
+    inputSchema: {},
+    annotations: { readOnlyHint: action === 'read', destructiveHint: action === 'delete' },
+  })))
+  await page.route(/\/api\/mcps$/, route => route.fulfill({ json: { mcps: [{ ...created, tools }] } }))
+  await page.goto(workspacePath(`/mcps/${created.id}?section=tools`))
+  await authenticateWorkspace(page)
+  await page.getByRole('radio', { name: /Only the tools I pick/ }).click()
+  const effect = page.getByLabel('Effect', { exact: true })
+  await effect.selectOption('read')
+  const matching = page.getByRole('checkbox', { name: 'All matching Events tools', exact: true })
+  await expect(matching).toBeChecked()
+  await matching.uncheck()
+  await effect.selectOption('any')
+  await expect(page.getByRole('checkbox', { name: /events_read/ })).not.toBeChecked()
+  await expect(page.getByRole('checkbox', { name: /events_delete/ })).toBeChecked()
 })
 
 test('a large catalogue requires the explicit tool policy before editing individual tools', async ({ page, workspace }) => {
@@ -1012,11 +1046,13 @@ test('a large catalogue requires the explicit tool policy before editing individ
 isolatedWorkspaceTest('successful removals close their confirmations even if the list refresh fails', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const name = 'Removal confirmation fixture'
+  const editedName = 'Pending name kept after removal'
   const created = await workspace.api('/api/mcps', 'POST', {
     name,
-    url: 'https://remove.example.test/mcp',
-    auth: 'bearer',
-    token: 'fixture-value',
+    transport: 'stdio',
+    command: 'node',
+    args: ['fixture.js'],
+    env: { API_TOKEN: 'fixture-value' },
   })
   let removed = false
   let mutations = 0
@@ -1026,14 +1062,17 @@ isolatedWorkspaceTest('successful removals close their confirmations even if the
     return route.continue()
   })
   await page.route(new RegExp(`/api/mcps/${created.id}(?:/disconnect)?$`), async (route) => {
+    if (route.request().method() === 'PUT')
+      return route.continue()
     const response = await route.fetch()
     expect(response.ok()).toBe(true)
     removed = true
     mutations++
     await route.fulfill({ response })
   })
-  await page.goto(workspacePath(`/mcps/${created.id}`))
+  await page.goto(workspacePath(`/mcps/${created.id}?section=server`))
   await authenticateWorkspace(page)
+  await page.getByLabel('Name', { exact: true }).fill(editedName)
   const menu = page.getByRole('button', { name: `Actions for ${name}` })
   const dialog = page.getByRole('dialog')
   await menu.click()
@@ -1042,12 +1081,18 @@ isolatedWorkspaceTest('successful removals close their confirmations even if the
   await expect(dialog).toBeHidden()
   await expect(page.getByText('Credentials removed', { exact: true })).toBeVisible()
 
-  await menu.click()
+  const pending = page.waitForResponse(response =>
+    response.request().method() === 'PUT' && response.url().endsWith(`/api/mcps/${created.id}`))
+  await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
+  const saved = await pending
+  expect(saved.ok()).toBe(true)
+  expect(saved.request().postDataJSON().revision).toBe(created.revision + 1)
+  await page.getByRole('button', { name: `Actions for ${editedName}` }).click()
   await page.getByRole('menuitem', { name: 'Delete MCP', exact: true }).click()
   await dialog.getByRole('button', { name: 'Delete MCP', exact: true }).click()
   await expect(dialog).toBeHidden()
   await expect(page.getByRole('heading', { name: 'MCPs', level: 1, exact: true })).toBeVisible()
-  await expect(page.getByRole('link', { name, exact: true })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: editedName, exact: true })).toHaveCount(0)
   expect(mutations).toBe(2)
 })
 

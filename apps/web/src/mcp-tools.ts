@@ -149,6 +149,20 @@ export function fixSection(fix: ConnectionFix | null) {
   return 'sign-in'
 }
 
+export function afterCredentialRemoval(connection: McpView, revision: number): McpView {
+  return {
+    ...connection,
+    revision,
+    state: 'untested',
+    checkedAt: null,
+    error: '',
+    signedIn: false,
+    hasToken: false,
+    hasClientSecret: false,
+    envKeys: [],
+  }
+}
+
 /** The action that repairs a connection's sign-in, besides testing it again. */
 export function connectionFix(connection: HealthFields & Pick<McpView, 'transport' | 'error'>): ConnectionFix | null {
   const health = connectionHealth(connection)
@@ -158,9 +172,14 @@ export function connectionFix(connection: HealthFields & Pick<McpView, 'transpor
     return 'network-settings'
   if (connection.error === 'The endpoint redirects. Configure its final URL.')
     return 'server-settings'
-  if (connection.auth === 'oauth' && connection.error.startsWith('The provider rejected Cairn\'s OAuth client metadata.'))
+  if (connection.auth === 'oauth' && (connection.error.startsWith('The provider rejected Cairn\'s OAuth client metadata.')
+    || connection.error.startsWith('The OAuth issuer changed.'))) {
     return 'oauth-settings'
+  }
+
   if (connection.error === 'The MCP server refused access.') {
+    if (connection.auth === 'oauth' && connection.signedIn === false)
+      return 'sign-in'
     if (connection.auth === 'bearer')
       return 'replace-token'
     if (connection.auth === 'none')

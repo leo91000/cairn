@@ -594,7 +594,7 @@ private fun McpRow(
                     item.auth == "oauth" &&
                         item.clientId.isBlank() &&
                         item.state != "connected" &&
-                        !oauthClientRefused(item)
+                        !oauthSettingsRequired(item)
                 if (showManualClientHint) {
                     Text(
                         "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",

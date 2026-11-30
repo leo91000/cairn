@@ -935,9 +935,6 @@ impl Mcps {
                                 if let Some(verified) = verified {
                                     record_probe_sign_in(&mut output, verified, false);
                                 }
-                                if output.error == PRIVATE_NETWORK_DISABLED {
-                                    return;
-                                }
                             }
                             client.discover_anonymous().await
                         }
@@ -957,11 +954,14 @@ impl Mcps {
                         }
                         Err(error) => {
                             output.private_network |= requires_private_network(&error);
-                            output.error = failure_message(&error).to_owned();
+                            if output.error.is_empty() {
+                                output.error = failure_message(&error).to_owned();
+                            }
                             false
                         }
                     };
                     if output.auth != AuthKind::OAuth
+                        && output.error != PRIVATE_NETWORK_DISABLED
                         && (denied
                             || (output.reachable
                                 && crate::mcp_oauth::has_oauth_advertisement(&challenge)))
@@ -978,7 +978,7 @@ impl Mcps {
                 .await;
                 // Attempt to close any upstream session even after a catalogue error.
                 let _ = tokio::time::timeout_at(deadline, client.close_catalog_refresh()).await;
-                if inspected.is_err() {
+                if inspected.is_err() && output.error.is_empty() {
                     output.error = PROBE_TIMED_OUT.to_owned();
                 }
                 output

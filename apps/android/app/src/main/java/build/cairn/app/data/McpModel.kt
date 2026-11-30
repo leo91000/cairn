@@ -142,14 +142,22 @@ enum class McpFix(val label: String, val section: McpSection = McpSection.SignIn
     SERVER_SETTINGS("Modifier l’adresse", McpSection.Server),
 }
 
-fun oauthClientRefused(connection: Mcp) =
+private fun issuerChanged(connection: Mcp) =
+    connection.error.startsWith("The OAuth issuer changed.")
+
+fun oauthSettingsRequired(connection: Mcp) =
     connection.auth == "oauth" &&
-        connection.error.startsWith("The provider rejected Cairn's OAuth client metadata.")
+        (issuerChanged(connection) ||
+            connection.error.startsWith("The provider rejected Cairn's OAuth client metadata."))
 
 fun oauthSignInReason(connection: Mcp, fallback: String) =
-    if (oauthClientRefused(connection))
-        "Le fournisseur a refusé le client OAuth de Cairn. Saisissez un identifiant client enregistré dans les réglages OAuth."
-    else connection.error.ifBlank { fallback }
+    when {
+        issuerChanged(connection) ->
+            "L’émetteur OAuth a changé. Vérifiez le fournisseur, puis remplacez ou retirez les identifiants avant de vous reconnecter."
+        oauthSettingsRequired(connection) ->
+            "Le fournisseur a refusé le client OAuth de Cairn. Saisissez un identifiant client enregistré dans les réglages OAuth."
+        else -> connection.error.ifBlank { fallback }
+    }
 
 fun connectionFix(connection: Mcp): McpFix? {
     val health = connectionHealth(connection)
@@ -158,8 +166,9 @@ fun connectionFix(connection: Mcp): McpFix? {
         return McpFix.NETWORK_SETTINGS
     if (connection.error == "The endpoint redirects. Configure its final URL.")
         return McpFix.SERVER_SETTINGS
-    if (oauthClientRefused(connection)) return McpFix.OAUTH_SETTINGS
+    if (oauthSettingsRequired(connection)) return McpFix.OAUTH_SETTINGS
     if (connection.error == "The MCP server refused access.") {
+        if (connection.auth == "oauth" && connection.signedIn == false) return McpFix.SIGN_IN
         if (connection.auth == "bearer") return McpFix.REPLACE_TOKEN
         if (connection.auth == "none") return McpFix.CHOOSE_SIGN_IN
     }
@@ -189,7 +198,7 @@ fun accountState(connection: Mcp): String =
         connection.auth != "oauth" -> ""
         connection.state == "connected" && connection.signedIn != false ->
             "Connecté. Les jetons se renouvellent seuls."
-        oauthClientRefused(connection) -> oauthSignInReason(connection, "")
+        oauthSettingsRequired(connection) -> oauthSignInReason(connection, "")
         connection.state == "needs-auth" ->
             if (connection.signedIn == true) "Le fournisseur demande de se reconnecter."
             else "Connexion requise."
@@ -280,6 +289,18 @@ data class McpPageDraft(
 }
 
 @Serializable data class McpPageEdit(val baseline: Mcp, val draft: McpPageDraft)
+
+fun Mcp.afterCredentialRemoval(revision: Long): Mcp =
+    copy(
+        revision = revision,
+        state = "untested",
+        checkedAt = null,
+        error = "",
+        signedIn = false,
+        hasToken = false,
+        hasClientSecret = false,
+        envKeys = emptyList(),
+    )
 
 /** Keep only settings that can safely be restored together with their original revision. */
 fun savedMcpPageEdit(edit: McpPageEdit): String? {
