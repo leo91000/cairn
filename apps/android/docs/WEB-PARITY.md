@@ -68,12 +68,13 @@ version's revision, so a change made elsewhere meanwhile is refused (409) instea
 late refresh carrying an older revision is ignored. Tool selections compare as sets, so turning a
 tool off and on again leaves nothing to save. Leaving the page with unsaved edits, back or through
 a link to an agent, asks before discarding them. A saved variable removed and typed again is replaced, not deleted. Changing the endpoint's
-identity (address, sign-in, OAuth client or scopes) says, in the Server and Sign-in sections,
+identity (connection type, address, sign-in, OAuth client or scopes, the latter compared as the
+server stores them) says, in the Server and Sign-in sections,
 which saved credentials it removes, and the token and client secret fields then no longer offer
 to keep the saved value. Removing
 the credentials from the page moves unsaved edits onto the new revision it makes, dropping saved
-variables that no longer exist. A connection that was connected, or that received a new token,
-is tested again after saving, since saving resets its state.
+variables that no longer exist. A remote connection that was connected, or that received a new token,
+is tested again after saving, since saving resets its state; a command is never run implicitly.
 Health follows the same rules on both platforms: OAuth connections without stored tokens
 (`signedIn`) or asked to sign in again need a sign-in; any other `needs-auth` connection shows
 « Identifiants refusés » and is fixed in the Connexion section (« Remplacer le jeton » for a

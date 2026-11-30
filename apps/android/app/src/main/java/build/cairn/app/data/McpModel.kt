@@ -313,16 +313,31 @@ fun McpPageDraft.missingValues(): List<String> =
  * Whether the edit changes the endpoint's identity (address, sign-in, client or scopes), for which
  * the server drops the saved credentials (`same_endpoint`).
  */
-fun McpPageDraft.endpointChanged(saved: Mcp): Boolean =
-    transport == "http" &&
-        saved.transport == "http" &&
+fun McpPageDraft.endpointChanged(saved: Mcp): Boolean {
+    // A command and a URL keep different secrets: switching drops every saved one.
+    if (transport != saved.transport) return true
+    return transport == "http" &&
         (url.trim() != saved.url ||
             auth != saved.auth ||
             clientId.trim() != saved.clientId ||
-            scopes.trim() != saved.scopes)
+            scopeWords(scopes) != scopeWords(saved.scopes))
+}
 
-/** What an endpoint change removes, for the sign-in the draft uses. */
-fun McpPageDraft.endpointNotice(): String =
+/** Scopes as the server stores them: words separated by single spaces. */
+fun scopeWords(scopes: String) =
+    scopes.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+
+/** What an endpoint change removes: per connection type, then for the sign-in the draft uses. */
+fun McpPageDraft.endpointNotice(saved: Mcp): String =
+    when {
+        transport != saved.transport ->
+            if (transport == "http")
+                "Passer à une URL distante retire les variables d’environnement enregistrées."
+            else "Passer à une commande retire le jeton ou la connexion enregistrés."
+        else -> credentialsNotice()
+    }
+
+private fun McpPageDraft.credentialsNotice(): String =
     when (auth) {
         "bearer" ->
             "Cette modification retire le jeton enregistré : saisissez-le à nouveau avant d’enregistrer."

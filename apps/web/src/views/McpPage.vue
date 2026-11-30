@@ -198,17 +198,31 @@ const changed = computed(() => {
 const dirty = computed(() => changed.value.length > 0)
 
 // The server forgets saved credentials when the endpoint's identity changes (same_endpoint).
+// Scopes compare as the server stores them: words separated by single spaces.
+const scopeWords = (scopes: string) => scopes.split(/\s+/).filter(Boolean).join(' ')
 const endpointChanged = computed(() => {
   const saved = base.value
   const value = draft.value
-  return !!saved && value.transport === 'http' && saved.transport === 'http'
-    && (value.url.trim() !== saved.url || value.auth !== saved.auth || value.clientId.trim() !== saved.clientId || value.scopes.trim() !== saved.scopes)
+  if (!saved)
+    return false
+  if (value.transport !== saved.transport)
+    return true
+  return value.transport === 'http'
+    && (value.url.trim() !== saved.url || value.auth !== saved.auth || value.clientId.trim() !== saved.clientId || scopeWords(value.scopes) !== scopeWords(saved.scopes))
 })
-const endpointNotice = computed(() => draft.value.auth === 'bearer'
-  ? 'This change removes the saved token: enter it again before saving.'
-  : draft.value.auth === 'oauth'
+const endpointNotice = computed(() => {
+  if (draft.value.transport !== base.value?.transport) {
+    return draft.value.transport === 'http'
+      ? 'Switching to a remote URL removes the saved environment variables.'
+      : 'Switching to a command removes the saved token or sign-in.'
+  }
+
+  if (draft.value.auth === 'bearer')
+    return 'This change removes the saved token: enter it again before saving.'
+  return draft.value.auth === 'oauth'
     ? 'This change removes the saved sign-in and client secret: sign in again after saving.'
-    : 'This change removes the saved credentials.')
+    : 'This change removes the saved credentials.'
+})
 
 /** Selections compare as sets: « all tools » (null) differs from any list. */
 function sameTools(a: string[] | null, b: string[] | null) {
@@ -352,8 +366,9 @@ async function save() {
     return
   busy.value = 'save'
   error.value = ''
-  // Saving resets the state to « not tested »: check again a connection that worked.
-  const retest = draft.value.enabled && (saved.state === 'connected' || !!draft.value.token)
+  // Saving resets the state to « not tested »: check again a remote connection that worked.
+  // A command is never run implicitly: its test stays an explicit choice.
+  const retest = draft.value.enabled && draft.value.transport === 'http' && (saved.state === 'connected' || !!draft.value.token)
   try {
     await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
     draft.value.token = ''

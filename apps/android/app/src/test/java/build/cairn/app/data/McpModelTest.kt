@@ -393,24 +393,34 @@ class McpModelTest {
         )
         assertTrue(draft.copy(url = "https://b.example.com/mcp").endpointChanged(saved))
         assertTrue(draft.copy(scopes = "read write").endpointChanged(saved))
+        // Scopes compare as the server stores them.
+        val two = saved.copy(scopes = "read write")
+        assertFalse(McpPageDraft.of(two).copy(scopes = " read   write ").endpointChanged(two))
+        // Switching between a command and a URL drops every saved secret.
+        assertTrue(draft.copy(transport = "stdio").endpointChanged(saved))
+        assertEquals(
+            "Passer à une commande retire le jeton ou la connexion enregistrés.",
+            draft.copy(transport = "stdio").endpointNotice(saved),
+        )
+        val command = connection(transport = "stdio", command = "npx")
+        assertEquals(
+            "Passer à une URL distante retire les variables d’environnement enregistrées.",
+            McpPageDraft.of(command).copy(transport = "http").endpointNotice(command),
+        )
         assertTrue(draft.copy(clientId = "other").endpointChanged(saved))
         assertTrue(draft.copy(auth = "bearer").endpointChanged(saved))
-        assertFalse(
-            McpPageDraft.of(connection(transport = "stdio", command = "npx"))
-                .copy(command = "uvx")
-                .endpointChanged(connection(transport = "stdio", command = "npx"))
-        )
+        assertFalse(McpPageDraft.of(command).copy(command = "uvx").endpointChanged(command))
         assertEquals(
             "Cette modification retire le jeton enregistré : saisissez-le à nouveau avant d’enregistrer.",
-            draft.copy(auth = "bearer").endpointNotice(),
+            draft.copy(auth = "bearer").endpointNotice(saved),
         )
         assertEquals(
             "Cette modification retire la connexion et le secret client enregistrés : reconnectez-vous après l’enregistrement.",
-            draft.copy(scopes = "x").endpointNotice(),
+            draft.copy(scopes = "x").endpointNotice(saved),
         )
         assertEquals(
             "Cette modification retire les identifiants enregistrés.",
-            draft.copy(auth = "none").endpointNotice(),
+            draft.copy(auth = "none").endpointNotice(saved),
         )
     }
 

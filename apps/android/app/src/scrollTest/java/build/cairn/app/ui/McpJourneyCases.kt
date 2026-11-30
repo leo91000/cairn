@@ -1799,6 +1799,19 @@ abstract class McpJourneyCases {
             assertEquals(JsonArray(emptyList()), payload["removeEnv"])
             assertFalse(payload.containsKey("token"))
             assertFalse(payload.containsKey("clientSecret"))
+            // A connected command is never run implicitly after saving.
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy &&
+                    compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
+            }
+            assertFalse(fixture.writes.any { it.first == "POST /mcps/${tool.id}/test" })
+
+            // Switching it to a URL says the saved variables go.
+            compose.onNodeWithText("URL distante").performScrollTo().performClick()
+            waitForText(
+                "Passer à une URL distante retire les variables d’environnement enregistrées."
+            )
         }
     }
 }

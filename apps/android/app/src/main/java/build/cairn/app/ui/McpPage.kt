@@ -167,6 +167,7 @@ private fun McpPage(
 
     val changes = draft.changes(baseline)
     val endpointChanged = draft.endpointChanged(baseline)
+    val endpointNotice = draft.endpointNotice(baseline)
     val dirty = changes.isNotEmpty()
     val current = McpSection.entries.find { it.name == section }
     val health = connectionHealth(connection)
@@ -212,8 +213,12 @@ private fun McpPage(
         val base = baseline
         val payload = draft.payload(base)
         // Saving resets the state to « Non testé »: check again a connection that worked.
-        // A new token may fix a rejected one: test it too.
-        val retest = draft.enabled && (base.state == "connected" || draft.token.isNotEmpty())
+        // A new token may fix a rejected one: test it too. Only a remote connection: a command is
+        // never run implicitly, its test stays an explicit choice.
+        val retest =
+            draft.enabled &&
+                draft.transport == "http" &&
+                (base.state == "connected" || draft.token.isNotEmpty())
         val saved =
             api.updateMcp(
                 UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
@@ -294,7 +299,8 @@ private fun McpPage(
                         },
                         open = ::open,
                     )
-                McpSection.Server -> ServerSection(draft, endpointChanged) { draft = it }
+                McpSection.Server ->
+                    ServerSection(draft, endpointNotice.takeIf { endpointChanged }) { draft = it }
                 McpSection.SignIn ->
                     SignInSection(
                         connection,
@@ -302,7 +308,7 @@ private fun McpPage(
                         accountState,
                         busy,
                         dirty,
-                        endpointChanged,
+                        endpointNotice.takeIf { endpointChanged },
                         callbackUrl =
                             connection.callbackUrl.ifBlank { mcpCallbackUrl(vm).orEmpty() },
                         change = { draft = it },
@@ -777,7 +783,8 @@ private fun SectionLink(section: McpSection, summary: String, changed: Boolean, 
 @Composable
 private fun ServerSection(
     draft: McpPageDraft,
-    endpointChanged: Boolean,
+    /** What saving removes because the endpoint changed; null when nothing. */
+    endpointNotice: String?,
     change: (McpPageDraft) -> Unit,
 ) {
     Field("Nom", draft.name, { change(draft.copy(name = it.take(100))) })
@@ -800,9 +807,10 @@ private fun ServerSection(
             { change(draft.copy(url = it)) },
             keyboardOptions = InputKeyboards.Uri,
         )
-        if (endpointChanged) EndpointNotice(draft)
+        endpointNotice?.let { EndpointNotice(it) }
         return
     }
+    endpointNotice?.let { EndpointNotice(it) }
 
     Field(
         "Commande",
@@ -871,9 +879,9 @@ private fun ServerSection(
 }
 
 @Composable
-private fun EndpointNotice(draft: McpPageDraft) {
+private fun EndpointNotice(notice: String) {
     Text(
-        draft.endpointNotice(),
+        notice,
         Modifier.testTag("mcp-endpoint-notice"),
         style = MaterialTheme.typography.bodySmall,
         color = signal.warning,
@@ -887,14 +895,15 @@ private fun SignInSection(
     accountState: String,
     busy: Boolean,
     dirty: Boolean,
-    /** The saved credentials go once saved: nothing typed is « kept ». */
-    endpointChanged: Boolean,
+    /** What saving removes because the endpoint changed; null when nothing. */
+    endpointNotice: String?,
     callbackUrl: String,
     change: (McpPageDraft) -> Unit,
     signIn: () -> Unit,
     removeCredentials: () -> Unit,
 ) {
-    if (endpointChanged) EndpointNotice(draft)
+    val endpointChanged = endpointNotice != null
+    endpointNotice?.let { EndpointNotice(it) }
     Column(Modifier.semantics { contentDescription = "Comment Cairn se connecte" }) {
         listOf(
                 Triple(

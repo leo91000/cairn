@@ -34,8 +34,13 @@ const RESERVED_ENV: [&str; 6] = [
 ];
 
 /// Failures whose message is safe and useful to show as the connection error.
+/// How long a probe may take in all, across its handshake, catalogue and OAuth checks.
+const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+const PRIVATE_NETWORK_DISABLED: &str = "Private network access is disabled for this connection.";
+
 const KNOWN_FAILURES: [&str; 3] = [
-    "Private network access is disabled for this connection.",
+    PRIVATE_NETWORK_DISABLED,
     "The endpoint redirects. Configure its final URL.",
     "Instance metadata endpoints are unavailable.",
 ];
@@ -778,48 +783,64 @@ impl Mcps {
             }
         }
         if output.private_network && !server.allow_private_network {
-            output.error = KNOWN_FAILURES[0].to_owned();
+            output.error = PRIVATE_NETWORK_DISABLED.to_owned();
             return Ok(output);
         }
 
-        let denied = |error: &Error| crate::mcp_client::upstream_access_denied(error);
-        let answered =
-            crate::mcp_client::Client::connect_anonymous(s, &server, authorize.clone()).await;
-        let refusal = match answered {
-            Ok(mut client) => {
-                output.reachable = true;
-                output.name = announced_name(&client.server_info);
-                let tools = client.discover().await;
-                client.close().await;
-                match tools {
-                    Ok(tools) => {
-                        output.tool_count = Some(tools.len().try_into().unwrap_or(u32::MAX));
-                        None
-                    }
-                    // Discovery can be public while the catalogue asks for credentials.
-                    Err(error) if denied(&error) => Some(error),
-                    Err(error) => {
-                        output.error = failure_message(&error).to_owned();
-                        None
+        // One deadline for every request a probe makes: people wait on it while typing.
+        let private_network = output.private_network;
+        let inspected = tokio::time::timeout(PROBE_DEADLINE, async {
+            let mut output = ProbeMcpOutput {
+                private_network,
+                ..ProbeMcpOutput::default()
+            };
+            let denied = |error: &Error| crate::mcp_client::upstream_access_denied(error);
+            let answered =
+                crate::mcp_client::Client::connect_anonymous(s, &server, authorize.clone()).await;
+            let refusal = match answered {
+                Ok(mut client) => {
+                    output.reachable = true;
+                    output.name = announced_name(&client.server_info);
+                    let tools = client.discover().await;
+                    client.close().await;
+                    match tools {
+                        Ok(tools) => {
+                            output.tool_count = Some(tools.len().try_into().unwrap_or(u32::MAX));
+                            None
+                        }
+                        // Discovery can be public while the catalogue asks for credentials.
+                        Err(error) if denied(&error) => Some(error),
+                        Err(error) => {
+                            output.error = failure_message(&error).to_owned();
+                            None
+                        }
                     }
                 }
-            }
-            Err(error) if denied(&error) => {
-                output.reachable = true;
-                Some(error)
-            }
-            Err(error) => {
-                output.error = failure_message(&error).to_owned();
-                None
-            }
-        };
-        if refusal.is_some() {
-            output.auth = if crate::mcp_oauth::offers_oauth(s, &server, authorize.clone()).await {
-                AuthKind::OAuth
-            } else {
-                AuthKind::Bearer
+                Err(error) if denied(&error) => {
+                    output.reachable = true;
+                    Some(error)
+                }
+                Err(error) => {
+                    output.error = failure_message(&error).to_owned();
+                    None
+                }
             };
-        }
+            if refusal.is_some() {
+                output.auth = if crate::mcp_oauth::offers_oauth(s, &server, authorize.clone()).await
+                {
+                    AuthKind::OAuth
+                } else {
+                    AuthKind::Bearer
+                };
+            }
+            output
+        })
+        .await;
+        let output = inspected.unwrap_or_else(|_| ProbeMcpOutput {
+            private_network,
+            error: "The server took too long to answer.".to_owned(),
+            ..ProbeMcpOutput::default()
+        });
 
         // Failures above may come from a revoked caller: never answer one.
         authorize.recheck().await?;
