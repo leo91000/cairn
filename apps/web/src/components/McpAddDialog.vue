@@ -431,8 +431,9 @@ function configNetworkProbe(server: McpDraft) {
 
 function offersAnonymousImport(server: McpDraft) {
   const result = configNetworkProbe(server)
-  return !server.token && !needsToken(server) && result?.endpointPrivateNetwork === false
-    && (result.privateNetwork || result.registrationPrivateNetwork === true)
+  return !!result && !server.token && !needsToken(server)
+    && (result.endpointPrivateNetwork === false || (result.endpointPrivateNetwork == null && !result.privateNetwork))
+    && (detectedAuth(result) === 'oauth' || result.privateNetwork || result.registrationPrivateNetwork === true)
     && (result.toolCount ?? 0) > 0
 }
 

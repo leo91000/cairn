@@ -612,6 +612,34 @@ test('a public bearer connection does not require access to a private OAuth prov
   ]))
 })
 
+test('an import can use public tools without signing in to a public OAuth provider', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.route('**/mcps/probe', route => route.fulfill({
+    json: {
+      auth: 'oauth',
+      error: '',
+      name: 'Public tools',
+      privateNetwork: false,
+      reachable: true,
+      toolCount: 1,
+    },
+  }))
+  await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const url = 'https://public-oauth.example.test/mcp'
+  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({ mcpServers: { imported: { url } } }))
+  await expect(dialog.getByText('Sign in after')).toBeVisible()
+  await dialog.getByRole('switch', { name: 'Use Imported without signing in' }).check()
+  await expect(dialog.getByText('Sign in after')).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  const saved = await workspace.api('/api/mcps') as { url: string }[]
+  expect(saved.find(item => item.url === url)).toMatchObject({ auth: 'none', allowPrivateNetwork: false })
+})
+
 test('a registered OAuth client bypasses private automatic registration', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.route('**/mcps/probe', route => route.fulfill({
@@ -1830,11 +1858,13 @@ test('a replacement token follows its endpoint and automatic tests follow the sa
   expect((await response).status()).toBe(409)
   const saved = (await workspace.api('/api/mcps')).find((item: { id: string }) => item.id === created.id)
   expect(saved).toMatchObject({ transport: 'stdio', state: 'untested', checkedAt: null })
+  await expect(page.getByRole('heading', { name: 'Concurrent command', exact: true, level: 1 })).toBeVisible()
+  await page.route('**/test-at-revision', route => route.fulfill({ json: { ...saved, state: 'connected', tools: [] } }), { times: 1 })
   const manual = page.waitForResponse(response => response.url().endsWith('/test-at-revision'))
   await page.getByRole('button', { name: 'Test now', exact: true }).click()
-  const refused = await manual
-  expect(refused.status()).toBe(409)
-  expect(refused.request().postDataJSON().revision).toBe(created.revision + 1)
+  const retried = await manual
+  expect(retried.status()).toBe(200)
+  expect(retried.request().postDataJSON().revision).toBe(created.revision + 2)
 })
 
 test('automatic sign-in stops if the new connection was replaced before it starts', async ({ page, workspace }) => {

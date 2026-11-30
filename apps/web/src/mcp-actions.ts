@@ -110,6 +110,8 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
   catch (error) {
     if (revision !== undefined && error instanceof ApiError && error.status === 404 && error.message === 'Not found')
       throw new MissingRevisionTest()
+    if (sameScope() && error instanceof ApiError && error.status === 409)
+      void refreshMcps().catch(() => {})
     throw error
   }
 

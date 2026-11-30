@@ -1283,6 +1283,44 @@ abstract class McpJourneyCases {
     }
 
     @Test
+    fun anImportCanUsePublicToolsWithoutSigningInToPublicOAuth() {
+        val url = "https://public-oauth.example.test/mcp"
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                probes[url] =
+                    ProbeMcpOutput(
+                        auth = "oauth",
+                        error = "",
+                        name = "Outils publics",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = 1,
+                    )
+            },
+        ) { fixture, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput("""{"mcpServers":{"imported":{"url":"$url"}}}""")
+            waitForText("Connexion après")
+            compose
+                .onNodeWithContentDescription("Utiliser Imported sans se connecter")
+                .performScrollTo()
+                .performClick()
+            compose.onNodeWithText("Connexion après").assertDoesNotExist()
+            compose.onNodeWithText("Ajouter le MCP").performClick()
+            waitForWrite(fixture, "POST /mcps")
+            val saved = fixture.bodies("POST /mcps").single()
+            assertEquals(JsonPrimitive("none"), saved["auth"])
+            assertEquals(JsonPrimitive(false), saved["allowPrivateNetwork"])
+        }
+    }
+
+    @Test
     fun aRegisteredOAuthClientBypassesPrivateRegistration() {
         val url = "https://private-registration.example.test/mcp"
         journey(

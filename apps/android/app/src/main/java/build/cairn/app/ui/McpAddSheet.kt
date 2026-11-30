@@ -607,10 +607,14 @@ internal fun McpAddSheet(
 
     fun offersAnonymousImport(server: McpDraft): Boolean {
         val result = configNetworkProbe(server)
-        return server.token.isEmpty() &&
+        return result != null &&
+            server.token.isEmpty() &&
             !server.needsToken(result) &&
-            result?.endpointPrivateNetwork == false &&
-            (result.privateNetwork || result.registrationPrivateNetwork == true) &&
+            (result.endpointPrivateNetwork == false ||
+                (result.endpointPrivateNetwork == null && !result.privateNetwork)) &&
+            (result.detectedAuth() == "oauth" ||
+                result.privateNetwork ||
+                result.registrationPrivateNetwork == true) &&
             (result.toolCount ?: 0) > 0
     }
 
