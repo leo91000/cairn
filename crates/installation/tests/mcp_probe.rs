@@ -4,7 +4,7 @@ mod common;
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -578,6 +578,104 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
         assert!(
             url.query_pairs()
                 .any(|(key, value)| key == "resource" && value == endpoint)
+        );
+    }
+}
+
+#[tokio::test]
+async fn advertised_oauth_survives_stalled_legacy_negotiation() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app =
+        Router::new()
+            .route(
+                "/legacy/{phase}/mcp",
+                post(
+                    |State(origin): State<String>,
+                     Path(phase): Path<String>,
+                     request: Json<Value>| async move {
+                        let method = request["method"].as_str().unwrap_or_default();
+                        let during_discovery = phase == "discovery";
+                        if (during_discovery && method == "initialize")
+                            || (!during_discovery && method == "notifications/initialized")
+                        {
+                            return std::future::pending::<Response>().await;
+                        }
+                        let advertised = (during_discovery && method == "server/discover")
+                            || (!during_discovery && method == "initialize");
+                        let mut response = if during_discovery && method == "server/discover" {
+                            Json(json!({
+                                "jsonrpc": "2.0", "id": request["id"],
+                                "error": { "code": -32601, "message": "Method not found" },
+                            }))
+                            .into_response()
+                        } else {
+                            open(request).await
+                        };
+                        if advertised {
+                            let challenge = format!(
+                                r#"Bearer resource_metadata="{origin}/legacy/{phase}/metadata""#
+                            );
+                            response
+                                .headers_mut()
+                                .insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
+                        }
+                        response
+                    },
+                ),
+            )
+            .route(
+                "/legacy/{phase}/metadata",
+                get(
+                    |State(origin): State<String>, Path(phase): Path<String>| async move {
+                        Json(json!({
+                            "resource": format!("{origin}/legacy/{phase}/mcp"),
+                            "authorization_servers": [origin],
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(authorization_metadata),
+            )
+            .with_state(origin.clone());
+    common::serve(listener, app);
+    for phase in ["discovery", "initialize"] {
+        let endpoint = format!("{origin}/legacy/{phase}/mcp");
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            probe(&s, endpoint.clone(), true),
+        )
+        .await
+        .unwrap();
+        assert!(answer.reachable, "{phase}");
+        assert_eq!(answer.auth, AuthKind::OAuth, "{phase}");
+        let item = s
+            .mcp_fixture(
+                json!({
+                    "name": phase, "url": endpoint, "auth": "oauth",
+                    "allowPrivateNetwork": true, "clientId": "catalogue-fixture",
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            s.mcps.connect(&s, item["id"].as_str().unwrap(), "owner"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            result["url"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{origin}/authorize"))
         );
     }
 }

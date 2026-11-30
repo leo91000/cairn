@@ -20,6 +20,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
 pub const MODERN: &str = "2026-07-28";
+const ADVERTISED_LEGACY_NEGOTIATION_LIMIT: Duration = Duration::from_secs(2);
 
 /// Every supported protocol version, newest first. The others use `initialize`.
 pub const VERSIONS: &[&str] = &[
@@ -191,7 +192,17 @@ impl Client {
 
     pub(crate) async fn negotiate_http(&mut self) -> Result<()> {
         if !self.probe_modern().await? {
-            self.open_legacy_session().await?;
+            if self.has_advertised_oauth() {
+                // Retain the modern response's OAuth metadata even if legacy initialize stalls.
+                tokio::time::timeout(
+                    ADVERTISED_LEGACY_NEGOTIATION_LIMIT,
+                    self.open_legacy_session(),
+                )
+                .await
+                .map_err(|_| Error::gateway_timeout("MCP legacy initialization timed out."))??;
+            } else {
+                self.open_legacy_session().await?;
+            }
         }
         Ok(())
     }
@@ -323,6 +334,11 @@ impl Client {
         }
     }
 
+    fn has_advertised_oauth(&self) -> bool {
+        self.auth_challenge()
+            .is_some_and(crate::mcp_oauth::has_oauth_advertisement)
+    }
+
     pub(crate) fn take_auth_challenge(&mut self) -> HeaderMap {
         match &mut self.transport {
             Transport::Http(http) => http.auth_challenge.take().unwrap_or_default(),
@@ -407,7 +423,16 @@ impl Client {
         self.protocol = version.into();
         self.capabilities = result["capabilities"].clone();
         self.server_info = Some(result["serverInfo"].clone());
-        self.notify("notifications/initialized", json!({})).await
+        let advertised = self.has_advertised_oauth();
+        let notification = self.notify("notifications/initialized", json!({}));
+        if advertised {
+            // A successful initialize can publish the first usable OAuth advertisement.
+            tokio::time::timeout(ADVERTISED_LEGACY_NEGOTIATION_LIMIT, notification)
+                .await
+                .map_err(|_| Error::gateway_timeout("MCP legacy notification timed out."))?
+        } else {
+            notification.await
+        }
     }
 
     async fn transport(

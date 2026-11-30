@@ -1572,7 +1572,11 @@ abstract class McpJourneyCases {
         journey("mcps/${files.id}?section=Tools&oauth=", mcps = listOf(files)) { _, _ ->
             waitForTag("mcp-tool-delete_file")
             compose
-                .onNode(hasText("Destructif") and hasClickAction())
+                .onNode(
+                    hasText("Destructif") and
+                        hasClickAction() and
+                        !hasTestTag("mcp-tool-delete_file")
+                )
                 .performScrollTo()
                 .performClick()
             compose.onNodeWithText("Tester").performClick()
