@@ -5,8 +5,8 @@
 
 package build.cairn.app.ui
 
+import android.content.Context
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -14,13 +14,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -32,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -40,30 +41,29 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.collapse
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.expand
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import build.cairn.app.R
 import build.cairn.app.data.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 internal enum class FeedKind {
     QUESTION,
@@ -133,19 +133,32 @@ internal data class Feed(
     val unread
         get() = all.filter { it.unread }
 
-    val ongoing
-        get() = all.filter {
-            it.kind in
-                setOf(
-                    FeedKind.QUESTION,
-                    FeedKind.RECONNECT,
-                    FeedKind.REVIEW,
-                    FeedKind.RUNNING_CHAT,
-                    FeedKind.WAITING_CHAT,
-                    FeedKind.SNOOZED,
+    val sections: List<FeedSection>
+        get() {
+            val (unreadResults, needsYou) = forYou.partition { it.kind == FeedKind.UNREAD_CHAT }
+            return listOf(
+                    FeedSection(FeedSectionKind.NEEDS_YOU, needsYou),
+                    FeedSection(FeedSectionKind.UNREAD, unreadResults),
+                    FeedSection(FeedSectionKind.LIVE, running),
+                    FeedSection(FeedSectionKind.WAITING, waiting),
+                    FeedSection(FeedSectionKind.RECENT, recent),
                 )
+                .filter { it.items.isNotEmpty() }
         }
 }
+
+internal enum class FeedSectionKind(val label: String, val collapsedByDefault: Boolean = false) {
+    NEEDS_YOU("Besoin de vous"),
+    UNREAD("À lire"),
+    LIVE("En cours"),
+    WAITING("En attente"),
+    RECENT("Récent", collapsedByDefault = true);
+
+    val key
+        get() = name.lowercase()
+}
+
+internal data class FeedSection(val kind: FeedSectionKind, val items: List<FeedItem>)
 
 private fun context(agent: String, project: String?) =
     listOfNotNull(agent.ifBlank { null }, project?.ifBlank { null }).joinToString(" · ")
@@ -366,7 +379,7 @@ internal fun threadFeed(items: List<FeedItem>): List<Pair<FeedItem, Boolean>> {
     return rows
 }
 
-/** The Fil in reading order, one key per item: what a swipe between pages moves through. */
+/** Conversation swipe order, grouped by requester and independent of section visibility. */
 internal fun Feed.keys() = threadFeed(all).map { (item, _) -> item.key }
 
 /** The shell and its pages share one conversation stream . */
@@ -424,11 +437,28 @@ fun FilScreen(
     val trash = rememberConversationTrash(vm)
     val chats = live.state?.chats?.filter { it.id !in trash.hidden }
     val feed = buildFeed(chats.orEmpty(), vm.localReads, now, state.usableAgents)
-    var selectedView by rememberSaveable { mutableIntStateOf(0) }
+    val sections = feed.sections
+    val context = LocalContext.current
+    val sectionPreferences =
+        remember(context) {
+            context.getSharedPreferences("fil_sections", Context.MODE_PRIVATE)
+        }
+    val collapsed =
+        remember(sectionPreferences) {
+            mutableStateMapOf<FeedSectionKind, Boolean>().apply {
+                FeedSectionKind.entries.forEach { kind ->
+                    put(kind, sectionPreferences.getBoolean(kind.key, kind.collapsedByDefault))
+                }
+            }
+        }
+    fun setCollapsed(kind: FeedSectionKind, value: Boolean) {
+        collapsed[kind] = value
+        sectionPreferences.edit().putBoolean(kind.key, value).apply()
+    }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     // A finished result previewed by a long press, without opening or reading it.
     var peeked by remember { mutableStateOf<FeedItem?>(null) }
-    val views = listOf(feed.unread, feed.ongoing, feed.all)
-    val visible = views[selectedView]
     fun open(item: FeedItem) {
         when {
             item.kind == FeedKind.RECONNECT -> openConnections()
@@ -450,6 +480,7 @@ fun FilScreen(
     }
     LazyColumn(
         Modifier.fillMaxSize().testTag("fil"),
+        state = listState,
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         item(key = "header") {
@@ -463,17 +494,18 @@ fun FilScreen(
                 Spacer(Modifier.height(12.dp))
                 FilHeader(
                     working = feed.running.filter { it.working }.distinctBy { it.agentKey },
-                    unread = feed.unread.isNotEmpty(),
-                    showOngoing = { selectedView = 1 },
-                    readAll = { vm.markRead(feed.unread.map { it.read }) },
+                    showOngoing = {
+                        val liveHeaderIndex =
+                            1 +
+                                sections
+                                    .takeWhile { it.kind != FeedSectionKind.LIVE }
+                                    .sumOf {
+                                        1 + if (collapsed.getValue(it.kind)) 0 else it.items.size
+                                    }
+                        setCollapsed(FeedSectionKind.LIVE, false)
+                        scope.launch { listState.animateScrollToItem(liveHeaderIndex) }
+                    },
                 )
-                FilViews(
-                    listOf("À lire", "En cours", "Tout"),
-                    listOf(views[0].size, views[1].size, null),
-                    selectedView,
-                ) {
-                    selectedView = it
-                }
                 if (chats == null)
                     LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 12.dp))
                 live.error?.let {
@@ -490,35 +522,43 @@ fun FilScreen(
                     )
                 }
             }
-        if (chats != null && visible.isEmpty() && !feed.empty)
-            item(key = "view-empty") {
-                Text(
-                    if (selectedView == 0) "Tout est lu." else "Aucune tâche en cours.",
-                    Modifier.padding(20.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+        sections.forEach { section ->
+            val isCollapsed = collapsed.getValue(section.kind)
+            item(key = "section:${section.kind.key}") {
+                FilSectionHeader(
+                    section,
+                    isCollapsed,
+                    toggle = { setCollapsed(section.kind, !isCollapsed) },
+                    readAll =
+                        if (section.kind == FeedSectionKind.UNREAD) {
+                            { vm.markRead(section.items.map { it.read }) }
+                        } else null,
                 )
             }
-        items(threadFeed(visible), key = { it.first.key }) { (item, nested) ->
-            FeedRow(
-                item,
-                { open(item) },
-                onDelete =
-                    item.chatId
-                        ?.takeIf { canUseAgent(state.usableAgents, item.agentKey) }
-                        ?.let { id -> { trash.trash(id) } },
-                now = now,
-                nested = nested,
-                onPeek = item.preview?.ifBlank { null }?.let { { peeked = item } },
-            ) {
-                FilRowActions(
-                    item,
-                    {
-                        val deadline = item.wakeAt.takeIf { item.kind == FeedKind.SNOOZED }
-                        vm.markRead(listOf(item.read), snoozedUntil = deadline)
-                    },
-                    snooze = { snoozing = item },
-                    restore = { item.chatId?.let(vm::restoreSnooze) },
-                )
+            if (!isCollapsed) {
+                items(threadFeed(section.items), key = { it.first.key }) { (item, nested) ->
+                    FeedRow(
+                        item,
+                        { open(item) },
+                        onDelete =
+                            item.chatId
+                                ?.takeIf { canUseAgent(state.usableAgents, item.agentKey) }
+                                ?.let { id -> { trash.trash(id) } },
+                        now = now,
+                        nested = nested,
+                        onPeek = item.preview?.ifBlank { null }?.let { { peeked = item } },
+                    ) {
+                        FilRowActions(
+                            item,
+                            {
+                                val deadline = item.wakeAt.takeIf { item.kind == FeedKind.SNOOZED }
+                                vm.markRead(listOf(item.read), snoozedUntil = deadline)
+                            },
+                            snooze = { snoozing = item },
+                            restore = { item.chatId?.let(vm::restoreSnooze) },
+                        )
+                    }
+                }
             }
         }
     }
@@ -578,15 +618,8 @@ internal fun PeekSheet(item: FeedItem, now: Long, close: () -> Unit, open: () ->
     }
 }
 
-/** The Fil's title, the agents at work, and its read-all action. */
 @Composable
-private fun FilHeader(
-    working: List<FeedItem>,
-    unread: Boolean,
-    showOngoing: () -> Unit,
-    readAll: () -> Unit,
-) {
-    // Keeps the row's height when its only action, read-all, comes and goes.
+private fun FilHeader(working: List<FeedItem>, showOngoing: () -> Unit) {
     Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
             "Fil",
@@ -628,115 +661,66 @@ private fun FilHeader(
                 }
             }
         }
-        Spacer(Modifier.weight(1f))
-        if (unread) {
-            RoundAction(
-                "Tout marquer comme lu",
-                CairnIcons.Check,
-                Modifier.testTag("read-all"),
-                size = 36.dp,
-                onClick = readAll,
-            )
-        }
     }
 }
 
-/** À lire / En cours / Tout as a segmented control whose selection slides between views. */
 @Composable
-private fun FilViews(
-    labels: List<String>,
-    counts: List<Int?>,
-    selected: Int,
-    select: (Int) -> Unit,
+private fun FilSectionHeader(
+    section: FeedSection,
+    collapsed: Boolean,
+    toggle: () -> Unit,
+    readAll: (() -> Unit)?,
 ) {
-    BoxWithConstraints(
-        Modifier.fillMaxWidth()
-            .padding(top = 12.dp)
-            .background(
-                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                RoundedCornerShape(14.dp),
-            )
-            .padding(4.dp)
-            .selectableGroup()
+    Row(
+        Modifier.widthIn(max = 760.dp)
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        val width = maxWidth / labels.size
-        val offset by animateDpAsState(width * selected, tween(220), label = "fil-view")
-        val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-        Box(
-            Modifier.offset(x = offset)
-                .width(width)
-                .height(36.dp)
-                .shadow(1.dp, RoundedCornerShape(10.dp))
-                .background(
-                    if (dark) MaterialTheme.colorScheme.surfaceContainerHighest
-                    else MaterialTheme.colorScheme.surface,
-                    RoundedCornerShape(10.dp),
-                )
-                .border(
-                    1.dp,
-                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                    RoundedCornerShape(10.dp),
-                )
-        )
-        Row {
-            labels.forEachIndexed { index, label ->
-                val count = counts[index]?.takeIf { it > 0 }
-                val accent = MaterialTheme.colorScheme.primary
-                Box(
-                    Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(10.dp)).selectable(
-                        selected == index,
-                        role = Role.Tab,
-                    ) {
-                        select(index)
-                    },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        buildAnnotatedString {
-                            append(label)
-                            if (count != null) {
-                                append(" ")
-                                withStyle(
-                                    SpanStyle(
-                                        color = if (index == 0) accent else Color.Unspecified,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                ) {
-                                    append("$count")
-                                }
-                            }
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color =
-                            if (selected == index) MaterialTheme.colorScheme.onSurface
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+        Row(
+            Modifier.weight(1f)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(role = Role.Button, onClick = toggle)
+                .testTag("fil-section-${section.kind.key}")
+                .semantics {
+                    heading()
+                    stateDescription = if (collapsed) "Repliée" else "Dépliée"
+                    if (collapsed) {
+                        expand {
+                            toggle()
+                            true
+                        }
+                    } else {
+                        collapse {
+                            toggle()
+                            true
+                        }
+                    }
                 }
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                if (collapsed) CairnIcons.Right else CairnIcons.Down,
+                null,
+                Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(section.kind.label, style = MaterialTheme.typography.titleSmall)
+            Text(
+                section.items.size.toString(),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (readAll != null) {
+            TextButton(onClick = readAll, modifier = Modifier.testTag("read-all")) {
+                Text("Tout marquer lu")
             }
         }
     }
-}
-
-private fun androidx.compose.foundation.lazy.LazyListScope.section(
-    label: String,
-    items: List<FeedItem>,
-    action: (@Composable () -> Unit)? = null,
-    row: @Composable (FeedItem) -> Unit,
-) {
-    if (items.isEmpty()) return
-    item(key = "section:$label") {
-        Row(
-            Modifier.widthIn(max = 760.dp)
-                .fillMaxWidth()
-                .padding(start = 20.dp, end = 12.dp, top = 24.dp, bottom = 4.dp)
-                .heightIn(min = 32.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Eyebrow(label, Modifier.weight(1f).semantics { heading() })
-            action?.invoke()
-        }
-    }
-    items(items, key = { it.key }) { Box(Modifier.animateItem()) { row(it) } }
 }
 
 @Composable

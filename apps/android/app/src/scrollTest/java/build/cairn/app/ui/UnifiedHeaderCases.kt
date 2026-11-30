@@ -238,8 +238,7 @@ abstract class UnifiedHeaderCases {
             val vm = fixture(server)
             try {
                 setApp(vm, server)
-                waitText("Tout")
-                compose.onNodeWithText("Tout").performClick()
+                compose.openRecentFilSection()
                 waitText(chat.title)
                 capture("fil")
 
@@ -328,8 +327,7 @@ abstract class UnifiedHeaderCases {
             val vm = fixture(server)
             try {
                 setApp(vm, server, dark = false)
-                waitText("Tout")
-                compose.onNodeWithText("Tout").performClick()
+                compose.openRecentFilSection()
                 waitText(chat.title)
                 compose.onNode(installationHeader("Maison")).performClick()
                 waitText("Réglages de l’installation")
@@ -377,8 +375,7 @@ abstract class UnifiedHeaderCases {
                 )
                 assertTrue("The initial refresh response was exercised", entered.count == 0L)
 
-                waitText("Tout")
-                compose.onNodeWithText("Tout").performClick()
+                compose.openRecentFilSection()
                 waitText(chat.title)
                 compose.waitUntil(30000) {
                     compose

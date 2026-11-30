@@ -22,7 +22,6 @@ import kotlinx.serialization.json.put
 
 @Composable
 fun SettingsScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> Unit = {}) {
-    val theme by vm.theme.collectAsStateWithLifecycle(initialValue = "system")
     var settings by remember { mutableStateOf<InstallationSettings?>(null) }
     var grants by remember { mutableStateOf<List<Grant>>(emptyList()) }
     var audit by remember { mutableStateOf<List<AuditEntry>>(emptyList()) }
@@ -44,15 +43,7 @@ fun SettingsScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> U
         }
     Page {
         Heading("Paramètres", "Votre espace, vos règles.")
-        Panel {
-            Text("Apparence", style = MaterialTheme.typography.titleLarge)
-            Choice(
-                "Thème",
-                theme,
-                listOf("system" to "Système", "light" to "Clair", "dark" to "Sombre"),
-                vm::setTheme,
-            )
-        }
+        AppearanceSettings(vm)
         AppUpdateSettings()
         AccountSettings(vm, state)
         NotificationSettings(vm)
@@ -179,6 +170,20 @@ fun SettingsScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> U
         ) {
             vm.perform { logout() }
         }
+}
+
+@Composable
+internal fun AppearanceSettings(vm: CairnViewModel) {
+    val theme by vm.theme.collectAsStateWithLifecycle(initialValue = "system")
+    Panel {
+        Text("Apparence", style = MaterialTheme.typography.titleLarge)
+        Choice(
+            "Thème",
+            theme,
+            listOf("system" to "Système", "light" to "Clair", "dark" to "Sombre"),
+            vm::setTheme,
+        )
+    }
 }
 
 @Composable

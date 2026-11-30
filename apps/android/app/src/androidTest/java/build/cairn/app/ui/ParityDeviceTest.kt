@@ -10,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.SoftwareKeyboardController
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -147,7 +148,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
             )
     }
 
-    private fun fixture(server: MockWebServer): CairnViewModel {
+    private fun fixture(server: MockWebServer, filChats: List<Chat> = chats): CairnViewModel {
         server.dispatcher =
             object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
@@ -168,7 +169,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     }
                     when (path) {
                         "/api/installations/fixture/api/chats/stream" ->
-                            return stream(LiveState(chats = chats))
+                            return stream(LiveState(chats = filChats))
                         "/api/installations/fixture/api/runs/run/stream" ->
                             return stream(LiveState(run = run))
                     }
@@ -214,6 +215,10 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                                     )
                                 )
                             "/api/installations/fixture/api/skills" -> "[]"
+                            "/api/installations/fixture/api/accounts" ->
+                                """{"accounts":[{"id":"fixture-codex","name":"Codex","state":"ready","provider":"codex","remainingPercent":64}]}"""
+                            "/api/installations/fixture/api/plugins" ->
+                                """{"capabilities":[],"connections":[],"packages":[]}"""
                             "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
                             else -> "{}"
                         }
@@ -242,6 +247,103 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                 image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
             }
             image.recycle()
+        }
+    }
+
+    fun filSectionsAndSettings() {
+        val preferences =
+            InstrumentationRegistry.getInstrumentation()
+                .targetContext
+                .getSharedPreferences("fil_sections", android.content.Context.MODE_PRIVATE)
+        val previous = preferences.all
+        preferences.edit().clear().apply()
+        try {
+            MockWebServer().use { server ->
+                val filChats =
+                    listOf(
+                        chat.copy(
+                            id = "d96d8e3a-c0c5-43a0-8ef7-d2166bfaded7",
+                            title = "Choisir la pagination",
+                            pendingQuestions = 1,
+                        ),
+                        chat.copy(
+                            id = "41daed28-8066-4df3-9fe6-6a69eaccc3fc",
+                            title = "Préparer les notes de version",
+                            status = "succeeded",
+                            unread = true,
+                            finishedAt = timestamp,
+                        ),
+                        chat.copy(
+                            id = "e8802e86-3eda-4135-9b79-6dfe04692bb2",
+                            title = "Mettre à jour la documentation",
+                            status = "running",
+                        ),
+                        chat.copy(
+                            id = "472c80fa-edf9-4b2b-a854-89ada3b669eb",
+                            title = "Relire le guide d’installation",
+                            snoozedUntil = timestamp + 3_600_000,
+                        ),
+                        chat,
+                    )
+                val vm = fixture(server, filChats)
+                try {
+                    compose.setContent { CairnTheme("light") { CairnApp(vm = vm) } }
+                    compose.waitUntil(30000) {
+                        compose
+                            .onAllNodesWithTag("fil-section-waiting")
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
+                    }
+                    val list = compose.onNodeWithTag("fil")
+                    val recent = compose.onNodeWithTag("fil-section-recent")
+                    val collapsed =
+                        SemanticsMatcher.expectValue(
+                            SemanticsProperties.StateDescription,
+                            "Repliée",
+                        )
+                    compose
+                        .onNodeWithTag("fil-section-needs_you")
+                        .assertTextContains("Besoin de vous")
+                    compose.onNodeWithTag("fil-section-unread").assertTextContains("À lire")
+                    compose.onNodeWithTag("fil-section-live").assertTextContains("En cours")
+                    compose.onNodeWithText("Tout marquer lu").assertExists()
+                    list.performScrollToNode(hasTestTag("fil-section-recent"))
+                    recent.assert(collapsed).assertTextContains("1")
+                    compose.onNodeWithText(chat.title).assertDoesNotExist()
+                    list.performScrollToIndex(0)
+                    capture("fil-sections")
+
+                    val waiting = compose.onNodeWithTag("fil-section-waiting")
+                    list.performScrollToNode(hasTestTag("fil-section-waiting"))
+                    waiting.performClick().assert(collapsed)
+                    compose.onNodeWithContentDescription("Réglages").performClick()
+                    compose.onNodeWithTag("settings-home-title").assertIsDisplayed()
+                    compose.waitUntil(15000) {
+                        compose
+                            .onAllNodesWithText("Codex · 1/1 prêt · 64 % restant")
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
+                    }
+                    compose
+                        .onNodeWithText("Installation et compte", ignoreCase = true)
+                        .assertExists()
+                    capture("settings-grouped")
+                    compose.onNodeWithContentDescription("Fil").performClick()
+                    list.performScrollToNode(hasTestTag("fil-section-waiting"))
+                    waiting.assert(collapsed)
+                    compose.onNodeWithText("Relire le guide d’installation").assertDoesNotExist()
+                } finally {
+                    vm.api.closeStreams()
+                }
+            }
+        } finally {
+            preferences
+                .edit()
+                .clear()
+                .apply {
+                    previous.forEach { (key, value) -> putBoolean(key, value as Boolean) }
+                }
+                .apply()
         }
     }
 
@@ -290,10 +392,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                         CairnTheme(if (dark) "dark" else "light") { CairnApp(vm = vm) }
                     }
                 }
-                compose.waitUntil(30000) {
-                    compose.onAllNodesWithText("Tout").fetchSemanticsNodes().isNotEmpty()
-                }
-                compose.onNodeWithText("Tout").performClick()
+                compose.openRecentFilSection()
                 compose.waitUntil(30000) {
                     compose.onAllNodesWithText(chat.title).fetchSemanticsNodes().isNotEmpty()
                 }
@@ -401,6 +500,8 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
 @RunWith(AndroidJUnit4::class)
 class ParityDeviceTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun filSectionsAndSettings() = ParityDeviceCases(compose).filSectionsAndSettings()
 
     @Test
     fun compactChatEvidenceAndSwitcher() =

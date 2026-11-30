@@ -362,7 +362,10 @@ class SignalPresentationTest {
         )
         val read = buildFeed(chats, read = mapOf("chat:a" to 30L, "chat:b" to 40L))
         assertEquals(FilAttention(), filAttention(read))
-        assertEquals(listOf("b"), read.ongoing.map { it.chatId })
+        assertEquals(
+            listOf("b"),
+            read.sections.single { it.kind == FeedSectionKind.NEEDS_YOU }.items.map { it.chatId },
+        )
     }
 
     @Test

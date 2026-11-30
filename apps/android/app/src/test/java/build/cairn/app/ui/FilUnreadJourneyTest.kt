@@ -27,8 +27,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * Finished work waits in Pour vous until it is read, then leaves it for every device. The same
- * journey also renders review captures using Robolectric native graphics.
+ * Finished work stays under unread until it is read, then moves to recent for every device. The
+ * same journey also renders review captures using Robolectric native graphics.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-xhdpi")
@@ -73,6 +73,7 @@ class FilUnreadJourneyTest {
                 title = "Choisir la pagination",
                 agentName = "Rédacteur",
                 pendingQuestions = 1,
+                unread = true,
                 updatedAt = now - 60_000,
                 provider = "claude",
             ),
@@ -135,7 +136,7 @@ class FilUnreadJourneyTest {
     }
 
     @Test
-    fun `finished work waits in Pour vous until it is read`() {
+    fun `finished work stays under unread until read and then moves to recent`() {
         val reads = Collections.synchronizedList(mutableListOf<String>())
         MockWebServer().use { server ->
             server.dispatcher =
@@ -207,12 +208,16 @@ class FilUnreadJourneyTest {
             }
             try {
                 compose.waitUntil(20000) {
-                    compose.onAllNodesWithText("À lire 2").fetchSemanticsNodes().isNotEmpty()
+                    compose
+                        .onAllNodesWithTag("fil-section-unread")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
                 }
                 compose
                     .onNodeWithText("Le changelog est prêt", substring = true)
                     .assertDoesNotExist()
                 compose.onNodeWithText("Trois nouveautés", substring = true).assertDoesNotExist()
+                compose.onNodeWithTag("fil-section-unread").assertTextContains("2")
                 capture("fil-unread-dark")
                 theme = "light"
                 capture("fil-unread-light")
@@ -232,8 +237,8 @@ class FilUnreadJourneyTest {
                     reads.first(),
                 )
                 compose.onNodeWithText("Rédiger le changelog 0.53").assertDoesNotExist()
-                compose.onNodeWithText("À lire 1").assertExists()
-                compose.onNodeWithText("Tout").performClick()
+                compose.onNodeWithTag("fil-section-unread").assertTextContains("1")
+                compose.onNodeWithTag("fil-section-recent").performClick()
                 compose.onNodeWithText("Rédiger le changelog 0.53").assertExists()
                 compose
                     .onNodeWithContentDescription("Marquer comme lu : Rédiger le changelog 0.53")
@@ -241,10 +246,8 @@ class FilUnreadJourneyTest {
                 compose
                     .onNodeWithContentDescription("Autres actions pour Rédiger le changelog 0.53")
                     .assertExists()
-                compose.onNodeWithText("En cours 1").performClick()
                 compose.onNodeWithText("Répondre").assertExists()
-                compose.onNodeWithText("À lire 1").performClick()
-                compose.onNodeWithTag("read-all").performClick()
+                compose.onNodeWithText("Tout marquer lu").performClick()
                 compose.waitUntil(10000) {
                     compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                     reads.size == 2
@@ -253,8 +256,9 @@ class FilUnreadJourneyTest {
                     "{\"items\":[{\"finishedAt\":${chats[2].finishedAt},\"target\":{\"kind\":\"chat\",\"chatId\":\"348988cc-0279-5ed4-801b-ac44d6987c6e\"}}]}",
                     reads[1],
                 )
-                compose.onAllNodesWithTag("unread").assertCountEquals(0)
-                compose.onNodeWithText("Tout est lu.").assertExists()
+                compose.onNodeWithTag("fil-section-unread").assertDoesNotExist()
+                compose.onNodeWithText("Répondre").assertExists()
+                compose.onNodeWithText("Notes de version hebdomadaires").assertExists()
                 capture("fil-read-dark")
             } finally {
                 vm.api.closeStreams()

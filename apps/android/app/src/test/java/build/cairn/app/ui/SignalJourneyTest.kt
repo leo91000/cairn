@@ -23,7 +23,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** Journeys through the redesigned home, search, new conversation, missions and Atelier. */
+/** Journeys through the redesigned home, search, new conversation, rules and settings. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -323,8 +323,6 @@ class SignalJourneyTest {
                 compose.waitUntil(30000) {
                     vm.state.value.installation != null && !vm.state.value.busy
                 }
-                waitText("Tout")
-                compose.onNodeWithText("Tout").performClick()
                 body(vm)
             } finally {
                 runCatching { vm.api }.getOrNull()?.closeStreams()
@@ -375,6 +373,8 @@ class SignalJourneyTest {
     @Test
     fun `finished rows retain their completion status for accessibility`() =
         journey(feedChats = listOf(chats.last().copy(status = "succeeded"))) {
+            waitText("Récent")
+            compose.onNodeWithTag("fil-section-recent").performClick()
             waitText("Relecture de la PR")
             compose
                 .onNodeWithText("Relecture de la PR")
@@ -398,10 +398,9 @@ class SignalJourneyTest {
                 )
         ) {
             waitText("Attendre le quota")
-            compose.onNodeWithText("Tout").assertIsSelected()
+            compose.onNodeWithTag("fil-section-waiting").assertTextContains("En attente")
             compose.onNodeWithText("En attente de quota").assertExists()
-            compose.onNodeWithText("En attente de quota").assertExists()
-            compose.onNodeWithText("EN COURS").assertDoesNotExist()
+            compose.onNodeWithTag("fil-section-live").assertDoesNotExist()
             compose
                 .onAllNodesWithTag("chat-working-avatar", useUnmergedTree = true)
                 .assertCountEquals(0)
@@ -413,13 +412,13 @@ class SignalJourneyTest {
             feedChats =
                 listOf(
                     chats.first().copy(projectName = "Atlas"),
-                    chats.last().copy(status = "failed", projectName = "Atlas"),
+                    chats.last().copy(status = "succeeded", projectName = "Atlas"),
                     chats[1],
                 )
         ) {
             waitText("Choisir la pagination")
-            waitText("Relecture de la PR")
-            // The header's search is the Fil's only search: no filter of its own.
+            compose.onNodeWithText("Relecture de la PR").assertDoesNotExist()
+            // Search can also find a conversation hidden by a collapsed section.
             compose.onNodeWithContentDescription("Filtrer le fil").assertDoesNotExist()
             compose.onNode(hasSetTextAction()).assertDoesNotExist()
             compose.onNodeWithContentDescription("Rechercher").performClick()
@@ -460,9 +459,13 @@ class SignalJourneyTest {
     @Test
     fun `fil groups what needs the user, live work and recent conversations`() = journey {
         waitText("Choisir la pagination")
-        compose.onNodeWithText("Tout").assertIsSelected()
+        compose.onNodeWithTag("fil-section-needs_you").assertTextContains("Besoin de vous")
         compose.onNodeWithText("Répondre").assertExists()
-        compose.onNodeWithText("En cours", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("fil-section-live").assertTextContains("En cours")
+        compose
+            .onNodeWithTag("fil-section-recent")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Repliée"))
+        compose.onNodeWithText("Relecture de la PR").assertDoesNotExist()
         capture("fil-light")
         // A running conversation shows the live working indicator.
         waitText("Refonte de l’application")
@@ -603,25 +606,26 @@ class SignalJourneyTest {
     }
 
     @Test
-    fun `atelier leads with connection health and opens each resource`() =
+    fun `settings groups owner resources and opens the existing destinations`() =
         journey(claudeConnected = false) {
-            waitDescription("Atelier")
-            compose.onNodeWithContentDescription("Atelier").performClick()
+            waitDescription("Réglages")
+            compose.onNodeWithContentDescription("Réglages").performClick()
             waitText("Compte Claude Code requis")
-            waitText("1/1 prêt · 64 % restant")
-            // Claude Code, OpenCode and Antigravity; 1Password is listed with the plugins, which
-            // load after.
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodesWithText("Aucun compte", useUnmergedTree = true)
-                    .fetchSemanticsNodes()
-                    .size == 3 &&
-                    compose
-                        .onAllNodesWithText("À configurer", useUnmergedTree = true)
-                        .fetchSemanticsNodes()
-                        .size == 1
-            }
-            capture("atelier-light")
+            waitText("1/1 prêt · 64 % restant", substring = true)
+            waitText("1Password · À configurer")
+            compose.onNodeWithText("Espace de travail", ignoreCase = true).assertExists()
+            compose.onNodeWithText("Activité", ignoreCase = true).assertExists()
+            compose.onNodeWithText("Installation et compte", ignoreCase = true).assertExists()
+            capture("settings-light")
+            compose.onNodeWithText("Notifications").performScrollTo().performClick()
+            waitText("Notifications push")
+            compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithText("Compte Cairn").performScrollTo().performClick()
+            waitText("Recevoir un code de confirmation")
+            compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithText("Thème").performScrollTo().performClick()
+            waitText("Apparence")
+            compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithText("Journal des exécutions").performScrollTo().performClick()
             waitText("Journal")
             waitCall("GET", "/api/installations/fixture/api/runs?limit=30")
