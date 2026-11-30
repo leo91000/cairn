@@ -659,7 +659,7 @@ private fun argumentsHoldSecret(args: List<String>): Boolean =
             header -> next != null && !isSavedPlaceholder(next)
             flag == null || !SECRET_FLAG.containsMatchIn(name) -> false
             inline != null -> !isSavedPlaceholder(inline)
-            else -> next != null && !next.startsWith("-") && !isSavedPlaceholder(next)
+            else -> next != null && !isSavedPlaceholder(next)
         }
     }
 

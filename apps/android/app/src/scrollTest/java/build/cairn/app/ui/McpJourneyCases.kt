@@ -1283,7 +1283,7 @@ abstract class McpJourneyCases {
     }
 
     @Test
-    fun anImportCanUsePublicToolsWithoutSigningInToPublicOAuth() {
+    fun anImportCanStayAnonymousWithAnEmptyPublicToolsCatalogue() {
         val url = "https://public-oauth.example.test/mcp"
         journey(
             "mcps",
@@ -1293,10 +1293,10 @@ abstract class McpJourneyCases {
                     ProbeMcpOutput(
                         auth = "oauth",
                         error = "",
-                        name = "Outils publics",
+                        name = "Catalogue public",
                         privateNetwork = false,
                         reachable = true,
-                        toolCount = 1,
+                        toolCount = 0,
                     )
             },
         ) { fixture, _ ->

@@ -648,16 +648,16 @@ test('a public bearer connection does not require access to a private OAuth prov
   ]))
 })
 
-test('an import can use public tools without signing in to a public OAuth provider', async ({ page, workspace }) => {
+test('an import can stay anonymous after verifying an empty public tools catalogue', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.route('**/mcps/probe', route => route.fulfill({
     json: {
       auth: 'oauth',
       error: '',
-      name: 'Public tools',
+      name: 'Public catalogue',
       privateNetwork: false,
       reachable: true,
-      toolCount: 1,
+      toolCount: 0,
     },
   }))
   await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))

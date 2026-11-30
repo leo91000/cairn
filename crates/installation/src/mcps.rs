@@ -14,7 +14,9 @@ use crate::{
     validation::text,
 };
 use cairn_contracts::{McpInput, McpToolAnnotations, McpView, ProbeMcpInput, ProbeMcpOutput};
-use record::{AuthKind, ConnectionState, GrantScope, McpSecrets, McpServer, RunGrant};
+use record::{
+    AuthKind, ConnectionState, GrantScope, McpSecrets, McpServer, OAuthDiscovery, RunGrant,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -162,18 +164,18 @@ fn url_may_contain_credentials(url: &url::Url) -> bool {
 
 fn record_probe_sign_in(
     output: &mut ProbeMcpOutput,
-    verified: Result<crate::mcp_oauth::OAuthProbe>,
+    verified: Result<(OAuthDiscovery, crate::mcp_oauth::OAuthProbe)>,
     denied: bool,
     advertised: bool,
-) {
+) -> Option<OAuthDiscovery> {
     match verified {
-        Ok(probe) => {
+        Ok((discovery, probe)) => {
             output.auth = AuthKind::OAuth;
             output.private_network |= probe.private_network;
-            output.registration_private_network = probe.registration_private_network;
             if probe.token_error.is_some() && output.error.is_empty() {
                 output.error = "Unable to reach the OAuth token endpoint.".to_owned();
             }
+            return Some(discovery);
         }
         Err(error) if requires_private_network(&error) => {
             output.private_network = true;
@@ -188,6 +190,7 @@ fn record_probe_sign_in(
         Err(_) if denied => output.auth = AuthKind::Bearer,
         Err(_) => {}
     }
+    None
 }
 
 fn validate_credentials(server: &McpServer, secrets: &McpSecrets) -> Result<()> {
@@ -948,6 +951,7 @@ impl Mcps {
                 };
                 let mut catalogue_count = None;
                 let mut waiting_for_advertised_oauth = false;
+                let mut selected_oauth = None;
                 let inspected = tokio::time::timeout_at(deadline, async {
                     let mut initial_advertisement = None;
                     let mut initial_oauth_ready = false;
@@ -967,7 +971,6 @@ impl Mcps {
                                         .ok()
                                         .flatten();
                                 let verify = crate::mcp_oauth::verify_oauth_metadata(
-                                    s,
                                     &server,
                                     &challenge,
                                     authorize.clone(),
@@ -982,8 +985,8 @@ impl Mcps {
                                     Ok(verified) => {
                                         initial_oauth_ready = verified
                                             .as_ref()
-                                            .is_ok_and(|probe| probe.token_error.is_none());
-                                        record_probe_sign_in(
+                                            .is_ok_and(|(_, probe)| probe.token_error.is_none());
+                                        selected_oauth = record_probe_sign_in(
                                             &mut output,
                                             verified,
                                             false,
@@ -1048,15 +1051,17 @@ impl Mcps {
                         && new_advertisement;
                     if (!initial_oauth_ready || required_advertisement)
                         && (!initially_private_metadata || replaces_initial_metadata)
-                        && (denied || (output.reachable && new_advertisement))
+                        && (denied || new_advertisement)
                     {
                         let verify = crate::mcp_oauth::verify_oauth_metadata(
-                            s,
                             &server,
                             &challenge,
                             authorize.clone(),
                         );
                         let verified = if denied {
+                            if required_advertisement {
+                                selected_oauth = None;
+                            }
                             waiting_for_advertised_oauth = final_advertisement.is_some();
                             let verified = verify.await;
                             waiting_for_advertised_oauth = false;
@@ -1069,7 +1074,7 @@ impl Mcps {
                         if let Some(verified) = verified {
                             let ready = verified
                                 .as_ref()
-                                .is_ok_and(|probe| probe.token_error.is_none());
+                                .is_ok_and(|(_, probe)| probe.token_error.is_none());
                             if required_advertisement
                                 || (ready
                                     && (replaces_initial_metadata
@@ -1085,15 +1090,17 @@ impl Mcps {
                             }
                             if required_advertisement {
                                 output.auth = AuthKind::None;
-                                output.registration_private_network = None;
                             }
                             if ready || output.auth != AuthKind::OAuth {
-                                record_probe_sign_in(
+                                selected_oauth = record_probe_sign_in(
                                     &mut output,
                                     verified,
                                     denied,
                                     final_advertisement.is_some(),
                                 );
+                                if selected_oauth.is_some() && final_advertisement.is_some() {
+                                    output.reachable = true;
+                                }
                             }
                         } else if output.auth != AuthKind::OAuth && output.error.is_empty() {
                             output.error = OAUTH_METADATA_TIMED_OUT.to_owned();
@@ -1102,6 +1109,15 @@ impl Mcps {
                 })
                 .await;
                 output.tool_count = catalogue_count;
+                if let Some(discovery) = selected_oauth
+                    && let Ok(registration) = tokio::time::timeout_at(
+                        deadline,
+                        crate::mcp_oauth::probe_registration_network(s, &discovery, &authorize),
+                    )
+                    .await
+                {
+                    output.registration_private_network = registration?;
+                }
                 if let Some(server_info) = &client.server_info {
                     output.reachable = true;
                     output.name = announced_name(server_info);

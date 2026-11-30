@@ -434,7 +434,7 @@ function offersAnonymousImport(server: McpDraft) {
   return !!result && !server.token && !needsToken(server)
     && (result.endpointPrivateNetwork === false || (result.endpointPrivateNetwork == null && !result.privateNetwork))
     && (detectedAuth(result) === 'oauth' || result.privateNetwork || result.registrationPrivateNetwork === true)
-    && (result.toolCount ?? 0) > 0
+    && result.toolCount != null
 }
 
 function usesAnonymousImport(server: McpDraft) {
@@ -1309,7 +1309,7 @@ function endpoint(server: McpDraft) {
                 >
               </div>
               <div v-if="offersAnonymousImport(server)" class="col-span-2 col-start-3 flex items-center justify-between gap-2 text-xs phone:col-span-3 phone:col-start-2">
-                Use the public tools without signing in
+                Use without signing in
                 <UiSwitch :model-value="usesAnonymousImport(server)" :label="`Use ${server.name} without signing in`" @update:model-value="$event ? configAnonymous.add(server.key) : configAnonymous.delete(server.key)" />
               </div>
               <label v-if="probeOf(server)?.registrationPrivateNetwork && !needsToken(server) && !server.token && !usesAnonymousImport(server)" class="col-span-2 col-start-3 min-w-0 phone:col-span-3 phone:col-start-2">

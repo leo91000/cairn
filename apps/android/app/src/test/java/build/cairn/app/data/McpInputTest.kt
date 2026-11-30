@@ -224,6 +224,7 @@ class McpInputTest {
                 // Arguments: the value of a credential-named flag, or anything shaped like a key.
                 "npx -y @upstash/context7-mcp --api-key ctx7sk-123",
                 "npx server --token=sk-live",
+                "npx demo-mcp --token '-dummy-secret'",
                 "npx server -p ghp_abcdefghijklmnop1234",
                 """{"mcpServers":{"a":{"command":"npx","args":["srv","--api-key","abc"]}}}""",
                 "https://mcp.example.com/mcp/a1b2c3d4e5f6g7h8i9j0k1",

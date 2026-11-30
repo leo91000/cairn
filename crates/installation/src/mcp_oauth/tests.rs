@@ -20,7 +20,7 @@ async fn advertised_private_metadata_requires_the_private_network_grant() {
         HeaderValue::from_static(r#"Bearer resource_metadata="https://127.0.0.1/metadata""#),
     );
 
-    let error = verify_oauth_metadata(&s, &server, &challenge, Authorization::new(&s, |_| Ok(())))
+    let error = verify_oauth_metadata(&server, &challenge, Authorization::new(&s, |_| Ok(())))
         .await
         .unwrap_err();
     assert!(network::requires_private_network(&error));
@@ -64,9 +64,10 @@ async fn advertised_private_metadata_requires_the_private_network_grant() {
         ..server
     };
     assert!(
-        verify_oauth_metadata(&s, &allowed, &challenge, Authorization::new(&s, |_| Ok(())))
+        verify_oauth_metadata(&allowed, &challenge, Authorization::new(&s, |_| Ok(())))
             .await
             .unwrap()
+            .1
             .private_network
     );
 }
@@ -189,6 +190,19 @@ async fn oauth_selects_cimd_for_fresh_authorization_and_refreshes_under_the_orig
     assert_eq!(published.registration_private_network, None);
     {
         let _delay = s.mcps.cimd_fixture_documents.lock().await;
+        let server = s.mcps.server(&s, id).await.unwrap();
+        let (_, core) = tokio::time::timeout(
+            Duration::from_millis(750),
+            verify_oauth_metadata(
+                &server,
+                &HeaderMap::new(),
+                Authorization::new(&s, |_| Ok(())),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(core.token_error.is_none());
         let pending = s.mcps.probe(&s, probe_input()).await.unwrap();
         assert_eq!(pending.registration_private_network, None);
         assert!(pending.error.is_empty(), "{}", pending.error);

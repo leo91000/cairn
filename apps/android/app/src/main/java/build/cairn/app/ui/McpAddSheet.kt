@@ -616,7 +616,7 @@ internal fun McpAddSheet(
             (result.detectedAuth() == "oauth" ||
                 result.privateNetwork ||
                 result.registrationPrivateNetwork == true) &&
-            (result.toolCount ?: 0) > 0
+            result.toolCount != null
     }
 
     fun usesAnonymousImport(server: McpDraft): Boolean =
@@ -1817,8 +1817,8 @@ private fun ImportRow(
             )
         if (!already && anonymous != null)
             SwitchRow(
-                "Utiliser les outils publics sans se connecter",
-                "Le catalogue est accessible sans connexion OAuth.",
+                "Utiliser sans se connecter",
+                "Le serveur a répondu sans connexion OAuth.",
                 anonymous,
                 enabled = enabled,
                 description = "Utiliser ${server.name} sans se connecter",

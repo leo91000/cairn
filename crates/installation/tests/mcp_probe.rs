@@ -70,6 +70,41 @@ async fn upstream_with_catalogue_fallback(valid_discovery: bool, slow_challenge:
         )
         .route("/legacy-oauth/mcp", post(legacy_oauth))
         .route("/legacy-public-oauth/mcp", post(open))
+        .route("/header-only/mcp", post(header_only_advertisement))
+        .route(
+            "/header-only/metadata",
+            get(|State(origin): State<String>| async move {
+                Json(json!({
+                    "resource": format!("{origin}/header-only/mcp"),
+                    "authorization_servers": [origin],
+                    "scopes_supported": ["header"],
+                }))
+            }),
+        )
+        .route(
+            "/legacy-competing/mcp",
+            post(legacy_with_competing_metadata),
+        )
+        .route(
+            "/legacy-competing/advertised",
+            get(|State(origin): State<String>| async move {
+                Json(json!({
+                    "resource": format!("{origin}/legacy-competing/mcp"),
+                    "authorization_servers": [origin],
+                    "scopes_supported": ["initialize"],
+                }))
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/legacy-competing/mcp",
+            get(|State(origin): State<String>| async move {
+                Json(json!({
+                    "resource": format!("{origin}/legacy-competing/mcp"),
+                    "authorization_servers": [origin],
+                    "scopes_supported": ["fallback"],
+                }))
+            }),
+        )
         .route(
             "/.well-known/oauth-protected-resource/legacy-public-oauth/mcp",
             get(|State(origin): State<String>| async move {
@@ -291,6 +326,35 @@ async fn legacy_advertised_resource(State(origin): State<String>) -> Json<Value>
     }))
 }
 
+async fn legacy_with_competing_metadata(
+    State(origin): State<String>,
+    request: Json<Value>,
+) -> Response {
+    if request["method"] == "server/discover" {
+        return Json(json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "error": { "code": -32601, "message": "Method not found" },
+        }))
+        .into_response();
+    }
+    let initialize = request["method"] == "initialize";
+    let mut response = open(request).await;
+    if initialize {
+        let challenge =
+            format!(r#"Bearer resource_metadata="{origin}/legacy-competing/advertised""#);
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
+    }
+    response
+}
+
+async fn header_only_advertisement(State(origin): State<String>) -> Response {
+    let advertisement = format!(r#"Bearer resource_metadata="{origin}/header-only/metadata""#);
+    ([(header::WWW_AUTHENTICATE, advertisement)], Json(json!({}))).into_response()
+}
+
 async fn legacy_notification(State(origin): State<String>, request: Json<Value>) -> Response {
     if request["method"] == "notifications/initialized" {
         let challenge =
@@ -462,6 +526,8 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
         (&origin, "catalogue/mcp"),
         (&origin, "legacy-oauth/mcp"),
         (&origin, "legacy-public-oauth/mcp"),
+        (&origin, "legacy-competing/mcp"),
+        (&origin, "header-only/mcp"),
         (&origin, "legacy-advertised/mcp"),
         (&origin, "legacy-notification/mcp"),
         (&valid_discovery, "catalogue/mcp"),
@@ -495,6 +561,18 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
             assert!(
                 url.query_pairs()
                     .any(|(key, value)| key == "scope" && value == "catalogue")
+            );
+        }
+        if path == "legacy-competing/mcp" {
+            assert!(
+                url.query_pairs()
+                    .any(|(key, value)| key == "scope" && value == "initialize")
+            );
+        }
+        if path == "header-only/mcp" {
+            assert!(
+                url.query_pairs()
+                    .any(|(key, value)| key == "scope" && value == "header")
             );
         }
         assert!(
@@ -593,6 +671,57 @@ async fn a_late_catalogue_challenge_does_not_replace_verified_discovery() {
     assert!(
         url.query_pairs()
             .any(|(key, value)| key == "scope" && value == "fallback")
+    );
+}
+
+#[tokio::test]
+async fn explicit_sign_in_can_wait_for_delayed_well_known_metadata() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route("/oauth/mcp", post(modern))
+        .route(
+            "/.well-known/oauth-protected-resource/oauth/mcp",
+            get(|state: State<String>| async move {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                resource(state).await
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(authorization_metadata),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+    let item = s
+        .mcp_fixture(
+            json!({
+                "name": "Slow well-known metadata",
+                "url": format!("{origin}/oauth/mcp"),
+                "auth": "oauth",
+                "allowPrivateNetwork": true,
+                "clientId": "catalogue-fixture",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        s.mcps.connect(&s, item["id"].as_str().unwrap(), "owner"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        result["url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{origin}/authorize"))
     );
 }
 
