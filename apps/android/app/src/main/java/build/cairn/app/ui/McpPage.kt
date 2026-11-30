@@ -142,6 +142,14 @@ private fun McpPage(
     var section by rememberSaveable {
         mutableStateOf(McpSection.entries.find { it.name == initialSection }?.name)
     }
+    LaunchedEffect(resourceKey, section == McpSection.Agents.name) {
+        try {
+            vm.refreshAgentList()
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            vm.report(e)
+        }
+    }
     var removing by remember { mutableStateOf<String?>(null) }
     var discarding by remember { mutableStateOf(false) }
     // Where to go once unsaved edits are discarded; back when null.

@@ -260,16 +260,26 @@ pub(crate) async fn verify_oauth_metadata(
 }
 
 async fn authorization_endpoints_are_private(
+    server: &McpServer,
     issuer: &Value,
     authorize: &Authorization,
 ) -> Result<bool> {
     // Registration is optional. Its policy is enforced when the client uses that path.
-    let mut private_network = false;
-    for key in ["authorization_endpoint", "token_endpoint"] {
+    let browser = valid_url(server, text(issuer, "authorization_endpoint"))?;
+    // The browser resolves its own authorization host. For literals, the network
+    // check classifies the address without making a DNS request.
+    let private_browser = if matches!(
+        browser.host(),
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))
+    ) {
         authorize.recheck().await?;
-        private_network |= network::private_endpoint(text(issuer, key)).await?;
-    }
-    Ok(private_network)
+        network::private_endpoint(browser.as_str()).await?
+    } else {
+        browser.scheme() == "http"
+    };
+    authorize.recheck().await?;
+    let private_token = network::private_endpoint(text(issuer, "token_endpoint")).await?;
+    Ok(private_browser || private_token)
 }
 
 fn resource_endpoint(server: &McpServer) -> Result<(url::Url, String)> {
@@ -304,7 +314,8 @@ async fn load_oauth_candidate(
         authorization_metadata(server, &resource.authorization_server, authorize.clone()).await?;
     authorize.recheck().await?;
     let private_issuer = network::private_endpoint(&resource.authorization_server).await?;
-    let private_endpoints = authorization_endpoints_are_private(&issuer, &authorize).await?;
+    let private_endpoints =
+        authorization_endpoints_are_private(server, &issuer, &authorize).await?;
     let private_network = resource.private_network || private_issuer || private_endpoints;
     if private_network && !server.allow_private_network {
         return Err(network::private_network_disabled());

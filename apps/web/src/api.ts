@@ -512,8 +512,26 @@ export async function refreshMcps() {
   }
 }
 
+let agentRefresh = 0
+let appliedAgentRefresh = 0
+
+function applyAgentList(scope: string, request: number, agents: Agent[]) {
+  if (request <= appliedAgentRefresh || connectionScope() !== scope || !state.authenticated || state.signingOut)
+    return
+  appliedAgentRefresh = request
+  state.agents = agents
+}
+
+export async function refreshAgentList() {
+  const scope = connectionScope()
+  const request = ++agentRefresh
+  const { agents } = await listAgents(api, {})
+  applyAgentList(scope, request, agents)
+}
+
 export async function refresh() {
   const scope = connectionScope()
+  const agentRequest = ++agentRefresh
   let lists: [Agent[], Project[], Skill[], void, string[] | null]
   try {
     const owner = state.installationRole === 'owner'
@@ -542,8 +560,8 @@ export async function refresh() {
   if (connectionScope() !== scope || !state.authenticated || state.signingOut)
     return
   const [agents, projects, skills, _mcps, usableAgents] = lists
+  applyAgentList(scope, agentRequest, agents)
   Object.assign(state, {
-    agents,
     projects,
     skills,
     usableAgents,

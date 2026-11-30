@@ -22,6 +22,7 @@ export interface McpDraft {
   tokenMissing: boolean
   /** Headers of a pasted configuration that Cairn cannot send (only `Authorization: Bearer`). */
   unsupportedHeaders: string[]
+  invalidArguments: boolean
   /** The configuration names the legacy HTTP+SSE transport, which Cairn does not speak. */
   legacySse: boolean
 }
@@ -50,6 +51,7 @@ function draft(fields: Partial<McpDraft>): McpDraft {
     token: '',
     tokenMissing: false,
     unsupportedHeaders: [],
+    invalidArguments: false,
     legacySse: false,
     ...fields,
   }
@@ -290,13 +292,16 @@ function configDraft(key: string, value: unknown): McpDraft | null {
     })
   }
   else if (typeof entry.command === 'string' && entry.command.trim()) {
-    const args = Array.isArray(entry.args) ? entry.args.filter(arg => typeof arg === 'string') : []
+    const args = entry.args === undefined
+      ? []
+      : Array.isArray(entry.args) && entry.args.every(arg => typeof arg === 'string') ? entry.args as string[] : null
     const environment = entry.env && typeof entry.env === 'object' ? Object.entries(entry.env) : []
     server = draft({
       key,
       transport: 'stdio',
       command: entry.command.trim(),
-      args,
+      args: args ?? [],
+      invalidArguments: args === null,
       env: environment.map(([name, text]) => {
         const valueText = typeof text === 'string' ? text : String(text ?? '')
         const missing = text == null || (!!valueText.trim() && isPlaceholder(valueText))

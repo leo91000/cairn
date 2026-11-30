@@ -77,8 +77,8 @@ pub struct Client {
     authorization: Option<Authorization>,
     transport: Transport,
     pub capabilities: Value,
-    /// The `serverInfo` the server announced while negotiating.
-    pub server_info: Value,
+    /// Set on a successful negotiation response, even if it omitted `serverInfo`.
+    pub server_info: Option<Value>,
     protocol: String,
     sequence: u64,
 }
@@ -264,7 +264,7 @@ impl Client {
             authorization,
             transport,
             capabilities: json!({}),
-            server_info: json!({}),
+            server_info: None,
             protocol: protocol.into(),
             sequence: 0,
         }
@@ -358,7 +358,8 @@ impl Client {
                     return Err(unsupported_version());
                 }
                 self.capabilities = discovery["capabilities"].clone();
-                self.server_info = discovery["_meta"]["io.modelcontextprotocol/serverInfo"].clone();
+                self.server_info =
+                    Some(discovery["_meta"]["io.modelcontextprotocol/serverInfo"].clone());
                 Ok(true)
             }
             Err(error) if [401, 403].contains(&error.status) || upstream_access_denied(&error) => {
@@ -405,7 +406,7 @@ impl Client {
         }
         self.protocol = version.into();
         self.capabilities = result["capabilities"].clone();
-        self.server_info = result["serverInfo"].clone();
+        self.server_info = Some(result["serverInfo"].clone());
         self.notify("notifications/initialized", json!({})).await
     }
 

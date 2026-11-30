@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import type { ProbeMcpOutput } from '../../../../packages/contracts/generated/typescript/ProbeMcpOutput'
 import type { McpInput, McpView } from '../../../../packages/contracts/mcp'
+import type { PendingMcpCreate } from '../mcp-actions'
 import type { McpDraft, McpVariable } from '../mcp-input'
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
   onBeforeUnmount,
+  onMounted,
   reactive,
   ref,
   watch,
@@ -37,7 +39,11 @@ import {
 } from '../icons'
 import {
   mcpCallbackUrl,
+  mcpCreateCheckKey,
+  mcpCreateNeedsCheck,
   MissingRevisionTest,
+  pendingMcpCreates,
+  setMcpCreateNeedsCheck,
   signIn,
   testConnection,
 } from '../mcp-actions'
@@ -108,16 +114,50 @@ let slowConfigTimer: ReturnType<typeof setTimeout> | undefined
 const knownConfigPrivate = reactive(new Map<string, boolean>())
 // Private network access each pasted server was explicitly granted, by key.
 const privateAllowed = reactive(new Map<string, boolean>())
+const createCheckKey = mcpCreateCheckKey()
+const unconfirmedCreations = reactive(pendingMcpCreates(createCheckKey))
+const reopenedCreations = [...unconfirmedCreations.keys()]
+const recoverable = computed(() => reopenedCreations.flatMap(id => unconfirmedCreations.get(id) ?? []))
 const creationIds = new Map<string, string>()
 const plannedStanzas = reactive(new Set<string>())
 const acknowledgedStanzas = reactive(new Map<string, { id: string, endpoint: string }>())
-const sentCreationIds = reactive(new Set<string>())
-const legacyCreations = new Set<string>()
+const sentCreationIds = reactive(new Set(unconfirmedCreations.keys()))
 const interruptedSingles = reactive(new Set<string>())
-const checkPreviousSingle = computed(() => single.value !== null && interruptedSingles.has(creationKey(single.value)))
+const checkPreviousSingle = computed(() => single.value !== null
+  && (interruptedSingles.has(creationKey(single.value)) || hasUnconfirmedAlias(single.value)))
 
 const busy = ref('')
 const error = ref('')
+const recoveringCreation = mcpCreateNeedsCheck(createCheckKey)
+const needsListCheck = ref(recoveringCreation)
+const confirmAfterCheck = ref(recoveringCreation && !unconfirmedCreations.size)
+
+async function checkMcpList() {
+  busy.value = 'Checking the MCP list…'
+  error.value = ''
+  try {
+    await refreshMcps()
+    if (mcpCreateCheckKey() === createCheckKey && state.authenticated && !state.signingOut) {
+      needsListCheck.value = false
+    }
+  }
+  catch (e) {
+    error.value = (e as Error).message
+  }
+  finally {
+    busy.value = ''
+  }
+}
+
+function confirmListChecked() {
+  confirmAfterCheck.value = false
+  setMcpCreateNeedsCheck(createCheckKey, false)
+}
+
+onMounted(() => {
+  if (needsListCheck.value)
+    void checkMcpList()
+})
 
 function sameEndpoint(server: McpDraft, item: McpView) {
   return server.transport === 'http'
@@ -129,12 +169,22 @@ function existing(server: McpDraft): McpView | undefined {
   return state.mcps.find(item => sameEndpoint(server, item))
 }
 
-function endpointKey(server: McpDraft) {
+function endpointKey(server: Pick<McpDraft, 'transport' | 'url' | 'command' | 'args'>) {
   return JSON.stringify(server.transport === 'http' ? ['http', server.url] : ['stdio', server.command, ...server.args])
 }
 
 function creationKey(server: McpDraft) {
   return JSON.stringify([server.key, endpointKey(server)])
+}
+
+function hasUnconfirmedAlias(server: McpDraft) {
+  const ownId = creationIds.get(creationKey(server))
+  const endpoint = endpointKey(server)
+  return [...unconfirmedCreations].some(([id, entry]) => id !== ownId && entry.endpoint === endpoint)
+}
+
+function canImport(server: McpDraft) {
+  return !alreadyAdded(server) && !hasUnconfirmedAlias(server) && !unsupported(server)
 }
 
 function alreadyAdded(server: McpDraft) {
@@ -277,7 +327,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
   }
 
   drafts.value = parsed.value.drafts.map(server => ({ ...server, env: server.env.map(variable => ({ ...variable })) }))
-  chosen.value = drafts.value.filter(server => !alreadyAdded(server) && !unsupported(server)).map(server => server.key)
+  chosen.value = drafts.value.filter(canImport).map(server => server.key)
   for (const server of drafts.value.filter(item => item.transport === 'http'))
     detectConfig(server)
 })
@@ -285,7 +335,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
 /** Probes a pasted server, without private network access until the person grants it. */
 function detectConfig(server: McpDraft) {
   // Probes never send credentials: a server with a token is still checked for private access.
-  if (unsupported(server) || alreadyAdded(server) || submittedConfigProbes.has(creationKey(server)))
+  if (!canImport(server) || submittedConfigProbes.has(creationKey(server)))
     return
   detected.set(server.key, 'probing')
   // The 8 s window counts from the latest probe, e.g. one started by allowing private access.
@@ -311,7 +361,7 @@ function detectConfig(server: McpDraft) {
 
 /** Servers that need changes in the pasted configuration before they can be added. */
 function unsupported(server: McpDraft) {
-  return server.unsupportedHeaders.length > 0 || server.legacySse || hasEndpointPlaceholders(server) || hasDuplicateEnvironment(server.env)
+  return server.invalidArguments || server.unsupportedHeaders.length > 0 || server.legacySse || hasEndpointPlaceholders(server) || hasDuplicateEnvironment(server.env)
 }
 
 /** Finished probe answer for a pasted server, if any. */
@@ -470,7 +520,7 @@ const choices = computed(() => [
 
 const missingSingle = computed(() => env.value.filter(variable => variable.key.trim() && variable.missing && !variable.value).length)
 const duplicateSingle = computed(() => hasDuplicateEnvironment(env.value))
-const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && !alreadyAdded(server) && !unsupported(server)))
+const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && canImport(server)))
 const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
 const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0), 0))
 // The detected sign-in decides what is saved for each server: wait for it.
@@ -478,7 +528,7 @@ const probingConfig = computed(() => selectedDrafts.value.some(configProbingFor)
 const privateConfig = computed(() => selectedDrafts.value.filter(requiresPrivateForImport).length)
 
 const blocked = computed(() => {
-  if (checkPreviousSingle.value)
+  if (needsListCheck.value || confirmAfterCheck.value || checkPreviousSingle.value)
     return true
   const kind = parsed.value.kind
   if (kind === 'config')
@@ -506,6 +556,10 @@ const submitLabel = computed(() => {
 })
 
 const footerHint = computed(() => {
+  if (needsListCheck.value)
+    return 'Check the MCP list before adding another connection. An earlier request may have been saved.'
+  if (confirmAfterCheck.value)
+    return 'An earlier request may still be pending. Review the MCP list before trying again.'
   if (checkPreviousSingle.value)
     return 'The previous request may have saved this connection. Close the form and check the MCP list.'
   const kind = parsed.value.kind
@@ -563,12 +617,19 @@ function input(server: McpDraft, fields: Partial<McpInput>): McpInput & { creati
   }
 }
 
-async function createConnection(input: McpInput & { creationId: string }) {
+async function createConnection(endpoint: string, input: McpInput & { creationId: string }, retryLegacy = false) {
   const { creationId, ...legacyInput } = input
   const installation = state.installationId
   const account = state.accountId
 
+  function clearUnconfirmed() {
+    unconfirmedCreations.delete(creationId)
+    if (!unconfirmedCreations.size)
+      setMcpCreateNeedsCheck(createCheckKey, false)
+  }
+
   function acknowledge(created: McpView, guardsRevision: boolean) {
+    clearUnconfirmed()
     if (state.installationId === installation && state.accountId === account
       && state.authenticated && state.installationRole === 'owner' && !state.signingOut) {
       rememberMcpView(created)
@@ -578,10 +639,13 @@ async function createConnection(input: McpInput & { creationId: string }) {
   }
 
   const uncertain = 'The previous request may have saved this connection. Check the MCP list before adding it again.'
-  if (legacyCreations.has(creationId))
+  if (unconfirmedCreations.get(creationId)?.legacy && !retryLegacy)
     throw new Error(uncertain)
-  const first = !sentCreationIds.has(creationId)
+  const first = retryLegacy || !sentCreationIds.has(creationId)
   sentCreationIds.add(creationId)
+  if (!unconfirmedCreations.has(creationId))
+    unconfirmedCreations.set(creationId, { endpoint, input, legacy: false })
+  setMcpCreateNeedsCheck(createCheckKey, true)
   try {
     return acknowledge(await createMcp(api, input), true)
   }
@@ -589,8 +653,11 @@ async function createConnection(input: McpInput & { creationId: string }) {
     if (!(error instanceof ApiError && error.status === 400))
       throw error
     if (!error.message.startsWith('unknown field `creationId`')) {
-      if (first)
+      if (first) {
         sentCreationIds.delete(creationId)
+        clearUnconfirmed()
+      }
+
       throw error
     }
 
@@ -598,15 +665,15 @@ async function createConnection(input: McpInput & { creationId: string }) {
     if (!first)
       throw new Error(uncertain)
     // Even a newly upgraded manager could duplicate an unresolved write without a receipt.
-    legacyCreations.add(creationId)
+    unconfirmedCreations.get(creationId)!.legacy = true
     try {
       return acknowledge(await createMcp(api, legacyInput), false)
     }
     catch (legacyError) {
       // The create operation reports decode and settings validation failures before it writes.
       if (legacyError instanceof ApiError && legacyError.status === 400) {
-        legacyCreations.delete(creationId)
         sentCreationIds.delete(creationId)
+        clearUnconfirmed()
       }
 
       throw legacyError
@@ -614,11 +681,43 @@ async function createConnection(input: McpInput & { creationId: string }) {
   }
 }
 
+function legacyEndpointListed(entry: PendingMcpCreate) {
+  return state.mcps.some(item => endpointKey(item) === entry.endpoint)
+}
+
+async function retryPending(entry: PendingMcpCreate) {
+  if (busy.value || needsListCheck.value || (entry.legacy && legacyEndpointListed(entry)))
+    return
+  busy.value = 'Retrying the previous request…'
+  error.value = ''
+  try {
+    if (entry.legacy) {
+      await refreshMcps()
+      if (legacyEndpointListed(entry))
+        return
+    }
+
+    if (mcpCreateCheckKey() !== createCheckKey || !state.authenticated || state.signingOut)
+      return
+    const { created } = await createConnection(entry.endpoint, entry.input, entry.legacy)
+    await refreshMcps().catch(() => {})
+    notify('Connection saved.')
+    emit('close')
+    await router.push(`/mcps/${created.id}`)
+  }
+  catch (e) {
+    error.value = (e as Error).message
+  }
+  finally {
+    busy.value = ''
+  }
+}
+
 async function addSingle() {
   // Only a command takes environment variables: a URL pasted after one never carries them.
   const server = { ...single.value!, name: name.value, env: single.value!.transport === 'stdio' ? env.value : [] }
   const http = server.transport === 'http'
-  const { created, guardsRevision } = await createConnection(input(server, http
+  const { created, guardsRevision } = await createConnection(endpointKey(server), input(server, http
     ? {
         auth: auth.value,
         allowPrivateNetwork: allowPrivate.value,
@@ -689,11 +788,11 @@ async function addConfig() {
   let manualTest = false
   try {
     for (const { server, detection, payload } of requests) {
-      if (alreadyAdded(server))
+      if (!canImport(server))
         continue
       if (server.transport === 'http')
         submittedConfigProbes.set(creationKey(server), detection)
-      const { created, guardsRevision } = await createConnection(payload)
+      const { created, guardsRevision } = await createConnection(endpointKey(server), payload)
       if (!created.replayedCreation)
         added.push(created.id)
       acknowledgedStanzas.set(creationKey(server), { id: created.id, endpoint: endpointKey(server) })
@@ -770,6 +869,29 @@ function endpoint(server: McpDraft) {
         <UiAlert v-if="error" class="my-0">
           {{ error }}
         </UiAlert>
+        <div v-if="recoverable.length" class="grid gap-3 rounded-xl border border-line p-3.5 text-sm">
+          <div v-for="entry in recoverable" :key="entry.input.creationId" class="grid gap-2">
+            <p><strong>{{ entry.input.name }}</strong> · Creation response lost</p>
+            <template v-if="entry.legacy && !needsListCheck && legacyEndpointListed(entry)">
+              <p class="text-muted">
+                The MCP list already has a connection at this endpoint.
+              </p>
+            </template>
+            <template v-else>
+              <p class="text-muted">
+                {{ entry.legacy ? 'This installation cannot verify the first attempt. Check the MCP list before retrying the original settings.' : 'Retry with the original settings to recover the connection without making a duplicate.' }}
+              </p>
+              <UiButton
+                type="button"
+                class="justify-self-start"
+                :disabled="needsListCheck"
+                @click="retryPending(entry)"
+              >
+                {{ entry.legacy ? 'Retry after checking the list' : 'Retry previous request' }}
+              </UiButton>
+            </template>
+          </div>
+        </div>
         <div class="grid gap-3">
           <label class="mcp-paste rounded-xl border-[1.5px] border-[color-mix(in_srgb,var(--color-accent)_55%,var(--color-line))] bg-inset px-3.5 pt-3 pb-1 shadow-[0_0_0_4px_color-mix(in_srgb,var(--color-accent)_10%,transparent)]">
             <span class="text-3xs font-bold uppercase tracking-[.12em] text-subtle">Server URL, command or JSON config</span>
@@ -948,13 +1070,13 @@ function endpoint(server: McpDraft) {
             v-for="server in drafts"
             :key="server.key"
             class="grid grid-cols-[18px_32px_minmax(0,1fr)_auto] items-center gap-3 border-b border-line px-3.5 py-3 last:border-b-0"
-            :class="alreadyAdded(server) || unsupported(server) ? 'opacity-55' : ''"
+            :class="canImport(server) ? '' : 'opacity-55'"
           >
             <input
               type="checkbox"
               class="size-4.25"
-              :checked="chosen.includes(server.key) && !alreadyAdded(server) && !unsupported(server)"
-              :disabled="alreadyAdded(server) || unsupported(server)"
+              :checked="chosen.includes(server.key) && canImport(server)"
+              :disabled="!canImport(server)"
               :aria-label="`Add ${server.name}`"
               @change="toggle(server.key)"
             >
@@ -963,7 +1085,7 @@ function endpoint(server: McpDraft) {
               <input
                 :value="server.name"
                 class="h-auto! border-0! bg-transparent! p-0! text-[13px]! font-semibold shadow-none!"
-                :disabled="alreadyAdded(server) || unsupported(server)"
+                :disabled="!canImport(server)"
                 :aria-label="`Name of ${server.key || 'server'}`"
                 @input="server.name = editedMcpName($event)"
               >
@@ -971,9 +1093,11 @@ function endpoint(server: McpDraft) {
             </span>
             <span class="text-2xs font-semibold">
               <span v-if="alreadyAdded(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
+              <span v-else-if="hasUnconfirmedAlias(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Check MCP list</span>
               <span v-else-if="server.legacySse" class="rounded-full bg-hover px-2 py-0.75 text-muted" title="Cairn connects to Streamable HTTP servers; this one uses the legacy SSE transport.">SSE not supported</span>
               <span v-else-if="hasEndpointPlaceholders(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Placeholders</span>
               <span v-else-if="hasDuplicateEnvironment(server.env)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Duplicate variables</span>
+              <span v-else-if="server.invalidArguments" class="rounded-full bg-hover px-2 py-0.75 text-muted">Arguments must be an array of strings</span>
               <span v-else-if="unsupported(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
               <span v-else-if="requiresPrivateForImport(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
@@ -989,7 +1113,7 @@ function endpoint(server: McpDraft) {
             <p v-else-if="!alreadyAdded(server) && hasDuplicateEnvironment(server.env)" class="col-span-2 col-start-3 text-2xs text-muted">
               Use a unique name for each environment variable in the pasted JSON.
             </p>
-            <template v-if="!alreadyAdded(server) && !unsupported(server)">
+            <template v-if="canImport(server)">
               <p
                 v-if="configProbeFailed(server) && !requiresPrivateForImport(server)"
                 class="col-span-2 col-start-3 m-0 text-2xs text-warning phone:col-span-3 phone:col-start-2"
@@ -1041,7 +1165,28 @@ function endpoint(server: McpDraft) {
         <UiButton type="button" :disabled="!!busy" @click="emit('close')">
           Cancel
         </UiButton>
-        <UiButton variant="primary" type="submit" :disabled="blocked || !!busy">
+        <UiButton
+          v-if="needsListCheck && !busy"
+          variant="primary"
+          type="button"
+          @click="checkMcpList"
+        >
+          Check MCP list
+        </UiButton>
+        <UiButton
+          v-else-if="confirmAfterCheck && !busy"
+          variant="primary"
+          type="button"
+          @click="confirmListChecked"
+        >
+          I checked the MCP list
+        </UiButton>
+        <UiButton
+          v-else
+          variant="primary"
+          type="submit"
+          :disabled="blocked || !!busy"
+        >
           <Icon
             v-if="busy"
             :name="LoaderCircle"

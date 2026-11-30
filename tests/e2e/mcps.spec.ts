@@ -399,6 +399,14 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await expect(reach.getByRole('link', { name: 'Edit access for MCP reader', exact: true })).toHaveAttribute('href', new RegExp(`/agents/${agentId}\\?section=mcps$`))
     await page.screenshot({ path: testInfo.outputPath('dark-mobile-agents.png'), fullPage: true, animations: 'disabled' })
 
+    await page.getByRole('link', { name: 'Overview', exact: true }).click()
+    await workspace.api(`/api/agents/${agentId}`, 'PUT', {
+      ...reader,
+      access: { ...reader.access, mcps: [], mcpTools: {} },
+    })
+    await page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Agents/ }).click()
+    await expect(reach.getByText('MCP reader', { exact: true })).toHaveCount(0)
+
     // The list shows it ready, with its tools and agents.
     await page.setViewportSize({ width: 1440, height: 1000 })
     await page.goto(workspacePath('/mcps'))
@@ -480,11 +488,16 @@ test('imports the servers of a pasted client configuration', async ({ page, work
       'secret-notes': { command: 'printf', args: ['secret'], env: { NOTES_TOKEN: '<YOUR_TOKEN>' } },
       'constructor': { url: 'http://127.0.0.1:9/mcp' },
       'keyed': { url: 'https://keyed.example.com/mcp', headers: { 'X-API-Key': 'synthetic' } },
+      'wrong-port': { command: 'printf', args: ['--port', 8080] },
+      'wrong-container': { command: 'printf', args: '--port 8080' },
     },
   }, null, 2))
-  await expect(dialog.getByTestId('mcp-detection')).toContainText('4 servers found')
+  await expect(dialog.getByTestId('mcp-detection')).toContainText('6 servers found')
   await expect(dialog.getByText('Headers not supported', { exact: true })).toBeVisible()
   await expect(dialog.getByLabel('Add Keyed', { exact: true })).toBeDisabled()
+  await expect(dialog.getByText('Arguments must be an array of strings')).toHaveCount(2)
+  await expect(dialog.getByLabel('Add Wrong Port', { exact: true })).toBeDisabled()
+  await expect(dialog.getByLabel('Add Wrong Container', { exact: true })).toBeDisabled()
   const add = dialog.getByRole('button', { name: 'Add 3 MCPs', exact: true })
   await dialog.getByLabel('NOTES_TOKEN for Secret Notes').fill('synthetic-notes-token')
   // A private address is never granted network access silently.
@@ -499,6 +512,7 @@ test('imports the servers of a pasted client configuration', async ({ page, work
   expect(added).toEqual(expect.arrayContaining([['Notes', []], ['Secret Notes', ['NOTES_TOKEN']], ['Constructor', []]]))
   expect(saved.find((item: { name: string }) => item.name === 'Constructor').allowPrivateNetwork).toBe(true)
   expect(saved.some((item: { name: string }) => item.name === 'Keyed')).toBe(false)
+  expect(saved.some((item: { name: string }) => ['Wrong Port', 'Wrong Container'].includes(item.name))).toBe(false)
   for (const name of ['Notes', 'Secret Notes'])
     await expect(page.locator('.mcp-row').filter({ has: page.getByRole('link', { name, exact: true }) })).toBeVisible()
 })
@@ -759,6 +773,7 @@ test('a late probe preserves the settings for retrying an ambiguous creation', a
 isolatedWorkspaceTest('switching away from an uncertain single create requires checking the list before retry', async ({ page }) => {
   await useRelayForHttpMocks(page)
   let posts = 0
+  let listUnavailable = false
   await page.route('**/mcps/probe', route => route.fulfill({
     json: {
       auth: 'oauth',
@@ -770,6 +785,10 @@ isolatedWorkspaceTest('switching away from an uncertain single create requires c
     },
   }))
   await page.route(/\/api\/mcps$/, async (route) => {
+    if (route.request().method() === 'GET' && listUnavailable) {
+      return route.fulfill({ status: 502, json: { error: 'List unavailable' } })
+    }
+
     if (route.request().method() !== 'POST')
       return route.continue()
     posts++
@@ -791,7 +810,72 @@ isolatedWorkspaceTest('switching away from an uncertain single create requires c
   await paste.fill(first)
   await expect(dialog.getByText(/Close the form and check the MCP list/)).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeDisabled()
+  await paste.fill(JSON.stringify({ mcpServers: { renamed: { url: first } } }))
+  await expect(dialog.getByText('Check MCP list', { exact: true })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Add MCP', exact: true })).toBeDisabled()
+
+  listUnavailable = true
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  await expect(dialog.getByText('List unavailable')).toBeVisible()
+  await paste.fill(first)
+  listUnavailable = false
+  await dialog.getByRole('button', { name: 'Check MCP list', exact: true }).click()
+  await expect(dialog.getByText(/already uses this URL/)).toBeVisible()
+  await expect(dialog.getByRole('button', { name: /^Add and (test|sign in)$/ })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: 'Retry previous request', exact: true })).toBeEnabled()
   expect(posts).toBe(1)
+})
+
+isolatedWorkspaceTest('a stale list after closing Add MCP still reuses the original OAuth request', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const attempts: { creationId: string, auth: string, name: string }[] = []
+  const url = 'https://recover-oauth.example.test/mcp'
+  await page.route('**/mcps/probe', route => route.fulfill({
+    json: {
+      auth: 'oauth',
+      error: '',
+      name: 'Previously detected OAuth',
+      privateNetwork: false,
+      reachable: true,
+      toolCount: 1,
+    },
+  }))
+  await page.route(/\/api\/mcps$/, async (route) => {
+    if (route.request().method() === 'GET' && attempts.length === 1)
+      return route.fulfill({ json: { mcps: [] } })
+    if (route.request().method() !== 'POST')
+      return route.continue()
+    attempts.push(route.request().postDataJSON())
+    if (attempts.length === 1) {
+      const response = await route.fetch()
+      expect(response.ok()).toBe(true)
+      return route.fulfill({ status: 502, json: { error: 'Creation response unavailable' } })
+    }
+
+    await route.continue()
+  })
+
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  const open = page.getByRole('button', { name: 'Add MCP', exact: true })
+  const dialog = page.getByRole('dialog')
+  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const add = dialog.getByRole('button', { name: 'Add and sign in', exact: true })
+  await open.click()
+  await paste.fill(url)
+  await add.click()
+  await expect(dialog.getByText('Creation response unavailable')).toBeVisible()
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await open.click()
+  await dialog.getByRole('button', { name: 'Retry previous request', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  expect(attempts).toEqual([
+    expect.objectContaining({ creationId: expect.any(String), auth: 'oauth', name: 'Previously detected OAuth' }),
+    attempts[0],
+  ])
+  const saved = await workspace.api('/api/mcps') as { url: string }[]
+  expect(saved.filter(item => item.url === url)).toHaveLength(1)
 })
 
 test('distinct entries in a pasted configuration keep separate creation identities', async ({ page, workspace }) => {
@@ -907,6 +991,38 @@ test('an older installation accepts a corrected create without running an unguar
   expect(requests[0].creationId).toEqual(expect.any(String))
   expect(requests.map(request => request.creationId)).toEqual([requests[0].creationId, undefined, requests[0].creationId, undefined])
   expect(tests).toEqual([])
+})
+
+isolatedWorkspaceTest('a legacy creation can be retried explicitly after checking the list', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  let attempts = 0
+  await page.route(/\/api\/mcps$/, (route) => {
+    const request = route.request()
+    if (request.method() !== 'POST')
+      return route.continue()
+    if (request.postDataJSON().creationId)
+      return route.fulfill({ status: 400, json: { error: 'unknown field `creationId`, expected `name`' } })
+    if (++attempts === 1)
+      return route.fulfill({ status: 502, json: { error: 'Creation response unavailable' } })
+    return route.continue()
+  })
+
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  const open = page.getByRole('button', { name: 'Add MCP', exact: true })
+  const dialog = page.getByRole('dialog')
+  await open.click()
+  await dialog.getByLabel('Server URL, command or JSON config').fill('printf legacy-recovery')
+  await dialog.getByLabel('Name', { exact: true }).fill('Legacy recovery')
+  await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
+  await expect(dialog.getByText('Creation response unavailable')).toBeVisible()
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await open.click()
+  await dialog.getByRole('button', { name: 'Retry after checking the list', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Legacy recovery', exact: true, level: 1 })).toBeVisible()
+  expect(attempts).toBe(2)
+  const saved = await workspace.api('/api/mcps') as { name: string }[]
+  expect(saved.filter(item => item.name === 'Legacy recovery')).toHaveLength(1)
 })
 
 test('the OAuth client-metadata refusal leads to the registered client settings', async ({ page, workspace }) => {
@@ -1222,6 +1338,12 @@ test('removing credentials preserves pending values and still detects concurrent
   await expect(save).toBeHidden()
   expect(await stored()).toMatchObject({ enabled: false, args: settings.args, envKeys: ['EXAMPLE_TOKEN'] })
 
+  await page.getByLabel('Argument 1', { exact: true }).fill('first argument')
+  await save.click()
+  await expect(save).toBeHidden()
+  const editedArgs = ['first argument', settings.args[1]]
+  expect(await stored()).toMatchObject({ args: editedArgs })
+
   await page.getByRole('button', { name: 'Add variable' }).click()
   await page.getByLabel('Variable 2 name').fill('EMPTY')
   await save.click()
@@ -1236,7 +1358,7 @@ test('removing credentials preserves pending values and still detects concurrent
   await save.click()
   await expect(save).toBeHidden()
   const saved = await stored()
-  expect(saved).toMatchObject({ args: settings.args, envKeys: ['EXAMPLE_TOKEN'] })
+  expect(saved).toMatchObject({ args: editedArgs, envKeys: ['EXAMPLE_TOKEN'] })
 
   await name.fill('Pending rename')
   await workspace.api(`/api/mcps/${created.id}`, 'PUT', {

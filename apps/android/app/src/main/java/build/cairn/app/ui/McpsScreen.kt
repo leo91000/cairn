@@ -400,9 +400,25 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
     var filter by rememberSaveable { mutableStateOf(McpFilter.All) }
     var adding by rememberSaveable { mutableStateOf(false) }
     val retained = mcpRetained()
+    // Keep only the need for a fresh read when a dismissed form may have written a connection.
+    val createScope = "${state.origin}|${state.installation?.id}|${state.session.account?.id}"
+    val savedCreateCheck = rememberSaveable(createScope) { mutableStateOf(false) }
+    val createCheck = rememberInMemory("mcp-create-check-$createScope", savedCreateCheck)
+    val pendingCreates =
+        rememberInMemory("mcp-pending-creates-$createScope") {
+            emptyMap<String, PendingMcpCreate>()
+        }
     val oauth = rememberMcpSignInId(vm)
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
     val context = LocalContext.current
+    LaunchedEffect(state.origin, state.installation?.id) {
+        try {
+            vm.refreshAgentList()
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            vm.report(e)
+        }
+    }
     // A sign-in that starts or ends is checked at once, then every few seconds.
     Poll("mcps-${oauth.orEmpty()}", 3000) {
         try {
@@ -547,6 +563,8 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
             vm,
             state,
             items,
+            createCheck,
+            pendingCreates,
             close = {
                 adding = false
                 retained.forget(SHEET_STATE)

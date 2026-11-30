@@ -917,7 +917,6 @@ impl Mcps {
                     let tools = match client.negotiate_http().await {
                         Ok(()) => {
                             output.reachable = true;
-                            output.name = announced_name(&client.server_info);
                             if let Some(challenge) = client.auth_challenge() {
                                 initial_advertisement =
                                     crate::mcp_oauth::advertised_metadata(challenge)
@@ -998,6 +997,10 @@ impl Mcps {
                     }
                 })
                 .await;
+                if let Some(server_info) = &client.server_info {
+                    output.reachable = true;
+                    output.name = announced_name(server_info);
+                }
                 // Attempt to close any upstream session even after a catalogue error.
                 let _ = tokio::time::timeout_at(deadline, client.close_catalog_refresh()).await;
                 if inspected.is_err() && output.error.is_empty() {

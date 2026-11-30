@@ -21,6 +21,7 @@ import {
   fenceMcpRefresh,
   notify,
   refresh,
+  refreshAgentList,
   refreshMcps,
   rememberMcpView,
   state,
@@ -91,7 +92,7 @@ interface Draft {
   transport: McpView['transport']
   url: string
   command: string
-  argsText: string
+  args: string[]
   auth: Auth
   clientId: string
   scopes: string
@@ -166,7 +167,7 @@ function blank(): Draft {
     transport: 'http',
     url: '',
     command: '',
-    argsText: '',
+    args: [],
     auth: 'none',
     clientId: '',
     scopes: '',
@@ -185,7 +186,7 @@ function fromConnection(item: McpView): Draft {
     transport: item.transport,
     url: item.url,
     command: item.command,
-    argsText: item.args.join('\n'),
+    args: [...item.args],
     auth: item.auth,
     clientId: item.clientId,
     scopes: item.scopes,
@@ -208,13 +209,6 @@ function reset(to = connection.value) {
     draft.value = fromConnection(to)
 }
 
-const args = computed(() => {
-  const saved = base.value
-  const text = draft.value.argsText
-  if (saved && text === saved.args.join('\n'))
-    return saved.args
-  return text ? text.split('\n') : []
-})
 const changed = computed(() => {
   const saved = base.value
   if (!saved)
@@ -224,10 +218,11 @@ const changed = computed(() => {
   const stdio = value.transport === 'stdio'
   const list: string[] = []
   const envChanged = stdio && (value.env.some(row => !row.saved || row.value) || saved.envKeys.some(key => !value.env.some(row => row.saved && row.key === key)))
+  const argsChanged = value.args.length !== saved.args.length || value.args.some((arg, index) => arg !== saved.args[index])
   const serverChanged = value.name !== saved.name
     || value.transport !== saved.transport
     || (http && value.url !== saved.url)
-    || (stdio && (value.command !== saved.command || args.value.join('\n') !== saved.args.join('\n') || envChanged))
+    || (stdio && (value.command !== saved.command || argsChanged || envChanged))
   if (serverChanged)
     list.push('server')
   if (http && (value.auth !== saved.auth || (value.auth === 'oauth' && (value.clientId !== saved.clientId || value.scopes !== saved.scopes || !!value.clientSecret)) || (value.auth === 'bearer' && !!value.token)))
@@ -443,7 +438,7 @@ function payload(): McpReplacementInput {
     transport: value.transport,
     url: http && (!sameMode || url !== saved.url.trim()) ? url : sameMode ? saved.url : '',
     command: stdio ? value.command.trim() : '',
-    args: stdio ? args.value : [],
+    args: stdio ? value.args : [],
     auth,
     clientId: auth === 'oauth' ? value.clientId.trim() : sameMode ? saved.clientId : '',
     scopes: auth === 'oauth' ? scopeWords(value.scopes) : sameMode ? saved.scopes : '',
@@ -614,6 +609,10 @@ watch(section, async () => {
   await nextTick()
   heading.value?.focus()
 })
+
+watch([id, () => section.value === 'agents'], () => {
+  void refreshAgentList().catch(e => error.value = (e as Error).message)
+}, { immediate: true })
 
 async function loadConnection() {
   loadError.value = ''
@@ -969,12 +968,35 @@ const accountState = computed(() => {
                 placeholder="e.g. npx"
                 class="font-mono"
               ></label>
-              <label>Arguments<textarea
-                v-model="draft.argsText"
-                rows="3"
-                placeholder="One argument per line"
-                class="font-mono"
-              /></label>
+              <fieldset class="grid min-w-0 gap-2.5 rounded-xl border border-line p-3.5">
+                <legend class="px-1 text-xs font-medium text-muted">
+                  Arguments
+                </legend>
+                <div v-for="(_, index) in draft.args" :key="index" class="grid grid-cols-[minmax(0,1fr)_36px] gap-1.75">
+                  <textarea
+                    v-model="draft.args[index]"
+                    rows="1"
+                    class="font-mono"
+                    :aria-label="`Argument ${index + 1}`"
+                  />
+                  <button
+                    type="button"
+                    :class="twMerge(iconButton, 'icon-button')"
+                    :aria-label="`Remove argument ${index + 1}`"
+                    @click="draft.args.splice(index, 1)"
+                  >
+                    <Icon :name="X" :size="15" />
+                  </button>
+                </div>
+                <UiButton
+                  type="button"
+                  size="small"
+                  class="justify-self-start"
+                  @click="draft.args.push('')"
+                >
+                  <Icon :name="Plus" :size="14" /> Add argument
+                </UiButton>
+              </fieldset>
               <fieldset class="grid min-w-0 gap-2.5 rounded-xl border border-line p-3.5">
                 <legend class="px-1 text-xs font-medium text-muted">
                   Environment variables

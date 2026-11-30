@@ -184,6 +184,9 @@ internal constructor(
     private val mcpReadSequence = AtomicLong()
     private val mcpReadLock = Any()
     private var lastMcpRead = 0L
+    private val agentReadSequence = AtomicLong()
+    private val agentReadLock = Any()
+    private var lastAgentRead = 0L
     private var recovery: kotlinx.coroutines.Job? = null
     private var connection: CairnApi? = null
         set(value) {
@@ -863,9 +866,33 @@ internal constructor(
         applyMcpList(target, owner, request, items)
     }
 
+    private fun applyAgentList(target: CairnApi, request: Long, agents: List<Agent>) {
+        synchronized(agentReadLock) {
+            if (
+                connection !== target ||
+                    !state.value.session.authenticated ||
+                    request <= lastAgentRead
+            )
+                return
+            lastAgentRead = request
+            mutable.update {
+                if (connection === target && it.session.authenticated) it.copy(agents = agents)
+                else it
+            }
+        }
+    }
+
+    internal suspend fun refreshAgentList() {
+        val target = api
+        val request = agentReadSequence.incrementAndGet()
+        val agents = target.listAgents(build.cairn.contracts.ListAgentsInput()).agents
+        applyAgentList(target, request, agents)
+    }
+
     suspend fun refresh() = coroutineScope {
         val target = api
         val owner = state.value.isOwner
+        val agentRequest = agentReadSequence.incrementAndGet()
         val agents = async { target.listAgents(build.cairn.contracts.ListAgentsInput()).agents }
         val projects = async { target.listProjects(ListProjectsInput()).projects }
         val skills = async { target.listSkills(ListSkillsInput()) }
@@ -914,9 +941,9 @@ internal constructor(
                 modelCatalogs = catalogs.mapValues { (_, catalog) -> catalog.await() },
             )
         if (connection === target && state.value.session.authenticated) {
+            applyAgentList(target, agentRequest, updated.agents)
             mutable.update {
                 it.copy(
-                    agents = updated.agents,
                     projects = updated.projects,
                     skills = updated.skills,
                     usableAgents = updated.usableAgents,

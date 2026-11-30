@@ -43,6 +43,20 @@ async fn upstream() -> String {
             "/legacy-advertised/resource",
             get(legacy_advertised_resource),
         )
+        .route("/legacy-notification/mcp", post(legacy_notification))
+        .route(
+            "/legacy-notification/resource",
+            get(legacy_notification_resource),
+        )
+        .route("/split-dns/mcp", post(modern))
+        .route(
+            "/.well-known/oauth-protected-resource/split-dns/mcp",
+            get(split_dns_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/split-issuer",
+            get(split_dns_issuer),
+        )
         .route("/paginated/mcp", post(paginated))
         .route(
             "/.well-known/oauth-authorization-server",
@@ -223,6 +237,39 @@ async fn legacy_advertised_resource(State(origin): State<String>) -> Json<Value>
     }))
 }
 
+async fn legacy_notification(State(origin): State<String>, request: Json<Value>) -> Response {
+    if request["method"] == "notifications/initialized" {
+        let challenge =
+            format!(r#"Bearer resource_metadata="{origin}/legacy-notification/resource""#);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
+        return (StatusCode::UNAUTHORIZED, headers).into_response();
+    }
+    open(request).await
+}
+
+async fn legacy_notification_resource(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "resource": format!("{origin}/legacy-notification/mcp"),
+        "authorization_servers": [origin],
+    }))
+}
+
+async fn split_dns_resource(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "resource": format!("{origin}/split-dns/mcp"),
+        "authorization_servers": [format!("{origin}/split-issuer")],
+    }))
+}
+
+async fn split_dns_issuer(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "issuer": format!("{origin}/split-issuer"),
+        "authorization_endpoint": "https://browser-only.invalid/authorize",
+        "token_endpoint": format!("{origin}/token"),
+    }))
+}
+
 async fn paginated(request: Json<Value>) -> Response {
     if request["method"] != "tools/list" {
         return modern(request).await;
@@ -354,11 +401,19 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
     let s = service(&root).await;
     common::relay_fixture::claimed(&s).await.unwrap();
     let origin = upstream().await;
-    for path in ["catalogue/mcp", "legacy-oauth/mcp", "legacy-advertised/mcp"] {
+    for path in [
+        "catalogue/mcp",
+        "legacy-oauth/mcp",
+        "legacy-advertised/mcp",
+        "legacy-notification/mcp",
+    ] {
         let endpoint = format!("{origin}/{path}");
         let answer = probe(&s, endpoint.clone(), true).await;
         assert!(answer.reachable, "{path}");
         assert_eq!(answer.auth, AuthKind::OAuth, "{path}");
+        if path == "legacy-notification/mcp" {
+            assert_eq!(answer.name, "Fixture Server");
+        }
 
         let item = s
             .mcp_fixture(
@@ -388,6 +443,42 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
                 .any(|(key, value)| key == "resource" && value == endpoint)
         );
     }
+}
+
+#[tokio::test]
+async fn a_browser_only_authorization_host_need_not_resolve_on_the_manager() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let origin = upstream().await;
+    let endpoint = format!("{origin}/split-dns/mcp");
+
+    let found = probe(&s, endpoint.clone(), true).await;
+    assert_eq!(found.auth, AuthKind::OAuth);
+    let saved = s
+        .mcp_fixture(
+            json!({
+                "name": "Split DNS",
+                "url": endpoint,
+                "auth": "oauth",
+                "allowPrivateNetwork": true,
+                "clientId": "fixture",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let consent = s
+        .mcps
+        .connect(&s, saved["id"].as_str().unwrap(), "owner")
+        .await
+        .unwrap();
+    assert!(
+        consent["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://browser-only.invalid/authorize?")
+    );
 }
 
 #[tokio::test]
@@ -569,6 +660,7 @@ async fn probe_reports_private_endpoints_before_connecting() {
     let refused = probe(&s, format!("{origin}/open/mcp"), false).await;
     let metadata = probe(&s, "http://169.254.169.254/latest/meta-data/".into(), false).await;
     let unsupported = probe(&s, "ftp://example.com/mcp".into(), true).await;
+    let non_mcp = probe(&s, format!("{origin}/no-such-mcp"), true).await;
 
     assert!(!refused.reachable && refused.private_network);
     assert_eq!(refused.error, PRIVATE_NETWORK);
@@ -578,6 +670,7 @@ async fn probe_reports_private_endpoints_before_connecting() {
         "Instance metadata endpoints are unavailable."
     );
     assert!(!unsupported.reachable && !unsupported.error.is_empty());
+    assert!(!non_mcp.reachable && !non_mcp.error.is_empty());
 
     let oversized = s
         .mcps

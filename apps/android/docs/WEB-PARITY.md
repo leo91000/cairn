@@ -129,6 +129,7 @@ from the connection page. A lost response to that older form
 requires checking the list before trying again. For current managers a retry retains its
 creation ID and the probe result that informed its settings. Leaving and returning to a
 single endpoint after a lost response asks the person to check the list before resubmitting.
+The same applies when that endpoint moves between paste formats or gets a new import name.
 On Android, if the process
 dies with no reply to a create on a credential-bearing endpoint, the sheet asks the person
 to check the list before submitting again. A failed sign-in start opens
@@ -145,9 +146,9 @@ system back that first returns to the overview, like the agent page. On wide scr
 edits hide the navigation rail so leaving uses the discard confirmation. OAuth sign-in opens a
 Custom Tab and the list or connection page polls the native sign-in until it ends instead of
 redirecting the whole page; after « Ajouter et se connecter » Android opens the new connection's
-page already waiting for that sign-in. Command arguments are edited one field per argument, so
-arguments containing line breaks are kept as they are, where the web edits one argument per
-line. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through
+page already waiting for that sign-in. Both editors use one field per command argument and
+preserve embedded line breaks. Both refresh agent grants when opening the MCP list or a
+connection, and when opening the Agents section. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through
 an optional `section` route argument. Android keeps the page's draft and the add sheet's choices (name, chosen sign-in, client
 ID, scopes, private-network grants, a pasted configuration's selection and names) in saved
 state, so they survive process death. Oversized pastes, drafts and serialized choices stay in
@@ -165,10 +166,15 @@ characters with mixed letters and digits, including JWT and Base64 punctuation),
 pasted or given as an argument. The app saves only parsed JSON without unsupported fields,
 so raw values dropped by parsing stay in memory. Unreadable text is not kept. A secret of another shape, such as
 a short positional argument, is not recognised and may be kept. Identities derived from
-recognized credentials use a key held only for the life of the process. The web keeps no draft
-across a reload. Public MCP and `cairn_installation` operations and
-authorization are unchanged: `probe_mcp` and the tool annotations were added with the backend
-change.
+recognized credentials use a key held only for the life of the process. After a response is
+lost, a reopened add form refreshes the connection list and offers to retry the original
+request, held only in memory. An older installation without creation receipts requires a list
+check and explicit confirmation before retrying. If memory is lost, only a marker survives
+and the form asks the owner to inspect the list before continuing. The web keeps no draft
+across a reload. Imported command arguments must be an array of strings on both clients.
+The HTTP API, public MCP and `cairn_installation` provide the probe, tool annotations,
+optional creation retry and revision checks, and the committed revision after removing
+credentials. All three keep the existing management authorization.
 
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
 

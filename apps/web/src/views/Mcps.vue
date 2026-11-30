@@ -5,6 +5,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   notify,
+  refreshAgentList,
   refreshMcps,
   relative,
   state,
@@ -116,6 +117,7 @@ async function load() {
 
 onMounted(() => {
   void load()
+  void refreshAgentList().catch(e => error.value = (e as Error).message)
   const message = oauthMessages[String(route.query.oauth ?? '')]
   if (message)
     notify(message)

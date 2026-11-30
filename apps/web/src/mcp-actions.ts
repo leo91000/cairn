@@ -1,4 +1,5 @@
-import type { McpView } from '../../../packages/contracts/mcp'
+import type { McpInput, McpView } from '../../../packages/contracts/mcp'
+import { watch } from 'vue'
 import { beginMcpConnection } from '../../../packages/contracts/generated/beginMcpConnection'
 import { testMcp } from '../../../packages/contracts/generated/testMcp'
 import { testMcpAtRevision } from '../../../packages/contracts/generated/testMcpAtRevision'
@@ -13,6 +14,62 @@ import {
   state,
 } from './api'
 import { beaconOrigin } from './beacon-location'
+
+export interface PendingMcpCreate {
+  endpoint: string
+  input: McpInput & { creationId: string }
+  legacy: boolean
+}
+
+const uncheckedCreates = new Set<string>()
+const pendingCreates = new Map<string, Map<string, PendingMcpCreate>>()
+
+watch(() => [mcpCreateCheckKey(), state.authenticated, state.signingOut] as const, ([scope, authenticated, signingOut]) => {
+  for (const key of pendingCreates.keys()) {
+    if (!authenticated || signingOut || key !== scope)
+      pendingCreates.delete(key)
+  }
+}, { flush: 'sync' })
+
+export function pendingMcpCreates(scope: string) {
+  let creates = pendingCreates.get(scope)
+  if (!creates) {
+    creates = new Map()
+    pendingCreates.set(scope, creates)
+  }
+
+  return creates
+}
+
+export function mcpCreateCheckKey() {
+  return `cairn:mcp-creation-check:${JSON.stringify([state.installationId, state.accountId])}`
+}
+
+export function mcpCreateNeedsCheck(key: string) {
+  if (uncheckedCreates.has(key))
+    return true
+  try {
+    return sessionStorage.getItem(key) === '1'
+  }
+  catch {
+    return false
+  }
+}
+
+export function setMcpCreateNeedsCheck(key: string, value: boolean) {
+  if (value)
+    uncheckedCreates.add(key)
+  else
+    uncheckedCreates.delete(key)
+  // Only a marker is saved. Endpoints, arguments and credentials stay in the form.
+  try {
+    if (value)
+      sessionStorage.setItem(key, '1')
+    else
+      sessionStorage.removeItem(key)
+  }
+  catch {}
+}
 
 export class MissingRevisionTest extends Error {
   constructor() {

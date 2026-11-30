@@ -68,6 +68,7 @@ data class McpDraft(
     val tokenMissing: Boolean = false,
     /** Headers of a pasted configuration that Cairn cannot send (only `Authorization: Bearer`). */
     val unsupportedHeaders: List<String> = emptyList(),
+    val invalidArguments: Boolean = false,
     /** The configuration names the legacy HTTP+SSE transport, which Cairn does not speak. */
     val legacySse: Boolean = false,
 )
@@ -379,13 +380,21 @@ private fun configDraft(key: String, value: JsonElement): McpDraft? {
                 legacySse = value["type"].string == "sse" || value["transport"].string == "sse",
             )
         } else if (command != null && command.isNotBlank()) {
-            val args = (value["args"] as? JsonArray)?.mapNotNull { it.string }.orEmpty()
+            val rawArgs = value["args"]
+            val args =
+                when (rawArgs) {
+                    null -> emptyList()
+                    is JsonArray ->
+                        rawArgs.mapNotNull { it.string }.takeIf { it.size == rawArgs.size }
+                    else -> null
+                }
             val environment = (value["env"] as? JsonObject)?.entries.orEmpty()
             McpDraft(
                 key = key,
                 transport = "stdio",
                 command = command.trim(),
-                args = args,
+                args = args.orEmpty(),
+                invalidArguments = args == null,
                 env =
                     environment.map { (name, text) ->
                         variable(name, text(text), text is JsonNull)
@@ -475,6 +484,7 @@ fun savedMcpPaste(text: String): String? {
     if (boundedMcpSavedText(text) == null) return null
     fun McpDraft.holdsSecret(): Boolean {
         return token.isNotEmpty() ||
+            invalidArguments ||
             unsupportedHeaders.isNotEmpty() ||
             env.any { it.value.isNotEmpty() && !it.missing } ||
             endpointHoldsSecret(url, command, args)
