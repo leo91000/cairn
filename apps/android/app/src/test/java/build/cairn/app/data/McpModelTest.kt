@@ -500,5 +500,22 @@ class McpModelTest {
         assertNull(httpPayload.clientSecret)
         assertEquals("", httpPayload.command)
         assertEquals(emptyList<String>(), httpPayload.args)
+
+        // Inactive OAuth clientId/scopes never trigger endpointChanged for bearer/none auth.
+        val bearerSaved =
+            Mcp(
+                id = "m2",
+                name = "API",
+                transport = "http",
+                url = "https://mcp.example.com/mcp",
+                auth = "bearer",
+                hasToken = true,
+                checkedAt = null,
+                enabledTools = null,
+            )
+        val bearerDraft =
+            McpPageDraft.of(bearerSaved).copy(clientId = "temp-client", scopes = "read write")
+        assertEquals(emptyList<McpChange>(), bearerDraft.changes(bearerSaved))
+        assertFalse(bearerDraft.endpointChanged(bearerSaved))
     }
 }

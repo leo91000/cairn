@@ -202,6 +202,20 @@ internal fun McpAddSheet(
         else it.transport == "stdio" && it.command == server.command && it.args == server.args
     }
 
+    LaunchedEffect(parsed is McpPaste.Empty) {
+        if (parsed !is McpPaste.Empty) return@LaunchedEffect
+        name = ""
+        nameEdited = false
+        auth = "none"
+        authChosen = false
+        token = ""
+        clientId = ""
+        clientSecret = ""
+        scopes = ""
+        oauthDetails = false
+        env = env.filter { !it.pasted }
+    }
+
     LaunchedEffect(single) {
         val server = single
         if (server == null) {

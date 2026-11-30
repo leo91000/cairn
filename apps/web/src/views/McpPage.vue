@@ -221,7 +221,9 @@ const endpointChanged = computed(() => {
   if (value.transport !== saved.transport)
     return true
   return value.transport === 'http'
-    && (value.url.trim() !== saved.url || value.auth !== saved.auth || value.clientId.trim() !== saved.clientId || scopeWords(value.scopes) !== scopeWords(saved.scopes))
+    && (value.url.trim() !== saved.url
+      || value.auth !== saved.auth
+      || (value.auth === 'oauth' && (value.clientId.trim() !== saved.clientId || scopeWords(value.scopes) !== scopeWords(saved.scopes))))
 })
 const endpointNotice = computed(() => {
   if (draft.value.transport !== base.value?.transport) {

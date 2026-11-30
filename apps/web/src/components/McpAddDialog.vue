@@ -145,6 +145,20 @@ function urlOrigin(url: string) {
   }
 }
 
+watch(() => parsed.value.kind, (kind) => {
+  if (kind !== 'empty')
+    return
+  name.value = ''
+  nameEdited.value = false
+  auth.value = 'none'
+  authChosen.value = false
+  token.value = ''
+  clientId.value = ''
+  clientSecret.value = ''
+  scopes.value = ''
+  env.value = env.value.filter(variable => !variable.pasted)
+})
+
 watch(() => JSON.stringify(single.value), () => {
   const server = single.value
   knownPrivate.value = false

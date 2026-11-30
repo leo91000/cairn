@@ -323,8 +323,9 @@ fun McpPageDraft.endpointChanged(saved: Mcp): Boolean {
     return transport == "http" &&
         (url.trim() != saved.url ||
             auth != saved.auth ||
-            clientId.trim() != saved.clientId ||
-            scopeWords(scopes) != scopeWords(saved.scopes))
+            (auth == "oauth" &&
+                (clientId.trim() != saved.clientId ||
+                    scopeWords(scopes) != scopeWords(saved.scopes))))
 }
 
 /** Scopes as the server stores them: words separated by single spaces. */
