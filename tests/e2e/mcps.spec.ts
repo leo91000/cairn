@@ -5,9 +5,8 @@ import {
   createAgent,
   expect,
   expectSingleScroll,
-  isolatedWorkspaceTest,
   openAgentSection,
-  test,
+  isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
@@ -15,6 +14,8 @@ import {
 function connectionState(page: Page) {
   return page.getByTestId('mcp-state')
 }
+
+test.describe.configure({ mode: 'parallel' })
 
 type OAuthDepartureProbe = { kind: 'background' } | { kind: 'offer', closed: boolean }
 
@@ -545,6 +546,80 @@ test('replacing a pasted URL clears the previous API token', async ({ page }) =>
   await expect(add).toBeDisabled()
 })
 
+test('a public bearer connection does not require access to a private OAuth provider', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.route('**/mcps/probe', route => route.fulfill({
+    json: {
+      auth: 'none',
+      error: 'Private network access is disabled for this connection.',
+      name: '',
+      privateNetwork: true,
+      endpointPrivateNetwork: false,
+      reachable: true,
+      toolCount: route.request().postDataJSON().url.endsWith('/imported') ? 1 : null,
+    },
+  }))
+  await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  const open = page.getByRole('button', { name: 'Add MCP', exact: true })
+  const dialog = page.getByRole('dialog')
+  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const direct = 'https://mixed-auth.example.test/direct'
+  const imported = 'https://mixed-auth.example.test/imported'
+
+  await open.click()
+  await paste.fill(direct)
+  await expect(dialog.getByRole('switch', { name: 'Allow private network' })).toBeVisible()
+  await dialog.getByRole('radio', { name: /API token/ }).click()
+  await dialog.getByLabel('API token', { exact: true }).fill('fixture-token')
+  await expect(dialog.getByRole('switch', { name: 'Allow private network' })).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await page.getByRole('link', { name: 'Back to MCPs', exact: true }).click()
+
+  await open.click()
+  await paste.fill(JSON.stringify({ mcpServers: { imported: { url: imported } } }))
+  await expect(dialog.getByRole('switch', { name: 'Allow private network for Imported' })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Add MCP', exact: true })).toBeDisabled()
+  await paste.fill(JSON.stringify({ mcpServers: { imported: { url: imported, headers: { Authorization: 'Bearer fixture-token' } } } }))
+  await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  const connections = await workspace.api('/api/mcps') as { url: string, auth: string, allowPrivateNetwork: boolean }[]
+  expect(connections.filter(item => [direct, imported].includes(item.url))).toEqual(expect.arrayContaining([
+    expect.objectContaining({ url: direct, auth: 'bearer', allowPrivateNetwork: false }),
+    expect.objectContaining({ url: imported, auth: 'bearer', allowPrivateNetwork: false }),
+  ]))
+})
+
+test('a registered OAuth client bypasses private automatic registration', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.route('**/mcps/probe', route => route.fulfill({
+    json: {
+      auth: 'oauth',
+      error: '',
+      name: 'Private registration',
+      endpointPrivateNetwork: false,
+      registrationPrivateNetwork: true,
+      privateNetwork: false,
+      reachable: true,
+      toolCount: null,
+    },
+  }))
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const add = dialog.getByRole('button', { name: 'Add and sign in', exact: true })
+  await dialog.getByLabel('Server URL, command or JSON config').fill('https://private-registration.example.test/mcp')
+  await expect(dialog.getByText('Automatic OAuth registration needs private network access.')).toBeVisible()
+  await expect(add).toBeDisabled()
+  await dialog.getByText(/OAuth client and scopes/).click()
+  await dialog.getByLabel('Client ID', { exact: true }).fill('registered-client')
+  await expect(dialog.getByRole('switch', { name: 'Allow private network' })).toHaveCount(0)
+  await expect(add).toBeEnabled()
+})
+
 test('a different path on the same host requires its own private-network consent', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const calls: { url: string, allowPrivateNetwork: boolean }[] = []
@@ -757,6 +832,8 @@ test('a late probe preserves the settings for retrying an ambiguous creation', a
     releaseProbe.resolve()
     await expect(dialog.getByText(/is slow to answer/)).toBeHidden()
     await expect(name).toHaveValue(submittedName)
+    await name.fill('Changed after the response failed')
+    await expect(dialog.getByText(/Retries use the settings from the first request/)).toBeVisible()
     await add.click()
     await expect(page.getByRole('heading', { name: submittedName, level: 1 })).toBeVisible()
     expect(attempts).toEqual([expect.objectContaining({ creationId: expect.any(String), auth: 'none' }), attempts[0]])
@@ -770,10 +847,11 @@ test('a late probe preserves the settings for retrying an ambiguous creation', a
   }
 })
 
-isolatedWorkspaceTest('switching away from an uncertain single create requires checking the list before retry', async ({ page }) => {
+test('switching away from an uncertain single create requires checking the list before retry', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   let posts = 0
   let listUnavailable = false
+  let createdId = ''
   await page.route('**/mcps/probe', route => route.fulfill({
     json: {
       auth: 'oauth',
@@ -792,8 +870,11 @@ isolatedWorkspaceTest('switching away from an uncertain single create requires c
     if (route.request().method() !== 'POST')
       return route.continue()
     posts++
+    if (posts !== 1)
+      return route.continue()
     const response = await route.fetch()
     expect(response.ok()).toBe(true)
+    createdId = (await response.json()).id
     return route.fulfill({ status: 502, json: { error: 'Creation response unavailable' } })
   })
   await page.goto(workspacePath('/mcps'))
@@ -809,7 +890,7 @@ isolatedWorkspaceTest('switching away from an uncertain single create requires c
   await expect(dialog.getByRole('button', { name: 'Add and sign in', exact: true })).toBeEnabled()
   await paste.fill(first)
   await expect(dialog.getByText(/Close the form and check the MCP list/)).toBeVisible()
-  await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: 'Add and sign in', exact: true })).toBeDisabled()
   await paste.fill(JSON.stringify({ mcpServers: { renamed: { url: first } } }))
   await expect(dialog.getByText('Check MCP list', { exact: true })).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Add MCP', exact: true })).toBeDisabled()
@@ -823,11 +904,60 @@ isolatedWorkspaceTest('switching away from an uncertain single create requires c
   await dialog.getByRole('button', { name: 'Check MCP list', exact: true }).click()
   await expect(dialog.getByText(/already uses this URL/)).toBeVisible()
   await expect(dialog.getByRole('button', { name: /^Add and (test|sign in)$/ })).toBeDisabled()
-  await expect(dialog.getByRole('button', { name: 'Retry previous request', exact: true })).toBeEnabled()
+  const retry = dialog.getByRole('button', { name: 'Retry previous request', exact: true })
+  await expect(retry).toBeEnabled()
   expect(posts).toBe(1)
+  await workspace.api(`/api/mcps/${createdId}`, 'DELETE')
+  await retry.click()
+  await expect(dialog.getByText('This connection was already created and then deleted.')).toBeVisible()
+  await expect(retry).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: /^Add and (test|sign in)$/ })).toBeEnabled()
+  expect(posts).toBe(2)
 })
 
-isolatedWorkspaceTest('a stale list after closing Add MCP still reuses the original OAuth request', async ({ page, workspace }) => {
+test('a definite create rejection lets the private-network probe update the form', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const releaseProbe = Promise.withResolvers<void>()
+  await page.route('**/mcps/probe', async (route) => {
+    await releaseProbe.promise
+    await route.fulfill({
+      json: {
+        auth: 'none',
+        error: 'Private network access is disabled.',
+        name: '',
+        privateNetwork: true,
+        reachable: false,
+        toolCount: null,
+      },
+    })
+  })
+  await page.route(/\/api\/mcps$/, (route) => {
+    if (route.request().method() !== 'POST')
+      return route.continue()
+    return route.fulfill({ status: 400, json: { error: 'Invalid connection settings' } })
+  })
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.clock.install()
+  try {
+    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    const probe = page.waitForRequest(request => request.url().endsWith('/mcps/probe'))
+    await dialog.getByLabel('Server URL, command or JSON config').fill('https://split-dns.example.test/mcp')
+    await probe
+    await page.clock.fastForward(8000)
+    await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
+    await expect(dialog.getByText('Invalid connection settings')).toBeVisible()
+    releaseProbe.resolve()
+    await expect(dialog.getByRole('switch', { name: 'Allow private network' })).not.toBeChecked()
+    await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeDisabled()
+  }
+  finally {
+    releaseProbe.resolve()
+  }
+})
+
+test('a stale list after closing Add MCP still reuses the original OAuth request', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const attempts: { creationId: string, auth: string, name: string }[] = []
   const url = 'https://recover-oauth.example.test/mcp'
@@ -916,7 +1046,7 @@ test('distinct entries in a pasted configuration keep separate creation identiti
     ]))
 })
 
-isolatedWorkspaceTest('an unsent import entry added elsewhere is excluded from the retry', async ({ page, workspace }) => {
+test('an unsent import entry added elsewhere is excluded from the retry', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const attemptedNames: string[] = []
   await page.route(/\/api\/mcps$/, async (route) => {
@@ -993,7 +1123,7 @@ test('an older installation accepts a corrected create without running an unguar
   expect(tests).toEqual([])
 })
 
-isolatedWorkspaceTest('a legacy creation can be retried explicitly after checking the list', async ({ page, workspace }) => {
+test('a legacy creation can be retried explicitly after checking the list', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   let attempts = 0
   await page.route(/\/api\/mcps$/, (route) => {
@@ -1143,7 +1273,7 @@ test('probe errors keep verified sign-in distinct from an undetected one', async
   await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeEnabled()
 })
 
-isolatedWorkspaceTest('a filtered family control describes and changes the matching tools', async ({ page, workspace }) => {
+test('a filtered family control describes and changes the matching tools', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const created = await workspace.api('/api/mcps', 'POST', {
     name: 'Tool family fixture',
@@ -1197,7 +1327,7 @@ test('a large catalogue requires the explicit tool policy before editing individ
   await expect(tool).toBeEnabled()
 })
 
-isolatedWorkspaceTest('successful removals close their confirmations even if the list refresh fails', async ({ page, workspace }) => {
+test('successful removals close their confirmations even if the list refresh fails', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const name = 'Removal confirmation fixture'
   const editedName = 'Pending name kept after removal'
@@ -1250,7 +1380,7 @@ isolatedWorkspaceTest('successful removals close their confirmations even if the
   expect(mutations).toBe(2)
 })
 
-isolatedWorkspaceTest('a stale list after credential removal does not rebase a draft to an intervening edit', async ({ page, workspace }) => {
+test('a stale list after credential removal does not rebase a draft to an intervening edit', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const name = 'Draft with intervening edit'
   const settings = {
@@ -1477,7 +1607,7 @@ test('an OAuth callback returns to the connection named by its state', async ({ 
   }
 })
 
-isolatedWorkspaceTest('discarding a draft continues the original browser Back navigation', async ({ page, workspace }) => {
+test('discarding a draft continues the original browser Back navigation', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const name = 'History fixture'
   await workspace.api('/api/mcps', 'POST', {
@@ -1498,7 +1628,7 @@ isolatedWorkspaceTest('discarding a draft continues the original browser Back na
   await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
 })
 
-isolatedWorkspaceTest('a created connection page can render before the list recovers', async ({ page }) => {
+test('a created connection page can render before the list recovers', async ({ page }) => {
   await useRelayForHttpMocks(page)
   let listUnavailable = false
   let created: Record<string, unknown> | undefined
@@ -1573,7 +1703,7 @@ test('a lower-revision list does not change the displayed settings or the discar
   expect(await response.json()).toMatchObject({ enabled: false, name: unicodeName, revision: created.revision + 2 })
 })
 
-isolatedWorkspaceTest('a replacement token follows its endpoint and automatic tests follow the saved revision', async ({ page, workspace }) => {
+test('a replacement token follows its endpoint and automatic tests follow the saved revision', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.setViewportSize({ width: 1200, height: 900 })
   const created = await workspace.api('/api/mcps', 'POST', {
@@ -1633,7 +1763,7 @@ isolatedWorkspaceTest('a replacement token follows its endpoint and automatic te
   expect(refused.request().postDataJSON().revision).toBe(created.revision + 1)
 })
 
-isolatedWorkspaceTest('automatic sign-in stops if the new connection was replaced before it starts', async ({ page, workspace }) => {
+test('automatic sign-in stops if the new connection was replaced before it starts', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.route('**/mcps/probe', route => route.fulfill({
     json: {

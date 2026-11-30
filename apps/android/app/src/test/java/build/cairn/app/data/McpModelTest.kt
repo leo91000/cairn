@@ -191,7 +191,14 @@ class McpModelTest {
             )
         assertNull(older.signedIn)
         assertEquals(McpHealth.UNTESTED, connectionHealth(older))
-        assertNull(connectionFix(older))
+        assertEquals(McpFix.SIGN_IN, connectionFix(older))
+        assertEquals(
+            McpFix.SIGN_IN,
+            connectionFix(
+                connection(auth = "oauth", state = "error").copy(error = "OAuth discovery failed.")
+            ),
+        )
+        assertNull(connectionFix(connection(auth = "oauth", state = "error", signedIn = true)))
         assertEquals(
             McpHealth.SIGN_IN,
             connectionHealth(connection(auth = "oauth", signedIn = true, state = "needs-auth")),
@@ -239,8 +246,8 @@ class McpModelTest {
                 )
                 ?.section,
         )
-        // A plain error is a network or server failure: no sign-in fixes it.
-        assertNull(fix(auth = "oauth", state = "error"))
+        // Anonymous OAuth still needs sign-in after the provider reports an error.
+        assertEquals(McpFix.SIGN_IN, fix(auth = "oauth", state = "error"))
         assertNull(fix(auth = "bearer", state = "error"))
         val refused =
             connection(auth = "bearer", state = "error")

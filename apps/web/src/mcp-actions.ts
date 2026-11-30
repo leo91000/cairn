@@ -45,6 +45,13 @@ export function mcpCreateCheckKey() {
   return `cairn:mcp-creation-check:${JSON.stringify([state.installationId, state.accountId])}`
 }
 
+export function captureMcpScope() {
+  const key = mcpCreateCheckKey()
+  const csrf = state.csrf
+  return () => mcpCreateCheckKey() === key && state.csrf === csrf
+    && state.authenticated && state.installationRole === 'owner' && !state.signingOut
+}
+
 export function mcpCreateNeedsCheck(key: string) {
   if (uncheckedCreates.has(key))
     return true
@@ -61,7 +68,7 @@ export function setMcpCreateNeedsCheck(key: string, value: boolean) {
     uncheckedCreates.add(key)
   else
     uncheckedCreates.delete(key)
-  // Only a marker is saved. Endpoints, arguments and credentials stay in the form.
+  // Only a marker is saved. Unfinished request payloads stay in memory.
   try {
     if (value)
       sessionStorage.setItem(key, '1')
@@ -92,8 +99,7 @@ export function mcpCallbackUrl() {
 
 /** Tests a connection, refreshes the list and says what it found. */
 export async function testConnection(id: string, revision?: number): Promise<McpView> {
-  const installation = state.installationId
-  const account = state.accountId
+  const sameScope = captureMcpScope()
   let result: McpView
   try {
     result = revision === undefined
@@ -106,13 +112,12 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
     throw error
   }
 
-  if (state.installationId === installation && state.accountId === account
-    && state.authenticated && state.installationRole === 'owner' && !state.signingOut) {
-    if (result.id === id)
-      rememberMcpView(result)
-    else
-      fenceMcpRefresh()
-  }
+  if (!sameScope())
+    return result
+  if (result.id === id)
+    rememberMcpView(result)
+  else
+    fenceMcpRefresh()
 
   try {
     await refreshMcps()
@@ -122,12 +127,15 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
       throw error
   }
 
+  if (!sameScope())
+    return result
   notify(result.state === 'connected' ? `${result.tools.length} ${result.tools.length === 1 ? 'tool' : 'tools'} available` : result.error || 'Connection failed')
   return result
 }
 
 /** Leaves for the provider's sign-in page; the callback returns to this connection. */
 export async function signIn(id: string, revision?: number) {
+  const sameScope = captureMcpScope()
   let result
   try {
     result = await beginMcpConnection(api, { id, native: false, ...(revision === undefined ? {} : { revision }) })
@@ -138,6 +146,8 @@ export async function signIn(id: string, revision?: number) {
     throw error
   }
 
+  if (!sameScope())
+    return
   fenceMcpRefresh()
   const item = state.mcps.find(entry => entry.id === id)
   if (item)

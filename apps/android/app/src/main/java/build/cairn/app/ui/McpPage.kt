@@ -231,35 +231,46 @@ private fun McpPage(
         editing = editing.copy(draft = next.clearCredentialsForChangedEndpoint(editing.draft))
     }
 
-    fun save() = vm.perform {
-        val base = baseline
-        val payload = draft.payload(base)
-        // Saving resets the state to « Non testé »: check again a connection that worked.
-        // A new token may fix a rejected one: test it too. Only a remote connection: a command is
-        // never run implicitly, its test stays an explicit choice.
-        val retest =
-            draft.enabled &&
-                draft.transport == "http" &&
-                (base.state == "connected" || (draft.auth == "bearer" && draft.token.isNotEmpty()))
-        val saved =
-            api.updateMcp(
-                UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
-            )
-        fenceMcpRefresh()
-        reset(saved)
-        notify("MCP enregistré")
-        try {
-            refresh()
-        } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
-        }
-        if (retest && !(saved.auth == "oauth" && saved.signedIn == false))
+    fun save() {
+        val target = vm.api
+        vm.perform {
+            if (!isCurrentMcpTarget(target)) return@perform
+            val base = baseline
+            val payload = draft.payload(base)
+            // Saving resets the state to « Non testé »: check again a connection that worked.
+            // A new token may fix a rejected one: test it too. Only a remote connection: a command
+            // is
+            // never run implicitly, its test stays an explicit choice.
+            val retest =
+                draft.enabled &&
+                    draft.transport == "http" &&
+                    (base.state == "connected" ||
+                        (draft.auth == "bearer" && draft.token.isNotEmpty()))
+            val saved =
+                target.updateMcp(
+                    UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
+                )
+            if (!isCurrentMcpTarget(target)) return@perform
+            fenceMcpRefresh()
+            reset(saved)
+            notify("MCP enregistré")
             try {
-                testConnection(saved.id, saved.revision)
+                refresh()
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                if (!e.isMissingMcpRevisionTest()) report(e)
             }
+            if (
+                isCurrentMcpTarget(target) &&
+                    retest &&
+                    !(saved.auth == "oauth" && saved.signedIn == false)
+            )
+                try {
+                    testConnection(saved.id, saved.revision)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    if (isCurrentMcpTarget(target) && !e.isMissingMcpRevisionTest()) report(e)
+                }
+        }
     }
 
     val summaries =
@@ -437,9 +448,12 @@ private fun McpPage(
             state.error,
             { removing = null },
         ) {
+            val target = vm.api
             vm.perform {
+                if (!isCurrentMcpTarget(target)) return@perform
                 if (deleting) {
-                    api.deleteMcp(McpIdInput(connection.id))
+                    target.deleteMcp(McpIdInput(connection.id))
+                    if (!isCurrentMcpTarget(target)) return@perform
                     forgetDeletedMcp(connection.id)
                     clearMcpSignIn(connection.id)
                     removing = null
@@ -451,7 +465,8 @@ private fun McpPage(
                         if (e is kotlinx.coroutines.CancellationException) throw e
                     }
                 } else {
-                    val removed = api.disconnectMcp(McpIdInput(connection.id))
+                    val removed = target.disconnectMcp(McpIdInput(connection.id))
+                    if (!isCurrentMcpTarget(target)) return@perform
                     fenceMcpRefresh()
                     removing = null
                     // Only advance the draft past our own removal. An intervening edit must

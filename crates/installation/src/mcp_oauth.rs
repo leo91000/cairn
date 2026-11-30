@@ -246,24 +246,43 @@ async fn protected_resource(
     fallback.or(candidate)
 }
 
-/// Verify the OAuth metadata and report whether its endpoints need private network access.
+#[derive(Debug)]
+pub(crate) struct OAuthProbe {
+    pub private_network: bool,
+    pub token_error: Option<Error>,
+    pub registration_private_network: Option<bool>,
+}
+
+/// Verify OAuth metadata separately from the token endpoint's current availability.
 pub(crate) async fn verify_oauth_metadata(
     server: &McpServer,
     challenge: &HeaderMap,
     authorize: Authorization,
-) -> Result<bool> {
+) -> Result<OAuthProbe> {
     let (endpoint, resource) = resource_endpoint(server)?;
     let advertised = advertised_metadata(challenge)?;
-    let (_, private_network) =
-        load_oauth_candidate(server, &endpoint, &resource, advertised, authorize).await?;
-    Ok(private_network)
+    let (discovery, mut probe) =
+        load_oauth_candidate(server, &endpoint, &resource, advertised, authorize.clone()).await?;
+    let registration = discovery.server("registration_endpoint");
+    if !registration.is_empty() && !discovery.server_flag("client_id_metadata_document_supported") {
+        // A registered client ID bypasses registration. Inspect the address without requesting
+        // registration or making it a prerequisite for verifying the rest of OAuth.
+        authorize.recheck().await?;
+        let inspection = network::private_endpoint(registration);
+        probe.registration_private_network =
+            tokio::time::timeout(std::time::Duration::from_secs(1), inspection)
+                .await
+                .ok()
+                .and_then(Result::ok);
+    }
+    Ok(probe)
 }
 
 async fn authorization_endpoints_are_private(
     server: &McpServer,
     issuer: &Value,
     authorize: &Authorization,
-) -> Result<bool> {
+) -> Result<OAuthProbe> {
     // Registration is optional. Its policy is enforced when the client uses that path.
     let browser = valid_url(server, text(issuer, "authorization_endpoint"))?;
     // The browser resolves its own authorization host. For literals, the network
@@ -278,8 +297,20 @@ async fn authorization_endpoints_are_private(
         browser.scheme() == "http"
     };
     authorize.recheck().await?;
-    let private_token = network::private_endpoint(text(issuer, "token_endpoint")).await?;
-    Ok(private_browser || private_token)
+    let token = valid_url(server, text(issuer, "token_endpoint"))?;
+    match network::private_endpoint(token.as_str()).await {
+        Ok(private_token) => Ok(OAuthProbe {
+            private_network: private_browser || private_token,
+            token_error: None,
+            registration_private_network: None,
+        }),
+        Err(error) if matches!(error.status, 502 | 504) => Ok(OAuthProbe {
+            private_network: private_browser || token.scheme() == "http",
+            token_error: Some(error),
+            registration_private_network: None,
+        }),
+        Err(error) => Err(error),
+    }
 }
 
 fn resource_endpoint(server: &McpServer) -> Result<(url::Url, String)> {
@@ -307,17 +338,16 @@ async fn load_oauth_candidate(
     resource: &str,
     advertised: Option<String>,
     authorize: Authorization,
-) -> Result<(OAuthDiscovery, bool)> {
+) -> Result<(OAuthDiscovery, OAuthProbe)> {
     let resource =
         protected_resource(server, endpoint, resource, advertised, authorize.clone()).await?;
     let issuer =
         authorization_metadata(server, &resource.authorization_server, authorize.clone()).await?;
     authorize.recheck().await?;
     let private_issuer = network::private_endpoint(&resource.authorization_server).await?;
-    let private_endpoints =
-        authorization_endpoints_are_private(server, &issuer, &authorize).await?;
-    let private_network = resource.private_network || private_issuer || private_endpoints;
-    if private_network && !server.allow_private_network {
+    let mut probe = authorization_endpoints_are_private(server, &issuer, &authorize).await?;
+    probe.private_network |= resource.private_network || private_issuer;
+    if probe.private_network && !server.allow_private_network {
         return Err(network::private_network_disabled());
     }
     Ok((
@@ -327,8 +357,17 @@ async fn load_oauth_candidate(
             resource_metadata: resource.document,
             authorization_server_metadata: issuer,
         },
-        private_network,
+        probe,
     ))
+}
+
+fn reachable_oauth_candidate(
+    (discovery, probe): (OAuthDiscovery, OAuthProbe),
+) -> Result<OAuthDiscovery> {
+    match probe.token_error {
+        Some(error) => Err(error),
+        None => Ok(discovery),
+    }
 }
 
 async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<OAuthDiscovery> {
@@ -341,7 +380,7 @@ async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<
         }) => {
             return load_oauth_candidate(server, &endpoint, &resource, metadata, authorize)
                 .await
-                .map(|(discovery, _)| discovery);
+                .and_then(reachable_oauth_candidate);
         }
         Ok(DiscoveryAdvertisement { metadata, .. }) => {
             // Verified discovery is enough to start consent. A public tool catalogue is
@@ -354,8 +393,9 @@ async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<
                 authorize.clone(),
             )
             .await
+            .and_then(reachable_oauth_candidate)
             {
-                Ok((discovery, _)) => return Ok(discovery),
+                Ok(discovery) => return Ok(discovery),
                 Err(error) => (metadata, Some(error)),
             }
         }
@@ -384,7 +424,7 @@ async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<
     }
     load_oauth_candidate(server, &endpoint, &resource, advertised, authorize)
         .await
-        .map(|(discovery, _)| discovery)
+        .and_then(reachable_oauth_candidate)
 }
 
 async fn discover(

@@ -67,6 +67,7 @@ async fn advertised_private_metadata_requires_the_private_network_grant() {
         verify_oauth_metadata(&allowed, &challenge, Authorization::new(&s, |_| Ok(())))
             .await
             .unwrap()
+            .private_network
     );
 }
 

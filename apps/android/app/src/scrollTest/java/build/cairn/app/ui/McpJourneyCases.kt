@@ -175,6 +175,7 @@ abstract class McpJourneyCases {
         @Volatile var failConnect = false
         @Volatile var holdCallback = false
         @Volatile var failReplyAfterCreate = false
+        @Volatile var secondInstallationAvailable = false
         @Volatile var legacyCreate = false
         var holdLegacyRejection: java.util.concurrent.CountDownLatch? = null
         var missingRevisionTest = false
@@ -219,7 +220,13 @@ abstract class McpJourneyCases {
                 }
 
             fun answer(request: RecordedRequest): MockResponse {
-                val path = request.path.orEmpty()
+                val path =
+                    request.path
+                        .orEmpty()
+                        .replace(
+                            "/api/installations/second/api/",
+                            "/api/installations/fixture/api/",
+                        )
                 val body = request.body.readUtf8()
                 if (request.method != "GET") {
                     if (request.getHeader("X-CSRF-Token") != "fixture-csrf")
@@ -231,7 +238,11 @@ abstract class McpJourneyCases {
                 val mcpPath = path.substringAfter("/api/installations/fixture/api/mcps", "")
                 val result =
                     when {
-                        path == "/api/installations" -> beaconInstallationsFixture()
+                        path == "/api/installations" ->
+                            if (fixture.secondInstallationAvailable)
+                                beaconInstallationsFixture().dropLast(1) +
+                                    """,{"id":"second","name":"Autre installation","role":"owner","online":true}]"""
+                            else beaconInstallationsFixture()
                         path == "/api/account/session" -> beaconAccountFixture("fixture-csrf")
                         path == "/api/installations/fixture/api/agents" ->
                             wireJson.encodeToString(
@@ -600,6 +611,15 @@ abstract class McpJourneyCases {
 
     private fun click(text: String) = compose.onNodeWithText(text).performScrollTo().performClick()
 
+    private fun openSecondInstallation() {
+        kotlinx.coroutines.runBlocking {
+            assertTrue(
+                model.openNotification(model.state.value.origin + "second", "fixture-account")
+            )
+        }
+        assertEquals("second", model.state.value.installation?.id)
+    }
+
     @Test
     fun theListPutsConnectionsThatNeedSomeoneFirstWithTheirFix() =
         journey("mcps") { fixture, opened ->
@@ -843,6 +863,54 @@ abstract class McpJourneyCases {
     }
 
     @Test
+    fun anImportStopsWhenANotificationOpensAnotherInstallation() {
+        val firstUrl = "https://scope-change.example.test/mcp"
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            journey(
+                "mcps",
+                mcps = listOf(files),
+                prepare = {
+                    secondInstallationAvailable = true
+                    heldCreates[firstUrl] = release
+                },
+            ) { fixture, _ ->
+                waitForTag("mcp-${files.id}")
+                compose.onNodeWithText("Ajouter").performClick()
+                waitForTag("mcp-paste")
+                compose
+                    .onNodeWithTag("mcp-paste")
+                    .performTextInput(
+                        """{"mcpServers":{"first":{"url":"$firstUrl"},"second":{"command":"printf","env":{"SECRET":"synthetic-fixture"}}}}"""
+                    )
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasText("Ajouter 2 MCP") and isEnabled())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithText("Ajouter 2 MCP").performClick()
+                waitForWrite(fixture, "POST /mcps")
+                openSecondInstallation()
+                release.countDown()
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    !model.state.value.busy
+                }
+                assertEquals(1, fixture.bodies("POST /mcps").size)
+                assertFalse(
+                    fixture.requests.any {
+                        it.startsWith("POST /api/installations/second/api/mcps")
+                    }
+                )
+                assertFalse(fixture.writes.any { it.first.endsWith("/test-at-revision") })
+            }
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
     fun anOlderInstallationAllowsExplicitRecoveryAfterCheckingTheList() =
         journey(
             "mcps",
@@ -951,7 +1019,7 @@ abstract class McpJourneyCases {
             waitForText("Ajouter et se connecter")
             paste.performTextReplacement(first)
             waitForText("Fermez ce formulaire et vérifiez la liste.", substring = true)
-            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            compose.onNodeWithText("Ajouter et se connecter").assertIsNotEnabled()
             paste.performTextReplacement("""{"mcpServers":{"renamed":{"url":"$first"}}}""")
             waitForText("Vérifiez la liste des MCP")
             compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
@@ -1012,6 +1080,14 @@ abstract class McpJourneyCases {
                         .fetchSemanticsNodes()
                         .isEmpty()
                 }
+                compose
+                    .onNodeWithText("Nom")
+                    .performScrollTo()
+                    .performTextReplacement("Nom modifié après l’échec")
+                waitForText(
+                    "La reprise utilise les réglages de la première demande.",
+                    substring = true,
+                )
                 compose.onNodeWithText("Ajouter et tester").performClick()
                 waitForTag("mcp-page")
                 val attempts = fixture.bodies("POST /mcps")
@@ -1023,6 +1099,97 @@ abstract class McpJourneyCases {
             } finally {
                 release.countDown()
             }
+        }
+    }
+
+    @Test
+    fun aPublicTokenDoesNotNeedPrivateAccessForAnOAuthProvider() {
+        val url = "https://mixed-auth.example.test/direct"
+        val imported = "https://mixed-auth.example.test/imported"
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                probes[url] =
+                    ProbeMcpOutput(
+                        auth = "none",
+                        error = "Private network access is disabled for this connection.",
+                        name = "",
+                        privateNetwork = true,
+                        reachable = true,
+                        toolCount = null,
+                        endpointPrivateNetwork = false,
+                    )
+                probes[imported] = probes.getValue(url).copy(toolCount = 1)
+            },
+        ) { fixture, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            val paste = compose.onNodeWithTag("mcp-paste")
+            paste.performTextInput("""{"mcpServers":{"mixed":{"url":"$imported"}}}""")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodesWithContentDescription("Autoriser le réseau privé pour Mixed")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
+            paste.performTextReplacement(url)
+            waitForText("Autoriser le réseau privé")
+            compose.onNodeWithText("Jeton d’API").performScrollTo().performClick()
+            compose
+                .onNode(hasText("Jeton d’API") and hasSetTextAction())
+                .performScrollTo()
+                .performTextInput("fixture-token")
+            compose.onNodeWithText("Autoriser le réseau privé").assertDoesNotExist()
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForTag("mcp-page")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals(JsonPrimitive("bearer"), created["auth"])
+            assertEquals(JsonPrimitive(false), created["allowPrivateNetwork"])
+        }
+    }
+
+    @Test
+    fun aRegisteredOAuthClientBypassesPrivateRegistration() {
+        val url = "https://private-registration.example.test/mcp"
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                probes[url] =
+                    ProbeMcpOutput(
+                        auth = "oauth",
+                        error = "",
+                        name = "Enregistrement privé",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = null,
+                        endpointPrivateNetwork = false,
+                        registrationPrivateNetwork = true,
+                    )
+            },
+        ) { _, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose.onNodeWithTag("mcp-paste").performTextInput(url)
+            waitForText(
+                "L’enregistrement automatique OAuth nécessite l’accès au réseau privé.",
+                substring = true,
+            )
+            compose.onNodeWithText("Ajouter et se connecter").assertIsNotEnabled()
+            compose
+                .onNodeWithText("Client OAuth et scopes", substring = true)
+                .performScrollTo()
+                .performClick()
+            compose
+                .onNodeWithText("Identifiant du client (facultatif)")
+                .performScrollTo()
+                .performTextInput("registered-client")
+            compose.onNodeWithText("Autoriser le réseau privé").assertDoesNotExist()
+            compose.onNodeWithText("Ajouter et se connecter").assertIsEnabled()
         }
     }
 
@@ -1658,6 +1825,36 @@ abstract class McpJourneyCases {
                     !model.state.value.busy
             }
             compose.onNodeWithText("Nom").assertIsEnabled()
+        }
+    }
+
+    @Test
+    fun savingDoesNotTestOnAnInstallationOpenedByANotification() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            journey(
+                "mcps/${files.id}?section=Server&oauth=",
+                mcps = listOf(files),
+                prepare = {
+                    secondInstallationAvailable = true
+                    heldUpdates[files.id] = release
+                },
+            ) { fixture, _ ->
+                waitForText("Nom")
+                compose.onNodeWithText("Nom").performTextReplacement("Fichiers renommés")
+                compose.onNodeWithText("Enregistrer").performClick()
+                waitForWrite(fixture, "PUT /mcps/${files.id}")
+                openSecondInstallation()
+                release.countDown()
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    !model.state.value.busy
+                }
+                assertFalse(fixture.writes.any { it.first.endsWith("/test-at-revision") })
+                assertFalse(model.state.value.notice == "MCP enregistré")
+            }
+        } finally {
+            release.countDown()
         }
     }
 

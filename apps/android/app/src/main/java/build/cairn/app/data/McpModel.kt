@@ -173,6 +173,12 @@ fun connectionFix(connection: Mcp): McpFix? {
         if (connection.auth == "bearer") return McpFix.REPLACE_TOKEN
         if (connection.auth == "none") return McpFix.CHOOSE_SIGN_IN
     }
+    if (
+        connection.auth == "oauth" &&
+            (connection.signedIn == false ||
+                (connection.signedIn == null && connection.state != "connected"))
+    )
+        return McpFix.SIGN_IN
     if (health !in setOf(McpHealth.SIGN_IN, McpHealth.CREDENTIALS)) return null
     return when {
         connection.auth == "oauth" -> McpFix.SIGN_IN

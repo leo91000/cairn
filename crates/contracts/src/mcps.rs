@@ -439,8 +439,16 @@ pub struct ProbeMcpOutput {
     #[schemars(range(min = 0, max = 1000))]
     #[ts(type = "number | null")]
     pub tool_count: Option<u32>,
-    /// The endpoint or its OAuth setup requires permission for HTTP or private addresses.
+    /// The MCP endpoint or its required OAuth endpoints need private permission.
     pub private_network: bool,
+    /// Whether the MCP endpoint itself (independent of OAuth) requires private permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub endpoint_private_network: Option<bool>,
+    /// Automatic OAuth registration needs private permission when CIMD is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub registration_private_network: Option<bool>,
     pub error: String,
 }
 

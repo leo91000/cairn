@@ -36,7 +36,7 @@ const RESERVED_ENV: [&str; 6] = [
 
 /// How long a probe may take in all, from resolving the address to its OAuth checks.
 const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
-const WELL_KNOWN_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+const OPTIONAL_OAUTH_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 const PROBE_TIMED_OUT: &str = "The server took too long to answer.";
 
@@ -153,11 +153,19 @@ fn url_may_contain_credentials(url: &url::Url) -> bool {
         })
 }
 
-fn record_probe_sign_in(output: &mut ProbeMcpOutput, verified: Result<bool>, denied: bool) {
+fn record_probe_sign_in(
+    output: &mut ProbeMcpOutput,
+    verified: Result<crate::mcp_oauth::OAuthProbe>,
+    denied: bool,
+) {
     match verified {
-        Ok(private_network) => {
+        Ok(probe) => {
             output.auth = AuthKind::OAuth;
-            output.private_network |= private_network;
+            output.private_network |= probe.private_network;
+            output.registration_private_network = probe.registration_private_network;
+            if probe.token_error.is_some() && output.error.is_empty() {
+                output.error = "Unable to reach the OAuth token endpoint.".to_owned();
+            }
         }
         Err(error) if requires_private_network(&error) => {
             output.private_network = true;
@@ -898,49 +906,64 @@ impl Mcps {
         let output = match resolved {
             Ok(Ok(true)) if !server.allow_private_network => ProbeMcpOutput {
                 private_network: true,
+                endpoint_private_network: Some(true),
                 error: PRIVATE_NETWORK_DISABLED.to_owned(),
                 ..ProbeMcpOutput::default()
             },
             Ok(Ok(private_network)) if skip => ProbeMcpOutput {
                 skipped: true,
                 private_network,
+                endpoint_private_network: Some(private_network),
                 ..ProbeMcpOutput::default()
             },
             Ok(Ok(private_network)) => {
                 let mut client = crate::mcp_client::Client::anonymous(&server, authorize.clone())?;
                 let mut output = ProbeMcpOutput {
                     private_network,
+                    endpoint_private_network: Some(private_network),
                     ..ProbeMcpOutput::default()
                 };
+                let mut catalogue_count = None;
                 let inspected = tokio::time::timeout_at(deadline, async {
                     let mut initial_advertisement = None;
+                    let mut initial_oauth_ready = false;
                     let tools = match client.negotiate_http().await {
                         Ok(()) => {
                             output.reachable = true;
-                            if let Some(challenge) = client.auth_challenge() {
+                            let challenge = client.auth_challenge().cloned();
+                            let verification = async {
+                                let Some(challenge) = challenge else {
+                                    return;
+                                };
                                 initial_advertisement =
-                                    crate::mcp_oauth::advertised_metadata(challenge)
+                                    crate::mcp_oauth::advertised_metadata(&challenge)
                                         .ok()
                                         .flatten();
-                                let verification = crate::mcp_oauth::verify_oauth_metadata(
+                                let verify = crate::mcp_oauth::verify_oauth_metadata(
                                     &server,
-                                    challenge,
+                                    &challenge,
                                     authorize.clone(),
                                 );
-                                let verified =
-                                    if crate::mcp_oauth::has_oauth_advertisement(challenge) {
-                                        Some(verification.await)
-                                    } else {
-                                        // A public server need not implement OAuth metadata.
-                                        tokio::time::timeout(WELL_KNOWN_PROBE_LIMIT, verification)
-                                            .await
-                                            .ok()
-                                    };
-                                if let Some(verified) = verified {
+                                // Public discovery can list tools without waiting for OAuth.
+                                if let Ok(verified) =
+                                    tokio::time::timeout(OPTIONAL_OAUTH_PROBE_LIMIT, verify).await
+                                {
+                                    initial_oauth_ready = verified
+                                        .as_ref()
+                                        .is_ok_and(|probe| probe.token_error.is_none());
                                     record_probe_sign_in(&mut output, verified, false);
                                 }
-                            }
-                            client.discover_anonymous().await
+                            };
+                            let catalogue = async {
+                                let tools = client.discover_anonymous().await;
+                                if let Ok(tools) = &tools {
+                                    catalogue_count =
+                                        Some(tools.len().try_into().unwrap_or(u32::MAX));
+                                }
+                                tools
+                            };
+                            let ((), tools) = tokio::join!(verification, catalogue);
+                            tools
                         }
                         Err(error) => Err(error),
                     };
@@ -951,10 +974,7 @@ impl Mcps {
                     let initially_private_metadata = output.error == PRIVATE_NETWORK_DISABLED;
 
                     let (denied, catalogue_error) = match tools {
-                        Ok(tools) => {
-                            output.tool_count = Some(tools.len().try_into().unwrap_or(u32::MAX));
-                            (false, None)
-                        }
+                        Ok(_) => (false, None),
                         // Discovery can be public while the catalogue asks for credentials.
                         Err(error) if crate::mcp_client::upstream_access_denied(&error) => {
                             output.reachable = true;
@@ -967,6 +987,9 @@ impl Mcps {
                         .is_some_and(requires_private_network);
                     if let Some(error) = &catalogue_error {
                         output.private_network |= catalogue_requires_private;
+                        if catalogue_requires_private {
+                            output.endpoint_private_network = Some(true);
+                        }
                         if output.error.is_empty() {
                             output.error = failure_message(error).to_owned();
                         }
@@ -975,28 +998,47 @@ impl Mcps {
                         && !catalogue_requires_private
                         && final_advertisement.is_some()
                         && final_advertisement != initial_advertisement;
-                    if output.auth != AuthKind::OAuth
+                    if !initial_oauth_ready
                         && (!initially_private_metadata || replaces_initial_metadata)
-                        && (denied || (output.reachable && final_advertisement.is_some()))
+                        && (denied
+                            || (output.reachable
+                                && final_advertisement.is_some()
+                                && final_advertisement != initial_advertisement))
                     {
-                        let verified = crate::mcp_oauth::verify_oauth_metadata(
+                        let verify = crate::mcp_oauth::verify_oauth_metadata(
                             &server,
                             &challenge,
                             authorize.clone(),
-                        )
-                        .await;
-                        if replaces_initial_metadata && verified.is_ok() {
-                            output.private_network = private_network;
-                            output.error = catalogue_error
+                        );
+                        let verified = if denied {
+                            Some(verify.await)
+                        } else {
+                            tokio::time::timeout(OPTIONAL_OAUTH_PROBE_LIMIT, verify)
+                                .await
+                                .ok()
+                        };
+                        if let Some(verified) = verified {
+                            let ready = verified
                                 .as_ref()
-                                .map(failure_message)
-                                .unwrap_or_default()
-                                .to_owned();
+                                .is_ok_and(|probe| probe.token_error.is_none());
+                            if ready
+                                && (replaces_initial_metadata || output.auth == AuthKind::OAuth)
+                            {
+                                output.private_network = private_network;
+                                output.error = catalogue_error
+                                    .as_ref()
+                                    .map(failure_message)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                            }
+                            if ready || output.auth != AuthKind::OAuth {
+                                record_probe_sign_in(&mut output, verified, denied);
+                            }
                         }
-                        record_probe_sign_in(&mut output, verified, denied);
                     }
                 })
                 .await;
+                output.tool_count = catalogue_count;
                 if let Some(server_info) = &client.server_info {
                     output.reachable = true;
                     output.name = announced_name(server_info);

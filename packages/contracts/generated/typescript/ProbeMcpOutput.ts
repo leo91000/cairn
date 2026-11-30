@@ -26,9 +26,17 @@ export interface ProbeMcpOutput {
    */
   toolCount: number | null
   /**
-   * The endpoint or its OAuth setup requires permission for HTTP or private addresses.
+   * The MCP endpoint or its required OAuth endpoints need private permission.
    */
   privateNetwork: boolean
+  /**
+   * Whether the MCP endpoint itself (independent of OAuth) requires private permission.
+   */
+  endpointPrivateNetwork?: boolean
+  /**
+   * Automatic OAuth registration needs private permission when CIMD is unavailable.
+   */
+  registrationPrivateNetwork?: boolean
   error: string
 
 }

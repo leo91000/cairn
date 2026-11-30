@@ -347,6 +347,8 @@ async fn probe_reads_an_anonymous_server_without_saving_it() {
             name: "Fixture Server".into(),
             tool_count: Some(2),
             private_network: true,
+            endpoint_private_network: Some(true),
+            registration_private_network: None,
             error: String::new(),
         }
     );
@@ -652,6 +654,85 @@ async fn slow_catalogues_do_not_hide_verified_oauth_or_delay_starting_sign_in() 
 }
 
 #[tokio::test]
+async fn slow_oauth_metadata_does_not_hide_an_anonymous_catalogue() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route("/public-oauth/mcp", post(public_oauth))
+        .route(
+            "/public-oauth/resource",
+            get(|| async { std::future::pending::<Response>().await }),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        probe(&s, format!("{origin}/public-oauth/mcp"), true),
+    )
+    .await
+    .unwrap();
+    assert!(result.reachable);
+    assert_eq!(result.tool_count, Some(1));
+    assert!(result.error.is_empty(), "{}", result.error);
+}
+
+#[tokio::test]
+async fn verified_oauth_keeps_its_auth_mode_when_the_token_host_cannot_resolve() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    common::relay_fixture::claimed(&s).await.unwrap();
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route("/oauth/mcp", post(oauth))
+        .route(
+            "/.well-known/oauth-protected-resource/oauth/mcp",
+            get(resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(|State(origin): State<String>| async move {
+                let Json(mut issuer) = authorization_metadata(State(origin)).await;
+                issuer["token_endpoint"] = json!("https://unavailable-token.invalid/token");
+                issuer["registration_endpoint"] = json!("http://127.0.0.1:9/register");
+                Json(issuer)
+            }),
+        )
+        .with_state(origin.clone());
+    common::serve(listener, app);
+    let endpoint = format!("{origin}/oauth/mcp");
+
+    let result = probe(&s, endpoint.clone(), true).await;
+    assert!(result.reachable);
+    assert_eq!(result.auth, AuthKind::OAuth);
+    assert_eq!(result.error, "Unable to reach the OAuth token endpoint.");
+    assert_eq!(result.registration_private_network, Some(true));
+
+    let item = s
+        .mcp_fixture(
+            json!({
+                "name": "Token lookup unavailable",
+                "url": endpoint,
+                "auth": "oauth",
+                "allowPrivateNetwork": true,
+                "clientId": "fixture",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let failure = s
+        .mcps
+        .connect(&s, item["id"].as_str().unwrap(), "owner")
+        .await
+        .unwrap_err();
+    assert_eq!(failure.message, "Unable to resolve MCP endpoint.");
+}
+
+#[tokio::test]
 async fn probe_reports_private_endpoints_before_connecting() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
@@ -663,6 +744,7 @@ async fn probe_reports_private_endpoints_before_connecting() {
     let non_mcp = probe(&s, format!("{origin}/no-such-mcp"), true).await;
 
     assert!(!refused.reachable && refused.private_network);
+    assert_eq!(refused.endpoint_private_network, Some(true));
     assert_eq!(refused.error, PRIVATE_NETWORK);
     assert!(!metadata.reachable && !metadata.private_network);
     assert_eq!(

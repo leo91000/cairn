@@ -194,16 +194,18 @@ internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? =
             if (revision == null) target.testMcp(McpIdInput(id))
             else target.testMcpAtRevision(TestMcpAtRevisionInput(id, revision))
         } catch (e: ApiException) {
-            if (revision != null && e.isMissingMcpRevisionTest())
+            if (isCurrentMcpTarget(target) && revision != null && e.isMissingMcpRevisionTest())
                 notify("MCP enregistré. Utilisez Tester pour vérifier sa connexion.")
             throw e
         }
+    if (!isCurrentMcpTarget(target)) return result
     if (result.id == id) rememberMcpView(target, result)
     try {
         refresh()
     } catch (e: Exception) {
         if (revision == null || e is kotlinx.coroutines.CancellationException) throw e
     }
+    if (!isCurrentMcpTarget(target)) return result
     notify(
         if (result.state == "connected")
             "${plural(result.tools.size, "outil")} disponible${if (result.tools.size == 1) "" else "s"}"
@@ -211,6 +213,12 @@ internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? =
     )
     return result
 }
+
+internal fun CairnViewModel.isCurrentMcpTarget(target: CairnApi): Boolean =
+    runCatching { api === target }.getOrDefault(false) &&
+        state.value.session.authenticated &&
+        state.value.isOwner &&
+        !state.value.signingOut
 
 /** Opens the provider's sign-in page; the screen then watches for its completion. */
 internal suspend fun CairnViewModel.beginSignIn(
@@ -234,6 +242,7 @@ internal suspend fun CairnViewModel.beginSignIn(
                 error("MCP enregistré. Connectez-vous depuis la page du serveur.")
             throw e
         }
+    if (!isCurrentMcpTarget(connection)) return
     fenceMcpRefresh()
     browse(context, result.url)
     if (runCatching { api === connection }.getOrDefault(false)) mcpSignIn.value = McpSignIn(id)

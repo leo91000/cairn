@@ -38,6 +38,7 @@ import {
   X,
 } from '../icons'
 import {
+  captureMcpScope,
   mcpCallbackUrl,
   mcpCreateCheckKey,
   mcpCreateNeedsCheck,
@@ -97,7 +98,7 @@ const SLOW_PROBE_MS = 8000
 const slowProbe = ref(false)
 let slowTimer: ReturnType<typeof setTimeout> | undefined
 // The last answer about private access, kept while a new probe runs so its switch stays visible.
-const knownPrivate = ref(false)
+const lastNetworkProbe = ref<ProbeMcpOutput | null>(null)
 const probing = ref(false)
 let probeTimer: ReturnType<typeof setTimeout> | undefined
 let probeSequence = 0
@@ -111,14 +112,16 @@ const configProbes = new Map<string, number>()
 let configSequence = 0
 const slowConfig = ref(false)
 let slowConfigTimer: ReturnType<typeof setTimeout> | undefined
-const knownConfigPrivate = reactive(new Map<string, boolean>())
+const configNetworkProbes = reactive(new Map<string, ProbeMcpOutput>())
 // Private network access each pasted server was explicitly granted, by key.
 const privateAllowed = reactive(new Map<string, boolean>())
 const createCheckKey = mcpCreateCheckKey()
+const sameCreateScope = captureMcpScope()
+
 const unconfirmedCreations = reactive(pendingMcpCreates(createCheckKey))
 const reopenedCreations = [...unconfirmedCreations.keys()]
 const recoverable = computed(() => reopenedCreations.flatMap(id => unconfirmedCreations.get(id) ?? []))
-const creationIds = new Map<string, string>()
+const creationIds = reactive(new Map<string, string>())
 const plannedStanzas = reactive(new Set<string>())
 const acknowledgedStanzas = reactive(new Map<string, { id: string, endpoint: string }>())
 const sentCreationIds = reactive(new Set(unconfirmedCreations.keys()))
@@ -137,7 +140,7 @@ async function checkMcpList() {
   error.value = ''
   try {
     await refreshMcps()
-    if (mcpCreateCheckKey() === createCheckKey && state.authenticated && !state.signingOut) {
+    if (sameCreateScope()) {
       needsListCheck.value = false
     }
   }
@@ -175,6 +178,11 @@ function endpointKey(server: Pick<McpDraft, 'transport' | 'url' | 'command' | 'a
 
 function creationKey(server: McpDraft) {
   return JSON.stringify([server.key, endpointKey(server)])
+}
+
+function pendingRequest(server: McpDraft) {
+  const id = creationIds.get(creationKey(server))
+  return id ? unconfirmedCreations.get(id) : undefined
 }
 
 function hasUnconfirmedAlias(server: McpDraft) {
@@ -227,10 +235,11 @@ function scheduleProbe() {
     try {
       const result = await inspect(server.url, allowPrivate.value)
       // An uncertain create must be retried with the fields already submitted.
-      if (sequence !== probeSequence || creationIds.has(creationKey(server)))
+      const id = creationIds.get(creationKey(server))
+      if (sequence !== probeSequence || !sameCreateScope() || (id && unconfirmedCreations.has(id)))
         return
       probe.value = result
-      knownPrivate.value = result.privateNetwork
+      lastNetworkProbe.value = result
       const detected = detectedAuth(result)
       if (detected && !authChosen.value)
         auth.value = detected
@@ -275,7 +284,7 @@ watch(() => JSON.stringify(single.value), (_, previous) => {
       interruptedSingles.add(previousKey)
   }
 
-  knownPrivate.value = false
+  lastNetworkProbe.value = null
   if (!server) {
     // Nothing to probe any more: an earlier URL must not be probed after all.
     allowPrivate.value = false
@@ -319,7 +328,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
   configProbes.clear()
   detected.clear()
   privateAllowed.clear()
-  knownConfigPrivate.clear()
+  configNetworkProbes.clear()
   if (!key || parsed.value.kind !== 'config') {
     drafts.value = []
     chosen.value = []
@@ -351,7 +360,7 @@ function detectConfig(server: McpDraft) {
         return
       detected.set(server.key, result)
       // Kept while the server is probed again, so its private-network switch stays in place.
-      knownConfigPrivate.set(server.key, result.privateNetwork)
+      configNetworkProbes.set(server.key, result)
     })
     .catch(() => {
       if (configProbes.get(server.key) === sequence)
@@ -381,7 +390,14 @@ function detectedAuth(result: ProbeMcpOutput | null) {
 
 function configProbeFailed(server: McpDraft) {
   const result = probeOf(server)
+  if ((server.token || server.tokenMissing) && privateOAuthOnly(result))
+    return false
   return result !== null && !result.skipped && (!result.reachable || !!result.error)
+}
+
+function privateOAuthOnly(result: ProbeMcpOutput | null) {
+  return result?.endpointPrivateNetwork === false
+    && result.error === 'Private network access is disabled for this connection.'
 }
 
 function configProbingFor(server: McpDraft) {
@@ -394,19 +410,26 @@ function needsToken(server: McpDraft) {
   return server.tokenMissing || detectedAuth(detection) === 'bearer'
 }
 
+function probeNeedsPrivate(result: ProbeMcpOutput | null | undefined, mayUseOAuth: boolean) {
+  if (!result?.privateNetwork)
+    return false
+  return mayUseOAuth || (result.endpointPrivateNetwork ?? result.toolCount == null)
+}
+
 function needsPrivate(server: McpDraft) {
-  const privateNetwork = submittedConfigProbes.has(creationKey(server))
-    ? probeOf(server)?.privateNetwork
-    : knownConfigPrivate.get(server.key)
+  const result = submittedConfigProbes.has(creationKey(server))
+    ? probeOf(server)
+    : probeOf(server) ?? configNetworkProbes.get(server.key)
+  const found = detectedAuth(result ?? null)
+  const mayUseOAuth = !server.token && !server.tokenMissing && found !== 'bearer'
   return server.transport === 'http' && (looksPrivate(server.url)
-    || privateNetwork === true
+    || probeNeedsPrivate(result, mayUseOAuth)
+    || (mayUseOAuth && result?.registrationPrivateNetwork === true)
     || privateAllowed.get(server.key) === true)
 }
 
 function requiresPrivateForImport(server: McpDraft) {
-  const result = probeOf(server)
   return needsPrivate(server) && !privateAllowed.get(server.key)
-    && (looksPrivate(server.url) || result?.toolCount == null || (!server.token && detectedAuth(result) === 'oauth'))
 }
 
 function allowPrivateFor(server: McpDraft, allowed: boolean) {
@@ -420,12 +443,15 @@ onBeforeUnmount(() => {
   clearTimeout(slowConfigTimer)
 })
 
+const mayUseOAuth = computed(() => !authChosen.value || auth.value === 'oauth')
+const privateRegistration = computed(() => auth.value === 'oauth' && !clientId.value.trim()
+  && (probe.value ?? lastNetworkProbe.value)?.registrationPrivateNetwork === true)
 const privateAddress = computed(() => {
   const server = single.value
   if (server?.transport !== 'http')
     return false
-  const usesPublicCatalogue = authChosen.value && auth.value !== 'oauth' && probe.value?.toolCount != null
-  return looksPrivate(server.url) || allowPrivate.value || (!usesPublicCatalogue && (probe.value?.privateNetwork ?? knownPrivate.value))
+  return looksPrivate(server.url) || allowPrivate.value || privateRegistration.value
+    || probeNeedsPrivate(probe.value ?? lastNetworkProbe.value, mayUseOAuth.value)
 })
 const host = computed(() => {
   try {
@@ -474,6 +500,15 @@ const detection = computed(() => {
       icon: Globe,
       title: 'Remote server',
       detail: 'Test after adding this URL',
+      tone: 'text-muted',
+    }
+  }
+
+  if (!mayUseOAuth.value && privateOAuthOnly(result)) {
+    return {
+      icon: Globe,
+      title: 'Remote server',
+      detail: 'OAuth sign-in needs private network access',
       tone: 'text-muted',
     }
   }
@@ -530,6 +565,8 @@ const privateConfig = computed(() => selectedDrafts.value.filter(requiresPrivate
 const blocked = computed(() => {
   if (needsListCheck.value || confirmAfterCheck.value || checkPreviousSingle.value)
     return true
+  if (single.value && pendingRequest(single.value))
+    return false
   const kind = parsed.value.kind
   if (kind === 'config')
     return selectedDrafts.value.length === 0 || missingConfig.value > 0 || privateConfig.value > 0 || (probingConfig.value && !slowConfig.value) || selectedDrafts.value.some(server => !server.name.trim())
@@ -552,7 +589,8 @@ const blocked = computed(() => {
 const submitLabel = computed(() => {
   if (parsed.value.kind === 'config')
     return selectedDrafts.value.length > 1 ? `Add ${selectedDrafts.value.length} MCPs` : 'Add MCP'
-  return parsed.value.kind === 'url' && auth.value === 'oauth' ? 'Add and sign in' : 'Add and test'
+  const selectedAuth = (single.value && pendingRequest(single.value)?.input.auth) || auth.value
+  return parsed.value.kind === 'url' && selectedAuth === 'oauth' ? 'Add and sign in' : 'Add and test'
 })
 
 const footerHint = computed(() => {
@@ -562,6 +600,8 @@ const footerHint = computed(() => {
     return 'An earlier request may still be pending. Review the MCP list before trying again.'
   if (checkPreviousSingle.value)
     return 'The previous request may have saved this connection. Close the form and check the MCP list.'
+  if ((single.value && pendingRequest(single.value)) || selectedDrafts.value.some(pendingRequest))
+    return 'Retries use the settings from the first request. Edit the connection after it is saved.'
   const kind = parsed.value.kind
   if (kind === 'config') {
     if (!selectedDrafts.value.length)
@@ -618,20 +658,27 @@ function input(server: McpDraft, fields: Partial<McpInput>): McpInput & { creati
 }
 
 async function createConnection(endpoint: string, input: McpInput & { creationId: string }, retryLegacy = false) {
-  const { creationId, ...legacyInput } = input
-  const installation = state.installationId
-  const account = state.accountId
+  if (!sameCreateScope())
+    throw new DOMException('Installation changed.', 'AbortError')
+  const { creationId } = input
+  const original = unconfirmedCreations.get(creationId)?.input ?? input
+  const { creationId: _legacyOmitted, ...legacyInput } = original
 
-  function clearUnconfirmed() {
-    unconfirmedCreations.delete(creationId)
-    if (!unconfirmedCreations.size)
-      setMcpCreateNeedsCheck(createCheckKey, false)
+  function resumeDetection() {
+    const key = [...creationIds].find(([, id]) => id === creationId)?.[0]
+    if (!key || !sameCreateScope())
+      return
+    submittedConfigProbes.delete(key)
+    if (single.value && creationKey(single.value) === key)
+      scheduleProbe()
+    const server = drafts.value.find(item => item.transport === 'http' && creationKey(item) === key)
+    if (server)
+      detectConfig(server)
   }
 
   function acknowledge(created: McpView, guardsRevision: boolean) {
-    clearUnconfirmed()
-    if (state.installationId === installation && state.accountId === account
-      && state.authenticated && state.installationRole === 'owner' && !state.signingOut) {
+    clearUnconfirmed(creationId)
+    if (sameCreateScope()) {
       rememberMcpView(created)
     }
 
@@ -647,23 +694,37 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
     unconfirmedCreations.set(creationId, { endpoint, input, legacy: false })
   setMcpCreateNeedsCheck(createCheckKey, true)
   try {
-    return acknowledge(await createMcp(api, input), true)
+    return acknowledge(await createMcp(api, original), true)
   }
   catch (error) {
+    if (error instanceof ApiError && error.status === 409
+      && error.message.startsWith('This connection was already created and ')) {
+      retireCreation(creationId)
+      if (sameCreateScope())
+        await refreshMcps().catch(() => {})
+      throw error
+    }
+
     if (!(error instanceof ApiError && error.status === 400))
       throw error
     if (!error.message.startsWith('unknown field `creationId`')) {
       if (first) {
         sentCreationIds.delete(creationId)
-        clearUnconfirmed()
+        clearUnconfirmed(creationId)
+        resumeDetection()
       }
 
       throw error
     }
 
     // An earlier request may have committed, including before an installation rollback.
-    if (!first)
+    if (!first) {
+      unconfirmedCreations.get(creationId)!.legacy = true
       throw new Error(uncertain)
+    }
+
+    if (!sameCreateScope())
+      throw new DOMException('Installation changed.', 'AbortError')
     // Even a newly upgraded manager could duplicate an unresolved write without a receipt.
     unconfirmedCreations.get(creationId)!.legacy = true
     try {
@@ -673,11 +734,30 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
       // The create operation reports decode and settings validation failures before it writes.
       if (legacyError instanceof ApiError && legacyError.status === 400) {
         sentCreationIds.delete(creationId)
-        clearUnconfirmed()
+        clearUnconfirmed(creationId)
+        resumeDetection()
       }
 
       throw legacyError
     }
+  }
+}
+
+function clearUnconfirmed(id: string) {
+  unconfirmedCreations.delete(id)
+  if (!unconfirmedCreations.size)
+    setMcpCreateNeedsCheck(createCheckKey, false)
+}
+
+function retireCreation(id: string) {
+  clearUnconfirmed(id)
+  sentCreationIds.delete(id)
+  for (const [key, creationId] of creationIds) {
+    if (creationId !== id)
+      continue
+    creationIds.delete(key)
+    submittedConfigProbes.delete(key)
+    interruptedSingles.delete(key)
   }
 }
 
@@ -697,16 +777,19 @@ async function retryPending(entry: PendingMcpCreate) {
         return
     }
 
-    if (mcpCreateCheckKey() !== createCheckKey || !state.authenticated || state.signingOut)
+    if (!sameCreateScope())
       return
     const { created } = await createConnection(entry.endpoint, entry.input, entry.legacy)
     await refreshMcps().catch(() => {})
+    if (!sameCreateScope())
+      return
     notify('Connection saved.')
     emit('close')
     await router.push(`/mcps/${created.id}`)
   }
   catch (e) {
-    error.value = (e as Error).message
+    if (sameCreateScope())
+      error.value = (e as Error).message
   }
   finally {
     busy.value = ''
@@ -726,7 +809,11 @@ async function addSingle() {
       }
     : {}))
   // The connection exists from here: never offer to create it again, even if refreshing fails.
+  if (!sameCreateScope())
+    return
   await refreshMcps().catch(() => {})
+  if (!sameCreateScope())
+    return
   if (created.replayedCreation) {
     notify('Connection already saved.')
     emit('close')
@@ -750,6 +837,8 @@ async function addSingle() {
     }
     catch (e) {
       // The connection exists: continue on its page rather than offering to create it again.
+      if (!sameCreateScope())
+        return
       notify((e as Error).message)
       emit('close')
       await router.push(`/mcps/${created.id}`)
@@ -763,11 +852,14 @@ async function addSingle() {
     await testConnection(created.id, created.revision)
   }
   catch (e) {
-    notify((e as Error).message)
+    if (sameCreateScope())
+      notify((e as Error).message)
   }
   finally {
-    emit('close')
-    await router.push(`/mcps/${created.id}`)
+    if (sameCreateScope()) {
+      emit('close')
+      await router.push(`/mcps/${created.id}`)
+    }
   }
 }
 
@@ -788,11 +880,15 @@ async function addConfig() {
   let manualTest = false
   try {
     for (const { server, detection, payload } of requests) {
+      if (!sameCreateScope())
+        return
       if (!canImport(server))
         continue
       if (server.transport === 'http')
         submittedConfigProbes.set(creationKey(server), detection)
       const { created, guardsRevision } = await createConnection(endpointKey(server), payload)
+      if (!sameCreateScope())
+        return
       if (!created.replayedCreation)
         added.push(created.id)
       acknowledgedStanzas.set(creationKey(server), { id: created.id, endpoint: endpointKey(server) })
@@ -816,9 +912,12 @@ async function addConfig() {
     }
   }
   finally {
-    await refreshMcps().catch(() => {})
+    if (sameCreateScope())
+      await refreshMcps().catch(() => {})
   }
 
+  if (!sameCreateScope())
+    return
   const summary = added.length ? `${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added` : 'Selected connections were already saved.'
   notify(manualTest ? `${summary}. Select Test to check them on this installation.` : summary)
   emit('close')
@@ -836,7 +935,8 @@ async function submit() {
       await addSingle()
   }
   catch (e) {
-    error.value = (e as Error).message
+    if (sameCreateScope())
+      error.value = (e as Error).message
   }
   finally {
     busy.value = ''
@@ -876,10 +976,13 @@ function endpoint(server: McpDraft) {
               <p class="text-muted">
                 The MCP list already has a connection at this endpoint.
               </p>
+              <UiButton type="button" class="justify-self-start" @click="retireCreation(entry.input.creationId)">
+                Dismiss recovery
+              </UiButton>
             </template>
             <template v-else>
               <p class="text-muted">
-                {{ entry.legacy ? 'This installation cannot verify the first attempt. Check the MCP list before retrying the original settings.' : 'Retry with the original settings to recover the connection without making a duplicate.' }}
+                {{ entry.legacy ? 'Check the MCP list before retrying. The first request may still complete, and retrying can create a second connection.' : 'Retry with the original settings to recover the connection without making a duplicate.' }}
               </p>
               <UiButton
                 type="button"
@@ -945,7 +1048,9 @@ function endpoint(server: McpDraft) {
           </p>
           <div v-if="privateAddress" class="grid gap-2.5 rounded-xl bg-warning-surface px-4 py-3 text-xs leading-relaxed text-warning">
             <p class="flex gap-2.5">
-              <Icon :name="Shield" :size="16" class="mt-px shrink-0" /><span><strong>The server or its sign-in provider uses a private network address or plain HTTP.</strong> Enable access if you trust this server.</span>
+              <Icon :name="Shield" :size="16" class="mt-px shrink-0" />
+              <span v-if="privateRegistration"><strong>Automatic OAuth registration needs private network access.</strong> Allow access if you trust the provider, or enter a registered client ID under OAuth settings.</span>
+              <span v-else><strong>The server or its sign-in provider uses a private network address or plain HTTP.</strong> Enable access if you trust this server.</span>
             </p>
             <div class="flex items-center justify-between gap-3 pl-6.5 font-semibold text-ink">
               Allow private network

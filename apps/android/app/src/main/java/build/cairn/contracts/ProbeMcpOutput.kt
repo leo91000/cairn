@@ -7,10 +7,14 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class ProbeMcpOutput(
     val auth: String,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val endpointPrivateNetwork: Boolean? = null,
     val error: String,
     val name: String,
     val privateNetwork: Boolean,
     val reachable: Boolean,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val registrationPrivateNetwork: Boolean? = null,
     val skipped: Boolean = false,
     val toolCount: Int?,
 ) {

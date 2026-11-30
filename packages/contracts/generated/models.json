@@ -11414,6 +11414,13 @@
           "pattern": "^(none|bearer|oauth)$",
           "type": "string"
         },
+        "endpointPrivateNetwork": {
+          "description": "Whether the MCP endpoint itself (independent of OAuth) requires private permission.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "error": {
           "type": "string"
         },
@@ -11422,12 +11429,19 @@
           "type": "string"
         },
         "privateNetwork": {
-          "description": "The endpoint or its OAuth setup requires permission for HTTP or private addresses.",
+          "description": "The MCP endpoint or its required OAuth endpoints need private permission.",
           "type": "boolean"
         },
         "reachable": {
           "description": "The server answered the MCP handshake or asked for credentials.",
           "type": "boolean"
+        },
+        "registrationPrivateNetwork": {
+          "description": "Automatic OAuth registration needs private permission when CIMD is unavailable.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "skipped": {
           "default": false,

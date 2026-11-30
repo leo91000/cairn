@@ -189,6 +189,11 @@ export function connectionFix(connection: HealthFields & Pick<McpView, 'transpor
       return 'choose-sign-in'
   }
 
+  if (connection.auth === 'oauth' && (connection.signedIn === false
+    || (connection.signedIn == null && connection.state !== 'connected'))) {
+    return 'sign-in'
+  }
+
   if (!['sign-in', 'credentials'].includes(health))
     return null
   if (connection.auth === 'oauth')

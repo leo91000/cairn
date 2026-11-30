@@ -169,9 +169,16 @@ a short positional argument, is not recognised and may be kept. Identities deriv
 recognized credentials use a key held only for the life of the process. After a response is
 lost, a reopened add form refreshes the connection list and offers to retry the original
 request, held only in memory. An older installation without creation receipts requires a list
-check and explicit confirmation before retrying. If memory is lost, only a marker survives
+check and explicit confirmation that retrying may create a second connection. A receipt for an edited or deleted
+connection ends the retry and refreshes the list. If the account or installation changes
+during an import, outstanding entries stay with the original installation.
+If memory is lost, only a marker survives
 and the form asks the owner to inspect the list before continuing. The web keeps no draft
 across a reload. Imported command arguments must be an array of strings on both clients.
+Both clients distinguish a private MCP address from a private OAuth provider, so choosing
+a bearer token for a public MCP does not require access to unused OAuth endpoints.
+Without CIMD, a private automatic OAuth registration endpoint prompts for private access
+or a registered client ID before an OAuth connection is added.
 The HTTP API, public MCP and `cairn_installation` provide the probe, tool annotations,
 optional creation retry and revision checks, and the committed revision after removing
 credentials. All three keep the existing management authorization.
