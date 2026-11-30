@@ -24,7 +24,7 @@ import build.cairn.contracts.McpToolAnnotations
 import build.cairn.contracts.McpTools
 import build.cairn.contracts.ProbeMcpInput
 import build.cairn.contracts.ProbeMcpOutput
-import build.cairn.contracts.TestMcpInput
+import build.cairn.contracts.TestMcpAtRevisionInput
 import build.cairn.contracts.UpdateMcpInput
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
@@ -286,7 +286,7 @@ abstract class McpJourneyCases {
                                     if (action == "test-at-revision") {
                                         val input =
                                             wireJson.decodeFromString(
-                                                TestMcpInput.serializer(),
+                                                TestMcpAtRevisionInput.serializer(),
                                                 body,
                                             )
                                         if (input.revision != current.revision)
@@ -818,6 +818,8 @@ abstract class McpJourneyCases {
             mcps = listOf(large),
         ) { fixture, _ ->
             waitForText("Seulement ceux que je choisis")
+            compose.onNodeWithTag("mcp-tool-fam_alpha_0").assertIsNotEnabled()
+            compose.onNodeWithContentDescription("Tous les outils Alpha").assertIsNotEnabled()
             click("Seulement ceux que je choisis")
             waitForText(
                 "0 sur 500 outils au plus. Pour en donner davantage aux agents, choisissez « Tous les outils, y compris les nouveaux »."
@@ -945,19 +947,28 @@ abstract class McpJourneyCases {
 
     @Test
     fun aRetriedImportCreatesOnlyWhatWasNotCreated() =
-        journey("mcps", mcps = listOf(files), prepare = { failCreate += "Time" }) { fixture, _ ->
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                failCreate += "Time"
+                failListAfterCreate = true
+            },
+        ) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
             compose.onNodeWithText("Ajouter").performClick()
             waitForTag("mcp-paste")
-            compose
-                .onNodeWithTag("mcp-paste")
-                .performTextInput(
-                    """{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp@latest"]},""" +
-                        """"time":{"command":"uvx","args":["mcp-server-time"]}}}"""
-                )
+            val paste = compose.onNodeWithTag("mcp-paste")
+            val original =
+                """{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp@latest"]},"time":{"command":"uvx","args":["mcp-server-time"]}}}"""
+            paste.performTextInput(original)
             compose.onNodeWithText("Ajouter 2 MCP").performClick()
             waitForText("Le serveur ne répond pas.")
-            // The created server left the selection: retrying adds only the other one.
+            paste.performTextReplacement(
+                original.replace("mcp-server-time\"", "mcp-server-time\",\"--fixed\"")
+            )
+            waitForText("Déjà ajouté")
+            compose.onNodeWithContentDescription("Ajouter Playwright").assertIsNotEnabled()
             compose.onNodeWithText("Ajouter le MCP").performClick()
             compose.waitUntil(15000) {
                 compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()

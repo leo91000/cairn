@@ -122,6 +122,22 @@ fn announced_name(server_info: &Value) -> String {
     name.chars().take(100).collect()
 }
 
+fn url_may_contain_credentials(url: &url::Url) -> bool {
+    url.query().is_some()
+        || url.path_segments().is_some_and(|mut segments| {
+            segments.any(|segment| {
+                let bytes = segment.as_bytes();
+                bytes.len() >= 20
+                    && bytes.iter().any(u8::is_ascii_alphabetic)
+                    && bytes.iter().any(u8::is_ascii_digit)
+                    && bytes.iter().all(|byte| {
+                        byte.is_ascii_alphanumeric()
+                            || matches!(*byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'=' | b'%')
+                    })
+            })
+        })
+}
+
 fn validate_credentials(server: &McpServer, secrets: &McpSecrets) -> Result<()> {
     if server.auth == AuthKind::Bearer && secrets.token().is_empty() {
         return Err(Error::bad("Enter a bearer token."));
@@ -774,10 +790,12 @@ impl Mcps {
             return Err(Error::bad("Enter a URL of at most 2000 characters."));
         }
         // Probes reach caller-chosen hosts: record which, never the URL, which may carry a secret.
-        let host = url::Url::parse(input.url.trim())
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
+        let endpoint = url::Url::parse(input.url.trim()).ok();
+        let host = endpoint
+            .as_ref()
+            .and_then(url::Url::host_str)
             .unwrap_or_default();
+        let skip = endpoint.as_ref().is_some_and(url_may_contain_credentials);
         let detail = json!({ "host": host, "allowPrivateNetwork": input.allow_private_network });
         s.store
             .transaction({
@@ -807,6 +825,11 @@ impl Mcps {
                 error: PRIVATE_NETWORK_DISABLED.to_owned(),
                 ..ProbeMcpOutput::default()
             },
+            Ok(Ok(private_network)) if skip => ProbeMcpOutput {
+                skipped: true,
+                private_network,
+                ..ProbeMcpOutput::default()
+            },
             Ok(Ok(private_network)) => {
                 let mut client = crate::mcp_client::Client::anonymous(&server, authorize.clone())?;
                 let inspected = tokio::time::timeout_at(deadline, async {
@@ -831,14 +854,16 @@ impl Mcps {
                         Err(error) if crate::mcp_client::upstream_access_denied(&error) => {
                             output.reachable = true;
                             match crate::mcp_oauth::verify_oauth_metadata(
-                                s,
                                 &server,
                                 &challenge,
                                 authorize.clone(),
                             )
                             .await
                             {
-                                Ok(()) => output.auth = AuthKind::OAuth,
+                                Ok(private_network) => {
+                                    output.auth = AuthKind::OAuth;
+                                    output.private_network |= private_network;
+                                }
                                 Err(error) if requires_private_network(&error) => {
                                     output.private_network = true;
                                     output.error = PRIVATE_NETWORK_DISABLED.to_owned();

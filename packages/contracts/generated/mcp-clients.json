@@ -42,7 +42,7 @@
     "path": "/mcps/{id}/test"
   },
   {
-    "input": "TestMcpInput",
+    "input": "TestMcpAtRevisionInput",
     "method": "POST",
     "name": "testMcpAtRevision",
     "output": "McpView",

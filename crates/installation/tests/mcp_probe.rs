@@ -27,6 +27,10 @@ async fn upstream() -> String {
         .route("/oauth/mcp", post(oauth))
         .route("/catalogue/mcp", post(protected_catalogue))
         .route("/catalogue/resource", get(catalogue_resource))
+        .route(
+            "/.well-known/oauth-protected-resource/catalogue/mcp",
+            get(catalogue_fallback),
+        )
         .route("/legacy-oauth/mcp", post(legacy_oauth))
         .route("/paginated/mcp", post(paginated))
         .route(
@@ -119,6 +123,15 @@ async fn catalogue_resource(State(origin): State<String>) -> Json<Value> {
     Json(json!({
         "resource": format!("{origin}/catalogue/mcp"),
         "authorization_servers": [origin],
+        "scopes_supported": ["catalogue"],
+    }))
+}
+
+async fn catalogue_fallback(State(origin): State<String>) -> Json<Value> {
+    Json(json!({
+        "resource": format!("{origin}/catalogue/mcp"),
+        "authorization_servers": [origin],
+        "scopes_supported": ["fallback"],
     }))
 }
 
@@ -208,6 +221,7 @@ async fn probe_reads_an_anonymous_server_without_saving_it() {
     assert_eq!(
         answered,
         ProbeMcpOutput {
+            skipped: false,
             reachable: true,
             auth: AuthKind::None,
             name: "Fixture Server".into(),
@@ -278,10 +292,30 @@ async fn probes_and_sign_in_follow_advertised_and_well_known_oauth_metadata() {
         let consent = s.mcps.connect(&s, id, "owner").await.unwrap();
         let url = url::Url::parse(consent["url"].as_str().unwrap()).unwrap();
         assert_eq!(url.path(), "/authorize");
+        if path == "catalogue/mcp" {
+            assert!(
+                url.query_pairs()
+                    .any(|(key, value)| key == "scope" && value == "catalogue")
+            );
+        }
         assert!(
             url.query_pairs()
                 .any(|(key, value)| key == "resource" && value == endpoint)
         );
+    }
+}
+
+#[tokio::test]
+async fn probe_defers_urls_with_credential_shapes_until_creation() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let origin = upstream().await;
+    for suffix in ["/open/mcp?token=fixture", "/open/fixture_a1b2c3d4e5f6g7h8"] {
+        let result = probe(&s, format!("{origin}{suffix}"), true).await;
+        assert!(result.skipped);
+        assert!(!result.reachable);
+        assert_eq!(result.tool_count, None);
+        assert!(result.private_network);
     }
 }
 

@@ -652,6 +652,7 @@ fn main() {
     export::<McpInput>(root, &mut generator, Contract::Deserialize);
     export::<McpIdInput>(root, &mut generator, Contract::Deserialize);
     export::<TestMcpInput>(root, &mut generator, Contract::Deserialize);
+    export::<TestMcpAtRevisionInput>(root, &mut generator, Contract::Deserialize);
     export::<UpdateMcpInput>(root, &mut generator, Contract::Deserialize);
     export::<ListMcpsInput>(root, &mut generator, Contract::Deserialize);
     export::<BeginMcpInput>(root, &mut generator, Contract::Deserialize);
@@ -736,7 +737,7 @@ fn main() {
         },
         {
             "name": "testMcpAtRevision",
-            "input": "TestMcpInput",
+            "input": "TestMcpAtRevisionInput",
             "output": "McpView",
             "method": "POST",
             "path": "/mcps/{id}/test-at-revision"

@@ -318,6 +318,18 @@ pub struct TestMcpInput {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestMcpAtRevisionInput {
+    #[serde(deserialize_with = "mcp_id")]
+    #[schemars(with = "Uuid")]
+    pub id: String,
+    #[serde(deserialize_with = "mcp_revision")]
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(type = "number")]
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateMcpInput {
     #[serde(deserialize_with = "mcp_id")]
     #[schemars(with = "Uuid")]
@@ -375,6 +387,9 @@ pub struct ProbeMcpInput {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeMcpOutput {
+    /// The URL may embed credentials, so no HTTP request was sent.
+    #[serde(default)]
+    pub skipped: bool,
     /// The server answered the MCP handshake or asked for credentials.
     pub reachable: bool,
     /// The sign-in the server asks for: none when it answered anonymously.

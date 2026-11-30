@@ -143,8 +143,10 @@ enum class McpFix(val label: String) {
 fun connectionFix(connection: Mcp): McpFix? {
     val health = connectionHealth(connection)
     if (connection.transport == "stdio" || health == McpHealth.OFF) return null
-    if (connection.auth == "bearer" && connection.error == "The MCP server refused access.")
-        return McpFix.REPLACE_TOKEN
+    if (connection.error == "The MCP server refused access.") {
+        if (connection.auth == "bearer") return McpFix.REPLACE_TOKEN
+        if (connection.auth == "none") return McpFix.CHOOSE_SIGN_IN
+    }
     if (health !in setOf(McpHealth.SIGN_IN, McpHealth.CREDENTIALS)) return null
     return when {
         connection.auth == "oauth" -> McpFix.SIGN_IN
@@ -479,6 +481,7 @@ fun McpPageDraft.withPolicy(all: Boolean, tools: List<McpTool>) =
 
 /** Turns [names] on or off; an open policy becomes the explicit list of what stays on. */
 fun McpPageDraft.withTools(names: List<String>, on: Boolean, tools: List<McpTool>): McpPageDraft {
+    if (enabledTools == null && tools.size > MAX_PICKED_TOOLS) return this
     val catalogue = tools.map { it.name }
     val current = enabledTools ?: catalogue
     val picked = (if (on) current + names else current.filter { it !in names }).toSet()

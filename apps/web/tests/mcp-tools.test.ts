@@ -115,6 +115,7 @@ it('names connection health and endpoints the way the list shows them', () => {
   expect(fix({ auth: 'bearer', state: 'error', error: 'The MCP server refused access.' })).toBe('replace-token')
   expect(fix({ auth: 'bearer', state: 'untested', hasToken: false })).toBe('replace-token')
   expect(fix({ auth: 'none', state: 'error' })).toBeNull()
+  expect(fix({ auth: 'none', state: 'error', error: 'The MCP server refused access.' })).toBe('choose-sign-in')
   expect(fix({ transport: 'stdio' })).toBeNull()
   expect(fix({ auth: 'oauth', state: 'connected' })).toBeNull()
   expect(endpointLabel({

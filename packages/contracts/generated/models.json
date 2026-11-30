@@ -11395,6 +11395,11 @@
           "description": "The server answered the MCP handshake or asked for credentials.",
           "type": "boolean"
         },
+        "skipped": {
+          "default": false,
+          "description": "The URL may embed credentials, so no HTTP request was sent.",
+          "type": "boolean"
+        },
         "toolCount": {
           "description": "Tools listed anonymously; null when the server asks for credentials.",
           "format": "uint32",
@@ -11407,6 +11412,7 @@
         }
       },
       "required": [
+        "skipped",
         "reachable",
         "auth",
         "name",
@@ -16019,6 +16025,26 @@
       },
       "required": [
         "maxDiskGiB",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "TestMcpAtRevisionInput": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
         "revision"
       ],
       "type": "object"

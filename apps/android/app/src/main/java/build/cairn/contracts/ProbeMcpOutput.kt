@@ -11,6 +11,7 @@ data class ProbeMcpOutput(
     val name: String,
     val privateNetwork: Boolean,
     val reachable: Boolean,
+    val skipped: Boolean = false,
     val toolCount: Int?,
 ) {
     init {

@@ -93,6 +93,7 @@ let slowConfigTimer: ReturnType<typeof setTimeout> | undefined
 const knownConfigPrivate = reactive(new Map<string, boolean>())
 // Private network access each pasted server was explicitly granted, by key.
 const privateAllowed = reactive(new Map<string, boolean>())
+const createdEndpoints = reactive(new Set<string>())
 
 const busy = ref('')
 const error = ref('')
@@ -101,6 +102,14 @@ function existing(server: McpDraft): McpView | undefined {
   return state.mcps.find(item => server.transport === 'http'
     ? item.transport === 'http' && item.url === server.url
     : item.transport === 'stdio' && item.command === server.command && item.args.join('\u0000') === server.args.join('\u0000'))
+}
+
+function endpointKey(server: McpDraft) {
+  return JSON.stringify(server.transport === 'http' ? ['http', server.url] : ['stdio', server.command, ...server.args])
+}
+
+function alreadyAdded(server: McpDraft) {
+  return createdEndpoints.has(endpointKey(server)) || !!existing(server)
 }
 
 async function inspect(url: string, allowPrivateNetwork: boolean) {
@@ -229,7 +238,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
   }
 
   drafts.value = parsed.value.drafts.map(server => ({ ...server, env: server.env.map(variable => ({ ...variable })) }))
-  chosen.value = drafts.value.filter(server => !existing(server) && !unsupported(server)).map(server => server.key)
+  chosen.value = drafts.value.filter(server => !alreadyAdded(server) && !unsupported(server)).map(server => server.key)
   for (const server of drafts.value.filter(item => item.transport === 'http'))
     detectConfig(server)
 })
@@ -237,7 +246,7 @@ watch(() => parsed.value.kind === 'config' ? JSON.stringify(parsed.value.drafts)
 /** Probes a pasted server, without private network access until the person grants it. */
 function detectConfig(server: McpDraft) {
   // Probes never send credentials: a server with a token is still checked for private access.
-  if (unsupported(server) || existing(server))
+  if (unsupported(server) || alreadyAdded(server))
     return
   detected.set(server.key, 'probing')
   // The 8 s window counts from the latest probe, e.g. one started by allowing private access.
@@ -336,6 +345,15 @@ const detection = computed(() => {
     }
   }
 
+  if (result.skipped) {
+    return {
+      icon: Globe,
+      title: 'Remote server',
+      detail: 'Test after adding this URL',
+      tone: 'text-muted',
+    }
+  }
+
   if (!result.reachable || result.error) {
     return {
       icon: TriangleAlert,
@@ -378,7 +396,7 @@ const choices = computed(() => [
 
 const missingSingle = computed(() => env.value.filter(variable => variable.key.trim() && variable.missing && !variable.value).length)
 const duplicateSingle = computed(() => hasDuplicateEnvironment(env.value))
-const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && !existing(server) && !unsupported(server)))
+const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && !alreadyAdded(server) && !unsupported(server)))
 const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
 const missingConfig = computed(() => selectedDrafts.value.reduce((count, server) => count + server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0), 0))
 // The detected sign-in decides what is saved for each server: wait for it.
@@ -508,15 +526,17 @@ async function addConfig() {
     const authKind = server.token ? 'bearer' : detection?.reachable ? detection.auth : 'none'
     return {
       key: server.key,
+      endpoint: endpointKey(server),
       payload: input(server, authKind === 'bearer' ? { auth: authKind, token: server.token } : { auth: authKind }),
     }
   })
 
   const added: string[] = []
   try {
-    for (const { key, payload } of requests) {
+    for (const { key, endpoint, payload } of requests) {
       const created = await createMcp(api, payload)
       added.push(created.id)
+      createdEndpoints.add(endpoint)
       // A retry after a failure must not create this server again.
       chosen.value = chosen.value.filter(item => item !== key)
       if (created.auth !== 'oauth') {
@@ -757,13 +777,13 @@ function endpoint(server: McpDraft) {
             v-for="server in drafts"
             :key="server.key"
             class="grid grid-cols-[18px_32px_minmax(0,1fr)_auto] items-center gap-3 border-b border-line px-3.5 py-3 last:border-b-0"
-            :class="existing(server) || unsupported(server) ? 'opacity-55' : ''"
+            :class="alreadyAdded(server) || unsupported(server) ? 'opacity-55' : ''"
           >
             <input
               type="checkbox"
               class="size-4.25"
-              :checked="chosen.includes(server.key) && !existing(server) && !unsupported(server)"
-              :disabled="!!existing(server) || unsupported(server)"
+              :checked="chosen.includes(server.key) && !alreadyAdded(server) && !unsupported(server)"
+              :disabled="alreadyAdded(server) || unsupported(server)"
               :aria-label="`Add ${server.name}`"
               @change="toggle(server.key)"
             >
@@ -772,14 +792,14 @@ function endpoint(server: McpDraft) {
               <input
                 v-model="server.name"
                 class="h-auto! border-0! bg-transparent! p-0! text-[13px]! font-semibold shadow-none!"
-                :disabled="!!existing(server) || unsupported(server)"
+                :disabled="alreadyAdded(server) || unsupported(server)"
                 :aria-label="`Name of ${server.key || 'server'}`"
                 maxlength="100"
               >
               <span class="mt-0.5 block truncate font-mono text-2xs text-muted">{{ endpoint(server) }}</span>
             </span>
             <span class="text-2xs font-semibold">
-              <span v-if="existing(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
+              <span v-if="alreadyAdded(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
               <span v-else-if="server.legacySse" class="rounded-full bg-hover px-2 py-0.75 text-muted" title="Cairn connects to Streamable HTTP servers; this one uses the legacy SSE transport.">SSE not supported</span>
               <span v-else-if="hasConfigPlaceholders(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Placeholders</span>
               <span v-else-if="hasDuplicateEnvironment(server.env)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Duplicate variables</span>
@@ -787,17 +807,18 @@ function endpoint(server: McpDraft) {
               <span v-else-if="needsPrivate(server) && !privateAllowed.get(server.key)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
               <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
               <span v-else-if="detected.get(server.key) === 'probing'" class="text-muted">Checking…</span>
+              <span v-else-if="probeOf(server.key)?.skipped" class="text-muted">Test after adding</span>
               <span v-else-if="probeOf(server.key) && (!probeOf(server.key)!.reachable || probeOf(server.key)!.error)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning" :title="probeOf(server.key)!.error || undefined">Unreachable</span>
               <span v-else-if="!server.token && probeOf(server.key)?.reachable && probeOf(server.key)?.auth === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
             </span>
-            <p v-if="!existing(server) && hasConfigPlaceholders(server)" class="col-span-2 col-start-3 text-2xs text-muted">
+            <p v-if="!alreadyAdded(server) && hasConfigPlaceholders(server)" class="col-span-2 col-start-3 text-2xs text-muted">
               Replace URL or command placeholders in the pasted JSON.
             </p>
-            <p v-else-if="!existing(server) && hasDuplicateEnvironment(server.env)" class="col-span-2 col-start-3 text-2xs text-muted">
+            <p v-else-if="!alreadyAdded(server) && hasDuplicateEnvironment(server.env)" class="col-span-2 col-start-3 text-2xs text-muted">
               Use a unique name for each environment variable in the pasted JSON.
             </p>
-            <template v-if="!existing(server) && !unsupported(server)">
+            <template v-if="!alreadyAdded(server) && !unsupported(server)">
               <p
                 v-if="probeOf(server.key) && (!probeOf(server.key)!.reachable || probeOf(server.key)!.error) && !(needsPrivate(server) && !privateAllowed.get(server.key))"
                 class="col-span-2 col-start-3 m-0 text-2xs text-warning phone:col-span-3 phone:col-start-2"

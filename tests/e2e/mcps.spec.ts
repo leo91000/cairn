@@ -585,6 +585,78 @@ test('a late probe leaves an import in progress on the submitted sign-in setting
   }
 })
 
+test('editing a partial import keeps acknowledged servers out of the retry', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  let staleList = false
+  await page.route(/\/mcps$/, async (route) => {
+    const request = route.request()
+    if (request.method() === 'GET' && staleList)
+      return route.fulfill({ status: 502, json: { error: 'List unavailable' } })
+    if (request.method() === 'POST') {
+      if (request.postDataJSON().name === 'Import Committed')
+        staleList = true
+      if (request.postDataJSON().name === 'Import Broken')
+        return route.fulfill({ status: 502, json: { error: 'Fixture import failed' } })
+    }
+
+    await route.continue()
+  })
+  await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const first = { command: 'printf', args: ['committed'] }
+  await paste.fill(JSON.stringify({
+    mcpServers: {
+      'import-committed': first,
+      'import-broken': { command: 'printf', args: ['broken'] },
+    },
+  }))
+  await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+  await expect(dialog.getByText('Fixture import failed')).toBeVisible()
+
+  await paste.fill(JSON.stringify({
+    mcpServers: {
+      'import-alias': first,
+      'import-fixed': { command: 'printf', args: ['fixed'] },
+    },
+  }))
+  await expect(dialog.getByLabel('Add Import Alias', { exact: true })).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  const saved = await workspace.api('/api/mcps') as { name: string }[]
+  expect(saved.filter(item => ['Import Committed', 'Import Alias', 'Import Fixed'].includes(item.name)).map(item => item.name).sort()).toEqual(['Import Committed', 'Import Fixed'])
+})
+
+test('a large catalogue requires the explicit tool policy before editing individual tools', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const created = await workspace.api('/api/mcps', 'POST', {
+    name: 'Large catalogue',
+    url: 'https://large.example.test/mcp',
+  })
+  await page.route(/\/mcps$/, async (route) => {
+    const response = await route.fetch()
+    const { mcps } = await response.json()
+    const item = mcps.find((mcp: { id: string }) => mcp.id === created.id)
+    item.tools = Array.from({ length: 501 }, (_, index) => ({
+      name: `tool_${index}`,
+      description: '',
+      inputSchema: null,
+    }))
+    await route.fulfill({ response, json: { mcps } })
+  })
+  await page.goto(workspacePath(`/mcps/${created.id}?section=tools`))
+  await authenticateWorkspace(page)
+  const tool = page.locator('.mcp-tool').filter({ has: page.getByText('tool_0', { exact: true }) }).getByRole('checkbox')
+  await expect(tool).toBeChecked()
+  await expect(tool).toBeDisabled()
+  await page.getByRole('radio', { name: /Only the tools I pick/ }).click()
+  await expect(tool).not.toBeChecked()
+  await expect(tool).toBeEnabled()
+})
+
 test('removing credentials preserves pending values and still detects concurrent edits', async ({ page, workspace }) => {
   const settings = {
     name: 'Revision fixture',

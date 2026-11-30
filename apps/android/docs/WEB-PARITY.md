@@ -99,7 +99,7 @@ detected sign-in, the private-network switch appears for private server or OAuth
 adding until allowed, and adding waits for the probe since the detected sign-in decides what is
 saved, for at most 8 seconds: a slow server can then be added with the sign-in chosen, and a
 late answer still updates the detection; a URL edited or replaced before its probe is not
-probed; a probe error is shown even when the server answered, and the private-network switch stays
+probed. URLs with a query or token-shaped path are tested after adding. A probe error is shown even when the server answered, and the private-network switch stays
 visible while a new probe runs. A URL or command already used by a connection the list shows gets
 a warning that adding it creates a
 second connection. Commands get their environment rows, and editing the command keeps the values already

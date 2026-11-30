@@ -5,7 +5,7 @@ import build.cairn.app.data.CairnApi
 import build.cairn.app.data.segment
 import kotlinx.serialization.json.encodeToJsonElement
 
-suspend fun CairnApi.testMcpAtRevision(input: TestMcpInput): McpView =
+suspend fun CairnApi.testMcpAtRevision(input: TestMcpAtRevisionInput): McpView =
     send(
         "POST",
         "/mcps/${segment(input.id)}/test-at-revision",

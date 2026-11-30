@@ -53,12 +53,7 @@ fn content_type(value: &'static str) -> HeaderMap {
     )])
 }
 
-async fn get(
-    _s: &Service,
-    server: &McpServer,
-    url: &str,
-    authorize: Authorization,
-) -> Result<Value> {
+async fn get(server: &McpServer, url: &str, authorize: Authorization) -> Result<network::Response> {
     authorize.recheck().await?;
     let response = network::fetch(
         url,
@@ -71,7 +66,7 @@ async fn get(
     if !(200..300).contains(&response.status) {
         return Err(Error::bad_gateway("OAuth metadata is unavailable."));
     }
-    response.json()
+    Ok(response)
 }
 
 fn valid_url(server: &McpServer, value: &str) -> Result<url::Url> {
@@ -115,12 +110,17 @@ fn advertised_metadata(headers: &HeaderMap) -> Result<Option<String>> {
         .map_err(|_| Error::bad("Unsupported authorization URL."))
 }
 
+struct DiscoveryAdvertisement {
+    metadata: Option<String>,
+    denied: bool,
+}
+
 /// Probes without credentials for a resource metadata challenge.
 async fn probe(
     server: &McpServer,
     endpoint: &str,
     authorize: Authorization,
-) -> Result<Option<String>> {
+) -> Result<DiscoveryAdvertisement> {
     authorize.recheck().await?;
     let probe = Frame::strict(Message::Request {
         id: 1,
@@ -140,29 +140,34 @@ async fn probe(
     )
     .await?;
     // Discovery can be public even when individual tools require OAuth.
-    if !(200..300).contains(&response.status) && !matches!(response.status, 401 | 403) {
+    let denied = matches!(response.status, 401 | 403);
+    if !(200..300).contains(&response.status) && !denied {
         return Err(Error::bad(
             "The server did not request OAuth. Use Test connection or choose no authentication.",
         ));
     }
-    advertised_metadata(&response.headers)
+    Ok(DiscoveryAdvertisement {
+        metadata: advertised_metadata(&response.headers)?,
+        denied,
+    })
 }
 
 struct ProtectedResourceMetadata {
     url: String,
     document: Value,
     authorization_server: String,
+    private_network: bool,
 }
 
 async fn resource_document(
-    s: &Service,
     server: &McpServer,
     url: &str,
     expected_resource: &str,
     equivalent_root: Option<&str>,
     authorize: Authorization,
 ) -> Result<ProtectedResourceMetadata> {
-    let document = get(s, server, url, authorize).await?;
+    let response = get(server, url, authorize).await?;
+    let document = response.json()?;
     let resource = text(&document, "resource");
     valid_url(server, resource)?;
     if resource != expected_resource && equivalent_root != Some(resource) {
@@ -181,13 +186,13 @@ async fn resource_document(
         url: url.to_owned(),
         document,
         authorization_server,
+        private_network: response.private_network,
     })
 }
 
 /// Try advertised metadata first. Without an advertised URL, validate each
 /// well-known candidate before accepting it (RFC 9728 §3.3).
 async fn protected_resource(
-    s: &Service,
     server: &McpServer,
     endpoint: &url::Url,
     probe_url: &str,
@@ -195,7 +200,7 @@ async fn protected_resource(
     authorize: Authorization,
 ) -> Result<ProtectedResourceMetadata> {
     if let Some(url) = advertised {
-        return resource_document(s, server, &url, probe_url, None, authorize).await;
+        return resource_document(server, &url, probe_url, None, authorize).await;
     }
 
     let origin = &endpoint[..url::Position::BeforePath];
@@ -215,7 +220,6 @@ async fn protected_resource(
         }
     });
     let candidate = resource_document(
-        s,
         server,
         &metadata_url,
         probe_url,
@@ -227,46 +231,37 @@ async fn protected_resource(
         return candidate;
     }
     let root_with_slash = format!("{origin}/");
-    resource_document(s, server, &root, origin, Some(&root_with_slash), authorize)
+    resource_document(server, &root, origin, Some(&root_with_slash), authorize)
         .await
         .or(candidate)
 }
 
-/// Whether an endpoint that refused anonymous access offers OAuth sign-in:
-/// it publishes protected resource metadata naming an authorization server.
+/// Verify the OAuth metadata and report whether its endpoints need private network access.
 pub(crate) async fn verify_oauth_metadata(
-    s: &Service,
     server: &McpServer,
     challenge: &HeaderMap,
     authorize: Authorization,
-) -> Result<()> {
+) -> Result<bool> {
     let (endpoint, resource) = resource_endpoint(server)?;
     let advertised = match advertised_metadata(challenge)? {
         Some(url) => Some(url),
         // A public discovery response can advertise OAuth independently of the denial.
         None => probe(server, &resource, authorize.clone())
             .await
-            .unwrap_or_default(),
+            .ok()
+            .and_then(|advertisement| advertisement.metadata),
     };
-    let metadata = protected_resource(
-        s,
-        server,
-        &endpoint,
-        &resource,
-        advertised,
-        authorize.clone(),
-    )
-    .await?;
-    if !server.allow_private_network {
-        authorize.recheck().await?;
-        if network::private_endpoint(&metadata.authorization_server)
+    let metadata =
+        protected_resource(server, &endpoint, &resource, advertised, authorize.clone()).await?;
+    authorize.recheck().await?;
+    let private_network = metadata.private_network
+        || network::private_endpoint(&metadata.authorization_server)
             .await
-            .is_ok_and(|private| private)
-        {
-            return Err(network::private_network_disabled());
-        }
+            .is_ok_and(|private| private);
+    if private_network && !server.allow_private_network {
+        return Err(network::private_network_disabled());
     }
-    Ok(())
+    Ok(private_network)
 }
 
 fn resource_endpoint(server: &McpServer) -> Result<(url::Url, String)> {
@@ -289,24 +284,17 @@ fn resource_endpoint(server: &McpServer) -> Result<(url::Url, String)> {
 }
 
 async fn protected_resource_of(
-    s: &Service,
     server: &McpServer,
     authorize: Authorization,
 ) -> Result<ProtectedResourceMetadata> {
     let (endpoint, resource) = resource_endpoint(server)?;
-    let (initial, tried_well_known) = match probe(server, &resource, authorize.clone()).await {
-        Ok(Some(url)) => {
-            return protected_resource(s, server, &endpoint, &resource, Some(url), authorize).await;
+    let initial_error = match probe(server, &resource, authorize.clone()).await {
+        Ok(DiscoveryAdvertisement { metadata, denied }) if denied || metadata.is_some() => {
+            return protected_resource(server, &endpoint, &resource, metadata, authorize).await;
         }
-        Ok(None) => (
-            protected_resource(s, server, &endpoint, &resource, None, authorize.clone()).await,
-            true,
-        ),
-        Err(error) => (Err(error), false),
+        Ok(_) => None,
+        Err(error) => Some(error),
     };
-    if initial.is_ok() {
-        return initial;
-    }
 
     // A server may advertise metadata only on legacy initialize or a protected
     // catalogue request. Reproduce that request anonymously, as the pre-save probe does.
@@ -319,17 +307,17 @@ async fn protected_resource_of(
     .await;
     let challenge = client.take_auth_challenge();
     let _ = timeout_at(deadline, client.close_catalog_refresh()).await;
-    let Ok(Err(error)) = result else {
-        return initial;
+    let denied =
+        matches!(result, Ok(Err(error)) if crate::mcp_client::upstream_access_denied(&error));
+    if !denied && let Some(error) = initial_error {
+        return Err(error);
+    }
+    let advertised = if denied {
+        advertised_metadata(&challenge)?
+    } else {
+        None
     };
-    if !crate::mcp_client::upstream_access_denied(&error) {
-        return initial;
-    }
-    let advertised = advertised_metadata(&challenge)?;
-    if advertised.is_none() && tried_well_known {
-        return initial;
-    }
-    protected_resource(s, server, &endpoint, &resource, advertised, authorize).await
+    protected_resource(server, &endpoint, &resource, advertised, authorize).await
 }
 
 async fn discover(
@@ -337,10 +325,9 @@ async fn discover(
     server: &McpServer,
     authorize: Authorization,
 ) -> Result<OAuthDiscovery> {
-    let resource = protected_resource_of(s, server, authorize.clone()).await?;
+    let resource = protected_resource_of(server, authorize.clone()).await?;
     let metadata =
-        authorization_metadata(s, server, &resource.authorization_server, authorize.clone())
-            .await?;
+        authorization_metadata(server, &resource.authorization_server, authorize.clone()).await?;
     let discovery = OAuthDiscovery {
         authorization_server_url: resource.authorization_server,
         resource_metadata_url: resource.url,
@@ -361,7 +348,6 @@ async fn discover(
 }
 
 async fn authorization_metadata(
-    s: &Service,
     server: &McpServer,
     issuer: &str,
     authorize: Authorization,
@@ -376,7 +362,10 @@ async fn authorization_metadata(
     ];
     let mut metadata = None;
     for url in urls {
-        if let Ok(value) = get(s, server, &url, authorize.clone()).await {
+        if let Ok(value) = get(server, &url, authorize.clone())
+            .await
+            .and_then(|response| response.json())
+        {
             metadata = Some(value);
             break;
         }
@@ -1097,7 +1086,7 @@ impl Mcps {
         // Re-discover the issuer metadata before exchanging the code, binding it to
         // the issuer recorded at redirect time instead of trusting callback input.
         let metadata =
-            authorization_metadata(s, server, expected, Authorization::new(s, |_| Ok(()))).await?;
+            authorization_metadata(server, expected, Authorization::new(s, |_| Ok(()))).await?;
         if metadata["issuer"] != discovery.authorization_server_metadata["issuer"] {
             return Err(Error::bad(
                 "OAuth authorization server changed during sign-in.",

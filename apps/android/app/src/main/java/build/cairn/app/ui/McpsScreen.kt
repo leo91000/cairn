@@ -34,7 +34,7 @@ import build.cairn.app.data.*
 import build.cairn.contracts.BeginMcpInput
 import build.cairn.contracts.ListMcpsInput
 import build.cairn.contracts.McpIdInput
-import build.cairn.contracts.TestMcpInput
+import build.cairn.contracts.TestMcpAtRevisionInput
 import build.cairn.contracts.beginMcpConnection
 import build.cairn.contracts.cancelMcpConnection
 import build.cairn.contracts.listMcps
@@ -176,7 +176,7 @@ internal fun Mcp.signInLabel() =
 internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? = null): Mcp {
     val result =
         if (revision == null) api.testMcp(McpIdInput(id))
-        else api.testMcpAtRevision(TestMcpInput(id, revision))
+        else api.testMcpAtRevision(TestMcpAtRevisionInput(id, revision))
     refresh()
     notify(
         if (result.state == "connected")

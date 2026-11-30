@@ -6,8 +6,12 @@ import type { AuthKind } from './AuthKind'
  */
 export interface ProbeMcpOutput {
 /**
- * The server answered the MCP handshake or asked for credentials.
+ * The URL may embed credentials, so no HTTP request was sent.
  */
+  skipped: boolean
+  /**
+   * The server answered the MCP handshake or asked for credentials.
+   */
   reachable: boolean
   /**
    * The sign-in the server asks for: none when it answered anonymously.

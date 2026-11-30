@@ -102,6 +102,7 @@ pub struct Response {
     pub status: u16,
     pub headers: reqwest::header::HeaderMap,
     pub bytes: Vec<u8>,
+    pub private_network: bool,
 }
 
 impl Response {
@@ -208,7 +209,8 @@ pub(crate) async fn fetch_with_response_limit(
         if addresses.iter().any(|a| metadata(a.ip())) {
             return Err(Error::bad("Instance metadata endpoints are unavailable."));
         }
-        if !allow_private && needs_private_network(&url, &addresses) {
+        let private_network = needs_private_network(&url, &addresses);
+        if !allow_private && private_network {
             return Err(private_network_disabled());
         }
         // DNS and network policy are checked on every request, before consulting
@@ -240,6 +242,7 @@ pub(crate) async fn fetch_with_response_limit(
                 status,
                 headers,
                 bytes: Vec::new(),
+                private_network,
             });
         }
         let event_stream = is_event_stream(&headers);
@@ -274,6 +277,7 @@ pub(crate) async fn fetch_with_response_limit(
             status,
             headers,
             bytes,
+            private_network,
         })
     })
     .await

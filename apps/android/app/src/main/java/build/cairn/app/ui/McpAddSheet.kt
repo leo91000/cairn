@@ -32,7 +32,7 @@ import build.cairn.contracts.McpEnvironment
 import build.cairn.contracts.McpInput
 import build.cairn.contracts.ProbeMcpInput
 import build.cairn.contracts.ProbeMcpOutput
-import build.cairn.contracts.TestMcpInput
+import build.cairn.contracts.TestMcpAtRevisionInput
 import build.cairn.contracts.createMcp
 import build.cairn.contracts.probeMcp
 import build.cairn.contracts.testMcpAtRevision
@@ -112,6 +112,12 @@ private fun sha256(value: String): String =
         "%02x".format(it)
     }
 
+private fun McpDraft.endpointKey(): String {
+    val parts =
+        if (transport == "http") listOf(transport, url) else listOf(transport, command) + args
+    return sha256(wireJson.encodeToString(ListSerializer(String.serializer()), parts))
+}
+
 private fun urlOrigin(url: String): String =
     url.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}:${it.port}" }.orEmpty()
 
@@ -177,6 +183,11 @@ internal fun McpAddSheet(
         rememberSaveable(saver = jsonStateSaver(SetSerializer(String.serializer()))) {
             mutableStateOf(emptySet())
         }
+    // Keep acknowledgements when a partial import cannot refresh or the paste is edited.
+    var createdEndpoints by
+        rememberSaveable(saver = jsonStateSaver(SetSerializer(String.serializer()))) {
+            mutableStateOf(emptySet())
+        }
     var detected by remember { mutableStateOf(emptyMap<String, ProbeMcpOutput?>()) }
     // Private network access each pasted server was explicitly granted, by key: never implied.
     var privateAllowed by
@@ -208,6 +219,9 @@ internal fun McpAddSheet(
         if (server.transport == "http") it.transport == "http" && it.url == server.url
         else it.transport == "stdio" && it.command == server.command && it.args == server.args
     }
+
+    fun alreadyAdded(server: McpDraft) =
+        server.endpointKey() in createdEndpoints || existing(server) != null
 
     fun resetSignIn() {
         auth = "none"
@@ -311,7 +325,7 @@ internal fun McpAddSheet(
     fun detectConfig(server: McpDraft, allowed: Boolean) {
         // Probes never send credentials: a server with a token is still checked for private
         // access. Already-added servers and servers Cairn cannot connect to are not probed.
-        if (server.transport != "http" || server.unsupported() || existing(server) != null) return
+        if (server.transport != "http" || server.unsupported() || alreadyAdded(server)) return
         val current = generation
         val sequence = (probeSequences[server.key] ?: 0) + 1
         probeSequences[server.key] = sequence
@@ -367,8 +381,7 @@ internal fun McpAddSheet(
             appliedConfig = signature
             drafts = list
             configNames = emptyMap()
-            chosen =
-                list.filter { existing(it) == null && !it.unsupported() }.map { it.key }.toSet()
+            chosen = list.filter { !alreadyAdded(it) && !it.unsupported() }.map { it.key }.toSet()
             privateAllowed = emptyMap()
         }
         list.forEach { detectConfig(it, allowed = privateAllowed[it.key] == true) }
@@ -395,7 +408,7 @@ internal fun McpAddSheet(
     val privateAddress =
         single?.transport == "http" &&
             (looksPrivate(single.url) || allowPrivate || (probe?.privateNetwork ?: knownPrivate))
-    val selected = drafts.filter { it.key in chosen && existing(it) == null && !it.unsupported() }
+    val selected = drafts.filter { it.key in chosen && !alreadyAdded(it) && !it.unsupported() }
     val testsCommands = single?.transport == "stdio" || selected.any { it.transport == "stdio" }
     val duplicateSingle = hasDuplicateEnvironment(env)
     val missingSingle = env.count { it.key.isNotBlank() && it.missing && it.value.isEmpty() }
@@ -511,27 +524,31 @@ internal fun McpAddSheet(
         val requests = selected.map { server ->
             val found = detected[server.key]?.takeIf { it.reachable }?.auth
             val kind = if (server.token.isNotEmpty()) "bearer" else found ?: "none"
-            server.key to
+            Triple(
+                server.key,
+                server.endpointKey(),
                 server.input(
                     auth = kind,
                     allowPrivateNetwork =
                         server.transport == "http" && privateAllowed[server.key] == true,
                     token = server.token.takeIf { kind == "bearer" },
-                )
+                ),
+            )
         }
 
         val added = mutableListOf<String>()
         try {
-            for ((key, payload) in requests) {
+            for ((key, endpoint, payload) in requests) {
                 progress = "Ajout de ${payload.name}…"
                 val created = api.createMcp(payload)
                 added += created.id
+                createdEndpoints = createdEndpoints + endpoint
                 // A retry after a failure must not create this server again.
                 chosen = chosen - key
                 if (created.auth != "oauth") {
                     progress = "Test de ${payload.name}…"
                     try {
-                        api.testMcpAtRevision(TestMcpInput(created.id, created.revision))
+                        api.testMcpAtRevision(TestMcpAtRevisionInput(created.id, created.revision))
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                     }
@@ -626,6 +643,12 @@ internal fun McpAddSheet(
                                 Detection(
                                     "Serveur distant",
                                     host,
+                                    MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            result.skipped ->
+                                Detection(
+                                    "Serveur distant",
+                                    "Test après l’ajout",
                                     MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             // An error is said even when the server answered.
@@ -843,7 +866,7 @@ internal fun McpAddSheet(
                                 enabled = editable,
                                 unavailable =
                                     when {
-                                        existing(server) != null -> "Déjà ajouté"
+                                        alreadyAdded(server) -> "Déjà ajouté"
                                         server.legacySse -> "SSE non pris en charge"
                                         server.hasConfigPlaceholders() -> "Valeurs à remplacer"
                                         hasDuplicateEnvironment(server.env) -> "Variables en double"
@@ -859,7 +882,7 @@ internal fun McpAddSheet(
                                 },
                                 checked =
                                     server.key in chosen &&
-                                        existing(server) == null &&
+                                        !alreadyAdded(server) &&
                                         !server.unsupported(),
                                 detection = detected[server.key],
                                 checking =
@@ -1078,6 +1101,7 @@ private fun ImportRow(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                detection?.skipped == true -> Text("Test après l’ajout")
                 probeFailed -> Pill("Injoignable", signal.warningSoft, signal.warning)
                 server.token.isEmpty() &&
                     detection?.reachable == true &&

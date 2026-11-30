@@ -1103,6 +1103,11 @@ private fun ToolsSection(
         }
     }
     val picked = draft.enabledTools
+    val canToggle = picked != null || tools.size <= MAX_PICKED_TOOLS
+    if (!canToggle)
+        Note(
+            "Choisissez « Seulement ceux que je choisis » pour sélectionner jusqu’à $MAX_PICKED_TOOLS outils."
+        )
     if (picked != null && (picked.size > MAX_PICKED_TOOLS || tools.size > MAX_PICKED_TOOLS)) {
         val over = picked.size > MAX_PICKED_TOOLS
         Text(
@@ -1207,7 +1212,7 @@ private fun ToolsSection(
                             Modifier.semantics {
                                 contentDescription = "Tous les outils ${group.label}"
                             },
-                            enabled = !busy,
+                            enabled = !busy && canToggle,
                         )
                         Text(
                             group.label,
@@ -1231,7 +1236,11 @@ private fun ToolsSection(
                 }
                 if (open || groups.size == 1)
                     group.tools.forEach { tool ->
-                        ToolRow(tool, toolEnabled(draft.enabledTools, tool.name), !busy) { on ->
+                        ToolRow(
+                            tool,
+                            toolEnabled(draft.enabledTools, tool.name),
+                            !busy && canToggle,
+                        ) { on ->
                             change(draft.withTools(listOf(tool.name), on, tools))
                         }
                     }

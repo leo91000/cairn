@@ -345,8 +345,11 @@ function setPolicy(all: boolean) {
 }
 
 const overPicked = computed(() => (draft.value.enabledTools?.length ?? 0) > MAX_PICKED_TOOLS)
+const canToggleTools = computed(() => draft.value.enabledTools !== null || (connection.value?.tools.length ?? 0) <= MAX_PICKED_TOOLS)
 
 function setTools(names: string[], on: boolean) {
+  if (!canToggleTools.value)
+    return
   const catalogue = connection.value?.tools.map(tool => tool.name) ?? []
   const current = draft.value.enabledTools ?? catalogue
   const picked = new Set(on ? [...current, ...names] : current.filter(name => !names.includes(name)))
@@ -1045,6 +1048,9 @@ const accountState = computed(() => {
             >
               {{ draft.enabledTools.length }} of at most {{ MAX_PICKED_TOOLS }} tools picked. To give agents more, choose « All tools, including new ones ».
             </p>
+            <p v-if="!canToggleTools" class="text-xs text-muted">
+              Choose « Only the tools I pick » to select up to {{ MAX_PICKED_TOOLS }} tools.
+            </p>
             <div v-if="connection.tools.length" class="flex flex-wrap items-center gap-2">
               <label class="search-field flex h-9 min-w-50 flex-1 flex-row items-center gap-2 rounded-lg border border-line bg-raised px-3 text-subtle">
                 <Icon :name="Search" :size="15" /><input
@@ -1104,6 +1110,7 @@ const accountState = computed(() => {
                     :checked="groupState(group.tools.map(tool => tool.name)).checked"
                     :indeterminate="groupState(group.tools.map(tool => tool.name)).indeterminate"
                     :aria-label="`All ${group.label} tools`"
+                    :disabled="!canToggleTools"
                     class="size-4"
                     @click.stop
                     @change="setTools(group.tools.map(tool => tool.name), ($event.target as HTMLInputElement).checked)"
@@ -1117,6 +1124,7 @@ const accountState = computed(() => {
                     type="checkbox"
                     class="mt-0.5 size-4"
                     :checked="toolEnabled(draft, tool.name)"
+                    :disabled="!canToggleTools"
                     @change="setTools([tool.name], ($event.target as HTMLInputElement).checked)"
                   >
                   <span class="min-w-0">

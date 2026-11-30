@@ -20,10 +20,36 @@ async fn advertised_private_metadata_requires_the_private_network_grant() {
         HeaderValue::from_static(r#"Bearer resource_metadata="https://127.0.0.1/metadata""#),
     );
 
-    let error = verify_oauth_metadata(&s, &server, &challenge, Authorization::new(&s, |_| Ok(())))
+    let error = verify_oauth_metadata(&server, &challenge, Authorization::new(&s, |_| Ok(())))
         .await
         .unwrap_err();
     assert!(network::requires_private_network(&error));
+
+    let (origin, _task) = common::serve_locally(axum::Router::new().route(
+        "/metadata",
+        axum::routing::get(|| async {
+            axum::Json(json!({
+                "resource": "https://public.example.test/mcp",
+                "authorization_servers": ["https://issuer.example.test/"],
+            }))
+        }),
+    ))
+    .await;
+    challenge.insert(
+        reqwest::header::WWW_AUTHENTICATE,
+        format!(r#"Bearer resource_metadata="{origin}/metadata""#)
+            .parse()
+            .unwrap(),
+    );
+    let allowed = McpServer {
+        allow_private_network: true,
+        ..server
+    };
+    assert!(
+        verify_oauth_metadata(&allowed, &challenge, Authorization::new(&s, |_| Ok(())))
+            .await
+            .unwrap()
+    );
 }
 
 async fn publish_fixture(s: &Service, origin: &str, installation: &str) -> String {

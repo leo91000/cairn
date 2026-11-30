@@ -133,8 +133,13 @@ export function connectionFix(connection: HealthFields & Pick<McpView, 'transpor
   const health = connectionHealth(connection)
   if (connection.transport === 'stdio' || health === 'off')
     return null
-  if (connection.auth === 'bearer' && connection.error === 'The MCP server refused access.')
-    return 'replace-token'
+  if (connection.error === 'The MCP server refused access.') {
+    if (connection.auth === 'bearer')
+      return 'replace-token'
+    if (connection.auth === 'none')
+      return 'choose-sign-in'
+  }
+
   if (!['sign-in', 'credentials'].includes(health))
     return null
   if (connection.auth === 'oauth')

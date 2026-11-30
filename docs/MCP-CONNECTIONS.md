@@ -11,6 +11,8 @@ unique name for each environment variable in the form. Adding a command starts
 its test in the installation manager’s home directory. Agents run the command
 in their own runtime when they use the connection.
 
+Cairn tests URLs with a query or a token-shaped path after they are added.
+
 For the manager’s inbound `/mcp` endpoint, see [MCP.md](MCP.md).
 
 The MCPs list shows connections that need someone first, with the reason and the

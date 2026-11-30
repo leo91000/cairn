@@ -1277,13 +1277,11 @@ pub async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
                 ("DELETE", ["mcps", id]) => ("delete_mcp", json!({"id":id})),
                 ("POST", ["mcps", id, "test"]) => ("test_mcp", json!({"id":id})),
                 ("POST", ["mcps", id, "test-at-revision"]) => {
-                    let command: cairn_contracts::TestMcpInput =
+                    let command: cairn_contracts::TestMcpAtRevisionInput =
                         serde_json::from_value(input.body.clone())
                             .map_err(|e| Error::bad(e.to_string()))?;
-                    if command.id != *id || command.revision.is_none() {
-                        return Err(Error::bad(
-                            "Provide the connection ID and revision to test.",
-                        ));
+                    if command.id != *id {
+                        return Err(Error::bad("Connection identity does not match the path."));
                     }
                     ("test_mcp", input.body.clone())
                 }
