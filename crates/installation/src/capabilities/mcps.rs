@@ -267,13 +267,20 @@ impl McpOperation {
                                 db.save_mcp_credentials(&input.id, &ciphertext)
                             })
                             .await?;
-                        Ok(serde_json::to_value(McpMutationOutput { completed: true })?)
+                        Ok(serde_json::to_value(McpMutationOutput {
+                            completed: true,
+                            revision: None,
+                        })?)
                     }
                     _ => {
-                        s.mcps
+                        let revision = s
+                            .mcps
                             .disconnect_live(s, &input.id, self.name == "delete_mcp", authorize)
                             .await?;
-                        Ok(serde_json::to_value(McpMutationOutput { completed: true })?)
+                        Ok(serde_json::to_value(McpMutationOutput {
+                            completed: true,
+                            revision,
+                        })?)
                     }
                 }
             }

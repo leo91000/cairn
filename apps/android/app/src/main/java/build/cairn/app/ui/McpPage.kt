@@ -419,20 +419,25 @@ private fun McpPage(
                     notify("MCP supprimé")
                     back()
                 } else {
-                    api.disconnectMcp(McpIdInput(connection.id))
+                    val removed = api.disconnectMcp(McpIdInput(connection.id))
                     removing = null
-                    try {
-                        refresh()
-                    } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException) throw e
-                    }
+                    val refreshed =
+                        try {
+                            refresh()
+                            true
+                        } catch (e: Exception) {
+                            if (e is kotlinx.coroutines.CancellationException) throw e
+                            false
+                        }
                     // Only advance the draft past our own removal. An intervening edit must
                     // still conflict.
                     val fresh = vm.state.value.mcps.find { it.id == connection.id }
                     val current = editing
                     if (
-                        fresh != null &&
-                            fresh.revision == current.baseline.revision + 1 &&
+                        refreshed &&
+                            fresh != null &&
+                            fresh.revision == removed.revision &&
+                            removed.revision == current.baseline.revision + 1 &&
                             current.draft.changes(current.baseline).isNotEmpty()
                     ) {
                         editing = McpPageEdit(fresh, current.draft.rebased(fresh))

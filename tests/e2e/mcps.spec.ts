@@ -1046,6 +1046,47 @@ isolatedWorkspaceTest('successful removals close their confirmations even if the
   expect(mutations).toBe(2)
 })
 
+isolatedWorkspaceTest('a stale list after credential removal does not rebase a draft to an intervening edit', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const name = 'Draft with intervening edit'
+  const settings = {
+    name,
+    transport: 'stdio',
+    url: '',
+    command: 'node',
+    args: ['fixture.js'],
+    auth: 'none',
+    clientId: '',
+    scopes: '',
+    allowPrivateNetwork: false,
+    enabled: true,
+    enabledTools: null,
+  }
+  const created = await workspace.api('/api/mcps', 'POST', settings)
+  await page.goto(workspacePath(`/mcps/${created.id}?section=server`))
+  await authenticateWorkspace(page)
+  await page.getByLabel('Name', { exact: true }).fill('Pending local name')
+  const external = await workspace.api(`/api/mcps/${created.id}`, 'PUT', {
+    id: created.id,
+    revision: created.revision,
+    connection: { ...settings, name: 'Intervening name' },
+  })
+  await page.route(/\/api\/mcps$/, route => route.fulfill({ json: { mcps: [external] } }))
+  await page.getByRole('button', { name: `Actions for ${name}` }).click()
+  await page.getByRole('menuitem', { name: 'Remove credentials', exact: true }).click()
+  const removal = page.waitForResponse(response => response.url().endsWith('/disconnect'))
+  await page.getByRole('dialog').getByRole('button', { name: 'Remove credentials', exact: true }).click()
+  expect(await (await removal).json()).toMatchObject({ completed: true, revision: created.revision + 2 })
+  await expect(page.getByText('Credentials removed', { exact: true })).toBeVisible()
+
+  const pending = page.waitForResponse(response =>
+    response.request().method() === 'PUT' && response.url().endsWith(`/api/mcps/${created.id}`))
+  await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
+  const refused = await pending
+  expect(refused.request().postDataJSON().revision).toBe(created.revision)
+  expect(refused.status()).toBe(409)
+})
+
 test('removing credentials preserves pending values and still detects concurrent edits', async ({ page, workspace }) => {
   const settings = {
     name: 'Revision fixture',

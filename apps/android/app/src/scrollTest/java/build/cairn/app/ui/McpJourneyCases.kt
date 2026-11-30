@@ -368,7 +368,9 @@ abstract class McpJourneyCases {
                                             hasClientSecret = false,
                                             revision = current.revision + 1,
                                         )
-                                    wireJson.encodeToString(McpMutationOutput(true))
+                                    wireJson.encodeToString(
+                                        McpMutationOutput(true, revision = current.revision + 1)
+                                    )
                                 }
                                 action == "cancel" ->
                                     wireJson.encodeToString(McpMutationOutput(true))

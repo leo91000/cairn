@@ -85,7 +85,7 @@ private fun McpDraft.input(
     val variables = env.filter { it.key.isNotBlank() }
     return McpInput(
         creationId = creationId,
-        name = name.trim().take(100),
+        name = limitMcpName(name.trim()),
         transport = transport,
         url = url,
         command = command,
@@ -405,7 +405,7 @@ internal fun McpAddSheet(
                 probe = result
                 knownPrivate = result.privateNetwork
                 if (result.usable() && !authChosen) auth = result.auth
-                if (result.name.isNotBlank() && !nameEdited) name = result.name.take(100)
+                if (result.name.isNotBlank() && !nameEdited) name = limitMcpName(result.name)
             }
         } catch (e: Exception) {
             // Detection is a convenience: the person can still choose and save.
@@ -965,7 +965,7 @@ internal fun McpAddSheet(
                         OutlinedTextField(
                             name,
                             {
-                                name = it.take(100)
+                                name = limitMcpName(it)
                                 nameEdited = true
                             },
                             Modifier.weight(1f),
@@ -1409,7 +1409,7 @@ private fun ImportRow(
             Field(
                 "Nom de ${server.key.ifBlank { "ce serveur" }}",
                 server.name,
-                { value -> edit { it.copy(name = value.take(100)) } },
+                { value -> edit { it.copy(name = limitMcpName(value)) } },
                 enabled = enabled,
             )
             server.env.forEachIndexed { index, variable ->

@@ -43,6 +43,7 @@ import {
 import {
   hasDuplicateEnvironment,
   hasEndpointPlaceholders,
+  limitMcpName,
   looksPrivate,
   parseMcpInput,
 } from '../mcp-input'
@@ -178,7 +179,7 @@ function scheduleProbe() {
       if (usableProbe(result) && !authChosen.value)
         auth.value = result.auth
       if (result.name && !nameEdited.value)
-        name.value = result.name.slice(0, 100)
+        name.value = limitMcpName(result.name)
     }
     catch {
       // Detection is a convenience: the person can still choose and save.
@@ -507,13 +508,21 @@ function chooseAuth(value: Auth) {
   authChosen.value = true
 }
 
+function editedName(event: Event) {
+  const input = event.target as HTMLInputElement
+  const limited = limitMcpName(input.value)
+  if (input.value !== limited)
+    input.value = limited
+  return limited
+}
+
 function input(server: McpDraft, fields: Partial<McpInput>): McpInput & { creationId: string } {
   const variables = server.env.filter(variable => variable.key.trim())
   const key = creationKey(server)
   const creationId = creationIds.get(key) ?? crypto.randomUUID()
   creationIds.set(key, creationId)
   return {
-    name: server.name.trim().slice(0, 100),
+    name: limitMcpName(server.name.trim()),
     transport: server.transport,
     url: server.url,
     command: server.command,
@@ -791,12 +800,11 @@ function endpoint(server: McpDraft) {
             <span class="flex items-center gap-2.5 rounded-[7px] border border-control bg-inset pl-3 focus-within:border-accent">
               <McpMark :name="name || '?'" :identity="name" :size="22" />
               <input
-                v-model="name"
+                :value="name"
                 aria-label="Name"
                 class="border-0! bg-transparent! pl-0! shadow-none!"
-                maxlength="100"
                 required
-                @input="nameEdited = true"
+                @input="name = editedName($event); nameEdited = true"
               >
             </span>
           </label>
@@ -918,11 +926,11 @@ function endpoint(server: McpDraft) {
             <McpMark :name="server.name" :identity="server.name" :size="32" />
             <span class="min-w-0">
               <input
-                v-model="server.name"
+                :value="server.name"
                 class="h-auto! border-0! bg-transparent! p-0! text-[13px]! font-semibold shadow-none!"
                 :disabled="alreadyAdded(server) || unsupported(server)"
                 :aria-label="`Name of ${server.key || 'server'}`"
-                maxlength="100"
+                @input="server.name = editedName($event)"
               >
               <span class="mt-0.5 block truncate font-mono text-2xs text-muted">{{ endpoint(server) }}</span>
             </span>

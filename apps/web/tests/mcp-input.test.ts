@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   formatMcpCommand,
   isPlaceholder,
+  limitMcpName,
   looksPrivate,
   parseMcpInput,
   splitCommand,
@@ -117,6 +118,11 @@ describe('parseMcpInput', () => {
     expect(parseMcpInput('ftp://files.example.com')).toMatchObject({ kind: 'invalid', message: 'Use an http:// or https:// URL.' })
     expect(parseMcpInput('API_TOKEN=fixture-value SECOND=fixture-value')).toMatchObject({ kind: 'invalid' })
   })
+})
+
+it('limits names without splitting a Unicode character', () => {
+  const name = `${'a'.repeat(99)}😀`
+  expect(limitMcpName(`${name}extra`)).toBe(name)
 })
 
 it('splits command lines like a shell', () => {

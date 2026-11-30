@@ -370,6 +370,15 @@ pub struct ListMcpsOutput {
 #[serde(rename_all = "camelCase")]
 pub struct McpMutationOutput {
     pub completed: bool,
+    /// The committed connection revision after removing credentials.
+    #[serde(
+        default,
+        deserialize_with = "optional_mcp_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(optional, type = "number")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]

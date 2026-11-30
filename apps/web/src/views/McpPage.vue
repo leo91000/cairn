@@ -516,12 +516,13 @@ async function confirmRemoval() {
       await router.replace('/mcps')
     }
     else {
-      await disconnectMcp(api, { id: saved.id })
+      const removed = await disconnectMcp(api, { id: saved.id })
       removing.value = null
-      await refreshMcps().catch(() => {})
+      const refreshed = await refreshMcps().then(() => true, () => false)
       // Only advance the draft past our own removal. An intervening edit must still conflict.
       const fresh = connection.value
-      if (dirty.value && fresh && base.value && fresh.revision === base.value.revision + 1) {
+      if (refreshed && dirty.value && fresh && base.value
+        && fresh.revision === removed.revision && removed.revision === base.value.revision + 1) {
         base.value = fresh
         draft.value.env = draft.value.env.flatMap((row) => {
           if (!row.saved || fresh.envKeys.includes(row.key))

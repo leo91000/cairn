@@ -56,6 +56,8 @@ Retry with the original settings and credentials. Changes to the submitted
 request return a conflict and existing connections can be edited from their
 connection page. If the connection was deleted after creation, the original
 identity returns a conflict. An intentional new connection uses a fresh identity.
+Credential removal also returns its committed revision so an editor can verify
+which settings belong to that mutation before retaining a pending draft.
 
 For OAuth, call `begin_mcp_connection` with the created connection's ID.
 An optional revision rejects sign-in if the saved configuration has changed. For

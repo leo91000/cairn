@@ -637,6 +637,7 @@ impl Mcps {
             crate::authorization::Authorization::once(authorize),
         )
         .await
+        .map(|_| ())
     }
 
     pub(crate) async fn disconnect_live(
@@ -645,7 +646,7 @@ impl Mcps {
         id: &str,
         remove: bool,
         authorize: crate::authorization::Authorization,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         authorize.recheck().await?;
         let _guard = self.lock(id).await;
         authorize.recheck().await?;
@@ -656,20 +657,23 @@ impl Mcps {
                 let mut server = required(db.mcp_server(&id)?, NOT_FOUND)?;
                 cancel_pending(db, &id)?;
                 db.delete_mcp_credentials(&id)?;
-                if remove {
+                let revision = if remove {
                     revoke_agent_access(db, &id)?;
                     db.delete_mcp_server(&id)?;
+                    None
                 } else {
                     server.revision += 1;
                     server.reset_state(ConnectionState::Untested);
                     db.save_mcp_server(&server)?;
-                }
+                    Some(server.revision)
+                };
                 let action = if remove {
                     "mcp.deleted"
                 } else {
                     "mcp.disconnected"
                 };
-                db.audit(action, &json!({ "id": id }))
+                db.audit(action, &json!({ "id": id }))?;
+                Ok(revision)
             })
             .await
     }

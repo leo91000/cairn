@@ -136,6 +136,10 @@ export function suggestedName(server: McpDraft) {
   return server.transport === 'http' ? hostName(server.url) : packageName(server.command, server.args)
 }
 
+export function limitMcpName(value: string) {
+  return [...value].slice(0, 100).join('')
+}
+
 /** Splits a command line like a POSIX shell: quotes group words, backslashes escape. */
 export function splitCommand(line: string): string[] | null {
   const parts: string[] = []

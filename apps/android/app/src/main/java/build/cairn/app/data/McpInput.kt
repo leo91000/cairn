@@ -226,6 +226,10 @@ fun suggestedName(server: McpDraft): String {
     else packageName(server.command, server.args)
 }
 
+internal fun limitMcpName(value: String): String =
+    if (value.codePointCount(0, value.length) <= 100) value
+    else value.substring(0, value.offsetByCodePoints(0, 100))
+
 /** Splits a command line like a POSIX shell: quotes group words, backslashes escape. */
 fun splitCommand(line: String): List<String>? {
     val parts = mutableListOf<String>()

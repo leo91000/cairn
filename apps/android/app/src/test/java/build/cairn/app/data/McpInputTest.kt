@@ -14,6 +14,12 @@ import org.junit.Test
 
 /** Mirrors apps/web/tests/mcp-input.test.ts case for case. */
 class McpInputTest {
+    @Test
+    fun limitsNamesWithoutSplittingAUnicodeCharacter() {
+        val name = "a".repeat(99) + "😀"
+        assertEquals(name, limitMcpName(name + "extra"))
+    }
+
     private fun url(text: String) = (parseMcpInput(text) as McpPaste.Url).draft
 
     private fun command(text: String) = (parseMcpInput(text) as McpPaste.Command).draft

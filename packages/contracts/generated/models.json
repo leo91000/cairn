@@ -7557,6 +7557,16 @@
       "properties": {
         "completed": {
           "type": "boolean"
+        },
+        "revision": {
+          "description": "The committed connection revision after removing credentials.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
