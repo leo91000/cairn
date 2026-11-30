@@ -176,6 +176,8 @@ abstract class McpJourneyCases {
         @Volatile var holdCallback = false
         @Volatile var failReplyAfterCreate = false
         @Volatile var secondInstallationAvailable = false
+        @Volatile var rejectPathOverride = false
+        @Volatile var loseFirstRejectedCreate = false
         @Volatile var legacyCreate = false
         var holdLegacyRejection: java.util.concurrent.CountDownLatch? = null
         var missingRevisionTest = false
@@ -267,6 +269,19 @@ abstract class McpJourneyCases {
                         }
                         path == "/api/installations/fixture/api/mcps" -> {
                             val input = wireJson.decodeFromString(McpInput.serializer(), body)
+                            if (
+                                fixture.rejectPathOverride && input.env?.containsKey("PATH") == true
+                            ) {
+                                if (fixture.loseFirstRejectedCreate) {
+                                    fixture.loseFirstRejectedCreate = false
+                                    return MockResponse()
+                                        .setResponseCode(502)
+                                        .setBody("""{"error":"Réponse de création perdue."}""")
+                                }
+                                return MockResponse()
+                                    .setResponseCode(400)
+                                    .setBody("""{"error":"PATH ne peut pas être remplacé."}""")
+                            }
                             if (fixture.legacyCreate && input.creationId != null) {
                                 fixture.holdLegacyRejection?.await(
                                     30,
@@ -903,6 +918,66 @@ abstract class McpJourneyCases {
             }
         }
     }
+
+    @Test
+    fun anOldAddSheetCannotProbeWithAnotherInstallationsApi() =
+        journey("mcps", mcps = listOf(files), prepare = { secondInstallationAvailable = true }) {
+            fixture,
+            _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            openSecondInstallation()
+            compose.onNodeWithTag("mcp-paste").performTextInput("http://127.0.0.1:41233/mcp")
+            waitForText("Autoriser le réseau privé")
+            val permission = hasContentDescription("Autoriser le réseau privé")
+            compose.onNode(permission).performScrollTo().performClick()
+            compose.mainClock.advanceTimeBy(1000)
+            compose.waitForIdle()
+            assertFalse(
+                fixture.requests.any {
+                    it.startsWith("POST /api/installations/second/api/mcps/probe")
+                }
+            )
+        }
+
+    @Test
+    fun anUncertainRejectedCreateCanBeDiscardedAfterCheckingTheList() =
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                rejectPathOverride = true
+                loseFirstRejectedCreate = true
+            },
+        ) { fixture, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            val paste = compose.onNodeWithTag("mcp-paste")
+            paste.performTextInput("PATH=fixture printf discarded-request")
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForText("Réponse de création perdue.")
+            paste.performTextReplacement("printf discarded-request")
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForText("PATH ne peut pas être remplacé.")
+            compose
+                .onNodeWithText("Vérifier la liste et abandonner la demande")
+                .performScrollTo()
+                .performClick()
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodesWithText("Vérifier la liste et abandonner la demande")
+                    .fetchSemanticsNodes()
+                    .isEmpty()
+            }
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForTag("mcp-page")
+            val attempts = fixture.bodies("POST /mcps")
+            assertEquals(3, attempts.size)
+            assertEquals(attempts[0], attempts[1])
+            assertNotEquals(attempts[0]["creationId"], attempts[2]["creationId"])
+        }
 
     @Test
     fun anImportStopsWhenANotificationOpensAnotherInstallation() {

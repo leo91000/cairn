@@ -62,7 +62,12 @@ private const val EXAMPLE_COMMAND = "npx -y @playwright/mcp@latest"
 
 @Serializable private data class ImportAcknowledgment(val id: String, val endpoint: String)
 
-internal data class PendingMcpCreate(val endpoint: String, val input: McpInput, val legacy: Boolean)
+internal data class PendingMcpCreate(
+    val endpoint: String,
+    val input: McpInput,
+    val legacy: Boolean,
+    val rejected: Boolean = false,
+)
 
 @Serializable
 private data class McpAddSubmission(
@@ -205,6 +210,7 @@ internal fun McpAddSheet(
     opened: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val sheetTarget = remember { vm.api }
     val editable = !state.busy
     var currentConnections by rememberInMemory("${SHEET_STATE}connections") { connections }
     SideEffect { currentConnections = connections }
@@ -352,7 +358,10 @@ internal fun McpAddSheet(
     var completion by rememberInMemory<McpAddCompletion?>("${SHEET_STATE}completion") { null }
     val recoveringCreation by rememberSaveable { mutableStateOf(createCheck.value) }
     val reopenedCreations = rememberSaveable { pendingCreates.value.keys.toList() }
-    val recoverable = reopenedCreations.mapNotNull { pendingCreates.value[it] }
+    val recoverable =
+        pendingCreates.value.values.filter {
+            it.rejected || it.input.creationId in reopenedCreations
+        }
     var needsListCheck by rememberSaveable { mutableStateOf(recoveringCreation) }
     var confirmAfterCheck by rememberSaveable {
         mutableStateOf(recoveringCreation && pendingCreates.value.isEmpty())
@@ -360,10 +369,11 @@ internal fun McpAddSheet(
     var checkingList by remember { mutableStateOf(false) }
 
     suspend fun checkMcpList() {
+        if (!vm.isCurrentMcpTarget(sheetTarget)) return
         checkingList = true
         try {
             vm.refreshMcps()
-            needsListCheck = false
+            if (vm.isCurrentMcpTarget(sheetTarget)) needsListCheck = false
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             vm.report(e)
@@ -516,15 +526,22 @@ internal fun McpAddSheet(
         }
         try {
             delay(450)
-            val result =
-                vm.api.probeMcp(ProbeMcpInput(url = probed, allowPrivateNetwork = allowPrivate))
-            // An uncertain create must be retried with the fields already submitted.
-            val id = single?.creationKey()?.let(submission.creationIds::get)
-            if (id == null || id !in submission.unconfirmedCreations) {
-                probe = result
-                lastNetworkProbe = result
-                if (!authChosen) result.detectedAuth()?.let { auth = it }
-                if (result.name.isNotBlank() && !nameEdited) name = limitMcpName(result.name)
+            if (vm.isCurrentMcpTarget(sheetTarget)) {
+                val result =
+                    sheetTarget.probeMcp(
+                        ProbeMcpInput(url = probed, allowPrivateNetwork = allowPrivate)
+                    )
+                // An uncertain create must be retried with the fields already submitted.
+                val id = single?.creationKey()?.let(submission.creationIds::get)
+                if (
+                    vm.isCurrentMcpTarget(sheetTarget) &&
+                        (id == null || id !in submission.unconfirmedCreations)
+                ) {
+                    probe = result
+                    lastNetworkProbe = result
+                    if (!authChosen) result.detectedAuth()?.let { auth = it }
+                    if (result.name.isNotBlank() && !nameEdited) name = limitMcpName(result.name)
+                }
             }
         } catch (e: Exception) {
             // Detection is a convenience: the person can still choose and save.
@@ -556,10 +573,13 @@ internal fun McpAddSheet(
         detected = detected + (server.key to null)
         configWindow++
         scope.launch {
+            if (!vm.isCurrentMcpTarget(sheetTarget)) return@launch
             try {
                 val result =
-                    vm.api.probeMcp(ProbeMcpInput(url = server.url, allowPrivateNetwork = allowed))
-                if (latest()) {
+                    sheetTarget.probeMcp(
+                        ProbeMcpInput(url = server.url, allowPrivateNetwork = allowed)
+                    )
+                if (vm.isCurrentMcpTarget(sheetTarget) && latest()) {
                     detected = detected + (server.key to result)
                     configNetworkProbes = configNetworkProbes + (server.key to result)
                 }
@@ -855,6 +875,10 @@ internal fun McpAddSheet(
                             submission.copy(sentCreationIds = submission.sentCreationIds - id)
                         clearUnconfirmed(id)
                         resumeDetection()
+                    } else {
+                        pendingCreates.value =
+                            pendingCreates.value +
+                                (id to pendingCreates.value.getValue(id).copy(rejected = true))
                     }
                     throw e
                 }
@@ -896,7 +920,7 @@ internal fun McpAddSheet(
 
     fun retryPending(entry: PendingMcpCreate) {
         if (state.busy || needsListCheck || (entry.legacy && legacyEndpointListed(entry))) return
-        val target = vm.api
+        val target = sheetTarget
         vm.clearMessage()
         vm.perform {
             if (!isCurrentMcpTarget(target)) return@perform
@@ -919,6 +943,18 @@ internal fun McpAddSheet(
                 completion = McpAddCompletion.Open(mcpRoute(created.id))
             } finally {
                 progress = ""
+            }
+        }
+    }
+
+    fun discardRejected(entry: PendingMcpCreate) {
+        if (state.busy || !entry.rejected || !vm.isCurrentMcpTarget(sheetTarget)) return
+        vm.clearMessage()
+        vm.perform {
+            if (!isCurrentMcpTarget(sheetTarget)) return@perform
+            refreshMcps()
+            if (isCurrentMcpTarget(sheetTarget)) {
+                retireCreation(requireNotNull(entry.input.creationId))
             }
         }
     }
@@ -1093,7 +1129,7 @@ internal fun McpAddSheet(
 
     fun submit() {
         if (blocked || state.busy || (signsIn && otherSignInPending)) return
-        val target = vm.api
+        val target = sheetTarget
         vm.clearMessage()
         vm.perform {
             if (!isCurrentMcpTarget(target)) return@perform
@@ -1123,7 +1159,14 @@ internal fun McpAddSheet(
                 for (entry in recoverable) {
                     SignalCard(Modifier.fillMaxWidth()) {
                         Text("${entry.input.name} · Réponse de création perdue")
-                        if (entry.legacy && !needsListCheck && legacyEndpointListed(entry)) {
+                        if (entry.rejected) {
+                            Note(
+                                "Le gestionnaire a refusé les réglages précédents. Vérifiez la liste des MCP avant de les corriger."
+                            )
+                            Button(onClick = { discardRejected(entry) }, enabled = editable) {
+                                Text("Vérifier la liste et abandonner la demande")
+                            }
+                        } else if (entry.legacy && !needsListCheck && legacyEndpointListed(entry)) {
                             Note("La liste des MCP contient déjà une connexion à cette adresse.")
                             Button(
                                 onClick = {

@@ -19,6 +19,7 @@ export interface PendingMcpCreate {
   endpoint: string
   input: McpInput & { creationId: string }
   legacy: boolean
+  rejected?: boolean
 }
 
 const uncheckedCreates = new Set<string>()

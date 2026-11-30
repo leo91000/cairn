@@ -121,8 +121,9 @@ const createCheckKey = mcpCreateCheckKey()
 const sameCreateScope = captureMcpScope()
 
 const unconfirmedCreations = reactive(pendingMcpCreates(createCheckKey))
-const reopenedCreations = [...unconfirmedCreations.keys()]
-const recoverable = computed(() => reopenedCreations.flatMap(id => unconfirmedCreations.get(id) ?? []))
+const reopenedCreations = new Set(unconfirmedCreations.keys())
+const recoverable = computed(() => [...unconfirmedCreations.values()]
+  .filter(entry => entry.rejected || reopenedCreations.has(entry.input.creationId)))
 const creationIds = reactive(new Map<string, string>())
 const plannedStanzas = reactive(new Set<string>())
 const acknowledgedStanzas = reactive(new Map<string, { id: string, endpoint: string }>())
@@ -216,6 +217,8 @@ function existingDuplicate(server: McpDraft) {
 }
 
 async function inspect(url: string, allowPrivateNetwork: boolean) {
+  if (!sameCreateScope())
+    throw new DOMException('Installation changed.', 'AbortError')
   return probeMcp(api, { url, allowPrivateNetwork })
 }
 
@@ -360,7 +363,7 @@ function detectConfig(server: McpDraft) {
   configProbes.set(server.key, sequence)
   void inspect(server.url, privateAllowed.get(server.key) === true)
     .then((result) => {
-      if (configProbes.get(server.key) !== sequence || submittedConfigProbes.has(creationKey(server)))
+      if (!sameCreateScope() || configProbes.get(server.key) !== sequence || submittedConfigProbes.has(creationKey(server)))
         return
       detected.set(server.key, result)
       // Kept while the server is probed again, so its private-network switch stays in place.
@@ -732,6 +735,9 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
         clearUnconfirmed(creationId)
         resumeDetection()
       }
+      else if (error.message !== 'Request failed. Please try again.') {
+        unconfirmedCreations.get(creationId)!.rejected = true
+      }
 
       throw error
     }
@@ -782,6 +788,26 @@ function retireCreation(id: string) {
 
 function legacyEndpointListed(entry: PendingMcpCreate) {
   return state.mcps.some(item => endpointKey(item) === entry.endpoint)
+}
+
+async function discardRejected(entry: PendingMcpCreate) {
+  if (!sameCreateScope() || busy.value || !entry.rejected)
+    return
+  busy.value = 'Checking the MCP list…'
+  try {
+    await refreshMcps()
+    if (!sameCreateScope())
+      return
+    retireCreation(entry.input.creationId)
+    error.value = ''
+  }
+  catch (e) {
+    if (sameCreateScope())
+      error.value = (e as Error).message
+  }
+  finally {
+    busy.value = ''
+  }
 }
 
 async function retryPending(entry: PendingMcpCreate) {
@@ -995,7 +1021,15 @@ function endpoint(server: McpDraft) {
         <div v-if="recoverable.length" class="grid gap-3 rounded-xl border border-line p-3.5 text-sm">
           <div v-for="entry in recoverable" :key="entry.input.creationId" class="grid gap-2">
             <p><strong>{{ entry.input.name }}</strong> · Creation response lost</p>
-            <template v-if="entry.legacy && !needsListCheck && legacyEndpointListed(entry)">
+            <template v-if="entry.rejected">
+              <p class="text-muted">
+                The manager rejected the previous settings. Check the MCP list before entering corrected settings.
+              </p>
+              <UiButton type="button" class="justify-self-start" @click="discardRejected(entry)">
+                Check list and discard request
+              </UiButton>
+            </template>
+            <template v-else-if="entry.legacy && !needsListCheck && legacyEndpointListed(entry)">
               <p class="text-muted">
                 The MCP list already has a connection at this endpoint.
               </p>
