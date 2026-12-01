@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
@@ -925,7 +926,13 @@ abstract class McpJourneyCases {
                 compose.onNodeWithText("Ajouter").performClick()
                 waitForTag("mcp-paste")
                 compose.onNodeWithTag("mcp-paste").performTextInput("printf delayed-create")
-                compose.onNodeWithText("Ajouter et tester").performClick()
+                // This journey gates a request, so activate the enabled button independently
+                // of the keyboard's change to the sheet's touch coordinates.
+                compose
+                    .onNodeWithText("Ajouter et tester")
+                    .assertIsDisplayed()
+                    .assertIsEnabled()
+                    .performSemanticsAction(SemanticsActions.OnClick)
                 waitForWrite(fixture, "POST /mcps")
                 compose.waitUntil(15000) { fixture.mcps.size == 2 }
                 val created = fixture.mcps.last()

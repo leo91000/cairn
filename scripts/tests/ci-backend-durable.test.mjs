@@ -650,7 +650,8 @@ it('keeps exact normal/diagnostic commands, permissions and the cumulative artif
   const backend = yaml.jobs.backend
   const action = parse(readFileSync(new URL('../../.github/actions/backend-durable-evidence/action.yaml', import.meta.url), 'utf8'))
   const observer = parse(readFileSync(new URL('../../.github/actions/observe-rust-build/action.yaml', import.meta.url), 'utf8'))
-  assert.equal(backend['timeout-minutes'], 30)
+  // eslint-disable-next-line no-template-curly-in-string -- the diagnostic clock remains 30 minutes
+  assert.equal(backend['timeout-minutes'], '${{ inputs.ci-diagnostic == \'backend\' && 30 || 40 }}')
   assert.deepEqual(backend.permissions, { contents: 'read', actions: 'read' })
   assert.equal(action.runs.using, 'node24')
   const checkout = backend.steps.find(step => step.with?.repository === 'actions/upload-artifact')

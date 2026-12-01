@@ -104,7 +104,8 @@ describe('parallel CI coverage', () => {
     expect(backend.permissions.contents).toBe('read')
     expect(installer['continue-on-error']).toBeUndefined()
     expect(installer.if).toBeUndefined()
-    expect(backend['timeout-minutes']).toBe(30)
+    // eslint-disable-next-line no-template-curly-in-string -- normal and diagnostic job budgets
+    expect(backend['timeout-minutes']).toBe('${{ inputs.ci-diagnostic == \'backend\' && 30 || 40 }}')
   })
 
   it.each(['image', 'beacon-image'])('exports %s layers for main and version tags without giving PR refs a cache writer', (name) => {
@@ -160,7 +161,8 @@ describe('parallel CI coverage', () => {
     })
 
     const backend = quality.jobs.backend
-    expect(backend['timeout-minutes']).toBe(30)
+    // eslint-disable-next-line no-template-curly-in-string -- normal and diagnostic job budgets
+    expect(backend['timeout-minutes']).toBe('${{ inputs.ci-diagnostic == \'backend\' && 30 || 40 }}')
     expect(backend.steps.some(step => step.name === 'Qualify confirmed backend changes from this commit')).toBe(false)
     expect(backend.steps.some(step => step.run?.includes('--nextest --test-threads'))).toBe(true)
     expect(backend.steps.some(step => step.name === 'Measure the bounded bootstrap observer without filesystem work')).toBe(true)
@@ -511,7 +513,7 @@ describe('parallel CI coverage', () => {
     expect(browser.needs).toBe('scope')
     expect(browser.if).toBe('needs.scope.outputs.browser == \'true\'')
     expect(browser.permissions).toEqual({ contents: 'read' })
-    expect(browser['timeout-minutes']).toBe(30)
+    expect(browser['timeout-minutes']).toBe(40)
     const dependencies = browser.steps.find(step => step.name === 'Install the pinned Rust toolchain and build dependencies')
     expect(dependencies.run).toContain('node scripts/ci/prepare-browser-build-dependencies.mjs')
     expect(dependencies.run).toContain('--default-toolchain 1.97.1')
