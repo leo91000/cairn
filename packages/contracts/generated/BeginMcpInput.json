@@ -9,6 +9,16 @@
     "native": {
       "default": false,
       "type": "boolean"
+    },
+    "revision": {
+      "description": "Begin authorization only for this saved revision when provided.",
+      "format": "uint64",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
     }
   },
   "required": [

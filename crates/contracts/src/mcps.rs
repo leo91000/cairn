@@ -106,6 +106,43 @@ pub struct McpTool {
     pub description: Option<String>,
     #[ts(type = "unknown")]
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub annotations: Option<McpToolAnnotations>,
+}
+
+/// Effects a server declares for one of its tools. They describe the tool to
+/// people choosing what to enable; Cairn never authorizes a call from them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub open_world_hint: Option<bool>,
+}
+
+impl McpToolAnnotations {
+    /// Reads the boolean hints of a third-party descriptor, ignoring anything else.
+    pub fn from_descriptor(tool: &Value) -> Option<Self> {
+        let annotations = tool.get("annotations")?;
+        let hint = |name: &str| annotations.get(name).and_then(Value::as_bool);
+        let parsed = Self {
+            read_only_hint: hint("readOnlyHint"),
+            destructive_hint: hint("destructiveHint"),
+            idempotent_hint: hint("idempotentHint"),
+            open_world_hint: hint("openWorldHint"),
+        };
+        (parsed != Self::default()).then_some(parsed)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -116,8 +153,15 @@ pub struct McpView {
     pub server: McpServer,
     pub has_token: bool,
     pub has_client_secret: bool,
+    /// Whether OAuth tokens are stored. Older installations omit this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub signed_in: Option<bool>,
     pub env_keys: Vec<String>,
     pub callback_url: String,
+    /// This create request returned a connection committed by an earlier attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed_creation: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
@@ -133,6 +177,20 @@ pub struct McpEnvironment(
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpInput {
+    /// A stable version-4 UUID for retrying creation when the response may have been lost.
+    #[serde(
+        default,
+        deserialize_with = "mcp_creation_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        with = "Option<Uuid>",
+        pattern(
+            "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+        )
+    )]
+    #[ts(optional)]
+    pub creation_id: Option<String>,
     #[schemars(length(min = 1, max = 100))]
     pub name: String,
     #[serde(default)]
@@ -229,6 +287,7 @@ fn explicit_tools<'de, D: serde::Deserializer<'de>>(
 impl From<McpReplacementInput> for McpInput {
     fn from(input: McpReplacementInput) -> Self {
         Self {
+            creation_id: None,
             name: input.name,
             transport: input.transport,
             url: input.url,
@@ -262,6 +321,35 @@ pub struct McpIdInput {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestMcpInput {
+    #[serde(deserialize_with = "mcp_id")]
+    #[schemars(with = "Uuid")]
+    pub id: String,
+    /// Test only the configuration at this revision when provided.
+    #[serde(
+        default,
+        deserialize_with = "optional_mcp_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(optional, type = "number")]
+    pub revision: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestMcpAtRevisionInput {
+    #[serde(deserialize_with = "mcp_id")]
+    #[schemars(with = "Uuid")]
+    pub id: String,
+    #[serde(deserialize_with = "mcp_revision")]
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(type = "number")]
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateMcpInput {
     #[serde(deserialize_with = "mcp_id")]
     #[schemars(with = "Uuid")]
@@ -287,6 +375,15 @@ pub struct ListMcpsOutput {
 #[serde(rename_all = "camelCase")]
 pub struct McpMutationOutput {
     pub completed: bool,
+    /// The committed connection revision after removing credentials.
+    #[serde(
+        default,
+        deserialize_with = "optional_mcp_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(optional, type = "number")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
@@ -297,12 +394,62 @@ pub struct BeginMcpInput {
     pub id: String,
     #[serde(default)]
     pub native: bool,
+    /// Begin authorization only for this saved revision when provided.
+    #[serde(
+        default,
+        deserialize_with = "optional_mcp_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(optional, type = "number")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BeginMcpOutput {
     pub url: String,
+}
+
+/// An endpoint to inspect before it is saved as a connection.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProbeMcpInput {
+    #[schemars(length(min = 1, max = 2000))]
+    pub url: String,
+    #[serde(default)]
+    pub allow_private_network: bool,
+}
+
+/// What an endpoint answered without credentials.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeMcpOutput {
+    /// The URL may embed credentials, so no HTTP request was sent.
+    #[serde(default)]
+    pub skipped: bool,
+    /// The server answered the MCP handshake or asked for credentials.
+    pub reachable: bool,
+    /// The advertised sign-in mode. OAuth metadata can coexist with anonymous tools.
+    #[schemars(with = "String", pattern("^(none|bearer|oauth)$"))]
+    pub auth: AuthKind,
+    /// The display name the server gives itself, when it answered.
+    pub name: String,
+    /// Tools listed anonymously, or null when the catalogue could not be counted.
+    #[schemars(range(min = 0, max = 1000))]
+    #[ts(type = "number | null")]
+    pub tool_count: Option<u32>,
+    /// The MCP endpoint or its required OAuth endpoints need private permission.
+    pub private_network: bool,
+    /// Whether the MCP endpoint itself (independent of OAuth) requires private permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub endpoint_private_network: Option<bool>,
+    /// Automatic OAuth registration needs private permission when CIMD is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub registration_private_network: Option<bool>,
+    pub error: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
@@ -320,12 +467,36 @@ fn mcp_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D
     Ok(id)
 }
 
-fn mcp_revision<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    let revision = u64::deserialize(deserializer)?;
-    if revision > 9007199254740991 {
+fn mcp_creation_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let Some(id) = Option::<Uuid>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if id.get_version() != Some(uuid::Version::Random) || id.get_variant() != uuid::Variant::RFC4122
+    {
         return Err(serde::de::Error::custom(
-            "Revision exceeds the wire integer range.",
+            "creationId must be a version-4 UUID",
         ));
+    }
+    Ok(Some(id.to_string()))
+}
+
+fn mcp_revision<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    checked_revision(u64::deserialize(deserializer)?)
+}
+
+fn optional_mcp_revision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    Option::<u64>::deserialize(deserializer)?
+        .map(checked_revision)
+        .transpose()
+}
+
+fn checked_revision<E: serde::de::Error>(revision: u64) -> Result<u64, E> {
+    if revision > 9007199254740991 {
+        return Err(E::custom("Revision exceeds the wire integer range."));
     }
     Ok(revision)
 }

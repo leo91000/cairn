@@ -1280,6 +1280,16 @@
         "native": {
           "default": false,
           "type": "boolean"
+        },
+        "revision": {
+          "description": "Begin authorization only for this saved revision when provided.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7456,6 +7466,15 @@
           "maxLength": 1000,
           "type": "string"
         },
+        "creationId": {
+          "description": "A stable version-4 UUID for retrying creation when the response may have been lost.",
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "enabled": {
           "default": true,
           "type": "boolean"
@@ -7539,6 +7558,16 @@
       "properties": {
         "completed": {
           "type": "boolean"
+        },
+        "revision": {
+          "description": "The committed connection revision after removing credentials.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7656,6 +7685,16 @@
     "McpTool": {
       "description": "Public projection of a third-party tool. Schemas remain opaque JSON.",
       "properties": {
+        "annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/McpToolAnnotations"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "description": {
           "type": [
             "string",
@@ -7679,6 +7718,36 @@
         "description",
         "inputSchema"
       ],
+      "type": "object"
+    },
+    "McpToolAnnotations": {
+      "description": "Effects a server declares for one of its tools. They describe the tool to\npeople choosing what to enable; Cairn never authorizes a call from them.",
+      "properties": {
+        "destructiveHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "idempotentHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "openWorldHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "readOnlyHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "McpView": {
@@ -7768,6 +7837,10 @@
           "default": "",
           "type": "string"
         },
+        "replayedCreation": {
+          "description": "This create request returned a connection committed by an earlier attempt.",
+          "type": "boolean"
+        },
         "revision": {
           "default": 0,
           "format": "uint64",
@@ -7778,6 +7851,13 @@
         "scopes": {
           "default": "",
           "type": "string"
+        },
+        "signedIn": {
+          "description": "Whether OAuth tokens are stored. Older installations omit this field.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "state": {
           "default": "untested",
@@ -11305,6 +11385,90 @@
       "additionalProperties": true,
       "type": "object",
       "x-cairn-json-object": true
+    },
+    "ProbeMcpInput": {
+      "additionalProperties": false,
+      "description": "An endpoint to inspect before it is saved as a connection.",
+      "properties": {
+        "allowPrivateNetwork": {
+          "default": false,
+          "type": "boolean"
+        },
+        "url": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "allowPrivateNetwork"
+      ],
+      "type": "object"
+    },
+    "ProbeMcpOutput": {
+      "description": "What an endpoint answered without credentials.",
+      "properties": {
+        "auth": {
+          "description": "The advertised sign-in mode. OAuth metadata can coexist with anonymous tools.",
+          "pattern": "^(none|bearer|oauth)$",
+          "type": "string"
+        },
+        "endpointPrivateNetwork": {
+          "description": "Whether the MCP endpoint itself (independent of OAuth) requires private permission.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "error": {
+          "type": "string"
+        },
+        "name": {
+          "description": "The display name the server gives itself, when it answered.",
+          "type": "string"
+        },
+        "privateNetwork": {
+          "description": "The MCP endpoint or its required OAuth endpoints need private permission.",
+          "type": "boolean"
+        },
+        "reachable": {
+          "description": "The server answered the MCP handshake or asked for credentials.",
+          "type": "boolean"
+        },
+        "registrationPrivateNetwork": {
+          "description": "Automatic OAuth registration needs private permission when CIMD is unavailable.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "skipped": {
+          "default": false,
+          "description": "The URL may embed credentials, so no HTTP request was sent.",
+          "type": "boolean"
+        },
+        "toolCount": {
+          "description": "Tools listed anonymously, or null when the catalogue could not be counted.",
+          "format": "uint32",
+          "maximum": 1000,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "skipped",
+        "reachable",
+        "auth",
+        "name",
+        "toolCount",
+        "privateNetwork",
+        "error"
+      ],
+      "type": "object"
     },
     "ProgramRelease": {
       "additionalProperties": false,
@@ -15910,6 +16074,49 @@
       "required": [
         "maxDiskGiB",
         "revision"
+      ],
+      "type": "object"
+    },
+    "TestMcpAtRevisionInput": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "TestMcpInput": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Test only the configuration at this revision when provided.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
       ],
       "type": "object"
     },

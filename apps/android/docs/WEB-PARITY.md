@@ -45,6 +45,160 @@ backend is selected.
 Stop pauses the conversation and retains messages written after the turn ended.
 Public MCP and `cairn_installation` use the same stop and cancellation actions.
 
+## MCP list, connection page and paste-anything add (2026-11-28)
+
+Web (`Mcps.vue`, `McpPage.vue`, `McpAddDialog.vue`) and Android (`McpsScreen.kt`,
+`McpPage.kt`, `McpAddSheet.kt`) share the MCP redesign. The list puts connections that need
+someone first (« À traiter ») with the reason and the action that fixes it (sign in, replace the
+token, choose a sign-in, retry or test), then the ready ones with their enabled tools, the agents that reach them,
+their health and last check, then those turned off; a search and All / Needs you / Connected /
+Off filters narrow it. Each connection opens on its own page: header with health, last check,
+Test, availability switch and a menu (sign in again, disabled while edits are unsaved so the
+saved client and scopes are not used by mistake, remove credentials, delete), an overview
+(status banner and its action, enabled tools and agents tiles, endpoint with copy, sign-in and
+agents summaries) and the Server, Sign-in, Tools, Agents and Network sections. Tools carry an
+explicit policy (every tool including new ones, or only those picked: at most 500, starting from
+every tool only when the catalogue has 500 or fewer, with a note and a refused save beyond), a search, enabled/off and
+effect filters, effect badges from MCP annotations and family groups with group toggles. Agents
+lists who reaches the connection and how many tools (only tools the server still lists count), with a link to each agent's MCP section;
+the main agent is shown as always having access. Edits stay in one draft saved with the
+connection's revision from an unsaved-changes bar, with the same validation. The draft keeps the
+version it started from: a refresh replaces it only while nothing is edited, and saving sends that
+version's revision, so a change made elsewhere meanwhile is refused (409) instead of reverted; a
+late refresh carrying an older revision is ignored. Editing pauses during a save. Saves in the
+same mode preserve older inactive fields that still identify the stored credentials. Tool selections compare as sets, so turning a
+tool off and on again leaves nothing to save. Leaving the page with unsaved edits, back or through
+a link to an agent, asks before discarding them. A saved variable removed and typed again is replaced, not deleted. Changing the endpoint's
+identity (connection type, address, sign-in, OAuth client or scopes, the latter compared as the
+server stores them) says, in the Server and Sign-in sections,
+which saved credentials it removes and clears any token or client secret typed for the old
+endpoint. Removing credentials advances the draft by one revision when it was current. Untouched
+saved variables are dropped and entered replacements stay in the draft. A remote connection that
+was connected, or that received a new token, is tested again after saving when its sign-in is
+ready. Each automatic test is bound to the configuration just saved or added. Test and
+sign-in are disabled while the editor has unsaved settings. With current managers, direct
+actions also use the displayed revision. Testing a command requires an explicit test or add action.
+An explicit empty environment value can be saved. Android asks again for newly
+typed values removed from a restored draft. Android keeps edits whose endpoint
+or arguments look like credentials in memory across rotation and clears them
+when the process ends.
+
+Health follows the same rules on both platforms: OAuth connections without stored tokens
+(`signedIn`) or asked to sign in again need a sign-in; a bearer connection
+without a token or any other `needs-auth` connection shows
+« Identifiants requis » and is fixed in the Connexion section (« Remplacer le jeton » for a
+token, « Choisir la connexion » without sign-in), never by an OAuth sign-in; a plain connection
+error is retried. An upstream refusal on a bearer connection also offers token settings. Unconnected OAuth
+connections without a manual client ID also offer a direct shortcut to OAuth settings on both
+platforms so a person can enter a provider-issued client ID if CIMD or automatic registration is
+refused, and the Client ID field explains this fallback. The OAuth callback URL is
+the connection's, or the installation's (`{beacon}/installations/{id}/mcps/callback`) before any
+connection exists. Adding starts from
+one field that accepts a URL, a command line or an `mcpServers` / `servers` / `mcp.servers`
+configuration, read as strictly as `JSON.parse` (bare words are refused): URLs are probed with `POST /mcps/probe` to prefill the name and pre-select the
+detected sign-in, the private-network switch appears for private server or OAuth metadata addresses and blocks
+adding until allowed, and adding waits for the probe since the detected sign-in decides what is
+saved, for at most 8 seconds: a slow server can then be added with the sign-in chosen, and a
+late answer can update the draft until that server's creation is submitted. A URL edited or replaced before its probe is not
+probed. URLs with a query or token-shaped path are tested after adding. A probe error is shown even when the server answered, and the private-network switch stays
+visible while a new probe runs. A URL or command already used by a connection the list shows gets
+a warning that adding it creates a
+second connection. Commands get their environment rows. For a recognized direct launch, changing
+only the server arguments keeps typed replacements for matching pasted variables. Editing the
+program, its lookup settings or an opaque launcher option uses the values or placeholders in the
+new paste. A temporary syntax error keeps the previous command available
+for comparison until the command is valid again. Hand-added rows and values stay in the form.
+A pasted literal with the same name leaves both rows visible so the user can resolve the duplicate.
+A required pasted variable needs a value until its assignment is removed from the command.
+A URL never carries variables. Configurations become a checklist that disables servers
+already added (as the list shows them), carrying headers other than `Authorization: Bearer`
+(« En-têtes non pris en charge ») or configured for the legacy SSE transport (« SSE non pris en
+charge », not probed). Fill in environment values and bearer tokens in the form
+and replace placeholders in pasted URLs and command arguments before adding. If a pasted shell
+command assigns a variable more than once, its final assignment fills one row. The editable
+environment rows must have unique names, and each server needs a name. Private access is explicit: servers
+are probed without it, even when they carry a token (probes never send credentials), and those on
+a private address or reported private need their own
+« Autoriser le réseau privé » switch before adding. A replacement URL needs its own consent,
+including when editing a saved connection. A server's last answer keeps that switch in
+place while it is probed again. Adding waits until every selected server's
+probe has answered, for at most 8 seconds after the latest probe started (a probe started by
+allowing private access blocks again), after which slow servers are added
+without a detected sign-in (only a server's latest probe counts), and a server whose probe asks for a
+token needs one before it is added, then is saved with it. One button adds and
+signs in, adds and tests (then opens the page), or adds every chosen server. The
+form says that command tests run in the installation manager’s home directory. During a
+deployment, a previous manager's explicit rejection of the new creation field lets the
+first request fall back to its older form. When the manager cannot bind the follow-up
+test or OAuth sign-in to the saved revision, the apps invite the person to start it
+from the connection page. A lost response to that older form
+requires checking the list before trying again. For current managers a retry retains its
+creation ID and the probe result that informed its settings. Leaving and returning to a
+single endpoint after a lost response asks the person to check the list before resubmitting.
+The same applies when that endpoint moves between paste formats or gets a new import name.
+On Android, if the process
+dies with no reply to a create on a credential-bearing endpoint, the sheet asks the person
+to check the list before submitting again. A failed sign-in start opens
+the created connection's page with the error, and an import acknowledges each successful
+stanza separately. The paste parser
+(`McpInput.kt`) and connection rules (`McpModel.kt`) mirror `mcp-input.ts` and `mcp-tools.ts`
+and are tested case for case, including the suggested names.
+
+Platform differences: Android labels are French (« À traiter », « Prêts », « Désactivés »,
+« Lecture seule » / « Écrit » / « Destructif »; the whole-catalogue and leftover tool groups are
+« Outils » and « Autres »), while suggested connection names stay identical to the web's. Adding
+uses a modal bottom sheet instead of a dialog, and the page uses pushed section screens with a
+system back that first returns to the overview, like the agent page. On wide screens, unsaved
+edits hide the navigation rail so leaving uses the discard confirmation. OAuth sign-in opens a
+Custom Tab and the list or connection page polls the native sign-in until it ends instead of
+redirecting the whole page; after « Ajouter et se connecter » Android opens the new connection's
+page already waiting for that sign-in. Both editors use one field per command argument and
+preserve embedded line breaks. Both refresh agent grants when opening the MCP list or a
+connection, and when opening the Agents section. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through
+an optional `section` route argument. Android keeps the page's draft and the add sheet's choices (name, chosen sign-in, client
+ID, scopes, private-network grants, a pasted configuration's selection and names) in saved
+state, so they survive process death. Oversized pastes, drafts and serialized choices stay in
+memory across rotation. Saved state never holds the tool catalogue or typed
+secrets (token, client secret, variable values). Typed secrets are kept in memory only: they
+survive a configuration change such as a rotation, not process death, after which they must be
+typed again, and a new variable left without its value blocks saving (« À renseigner ») rather
+than being saved empty. A restored import still requests a previously typed bearer token
+when the server cannot be detected again. The add sheet's pasted text follows the same rule: it is kept in memory
+across a configuration change, and in saved state only when a heuristic finds no credential in
+it: no `Authorization` token or other header, no non-placeholder environment value or leading
+`NAME=value`, no literal environment assignments in command arguments, no value after or attached to a flag whose name mentions a token, key, secret,
+password, auth, API or credential or to `--header`/`-H`, no argument holding `Authorization:` or
+starting with `Bearer `, no argument or URL path segment shaped like a generated key (20 or more
+characters with mixed letters and digits, including JWT and Base64 punctuation), and no URL query, fragment or user info, whether
+pasted or given as an argument. The app saves only parsed JSON without unsupported fields,
+so raw values dropped by parsing stay in memory. Unreadable text is not kept. A secret of another shape, such as
+a short positional argument, is not recognised and may be kept. Identities derived from
+recognized credentials use a key held only for the life of the process. After a response is
+lost, a reopened add form refreshes the connection list and offers to retry the original
+request, held only in memory. An older installation without creation receipts requires a list
+check and explicit confirmation that retrying may create a second connection. A receipt for an edited or deleted
+connection ends the retry and refreshes the list. If the account or installation changes
+during an import, outstanding entries stay with the original installation.
+If memory is lost, only a marker survives
+and the form asks the owner to inspect the list before continuing. The web keeps no draft
+across a reload. Imported command arguments must be an array of strings on both clients.
+Both clients distinguish a private MCP address from a private OAuth provider, so choosing
+a bearer token for a public MCP does not require access to unused OAuth endpoints.
+An imported server whose catalogue responds without credentials offers a per-row choice
+to add it without OAuth sign-in when the probe also identifies OAuth. A private MCP address
+still requires the user to allow private network access for that row.
+Both clients inspect at most four pasted servers at a time and identify rows whose
+sign-in check was unavailable.
+Each row uses the current probe result when its create starts. Retries reuse their
+original submitted settings. On Android the raw MCP search text stays in memory.
+Without CIMD, a private automatic OAuth registration endpoint prompts for private access
+or a registered client ID before an OAuth connection is added. Both the single-URL
+form and individual imported server rows support that choice.
+Android marks copies of a server URL or command as sensitive to hide the system clipboard preview.
+The HTTP API, public MCP and `cairn_installation` provide the probe, tool annotations,
+optional creation retry and revision checks, and the committed revision after removing
+credentials. All three keep the existing management authorization.
+
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
 
 For clients using CIMD, both consent screens show the client document's domain
@@ -849,14 +1003,18 @@ changes, select tools, test, disconnect, delete and cancel pending OAuth at the
 server. Web redirects in its authenticated browser session; Android opens a Custom
 Tab, then polls the session-bound native callback. Android cancellation now calls
 the same server cancellation operation instead of only stopping its local poll.
+If the user has left the initiating view, a late sign-in response leaves the
+current view in place. Android can finish the handoff after rotation on the same
+navigation entry.
 Public MCP and `cairn_installation` share the registry and policy. Begin returns a
 human management URL for agents; status never consumes another session's callback.
 PKCE, refresh and private-network/metadata protection remain in the existing
 protocol implementations. The shared corpus qualifies Rust/TS/Kotlin; browser MCP
 journeys and `McpJourneyCases` (JVM/device) cover the clients.
 Both apps can start explicit OAuth when MCP discovery is public and only some
-tools require authorization. Test connection can still read the anonymous catalog
-for a connection configured with no authentication.
+tools require authorization. Both forms can use verified OAuth metadata while
+anonymous legacy initialization is pending. Test connection can still read the
+anonymous catalog for a connection configured with no authentication.
 
 
 A15 account contracts: Connections on web and Android use generated Rust account,

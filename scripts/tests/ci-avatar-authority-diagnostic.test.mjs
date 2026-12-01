@@ -209,7 +209,8 @@ it('exposes the selector only on the existing diagnostic action and retains norm
   const normal = yaml.jobs.backend.steps.find(step => step.name === 'Run backend tests across binaries with isolated credentials')
   assert.equal(normal.if, 'inputs.ci-diagnostic != \'backend\'')
   assert.ok(normal.run.includes('node scripts/dev/test-backend.mjs --nextest --test-threads 8 --no-fail-fast --color never --status-level all'))
-  assert.equal(yaml.jobs.backend['timeout-minutes'], 30)
+  // eslint-disable-next-line no-template-curly-in-string -- the diagnostic clock remains 30 minutes
+  assert.equal(yaml.jobs.backend['timeout-minutes'], '${{ inputs.ci-diagnostic == \'backend\' && 30 || 40 }}')
 })
 
 it('refuses arbitrary entrypoint arguments before any build', () => {

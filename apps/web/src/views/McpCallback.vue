@@ -17,7 +17,7 @@ onMounted(async () => {
   // Remove the single-use code before further navigation or resource reads.
   history.replaceState(null, '', location.pathname)
   try {
-    const completed = await api('/mcps/oauth/callback', {
+    const completed = await api<{ result: string, connectionId?: string }>('/mcps/oauth/callback', {
       method: 'POST',
       body: JSON.stringify(parameters),
     })
@@ -26,7 +26,8 @@ onMounted(async () => {
       status.value = 'Return to Cairn to finish connecting this MCP server.'
     }
     else {
-      await router.replace({ path: '/mcps', query: { oauth: completed.result } })
+      const connection = completed.connectionId
+      await router.replace({ path: connection ? `/mcps/${encodeURIComponent(connection)}` : '/mcps', query: { oauth: completed.result } })
     }
   }
   catch (e) {

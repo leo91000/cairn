@@ -28,6 +28,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavController
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
 import build.cairn.app.data.*
@@ -46,6 +47,7 @@ private fun focusedRoute(route: String) =
         route.startsWith("new-chat") ||
         route.startsWith("run/") ||
         route.startsWith("agents/") ||
+        route.startsWith("mcps/") ||
         route.startsWith("coding-agent-configuration/") ||
         route == "search" ||
         route.startsWith("rules/edit/")
@@ -349,6 +351,18 @@ private fun WorkspaceApp(
     pushReenrollmentRequired: Boolean,
 ) {
     val nav = rememberNavController()
+    val browserHost = rememberInMemory("mcp-browser-host") { McpBrowserHost() }.value
+    val browserContext = LocalContext.current
+    DisposableEffect(nav, browserHost, browserContext) {
+        val listener = NavController.OnDestinationChangedListener { controller, _, _ ->
+            controller.currentBackStackEntry?.let { browserHost.show(it.id, browserContext) }
+        }
+        nav.addOnDestinationChangedListener(listener)
+        onDispose {
+            nav.removeOnDestinationChangedListener(listener)
+            browserHost.detach(browserContext)
+        }
+    }
     fun openConnections() {
         if (state.isOwner) nav.navigate("connections")
         else vm.notify("Demandez au propriétaire de reconnecter le compte.")
@@ -639,7 +653,11 @@ private fun WorkspaceApp(
                                 }
                             }
                             if (state.isOwner)
-                                composable("agents/{id}") { entry ->
+                                composable(
+                                    "agents/{id}?section={section}",
+                                    arguments =
+                                        listOf(navArgument("section") { defaultValue = "" }),
+                                ) { entry ->
                                     val id = entry.arguments?.getString("id").orEmpty()
                                     AgentScreen(
                                         vm,
@@ -648,6 +666,8 @@ private fun WorkspaceApp(
                                         back = { nav.popBackStack() },
                                         chat = { nav.navigate("new-chat?agent=$it&project=") },
                                         navigate = { nav.navigate(it) },
+                                        initialSection =
+                                            entry.arguments?.getString("section").orEmpty(),
                                     )
                                 }
                             composable("projects") {
@@ -655,7 +675,48 @@ private fun WorkspaceApp(
                                     nav.navigate("new-chat?agent=$agent&project=$project")
                                 }
                             }
-                            if (state.isOwner) composable("mcps") { McpsScreen(vm, state) }
+                            if (state.isOwner)
+                                composable("mcps") { entry ->
+                                    CompositionLocalProvider(
+                                        LocalMcpBrowserTarget provides
+                                            {
+                                                browserHost.capture(entry.id)
+                                            }
+                                    ) {
+                                        McpsScreen(vm, state) { nav.navigate(it) }
+                                    }
+                                }
+                            if (state.isOwner)
+                                composable(
+                                    "mcps/{id}?section={section}&oauth={oauth}",
+                                    arguments =
+                                        listOf(
+                                            navArgument("section") { defaultValue = "" },
+                                            navArgument("oauth") { defaultValue = "" },
+                                        ),
+                                ) { entry ->
+                                    CompositionLocalProvider(
+                                        LocalMcpBrowserTarget provides
+                                            {
+                                                browserHost.capture(entry.id)
+                                            }
+                                    ) {
+                                        McpScreen(
+                                            vm,
+                                            state,
+                                            entry.arguments?.getString("id").orEmpty(),
+                                            initialSection =
+                                                entry.arguments?.getString("section").orEmpty(),
+                                            signingIn =
+                                                entry.arguments
+                                                    ?.getString("oauth")
+                                                    .orEmpty()
+                                                    .isNotEmpty(),
+                                            back = { nav.popBackStack() },
+                                            navigate = { nav.navigate(it) },
+                                        )
+                                    }
+                                }
                             composable("skills") { SkillsScreen(vm, state) }
                             if (state.isOwner)
                                 composable("connections") {

@@ -1,7 +1,26 @@
 # MCP connections for agents
 
-Open **MCPs → Add MCP** to connect an external server. This is separate from the
-manager’s inbound `/mcp` endpoint described in [MCP.md](MCP.md).
+Open **MCPs → Add MCP** to connect an external server. Its single field accepts a
+server URL, a command line (`npx -y @playwright/mcp@latest`, with optional leading
+`NAME=value` variables) or an `mcpServers` block copied from Claude, Cursor or
+VS Code. A pasted configuration lists its servers: those already added, that
+need headers other than `Authorization: Bearer`, or that use the legacy HTTP+SSE
+transport are left out. Fill in environment values and bearer tokens in the form.
+Replace placeholders in URLs and command arguments in the pasted JSON. Use a
+unique name for each environment variable in the form. Adding a command starts
+its test in the installation manager’s home directory. Agents run the command
+in their own runtime when they use the connection.
+
+Cairn tests URLs with a query or a token-shaped path after they are added.
+
+For the manager’s inbound `/mcp` endpoint, see [MCP.md](MCP.md).
+
+The MCPs list shows connections that need someone first, with the reason and the
+action that fixes it: sign in for OAuth, replace a rejected token, choose a sign-in
+for a server that started asking for one, or test again. Each connection opens on
+its own page with an overview and **Server**, **Sign-in**, **Tools**, **Agents** and
+**Network** sections; edits are saved together against the revision they started
+from, so a change made elsewhere meanwhile is reported as a conflict.
 
 For access to Cairn itself, enable **Allow access to the current Cairn installation**
 in the agent editor instead of adding a self-connection. This supplies a private,
@@ -17,9 +36,10 @@ Agents and external clients can use the manager's own MCP tools:
 | Tool | Scope | Purpose |
 | --- | --- | --- |
 | `list_mcps` | `read` | Inspect connections, authentication state and discovered tools |
-| `create_mcp` | `manage` | Add an HTTP or command server |
+| `probe_mcp` | `manage` | Inspect an unsaved HTTP URL without credentials. Reports whether it answers, its sign-in mode, its name, its anonymous tool count and whether it needs private network access. Creates no connection and records an audit entry |
+| `create_mcp` | `manage` | Add an HTTP or command server. Reuse the same version-4 UUID as `creationId` when retrying an uncertain creation |
 | `update_mcp` | `manage` | Replace connection settings, preserving omitted secrets |
-| `test_mcp` | `manage` | Connect and discover tools; command servers execute during testing |
+| `test_mcp` | `manage` | Connect and discover tools. Command servers execute during testing. An optional revision restricts the test to one saved configuration |
 | `disconnect_mcp` | `manage` | Clear local credentials and invalidate remote grants |
 | `delete_mcp` | `manage` | Delete a connection and remove agent selections |
 | `update_agent` | `manage` | Assign connections and tool permissions to an existing agent |
@@ -29,8 +49,21 @@ Create a connection, test it, and assign its ID through `update_agent` with
 explicit `access` replaces the complete policy. Omitted top-level agent fields
 retain their values. The main agent always receives every enabled connection.
 
-For OAuth, creation returns a `managementUrl`. Open it in a signed-in browser
-and choose **Connect** on the saved connection. Consent stays bound to that
+A create retry that returns a previously saved connection includes
+`replayedCreation: true`. The apps open or acknowledge the saved connection.
+You can run its test or sign-in from the connection page.
+Retry with the original settings and credentials. Changes to the submitted
+request return a conflict and existing connections can be edited from their
+connection page. If the connection was deleted after creation, the original
+identity returns a conflict. An intentional new connection uses a fresh identity.
+Credential removal also returns its committed revision so an editor can verify
+which settings belong to that mutation before retaining a pending draft.
+
+For OAuth, call `begin_mcp_connection` with the created connection's ID.
+An optional revision guards the browser operation that starts sign-in. For
+tool callers, the manager checks the revision before returning the `url` that
+opens MCP settings in a signed-in browser. The person then starts authorization
+from the saved connection. Consent stays bound to that
 Cairn account; MCP clients cannot bypass it. Refreshes are automatic after
 authorization. The callback page sends its parameters through the authenticated
 installation API and removes them from browser history. Bearer tokens, client secrets and command environment values
@@ -49,13 +82,19 @@ MCPs UI once that request finishes to manage the self-connection itself.
 
 ## Remote servers
 
-Choose **Remote HTTP server**, enter its final Streamable HTTP endpoint, and
-select no authentication, a bearer token, or OAuth. Save, then use **Test** to
-discover tools or **Connect** to sign in. OAuth returns to the manager in the
-same browser, including on a phone; no terminal callback or laptop is needed.
+Paste its final Streamable HTTP endpoint. Before saving, Cairn probes it without
+credentials and preselects what it found: OAuth when the server publishes protected
+resource metadata, an API token when it refuses without one, or no sign-in. Choose
+**Add and sign in** for OAuth or **Add and test** otherwise. OAuth returns to the
+connection's page in the same browser, including on a phone; no terminal callback
+or laptop is needed.
+
+Verified OAuth metadata can identify the sign-in even when the anonymous MCP
+handshake fails. The form still shows the handshake error and leaves the tool
+count unknown.
 
 The callback uses the Beacon and the current installation. Register
-the URL shown under **OAuth settings** when your provider requires a pre-created client:
+the URL shown under **OAuth client and scopes** when your provider requires a pre-created client:
 
 ```text
 https://cairn.example/installations/INSTALLATION_ID/mcps/callback
@@ -66,7 +105,7 @@ the provider advertises Client ID Metadata Documents (CIMD), Cairn verifies that
 Beacon serves the installation's document over public HTTPS and that it declares
 the callback above. Cairn uses dynamic client registration when CIMD is unavailable.
 If the provider refuses Cairn's CIMD identity, enter its registered
-client ID under **OAuth settings** and connect again. Refreshes use the same client
+client ID under **Sign-in → OAuth client and scopes** and connect again. Refreshes use the same client
 identity that obtained the tokens.
 
 For providers requiring a pre-registered client, enter their client ID, optional
@@ -79,14 +118,18 @@ OAuth uses PKCE, a ten-minute, single-use state bound to the signed-in Cairn acc
 Concurrent calls share serialized refresh handling. Reconnect starts fresh
 consent; cancelling it leaves the connection requiring sign-in.
 
-Private HTTP/DNS addresses require explicit **Allow private network endpoints**.
+Private DNS or IP addresses and plain HTTP endpoints require explicit
+**Allow private network** for the exact URL, including each server of a pasted
+configuration. A replacement URL requires its own consent. The probe waits for
+consent before making requests to private addresses.
 This permission also applies to OAuth discovery and token endpoints. Connections
 pin the validated DNS address and reject redirects; instance metadata addresses
 are always blocked. Use the final server URL rather than a redirecting URL.
 
 ## Command servers
 
-Choose **Command in agent VM**, an executable, and one argument per line.
+Paste the command line, or choose **Command in the agent VM** in the connection's
+**Server** section and give an executable with one argument per line.
 Add credentials as environment variables, rather than command arguments.
 Executables must be available in the agent image; the built-in toolkit includes
 Node, pnpm, Python, uv, and mise. Package runners can install a server on demand.
@@ -99,11 +142,14 @@ commands: command configuration is an owner-level execution capability.
 ## Agent access
 
 The main agent receives all enabled connections. Other agents can inherit all
-connections or select individual ones under **Agents → Access & execution**.
+connections or select individual ones on the agent's page, under **MCP & tools**.
 Restricted agents receive only the connections their owner grants.
 
-**Browse tools** chooses the connection-wide tool allowlist; each agent can
-narrow it further. “All tools” includes future tools. An explicit empty list
+The connection's **Tools** section chooses the connection-wide tool allowlist,
+grouped by family and marked read-only, writes or destructive from the server's
+own annotations; each agent can narrow it further. **All tools, including new
+ones** includes future tools. The **Agents** section lists the agents that reach
+the connection and links to their access. An explicit empty list
 allows no tools. Effective access is the intersection of both selections.
 
 Remote calls go through the manager gateway with a temporary run credential.
@@ -112,10 +158,10 @@ policy, and rejects expired or revoked grants. Provider credentials stay in the
 manager. Connection settings or credentials changed during a run invalidate its
 remote grant; rerun the task to use the new configuration.
 
-Command tool allowlists are passed to Codex. They control the tools exposed to
-the model, but are not an operating-system security boundary for a YOLO agent
-that can execute the same command itself. Use project restrictions and sandbox
-modes when an OS boundary is required.
+Command tool allowlists are passed to Codex. Cairn also filters the live
+catalogue and calls for selected command tools in Claude. These lists restrict
+the MCP tools exposed to the model. Project restrictions and sandbox modes
+enforce operating-system boundaries for commands.
 
 Resources, resource templates, and prompts on an allowed remote connection are
 forwarded too; tool checkboxes do not restrict those capabilities. The gateway

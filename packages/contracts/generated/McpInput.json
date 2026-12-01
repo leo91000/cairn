@@ -50,6 +50,15 @@
       "maxLength": 1000,
       "type": "string"
     },
+    "creationId": {
+      "description": "A stable version-4 UUID for retrying creation when the response may have been lost.",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "enabled": {
       "default": true,
       "type": "boolean"

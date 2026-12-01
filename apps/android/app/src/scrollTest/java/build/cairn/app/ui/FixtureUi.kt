@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 
@@ -15,11 +16,17 @@ internal class FixtureUi(private val compose: ComposeContentTestRule) : AutoClos
     private var hasContent = false
     private var closed = false
 
-    fun setContent(model: ViewModel, content: @Composable () -> Unit) {
+    /** [restoration], when given, hosts the content so a test can emulate saved state restore. */
+    fun setContent(
+        model: ViewModel,
+        restoration: StateRestorationTester? = null,
+        content: @Composable () -> Unit,
+    ) {
         check(!hasContent && !closed) { "A fixture hosts one composition." }
         hasContent = true
         models.put("fixture", model)
-        compose.setContent { if (mounted) content() }
+        if (restoration != null) restoration.setContent { if (mounted) content() }
+        else compose.setContent { if (mounted) content() }
     }
 
     override fun close() {

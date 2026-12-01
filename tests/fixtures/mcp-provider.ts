@@ -8,6 +8,7 @@ import { z } from 'zod'
 export async function mcpProvider(options: {
   clientSecret?: string
   beforeAuthorize?: () => Promise<void>
+  beforeToolsList?: () => Promise<void>
   perToolAuthorization?: boolean
   dynamicRegistration?: boolean
   clientMetadata?: boolean
@@ -177,6 +178,9 @@ export async function mcpProvider(options: {
         `Basic realm="Café", Negotiate resource_metadata=, Bearer RESOURCE_METADATA = "${origin}${metadataPath}"`,
       ])
     }
+
+    if (rpc?.method === 'tools/list')
+      await options.beforeToolsList?.()
 
     reply.hijack()
     await toNodeHandler(handler)(request.raw, reply.raw, request.body)

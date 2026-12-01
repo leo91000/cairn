@@ -77,6 +77,8 @@ fun AgentScreen(
     back: () -> Unit,
     chat: (String) -> Unit,
     navigate: (String) -> Unit,
+    /** The section to open first, by its [AgentSection] name; the overview when empty. */
+    initialSection: String = "",
 ) {
     val creating = agentId.isBlank()
     val server = state.agents.find { it.id == agentId }
@@ -92,7 +94,7 @@ fun AgentScreen(
         }
         return
     }
-    AgentPage(vm, state, server ?: newAgent(), creating, back, chat, navigate)
+    AgentPage(vm, state, server ?: newAgent(), creating, back, chat, navigate, initialSection)
 }
 
 @Composable
@@ -104,6 +106,7 @@ private fun AgentPage(
     back: () -> Unit,
     chat: (String) -> Unit,
     navigate: (String) -> Unit,
+    initialSection: String,
 ) {
     var baseline by rememberSaveable(saver = agentSaver()) { mutableStateOf(loaded) }
     var draft by rememberSaveable(saver = draftSaver()) { mutableStateOf(AgentDraft(loaded)) }
@@ -119,7 +122,9 @@ private fun AgentPage(
     fun editGrants(value: PluginGrantDraft) {
         grantsJson = wireJson.encodeToString(PluginGrantDraft.serializer(), value)
     }
-    var section by rememberSaveable { mutableStateOf<String?>(null) }
+    var section by rememberSaveable {
+        mutableStateOf(AgentSection.entries.find { it.name == initialSection }?.name)
+    }
     var nodes by remember { mutableStateOf<List<ExecutionNode>>(emptyList()) }
     var nodesLoaded by remember { mutableStateOf(false) }
     // Without the machine list, node access cannot be changed safely.

@@ -158,6 +158,13 @@ const COMMANDS: &[Command] = &[
         internal: true,
     },
     Command {
+        name: "mcp-stdio-allowlist",
+        arguments: "<selection-file> <executable> [arguments]",
+        description: "Run an MCP command with a selected tool list.",
+        details: "Used by the execution adapter. Mediates newline-delimited JSON-RPC on stdin and stdout.",
+        internal: true,
+    },
+    Command {
         name: "runner-broker",
         arguments: "",
         description: "Run the execution broker.",
@@ -304,6 +311,8 @@ pub fn render(args: &[String]) -> Result<Option<String>> {
     // --help must not become help for Cairn. Plugins have their own value-aware parser.
     let help_words = if mode == "plugin" || mode == "supervise" {
         &args[1..args.len().min(2)]
+    } else if mode == "mcp-stdio-allowlist" {
+        &args[1..args.len().min(3)]
     } else {
         &args[1..]
     };

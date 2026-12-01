@@ -279,6 +279,15 @@ where
             println!("{}", serde_json::to_string(&environment)?);
         }
         "runner-broker" => cairn_installation::runner::serve(stop).await?,
+        "mcp-stdio-allowlist" => {
+            return cairn_installation::rpc::serve_filtered_mcp(
+                Path::new(arg(&args, 1, "Missing MCP tool selection.")?),
+                arg(&args, 2, "Missing MCP executable.")?,
+                &args[3..],
+                stop,
+            )
+            .await;
+        }
         "runner-client" => {
             let runner = arg(&args, 1, "Missing runner identifier.")?;
             return cairn_installation::runner::client(runner, stop).await;

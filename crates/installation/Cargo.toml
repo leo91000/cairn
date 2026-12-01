@@ -80,6 +80,7 @@ base64 = { workspace = true }
 aes-gcm = "0.10"
 hex = { workspace = true }
 url = { workspace = true }
+percent-encoding = "2.3"
 regex = { workspace = true }
 chrono = { version = "0.4", features = [ "serde" ] }
 chrono-tz = "0.10"
