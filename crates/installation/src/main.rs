@@ -405,11 +405,16 @@ async fn provider_launch(
     let prepared = std::time::Instant::now();
     let run_id = cairn_installation::performance::identity(text(plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(plan, "id"));
-    let mut env = cairn_installation::toolkit::environment(
-        Path::new("/home/node"),
-        std::env::vars().collect(),
-    )
-    .await?;
+    let home = Path::new("/home/node");
+    let inherited = std::env::vars().collect();
+    let resumes_firecracker_session = plan["backend"] == "firecracker"
+        && plan["environmentProtocol"] == 1
+        && !text(&plan["chat"], "sessionId").is_empty();
+    let mut env = if resumes_firecracker_session {
+        cairn_installation::toolkit::environment_for_resume(home, inherited).await?
+    } else {
+        cairn_installation::toolkit::environment(home, inherited).await?
+    };
     tracing::info!(target: "cairn_performance", operation = "runner_entry", run_id, attempt_id,
         phase = "toolkit", elapsed_ms = prepared.elapsed().as_millis() as u64);
     for key in ["CAIRN_MCP_RUN_TOKEN", "CAIRN_MCP_ORIGIN"] {

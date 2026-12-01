@@ -190,6 +190,16 @@ pub(crate) fn toolchain_environment(home: &Path, mut env: Environment) -> Enviro
 
 /// Links the image's shared toolchains into `home` and returns an environment using them.
 pub async fn environment(home: &Path, env: Environment) -> Result<Environment> {
+    prepare_environment(home, env, false).await
+}
+
+/// Established sessions can report toolkit check failures themselves after the image links
+/// have been prepared. The checks still run and report their exit status.
+pub async fn environment_for_resume(home: &Path, env: Environment) -> Result<Environment> {
+    prepare_environment(home, env, true).await
+}
+
+async fn prepare_environment(home: &Path, env: Environment, resuming: bool) -> Result<Environment> {
     let Some(directory) = env.get("CAIRN_TOOLKIT_DIR").cloned() else {
         return Ok(env);
     };
@@ -198,16 +208,59 @@ pub async fn environment(home: &Path, env: Environment) -> Result<Environment> {
     link_mise(home, directory).await?;
     link_toolchains(directory, &home.join(".rustup"), &home.join(".cargo")).await?;
     let env = toolchain_environment(home, env);
+    check_mise("/usr/local/bin/mise", &env, resuming).await?;
+    Ok(env)
+}
+
+async fn check_mise(mise: &str, env: &Environment, resuming: bool) -> Result<()> {
     for args in [vec!["reshim".into()], vec!["env".into(), "--json".into()]] {
         let output = bounded_output(
-            command("/usr/local/bin/mise", &args, &env, Some(Path::new("/tmp"))),
+            command(mise, &args, env, Some(Path::new("/tmp"))),
             Duration::from_secs(30),
             100_000,
         )
         .await?;
         if !output.success {
-            return Err(Error::unavailable("Unable to prepare the agent toolkit."));
+            if !resuming {
+                return Err(Error::unavailable("Unable to prepare the agent toolkit."));
+            }
+            tracing::warn!(
+                check = args[0].as_str(),
+                exit_code = ?output.exit_code,
+                "Mise check failed for a saved session"
+            );
         }
     }
-    Ok(env)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_failed_shim_rebuild_does_not_prevent_a_saved_session_from_starting() {
+        let directory = tempfile::tempdir().unwrap();
+        let mise = directory.path().join("mise");
+        let probe = directory.path().join("env-ran");
+        std::fs::write(
+            &mise,
+            "#!/bin/sh
+case \"$1\" in
+  reshim) exit 1 ;;
+  env) : > \"$ENV_PROBE\"; exit 1 ;;
+esac
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = Environment::from([("ENV_PROBE".into(), probe.to_str().unwrap().into())]);
+        let mise = mise.to_str().unwrap();
+
+        assert!(check_mise(mise, &env, false).await.is_err());
+        assert!(!probe.exists());
+        check_mise(mise, &env, true).await.unwrap();
+        assert!(probe.exists());
+    }
 }
