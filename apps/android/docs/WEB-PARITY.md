@@ -13,10 +13,18 @@ conversation déléguée reste sous la conversation qui
 l’a lancée lorsque les deux figurent dans la même section. La recherche du Fil
 trouve aussi les conversations des sections repliées. Le balayage entre
 conversations suit l’ordre affiché des sections et du regroupement par demandeur.
+Sur Android, il conserve cet ordre lorsque la lecture d’un résultat le déplace
+dans le Fil. Sur le web, la ligne du Fil qui a le focus reste visible quand la
+fenêtre devient moins haute.
 
 **Atelier** devient **Réglages**, avec les groupes **Espace de travail**,
 **Activité** et **Installation et compte**. Les destinations existantes
 restent accessibles selon le rôle dans l’installation.
+Sur le web mobile, ouvrir une section de réglages ramène l’affichage en haut et
+place le focus sur le bouton de retour quand le lien d’origine disparaît. Le
+retour depuis les réglages du compte sur Beacon conserve la conversation et
+transfère ses brouillons entre origines. Quand le stockage de session est plein,
+l’historique du navigateur conserve la destination de retour après rechargement.
 
 Le web passe à une barre latérale unique, n’affiche plus de barre supérieure
 permanente (elle reste affichée en secours lorsqu’une mise à jour d’installation

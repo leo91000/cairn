@@ -45,3 +45,41 @@ it('keeps account settings and confirmation on the central origin', async () => 
   expect(url.searchParams.get('confirm_identity')).toBe('1')
   expect(url.searchParams.get('return_to')).toBe('https://quiet-cedar-1234abcd.cairn.test/settings/sensitive')
 })
+
+it('restores a workspace return from history when session storage is full', async () => {
+  const origin = 'https://quiet-cedar-1234abcd.cairn.test'
+  const current = `${origin}/settings/account`
+  const links = await location('https://cairn.test', current)
+  const history = {
+    state: { position: 2 },
+    replaceState(state: { position: number }) {
+      this.state = state
+    },
+  }
+  vi.stubGlobal('window', { location: new URL(current), history })
+  const getItem = vi.fn<() => string | null>(() => null)
+  vi.stubGlobal('sessionStorage', {
+    getItem,
+    setItem() {
+      throw new DOMException('Storage full', 'QuotaExceededError')
+    },
+    removeItem: vi.fn(),
+  })
+
+  const path = '/chats/bright-otter?bookmark=yes#reply'
+  expect(links.rememberWorkspacePath(path, 'account', 'installation')).toBe(false)
+  expect(history.state.position).toBe(2)
+
+  vi.resetModules()
+  const reloaded = await import('../src/beacon-location')
+  expect(reloaded.storedWorkspacePath('account', 'installation')).toBe(path)
+  expect(reloaded.storedWorkspacePath('another', 'installation')).toBeUndefined()
+  expect(reloaded.storedWorkspacePath('account', 'another')).toBeUndefined()
+  getItem.mockImplementation(() => {
+    throw new DOMException('Storage unavailable', 'SecurityError')
+  })
+  expect(reloaded.storedWorkspacePath('account', 'installation')).toBe(path)
+  reloaded.clearStoredWorkspacePath('account', 'installation')
+  expect(reloaded.storedWorkspacePath('account', 'installation')).toBeUndefined()
+  expect(history.state).toEqual({ position: 2 })
+})

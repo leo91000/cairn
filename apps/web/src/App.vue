@@ -70,6 +70,7 @@ const route = useRoute()
 const paletteOpen = ref(false)
 const shortcutsOpen = ref(false)
 const conversationView = ref<InstanceType<typeof Chats>>()
+const mainScroller = ref<HTMLElement>()
 provide(workspaceActionsKey, {
   search: () => { paletteOpen.value = true },
 })
@@ -106,12 +107,14 @@ const integrationSection = computed(() => integrationPage(route.path) && !route.
 // Leaving the Settings mode returns to the last page outside it.
 const restoredWorkspacePath = consumeWorkspaceReturnPath() ?? storedWorkspacePath(state.accountId, state.installationId)
 const workspacePath = ref(restoredWorkspacePath && !settingsPage(new URL(restoredWorkspacePath, window.location.origin).pathname) ? restoredWorkspacePath : '/')
-rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
-void router.isReady().then(() => {
+const workspacePathPersisted = rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
+void router.isReady().then(async () => {
   if (workspaceReturnParam in route.query) {
     const query = { ...route.query }
     delete query[workspaceReturnParam]
-    void router.replace({ path: route.path, query, hash: route.hash })
+    await router.replace({ path: route.path, query, hash: route.hash })
+    if (!workspacePathPersisted)
+      rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
   }
 })
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
@@ -139,10 +142,30 @@ function followNewConversation(event: MouseEvent) {
   newConversation()
 }
 
-watch(() => route.fullPath, () => {
+function followBackToWorkspace(event: MouseEvent) {
+  if (navigationDisabled.value) {
+    event.preventDefault()
+    return
+  }
+
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+    return
+  const destination = backToWorkspaceUrl.value
+  if (destination && installation?.returnToWorkspace) {
+    event.preventDefault()
+    installation.returnToWorkspace(destination)
+  }
+}
+
+watch(() => route.fullPath, async () => {
   if (!settingsPage(route.path)) {
     workspacePath.value = route.fullPath
     rememberWorkspacePath(route.fullPath, state.accountId, state.installationId)
+  }
+  else if (workspacePath.value !== '/') {
+    await nextTick()
+    if (settingsPage(route.path) && workspacePath.value !== '/')
+      rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
   }
 }, { immediate: true })
 watch(() => [state.authenticated, state.accountId, state.installationId], ([authenticated, accountId, installationId], [, previousAccount, previousInstallation]) => {
@@ -191,6 +214,11 @@ watch(() => [state.installationRole, route.path], () => {
 
 const filPage = computed(() => route.path === '/')
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
+watch(() => route.path, async () => {
+  await nextTick()
+  if (!filWorkspace.value)
+    mainScroller.value?.scrollTo(0, 0)
+})
 const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value || route.path.startsWith('/runs') ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.
 // The agent and MCP pages keep their own save bar at the bottom.
@@ -443,7 +471,7 @@ function submitSnooze() {
           :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
           :aria-disabled="navigationDisabled ? 'true' : undefined"
           :tabindex="navigationDisabled ? -1 : undefined"
-          @click="(event) => { if (navigationDisabled) event.preventDefault() }"
+          @click="followBackToWorkspace"
         >
           <Icon :name="ArrowLeft" :size="16" />Back to Cairn
         </a>
@@ -511,6 +539,7 @@ function submitSnooze() {
       </footer>
     </aside>
     <main
+      ref="mainScroller"
       class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 phone:[&.page-default]:[scroll-padding-bottom:calc(6.5rem+env(safe-area-inset-bottom))] [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
       :class="{
         'page-fil': filPage,

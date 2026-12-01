@@ -733,6 +733,10 @@ provide(installationKey, {
   select: selectInstallation,
   add: addInstallation,
   accountSettings: () => void router.push('/settings/account'),
+  returnToWorkspace: (destination: string) => {
+    if (installation.value)
+      void navigateInstallation(installation.value, destination)
+  },
   signOut,
 })
 

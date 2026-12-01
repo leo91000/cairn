@@ -55,31 +55,57 @@ function normalizeWorkspacePath(path: string | null | undefined): string | undef
 export function rememberWorkspacePath(path: string, accountId?: string, installationId?: string) {
   const safe = normalizeWorkspacePath(path) ?? '/'
   lastWorkspacePath = safe
-  if (typeof sessionStorage === 'undefined')
-    return
   try {
     sessionStorage.setItem(workspaceReturnStorageKey(accountId, installationId), safe)
+    return true
+  }
+  catch {}
+
+  try {
+    const state = window.history.state
+    window.history.replaceState({
+      ...(state && typeof state === 'object' ? state : {}),
+      cairnWorkspaceReturn: {
+        accountId: accountId || 'local',
+        installationId: installationId || 'local',
+        path: safe,
+      },
+    }, '')
+  }
+  catch {}
+
+  return false
+}
+
+export function storedWorkspacePath(accountId?: string, installationId?: string): string | undefined {
+  try {
+    const stored = sessionStorage.getItem(workspaceReturnStorageKey(accountId, installationId))
+    if (stored !== null)
+      return normalizeWorkspacePath(stored)
+  }
+  catch {}
+
+  try {
+    const entry = window.history.state?.cairnWorkspaceReturn
+    if (entry?.accountId === (accountId || 'local') && entry.installationId === (installationId || 'local') && typeof entry.path === 'string')
+      return normalizeWorkspacePath(entry.path)
   }
   catch {}
 }
 
-export function storedWorkspacePath(accountId?: string, installationId?: string): string | undefined {
-  if (typeof sessionStorage === 'undefined')
-    return undefined
-  try {
-    return normalizeWorkspacePath(sessionStorage.getItem(workspaceReturnStorageKey(accountId, installationId)))
-  }
-  catch {
-    return undefined
-  }
-}
-
 export function clearStoredWorkspacePath(accountId?: string, installationId?: string) {
   lastWorkspacePath = '/'
-  if (typeof sessionStorage === 'undefined')
-    return
   try {
     sessionStorage.removeItem(workspaceReturnStorageKey(accountId, installationId))
+  }
+  catch {}
+
+  try {
+    const state = window.history.state
+    if (state && typeof state === 'object' && 'cairnWorkspaceReturn' in state) {
+      const { cairnWorkspaceReturn, ...rest } = state
+      window.history.replaceState(rest, '')
+    }
   }
   catch {}
 }

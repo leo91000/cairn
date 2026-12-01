@@ -5,6 +5,7 @@ import { twMerge } from 'tailwind-merge'
 import {
   computed,
   inject,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -54,10 +55,21 @@ onMounted(() => phoneQuery.addEventListener('change', onPhone))
 onBeforeUnmount(() => phoneQuery.removeEventListener('change', onPhone))
 // Once a panel has mounted (e.g., an active email sign-in challenge), keep it mounted across width resizes.
 const panelInitialized = ref(Boolean(section.value || !phone.value))
+const sectionPanel = ref<HTMLElement>()
 watch([section, phone], ([currentSection, isPhone]) => {
   if (currentSection || !isPhone)
     panelInitialized.value = true
 })
+watch([section, navigationDisabled], async ([currentSection, disabled]) => {
+  if (!currentSection || !phone.value || disabled)
+    return
+  await nextTick()
+  if (section.value !== currentSection || !phone.value || navigationDisabled.value)
+    return
+  const active = document.activeElement
+  if (!active || active === document.body || active === document.documentElement)
+    sectionPanel.value?.querySelector<HTMLButtonElement>('[data-settings-back]')?.focus({ preventScroll: true })
+}, { immediate: true })
 
 // An installation awaiting an update cannot answer: its settings wait until it can.
 const installationSettingsAvailable = computed(() => section.value === 'installation' && state.installationRole === 'owner' && !state.installationUpdateRequired)
@@ -161,12 +173,18 @@ async function copy(value: string) {
         Saved in this browser. System follows your device’s appearance automatically.
       </p>
     </section>
-    <div v-if="panelInitialized" v-show="section || !phone" class="min-w-0">
+    <div
+      v-if="panelInitialized"
+      v-show="section || !phone"
+      ref="sectionPanel"
+      class="min-w-0"
+    >
       <UiButton
         v-if="section"
         size="small"
         class="mb-5 hidden phone:inline-flex"
         :disabled="navigationDisabled"
+        data-settings-back
         @click="backToSettings"
       >
         Back to settings

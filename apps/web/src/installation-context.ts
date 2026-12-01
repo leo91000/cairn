@@ -21,6 +21,7 @@ export interface InstallationControls {
   select: (id: string) => void
   add: () => void
   accountSettings: () => void
+  returnToWorkspace?: (destination: string) => void
   signOut: () => void
 }
 

@@ -458,6 +458,24 @@ test('task storage limit is installation-wide, revision-guarded and preserves in
   await test.info().attach('task-storage-limit-mobile', { body: await section.screenshot(), contentType: 'image/png' })
 })
 
+test('opening Account from scrolled phone Settings resets scroll and focuses Back to settings', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.goto(workspacePath('/settings'))
+  await signIn(page)
+  const main = page.getByRole('main')
+  const account = main.getByRole('link', { name: 'Account', exact: true })
+  await account.scrollIntoViewIfNeeded()
+  await expect.poll(() => main.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
+  await account.focus()
+  await page.keyboard.press('Enter')
+
+  await expect(page).toHaveURL(/\/settings\/account$/)
+  const back = main.getByRole('button', { name: 'Back to settings', exact: true })
+  await expect(back).toBeFocused()
+  await expect(back).toBeInViewport({ ratio: 1 })
+  await expect.poll(() => main.evaluate(el => el.scrollTop)).toBe(0)
+})
+
 test('resizing bare settings across 640 px keeps the account panel mounted', async ({ page }) => {
   await page.setViewportSize({ width: 920, height: 800 })
   await page.goto(workspacePath('/settings'))

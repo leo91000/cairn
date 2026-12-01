@@ -176,14 +176,25 @@ test('installation subdomains preserve browser drafts and canonical account acce
     const conversationUrl = `${hostedOrigin}/chats/${chat.slug}`
     await page.goto(conversationUrl)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+    // The target origin preserves newer drafts, including the empty draft left by Send.
+    await page.evaluate(({ id, chatId }) => {
+      const key = `cairn-chat-draft:${id}:${chatId}`
+      sessionStorage.removeItem(key)
+      sessionStorage.removeItem(`${key}:plan`)
+    }, { id: installation.id, chatId: chat.id })
     await page.goto(`${hostedOrigin}/settings/account`)
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     const accountUrl = new URL(page.url())
     expect(accountUrl.origin).toBe(origin)
     expect(accountUrl.searchParams.get('workspace_return')).toBe(conversationUrl)
+    const accountDraft = 'Keep this draft when returning from Account settings'
+    await page.evaluate(({ id, chatId, draft }) => sessionStorage.setItem(`cairn-chat-draft:${id}:${chatId}`, draft), { id: installation.id, chatId: chat.id, draft: accountDraft })
     await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
     await expect(page).toHaveURL(conversationUrl)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+    const composer = page.getByLabel('Message', { exact: true })
+    await expect(composer).toHaveValue(accountDraft)
+    await composer.fill('')
 
     if (browserName === 'webkit') {
       await signOutFromMenu(page)
@@ -234,6 +245,19 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     expect(new URL(page.url()).origin).toBe(origin)
+    await page.addInitScript((workspaceOrigin) => {
+      if (location.origin !== workspaceOrigin || !['/agents', '/projects'].includes(location.pathname))
+        return
+      const prefix = 'cairn-workspace-return:'
+      for (const key of Object.keys(sessionStorage).filter(key => key.startsWith(prefix)))
+        sessionStorage.removeItem(key)
+      const set = Storage.prototype.setItem
+      Storage.prototype.setItem = function (key, value) {
+        if (this === sessionStorage && key.startsWith(prefix))
+          throw new DOMException('Storage full', 'QuotaExceededError')
+        return set.call(this, key, value)
+      }
+    }, hostedOrigin)
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
     await expect(page).toHaveURL(`${hostedOrigin}/agents`)
     await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible()
@@ -243,7 +267,7 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await page.goBack()
     await expect(page).toHaveURL(`${hostedOrigin}/agents`)
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
-    // Reloading a Settings page preserves the saved workspace return path in tab storage.
+    // Reloading after moving through Settings preserves the cross-origin return when session storage is full.
     await page.reload()
     await expect(page.getByRole('heading', { name: 'Projects', exact: true, level: 1 })).toBeVisible()
     await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()

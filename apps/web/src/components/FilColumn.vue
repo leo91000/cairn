@@ -355,7 +355,12 @@ function restoreScroll() {
 }
 
 function onShortViewportChange() {
-  requestAnimationFrame(restoreScroll)
+  requestAnimationFrame(() => {
+    restoreScroll()
+    const active = document.activeElement
+    if (active instanceof HTMLElement && listScroller.value?.contains(active))
+      active.scrollIntoView({ block: 'nearest' })
+  })
 }
 
 function onScroll(event: Event) {

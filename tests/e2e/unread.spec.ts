@@ -424,8 +424,16 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
   await page.getByRole('link', { name: 'Fil', exact: true }).click()
 
-  // In short landscape windows (720 x 320), scrolling the unified sidebar restores the Fil position after rotating back to phone.
+  await desktopBottomOpen.focus()
+  await expect(desktopBottomOpen).toBeFocused()
   await page.setViewportSize({ width: 720, height: 320 })
+  await expect(desktopBottomOpen).toBeFocused()
+  await expect.poll(async () => {
+    const box = await desktopBottomRow.boundingBox()
+    return Boolean(box && box.y >= 0 && box.y + box.height <= 320)
+  }).toBe(true)
+
+  // In short landscape windows (720 x 320), scrolling the unified sidebar restores the Fil position after rotating back to phone.
   await expect.poll(() => landscapeScroller.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true)
   await landscapeScroller.evaluate((el) => {
     el.scrollTop = Math.min(420, el.scrollHeight - el.clientHeight)
