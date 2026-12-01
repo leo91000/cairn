@@ -889,27 +889,31 @@ abstract class McpJourneyCases {
 
     @Test
     fun aListReadStartedBeforeTestingCannotRestoreTheUntestedResult() =
-        journey("mcps", mcps = listOf(notes)) { fixture, _ ->
+        journey(
+            "mcps",
+            mcps = listOf(notes),
+            // The workspace supplies the initial row. Keep the screen poll below STARTED so
+            // only the explicit refresh can claim the held response.
+            prepare = { lifecycleOwner = McpLifecycleOwner() },
+        ) { fixture, _ ->
             val held = HeldMcpList()
-            val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+            val applied = java.util.concurrent.atomic.AtomicReference<Boolean?>()
             try {
                 waitForTag("mcp-${notes.id}")
                 compose.runOnUiThread {
                     fixture.holdNextList.set(held)
-                    model.viewModelScope.launch {
-                        model.refreshMcps()
-                        finished.set(true)
-                    }
+                    model.viewModelScope.launch { applied.set(model.refreshMcps()) }
                 }
                 compose.waitUntil(15000) { held.started.get() }
                 compose.onNodeWithText("Tester").performClick()
                 waitForTag("mcps-Connected")
-                assertFalse(finished.get())
+                assertNull(applied.get())
                 held.release.countDown()
                 compose.waitUntil(15000) {
                     compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    finished.get()
+                    applied.get() != null
                 }
+                assertEquals(false, applied.get())
                 val item = model.state.value.mcps.single()
                 assertEquals(notes.revision, item.revision)
                 assertEquals("connected", item.state)
