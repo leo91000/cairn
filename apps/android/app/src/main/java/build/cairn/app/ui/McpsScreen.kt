@@ -390,13 +390,20 @@ private fun McpSignIn.Result.notice() =
             "Autorisation expirée ou échouée. Réessayez la connexion." to NoticeTone.ERROR
     }
 
+private fun CairnViewModel.takeMcpSignInOutcome(settled: McpSignIn?): McpSignIn.Outcome? {
+    val outcome = settled?.outcome ?: return null
+    val acknowledged = McpSignIn(null, settled.pollKey)
+    return outcome.takeIf { mcpSignIn.compareAndSet(settled, acknowledged) }
+}
+
 @Composable
 internal fun PollMcpConnections(
     vm: CairnViewModel,
     destination: String,
     attempt: McpSignIn?,
     onLoaded: () -> Unit,
-    onSignInOutcome: (String, Pair<String, NoticeTone>) -> Unit,
+    pageConnectionId: String? = null,
+    onSignInOutcome: (Pair<String, NoticeTone>) -> Unit,
 ) {
     // Start promptly for a new attempt. Settlement keeps this poll alive for its list read.
     Poll(destination to attempt?.pollKey) {
@@ -406,6 +413,16 @@ internal fun PollMcpConnections(
             // Only acknowledge outcomes observed before this read, even if another poll settles
             // while it is in flight. Keeping the outcome in the ViewModel lets a resumed poll try.
             settled = vm.mcpSignIn.value?.takeIf { it.pollKey === attempt?.pollKey }
+            val outcome = settled?.outcome
+            if (
+                outcome != null &&
+                    pageConnectionId != null &&
+                    outcome.connectionId != pageConnectionId
+            ) {
+                // This notification has no connection row on the current page to reconcile.
+                vm.takeMcpSignInOutcome(settled)?.let { vm.notify(it.result.notice().first) }
+                settled = null
+            }
             val applied = vm.refreshMcps()
             onLoaded()
             if (!applied) return@Poll
@@ -413,10 +430,7 @@ internal fun PollMcpConnections(
             vm.report(error)
         }
 
-        val outcome = settled?.outcome ?: return@Poll
-        if (vm.mcpSignIn.compareAndSet(settled, McpSignIn(null, settled.pollKey))) {
-            onSignInOutcome(outcome.connectionId, outcome.result.notice())
-        }
+        vm.takeMcpSignInOutcome(settled)?.let { onSignInOutcome(it.result.notice()) }
     }
 }
 
@@ -544,7 +558,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
             vm.report(e)
         }
     }
-    PollMcpConnections(vm, scope, attempt, onLoaded = { loaded = true }) { _, outcome ->
+    PollMcpConnections(vm, scope, attempt, onLoaded = { loaded = true }) { outcome ->
         oauthNotice = outcome
     }
 

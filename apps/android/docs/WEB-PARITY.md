@@ -152,8 +152,9 @@ system back that first returns to the overview, like the agent page. On wide scr
 edits hide the navigation rail so leaving uses the discard confirmation. OAuth sign-in opens a
 Custom Tab and the list or connection page polls the native sign-in until it ends instead of
 redirecting the whole page. Android ends the pending sign-in and refreshes the connection list
-before showing the outcome. After « Ajouter et se connecter » Android opens the new connection's
-page already waiting for that sign-in. Both editors use one field per command argument and
+before showing a notice on the affected list or detail screen. After « Ajouter et se connecter »
+Android opens the new connection's page already waiting for that sign-in. Both editors use one
+field per command argument and
 preserve embedded line breaks. Both refresh agent grants when opening the MCP list or a
 connection, and when opening the Agents section. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through
 an optional `section` route argument. Android keeps the page's draft and the add sheet's choices (name, chosen sign-in, client

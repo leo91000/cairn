@@ -71,10 +71,14 @@ fun McpScreen(
     val pending = attempt?.id
     val oauth = pending?.takeIf { it == id }
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
-    PollMcpConnections(vm, resourceKey, attempt, onLoaded = { loaded = true }) {
-        connectionId,
-        outcome ->
-        if (connectionId == id) oauthNotice = outcome else vm.notify(outcome.first)
+    PollMcpConnections(
+        vm,
+        resourceKey,
+        attempt,
+        onLoaded = { loaded = true },
+        pageConnectionId = id,
+    ) {
+        oauthNotice = it
     }
 
     val connection = items.find { it.id == id }

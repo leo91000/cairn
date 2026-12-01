@@ -1113,6 +1113,33 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun anotherConnectionPageReportsTheSignInOutcomeWhileTheListReadWaits() {
+        val held = HeldMcpList()
+        journey(
+            "mcps",
+            mcps = listOf(linear, notes),
+            prepare = {
+                holdCallback = true
+                holdListAfterMissingCallback = held
+            },
+        ) { fixture, _ ->
+            try {
+                waitForTag("mcp-${linear.id}")
+                compose.onNodeWithText("Se connecter").performClick()
+                waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+                compose.onNodeWithTag("mcp-${notes.id}").performClick()
+                waitForTag("mcp-page")
+
+                fixture.mcps.remove(linear)
+                compose.waitUntil(15000) { held.started.get() }
+                assertEquals("Cette connexion n’est plus disponible.", model.state.value.notice)
+            } finally {
+                held.release.countDown()
+            }
+        }
+    }
+
+    @Test
     fun aSuccessfulInFlightCreateOpensTheConnectionAfterRotation() {
         val release = java.util.concurrent.CountDownLatch(1)
         journey("mcps", mcps = listOf(files), prepare = { heldCreates[""] = release }) {
