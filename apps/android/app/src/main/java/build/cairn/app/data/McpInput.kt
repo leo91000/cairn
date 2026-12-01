@@ -287,6 +287,7 @@ private val PYTHON_MODULE_LAUNCHERS =
     )
 private val TRAILING_SWITCH = Regex("--[a-z][a-z0-9-]*", RegexOption.IGNORE_CASE)
 private val PYTHON_SWITCHES = Regex("-[bBdEiIOPqRsSuvx]+")
+private val PYTHON_DIAGNOSTICS = Regex("-[quv]+")
 private val PYTHON_ARGUMENT_OPTION =
     Regex("-[bBdEiIOPqRsSuvx]*([cmWX])(.*)", RegexOption.DOT_MATCHES_ALL)
 
@@ -326,6 +327,7 @@ private fun programArgumentIndex(
 
 private fun pythonOption(arg: String): InterpreterOption? {
     // https://docs.python.org/3/using/cmdline.html
+    if (PYTHON_DIAGNOSTICS.matches(arg)) return InterpreterOption.Diagnostic
     if (arg == "--check-hash-based-pycs") return InterpreterOption.Value
     if (arg.startsWith("--check-hash-based-pycs=") || PYTHON_SWITCHES.matches(arg))
         return InterpreterOption.Switch

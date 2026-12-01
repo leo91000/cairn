@@ -51,6 +51,9 @@ class McpInputTest {
             program("python -u -W ignore ./server.py --mode fast"),
             program("python -u -W ignore ./server.py --mode slow"),
         )
+        assertEquals(program("python3 -u ./server.py"), program("python3 ./server.py"))
+        assertEquals(program("python3 -uv -I ./server.py"), program("python3 -I ./server.py"))
+        assertFalse(program("python3 -uv -I ./server.py") == program("python3 ./server.py"))
         assertEquals(
             program("python -Imexample.server alpha"),
             program("python -Imexample.server beta"),

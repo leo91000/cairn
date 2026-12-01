@@ -167,6 +167,8 @@ const PYTHON_MODULE_LAUNCHERS = new Set(['runpy', 'pdb', 'trace', 'profile', 'cp
 
 function pythonOption(arg: string): InterpreterOption | undefined {
   // https://docs.python.org/3/using/cmdline.html
+  if (/^-[quv]+$/.test(arg))
+    return 'diagnostic'
   if (arg === '--check-hash-based-pycs')
     return 'value'
   if (arg.startsWith('--check-hash-based-pycs=') || /^-[bBdEiIOPqRsSuvx]+$/.test(arg))
