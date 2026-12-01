@@ -191,10 +191,12 @@ class FilPagerDeviceTest {
                 waitPage("chat-page:a05f5991-ec1e-57a2-a8e5-ec314581a110")
                 compose.runOnIdle { assertEquals(PerfScreen.CHAT, Performance.screen) }
                 swipe(left = false)
-                waitPage("chat-page:451f26a2-b83b-5559-b07e-9a031e6de7cb")
-                compose.runOnIdle { assertEquals(PerfScreen.CHAT, Performance.screen) }
-                swipe(left = false)
                 waitPage("chat-page:765886cd-efa2-5d30-bdce-99340ee87a3d")
+                compose.runOnIdle { assertEquals(PerfScreen.CHAT, Performance.screen) }
+                swipe(left = true)
+                waitPage("chat-page:a05f5991-ec1e-57a2-a8e5-ec314581a110")
+                swipe(left = true)
+                waitPage("chat-page:451f26a2-b83b-5559-b07e-9a031e6de7cb")
                 compose.runOnIdle { assertEquals(PerfScreen.CHAT, Performance.screen) }
                 compose.onNodeWithContentDescription("Retour").performClick()
                 compose.waitUntil(10000) {

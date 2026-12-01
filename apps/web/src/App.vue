@@ -209,7 +209,12 @@ function key(event: KeyboardEvent) {
   if (chord && Date.now() - chord < 1200) {
     chord = 0
     chordHint.value = false
-    const destination = { f: '/', r: '/rules', s: '/settings' }[letter]
+    const destination = {
+      f: '/',
+      r: '/rules',
+      s: '/settings',
+      a: '/settings',
+    }[letter]
     if (destination) {
       event.preventDefault()
       void router.push(destination)

@@ -3,6 +3,7 @@ import type { ChatView } from '../../../packages/contracts/chats'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { ActivityEntry } from './activity'
 import type { UsableAgents } from './agent-use'
+import { providers } from '../../../packages/contracts/accounts'
 import { canDirectChat } from './agent-use'
 import { isQuotaWait } from './chat-quota'
 import { waitTarget } from './chat-wait'
@@ -22,7 +23,7 @@ export function identityColor(key: string) {
 
 export const initial = (name: string) => name.trim().match(/[\p{L}\p{N}]/u)?.[0]?.toUpperCase() ?? '?'
 
-export type FilKind = 'question' | 'failed' | 'review' | 'unread' | 'running' | 'queued' | 'waiting' | 'snoozed' | 'paused' | 'suspended' | 'recent'
+export type FilKind = 'question' | 'reconnect' | 'failed' | 'review' | 'unread' | 'running' | 'queued' | 'waiting' | 'snoozed' | 'paused' | 'suspended' | 'recent'
 
 export interface FilItem {
   key: string
@@ -176,6 +177,9 @@ export function filOf(
     else if (chat.paused) {
       recent.push({ ...base, kind: 'paused', subtitle: 'Paused' })
     }
+    else if (['running', 'queued'].includes(chat.status) && chat.accountRequired) {
+      forYou.push({ ...base, kind: 'reconnect', subtitle: `${providers[chat.accountRequired].label} account needed` })
+    }
     else if (isExclusivelySuspended(chat)) {
       live.push({ ...base, kind: 'suspended', subtitle: exclusiveSuspensionLabel })
     }
@@ -235,7 +239,7 @@ export function filOf(
 /** Compact reception views: acknowledging a notification never changes its execution status. */
 export function filViews(fil: Fil) {
   const all = [...fil.forYou, ...fil.live, ...fil.waiting, ...fil.recent].sort((a, b) => b.at - a.at)
-  const ongoing = all.filter(item => ['question', 'running', 'queued', 'waiting', 'snoozed', 'suspended', 'review'].includes(item.kind))
+  const ongoing = all.filter(item => ['question', 'reconnect', 'running', 'queued', 'waiting', 'snoozed', 'suspended', 'review'].includes(item.kind))
   return { unread: all.filter(isUnread), ongoing, all }
 }
 

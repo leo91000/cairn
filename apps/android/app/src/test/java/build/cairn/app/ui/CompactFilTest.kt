@@ -115,4 +115,32 @@ class CompactFilTest {
         assertTrue(feed.unread.isEmpty())
         assertEquals("child", feed.all.single().chatId)
     }
+
+    @Test
+    fun `swipe order follows displayed sections and requester nesting`() {
+        val requester = ChatRequester(chatId = "running", title = "En cours")
+        val chats =
+            listOf(
+                Chat(id = "older-failed", status = "failed", updatedAt = 10),
+                Chat(id = "newer-running", status = "running", updatedAt = 90),
+                Chat(id = "question", pendingQuestions = 1, updatedAt = 50),
+                Chat(id = "running", status = "running", updatedAt = 80),
+                Chat(
+                    id = "running-child",
+                    status = "running",
+                    requester = requester,
+                    updatedAt = 20,
+                ),
+            )
+        assertEquals(
+            listOf(
+                "chat:question",
+                "chat:older-failed",
+                "chat:newer-running",
+                "chat:running",
+                "chat:running-child",
+            ),
+            buildFeed(chats).keys(),
+        )
+    }
 }

@@ -305,6 +305,7 @@ test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page,
   await expect(live.locator('[data-fil-kind=running]')).toHaveCount(1)
   const fil = page.getByRole('link', { name: 'Fil', exact: true })
   await expect(fil).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1)
   await expectSingleScroll(page)
   await capture(page, testInfo, 'signal-fil-desktop')
 
@@ -331,6 +332,17 @@ test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page,
   await capture(page, testInfo, 'signal-settings-desktop')
   await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
+  // Legacy G A chord still opens Settings, and narrow desktops switch Rules to a full-width list + sheet.
+  const desktopViewport = page.viewportSize()!
+  await page.setViewportSize({ width: 920, height: 900 })
+  await expect(page.getByRole('region', { name: 'Selected rule', exact: true })).toHaveCount(0)
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+  await page.setViewportSize(desktopViewport)
+  await page.keyboard.press('g')
+  await page.keyboard.press('a')
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
+  await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
 
   await page.keyboard.press('Shift+Slash')
   const shortcuts = page.getByRole('dialog', { name: 'Keyboard shortcuts' })
@@ -339,11 +351,13 @@ test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page,
   await page.keyboard.press('Escape')
   await expect(shortcuts).toHaveCount(0)
 
-  // The palette finds conversations and commands and acts on them directly.
+  // The palette finds conversations and commands (with one Settings entry) and acts on them directly.
   await page.keyboard.press('Control+k')
   const palette = page.getByRole('dialog', { name: 'Search and commands' })
   await expect(palette).toBeVisible()
-  await page.keyboard.type('nightly')
+  await page.keyboard.type('settings')
+  await expect(palette.getByRole('option', { name: /\bSettings\b/ })).toHaveCount(1)
+  await palette.getByRole('combobox', { name: 'Search', exact: true }).fill('nightly')
   // What needs the user ranks first; the matching conversation can be opened here.
   await expect(palette.getByRole('option').first()).toContainText('Nightly security audit')
   await capture(page, testInfo, 'signal-palette-desktop')

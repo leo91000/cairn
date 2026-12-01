@@ -259,6 +259,18 @@ class FilUnreadJourneyTest {
                 compose.onNodeWithTag("fil-section-unread").assertDoesNotExist()
                 compose.onNodeWithText("Répondre").assertExists()
                 compose.onNodeWithText("Notes de version hebdomadaires").assertExists()
+                // The global header bulk-read action stays available for unread items in Besoin de
+                // vous.
+                compose.onNodeWithContentDescription("Tout marquer comme lu").performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    reads.size == 3
+                }
+                assertEquals(
+                    "{\"items\":[{\"finishedAt\":${chats[1].updatedAt},\"target\":{\"kind\":\"chat\",\"chatId\":\"${chats[1].id}\"}}]}",
+                    reads[2],
+                )
+                compose.onNodeWithContentDescription("Tout marquer comme lu").assertDoesNotExist()
                 capture("fil-read-dark")
             } finally {
                 vm.api.closeStreams()

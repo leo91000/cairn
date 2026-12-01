@@ -379,8 +379,8 @@ internal fun threadFeed(items: List<FeedItem>): List<Pair<FeedItem, Boolean>> {
     return rows
 }
 
-/** Conversation swipe order, grouped by requester and independent of section visibility. */
-internal fun Feed.keys() = threadFeed(all).map { (item, _) -> item.key }
+/** Conversation swipe order, following the Fil's sections and requester nesting. */
+internal fun Feed.keys() = sections.flatMap { threadFeed(it.items) }.map { (item, _) -> item.key }
 
 /** The shell and its pages share one conversation stream . */
 internal data class FilSnapshot(val conversations: LiveSnapshot)
@@ -505,6 +505,10 @@ fun FilScreen(
                         setCollapsed(FeedSectionKind.LIVE, false)
                         scope.launch { listState.animateScrollToItem(liveHeaderIndex) }
                     },
+                    readAll =
+                        if (feed.unread.isNotEmpty()) {
+                            { vm.markRead(feed.unread.map { it.read }) }
+                        } else null,
                 )
                 if (chats == null)
                     LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 12.dp))
@@ -619,8 +623,15 @@ internal fun PeekSheet(item: FeedItem, now: Long, close: () -> Unit, open: () ->
 }
 
 @Composable
-private fun FilHeader(working: List<FeedItem>, showOngoing: () -> Unit) {
-    Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun FilHeader(
+    working: List<FeedItem>,
+    showOngoing: () -> Unit,
+    readAll: (() -> Unit)?,
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(
             "Fil",
             style = MaterialTheme.typography.titleLarge,
@@ -660,6 +671,10 @@ private fun FilHeader(working: List<FeedItem>, showOngoing: () -> Unit) {
                     )
                 }
             }
+        }
+        if (readAll != null) {
+            Spacer(Modifier.weight(1f))
+            RoundAction("Tout marquer comme lu", CairnIcons.Check, size = 36.dp, onClick = readAll)
         }
     }
 }

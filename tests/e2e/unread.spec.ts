@@ -177,3 +177,25 @@ test.describe('native touch search selection', () => {
     await touch.detach()
   })
 })
+
+test('filtered Mark read acknowledges only visible matching unread conversations', async ({ page, workspace }) => {
+  test.setTimeout(120000)
+  const { chat, notes } = await seed(workspace)
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  const inbox = filList(page)
+  const unreadSection = inbox.getByRole('region', { name: 'Unread', exact: true })
+  await expect(unreadSection.locator(`[data-fil-key="chat:${chat.id}"]`)).toBeVisible()
+  await expect(unreadSection.locator(`[data-fil-key="chat:${notes.id}"]`)).toBeVisible()
+
+  await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
+  await page.getByLabel('Filter conversations', { exact: true }).fill('Weekly release notes')
+  await expect(unreadSection.getByRole('button', { name: 'Unread 1', exact: true })).toBeVisible()
+  await expect(unreadSection.locator(`[data-fil-key="chat:${chat.id}"]`)).toHaveCount(0)
+  await unreadSection.getByRole('button', { name: 'Mark read', exact: true }).click()
+
+  await expect.poll(() => unreadOf(workspace, notes.id)).toBe(false)
+  expect(await unreadOf(workspace, chat.id)).toBe(true)
+  await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
+  await expect(unreadSection.locator(`[data-fil-key="chat:${chat.id}"]`)).toBeVisible()
+})

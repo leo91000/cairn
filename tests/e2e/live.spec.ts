@@ -15,6 +15,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { sidebar, signOutFromMenu } from './navigation'
 
 // Keep these chaining fixtures byte-limited even with a 1,000-event page cap.
 // Output stays inside collapsed tools, so the visible rows still fold tightly.
@@ -332,7 +333,7 @@ test('automatic history pauses on errors and resumes only after retry', async ({
 test('signing out closes live subscriptions before the session is revoked', async ({ page, workspace }) => {
   await page.goto(workspacePath(workspace.url))
   await authenticateWorkspace(page)
-  await page.getByRole('link', { name: 'New conversation', exact: true }).click()
+  await sidebar(page).getByRole('link', { name: 'New conversation', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'What are we building?' })).toBeVisible()
   const unauthorized: string[] = []
   page.on('response', (response) => {
@@ -346,7 +347,7 @@ test('signing out closes live subscriptions before the session is revoked', asyn
     await new Promise(resolve => setTimeout(resolve, 800))
     await route.fulfill({ response })
   })
-  await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+  await signOutFromMenu(page)
   await expect(page.getByLabel('Email address')).toBeVisible()
   expect(unauthorized).toEqual([])
 })
@@ -544,7 +545,7 @@ test('cached history survives reload before a delayed stream, then clear on logo
     await page.unrouteAll({ behavior: 'wait' })
   }
 
-  await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+  await signOutFromMenu(page)
   await expect(page.getByLabel('Email address')).toBeVisible()
   // The account redirect can replace the execution context while storage is inspected.
   await expect(async () => expect(await count()).toBe(0)).toPass()

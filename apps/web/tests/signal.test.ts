@@ -252,10 +252,14 @@ describe('the Fil', () => {
     ])
     expect(fil.waiting.map(item => item.title)).toEqual(['dated', 'quota', 'admission'])
     expect(fil.waiting.slice(1).every(item => item.subtitle === 'Waiting for quota' && item.wakeAt === undefined)).toBe(true)
-    expect(fil.forYou.map(item => item.title)).toEqual(['question', 'failed'])
+    expect(fil.forYou.map(item => [item.title, item.kind])).toEqual([['question', 'question'], ['failed', 'failed'], ['reconnect', 'reconnect']])
+    expect(fil.forYou[2]).toMatchObject({ subtitle: 'Codex account needed' })
     expect(fil.recent.map(item => item.title)).toEqual(['paused'])
-    expect(fil.live.map(item => item.title)).toEqual(['reconnect', 'suspended', 'runner'])
+    expect(fil.live.map(item => item.title)).toEqual(['suspended', 'runner'])
     expect(filOf([chat('quota', { ...quota, accountWaitReason: null })]).live[0].kind).toBe('running')
+    const missing = filSections(filOf([chat('claude-missing', { status: 'queued', accountRequired: 'claude', accountWaitReason: 'Connect a Claude Code account in Connections before running this agent.' })]))
+    expect(missing.map(section => section.key)).toEqual(['needs'])
+    expect(missing[0]?.items[0]).toMatchObject({ kind: 'reconnect', subtitle: 'Claude Code account needed' })
   })
 
   it('treats work read on this page as read until the server catches up, but not a later turn', () => {

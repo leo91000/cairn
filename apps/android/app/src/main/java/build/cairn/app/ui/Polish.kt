@@ -303,7 +303,7 @@ internal object CairnIcons {
             lineTo(19.5f, 8.5f)
         }
     val Grid =
-        line("Atelier") {
+        line("Réglages") {
             moveTo(4f, 4f)
             lineTo(10f, 4f)
             lineTo(10f, 10f)

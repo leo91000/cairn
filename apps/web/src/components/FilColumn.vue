@@ -73,11 +73,15 @@ const current = (item: FilItem) => opened(item) || cursor.value === item.key
 // One list in sections. A folded section keeps the open conversation in view, and a filter
 // shows its matches in every section.
 const sections = computed(() => filSections(fil.value).map((section) => {
-  const rows = filThread(section.items.filter(item => !query.value || [item.title, item.subtitle, item.agent, item.project ?? ''].some(value => value.toLowerCase().includes(query.value))))
+  const items = query.value
+    ? section.items.filter(item => [item.title, item.subtitle, item.agent, item.project ?? ''].some(value => value.toLowerCase().includes(query.value)))
+    : section.items
+  const rows = filThread(items)
   const collapsed = !query.value && collapsedFilSections.value.includes(section.key)
   return {
     ...section,
-    count: section.items.length,
+    items,
+    count: items.length,
     collapsed,
     rows: collapsed ? rows.filter(row => opened(row.item)) : rows,
   }
@@ -171,7 +175,7 @@ watch(() => props.selected, () => {
 function tone(item: FilItem) {
   if (item.kind === 'question')
     return 'text-answer'
-  if (item.kind === 'failed')
+  if (item.kind === 'failed' || item.kind === 'reconnect')
     return 'text-coral'
   if (item.kind === 'review')
     return 'text-warning'
@@ -182,7 +186,7 @@ function tone(item: FilItem) {
 
 // The corner of the agent's avatar: what the row asks for, while finished work stays quiet.
 function mark(item: FilItem) {
-  if (item.kind === 'question')
+  if (item.kind === 'question' || item.kind === 'reconnect')
     return CircleAlert
   if (item.kind === 'failed')
     return CircleX

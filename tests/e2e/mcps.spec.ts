@@ -2170,16 +2170,16 @@ test('discarding a draft continues the original browser Back navigation', async 
     command: 'node',
     args: ['history.js'],
   })
-  await page.goto(workspacePath('/agents'))
+  await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
   await page.getByRole('link', { name, exact: true }).click()
   await page.getByRole('switch', { name: 'Available to agents' }).click()
   await page.evaluate(() => history.back())
   await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard changes' }).click()
   await expect(page).toHaveURL(url => url.pathname.endsWith('/mcps'))
   await page.evaluate(() => history.back())
-  await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+  await expect(page).toHaveURL(url => url.pathname.endsWith('/connections'))
 })
 
 test('a browser history jump between connections asks before discarding edits', async ({ page, workspace }) => {
@@ -2241,9 +2241,9 @@ test('a late deletion does not change the destination chosen with Back', async (
   await useRelayForHttpMocks(page)
   const name = 'Delayed deletion'
   const created = await workspace.api('/api/mcps', 'POST', { name, transport: 'stdio', command: 'printf' })
-  await page.goto(workspacePath('/agents'))
+  await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
   await page.getByRole('link', { name, exact: true }).click()
 
   const received = Promise.withResolvers<void>()
@@ -2261,7 +2261,7 @@ test('a late deletion does not change the destination chosen with Back', async (
     await page.evaluate(() => history.back())
     await expect(page).toHaveURL(url => url.pathname.endsWith('/mcps'))
     await page.evaluate(() => history.back())
-    await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+    await expect(page).toHaveURL(url => url.pathname.endsWith('/connections'))
     const refreshed = page.waitForResponse(async (response) => {
       if (!response.url().endsWith('/api/mcps') || response.request().method() !== 'GET' || !response.ok())
         return false
@@ -2276,7 +2276,7 @@ test('a late deletion does not change the destination chosen with Back', async (
   }
 
   await expect(page.getByText('MCP deleted', { exact: true })).toBeVisible()
-  await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+  await expect(page).toHaveURL(url => url.pathname.endsWith('/connections'))
   expect(await workspace.api('/api/mcps')).not.toContainEqual(expect.objectContaining({ id: created.id }))
 })
 
@@ -2307,9 +2307,9 @@ test('a saved OAuth addition does not start sign-in after the user goes Back', a
     return route.fulfill({ status: 400, json: { error: 'Unexpected sign-in' } })
   })
 
-  await page.goto(workspacePath('/agents'))
+  await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('Server URL, command or JSON config').fill('https://detached.example.test/mcp')
@@ -2317,14 +2317,14 @@ test('a saved OAuth addition does not start sign-in after the user goes Back', a
     await dialog.getByRole('button', { name: 'Add and sign in', exact: true }).click()
     await received.promise
     await page.evaluate(() => history.back())
-    await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+    await expect(page).toHaveURL(url => url.pathname.endsWith('/connections'))
   }
   finally {
     release.resolve()
   }
 
   await expect(page.getByText('Connection saved.', { exact: true })).toBeVisible()
-  await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+  await expect(page).toHaveURL(url => url.pathname.endsWith('/connections'))
   expect(signIns).toBe(0)
   expect(await workspace.api('/api/mcps')).toContainEqual(expect.objectContaining({ name: 'Detached OAuth', auth: 'oauth' }))
 })

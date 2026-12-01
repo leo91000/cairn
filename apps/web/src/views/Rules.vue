@@ -38,7 +38,7 @@ const catalogError = ref('')
 const catalogLoading = ref(false)
 const query = ref('')
 const filter = ref<'all' | 'mine' | 'blocked'>('all')
-const wideQuery = window.matchMedia('(width > 900px)')
+const wideQuery = window.matchMedia('(width > 1180px)')
 const wide = ref(wideQuery.matches)
 const onWide = () => wide.value = wideQuery.matches
 let timer: ReturnType<typeof setInterval>
@@ -258,7 +258,11 @@ onBeforeUnmount(() => {
     {{ legacyLinkError || error }}
   </UiAlert>
   <div class="rules flex min-h-0 flex-1">
-    <section class="flex min-h-0 w-111 shrink-0 flex-col pr-6 tablet:w-full tablet:pr-0" aria-label="Rule list">
+    <section
+      class="flex min-h-0 shrink-0 flex-col"
+      :class="wide ? 'w-111 pr-6' : 'w-full pr-0'"
+      aria-label="Rule list"
+    >
       <header class="flex items-start gap-2 pr-1">
         <div class="min-w-0 flex-1">
           <h1 class="m-0! font-heading text-[32px] leading-9 font-bold tracking-[-0.8px]">

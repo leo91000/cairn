@@ -23,7 +23,6 @@ import {
   FolderGit2,
   Inbox,
   Keyboard,
-  Layers,
   Moon,
   Plug,
   Plus,
@@ -107,8 +106,9 @@ const commands = computed<Command[]>(() => {
       id: 'settings',
       group: 'Actions',
       label: 'Go to Settings',
-      icon: Layers,
+      icon: Settings,
       keys: ['G', 'S'],
+      keywords: 'atelier notifications appearance password account agents projects skills',
       run: go('/settings'),
     },
     {
@@ -152,14 +152,6 @@ const commands = computed<Command[]>(() => {
       run: go('/plugins'),
     },
     {
-      id: 'settings',
-      group: 'Actions',
-      label: 'Settings',
-      icon: Settings,
-      keywords: 'notifications appearance password',
-      run: go('/settings'),
-    },
-    {
       id: 'keys',
       group: 'Actions',
       label: 'Keyboard shortcuts',
@@ -170,7 +162,7 @@ const commands = computed<Command[]>(() => {
   ]
   if (state.installationRole === 'member') {
     for (let index = items.length - 1; index >= 0; index--) {
-      if (['connections', 'plugins', 'settings'].includes(items[index]!.id))
+      if (['connections', 'plugins'].includes(items[index]!.id))
         items.splice(index, 1)
     }
   }

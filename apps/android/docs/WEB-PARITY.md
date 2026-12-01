@@ -5,11 +5,14 @@
 Le Fil affiche une liste de conversations actives en sections repliables
 **Besoin de vous**, **À lire**, **En cours**, **En attente** et **Récent**.
 Les sections vides sont masquées. **Récent** est repliée par défaut et Android
-mémorise l’état des sections sur l’appareil. **Tout marquer lu** agit sur la
-section **À lire** en réutilisant les marques de lecture du compte. Une
+mémorise l’état des sections sur l’appareil. L’en-tête du Fil propose une action
+globale pour tout marquer comme lu (y compris les éléments non lus de
+**Besoin de vous**), et la section **À lire** propose une action dédiée aux
+résultats terminés, en réutilisant les marques de lecture du compte. Une
 conversation déléguée reste sous la conversation qui
 l’a lancée lorsque les deux figurent dans la même section. La recherche du Fil
-trouve aussi les conversations des sections repliées.
+trouve aussi les conversations des sections repliées. Le balayage entre
+conversations suit l’ordre affiché des sections et du regroupement par demandeur.
 
 **Atelier** devient **Réglages**, avec les groupes **Espace de travail**,
 **Activité** et **Installation et compte**. Les destinations existantes
