@@ -744,6 +744,9 @@ impl Controller {
         trace.phase(Phase::WorkspaceOwnership);
         let owner =
             Arc::new(workspace::execution_ownership(&self.state, text(&plan, "runId")).await?);
+        // Refuse under the workspace fence before acknowledging a launch.
+        // The manager can then return input the provider never received.
+        self.bases().check_retained_workspace(&plan)?;
         let stop = self.stop.child_token();
         let live_access = Arc::new(Mutex::new(()));
         atomic_write(&self.file(id, "run"), text(&plan, "runId").as_bytes()).await?;

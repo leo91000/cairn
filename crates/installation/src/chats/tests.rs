@@ -1292,6 +1292,8 @@ async fn compaction_explains_why_it_is_unavailable() {
 
 #[tokio::test]
 async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_failure() {
+    use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+
     for retire_after_confirmation in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
@@ -1307,7 +1309,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                         "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
                         "executionBackend": "native",
                         "environmentExpiredAt": 7,
-                        "storage": { "mode": "native", "availability": "available" },
+                        "storage": { "mode": "native", "storage": "local-directory-v1" },
                         "snapshot": { "agent": { "provider": "codex" } },
                     }),
                     None,
@@ -1325,6 +1327,23 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     }),
                 )?;
 
+                let node_id = crate::nodes::LOCAL_NODE_ID;
+                let attempt = crate::config::id();
+                let mut node = json!({ "id": node_id, "capabilities": { "backend": "native" } });
+                db.put_node_fixture(&node)?;
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "runId": "run", "nodeId": node_id, "createdAt": 8,
+                    "released": true, "diskMaterialized": true, "releasedAt": 9,
+                }))?;
+                crate::nodes::disk_capacity::report(db, &mut node, &json!({
+                    "protocol": 1, "capturedAt": crate::config::now(),
+                    "usedBytes": 4096, "freeBytes": 8192, "requests": [],
+                    "stamp": { "bootId": "node", "bootMs": 1 },
+                    "retainedQuota": {
+                        "run": { "attemptId": attempt, "bytes": 4096, "inodes": 8, "initialized": true },
+                    },
+                }))?;
+                db.put_node_fixture(&node)?;
                 let chat = conversation(db, "chat")?;
                 assert!(crate::conversation_lifecycle::can_request_new_session(
                     db,
@@ -1332,29 +1351,6 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     Some(&run)
                 )?);
                 assert!(conversation_view(db, chat.clone())?.can_request_new_session);
-                let mut legacy = run.clone();
-                legacy["storage"] = json!({
-                    "mode": "on-demand", "localBytes": 8192, "activeLocalBytes": 4096,
-                });
-                assert!(crate::conversation_lifecycle::can_request_new_session(
-                    db,
-                    &chat,
-                    Some(&legacy),
-                )?);
-                legacy["storage"]["availability"] = "unavailable".into();
-                assert!(!crate::conversation_lifecycle::can_request_new_session(
-                    db,
-                    &chat,
-                    Some(&legacy)
-                )?);
-                let mut placeholder = run.clone();
-                placeholder["storage"] = json!({ "mode": "on-demand" });
-                assert!(!crate::conversation_lifecycle::can_request_new_session(
-                    db,
-                    &chat,
-                    Some(&placeholder),
-                )?);
-
                 let message = db.put_message(&json!({
                     "id": "next",
                     "chatId": "chat",
@@ -1392,8 +1388,9 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     find_message(db, "chat", "next")?.unwrap().status,
                     MessageStatus::Queued
                 );
-                // The confirmation is durable even if cached storage status changes.
-                db.update_run_boundary("run", &json!({ "storage": placeholder["storage"] }))?;
+                // The confirmation is durable after the supporting heartbeat expires.
+                node["diskCapacity"] = Value::Null;
+                db.put_node_fixture(&node)?;
                 if retire_after_confirmation {
                     let expiration = crate::environment_expiration::Expiration::new(
                         cairn_contracts::EnvironmentExpirationCause::Inactivity,
@@ -1501,11 +1498,19 @@ async fn fresh_codex_session_uses_current_native_retained_quota_for_directory_st
             }
             let mut available = run.clone();
             available["storage"] = json!({
-                "mode": "native", "storage": crate::native::DIRECTORY_STORAGE, "availability": "available",
+                "mode": "native", "storage": "local-directory-v1", "availability": "available",
             });
             assert!(!eligible(&available)?);
             let captured_at = crate::config::now();
             let mut node = db.node_boundary(&node_id)?.unwrap();
+            crate::nodes::disk_capacity::report(db, &mut node, &json!({
+                "protocol": 1, "capturedAt": captured_at,
+                "usedBytes": 4096, "freeBytes": 8192, "requests": [],
+                "retainedBytes": { (&run_id): 4096 },
+            }))?;
+            db.put_node_fixture(&node)?;
+            assert!(!eligible(&run)?);
+            assert!(!eligible(&available)?);
             for (boot_ms, attempt_id, initialized, recoverable) in [
                 (1, &old_attempt, true, false),
                 (2, &current_attempt, false, false),

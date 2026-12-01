@@ -486,19 +486,26 @@ pub(super) fn continue_run(
         || new_input_without_antigravity_session
         || chat.session_restart_requested
         || checkpoint.fresh_session == Some(true);
-    let required_node = run["freshSessionWorkspaceNode"]
+    let confirmed_node = run["freshSessionWorkspaceNode"]
         .as_str()
         .filter(|_| chat.session_restart_requested);
-    if let Some(node) = required_node
+    let prior_required_node = checkpoint
+        .required_native_workspace_node
+        .as_deref()
+        .filter(|_| !expired && !retired_shared_checkout && run["sessionId"].is_null());
+    let required_node = confirmed_node.or(prior_required_node).map(str::to_owned);
+    if let Some(node) = &required_node
         && (expired || retired_shared_checkout || crate::nodes::owner_node(run) != node)
     {
         return Err(Error::conflict(
             "The original native workspace is unavailable.",
         ));
     }
-    checkpoint.required_native_workspace_node = required_node.map(str::to_owned);
-    if let Some(node) = required_node {
-        checkpoint.node_id = Some(Some(node.to_owned()));
+    checkpoint
+        .required_native_workspace_node
+        .clone_from(&required_node);
+    if let Some(node) = &required_node {
+        checkpoint.node_id = Some(Some(node.clone()));
     }
     if provider != Provider::of_run(run)? || restart_requested {
         if !expired

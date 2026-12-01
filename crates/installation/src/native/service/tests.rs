@@ -3156,6 +3156,59 @@ async fn expired_or_stopped_attempts_cannot_start_or_regain_a_lease() {
 }
 
 #[tokio::test]
+async fn missing_retained_workspace_refuses_startup_before_launch() {
+    let (_fixture, controller) = fixture().await;
+    let run = crate::config::id();
+    let attempt = crate::config::id();
+    let stage = controller.data.join("runs").join(&run);
+    let workspace = stage.join("workspace");
+    let home = stage.join("home");
+    let plans = controller.data.join("runner-plans");
+    for directory in [&workspace, &home, &plans] {
+        private_dir(directory).await.unwrap();
+    }
+    let plan = json!({
+        "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true,
+        "cwd": workspace, "projectRoot": workspace, "sandbox": "workspace-write",
+        "args": [], "prompt": "fixture", "expires": null,
+        "resumeWorkspace": true, "requireRetainedWorkspace": true,
+        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
+        "imports": [
+            { "source": workspace, "target": workspace },
+            { "source": home, "target": "/home/node" },
+        ],
+    });
+    atomic_write(
+        &plans.join(format!("{attempt}.json")),
+        &serde_json::to_vec(&plan).unwrap(),
+    )
+    .await
+    .unwrap();
+    handler(
+        State(controller.clone()),
+        request(
+            &format!("/runs/{attempt}/lease"),
+            &json!({ "remainingMs": 60_000 }),
+        ),
+    )
+    .await
+    .unwrap();
+    let error = handler(
+        State(controller.clone()),
+        request(&format!("/runs/{attempt}"), &Value::Null),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, 409);
+    assert_eq!(
+        error.code.as_deref(),
+        Some("retained_native_workspace_unavailable")
+    );
+    assert!(!controller.active.lock().await.contains_key(&attempt));
+    assert!(!controller.file(&attempt, "active").exists());
+}
+
+#[tokio::test]
 async fn pending_disk_retirement_refuses_startup_before_activation() {
     let (_fixture, controller) = fixture().await;
     let (run, attempt, _) = busy_disk_fixture(&controller).await;

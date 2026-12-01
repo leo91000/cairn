@@ -693,31 +693,20 @@ pub(crate) fn can_request_new_session(
     if storage["waitingFor"] == "integrity" {
         return Ok(false);
     }
-    // Healthy legacy journals report allocation metrics without an availability
-    // field. The initial storage placeholder contains only the mode.
-    let stale =
-        storage["availability"] == "unavailable" || storage["metricsAvailability"] == "stale";
-    let healthy = !stale
-        && storage["storage"] != crate::native::DIRECTORY_STORAGE
-        && (storage["availability"] == "available"
-            || (matches!(storage["mode"].as_str(), Some("native" | "on-demand"))
-                && storage["localBytes"].is_u64()
-                && storage["activeLocalBytes"].is_u64()));
-    // The current inventory can confirm a workspace missed by the storage
-    // monitor or disprove an earlier sample taken while the disk was seeding.
+    // Both directory and journal metrics can be recorded before seeding
+    // completes. Use the owning node's initialized quota for this generation.
     let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
     let node_id = crate::nodes::owner_node(run);
     let Some(node) = db.node_boundary(node_id)? else {
-        return Ok(healthy);
+        return Ok(false);
     };
-    let proof = crate::nodes::disk_capacity::retained_workspace_evidence(
+    crate::nodes::disk_capacity::reports_initialized_workspace(
         db,
         &node,
         text(run, "id"),
         environment_since,
         storage["availabilityObservedAt"].as_i64(),
-    )?;
-    Ok(proof.unwrap_or(healthy))
+    )
 }
 
 fn missing_native_codex_session(run: &Value) -> bool {

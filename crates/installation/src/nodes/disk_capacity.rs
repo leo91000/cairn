@@ -1072,57 +1072,38 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
     value.is_current().then_some(value)
 }
 
-pub(crate) fn retained_workspace_evidence(
+pub(crate) fn reports_initialized_workspace(
     db: &Db<'_>,
     node: &Value,
     run: &str,
     environment_since: i64,
     missing_at: Option<i64>,
-) -> Result<Option<bool>> {
-    if node["revoked"] == true {
-        return Ok(Some(false));
-    }
+) -> Result<bool> {
     let Some(sample) = observation(node).filter(|sample| {
-        sample.captured_at >= environment_since
+        node["revoked"] != true
+            && sample.captured_at >= environment_since
             && missing_at.is_none_or(|at| sample.captured_at > at)
     }) else {
-        return Ok(None);
+        return Ok(false);
+    };
+    // Both initialized and incomplete directories can appear in the older
+    // retained byte inventory. Initialization and identity come from the quota.
+    let Some(quota) = pressure_sample(db, node, &sample)?
+        .filter(|pressure| pressure.retained_busy_since.is_none())
+        .and_then(|mut pressure| pressure.retained_quota.remove(run))
+        .filter(|quota| quota.initialized)
+    else {
+        return Ok(false);
     };
     let attempts = db.run_attempts(run)?;
-    if attempts.iter().any(super::is_active_attempt) {
-        return Ok(Some(false));
-    }
     let current_attempts = attempts
         .iter()
         .filter(|attempt| attempt.created_at >= environment_since);
-    let node_id = text(node, "id");
-    if let Some(pressure) = pressure_sample(db, node, &sample)? {
-        if pressure.retained_busy_since.is_some() {
-            return Ok(None);
-        }
-        return Ok(pressure.retained_quota.get(run).map(|quota| {
-            quota.initialized
-                && matches_retained_generation(current_attempts, node_id, &quota.attempt_id)
-        }));
-    }
-
-    // Older reports contain a retained-journal credit without its attempt ID.
-    // The sample must come after the latest materialized execution released it.
-    let proved = sample.retained_bytes.contains_key(run)
-        && current_attempts
-            .filter(|attempt| {
-                attempt.node_id == node_id
-                    && attempt.disk_materialized
-                    && attempt.role == super::attempts::AttemptRole::Execution
-            })
-            .max_by_key(|attempt| attempt.created_at)
-            .is_some_and(|attempt| {
-                attempt.released
-                    && attempt
-                        .released_at
-                        .is_some_and(|released| released < sample.captured_at)
-            });
-    Ok(proved.then_some(true))
+    Ok(matches_retained_generation(
+        current_attempts,
+        text(node, "id"),
+        &quota.attempt_id,
+    ))
 }
 
 fn retirement_baseline_key(node: &str) -> String {
