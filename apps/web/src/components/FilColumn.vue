@@ -432,24 +432,39 @@ watch(sections, async () => {
     return
   const row = active.closest<HTMLElement>('[data-fil-key]')
   const key = row?.dataset.filKey
-  if (!key)
+  if (!row || !key)
     return
   const control = active.dataset.filControl
     ?? (active.getAttribute('aria-haspopup') === 'menu' ? 'more' : undefined)
   if (!control)
     return
+  const previousIndex = [...list.querySelectorAll<HTMLElement>('[data-fil-key]')].indexOf(row)
   await nextTick()
   if (document.activeElement && list.contains(document.activeElement))
     return
   const nextRow = list.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(key)}"]`)
-  if (!nextRow)
+  if (nextRow) {
+    const selector = control === 'more'
+      ? 'button[aria-haspopup="menu"]'
+      : `button[data-fil-control="${control}"]`
+    const target = nextRow.querySelector<HTMLButtonElement>(selector)
+      ?? nextRow.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')
+    target?.focus({ preventScroll: true })
     return
-  const selector = control === 'more'
-    ? 'button[aria-haspopup="menu"]'
-    : `button[data-fil-control="${control}"]`
-  const target = nextRow.querySelector<HTMLButtonElement>(selector)
-    ?? nextRow.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')
-  target?.focus({ preventScroll: true })
+  }
+
+  const destination = sections.value.find(section => section.items.some(entry => entry.key === key))
+  if (destination) {
+    const toggle = list.querySelector<HTMLButtonElement>(`[data-fil-section="${destination.key}"] button[aria-expanded]:not(:disabled)`)
+    if (toggle) {
+      toggle.focus({ preventScroll: true })
+      return
+    }
+  }
+
+  const remaining = [...list.querySelectorAll<HTMLElement>('[data-fil-key]')]
+  const fallbackRow = remaining[Math.min(Math.max(0, previousIndex), remaining.length - 1)]
+  fallbackRow?.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')?.focus({ preventScroll: true })
 }, { flush: 'pre' })
 
 let unmounting = false
@@ -485,7 +500,7 @@ onMounted(async () => {
   hostScroller = listScroller.value?.closest<HTMLElement>('[data-fil-scroller]') ?? null
   hostScroller?.addEventListener('scroll', onScroll, { passive: true })
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    shortViewport = window.matchMedia('(max-height: 480px)')
+    shortViewport = window.matchMedia('(max-height: 650px)')
     shortViewport.addEventListener('change', onShortViewportChange)
   }
 

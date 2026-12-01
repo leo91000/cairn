@@ -164,6 +164,16 @@ test('project rows keep readable names beside the sidebar at 680 px', async ({ p
     expect((await name.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(80)
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
     await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+
+    // Narrow viewports stack agent cards into a single column via the outer container wrapper.
+    await page.goto(workspacePath('/agents'))
+    for (const width of [320, 680]) {
+      await page.setViewportSize({ width, height: 900 })
+      const grid = page.locator('.resource-grid')
+      await expect(grid).toBeVisible()
+      const tracks = await grid.evaluate(el => getComputedStyle(el).gridTemplateColumns.trim().split(/\s+/).length)
+      expect(tracks).toBe(1)
+    }
   }
   finally {
     await workspace.api(`/api/projects/${created.id}`, 'DELETE')

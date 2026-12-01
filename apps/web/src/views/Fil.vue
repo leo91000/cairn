@@ -16,7 +16,7 @@ import { modifier } from '../shortcuts'
       <RouterLink to="/chats" class="press flex h-11 items-center gap-2 rounded-full bg-accent px-5 text-sm font-semibold text-surface">
         <Icon :name="Plus" :size="18" />New conversation <kbd aria-hidden="true" class="keycap ml-1 border-surface/30! bg-transparent! text-surface!">C</kbd>
       </RouterLink>
-      <p class="flex items-center gap-2 text-xs text-subtle">
+      <p class="flex items-center gap-2 text-xs text-muted">
         <kbd class="keycap">{{ modifier }}</kbd><kbd class="keycap">K</kbd> search · <kbd class="keycap">?</kbd> shortcuts
       </p>
     </section>

@@ -234,6 +234,8 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await page.keyboard.press('e')
   await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
   expect(await unreadOf(workspace, notes.id)).toBe(true)
+  // Moving the focused row into collapsed Recent moves focus to Recent's toggle instead of document.body.
+  await expect(inbox.getByRole('region', { name: 'Recent', exact: true }).getByRole('button', { name: /^Recent / })).toBeFocused()
 
   // Live updates that move a row between sections keep keyboard focus on its corresponding control.
   const notesUnreadMore = unreadSection.locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })
@@ -275,16 +277,23 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
 
   // Resizing from desktop to phone while reading a conversation restores the desktop Fil scroll position once returning to the Fil.
-  await page.setViewportSize({ width: 1280, height: 680 })
+  await page.setViewportSize({ width: 920, height: 800 })
   await showWholeFil(page)
   const desktopScroller = page.locator('aside[aria-label="Sidebar"] .fil > div.overflow-y-auto')
   await expect.poll(() => desktopScroller.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true)
   await desktopScroller.evaluate((el) => {
-    el.scrollTop = 90
+    el.scrollTop = 180
     el.dispatchEvent(new Event('scroll'))
   })
   const scrolled = await desktopScroller.evaluate(el => el.scrollTop)
-  expect(scrolled).toBeGreaterThanOrEqual(40)
+  expect(scrolled).toBeGreaterThanOrEqual(100)
+
+  // Resizing across the 650 px height breakpoint switches scroll containers without resetting the Fil position.
+  await page.setViewportSize({ width: 920, height: 600 })
+  const landscapeScroller = page.locator('aside[aria-label="Sidebar"] [data-fil-scroller]')
+  await expect.poll(() => landscapeScroller.evaluate(el => el.scrollTop)).toBeGreaterThanOrEqual(100)
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect.poll(() => desktopScroller.evaluate(el => el.scrollTop)).toBeGreaterThanOrEqual(100)
 
   // Open a conversation in-app on desktop, then cross the 640 px breakpoint while reading so the phone Fil mounts hidden.
   await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: /^New conversation/ }).click()
@@ -311,7 +320,6 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
 
   // In short landscape windows (720 x 320), scrolling the unified sidebar restores the Fil position after rotating back to phone.
   await page.setViewportSize({ width: 720, height: 320 })
-  const landscapeScroller = page.locator('aside[aria-label="Sidebar"] [data-fil-scroller]')
   await expect.poll(() => landscapeScroller.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true)
   await landscapeScroller.evaluate((el) => {
     el.scrollTop = Math.min(420, el.scrollHeight - el.clientHeight)

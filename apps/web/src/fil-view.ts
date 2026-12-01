@@ -51,10 +51,12 @@ function readSectionCollapsed(key: FilSectionKey, fallback: Set<FilSectionKey>):
   return fallback.has(key)
 }
 
+const unsavedOverrides = new Map<FilSectionKey, boolean>()
+
 function stored(): FilSectionKey[] {
   migrateLegacyIfNeeded()
   const fallback = legacyCollapsed() ?? defaultCollapsed
-  return sectionKeys.filter(key => readSectionCollapsed(key, fallback))
+  return sectionKeys.filter(key => unsavedOverrides.get(key) ?? readSectionCollapsed(key, fallback))
 }
 
 /** The Fil sections folded on this device; Recent starts folded so what needs action stays in view. */
@@ -62,8 +64,19 @@ export const collapsedFilSections = ref<FilSectionKey[]>(stored())
 
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
-    if (event.key === null || event.key === legacyStorageKey || event.key.startsWith(sectionKeyPrefix))
+    if (event.key === null) {
+      unsavedOverrides.clear()
       collapsedFilSections.value = stored()
+    }
+    else if (event.key === legacyStorageKey) {
+      collapsedFilSections.value = stored()
+    }
+    else if (event.key.startsWith(sectionKeyPrefix)) {
+      const section = event.key.slice(sectionKeyPrefix.length) as FilSectionKey
+      if (sectionKeySet.has(section))
+        unsavedOverrides.delete(section)
+      collapsedFilSections.value = stored()
+    }
   })
 }
 
@@ -100,14 +113,13 @@ export function setFilSectionCollapsed(key: FilSectionKey, collapse: boolean) {
   migrateLegacyIfNeeded()
   try {
     localStorage.setItem(`${sectionKeyPrefix}${key}`, collapse ? '1' : '0')
-    collapsedFilSections.value = stored()
-    return
+    unsavedOverrides.delete(key)
   }
-  catch {}
+  catch {
+    unsavedOverrides.set(key, collapse)
+  }
 
-  collapsedFilSections.value = collapse
-    ? (collapsedFilSections.value.includes(key) ? collapsedFilSections.value : [...collapsedFilSections.value, key])
-    : collapsedFilSections.value.filter(item => item !== key)
+  collapsedFilSections.value = stored()
 }
 
 export function toggleFilSection(key: FilSectionKey) {

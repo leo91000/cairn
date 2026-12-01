@@ -86,6 +86,28 @@ describe('fil-view', () => {
     expect(browser.store.size).toBe(0)
   })
 
+  it('retains a failed section override after a separate section write succeeds', async () => {
+    const browser = installBrowserStub({ 'cairn.fil.collapsed.recent': '1' })
+    const originalSetItem = localStorage.setItem
+    localStorage.setItem = (key: string, value: string) => {
+      if (!browser.store.has(key))
+        throw new Error('QuotaExceededError')
+      originalSetItem(key, value)
+    }
+
+    const mod = await import('../src/fil-view')
+    expect(mod.collapsedFilSections.value).toEqual(['recent'])
+
+    // Creating a new key for Unread fails, so it stays collapsed in memory.
+    mod.setFilSectionCollapsed('unread', true)
+    expect(mod.collapsedFilSections.value).toEqual(['unread', 'recent'])
+
+    // Updating the existing Recent key succeeds and must not discard Unread's in-memory override.
+    mod.setFilSectionCollapsed('recent', false)
+    expect(mod.collapsedFilSections.value).toEqual(['unread'])
+    expect(browser.store.get('cairn.fil.collapsed.recent')).toBe('0')
+  })
+
   it('resets shared filter, search toggle, focus/selection and scroll position', async () => {
     installBrowserStub()
     const mod = await import('../src/fil-view')
