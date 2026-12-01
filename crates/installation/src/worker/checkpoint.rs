@@ -85,6 +85,9 @@ pub struct RunCheckpoint {
     /// Preserved when an engine session is replaced on the same workspace disk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_initialized: Option<bool>,
+    /// An explicitly restarted session must reuse this node's retained workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) required_native_workspace_node: Option<String>,
     /// Explicit controller rejection of this attempt; absent is not proof of rejection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_rejected: Option<bool>,

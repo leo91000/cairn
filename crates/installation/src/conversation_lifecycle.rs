@@ -670,10 +670,11 @@ pub(crate) fn can_request_new_session(
     chat: &crate::chats::Conversation,
     run: Option<&Value>,
 ) -> Result<bool> {
-    if chat.lifecycle != Lifecycle::Active || chat.session_restart_requested {
+    let Some(run) =
+        run.filter(|_| chat.lifecycle == Lifecycle::Active && !chat.session_restart_requested)
+    else {
         return Ok(false);
-    }
-    let Some(run) = run else { return Ok(false) };
+    };
     if !run["restoredAt"].is_null()
         && matches!(
             RunStatus::of(run),
@@ -682,44 +683,50 @@ pub(crate) fn can_request_new_session(
     {
         return Ok(true);
     }
-    retained_workspace_without_codex_session(db, run)
-}
-
-fn retained_workspace_without_codex_session(db: &Db<'_>, run: &Value) -> Result<bool> {
-    if run["status"] != RunStatus::Failed
-        || run["error"] != crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
-        || !run["sessionId"].is_null()
-        || run["executionBackend"] != "native"
-        || !run["environmentState"].is_null()
-        || !run["workspaceCleanedAt"].is_null()
+    if !missing_native_codex_session(run)
+        || (db.has_pending_messages(&chat.id)? && !crate::chats::settled(db, run)?)
     {
         return Ok(false);
     }
+
     let storage = &run["storage"];
-    // A cached directory observation can precede workspace initialization.
-    // Only a newer matching quota can supersede an earlier missing journal.
-    let unavailable_at = (storage["availability"] == "unavailable").then(|| {
-        storage["availabilityObservedAt"]
-            .as_i64()
-            .unwrap_or(i64::MAX)
-    });
-    let run_id = text(run, "id");
+    if storage["waitingFor"] == "integrity" {
+        return Ok(false);
+    }
+    // Healthy legacy journals report allocation metrics without an availability
+    // field. The initial storage placeholder contains only the mode.
+    let stale =
+        storage["availability"] == "unavailable" || storage["metricsAvailability"] == "stale";
+    let healthy = !stale
+        && storage["storage"] != crate::native::DIRECTORY_STORAGE
+        && (storage["availability"] == "available"
+            || (matches!(storage["mode"].as_str(), Some("native" | "on-demand"))
+                && storage["localBytes"].is_u64()
+                && storage["activeLocalBytes"].is_u64()));
+    // The current inventory can confirm a workspace missed by the storage
+    // monitor or disprove an earlier sample taken while the disk was seeding.
+    let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
     let node_id = crate::nodes::owner_node(run);
     let Some(node) = db.node_boundary(node_id)? else {
-        return Ok(false);
+        return Ok(healthy);
     };
-    let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
-    let attempts = db.run_attempts(run_id)?;
-    let current_attempts = attempts
-        .iter()
-        .filter(|attempt| attempt.created_at >= environment_since);
-    crate::nodes::disk_capacity::reports_retained_workspace(
+    let proof = crate::nodes::disk_capacity::retained_workspace_evidence(
         db,
         &node,
-        run_id,
-        current_attempts,
-        unavailable_at,
-    )
+        text(run, "id"),
+        environment_since,
+        storage["availabilityObservedAt"].as_i64(),
+    )?;
+    Ok(proof.unwrap_or(healthy))
+}
+
+fn missing_native_codex_session(run: &Value) -> bool {
+    run["status"] == RunStatus::Failed
+        && run["error"] == crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+        && run["sessionId"].is_null()
+        && run["executionBackend"] == "native"
+        && run["environmentState"].is_null()
+        && run["workspaceCleanedAt"].is_null()
 }
 
 pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
@@ -741,21 +748,13 @@ pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
             "This conversation cannot start a fresh session with its retained files.",
         ));
     }
-    let run_id = text(&run, "id");
-    if retained_workspace_without_codex_session(db, &run)? {
-        let mut checkpoint = required(
-            crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?,
-            "Retained workspace checkpoint not found.",
-        )?;
-        checkpoint.node_id = Some(Some(crate::nodes::owner_node(&run).to_owned()));
-        checkpoint.workspace_initialized = Some(true);
-        checkpoint.store_in(db, run_id)?;
-    }
+    let required_node = missing_native_codex_session(&run).then(|| crate::nodes::owner_node(&run));
     db.change_run(
-        run_id,
+        text(&run, "id"),
         crate::runs::RunChanges {
             session_id: Some(None),
             resume_available: Some(false),
+            boundary: Some(json!({ "freshSessionWorkspaceNode": required_node })),
             ..Default::default()
         },
     )?;

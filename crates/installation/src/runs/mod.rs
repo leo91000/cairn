@@ -375,14 +375,18 @@ impl Db<'_> {
     pub(crate) fn conversation_run(&self, id: &str) -> Result<Option<Value>> {
         let mut run = self.json_rows(
             "SELECT json_object(
-                'id',id, 'status',status, 'finishedAt',finished_at,
+                'id',id, 'status',status, 'finishedAt',finished_at, 'error',error,
                 'sessionId',session_id, 'workspaceCleanedAt',workspace_cleaned_at,
                 'recoveryPending',json(CASE WHEN recovery_pending THEN 'true' ELSE 'false' END),
                 'accountWaitReason',account_wait_reason, 'accountRequired',account_required,
                 'snapshot',json_object('agent',json_object('provider',provider)),
                 'contextUsage',json(boundary -> '$.contextUsage'),
                 'outcome',json(boundary -> '$.outcome'),
+                'environmentState',json(boundary -> '$.environmentState'),
+                'environmentExpiredAt',json(boundary -> '$.environmentExpiredAt'),
                 'environmentExpirationCause',json(boundary -> '$.environmentExpirationCause'),
+                'storage',json(boundary -> '$.storage'),
+                'nodeId',placement_node_id, 'executionBackend',placement_execution_backend,
                 'suspendedByExclusive',json(placement_suspended_by_exclusive),
                 'restoredAt',json(boundary -> '$.restoredAt'),
                 'cancelRequestedAt',cancel_requested_at,

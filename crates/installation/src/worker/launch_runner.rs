@@ -392,6 +392,22 @@ impl Execution<'_> {
     ) -> Result<()> {
         let s = self.s;
         let prepared = &workspace.prepared;
+        let (workspace_initialized, required_native_workspace_node) = self
+            .checkpoint
+            .read(|saved| {
+                (
+                    saved.workspace_initialized == Some(true),
+                    saved.required_native_workspace_node.clone(),
+                )
+            })
+            .await;
+        if let Some(node) = &required_native_workspace_node
+            && (prepared["backend"] != "native" || placement["nodeId"] != node.as_str())
+        {
+            return Err(Error::conflict(
+                "The fresh session requires its original native workspace.",
+            ));
+        }
         let plans = s.config.data_dir.join("runner-plans");
         private_dir(&plans).await?;
         let mut imports = prepared["mounts"].as_array().unwrap().clone();
@@ -439,11 +455,7 @@ impl Execution<'_> {
             .update_run_boundary(&self.id, json!({ "storage": { "mode": "on-demand" } }))
             .await?;
         placement::renew_local(s, &self.id).await?;
-        let resume_workspace = resume.is_some()
-            || self
-                .checkpoint
-                .read(|saved| saved.workspace_initialized == Some(true))
-                .await;
+        let resume_workspace = resume.is_some() || workspace_initialized;
         let supports_environment = super::super::held::supported(s, self.run).await?;
         // Existing fixtures and older controllers keep the single-turn path.
         // New controllers explicitly advertise their environment protocol.
@@ -451,6 +463,7 @@ impl Execution<'_> {
             id: runner,
             run_id: &self.id,
             resume_workspace,
+            require_retained_workspace: required_native_workspace_node.is_some().then_some(true),
             args: &launch.args,
             cwd: &prepared["cwd"],
             project_root: &prepared["projectRoot"],

@@ -1154,6 +1154,7 @@ fn detach_environment_in(
         "runtimeId": null,
         "workspaces": [],
         "restoredAt": null,
+        "freshSessionWorkspaceNode": null,
         "contextUsage": null,
         "backendMigration": null,
         "backendMigrationError": null,
@@ -1266,6 +1267,8 @@ fn detach_environment_in(
         chat.environment_retry_after = None;
         if resume {
             chat.cancelled_by_deletion = false;
+        }
+        if resume || run["freshSessionWorkspaceNode"].is_string() {
             chat.session_restart_requested = false;
         }
         db.save_conversation(&chat)?;

@@ -379,17 +379,19 @@ impl Control {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            {
-                let state = self.state.lock().await;
-                if let Some(error) = &state.failure {
-                    return Err(error.clone());
-                }
-                if let Some(offset) = state.starts.get(turn) {
-                    return Ok(*offset);
-                }
+            if let Some(offset) = self.read_start_offset(turn).await? {
+                return Ok(offset);
             }
             changed.await;
         }
+    }
+
+    pub(crate) async fn read_start_offset(&self, turn: &str) -> Result<Option<u64>> {
+        let state = self.state.lock().await;
+        if let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        Ok(state.starts.get(turn).copied())
     }
 
     pub async fn fail(&self, message: String) {

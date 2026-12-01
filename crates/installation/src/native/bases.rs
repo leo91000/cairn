@@ -749,6 +749,20 @@ impl Bases {
         let run = text(plan, "runId");
         let directory = environment::directory(&self.state, run)?;
         let root = workspace::directory(&self.state, run)?;
+        if plan["requireRetainedWorkspace"] == true {
+            if !root.join("block-initialized").try_exists()?
+                || (!directory.join("directory.json").try_exists()?
+                    && !storage::runtime::exists(&directory)
+                    && storage::bootstrap::resize_source(&directory)?.is_none())
+            {
+                return Err(Error::conflict(
+                    "The original native workspace is unavailable.",
+                ));
+            }
+            if directory.join("directory.json").try_exists()? {
+                super::directory::require_retained_tree(&workspace::workload(&self.state, run)?)?;
+            }
+        }
         let pending = initializing_base(&directory)?;
         if directory.join("directory.json").exists() {
             if let Some(pending) = pending {

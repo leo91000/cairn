@@ -270,7 +270,7 @@ pub(super) fn settled_key(run: &Value) -> String {
     format!("turn-settled:{}", text(run, "id"))
 }
 
-pub(super) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
+pub(crate) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
     Ok(db
         .kv(&settled_key(run))?
         .is_some_and(|ended| ended == run["finishedAt"]))
@@ -486,10 +486,26 @@ pub(super) fn continue_run(
         || new_input_without_antigravity_session
         || chat.session_restart_requested
         || checkpoint.fresh_session == Some(true);
+    let required_node = run["freshSessionWorkspaceNode"]
+        .as_str()
+        .filter(|_| chat.session_restart_requested);
+    if let Some(node) = required_node
+        && (expired || retired_shared_checkout || crate::nodes::owner_node(run) != node)
+    {
+        return Err(Error::conflict(
+            "The original native workspace is unavailable.",
+        ));
+    }
+    checkpoint.required_native_workspace_node = required_node.map(str::to_owned);
+    if let Some(node) = required_node {
+        checkpoint.node_id = Some(Some(node.to_owned()));
+    }
     if provider != Provider::of_run(run)? || restart_requested {
         if !expired
             && !retired_shared_checkout
-            && (run["sessionId"].is_string() || new_input_without_antigravity_session)
+            && (run["sessionId"].is_string()
+                || new_input_without_antigravity_session
+                || required_node.is_some())
         {
             checkpoint.workspace_initialized = Some(true);
         }
@@ -593,6 +609,7 @@ pub(super) fn continue_run(
         boundary: Some(json!({
             "chatExecution": serde_json::to_value(execution)?,
             "sourceTaskInitialTurn": null,
+            "freshSessionWorkspaceNode": null,
             "retiredSharedCheckout": retired_shared_checkout.then_some(true),
             "chatMessageDigest": null,
             "chatMessageChanged": null,
@@ -622,7 +639,7 @@ pub(super) fn resumes_mission_thread(run: &Value) -> bool {
 pub(super) fn launch_turn(
     db: &Db<'_>,
     chat_id: &str,
-    run: Option<Value>,
+    expected_run: Option<&Value>,
     mut message: Value,
     mut snapshot: Value,
 ) -> Result<()> {
@@ -635,7 +652,7 @@ pub(super) fn launch_turn(
     // Retry preparation if a new turn, retirement or backend choice committed
     // while the snapshot was being built. The message stays queued.
     let current = db.run(chat.run_id.as_deref().unwrap_or(""))?;
-    let same_run = match (&run, &current) {
+    let same_run = match (expected_run, &current) {
         (Some(expected), Some(current)) => same_turn(expected, current),
         (None, None) => true,
         _ => false,
@@ -678,6 +695,7 @@ pub(super) fn launch_turn(
             return Ok(());
         }
     }
+    let run = current;
     crate::coding_agent_configuration::freeze_message(db, &mut snapshot, run.as_ref(), &message)?;
     let provider = Provider::of_run(&snapshot)?;
     provider

@@ -391,7 +391,7 @@ impl Service {
         }
         let chat_id = chat.id.clone();
         self.store
-            .transaction(move |db| launch_turn(db, &chat_id, run, message, snapshot))
+            .transaction(move |db| launch_turn(db, &chat_id, run.as_ref(), message, snapshot))
             .await
     }
 }

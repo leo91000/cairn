@@ -108,7 +108,7 @@ async fn stale_chat_preparation_preserves_the_new_backend_and_the_queued_message
             ..Default::default()
         })?;
         let before = db.run("run")?.unwrap();
-        launch_turn(db, "chat", Some(stale.clone()), message, stale)?;
+        launch_turn(db, "chat", Some(&stale), message, stale.clone())?;
         assert_eq!(db.run("run")?.unwrap(), before);
         assert_eq!(db.messages("chat")?[0]["status"], "queued");
         Ok(())
@@ -156,7 +156,7 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
         assert!(conversation(db, "chat")?.wakeup.is_some());
         let before_admission = db.run("run")?.unwrap();
         assert!(steering_run(db, &before_admission)?.is_none());
-        launch_turn(db, "chat", Some(before_admission.clone()), message.clone(), stale.clone())?;
+        launch_turn(db, "chat", Some(&before_admission), message.clone(), stale.clone())?;
         assert_eq!(db.run("run")?.unwrap(), before_admission);
         assert_eq!(db.messages("chat")?[0]["status"], "queued");
         assert!(RunCheckpoint::load_in(db, "run")?.unwrap().held_environment.is_some());
@@ -181,7 +181,7 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
         assert!(conversation(db, "chat")?.wakeup.is_none());
         // The run view now reflects the wait the follow-up cleared on its conversation.
         retiring["wakeup"] = Value::Null;
-        launch_turn(db, "chat", Some(stale.clone()), message, stale)?;
+        launch_turn(db, "chat", Some(&stale), message, stale.clone())?;
         assert_eq!(db.run("run")?.unwrap(), retiring);
         assert_eq!(db.messages("chat")?[0]["status"], "queued");
         let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
@@ -539,7 +539,7 @@ async fn a_failed_turn_returns_what_it_never_delivered() {
             )?;
             pause_in(db, "chat", false)?;
             let after = db.messages("chat")?.into_iter().find(|message| message["id"] == "after").unwrap();
-            launch_turn(db, "chat", Some(run.clone()), after, db.run("run")?.unwrap())?;
+            launch_turn(db, "chat", Some(&run), after, db.run("run")?.unwrap())?;
             let launched = db.run("run")?.unwrap();
             assert_eq!(launched["status"], "queued");
             assert_eq!(launched["chatExecution"]["messageId"], "after");
@@ -1104,7 +1104,7 @@ async fn a_turn_after_a_failure_gives_up_the_retained_environment() {
                 "status": "queued",
                 "createdAt": 1000,
             }))?;
-            launch_turn(db, "chat", Some(run.clone()), message, run)?;
+            launch_turn(db, "chat", Some(&run), message, run.clone())?;
             // Like a manual resume: the expired hold goes, recovery fences it, and the new
             // turn has a full budget instead of the old deadline.
             let checkpoint = RunCheckpoint::load_in(db, "run")?.unwrap();
@@ -1292,6 +1292,157 @@ async fn compaction_explains_why_it_is_unavailable() {
 
 #[tokio::test]
 async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_failure() {
+    for retire_after_confirmation in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(move |db| {
+                let run = db.add_run_fixture(
+                    &json!({
+                        "id": "run",
+                        "taskId": "chat",
+                        "createdAt": 0,
+                        "status": "failed",
+                        "finishedAt": 10,
+                        "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                        "executionBackend": "native",
+                        "environmentExpiredAt": 7,
+                        "storage": { "mode": "native", "availability": "available" },
+                        "snapshot": { "agent": { "provider": "codex" } },
+                    }),
+                    None,
+                )?;
+                db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                }))?;
+                let prepared =
+                    json!({ "isolated": true, "backend": "native", "workspace": "retained" });
+                db.save_checkpoint_boundary(
+                    "run",
+                    &json!({
+                        "launched": true, "prepared": prepared,
+                    }),
+                )?;
+
+                let chat = conversation(db, "chat")?;
+                assert!(crate::conversation_lifecycle::can_request_new_session(
+                    db,
+                    &chat,
+                    Some(&run)
+                )?);
+                assert!(conversation_view(db, chat.clone())?.can_request_new_session);
+                let mut legacy = run.clone();
+                legacy["storage"] = json!({
+                    "mode": "on-demand", "localBytes": 8192, "activeLocalBytes": 4096,
+                });
+                assert!(crate::conversation_lifecycle::can_request_new_session(
+                    db,
+                    &chat,
+                    Some(&legacy),
+                )?);
+                legacy["storage"]["availability"] = "unavailable".into();
+                assert!(!crate::conversation_lifecycle::can_request_new_session(
+                    db,
+                    &chat,
+                    Some(&legacy)
+                )?);
+                let mut placeholder = run.clone();
+                placeholder["storage"] = json!({ "mode": "on-demand" });
+                assert!(!crate::conversation_lifecycle::can_request_new_session(
+                    db,
+                    &chat,
+                    Some(&placeholder),
+                )?);
+
+                let message = db.put_message(&json!({
+                    "id": "next",
+                    "chatId": "chat",
+                    "text": "Continue from the retained files",
+                    "status": "queued",
+                    "createdAt": 1,
+                }))?;
+                db.put_message(&json!({
+                    "id": "unsent", "chatId": "chat", "text": "Unsent follow-up",
+                    "status": "queued", "createdAt": 2,
+                }))?;
+                crate::conversation_writers::record_message(
+                    db,
+                    "chat",
+                    "unsent",
+                    &crate::conversation_writers::EntryWriter::Person("alice".into()),
+                )?;
+                assert!(!crate::conversation_lifecycle::can_request_new_session(
+                    db,
+                    &chat,
+                    Some(&run)
+                )?);
+                settle_turn(db, "chat", &run)?;
+                assert_eq!(db.kv(&returned_key("unsent"))?, Some(json!("alice")));
+                db.event(
+                    "run",
+                    &EventKind::ChatUser,
+                    "Earlier conversation input",
+                    None,
+                )?;
+                let restart = crate::conversation_lifecycle::request_new_session(db, "chat")?;
+                assert_eq!(restart["paused"], true);
+                assert_eq!(restart["sessionRestartRequested"], true);
+                assert_eq!(
+                    find_message(db, "chat", "next")?.unwrap().status,
+                    MessageStatus::Queued
+                );
+                // The confirmation is durable even if cached storage status changes.
+                db.update_run_boundary("run", &json!({ "storage": placeholder["storage"] }))?;
+                if retire_after_confirmation {
+                    let expiration = crate::environment_expiration::Expiration::new(
+                        cairn_contracts::EnvironmentExpirationCause::Inactivity,
+                    );
+                    assert!(!crate::environment_expiration::request_in(
+                        db,
+                        "run",
+                        &expiration,
+                        false
+                    )?);
+                    assert!(!conversation(db, "chat")?.session_restart_requested);
+                    assert_eq!(
+                        find_message(db, "chat", "next")?.unwrap().status,
+                        MessageStatus::Queued
+                    );
+                }
+                pause_in(db, "chat", false)?;
+                let previous = db.run("run")?.unwrap();
+                launch_turn(db, "chat", Some(&previous), message, previous.clone())?;
+
+                let next = db.run("run")?.unwrap();
+                assert_eq!(next["status"], "queued");
+                assert_eq!(next["chatExecution"]["messageId"], "next");
+                assert!(
+                    text(&next["chatExecution"], "context").contains("Earlier conversation input")
+                );
+                assert!(next["sessionId"].is_null());
+                let checkpoint = db.checkpoint_boundary("run")?.unwrap();
+                if retire_after_confirmation {
+                    assert!(checkpoint["prepared"].is_null());
+                    assert!(checkpoint["requiredNativeWorkspaceNode"].is_null());
+                } else {
+                    assert_eq!(checkpoint["prepared"], prepared);
+                    assert_eq!(checkpoint["workspaceInitialized"], true);
+                    assert_eq!(
+                        checkpoint["requiredNativeWorkspaceNode"],
+                        crate::nodes::LOCAL_NODE_ID
+                    );
+                }
+                assert_eq!(checkpoint["launched"], false);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn fresh_codex_session_uses_current_native_retained_quota_for_directory_storage() {
     use crate::{common::attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 
     let root = tempfile::tempdir().unwrap();
@@ -1349,7 +1500,9 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 assert!(!eligible(&run)?);
             }
             let mut available = run.clone();
-            available["storage"]["availability"] = "available".into();
+            available["storage"] = json!({
+                "mode": "native", "storage": crate::native::DIRECTORY_STORAGE, "availability": "available",
+            });
             assert!(!eligible(&available)?);
             let captured_at = crate::config::now();
             let mut node = db.node_boundary(&node_id)?.unwrap();
@@ -1382,8 +1535,8 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
             assert_eq!(restart["paused"], true);
             assert_eq!(restart["sessionRestartRequested"], true);
             assert_eq!(
-                db.checkpoint_boundary(&run_id)?.unwrap()["workspaceInitialized"],
-                true
+                db.run(&run_id)?.unwrap()["freshSessionWorkspaceNode"],
+                node_id
             );
             let message = db.put_message(&json!({
                 "id": "next",
@@ -1394,7 +1547,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
             }))?;
             pause_in(db, "chat", false)?;
             let previous = db.run(&run_id)?.unwrap();
-            launch_turn(db, "chat", Some(previous.clone()), message, previous)?;
+            launch_turn(db, "chat", Some(&previous), message, previous.clone())?;
 
             let next = db.run(&run_id)?.unwrap();
             assert_eq!(next["status"], "queued");
@@ -1402,7 +1555,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
             assert!(next["sessionId"].is_null());
             let checkpoint = db.checkpoint_boundary(&run_id)?.unwrap();
             assert_eq!(checkpoint["prepared"], prepared);
-            assert_eq!(checkpoint["nodeId"], node_id);
+            assert_eq!(checkpoint["requiredNativeWorkspaceNode"], node_id);
             assert_eq!(checkpoint["workspaceInitialized"], true);
             assert_eq!(checkpoint["launched"], false);
             Ok(())
@@ -1467,7 +1620,7 @@ async fn continuation_consumes_chat_and_checkpoint_fresh_session_requests_once()
                         "createdAt": 1,
                     });
                     let message = db.put_message(&message)?;
-                    launch_turn(db, "chat", Some(run.clone()), message, run)?;
+                    launch_turn(db, "chat", Some(&run), message, run.clone())?;
                     let queued = db.run("run")?.unwrap();
                     assert_eq!(queued["status"], "queued");
                     assert!(queued["sessionId"].is_null());

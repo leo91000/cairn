@@ -48,6 +48,53 @@ async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Polic
 }
 
 #[tokio::test]
+async fn retained_only_start_refuses_a_missing_or_incomplete_workspace() {
+    let (_root, bases, _archive, _policy) = fixture().await;
+    let run = crate::config::id();
+    let plan = json!({ "runId": run, "requireRetainedWorkspace": true });
+    let stop = CancellationToken::new();
+    let root = super::workspace::directory(&bases.state, &run).unwrap();
+    let directory = storage::environment::directory(&bases.state, &run).unwrap();
+    let error = bases.initialize(&plan, &stop).await.unwrap_err();
+    assert!(error.is_conflict());
+    assert!(!root.exists());
+
+    private_dir(&root).await.unwrap();
+    private_dir(&directory).await.unwrap();
+    tokio::fs::write(directory.join("directory.json"), b"{}")
+        .await
+        .unwrap();
+    assert!(
+        bases
+            .initialize(&plan, &stop)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+
+    tokio::fs::write(root.join("block-initialized"), b"1")
+        .await
+        .unwrap();
+    assert!(
+        bases
+            .initialize(&plan, &stop)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    let workload = super::workspace::workload(&bases.state, &run).unwrap();
+    for subdir in ["home", "workspaces", "output"] {
+        private_dir(&workload.join("data").join(subdir))
+            .await
+            .unwrap();
+    }
+    let held = workload.join("data/workspaces/retained");
+    tokio::fs::write(&held, b"saved files").await.unwrap();
+    assert!(!bases.initialize(&plan, &stop).await.unwrap());
+    assert_eq!(tokio::fs::read(held).await.unwrap(), b"saved files");
+}
+
+#[tokio::test]
 async fn preparation_pins_are_attempt_scoped_and_recovered_after_fencing() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path();

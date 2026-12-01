@@ -920,6 +920,27 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
         .await
         .unwrap_err();
     assert_eq!(completion.status, 503);
+    controller.environments.lock().await.insert(
+        attempt.clone(),
+        crate::background_jobs::controller::Control::default(),
+    );
+    let response = tokio::time::timeout(
+        Duration::from_secs(1),
+        handler(
+            State(controller.clone()),
+            request("/start?observe=native-preparation"),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), 202);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(state, json!({"pending":true}));
+    controller.environments.lock().await.remove(&attempt);
     stop.cancel();
     let stopped = handler(State(controller), request("/start"))
         .await
