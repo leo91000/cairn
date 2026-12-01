@@ -440,7 +440,11 @@ impl Controller {
                 status,
                 code.as_ref().and_then(|failure| failure["code"].as_str()),
             ) {
-                (StatusCode::SERVICE_UNAVAILABLE, Some(TURN_RECEIPT_TERMINAL)) => {
+                // Older controllers use this code while native preparation is
+                // still in progress. A planned backend only authorizes retries.
+                (StatusCode::SERVICE_UNAVAILABLE, Some(TURN_RECEIPT_TERMINAL))
+                    if !matches!(phase, TurnStartPhase::Unconfirmed) =>
+                {
                     return Err(Error::unavailable(
                         "Native environment stopped before the provider turn started.",
                     ));
@@ -1816,7 +1820,7 @@ mod physical_result_tests {
     }
 
     #[tokio::test]
-    async fn planned_native_start_survives_a_lost_first_observation() {
+    async fn planned_native_start_retries_older_controller_receipt_during_bootstrap() {
         observe_interrupted_native_start(true).await;
     }
 
@@ -1839,7 +1843,17 @@ mod physical_result_tests {
             ),
         ];
         if lose_first_observation {
-            replies.insert(0, String::new());
+            let legacy = json!({ "code": TURN_RECEIPT_TERMINAL }).to_string();
+            replies.splice(
+                0..0,
+                [
+                    String::new(),
+                    format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{legacy}",
+                        legacy.len()
+                    ),
+                ],
+            );
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
