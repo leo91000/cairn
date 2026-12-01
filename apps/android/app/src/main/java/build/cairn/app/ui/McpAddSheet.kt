@@ -380,6 +380,10 @@ internal fun McpAddSheet(
             mutableStateOf(emptyMap())
         }
     var configNames by rememberInMemory("${SHEET_STATE}config-names", savedConfigNames)
+    var configTokenKeys by
+        rememberSaveable(saver = jsonStateSaver(SetSerializer(String.serializer()))) {
+            mutableStateOf(emptySet())
+        }
     val savedConfigClientIds =
         rememberSaveable(
             saver = jsonStateSaver(MapSerializer(String.serializer(), String.serializer()))
@@ -719,6 +723,7 @@ internal fun McpAddSheet(
             chosen = emptySet()
             privateAllowed = emptyMap()
             configNames = emptyMap()
+            configTokenKeys = emptySet()
             configClientIds = emptyMap()
             configAnonymous = emptySet()
             return@LaunchedEffect
@@ -733,14 +738,19 @@ internal fun McpAddSheet(
                 confidentialPaste,
             )
         if (appliedConfig == signature) {
-            // The same paste on a recreated screen: its choices stay. After process death only
-            // the names were saved; typed secrets must be filled in again.
+            // After process death, restore each row's choices and require typed tokens again.
             if (drafts.map { it.key } != list.map { it.key })
-                drafts = list.map { it.copy(name = configNames[it.key] ?: it.name) }
+                drafts = list.map {
+                    it.copy(
+                        name = configNames[it.key] ?: it.name,
+                        tokenMissing = it.tokenMissing || it.key in configTokenKeys,
+                    )
+                }
         } else {
             appliedConfig = signature
             drafts = list
             configNames = emptyMap()
+            configTokenKeys = emptySet()
             configClientIds = emptyMap()
             configAnonymous = emptySet()
             chosen = list.filter(::canImport).map { it.key }.toSet()
@@ -1671,7 +1681,15 @@ internal fun McpAddSheet(
                                 },
                             ) { change ->
                                 val next = change(server)
-                                drafts = drafts.toMutableList().also { it[index] = next }
+                                val enteredToken =
+                                    next.token != server.token && next.token.isNotEmpty()
+                                if (enteredToken) configTokenKeys = configTokenKeys + server.key
+                                drafts =
+                                    drafts.toMutableList().also {
+                                        it[index] =
+                                            if (enteredToken) next.copy(tokenMissing = true)
+                                            else next
+                                    }
                                 configNames = configNames + (server.key to next.name)
                             }
                         }

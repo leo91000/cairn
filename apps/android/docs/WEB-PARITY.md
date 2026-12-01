@@ -161,7 +161,8 @@ memory across rotation. Saved state never holds the tool catalogue or typed
 secrets (token, client secret, variable values). Typed secrets are kept in memory only: they
 survive a configuration change such as a rotation, not process death, after which they must be
 typed again, and a new variable left without its value blocks saving (« À renseigner ») rather
-than being saved empty. The add sheet's pasted text follows the same rule: it is kept in memory
+than being saved empty. A restored import still requests a previously typed bearer token
+when the server cannot be detected again. The add sheet's pasted text follows the same rule: it is kept in memory
 across a configuration change, and in saved state only when a heuristic finds no credential in
 it: no `Authorization` token or other header, no non-placeholder environment value or leading
 `NAME=value`, no literal environment assignments in command arguments, no value after or attached to a flag whose name mentions a token, key, secret,

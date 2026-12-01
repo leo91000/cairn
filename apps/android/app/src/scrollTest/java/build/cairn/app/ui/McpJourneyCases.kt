@@ -2958,6 +2958,50 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun aDetectedBatchTokenMustBeReenteredAfterRestartWhenDetectionFails() {
+        val url = "https://batch-token.example.test/mcp"
+        journey(
+            "mcps",
+            mcps = listOf(files),
+            prepare = {
+                probes[url] =
+                    ProbeMcpOutput(
+                        auth = "bearer",
+                        error = "",
+                        name = "",
+                        privateNetwork = false,
+                        reachable = true,
+                        toolCount = null,
+                    )
+            },
+        ) { fixture, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput("""{"mcpServers":{"batch-token":{"url":"$url"}}}""")
+            val label = "Jeton pour Batch Token"
+            val token = compose.onNode(hasText(label) and hasSetTextAction())
+            val add = compose.onNodeWithText("Ajouter le MCP")
+            waitForText(label)
+            token.performScrollTo().performTextInput("initial-fixture")
+            add.assertIsEnabled()
+
+            fixture.probes.remove(url)
+            restartProcess()
+            waitForText("Aucune réponse")
+            add.assertIsNotEnabled()
+            token.performScrollTo().performTextInput("replacement-fixture")
+            add.assertIsEnabled().performClick()
+            waitForWrite(fixture, "POST /mcps")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals(JsonPrimitive("bearer"), created["auth"])
+            assertEquals(JsonPrimitive("replacement-fixture"), created["token"])
+        }
+    }
+
+    @Test
     fun aLateBatchProbeKeepsTheOriginalRequestAfterAResponseIsLost() {
         val url = "https://retry-batch.example.com/mcp"
         val release = java.util.concurrent.CountDownLatch(1)

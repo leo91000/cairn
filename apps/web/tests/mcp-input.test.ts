@@ -68,6 +68,8 @@ it('distinguishes command programs while allowing flag edits on the same target'
   expect(program('pnpm dlx --package=alpha mcp-server --mode fast')).toBe(program('pnpm dlx --package=alpha mcp-server --mode slow'))
   expect(program('pnpm dlx mcp-server --package=alpha')).not.toBe(program('pnpm dlx mcp-server --package=beta'))
   expect(program('tsx watch ./first.ts --mode alpha')).not.toBe(program('tsx watch ./second.ts --mode alpha'))
+  expect(program('tsx --no-cache ./server.ts --mode fast')).toBe(program('tsx --no-cache ./server.ts --mode slow'))
+  expect(program('tsx --tsconfig first.json ./server.ts')).not.toBe(program('tsx --tsconfig second.json ./server.ts'))
   expect(program('TSX_TSCONFIG_PATH=/opt/a/tsconfig.json tsx watch ./server.ts')).not.toBe(program('TSX_TSCONFIG_PATH=/opt/b/tsconfig.json tsx watch ./server.ts'))
   expect(program('tsx watch --include config.json ./first.ts --mode alpha')).toBe(program('tsx watch --include config.json ./first.ts --mode beta'))
   expect(program('sh -c \'first\' --flag')).not.toBe(program('sh -c \'second\' --flag'))

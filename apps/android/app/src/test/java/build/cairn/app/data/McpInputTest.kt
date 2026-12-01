@@ -180,6 +180,14 @@ class McpInputTest {
             program("tsx watch ./first.ts --mode alpha") ==
                 program("tsx watch ./second.ts --mode alpha")
         )
+        assertEquals(
+            program("tsx --no-cache ./server.ts --mode fast"),
+            program("tsx --no-cache ./server.ts --mode slow"),
+        )
+        assertFalse(
+            program("tsx --tsconfig first.json ./server.ts") ==
+                program("tsx --tsconfig second.json ./server.ts")
+        )
         assertFalse(
             program("TSX_TSCONFIG_PATH=/opt/a/tsconfig.json tsx watch ./server.ts") ==
                 program("TSX_TSCONFIG_PATH=/opt/b/tsconfig.json tsx watch ./server.ts")

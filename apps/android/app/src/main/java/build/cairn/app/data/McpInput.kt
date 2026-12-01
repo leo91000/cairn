@@ -236,7 +236,6 @@ private val PROGRAM_SUBCOMMANDS =
         "uv" to setOf("run"),
         "pipx" to setOf("run"),
         "deno" to setOf("run"),
-        "tsx" to setOf("watch"),
     )
 private val OPAQUE_LAUNCHERS =
     setOf(
@@ -437,14 +436,21 @@ private fun pnpmOption(arg: String): InterpreterOption? {
     return packageOption(arg)
 }
 
-private val TSX_WATCH_VALUE_OPTIONS = setOf("--include", "--exclude", "--ignore", "--tsconfig")
+private fun tsxOption(arg: String): InterpreterOption? {
+    if (arg == "--tsconfig") return InterpreterOption.Value
+    if (arg == "--no-cache" || arg.startsWith("--tsconfig=")) return InterpreterOption.Switch
+    return nodeOption(arg)
+}
+
+private val TSX_WATCH_VALUE_OPTIONS = setOf("--include", "--exclude", "--ignore")
 
 private fun tsxWatchOption(arg: String): InterpreterOption? {
     // https://tsx.hirok.io/watch-mode
     if (arg.substringBefore('=') in TSX_WATCH_VALUE_OPTIONS)
         return if ('=' in arg) InterpreterOption.Switch else InterpreterOption.Value
-    if (arg == "--no-cache" || arg.startsWith("--clear-screen=")) return InterpreterOption.Switch
-    return packageOption(arg)
+    if (arg == "--clear-screen" || arg.startsWith("--clear-screen="))
+        return InterpreterOption.Switch
+    return tsxOption(arg) ?: packageOption(arg)
 }
 
 private val LAUNCHER_VERSION = Regex("@[^@]+$")
@@ -485,22 +491,27 @@ private fun commandArguments(server: McpDraft): List<String> {
         return if (target >= 0) tokens.take(target + 2) else tokens
     }
     val python = PYTHON_EXECUTABLE.matches(launcher)
+    val tsxWatch = launcher == "tsx" && server.args.firstOrNull() == "watch"
     val interpreter =
         when {
             python -> ::pythonOption
+            launcher == "tsx" -> if (tsxWatch) ::tsxWatchOption else ::tsxOption
             launcher == "node" || launcher == "nodejs" -> ::nodeOption
             else -> null
         }
     if (interpreter != null) {
+        val leading = if (tsxWatch) server.args.take(1) else emptyList()
+        val remaining = server.args.drop(leading.size)
         val diagnostics = mutableSetOf<Int>()
-        val target = programArgumentIndex(server.args, interpreter, diagnostics)
+        val target = programArgumentIndex(remaining, interpreter, diagnostics)
         val known =
-            target in server.args.indices &&
-                server.args[target] != "-" &&
-                (!python || !pythonModuleDelegates(server.args, target))
+            target in remaining.indices &&
+                remaining[target] != "-" &&
+                (!python || !pythonModuleDelegates(remaining, target))
         return if (known)
             listOf(server.command) +
-                server.args.take(target + 1).filterIndexed { index, _ -> index !in diagnostics }
+                leading +
+                remaining.take(target + 1).filterIndexed { index, _ -> index !in diagnostics }
         else tokens
     }
     val subcommandIndex =
@@ -509,22 +520,16 @@ private fun commandArguments(server: McpDraft): List<String> {
     val hasSubcommand = PROGRAM_SUBCOMMANDS[launcher]?.contains(subcommand) == true
     if (hasSubcommand || launcher in PROGRAM_LAUNCHERS) {
         val start = if (hasSubcommand) subcommandIndex + 1 else 0
-        val tsxWatch = launcher == "tsx" && hasSubcommand
-        val option =
-            when {
-                tsxWatch -> ::tsxWatchOption
-                launcher == "pnpm" -> ::pnpmOption
-                else -> ::packageOption
-            }
+        val option = if (launcher == "pnpm") ::pnpmOption else ::packageOption
         val offset = programArgumentIndex(server.args.drop(start), option)
         val target = start + offset
         if (offset >= 0 && target < server.args.size && !delegatesProgram(server.args[target])) {
             val tail = server.args.drop(target + 1)
-            if (!tsxWatch && tail.firstOrNull()?.let(::delegatesProgram) == true) return tokens
+            if (tail.firstOrNull()?.let(::delegatesProgram) == true) return tokens
             val pnpmExec = launcher == "pnpm" && subcommand == "exec"
             val namedNpxPackage =
                 launcher == "npx" && NAMED_NPM_PACKAGE.matches(server.args[target])
-            if (tsxWatch || pnpmExec || namedNpxPackage) return tokens.take(target + 2)
+            if (pnpmExec || namedNpxPackage) return tokens.take(target + 2)
 
             // npx passes later flags to the program. Other package runners may still use them.
             val lateOptions = if (launcher == "npx") emptyList() else tail.takeWhile { it != "--" }

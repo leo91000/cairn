@@ -130,7 +130,6 @@ const PROGRAM_SUBCOMMANDS = new Map([
   ['uv', ['run']],
   ['pipx', ['run']],
   ['deno', ['run']],
-  ['tsx', ['watch']],
 ])
 const OPAQUE_LAUNCHERS = new Set(['bash', 'busybox', 'cmd', 'command', 'corepack', 'csh', 'dash', 'doas', 'dotnet', 'env', 'fish', 'go', 'java', 'ksh', 'mise', 'pwsh', 'sh', 'ssh', 'stdbuf', 'sudo', 'time', 'timeout', 'xargs', 'zsh'])
 
@@ -218,15 +217,23 @@ function pnpmOption(arg: string): InterpreterOption | undefined {
   return packageOption(arg)
 }
 
-const TSX_WATCH_VALUE_OPTIONS = new Set(['--include', '--exclude', '--ignore', '--tsconfig'])
+function tsxOption(arg: string): InterpreterOption | undefined {
+  if (arg === '--tsconfig')
+    return 'value'
+  if (arg === '--no-cache' || arg.startsWith('--tsconfig='))
+    return 'switch'
+  return nodeOption(arg)
+}
+
+const TSX_WATCH_VALUE_OPTIONS = new Set(['--include', '--exclude', '--ignore'])
 
 function tsxWatchOption(arg: string): InterpreterOption | undefined {
   // https://tsx.hirok.io/watch-mode
   if (TSX_WATCH_VALUE_OPTIONS.has(arg.split('=', 1)[0]!))
     return arg.includes('=') ? 'switch' : 'value'
-  if (arg === '--no-cache' || arg.startsWith('--clear-screen='))
+  if (arg === '--clear-screen' || arg.startsWith('--clear-screen='))
     return 'switch'
-  return packageOption(arg)
+  return tsxOption(arg) ?? packageOption(arg)
 }
 
 function delegatesProgram(specifier: string) {
@@ -264,14 +271,22 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
   }
 
   const python = /^python(?:\d+(?:\.\d+)*)?$/.test(launcher)
-  const interpreter = python
-    ? pythonOption
-    : launcher === 'node' || launcher === 'nodejs' ? nodeOption : undefined
+  const tsxWatch = launcher === 'tsx' && args[0] === 'watch'
+  let interpreter: typeof nodeOption | undefined
+  if (python)
+    interpreter = pythonOption
+  else if (launcher === 'tsx')
+    interpreter = tsxWatch ? tsxWatchOption : tsxOption
+  else if (launcher === 'node' || launcher === 'nodejs')
+    interpreter = nodeOption
+
   if (interpreter) {
+    const leading = tsxWatch ? args.slice(0, 1) : []
+    const remaining = args.slice(leading.length)
     const diagnostics = new Set<number>()
-    const target = programArgumentIndex(args, interpreter, diagnostics)
-    const known = target >= 0 && target < args.length && args[target] !== '-' && (!python || !pythonModuleDelegates(args, target))
-    return known ? [command, ...args.slice(0, target + 1).filter((_, index) => !diagnostics.has(index))] : tokens
+    const target = programArgumentIndex(remaining, interpreter, diagnostics)
+    const known = target >= 0 && target < remaining.length && remaining[target] !== '-' && (!python || !pythonModuleDelegates(remaining, target))
+    return known ? [command, ...leading, ...remaining.slice(0, target + 1).filter((_, index) => !diagnostics.has(index))] : tokens
   }
 
   const subcommandIndex = launcher === 'pnpm' ? programArgumentIndex(args, pnpmOption) : 0
@@ -279,16 +294,15 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
   const hasSubcommand = PROGRAM_SUBCOMMANDS.get(launcher)?.includes(subcommand)
   if (hasSubcommand || PROGRAM_LAUNCHERS.has(launcher)) {
     const start = hasSubcommand ? subcommandIndex + 1 : 0
-    const tsxWatch = launcher === 'tsx' && hasSubcommand
-    const option = tsxWatch ? tsxWatchOption : launcher === 'pnpm' ? pnpmOption : packageOption
+    const option = launcher === 'pnpm' ? pnpmOption : packageOption
     const offset = programArgumentIndex(args.slice(start), option)
     const target = start + offset
     if (offset >= 0 && target < args.length && !delegatesProgram(args[target]!)) {
       const tail = args.slice(target + 1)
-      if (!tsxWatch && tail[0] && delegatesProgram(tail[0]))
+      if (tail[0] && delegatesProgram(tail[0]))
         return tokens
       const pnpmExec = launcher === 'pnpm' && subcommand === 'exec'
-      if (tsxWatch || pnpmExec || (launcher === 'npx' && NAMED_NPM_PACKAGE.test(args[target]!)))
+      if (pnpmExec || (launcher === 'npx' && NAMED_NPM_PACKAGE.test(args[target]!)))
         return tokens.slice(0, target + 2)
 
       // npx passes later flags to the program. Other package runners may still use them.
