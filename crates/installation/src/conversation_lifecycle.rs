@@ -675,9 +675,7 @@ pub(crate) fn can_request_new_session(
     else {
         return Ok(false);
     };
-    let missing_session = missing_native_codex_session(run);
-    if !missing_session
-        && !run["restoredAt"].is_null()
+    if !run["restoredAt"].is_null()
         && matches!(
             RunStatus::of(run),
             Some(RunStatus::Failed | RunStatus::Interrupted)
@@ -685,7 +683,7 @@ pub(crate) fn can_request_new_session(
     {
         return Ok(true);
     }
-    if !missing_session
+    if !missing_enrolled_codex_session(run)
         || run["recoveryPending"] == true
         || (db.has_pending_messages(&chat.id)? && !crate::chats::settled(db, run)?)
     {
@@ -716,11 +714,13 @@ pub(crate) fn can_request_new_session(
     )
 }
 
-fn missing_native_codex_session(run: &Value) -> bool {
+fn missing_enrolled_codex_session(run: &Value) -> bool {
     run["status"] == RunStatus::Failed
         && run["error"] == crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
         && run["sessionId"].is_null()
         && run["executionBackend"] == "native"
+        && crate::nodes::owner_node(run) != crate::nodes::LOCAL_NODE_ID
+        && run["restoredAt"].is_null()
         && run["environmentState"].is_null()
         && run["workspaceCleanedAt"].is_null()
 }
@@ -744,7 +744,8 @@ pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
             "This conversation cannot start a fresh session with its retained files.",
         ));
     }
-    let required_node = missing_native_codex_session(&run).then(|| crate::nodes::owner_node(&run));
+    let required_node =
+        missing_enrolled_codex_session(&run).then(|| crate::nodes::owner_node(&run));
     db.change_run(
         text(&run, "id"),
         crate::runs::RunChanges {

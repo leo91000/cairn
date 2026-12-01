@@ -1299,6 +1299,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(move |db| {
+                let node_id = crate::config::id();
                 let run = db.add_run_fixture(
                     &json!({
                         "id": "run",
@@ -1308,6 +1309,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                         "finishedAt": 10,
                         "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
                         "executionBackend": "native",
+                        "nodeId": node_id,
                         "environmentExpiredAt": 7,
                         "retiredSharedCheckout": true,
                         "storage": { "mode": "native", "storage": "local-directory-v1" },
@@ -1328,7 +1330,6 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     }),
                 )?;
 
-                let node_id = crate::nodes::LOCAL_NODE_ID;
                 let attempt = crate::config::id();
                 let mut node = json!({ "id": node_id, "capabilities": { "backend": "native" } });
                 db.put_node_fixture(&node)?;
@@ -1428,10 +1429,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 } else {
                     assert_eq!(checkpoint["prepared"], prepared);
                     assert_eq!(checkpoint["workspaceInitialized"], true);
-                    assert_eq!(
-                        checkpoint["requiredNativeWorkspaceNode"],
-                        crate::nodes::LOCAL_NODE_ID
-                    );
+                    assert_eq!(checkpoint["requiredNativeWorkspaceNode"], node_id);
                 }
                 assert_eq!(checkpoint["launched"], false);
                 Ok(())
@@ -1490,7 +1488,9 @@ async fn fresh_codex_session_requires_current_directory_workspace_evidence() {
             assert!(!eligible(&run)?);
             let mut restored = run.clone();
             restored["restoredAt"] = 110.into();
-            assert!(!eligible(&restored)?);
+            assert!(eligible(&restored)?);
+            restored["nodeId"] = crate::nodes::LOCAL_NODE_ID.into();
+            assert!(eligible(&restored)?);
             assert_eq!(run["nodeId"], node_id);
             let old_attempt = crate::config::id();
             let current_attempt = crate::config::id();

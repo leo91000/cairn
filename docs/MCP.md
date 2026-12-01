@@ -222,8 +222,8 @@ turn's message was returned (`turnReturned`)
 ([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)).
 When `canRequestNewSession` is true, `restart_chat_session` with `confirm: true`
 prepares a fresh native session with the retained history and files. The offer
-covers failed restored sessions and failed Codex lookups where the native
-workspace is verified and no provider session was saved. Chat summaries report
+covers failed restored sessions and failed Codex lookups on enrolled native nodes
+where the workspace is verified and no provider session was saved. Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when
 unknown) and `compaction` (`supported`, `running`, `available`, `reason`).
 `compact_chat` compacts the Codex or Claude Code context of an idle conversation as
