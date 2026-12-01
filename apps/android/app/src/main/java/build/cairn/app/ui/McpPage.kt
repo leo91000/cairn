@@ -456,7 +456,7 @@ private fun McpPage(
                 if (deleting) {
                     target.deleteMcp(McpIdInput(connection.id))
                     if (!isCurrentMcpTarget(target)) return@perform
-                    forgetDeletedMcp(connection.id)
+                    forgetDeletedMcp(target, connection.id)
                     clearMcpSignIn(connection.id)
                     removing = null
                     notify("MCP supprimé")

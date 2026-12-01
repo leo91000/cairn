@@ -20,6 +20,7 @@ import {
   api,
   ApiError,
   fenceMcpRefresh,
+  forgetDeletedMcp,
   notify,
   refresh,
   refreshAgentList,
@@ -546,9 +547,8 @@ async function confirmRemoval() {
       await deleteMcp(api, { id: saved.id })
       if (!sameScope())
         return
-      fenceMcpRefresh()
       removing.value = null
-      state.mcps = state.mcps.filter(item => item.id !== saved.id)
+      forgetDeletedMcp(saved.id)
       notify('MCP deleted')
       if (stillOnPage()) {
         leaving.value = true

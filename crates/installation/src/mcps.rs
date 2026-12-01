@@ -195,6 +195,39 @@ fn record_probe_sign_in(
     None
 }
 
+fn reset_probe_provider(
+    output: &mut ProbeMcpOutput,
+    endpoint_requires_private: bool,
+    catalogue_error: Option<&Error>,
+) {
+    output.private_network =
+        endpoint_requires_private || catalogue_error.is_some_and(requires_private_network);
+    output.error = catalogue_error
+        .map(failure_message)
+        .unwrap_or_default()
+        .to_owned();
+}
+
+#[cfg(test)]
+#[test]
+fn replacing_probe_metadata_preserves_only_the_endpoint_network_requirement() {
+    let mut output = ProbeMcpOutput {
+        private_network: true,
+        endpoint_private_network: Some(false),
+        error: PRIVATE_NETWORK_DISABLED.to_owned(),
+        ..ProbeMcpOutput::default()
+    };
+
+    reset_probe_provider(&mut output, false, None);
+    assert!(!output.private_network);
+    assert!(output.error.is_empty());
+
+    let catalogue_refusal = crate::network::private_network_disabled();
+    reset_probe_provider(&mut output, false, Some(&catalogue_refusal));
+    assert!(output.private_network);
+    assert_eq!(output.error, PRIVATE_NETWORK_DISABLED);
+}
+
 fn validate_credentials(server: &McpServer, secrets: &McpSecrets) -> Result<()> {
     if server.auth == AuthKind::Bearer && secrets.token().is_empty() {
         return Err(Error::bad("Enter a bearer token."));
@@ -1125,15 +1158,23 @@ impl Mcps {
                         && (!initially_private_metadata || replaces_initial_metadata)
                         && (denied || new_advertisement)
                     {
+                        if required_advertisement {
+                            // The old provider's error and private-network requirement
+                            // no longer apply, including if this lookup runs out of time.
+                            reset_probe_provider(
+                                &mut output,
+                                private_network,
+                                catalogue_error.as_ref(),
+                            );
+                            output.auth = AuthKind::None;
+                            selected_oauth = None;
+                        }
                         let verify = crate::mcp_oauth::verify_oauth_metadata(
                             &server,
                             &challenge,
                             authorize.clone(),
                         );
                         let verified = if denied {
-                            if required_advertisement {
-                                selected_oauth = None;
-                            }
                             pending_sign_in = Some(if final_advertisement.is_some() {
                                 AuthKind::OAuth
                             } else {
@@ -1151,21 +1192,17 @@ impl Mcps {
                             let ready = verified
                                 .as_ref()
                                 .is_ok_and(|(_, probe)| probe.token_error.is_none());
-                            if required_advertisement
-                                || (ready
-                                    && (replaces_initial_metadata
-                                        || output.auth == AuthKind::OAuth
-                                        || output.error == OAUTH_METADATA_TIMED_OUT))
+                            if !required_advertisement
+                                && ready
+                                && (replaces_initial_metadata
+                                    || output.auth == AuthKind::OAuth
+                                    || output.error == OAUTH_METADATA_TIMED_OUT)
                             {
-                                output.private_network = private_network;
-                                output.error = catalogue_error
-                                    .as_ref()
-                                    .map(failure_message)
-                                    .unwrap_or_default()
-                                    .to_owned();
-                            }
-                            if required_advertisement {
-                                output.auth = AuthKind::None;
+                                reset_probe_provider(
+                                    &mut output,
+                                    private_network,
+                                    catalogue_error.as_ref(),
+                                );
                             }
                             if ready || output.auth != AuthKind::OAuth {
                                 selected_oauth = record_probe_sign_in(

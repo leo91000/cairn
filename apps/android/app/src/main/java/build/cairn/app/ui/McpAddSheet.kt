@@ -70,6 +70,12 @@ internal data class PendingMcpCreate(
     val rejected: Boolean = false,
 )
 
+private data class CreatedMcp(
+    val view: Mcp,
+    val guardsRevision: Boolean,
+    val wasRemoved: (String) -> Boolean,
+)
+
 @Serializable
 private data class McpAddSubmission(
     val creationIds: Map<String, String> = emptyMap(),
@@ -838,14 +844,22 @@ internal fun McpAddSheet(
             )
     }
 
+    fun requireCreated(id: String, requestId: String, wasRemoved: (String) -> Boolean) {
+        if (wasRemoved(id)) {
+            retireCreation(requestId)
+            error("Ce MCP a été supprimé après son ajout.")
+        }
+    }
+
     suspend fun CairnViewModel.createConnection(
         target: CairnApi,
         endpoint: String,
         input: McpInput,
         retryLegacy: Boolean = false,
-    ): Pair<Mcp, Boolean> {
+    ): CreatedMcp {
         if (!isCurrentMcpTarget(target)) throw CancellationException("L’installation a changé.")
         val id = requireNotNull(input.creationId)
+        val wasRemoved = captureMcpRemovals(target)
         val original = pendingCreates.value[id]?.input ?: input
         val uncertain =
             "La demande précédente a peut-être enregistré ce MCP. Vérifiez la liste avant de l’ajouter à nouveau."
@@ -922,10 +936,13 @@ internal fun McpAddSheet(
                     throw legacyError
                 }
             }
-        return result.also {
-            rememberMcpView(target, it.first, allowInsert = true)
-            clearUnconfirmed(id)
+        val (created, guardsRevision) = result
+        clearUnconfirmed(id)
+        if (isCurrentMcpTarget(target)) {
+            requireCreated(created.id, id, wasRemoved)
+            rememberMcpView(target, created, allowInsert = true)
         }
+        return CreatedMcp(created, guardsRevision, wasRemoved)
     }
 
     fun legacyEndpointListed(entry: PendingMcpCreate): Boolean = currentConnections.any { item ->
@@ -948,7 +965,8 @@ internal fun McpAddSheet(
                     currentConnections = this.state.value.mcps
                     if (!isCurrentMcpTarget(target) || legacyEndpointListed(entry)) return@perform
                 }
-                val (created) = createConnection(target, entry.endpoint, entry.input, entry.legacy)
+                val (created, _, wasRemoved) =
+                    createConnection(target, entry.endpoint, entry.input, entry.legacy)
                 if (!isCurrentMcpTarget(target)) return@perform
                 try {
                     refreshMcps()
@@ -956,6 +974,7 @@ internal fun McpAddSheet(
                     if (e is CancellationException) throw e
                 }
                 if (!isCurrentMcpTarget(target)) return@perform
+                requireCreated(created.id, requireNotNull(entry.input.creationId), wasRemoved)
                 notify("Connexion enregistrée.")
                 completion = McpAddCompletion.Open(mcpRoute(created.id))
             } finally {
@@ -983,7 +1002,7 @@ internal fun McpAddSheet(
         val http = server.transport == "http"
         val id = creationId(server)
         progress = "Ajout…"
-        val (created, guardsRevision) =
+        val (created, guardsRevision, wasRemoved) =
             createConnection(
                 target,
                 server.endpointKey(),
@@ -1008,6 +1027,7 @@ internal fun McpAddSheet(
             if (e is CancellationException) throw e
         }
         if (!isCurrentMcpTarget(target) || !browser.isCurrent()) return
+        requireCreated(created.id, id, wasRemoved)
         if (created.replayedCreation == true) {
             notify("Connexion déjà enregistrée.")
             completion = McpAddCompletion.Open(mcpRoute(created.id))
@@ -1030,14 +1050,17 @@ internal fun McpAddSheet(
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     if (!isCurrentMcpTarget(target) || !browser.isCurrent()) return
+                    requireCreated(created.id, id, wasRemoved)
                     // The connection exists: continue on its page rather than offering to create it
                     // again.
                     report(e)
                     completion = McpAddCompletion.Open(mcpRoute(created.id))
                     return
                 }
-            if (isCurrentMcpTarget(target) && browser.isCurrent())
+            if (isCurrentMcpTarget(target) && browser.isCurrent()) {
+                requireCreated(created.id, id, wasRemoved)
                 completion = McpAddCompletion.Open(mcpRoute(created.id, signingIn = opened))
+            }
             return
         }
 
@@ -1048,8 +1071,10 @@ internal fun McpAddSheet(
             if (e is CancellationException) throw e
             if (isCurrentMcpTarget(target)) report(e)
         }
-        if (isCurrentMcpTarget(target) && browser.isCurrent())
+        if (isCurrentMcpTarget(target) && browser.isCurrent()) {
+            requireCreated(created.id, id, wasRemoved)
             completion = McpAddCompletion.Open(mcpRoute(created.id))
+        }
     }
 
     suspend fun CairnViewModel.addConfig(target: CairnApi) {
@@ -1126,9 +1151,12 @@ internal fun McpAddSheet(
                 } else if (created.replayedCreation != true && created.auth != "oauth") {
                     progress = "Test de ${payload.name}…"
                     try {
-                        target.testMcpAtRevision(
-                            TestMcpAtRevisionInput(created.id, created.revision)
-                        )
+                        val tested =
+                            target.testMcpAtRevision(
+                                TestMcpAtRevisionInput(created.id, created.revision)
+                            )
+                        if (isCurrentMcpTarget(target) && tested.id == created.id)
+                            rememberMcpView(target, tested)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                         if (e.isMissingMcpRevisionTest()) manualTest = true

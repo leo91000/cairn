@@ -209,6 +209,7 @@ abstract class McpJourneyCases {
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
         val heldCreates =
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
+        var holdCreatedResponse: java.util.concurrent.CountDownLatch? = null
         val heldUpdates =
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
         /** Names whose next creation fails once. */
@@ -341,6 +342,10 @@ abstract class McpJourneyCases {
                                 )
                             fixture.mcps += created
                             input.creationId?.let { fixture.createdByRequest[it] = created }
+                            fixture.holdCreatedResponse?.await(
+                                30,
+                                java.util.concurrent.TimeUnit.SECONDS,
+                            )
                             if (fixture.failListAfterCreate) fixture.failList = true
                             if (fixture.failReplyAfterCreate) {
                                 fixture.failReplyAfterCreate = false
@@ -908,6 +913,67 @@ abstract class McpJourneyCases {
             assertTrue(model.state.value.mcps.isEmpty())
         }
     }
+
+    @Test
+    fun aLateCreateCannotRestoreAConnectionAlreadySeenAndDeleted() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey("mcps", mcps = listOf(files), prepare = { holdCreatedResponse = release }) {
+            fixture,
+            opened ->
+            try {
+                waitForTag("mcp-${files.id}")
+                compose.onNodeWithText("Ajouter").performClick()
+                waitForTag("mcp-paste")
+                compose.onNodeWithTag("mcp-paste").performTextInput("printf delayed-create")
+                compose.onNodeWithText("Ajouter et tester").performClick()
+                waitForWrite(fixture, "POST /mcps")
+                compose.waitUntil(15000) { fixture.mcps.size == 2 }
+                val created = fixture.mcps.last()
+                compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    model.state.value.mcps.any { it.id == created.id }
+                }
+                fixture.mcps.remove(created)
+                compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    model.state.value.mcps.none { it.id == created.id }
+                }
+                fixture.failList = true
+            } finally {
+                release.countDown()
+            }
+            waitForText("Ce MCP a été supprimé après son ajout.")
+            assertEquals(listOf(files.id), model.state.value.mcps.map { it.id })
+            assertTrue(opened.isEmpty())
+        }
+    }
+
+    @Test
+    fun aBatchDisplaysGuardedTestResultsWhenTheListRefreshFails() =
+        journey("mcps", mcps = listOf(files), prepare = { failListAfterCreate = true }) { _, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput(
+                    """{"mcpServers":{"first":{"command":"printf","args":["first"]},"second":{"command":"printf","args":["second"]}}}"""
+                )
+            compose.onNodeWithText("Ajouter 2 MCP").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy
+            }
+            val tested = model.state.value.mcps.filter { it.name in setOf("First", "Second") }
+            assertEquals(2, tested.size)
+            assertTrue(
+                tested.all {
+                    it.state == "connected" && it.tools.map { tool -> tool.name } == listOf("ping")
+                }
+            )
+        }
 
     @Test
     fun aDeletedConnectionDoesNotLeaveTheListWaitingForSignIn() =

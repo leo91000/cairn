@@ -481,9 +481,48 @@ export async function refreshSkills() {
 
 let mcpRefresh = 0
 let appliedMcpRefresh = 0
+let mcpHistory: {
+  scope: string
+  listed: Set<string>
+  removed: Map<string, number>
+  version: number
+} | undefined
+
+watch(() => state.authenticated && !state.signingOut, (active) => {
+  if (!active)
+    mcpHistory = undefined
+}, { flush: 'sync' })
+
+function mcpListHistory() {
+  const scope = connectionScope()
+  if (mcpHistory?.scope !== scope) {
+    mcpHistory = {
+      scope,
+      listed: new Set(),
+      removed: new Map(),
+      version: 0,
+    }
+  }
+
+  return mcpHistory
+}
+
+export function captureMcpRemovals() {
+  const history = mcpListHistory()
+  const started = history.version
+  return (id: string) => mcpHistory === history && (history.removed.get(id) ?? 0) > started
+}
 
 export function fenceMcpRefresh() {
   appliedMcpRefresh = ++mcpRefresh
+}
+
+export function forgetDeletedMcp(id: string) {
+  const history = mcpListHistory()
+  history.listed.delete(id)
+  history.removed.set(id, ++history.version)
+  fenceMcpRefresh()
+  state.mcps = state.mcps.filter(item => item.id !== id)
 }
 
 export function rememberMcpView(view: McpView, { allowInsert = false } = {}): McpView | undefined {
@@ -515,6 +554,18 @@ export async function refreshMcps() {
   if (request > appliedMcpRefresh && connectionScope() === scope && state.authenticated
     && !state.signingOut && owner === (state.installationRole === 'owner')) {
     appliedMcpRefresh = request
+    const history = mcpListHistory()
+    if (owner) {
+      // Only a list can establish that a previous create was visible on the server.
+      const currentIds = new Set(mcps.map(item => item.id))
+      for (const id of history.listed) {
+        if (!currentIds.has(id))
+          history.removed.set(id, ++history.version)
+      }
+
+      history.listed = currentIds
+    }
+
     state.mcps = mcps
   }
 }

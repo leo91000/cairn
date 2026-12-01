@@ -185,6 +185,18 @@ internal constructor(
     private val mcpReadSequence = AtomicLong()
     private val mcpReadLock = Any()
     private var lastMcpRead = 0L
+    private var mcpHistory: McpListHistory? = null
+
+    private class McpListHistory(val target: CairnApi) {
+        var listed: Set<String> = emptySet()
+        val removed = mutableMapOf<String, Long>()
+        var version = 0L
+
+        fun remove(id: String) {
+            removed[id] = ++version
+        }
+    }
+
     private val agentReadSequence = AtomicLong()
     private val agentReadLock = Any()
     private var lastAgentRead = 0L
@@ -221,9 +233,33 @@ internal constructor(
         mutable.update { it.copy(notice = message) }
     }
 
-    internal fun forgetDeletedMcp(id: String) {
-        fenceMcpRefresh()
-        mutable.update { state -> state.copy(mcps = state.mcps.filterNot { it.id == id }) }
+    // Called with mcpReadLock held.
+    private fun mcpListHistory(target: CairnApi): McpListHistory =
+        mcpHistory?.takeIf { it.target === target }
+            ?: McpListHistory(target).also { mcpHistory = it }
+
+    internal fun captureMcpRemovals(target: CairnApi): (String) -> Boolean {
+        val (history, started) =
+            synchronized(mcpReadLock) {
+                val current = mcpListHistory(target)
+                current to current.version
+            }
+        return { id ->
+            synchronized(mcpReadLock) {
+                mcpHistory === history && (history.removed[id] ?: 0L) > started
+            }
+        }
+    }
+
+    internal fun forgetDeletedMcp(target: CairnApi, id: String) {
+        synchronized(mcpReadLock) {
+            if (connection !== target) return
+            val history = mcpListHistory(target)
+            history.listed = history.listed - id
+            history.remove(id)
+            lastMcpRead = mcpReadSequence.incrementAndGet()
+            mutable.update { state -> state.copy(mcps = state.mcps.filterNot { it.id == id }) }
+        }
     }
 
     internal fun rememberMcpView(target: CairnApi, view: Mcp, allowInsert: Boolean = false) {
@@ -852,6 +888,13 @@ internal constructor(
             )
                 return
             lastMcpRead = request
+            if (owner) {
+                // A create response does not itself make its ID part of a listed snapshot.
+                val history = mcpListHistory(target)
+                val currentIds = items.map { it.id }.toSet()
+                (history.listed - currentIds).forEach(history::remove)
+                history.listed = currentIds
+            }
             mutable.update {
                 if (connection === target && it.session.authenticated && it.isOwner == owner)
                     it.copy(mcps = items)

@@ -18,6 +18,7 @@ import { probeMcp } from '../../../../packages/contracts/generated/probeMcp'
 import {
   api,
   ApiError,
+  captureMcpRemovals,
   notify,
   refreshMcps,
   rememberMcpView,
@@ -720,6 +721,7 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
   if (!sameCreateScope())
     throw new DOMException('Installation changed.', 'AbortError')
   const { creationId } = input
+  const wasRemoved = captureMcpRemovals()
   const original = unconfirmedCreations.get(creationId)?.input ?? input
   const { creationId: _legacyOmitted, ...legacyInput } = original
 
@@ -738,10 +740,20 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
   function acknowledge(created: McpView, guardsRevision: boolean) {
     clearUnconfirmed(creationId)
     if (sameCreateScope()) {
+      if (wasRemoved(created.id)) {
+        retireCreation(creationId)
+        throw new Error('This MCP was deleted after it was added.')
+      }
+
       rememberMcpView(created, { allowInsert: true })
     }
 
-    return { created, guardsRevision }
+    return {
+      created,
+      guardsRevision,
+      creationId,
+      wasRemoved,
+    }
   }
 
   const uncertain = 'The previous request may have saved this connection. Check the MCP list before adding it again.'
@@ -861,12 +873,12 @@ async function retryPending(entry: PendingMcpCreate) {
 
     if (!sameCreateScope())
       return
-    const { created } = await createConnection(entry.endpoint, entry.input, entry.legacy)
+    const { created, wasRemoved } = await createConnection(entry.endpoint, entry.input, entry.legacy)
     await refreshMcps().catch(() => {})
     if (!sameCreateScope())
       return
     notify('Connection saved.')
-    await openCreatedConnection(created.id)
+    await openCreatedConnection(created.id, wasRemoved)
   }
   catch (e) {
     if (sameCreateScope())
@@ -877,9 +889,14 @@ async function retryPending(entry: PendingMcpCreate) {
   }
 }
 
-async function openCreatedConnection(id: string) {
+async function openCreatedConnection(id: string, wasRemoved: (id: string) => boolean) {
   if (!stillOnAddPage() || !sameCreateScope())
     return
+  if (wasRemoved(id)) {
+    error.value = 'This MCP was deleted after it was added.'
+    return
+  }
+
   emit('close')
   await router.push(`/mcps/${id}`)
 }
@@ -888,7 +905,12 @@ async function addSingle() {
   // Only a command takes environment variables: a URL pasted after one never carries them.
   const server = { ...single.value!, name: name.value, env: single.value!.transport === 'stdio' ? env.value : [] }
   const http = server.transport === 'http'
-  const { created, guardsRevision } = await createConnection(endpointKey(server), input(server, http
+  const {
+    created,
+    guardsRevision,
+    creationId,
+    wasRemoved,
+  } = await createConnection(endpointKey(server), input(server, http
     ? {
         auth: auth.value,
         allowPrivateNetwork: allowPrivate.value,
@@ -902,9 +924,14 @@ async function addSingle() {
   await refreshMcps().catch(() => {})
   if (!sameCreateScope())
     return
+  if (wasRemoved(created.id)) {
+    retireCreation(creationId)
+    throw new Error('This MCP was deleted after it was added.')
+  }
+
   if (created.replayedCreation) {
     notify('Connection already saved.')
-    await openCreatedConnection(created.id)
+    await openCreatedConnection(created.id, wasRemoved)
     return
   }
 
@@ -912,7 +939,7 @@ async function addSingle() {
     notify(created.auth === 'oauth'
       ? 'Connection saved. Select Sign in from the connection page.'
       : 'Connection saved. Select Test to check it on this installation.')
-    await openCreatedConnection(created.id)
+    await openCreatedConnection(created.id, wasRemoved)
     return
   }
 
@@ -925,14 +952,14 @@ async function addSingle() {
     busy.value = 'Opening sign-in…'
     try {
       if (!await signIn(created.id, created.revision, stillOnAddPage))
-        await openCreatedConnection(created.id)
+        await openCreatedConnection(created.id, wasRemoved)
     }
     catch (e) {
       // The connection exists: continue on its page rather than offering to create it again.
       if (!sameCreateScope())
         return
       notify((e as Error).message)
-      await openCreatedConnection(created.id)
+      await openCreatedConnection(created.id, wasRemoved)
     }
 
     return
@@ -947,7 +974,7 @@ async function addSingle() {
       notify((e as Error).message)
   }
   finally {
-    await openCreatedConnection(created.id)
+    await openCreatedConnection(created.id, wasRemoved)
   }
 }
 
