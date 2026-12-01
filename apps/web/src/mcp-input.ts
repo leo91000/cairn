@@ -289,33 +289,68 @@ function delegatesProgram(specifier: string) {
     || /^python(?:\d+(?:\.\d+)*)?$/.test(executable)
 }
 
-function npmExecProgramIndex(args: string[]) {
+const NAMED_NPM_PACKAGE = /^(?:@[a-z\d][\w.-]*\/[a-z\d][\w.-]*(?:@[^@\s]+)?|[a-z\d][\w.-]*@[^@\s]+)$/i
+
+function npmExecSettings(args: string[]) {
+  const options = []
+  let firstOperand: string | undefined
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!
+    if (arg === '-' || !arg.startsWith('-')) {
+      firstOperand ??= arg
+      continue
+    }
+
+    const kind = packageOption(arg)
+    if (!kind || (kind === 'value' && index + 1 >= args.length))
+      return
+    options.push(arg)
+    if (kind === 'value')
+      options.push(args[++index]!)
+  }
+
+  return { options, firstOperand }
+}
+
+function npmExecArguments(args: string[]) {
   // npm exec parses package and workspace options until `--`, even after a command name.
   // https://docs.npmjs.com/cli/v11/commands/npm-exec/#npx-vs-npm-exec
   const subcommand = programArgumentIndex(args, packageOption)
   if (args[subcommand] !== 'exec')
-    return -1
+    return
   const separator = args.indexOf('--', subcommand + 1)
-  if (separator < 0)
-    return -1
-  const before = args.slice(subcommand + 1, separator)
+  const before = args.slice(subcommand + 1, separator < 0 ? args.length : separator)
   const index = programArgumentIndex(before, packageOption)
   if (index < 0)
-    return -1
-  if (index < before.length)
-    return delegatesProgram(before[index]!) ? -1 : separator
-  const after = args[separator + 1]
-  return after && !after.startsWith('-') && !delegatesProgram(after) ? separator + 1 : -1
-}
+    return
+  const after = separator < 0 ? [] : args.slice(separator + 1)
+  if (index === before.length) {
+    const program = after[0]
+    if (!program || program.startsWith('-') || delegatesProgram(program) || delegatesProgram(after[1] ?? ''))
+      return
+    if (NAMED_NPM_PACKAGE.test(program))
+      return [...args.slice(0, separator), program]
+    return args.slice(0, separator + 2)
+  }
 
-const NAMED_NPM_PACKAGE = /^(?:@[a-z\d][\w.-]*\/[a-z\d][\w.-]*(?:@[^@\s]+)?|[a-z\d][\w.-]*@[^@\s]+)$/i
+  const program = before[index]!
+  if (delegatesProgram(program))
+    return
+  if (!NAMED_NPM_PACKAGE.test(program))
+    return separator < 0 ? undefined : args.slice(0, separator + 1)
+
+  const settings = npmExecSettings(before.slice(index + 1))
+  if (!settings || delegatesProgram(settings.firstOperand ?? after[0] ?? ''))
+    return
+  return [...args.slice(0, subcommand + 1), ...before.slice(0, index), ...settings.options, program]
+}
 
 function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>) {
   const tokens = [command, ...args]
   const launcher = command.split('/').at(-1)?.toLowerCase() ?? ''
   if (launcher === 'npm') {
-    const target = npmExecProgramIndex(args)
-    return target >= 0 ? tokens.slice(0, target + 2) : tokens
+    const launch = npmExecArguments(args)
+    return launch ? [command, ...launch] : tokens
   }
 
   const python = /^python(?:\d+(?:\.\d+)*)?$/.test(launcher)

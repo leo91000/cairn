@@ -508,20 +508,60 @@ private fun delegatesProgram(specifier: String): Boolean {
         PYTHON_EXECUTABLE.matches(executable)
 }
 
-private fun npmExecProgramIndex(args: List<String>): Int {
+private fun npmExecSettings(args: List<String>): Pair<List<String>, String?>? {
+    val options = mutableListOf<String>()
+    var firstOperand: String? = null
+    var index = 0
+    while (index < args.size) {
+        val arg = args[index++]
+        if (arg == "-" || !arg.startsWith('-')) {
+            if (firstOperand == null) firstOperand = arg
+            continue
+        }
+
+        val kind = packageOption(arg) ?: return null
+        options.add(arg)
+        if (kind == InterpreterOption.Value) {
+            if (index >= args.size) return null
+            options.add(args[index++])
+        }
+    }
+    return options to firstOperand
+}
+
+private fun npmExecArguments(args: List<String>): List<String>? {
     // npm exec parses package and workspace options until `--`, even after a command name.
     // https://docs.npmjs.com/cli/v11/commands/npm-exec/#npx-vs-npm-exec
     val subcommand = programArgumentIndex(args, ::packageOption)
-    if (args.getOrNull(subcommand) != "exec") return -1
-    val separator = (subcommand + 1..args.lastIndex).firstOrNull { args[it] == "--" } ?: return -1
-    val before = args.subList(subcommand + 1, separator)
+    if (args.getOrNull(subcommand) != "exec") return null
+    val separator = (subcommand + 1..args.lastIndex).firstOrNull { args[it] == "--" }
+    val before = args.subList(subcommand + 1, separator ?: args.size)
     val index = programArgumentIndex(before, ::packageOption)
-    if (index < 0) return -1
-    if (index < before.size) return if (delegatesProgram(before[index])) -1 else separator
-    val after = args.getOrNull(separator + 1)
-    return if (!after.isNullOrEmpty() && !after.startsWith('-') && !delegatesProgram(after))
-        separator + 1
-    else -1
+    if (index < 0) return null
+    val after = if (separator == null) emptyList() else args.drop(separator + 1)
+    if (index == before.size) {
+        if (separator == null) return null
+        val program = after.firstOrNull() ?: return null
+        if (
+            program.isEmpty() ||
+                program.startsWith('-') ||
+                delegatesProgram(program) ||
+                delegatesProgram(after.getOrNull(1).orEmpty())
+        )
+            return null
+        if (NAMED_NPM_PACKAGE.matches(program)) return args.take(separator) + program
+        return args.take(separator + 2)
+    }
+
+    val program = before[index]
+    if (delegatesProgram(program)) return null
+    if (!NAMED_NPM_PACKAGE.matches(program))
+        return if (separator == null) null else args.take(separator + 1)
+
+    val (options, firstOperand) = npmExecSettings(before.drop(index + 1)) ?: return null
+    if (delegatesProgram(firstOperand ?: after.firstOrNull().orEmpty())) return null
+
+    return args.take(subcommand + 1) + before.take(index) + options + program
 }
 
 private val NAMED_NPM_PACKAGE =
@@ -531,8 +571,8 @@ private fun commandArguments(server: McpDraft): List<String> {
     val tokens = listOf(server.command) + server.args
     val launcher = server.command.substringAfterLast('/').lowercase()
     if (launcher == "npm") {
-        val target = npmExecProgramIndex(server.args)
-        return if (target >= 0) tokens.take(target + 2) else tokens
+        val launch = npmExecArguments(server.args)
+        return if (launch == null) tokens else listOf(server.command) + launch
     }
     val python = PYTHON_EXECUTABLE.matches(launcher)
     val tsxWatch = launcher == "tsx" && server.args.firstOrNull() == "watch"
