@@ -1252,6 +1252,8 @@ async fn malformed_acp_frames_after_submission_require_a_new_message() {
         "fixture:wrong-acp-id",
         "fixture:malformed-acp-update",
         "fixture:malformed-acp-update-params",
+        "fixture:malformed-acp-reply-error",
+        "fixture:malformed-acp-prompt-result",
     ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;

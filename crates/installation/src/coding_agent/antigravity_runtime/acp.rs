@@ -403,6 +403,22 @@ impl Session {
                     .ok_or_else(|| {
                         Error::bad_gateway("Antigravity returned an unexpected ACP response.")
                     })?;
+                let (status, error) = match &result {
+                    Ok(result) => match result["stopReason"].as_str() {
+                        Some("end_turn") => ("SUCCESS", ""),
+                        Some("max_tokens") => ("ERROR", "Antigravity reached its output limit."),
+                        Some("cancelled") => ("ERROR", "Antigravity cancelled this prompt."),
+                        Some("max_turn_requests" | "refusal") => {
+                            ("ERROR", "Antigravity stopped before completing the prompt.")
+                        }
+                        _ => {
+                            return Err(Error::bad_gateway(
+                                "Antigravity returned an invalid ACP prompt result.",
+                            ));
+                        }
+                    },
+                    Err(error) => ("ERROR", text(error, "message")),
+                };
                 let mut events = Vec::new();
                 let mut refusal = None;
                 if !prompt.deferred_text.is_empty() {
@@ -439,18 +455,9 @@ impl Session {
                 let diagnostic = refusal
                     .as_deref()
                     .map(|warning| json!({ "short_error": warning }));
-                let (status, error) = match &result {
-                    _ if refusal.is_some() => ("ERROR", refusal.as_deref().unwrap_or_default()),
-                    Ok(result) if result["stopReason"] == "end_turn" => ("SUCCESS", ""),
-                    Ok(result) if result["stopReason"] == "max_tokens" => {
-                        ("ERROR", "Antigravity reached its output limit.")
-                    }
-                    Ok(result) if result["stopReason"] == "cancelled" => {
-                        ("ERROR", "Antigravity cancelled this prompt.")
-                    }
-                    Ok(_) => ("ERROR", "Antigravity stopped before completing the prompt."),
-                    Err(error) => ("ERROR", text(error, "message")),
-                };
+                let (status, error) = refusal
+                    .as_deref()
+                    .map_or((status, error), |warning| ("ERROR", warning));
                 let finished = answer_step(prompt.answer_step, "DONE", "");
                 let result = json!({
                     "status": status,

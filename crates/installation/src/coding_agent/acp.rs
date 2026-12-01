@@ -323,7 +323,9 @@ fn decode(mut value: Value) -> Result<Message> {
     let id = value["id"].as_u64().ok_or_else(invalid_message)?;
     let result = match (value.get("result"), value.get("error")) {
         (Some(_), None) => Ok(value["result"].take()),
-        (None, Some(error)) if error.is_object() => Err(value["error"].take()),
+        (None, Some(error)) if error["code"].as_i64().is_some() && error["message"].is_string() => {
+            Err(value["error"].take())
+        }
         _ => return Err(invalid_message()),
     };
     Ok(Message::Reply { id, result })

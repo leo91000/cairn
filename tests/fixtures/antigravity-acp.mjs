@@ -53,15 +53,27 @@ async function main() {
         else if (text.includes('fixture:wrong-acp-id')) {
           send({ id: request.id + 1, result: { stopReason: 'end_turn' } })
         }
-        else if (text.includes('fixture:malformed-acp-update')) {
-          const params = text.includes('fixture:malformed-acp-update-params') ? [] : { sessionId, update: {} }
-          send({ method: 'session/update', params })
+        else if (['fixture:malformed-acp-update', 'fixture:malformed-acp-reply-error', 'fixture:malformed-acp-prompt-result']
+          .some(marker => text.includes(marker))) {
+          if (text.includes('fixture:malformed-acp-update')) {
+            const params = text.includes('fixture:malformed-acp-update-params') ? [] : { sessionId, update: {} }
+            send({ method: 'session/update', params })
+          }
+
           process.stderr.write(`AGY_ERROR: ${JSON.stringify({
             error_code: 429,
             status: 'RESOURCE_EXHAUSTED',
             reason: 'MODEL_CAPACITY_EXHAUSTED',
           })}\n`)
-          send({ id: request.id, error: { code: -32603, message: 'Synthetic capacity refusal' } })
+          if (text.includes('fixture:malformed-acp-reply-error')) {
+            send({ id: request.id, error: {} })
+          }
+          else if (text.includes('fixture:malformed-acp-prompt-result')) {
+            respond({})
+          }
+          else {
+            send({ id: request.id, error: { code: -32603, message: 'Synthetic capacity refusal' } })
+          }
         }
         else {
           if (text.includes('fixture:structured-acp-refusal')) {
