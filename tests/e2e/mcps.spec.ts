@@ -1891,7 +1891,11 @@ test('editing a pasted command keeps edits to unchanged environment assignments'
   await paste.fill('SERVICE_KEY=<TOKEN> node another-server.js')
   await expect(value).toHaveValue('')
   await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
-  await paste.fill('SERVICE_KEY= node another-server.js')
+  await value.fill('typed-for-node-fixture')
+  await paste.fill('SERVICE_KEY=<TOKEN> python different-server.py')
+  await expect(value).toHaveValue('')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+  await paste.fill('SERVICE_KEY= python different-server.py')
   await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeEnabled()
 })
 

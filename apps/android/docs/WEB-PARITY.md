@@ -103,8 +103,9 @@ late answer can update the draft until that server's creation is submitted. A UR
 probed. URLs with a query or token-shaped path are tested after adding. A probe error is shown even when the server answered, and the private-network switch stays
 visible while a new probe runs. A URL or command already used by a connection the list shows gets
 a warning that adding it creates a
-second connection. Commands get their environment rows, and editing the command keeps the values already
-typed and the rows added by hand, while variables of an earlier command line go away with it; a
+second connection. Commands get their environment rows. Editing the same executable or package keeps
+typed replacements for matching pasted variables. A different program uses the values or
+placeholders in its own paste. Hand-added rows and values stay in the form. A
 URL never carries variables. Configurations become a checklist that disables servers
 already added (as the list shows them), carrying headers other than `Authorization: Bearer`
 (« En-têtes non pris en charge ») or configured for the legacy SSE transport (« SSE non pris en

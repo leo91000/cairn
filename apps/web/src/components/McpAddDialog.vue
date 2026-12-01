@@ -51,6 +51,7 @@ import {
   useCurrentMcpPage,
 } from '../mcp-actions'
 import {
+  commandProgram,
   editedMcpName,
   hasDuplicateEnvironment,
   hasEndpointPlaceholders,
@@ -304,10 +305,10 @@ watch(() => JSON.stringify(single.value), (_, previous) => {
   if (!nameEdited.value)
     name.value = server.name
   if (server.transport === 'stdio') {
-    // Editing the command line keeps values already typed for its variables, and the rows added
-    // by hand; variables of an earlier command line go away with it.
+    // Keep typed replacements for the same program and keep hand-added rows.
     const typed = new Map(env.value.map(variable => [variable.key.trim(), variable]))
-    const pastedValues = new Map(previousServer?.env.map(variable => [variable.key, variable]))
+    const sameProgram = previousServer?.transport === 'stdio' && commandProgram(previousServer) === commandProgram(server)
+    const pastedValues = new Map(sameProgram ? previousServer.env.map(variable => [variable.key, variable]) : [])
     const parsedKeys = new Set(server.env.map(variable => variable.key))
     env.value = [
       ...server.env.map((variable) => {

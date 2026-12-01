@@ -109,15 +109,31 @@ function confidentialNamePart(value: string) {
     || (/^[\w.~+%=-]{20,}$/.test(value) && /[a-z]/i.test(value) && /\d/.test(value))
 }
 
-function packageName(command: string, args: string[]) {
-  const tokens = [command, ...args]
-  const candidate = tokens.find((token, index) => {
+function packageArgumentIndex(tokens: string[]) {
+  return tokens.findIndex((token, index) => {
     const preceding = tokens[index - 1]
     const optionValue = preceding?.startsWith('-') && !preceding.includes('=') && !OPTIONS_WITHOUT_VALUES.has(preceding)
     return token && !token.startsWith('-') && !optionValue
       && !RUNNERS.has(token.toLowerCase()) && !/^[A-Z_]\w*=/i.test(token)
       && !isPlaceholder(token) && !confidentialNamePart(token)
   })
+}
+
+const PROGRAM_LAUNCHERS = new Set(['npx', 'pnpx', 'bunx', 'uvx', 'node', 'nodejs', 'python', 'python3'])
+
+/** Preserve pasted credentials only when we can identify the same executable or script. */
+export function commandProgram({ command, args }: Pick<McpDraft, 'command' | 'args'>) {
+  const tokens = [command, ...args]
+  const launcher = command.split('/').at(-1)?.toLowerCase() ?? ''
+  const target = PROGRAM_LAUNCHERS.has(launcher) ? packageArgumentIndex(['', ...args]) : -1
+  // These launchers pass options after the program to that program. For other
+  // commands or ambiguous forms, compare the complete argument list.
+  return JSON.stringify(target > 0 ? tokens.slice(0, target + 1) : tokens)
+}
+
+function packageName(command: string, args: string[]) {
+  const tokens = [command, ...args]
+  const candidate = tokens[packageArgumentIndex(tokens)]
   if (!candidate) {
     const executable = command.split('/').at(-1) ?? command
     return confidentialNamePart(command) || confidentialNamePart(executable) ? 'MCP' : words(executable)

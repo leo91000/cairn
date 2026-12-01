@@ -284,6 +284,7 @@ internal fun McpAddSheet(
         }
     var env by rememberInMemory("${SHEET_STATE}env", savedEnv)
     var pastedEnv by rememberInMemory("${SHEET_STATE}pastedEnv") { emptyList<McpVariable>() }
+    var pastedProgram by rememberInMemory<List<String>?>("${SHEET_STATE}pastedProgram") { null }
     var envInitialized by rememberInMemory("${SHEET_STATE}envInit") { false }
 
     var probe by remember { mutableStateOf<ProbeMcpOutput?>(null) }
@@ -479,6 +480,7 @@ internal fun McpAddSheet(
         if (server == null) {
             resetSignIn()
             pastedEnv = emptyList()
+            pastedProgram = null
             appliedSingle = null
             privateUrlHash = ""
             lastNetworkProbe = null
@@ -503,6 +505,7 @@ internal fun McpAddSheet(
             if (server.transport == "stdio" && !envInitialized) {
                 if (env.isEmpty()) env = mergeCommandVariables(emptyList(), server.env)
                 pastedEnv = server.env
+                pastedProgram = commandProgram(server)
                 envInitialized = true
             }
             return@LaunchedEffect
@@ -512,13 +515,16 @@ internal fun McpAddSheet(
         appliedSingle = signature
         if (!nameEdited) name = limitMcpName(server.name)
         if (server.transport == "stdio") {
-            // Editing the command line keeps values already typed for its variables, and the rows
-            // added by hand; variables of an earlier command line go away with it.
-            env = mergeCommandVariables(env, server.env, pastedEnv)
+            // Keep typed replacements for the same program and keep hand-added rows.
+            val program = commandProgram(server)
+            val previous = pastedEnv.takeIf { pastedProgram == program }.orEmpty()
+            env = mergeCommandVariables(env, server.env, previous)
             pastedEnv = server.env
+            pastedProgram = program
             envInitialized = true
         } else {
             pastedEnv = emptyList()
+            pastedProgram = null
         }
         if (!allowPrivate) privateUrlHash = ""
         lastNetworkProbe = null

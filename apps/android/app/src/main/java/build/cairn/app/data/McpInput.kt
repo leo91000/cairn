@@ -190,26 +190,39 @@ private fun confidentialNamePart(value: String) =
         ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(value) ||
         looksLikeKey(value)
 
+private fun packageArgumentIndex(tokens: List<String>): Int =
+    tokens.indices.firstOrNull { index ->
+        val token = tokens[index]
+        val preceding = tokens.getOrNull(index - 1)
+        val optionValue =
+            preceding?.startsWith("-") == true &&
+                '=' !in preceding &&
+                preceding !in OPTIONS_WITHOUT_VALUES
+        token.isNotEmpty() &&
+            !token.startsWith("-") &&
+            !optionValue &&
+            token.lowercase() !in RUNNERS &&
+            !ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(token) &&
+            !isPlaceholder(token) &&
+            !confidentialNamePart(token)
+    } ?: -1
+
+private val PROGRAM_LAUNCHERS =
+    setOf("npx", "pnpx", "bunx", "uvx", "node", "nodejs", "python", "python3")
+
+/** Preserve pasted credentials only when we can identify the same executable or script. */
+internal fun commandProgram(server: McpDraft): List<String> {
+    val tokens = listOf(server.command) + server.args
+    val launcher = server.command.substringAfterLast('/').lowercase()
+    val target =
+        if (launcher in PROGRAM_LAUNCHERS) packageArgumentIndex(listOf("") + server.args) else -1
+    return if (target > 0) tokens.take(target + 1) else tokens
+}
+
 private fun packageName(command: String, args: List<String>): String {
     val tokens = listOf(command) + args
     val candidate =
-        tokens
-            .withIndex()
-            .find { (index, token) ->
-                val preceding = tokens.getOrNull(index - 1)
-                val optionValue =
-                    preceding?.startsWith("-") == true &&
-                        '=' !in preceding &&
-                        preceding !in OPTIONS_WITHOUT_VALUES
-                token.isNotEmpty() &&
-                    !token.startsWith("-") &&
-                    !optionValue &&
-                    token.lowercase() !in RUNNERS &&
-                    !ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(token) &&
-                    !isPlaceholder(token) &&
-                    !confidentialNamePart(token)
-            }
-            ?.value
+        tokens.getOrNull(packageArgumentIndex(tokens))
             ?: run {
                 val executable = command.split('/').last()
                 return if (confidentialNamePart(command) || confidentialNamePart(executable)) "MCP"

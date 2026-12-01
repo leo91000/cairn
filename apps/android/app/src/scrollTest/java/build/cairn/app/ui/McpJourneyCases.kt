@@ -3424,6 +3424,30 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun replacingTheCommandDoesNotCarryThePreviousPlaceholderValue() =
+        journey("mcps", mcps = listOf(files)) { fixture, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            val paste = compose.onNodeWithTag("mcp-paste")
+            paste.performTextInput("SERVICE_KEY=<TOKEN> node first.js")
+            val tokenLabel = "Valeur de SERVICE_KEY · stockée chiffrée"
+            waitForText(tokenLabel)
+            compose.onNodeWithText(tokenLabel).performScrollTo().performTextInput("old-fixture")
+            compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
+
+            paste.performTextReplacement("SERVICE_KEY=<TOKEN> python second.py")
+            waitForText("Second")
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            compose.onNodeWithText(tokenLabel).performScrollTo().performTextInput("new-fixture")
+            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForWrite(fixture, "POST /mcps")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals(JsonPrimitive("python"), created["command"])
+            assertEquals(buildJsonObject { put("SERVICE_KEY", "new-fixture") }, created["env"])
+        }
+
+    @Test
     fun theAgentsSectionListsWhoReachesTheConnectionAndLinksToTheirAccess() =
         journey("mcps/00000000-0000-4000-8000-00000000b004?section=Agents&oauth=") { fixture, opened
             ->
