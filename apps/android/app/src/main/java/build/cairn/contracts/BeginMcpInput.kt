@@ -8,8 +8,11 @@ import kotlinx.serialization.Serializable
 data class BeginMcpInput(
     val id: String,
     val native: Boolean = false,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val revision: Long? = null,
 ) {
     init {
         java.util.UUID.fromString(id)
+        revision?.let { require(it in 0L..9007199254740991L) }
     }
 }

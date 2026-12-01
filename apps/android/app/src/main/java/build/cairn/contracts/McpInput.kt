@@ -13,6 +13,8 @@ data class McpInput(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val clientSecret: String? = null,
     val command: String = "",
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val creationId: String? = null,
     val enabled: Boolean = true,
     val enabledTools: List<String>?,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
@@ -28,6 +30,7 @@ data class McpInput(
     init {
         require(args.size <= 100)
         require(Regex("^(none|bearer|oauth)\$").containsMatchIn(auth))
+        creationId?.let { java.util.UUID.fromString(it) }
         enabledTools?.let { require(it.size <= 500) }
         require(removeEnv.size <= 100)
         require(Regex("^(http|stdio)\$").containsMatchIn(transport))

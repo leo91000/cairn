@@ -1,3 +1,5 @@
+use std::{future::Future, pin::Pin};
+
 use super::{ResumeContext, decode};
 use crate::{
     error::{Error, Result},
@@ -29,9 +31,14 @@ pub(crate) const MCP_OPERATIONS: &[McpOperation] = &[
         description: "Replace connection settings using the current revision.",
     },
     McpOperation {
+        name: "probe_mcp",
+        scope: "manage",
+        description: "Inspect an unsaved HTTP endpoint without credentials: whether it answers, the sign-in it asks for and its name. Records an audit entry and creates no connection.",
+    },
+    McpOperation {
         name: "test_mcp",
         scope: "manage",
-        description: "Discover tools using the connection's current credentials.",
+        description: "Discover tools using the connection's current credentials. Specify a revision to test only that saved configuration.",
     },
     McpOperation {
         name: "disconnect_mcp",
@@ -46,7 +53,7 @@ pub(crate) const MCP_OPERATIONS: &[McpOperation] = &[
     McpOperation {
         name: "begin_mcp_connection",
         scope: "manage",
-        description: "Begin OAuth sign-in. Agents receive the human management URL; only an authenticated human session can authorize.",
+        description: "Begin OAuth sign-in for the current configuration or the specified revision. Agents receive the human management URL; only an authenticated human session can authorize.",
     },
     McpOperation {
         name: "mcp_connection_status",
@@ -79,8 +86,12 @@ impl McpOperation {
                 schema_for::<UpdateMcpInput>(Contract::Deserialize),
                 schema_for::<McpView>(Contract::Serialize),
             ),
+            "probe_mcp" => (
+                schema_for::<ProbeMcpInput>(Contract::Deserialize),
+                schema_for::<ProbeMcpOutput>(Contract::Serialize),
+            ),
             "test_mcp" => (
-                schema_for::<McpIdInput>(Contract::Deserialize),
+                schema_for::<TestMcpInput>(Contract::Deserialize),
                 schema_for::<McpView>(Contract::Serialize),
             ),
             "begin_mcp_connection" => (
@@ -107,7 +118,18 @@ impl McpOperation {
     }
 
     /// `binding` is supplied only by the authenticated HTTP adapter, never command JSON.
-    pub(crate) async fn invoke(
+    pub(crate) fn invoke<'a>(
+        &'a self,
+        s: &'a Service,
+        input: Value,
+        context: ResumeContext,
+        binding: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+        // Keep OAuth and catalogue discovery off the shared MCP dispatch stack.
+        Box::pin(self.invoke_inner(s, input, context, binding))
+    }
+
+    async fn invoke_inner(
         &self,
         s: &Service,
         input: Value,
@@ -167,17 +189,37 @@ impl McpOperation {
                         .await?,
                 )?)
             }
+            "probe_mcp" => {
+                let input: ProbeMcpInput = decode(input)?;
+                Ok(serde_json::to_value(
+                    s.mcps.probe_live(s, input, authorize).await?,
+                )?)
+            }
+            "test_mcp" => {
+                let input: TestMcpInput = decode(input)?;
+                s.mcps.assert_management(s, &input.id).await?;
+                Ok(serde_json::to_value(
+                    s.mcps
+                        .test_live(s, &input.id, input.revision, authorize)
+                        .await?,
+                )?)
+            }
             "begin_mcp_connection" => {
                 let input: BeginMcpInput = decode(input)?;
                 s.mcps.assert_management(s, &input.id).await?;
                 if let Some(binding) = binding {
-                    return if input.native {
-                        s.mcps.connect_native(s, &input.id, &binding).await
-                    } else {
-                        s.mcps.connect(s, &input.id, &binding).await
-                    };
+                    return s
+                        .mcps
+                        .connect_mode(s, &input.id, &binding, input.native, input.revision)
+                        .await;
                 }
                 let server = s.mcps.server(s, &input.id).await?;
+                if input
+                    .revision
+                    .is_some_and(|revision| revision != server.revision)
+                {
+                    return Err(Error::conflict(crate::mcp_oauth::SIGN_IN_CHANGED));
+                }
                 if !server.uses_oauth() || !server.is_http() {
                     return Err(Error::bad("This connection does not use OAuth."));
                 }
@@ -192,9 +234,6 @@ impl McpOperation {
                 let input: McpIdInput = decode(input)?;
                 s.mcps.assert_management(s, &input.id).await?;
                 match self.name {
-                    "test_mcp" => Ok(serde_json::to_value(
-                        s.mcps.test_live(s, &input.id, authorize).await?,
-                    )?),
                     "mcp_connection_status" => {
                         if let Some(binding) = binding {
                             return s.mcps.finish_native_callback(s, &input.id, &binding).await;
@@ -241,13 +280,20 @@ impl McpOperation {
                                 db.save_mcp_credentials(&input.id, &ciphertext)
                             })
                             .await?;
-                        Ok(serde_json::to_value(McpMutationOutput { completed: true })?)
+                        Ok(serde_json::to_value(McpMutationOutput {
+                            completed: true,
+                            revision: None,
+                        })?)
                     }
                     _ => {
-                        s.mcps
+                        let revision = s
+                            .mcps
                             .disconnect_live(s, &input.id, self.name == "delete_mcp", authorize)
                             .await?;
-                        Ok(serde_json::to_value(McpMutationOutput { completed: true })?)
+                        Ok(serde_json::to_value(McpMutationOutput {
+                            completed: true,
+                            revision,
+                        })?)
                     }
                 }
             }

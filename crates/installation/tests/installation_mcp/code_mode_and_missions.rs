@@ -1577,6 +1577,17 @@ async fn typed_mcp_commands_share_revisions_secret_redaction_and_human_oauth_bou
         ("/mcp", public.as_str()),
         ("/mcp-installation", agent_token),
     ] {
+        // Probing is answered without credentials and without reaching a private address.
+        let (_, probed) = node_management_call(
+            &app,
+            endpoint,
+            token,
+            "probe_mcp",
+            json!({"url":"http://127.0.0.1:9/mcp"}),
+        )
+        .await;
+        assert_eq!(result(&probed)["privateNetwork"], true, "{probed}");
+        assert_eq!(result(&probed)["reachable"], false, "{probed}");
         let input = json!({
             "name":"Typed MCP",
             "url":"https://example.test/mcp",
@@ -1650,6 +1661,20 @@ async fn typed_mcp_commands_share_revisions_secret_redaction_and_human_oauth_bou
         let (_, saved) =
             node_management_call(&app, endpoint, token, "update_mcp", command.clone()).await;
         assert_eq!(result(&saved)["revision"], 2);
+        let (_, stale_test) = node_management_call(
+            &app,
+            endpoint,
+            token,
+            "test_mcp",
+            json!({ "id": id, "revision": 1 }),
+        )
+        .await;
+        assert_eq!(stale_test["result"]["isError"], true, "{stale_test}");
+        assert!(
+            stale_test
+                .to_string()
+                .contains("changed before it could be tested")
+        );
         let (_, stale) = node_management_call(&app, endpoint, token, "update_mcp", command).await;
         assert_eq!(stale["result"]["isError"], true, "{stale}");
         assert!(stale.to_string().contains("changed elsewhere"));
@@ -1678,4 +1703,13 @@ async fn typed_mcp_commands_share_revisions_secret_redaction_and_human_oauth_bou
     .await;
     assert_eq!(denied["result"]["isError"], true);
     assert!(s.mcps.list(&s).await.unwrap().is_empty());
+    let (_, denied) = node_management_call(
+        &app,
+        "/mcp",
+        &read_only,
+        "probe_mcp",
+        json!({"url":"https://example.test/mcp"}),
+    )
+    .await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
 }

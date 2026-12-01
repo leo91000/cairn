@@ -143,6 +143,7 @@ const OUTSIDE_CONVERSATIONS: &[&str] = &[
     "list_mcps",
     "create_mcp",
     "update_mcp",
+    "probe_mcp",
     "test_mcp",
     "disconnect_mcp",
     "delete_mcp",

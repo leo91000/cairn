@@ -1309,6 +1309,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "list_mcps",
         "create_mcp",
         "update_mcp",
+        "probe_mcp",
         "test_mcp",
         "disconnect_mcp",
         "delete_mcp",

@@ -1,5 +1,8 @@
 mod diagnostics;
 pub mod jsonrpc;
+mod stdio_filter;
+
+pub use stdio_filter::serve_filtered_mcp;
 
 use crate::{
     config::Config,
@@ -141,6 +144,14 @@ async fn read_frame(
     bytes: &mut Vec<u8>,
     jsonrpc: bool,
 ) -> std::result::Result<(), ReadFailure> {
+    read_frame_with_limit(reader, bytes, jsonrpc.then_some(MCP_FRAME_LIMIT)).await
+}
+
+async fn read_frame_with_limit(
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
+    bytes: &mut Vec<u8>,
+    limit: Option<usize>,
+) -> std::result::Result<(), ReadFailure> {
     bytes.clear();
     loop {
         let buffer = reader.fill_buf().await.map_err(ReadFailure::Io)?;
@@ -149,7 +160,7 @@ async fn read_frame(
         }
         let end = buffer.iter().position(|b| *b == b'\n').map(|i| i + 1);
         let length = end.unwrap_or(buffer.len());
-        if jsonrpc && bytes.len() + length > MCP_FRAME_LIMIT {
+        if limit.is_some_and(|limit| bytes.len() + length > limit) {
             return Err(ReadFailure::FrameLimit);
         }
         bytes.extend_from_slice(&buffer[..length]);

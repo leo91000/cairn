@@ -4,6 +4,16 @@
     "McpTool": {
       "description": "Public projection of a third-party tool. Schemas remain opaque JSON.",
       "properties": {
+        "annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/McpToolAnnotations"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "description": {
           "type": [
             "string",
@@ -27,6 +37,36 @@
         "description",
         "inputSchema"
       ],
+      "type": "object"
+    },
+    "McpToolAnnotations": {
+      "description": "Effects a server declares for one of its tools. They describe the tool to\npeople choosing what to enable; Cairn never authorizes a call from them.",
+      "properties": {
+        "destructiveHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "idempotentHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "openWorldHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "readOnlyHint": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     }
   },
@@ -116,6 +156,10 @@
       "default": "",
       "type": "string"
     },
+    "replayedCreation": {
+      "description": "This create request returned a connection committed by an earlier attempt.",
+      "type": "boolean"
+    },
     "revision": {
       "default": 0,
       "format": "uint64",
@@ -126,6 +170,13 @@
     "scopes": {
       "default": "",
       "type": "string"
+    },
+    "signedIn": {
+      "description": "Whether OAuth tokens are stored. Older installations omit this field.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "state": {
       "default": "untested",

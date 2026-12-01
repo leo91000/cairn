@@ -113,7 +113,8 @@ in one separate 30-minute `cli-qualification` job after the normal backend suite
 It checks out the same commit, builds its test binaries on its own runner and
 preserves the native adapter, supported-release resume and rollback checks.
 The backend job retains its complete test workload, measurements, namespace
-qualification and doctests within its existing 30-minute budget. Backend-only
+qualification and doctests within its 40-minute job budget. The main test step
+retains its 30-minute limit. Backend-only
 and diagnostic dispatches skip this job; they do not resolve engine releases.
 The native controller preflight, post-suite bootstrap/terminal measurements and
 namespace test compilation keep `--workspace --lib`, retaining the dependency
@@ -135,7 +136,7 @@ asset API because the public download URL has returned persistent 504s. The
 digest also matches the immutable install-action manifest cited in the helper.
 One 120-second download budget covers the API response, its single allowed
 release-assets redirect and body. No fallback installer or job retry is used.
-The three-minute step remains inside the unchanged 30-minute backend job.
+The three-minute step remains inside the 40-minute backend job.
 Integrity and executable version verification precede replacing the tool.
 Closed response metadata on stderr distinguishes the API and asset status/type,
 numeric size/quota headers and the failure phase. It records no URL, signed

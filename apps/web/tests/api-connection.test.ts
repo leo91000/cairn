@@ -297,6 +297,35 @@ it('ignores an older MCP response that arrives after the page reload', async () 
   expect(client.state.mcps[0].state).toBe('connected')
 })
 
+it('applies a successful MCP response when the newer request failed', async () => {
+  client.state.installationRole = 'owner'
+  const olderResponse = Promise.withResolvers<Response>()
+  request.mockReturnValueOnce(olderResponse.promise)
+  request.mockResolvedValueOnce(json({ error: 'Too many requests' }, 429))
+  const older = client.refreshMcps()
+  await expect(client.refreshMcps()).rejects.toMatchObject({ status: 429 })
+  olderResponse.resolve(json({ mcps: [{ id: 'fixture-mcp', state: 'connected' }] }))
+  await older
+  expect(client.state.mcps).toEqual([{ id: 'fixture-mcp', state: 'connected' }])
+})
+
+it('ignores a pre-delete MCP list even when the subsequent read fails', async () => {
+  client.state.installationRole = 'owner'
+  const list = { mcps: [{ id: 'fixture-mcp', state: 'connected' }] }
+  request.mockResolvedValueOnce(json(list))
+  await client.refreshMcps()
+  const delayed = Promise.withResolvers<Response>()
+  request.mockReturnValueOnce(delayed.promise)
+  request.mockResolvedValueOnce(json({ error: 'Too many requests' }, 429))
+  const previous = client.refreshMcps()
+  client.fenceMcpRefresh()
+  client.state.mcps = []
+  await expect(client.refreshMcps()).rejects.toMatchObject({ status: 429 })
+  delayed.resolve(json(list))
+  await previous
+  expect(client.state.mcps).toEqual([])
+})
+
 it.each(['installation', 'account', 'sign-out'])('ignores an MCP response after changing %s', async (change) => {
   const response = Promise.withResolvers<Response>()
   request.mockReturnValue(response.promise)

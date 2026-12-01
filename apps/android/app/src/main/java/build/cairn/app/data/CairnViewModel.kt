@@ -7,6 +7,7 @@ import build.cairn.app.BuildConfig
 import build.cairn.contracts.AccountSignInMethod
 import build.cairn.contracts.ConversationSnoozeAction
 import build.cairn.contracts.GetInstallationOverviewInput
+import build.cairn.contracts.ListMcpsInput
 import build.cairn.contracts.ListModelsInput
 import build.cairn.contracts.ListProjectsInput
 import build.cairn.contracts.ListSkillsInput
@@ -26,6 +27,7 @@ import build.cairn.contracts.listUsableAgents
 import build.cairn.contracts.markRead
 import build.cairn.contracts.snoozeChat
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -35,7 +37,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
@@ -51,6 +55,8 @@ fun segment(value: String): String = java.net.URLEncoder.encode(value, "UTF-8").
 
 private fun ModelCatalog.withCachedInventory(cached: ModelCatalog): ModelCatalog =
     if (connected == true && stale && models.isEmpty()) copy(models = cached.models) else this
+
+internal class McpSignIn(val id: String?)
 
 data class Workspace(
     val ready: Boolean = false,
@@ -173,6 +179,27 @@ internal constructor(
 
     private val mutable = MutableStateFlow(Workspace())
     val state = mutable.asStateFlow()
+    // Null means there is no in-process tracking yet. McpSignIn(null) means it has settled.
+    internal val mcpSignIn = MutableStateFlow<McpSignIn?>(null)
+    internal val mcpSignInLock = Mutex()
+    private val mcpReadSequence = AtomicLong()
+    private val mcpReadLock = Any()
+    private var lastMcpRead = 0L
+    private var mcpHistory: McpListHistory? = null
+
+    private class McpListHistory(val target: CairnApi) {
+        var listed: Set<String> = emptySet()
+        val removed = mutableMapOf<String, Long>()
+        var version = 0L
+
+        fun remove(id: String) {
+            removed[id] = ++version
+        }
+    }
+
+    private val agentReadSequence = AtomicLong()
+    private val agentReadLock = Any()
+    private var lastAgentRead = 0L
     private var recovery: kotlinx.coroutines.Job? = null
     private var connection: CairnApi? = null
         set(value) {
@@ -204,6 +231,65 @@ internal constructor(
 
     fun notify(message: String) {
         mutable.update { it.copy(notice = message) }
+    }
+
+    // Called with mcpReadLock held.
+    private fun mcpListHistory(target: CairnApi): McpListHistory =
+        mcpHistory?.takeIf { it.target === target }
+            ?: McpListHistory(target).also { mcpHistory = it }
+
+    internal fun captureMcpRemovals(target: CairnApi): (String) -> Boolean {
+        val (history, started) =
+            synchronized(mcpReadLock) {
+                val current = mcpListHistory(target)
+                current to current.version
+            }
+        return { id ->
+            synchronized(mcpReadLock) {
+                mcpHistory === history && (history.removed[id] ?: 0L) > started
+            }
+        }
+    }
+
+    internal fun forgetDeletedMcp(target: CairnApi, id: String) {
+        synchronized(mcpReadLock) {
+            if (connection !== target) return
+            val history = mcpListHistory(target)
+            history.listed = history.listed - id
+            history.remove(id)
+            lastMcpRead = mcpReadSequence.incrementAndGet()
+            mutable.update { state -> state.copy(mcps = state.mcps.filterNot { it.id == id }) }
+        }
+    }
+
+    internal fun rememberMcpView(target: CairnApi, view: Mcp, allowInsert: Boolean = false) {
+        synchronized(mcpReadLock) {
+            if (connection !== target || !state.value.isOwner || !state.value.session.authenticated)
+                return
+            val updated = mutable.updateAndGet { workspace ->
+                if (connection !== target || !workspace.isOwner || !workspace.session.authenticated)
+                    return@updateAndGet workspace
+                val previous = workspace.mcps.find { it.id == view.id }
+                val mcps =
+                    when {
+                        previous == null && allowInsert -> workspace.mcps + view
+                        previous == null -> return@updateAndGet workspace
+                        previous.revision < view.revision ||
+                            (previous.revision == view.revision &&
+                                (previous.checkedAt ?: 0) <= (view.checkedAt ?: 0)) ->
+                            workspace.mcps.map { if (it.id == view.id) view else it }
+                        else -> return@updateAndGet workspace
+                    }
+                workspace.copy(mcps = mcps)
+            }
+            if (updated.mcps.any { it === view }) lastMcpRead = mcpReadSequence.incrementAndGet()
+        }
+    }
+
+    internal fun fenceMcpRefresh() {
+        synchronized(mcpReadLock) {
+            lastMcpRead = mcpReadSequence.incrementAndGet()
+        }
     }
 
     fun clearMessage() {
@@ -277,6 +363,7 @@ internal constructor(
         routeCollection = null
         clearReads()
         clearDrafts()
+        if (mcpSignIn.value != null) mcpSignIn.value = McpSignIn(null)
 
         if (forgetSession) {
             connection?.clearSession()
@@ -790,14 +877,73 @@ internal constructor(
         }
     }
 
+    private fun applyMcpList(target: CairnApi, owner: Boolean, request: Long, items: List<Mcp>) {
+        synchronized(mcpReadLock) {
+            val current = state.value
+            if (
+                connection !== target ||
+                    !current.session.authenticated ||
+                    current.isOwner != owner ||
+                    request <= lastMcpRead
+            )
+                return
+            lastMcpRead = request
+            if (owner) {
+                // A create response does not itself make its ID part of a listed snapshot.
+                val history = mcpListHistory(target)
+                val currentIds = items.map { it.id }.toSet()
+                (history.listed - currentIds).forEach(history::remove)
+                history.listed = currentIds
+            }
+            mutable.update {
+                if (connection === target && it.session.authenticated && it.isOwner == owner)
+                    it.copy(mcps = items)
+                else it
+            }
+        }
+    }
+
+    internal suspend fun refreshMcps() {
+        val target = api
+        val owner = state.value.isOwner
+        val request = mcpReadSequence.incrementAndGet()
+        val items = if (owner) target.listMcps(ListMcpsInput()).mcps else emptyList()
+        applyMcpList(target, owner, request, items)
+    }
+
+    private fun applyAgentList(target: CairnApi, request: Long, agents: List<Agent>) {
+        synchronized(agentReadLock) {
+            if (
+                connection !== target ||
+                    !state.value.session.authenticated ||
+                    request <= lastAgentRead
+            )
+                return
+            lastAgentRead = request
+            mutable.update {
+                if (connection === target && it.session.authenticated) it.copy(agents = agents)
+                else it
+            }
+        }
+    }
+
+    internal suspend fun refreshAgentList() {
+        val target = api
+        val request = agentReadSequence.incrementAndGet()
+        val agents = target.listAgents(build.cairn.contracts.ListAgentsInput()).agents
+        applyAgentList(target, request, agents)
+    }
+
     suspend fun refresh() = coroutineScope {
         val target = api
         val owner = state.value.isOwner
+        val agentRequest = agentReadSequence.incrementAndGet()
         val agents = async { target.listAgents(build.cairn.contracts.ListAgentsInput()).agents }
         val projects = async { target.listProjects(ListProjectsInput()).projects }
         val skills = async { target.listSkills(ListSkillsInput()) }
+        val mcpRequest = mcpReadSequence.incrementAndGet()
         val mcps = async {
-            if (owner) target.listMcps(build.cairn.contracts.ListMcpsInput()).mcps else emptyList()
+            if (owner) target.listMcps(ListMcpsInput()).mcps else emptyList()
         }
         // An older installation without the route offers every agent: the server decides.
         // Any other failure fails the refresh like the other lists, offering nothing more.
@@ -839,17 +985,18 @@ internal constructor(
                 usableAgents = usable.await(),
                 modelCatalogs = catalogs.mapValues { (_, catalog) -> catalog.await() },
             )
-        if (connection === target && state.value.session.authenticated)
+        if (connection === target && state.value.session.authenticated) {
+            applyAgentList(target, agentRequest, updated.agents)
             mutable.update {
                 it.copy(
-                    agents = updated.agents,
                     projects = updated.projects,
                     skills = updated.skills,
-                    mcps = updated.mcps,
                     usableAgents = updated.usableAgents,
                     modelCatalogs = updated.modelCatalogs,
                 )
             }
+            applyMcpList(target, owner, mcpRequest, updated.mcps)
+        }
     }
 
     /** A member's usable agents change whenever the owner gives or removes access (ADR-0075). */

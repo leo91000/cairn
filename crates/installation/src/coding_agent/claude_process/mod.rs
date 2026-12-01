@@ -25,7 +25,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const STOPPED: &str = "Claude execution stopped.";
-const MAX_LINE: usize = 32_000_000;
+pub(crate) const MAX_LINE: usize = 32_000_000;
 const MAX_IMAGE: usize = 10_000_000;
 
 mod protocol;
@@ -1333,18 +1333,85 @@ fn take_line(bytes: &[u8], buffer: &mut Vec<u8>) -> Result<(usize, bool)> {
     Ok((count, end.is_some()))
 }
 
+fn prepare_stdio_tool_selections(plan: &mut Value) -> Result<Vec<tempfile::NamedTempFile>> {
+    let Some(selections) = plan["claudeMcpSelections"].as_object().cloned() else {
+        return Ok(Vec::new());
+    };
+    let mut files = Vec::new();
+    for (name, selected) in selections {
+        let server = &mut plan["claudeMcps"]["mcpServers"][&name];
+        let executable = server["command"]
+            .as_str()
+            .ok_or_else(|| Error::bad("Missing selected MCP executable."))?
+            .to_owned();
+        let original_args = server["args"]
+            .as_array()
+            .ok_or_else(|| Error::bad("Missing selected MCP arguments."))?;
+        let file = tempfile::NamedTempFile::new()?;
+        serde_json::to_writer(file.as_file(), &selected)?;
+        let selection = file
+            .path()
+            .to_str()
+            .ok_or_else(|| Error::bad("MCP selection path is not representable."))?;
+        let mut args = vec![
+            json!("mcp-stdio-allowlist"),
+            json!(selection),
+            json!(executable),
+        ];
+        args.extend(original_args.iter().cloned());
+        // Use the running, trusted Cairn inode in both guest and native execution.
+        server["command"] = format!("/proc/{}/exe", std::process::id()).into();
+        server["args"] = json!(args);
+        files.push(file);
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+#[test]
+fn selected_mcp_commands_use_the_running_filter_and_original_arguments() {
+    let mut plan = json!({
+        "claudeMcpSelections": { "restricted": ["read"] },
+        "claudeMcps": { "mcpServers": {
+            "restricted": { "type": "stdio", "command": "fixture-mcp", "args": ["--help"] },
+            "open": { "type": "stdio", "command": "public-mcp", "args": [] },
+        }},
+    });
+    let files = prepare_stdio_tool_selections(&mut plan).unwrap();
+    assert_eq!(files.len(), 1);
+    let servers = &plan["claudeMcps"]["mcpServers"];
+    assert_eq!(servers["open"]["command"], "public-mcp");
+    let restricted = &servers["restricted"];
+    assert_eq!(
+        restricted["command"],
+        format!("/proc/{}/exe", std::process::id())
+    );
+    assert_eq!(
+        restricted["args"],
+        json!([
+            "mcp-stdio-allowlist",
+            files[0].path(),
+            "fixture-mcp",
+            "--help",
+        ])
+    );
+    assert_eq!(
+        std::fs::read_to_string(files[0].path()).unwrap(),
+        r#"["read"]"#
+    );
+}
+
 pub async fn run(
     config: &Config,
-    plan: Value,
+    mut plan: Value,
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
 ) -> Result<()> {
     let directory = std::env::var("CLAUDE_CONFIG_DIR")
         .map_or_else(|_| config.home.join(".claude"), PathBuf::from);
-    let inbox = Path::new(text(&plan, "inputDirectory"));
     let receipt = Path::new(text(&plan, "output")).with_extension("claude-receipt.json");
-    let initial_id = text(&plan["execution"], "messageId");
-    if let Some(saved) = Receipt::read(&receipt, initial_id).await {
+    let initial_id = text(&plan["execution"], "messageId").to_owned();
+    if let Some(saved) = Receipt::read(&receipt, &initial_id).await {
         return saved.replay(&plan, &events).await;
     }
 
@@ -1362,7 +1429,7 @@ pub async fn run(
     let wire_id = if plan["sessionId"].is_string() {
         crate::config::id()
     } else {
-        initial_id.to_owned()
+        initial_id.clone()
     };
     // Native nodes put the writable secure store outside their journal, while
     // the full user/session directory stays durable. VM runs retain their home.
@@ -1380,6 +1447,9 @@ pub async fn run(
     // large skill instructions in a private file for this process's lifetime.
     let instructions = tempfile::NamedTempFile::new()?;
     tokio::fs::write(instructions.path(), text(&plan, "instructions")).await?;
+    let _mcp_selections = prepare_stdio_tool_selections(&mut plan)?;
+    let inbox = Path::new(text(&plan, "inputDirectory"));
+    let initial_id = initial_id.as_str();
 
     let mut cmd = command(
         &config.claude_bin,

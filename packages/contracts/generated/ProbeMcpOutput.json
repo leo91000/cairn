@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "What an endpoint answered without credentials.",
+  "properties": {
+    "auth": {
+      "description": "The advertised sign-in mode. OAuth metadata can coexist with anonymous tools.",
+      "pattern": "^(none|bearer|oauth)$",
+      "type": "string"
+    },
+    "endpointPrivateNetwork": {
+      "description": "Whether the MCP endpoint itself (independent of OAuth) requires private permission.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "error": {
+      "type": "string"
+    },
+    "name": {
+      "description": "The display name the server gives itself, when it answered.",
+      "type": "string"
+    },
+    "privateNetwork": {
+      "description": "The MCP endpoint or its required OAuth endpoints need private permission.",
+      "type": "boolean"
+    },
+    "reachable": {
+      "description": "The server answered the MCP handshake or asked for credentials.",
+      "type": "boolean"
+    },
+    "registrationPrivateNetwork": {
+      "description": "Automatic OAuth registration needs private permission when CIMD is unavailable.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "skipped": {
+      "default": false,
+      "description": "The URL may embed credentials, so no HTTP request was sent.",
+      "type": "boolean"
+    },
+    "toolCount": {
+      "description": "Tools listed anonymously, or null when the catalogue could not be counted.",
+      "format": "uint32",
+      "maximum": 1000,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "skipped",
+    "reachable",
+    "auth",
+    "name",
+    "toolCount",
+    "privateNetwork",
+    "error"
+  ],
+  "title": "ProbeMcpOutput",
+  "type": "object"
+}

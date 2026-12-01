@@ -4,7 +4,7 @@ use crate::{
     authorization::Authorization,
     capabilities::plugin_packages::Authority,
     error::{Error, Result},
-    mcp_client::Client,
+    mcp_client::{Client, MAX_CATALOG_BYTES, MAX_CATALOG_PAGES},
     mcps::record::{GrantScope, McpServer},
     service::Service,
     validation::{encoded_size, text},
@@ -24,8 +24,6 @@ const REFRESH_AFTER: Duration = Duration::from_secs(60);
 const EXPIRES_AFTER: Duration = Duration::from_secs(300);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONNECTIONS: usize = 32;
-const MAX_CATALOG_BYTES: usize = 1024 * 1024;
-const MAX_REFRESH_PAGES: usize = 64;
 const MAX_REFRESHES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -405,10 +403,10 @@ fn refresh_in_background(
             let (client, result) = match session {
                 Ok(mut client) => {
                     let tools = timeout_at(deadline, async {
-                        client.negotiate_catalog_refresh().await?;
+                        client.negotiate_http().await?;
                         timing.next("list");
                         client
-                            .discover_catalog(MAX_CATALOG_BYTES, MAX_REFRESH_PAGES)
+                            .discover_catalog(MAX_CATALOG_BYTES, MAX_CATALOG_PAGES)
                             .await
                     })
                     .await
@@ -647,7 +645,7 @@ mod tests {
         )
         .await
         .unwrap();
-        bounded.negotiate_catalog_refresh().await.unwrap();
+        bounded.negotiate_http().await.unwrap();
         let wire_limit = bounded.discover_catalog(4096, 4).await.unwrap_err();
         assert_eq!(
             wire_limit.message,

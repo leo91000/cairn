@@ -13,13 +13,14 @@ use crate::{
 };
 use reqwest::{
     Method,
-    header::{HeaderMap, HeaderValue},
+    header::{HeaderMap, HeaderValue, WWW_AUTHENTICATE},
 };
 use serde_json::{Map, Value, json};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
 pub const MODERN: &str = "2026-07-28";
+const ADVERTISED_LEGACY_NEGOTIATION_LIMIT: Duration = Duration::from_secs(2);
 
 /// Every supported protocol version, newest first. The others use `initialize`.
 pub const VERSIONS: &[&str] = &[
@@ -33,6 +34,8 @@ pub const VERSIONS: &[&str] = &[
 /// Offered to servers without the modern protocol, and chosen for legacy clients.
 pub const LEGACY: &str = "2025-11-25";
 const MAX_TOOLS: usize = 1000;
+pub(crate) const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CATALOG_PAGES: usize = 64;
 const UPSTREAM_ACCESS_DENIED: &str = "mcp-upstream-access-denied";
 
 pub(crate) fn upstream_access_denied(error: &Error) -> bool {
@@ -75,6 +78,8 @@ pub struct Client {
     authorization: Option<Authorization>,
     transport: Transport,
     pub capabilities: Value,
+    /// Set on a successful negotiation response, even if it omitted `serverInfo`.
+    pub server_info: Option<Value>,
     protocol: String,
     sequence: u64,
 }
@@ -91,6 +96,7 @@ struct HttpTransport {
     session: Option<String>,
     response_budget: Option<usize>,
     on_access_denied: Option<DenialCallback>,
+    auth_challenge: Option<HeaderMap>,
     catalogue_credential: Option<CatalogueCredential>,
 }
 
@@ -184,11 +190,25 @@ impl Client {
         .map_err(|_| Error::timeout("MCP catalogue connection timed out."))?
     }
 
-    pub(crate) async fn negotiate_catalog_refresh(&mut self) -> Result<()> {
+    pub(crate) async fn negotiate_http(&mut self) -> Result<()> {
         if !self.probe_modern().await? {
-            self.open_legacy_session().await?;
+            self.negotiate_legacy_http().await?;
         }
         Ok(())
+    }
+
+    async fn negotiate_legacy_http(&mut self) -> Result<()> {
+        if self.has_advertised_oauth() {
+            // Retain the modern response's OAuth metadata even if legacy initialize stalls.
+            tokio::time::timeout(
+                ADVERTISED_LEGACY_NEGOTIATION_LIMIT,
+                self.open_legacy_session(),
+            )
+            .await
+            .map_err(|_| Error::gateway_timeout("MCP legacy initialization timed out."))?
+        } else {
+            self.open_legacy_session().await
+        }
     }
 
     pub(crate) async fn connect_authorized(
@@ -259,6 +279,7 @@ impl Client {
             authorization,
             transport,
             capabilities: json!({}),
+            server_info: None,
             protocol: protocol.into(),
             sequence: 0,
         }
@@ -293,12 +314,53 @@ impl Client {
                     .invalidate_matching(&id, revision, credentials);
             }));
         }
-        let mut client = Self::new(transport, MODERN, authorization);
-        match client.probe_modern().await {
-            Ok(true) => Ok(client),
-            Ok(false) => client.initialize_legacy(s, server, secrets).await,
+        Self::new(transport, MODERN, authorization)
+            .negotiate(s, server, secrets)
+            .await
+    }
+
+    /// Opens an HTTP client that never uses stored credentials and keeps auth
+    /// challenges from the upstream requests it makes.
+    pub(crate) fn anonymous(server: &McpServer, authorize: Authorization) -> Result<Self> {
+        if !server.is_http() {
+            return Err(Error::bad("Anonymous inspection requires HTTP."));
+        }
+        let mut http = HttpTransport::new(server, "");
+        http.auth_challenge = Some(HeaderMap::new());
+        http.response_budget = Some(MAX_CATALOG_BYTES);
+        Ok(Self::new(Transport::Http(http), MODERN, Some(authorize)))
+    }
+
+    pub(crate) fn auth_challenge(&self) -> Option<&HeaderMap> {
+        match &self.transport {
+            Transport::Http(http) => http.auth_challenge.as_ref(),
+            Transport::Stdio(_) => None,
+        }
+    }
+
+    pub(crate) fn has_advertised_oauth(&self) -> bool {
+        self.auth_challenge()
+            .is_some_and(crate::mcp_oauth::has_oauth_advertisement)
+    }
+
+    pub(crate) fn take_auth_challenge(&mut self) -> HeaderMap {
+        match &mut self.transport {
+            Transport::Http(http) => http.auth_challenge.take().unwrap_or_default(),
+            Transport::Stdio(_) => HeaderMap::new(),
+        }
+    }
+
+    async fn negotiate(
+        mut self,
+        s: &Service,
+        server: &McpServer,
+        secrets: &McpSecrets,
+    ) -> Result<Self> {
+        match self.probe_modern().await {
+            Ok(true) => Ok(self),
+            Ok(false) => self.initialize_legacy(s, server, secrets).await,
             Err(error) => {
-                client.close().await;
+                self.close().await;
                 Err(error)
             }
         }
@@ -316,6 +378,8 @@ impl Client {
                     return Err(unsupported_version());
                 }
                 self.capabilities = discovery["capabilities"].clone();
+                self.server_info =
+                    Some(discovery["_meta"]["io.modelcontextprotocol/serverInfo"].clone());
                 Ok(true)
             }
             Err(error) if [401, 403].contains(&error.status) || upstream_access_denied(&error) => {
@@ -362,7 +426,17 @@ impl Client {
         }
         self.protocol = version.into();
         self.capabilities = result["capabilities"].clone();
-        self.notify("notifications/initialized", json!({})).await
+        self.server_info = Some(result["serverInfo"].clone());
+        let advertised = self.has_advertised_oauth();
+        let notification = self.notify("notifications/initialized", json!({}));
+        if advertised {
+            // A successful initialize can publish the first usable OAuth advertisement.
+            tokio::time::timeout(ADVERTISED_LEGACY_NEGOTIATION_LIMIT, notification)
+                .await
+                .map_err(|_| Error::gateway_timeout("MCP legacy notification timed out."))?
+        } else {
+            notification.await
+        }
     }
 
     async fn transport(
@@ -377,15 +451,7 @@ impl Client {
                 AuthKind::OAuth => secrets.access_token(),
                 AuthKind::None => "",
             };
-            return Ok(Transport::Http(HttpTransport {
-                url: server.url.clone(),
-                allow_private: server.allow_private_network,
-                bearer: bearer.into(),
-                session: None,
-                response_budget: None,
-                on_access_denied: None,
-                catalogue_credential: None,
-            }));
+            return Ok(Transport::Http(HttpTransport::new(server, bearer)));
         }
         let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
         let env = Environment::from([
@@ -466,6 +532,11 @@ impl Client {
         pages: usize,
     ) -> Result<Vec<Value>> {
         self.discover_tools(Some((bytes, pages))).await
+    }
+
+    pub(crate) async fn discover_anonymous(&mut self) -> Result<Vec<Value>> {
+        self.discover_catalog(MAX_CATALOG_BYTES, MAX_CATALOG_PAGES)
+            .await
     }
 
     async fn discover_tools(&mut self, mut budget: Option<(usize, usize)>) -> Result<Vec<Value>> {
@@ -569,6 +640,19 @@ fn response_result(reply: &Value, id: u64) -> Result<Value> {
 }
 
 impl HttpTransport {
+    fn new(server: &McpServer, bearer: &str) -> Self {
+        Self {
+            url: server.url.clone(),
+            allow_private: server.allow_private_network,
+            bearer: bearer.into(),
+            session: None,
+            response_budget: None,
+            on_access_denied: None,
+            auth_challenge: None,
+            catalogue_credential: None,
+        }
+    }
+
     fn headers(&self, protocol: &str) -> Result<HeaderMap> {
         headers(&self.bearer, protocol, self.session.as_deref())
     }
@@ -582,6 +666,11 @@ impl HttpTransport {
         let body = serde_json::to_vec(frame)?;
         let session = &mut self.session;
         let on_access_denied = &self.on_access_denied;
+        let auth_challenge = &mut self.auth_challenge;
+        let discovering = matches!(
+            &frame.message,
+            Message::Request { method, .. } if matches!(method.as_str(), "server/discover" | "initialize")
+        );
         let response = network::fetch_with_response_limit(
             &self.url,
             Method::POST,
@@ -591,6 +680,22 @@ impl HttpTransport {
             self.response_budget,
             |status, headers| {
                 report_access_denied(on_access_denied, status);
+                if (matches!(status, 401 | 403) || (discovering && (200..300).contains(&status)))
+                    && headers.contains_key(WWW_AUTHENTICATE)
+                    && let Some(challenge) = auth_challenge
+                {
+                    let mut observed = HeaderMap::new();
+                    for value in headers.get_all(WWW_AUTHENTICATE) {
+                        observed.append(WWW_AUTHENTICATE, value.clone());
+                    }
+                    // A protected request may return only a realm after discovery advertised
+                    // the metadata URL. Prefer the latest challenge that carries that URL.
+                    if crate::mcp_oauth::has_oauth_advertisement(&observed)
+                        || !crate::mcp_oauth::has_oauth_advertisement(challenge)
+                    {
+                        *challenge = observed;
+                    }
+                }
                 if legacy_initialize
                     && (200..300).contains(&status)
                     && let Some(value) = headers
@@ -601,6 +706,13 @@ impl HttpTransport {
                     // even if the initialize body times out or is too large.
                     *session = Some(value.to_owned());
                 }
+                // Once anonymous negotiation has a usable OAuth advertisement,
+                // reserve time to verify it and close any allocated session.
+                (discovering
+                    && auth_challenge
+                        .as_ref()
+                        .is_some_and(crate::mcp_oauth::has_oauth_advertisement))
+                .then_some(ADVERTISED_LEGACY_NEGOTIATION_LIMIT)
             },
         )
         .await?;
@@ -682,7 +794,10 @@ impl HttpTransport {
                 None,
                 self.allow_private,
                 self.response_budget.map(|_| 4096),
-                |status, _| report_access_denied(&self.on_access_denied, status),
+                |status, _| {
+                    report_access_denied(&self.on_access_denied, status);
+                    None
+                },
             ),
         )
         .await;

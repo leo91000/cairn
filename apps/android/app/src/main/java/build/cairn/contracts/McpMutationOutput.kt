@@ -5,7 +5,12 @@ import kotlinx.serialization.Serializable
 
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
-data class McpMutationOutput(val completed: Boolean) {
-
-    init {}
+data class McpMutationOutput(
+    val completed: Boolean,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val revision: Long? = null,
+) {
+    init {
+        revision?.let { require(it in 0L..9007199254740991L) }
+    }
 }

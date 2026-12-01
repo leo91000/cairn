@@ -7,8 +7,16 @@ import type { Transport } from './Transport'
 export interface McpView {
   hasToken: boolean
   hasClientSecret: boolean
+  /**
+   * Whether OAuth tokens are stored. Older installations omit this field.
+   */
+  signedIn?: boolean
   envKeys: Array<string>
   callbackUrl: string
+  /**
+   * This create request returned a connection committed by an earlier attempt.
+   */
+  replayedCreation?: boolean
   id: string
   name: string
   transport: Transport

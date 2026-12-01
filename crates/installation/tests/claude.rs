@@ -1087,6 +1087,124 @@ fn explicit_provider_and_sandbox_arguments_preserve_boundaries() {
     assert!(a.contains(&"--strict-mcp-config".into()));
 }
 
+#[tokio::test]
+async fn selected_claude_command_mcp_tools_filter_the_live_catalogue_and_calls() {
+    verify_stdio_tool_selection(false).await;
+    verify_stdio_tool_selection(true).await;
+}
+
+async fn verify_stdio_tool_selection(use_sockets: bool) {
+    use std::{
+        os::{fd::OwnedFd, unix::net::UnixStream as StdUnixStream},
+        process::Stdio,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+        net::UnixStream,
+    };
+
+    let root = TempDir::new().unwrap();
+    let selection = root.path().join("tools.json");
+    std::fs::write(&selection, r#"["read"]"#).unwrap();
+    let fixture = r#"
+        const readline = require('node:readline')
+        const requests = readline.createInterface({ input: process.stdin })
+        requests.on('line', line => {
+          const request = JSON.parse(line)
+          const result = request.method === 'tools/list'
+            ? { tools: [{ name: 'read' }, { name: 'new_write' }], nextCursor: 'page-2' }
+            : { content: [{ type: 'text', text: request.params.large ? 'x'.repeat(2_000_001) : request.params.name }] }
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\n')
+        })
+    "#;
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"));
+    command
+        .arg("mcp-stdio-allowlist")
+        .arg(&selection)
+        .args(["node", "--eval", fixture])
+        .kill_on_drop(true);
+    let sockets = if use_sockets {
+        let (input, child_input) = StdUnixStream::pair().unwrap();
+        let (output, child_output) = StdUnixStream::pair().unwrap();
+        input.set_nonblocking(true).unwrap();
+        output.set_nonblocking(true).unwrap();
+        command
+            .stdin(Stdio::from(OwnedFd::from(child_input)))
+            .stdout(Stdio::from(OwnedFd::from(child_output)));
+        Some((input, output))
+    } else {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        None
+    };
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let (mut input, output): (Box<dyn AsyncWrite + Unpin>, Box<dyn AsyncRead + Unpin>) =
+        if let Some((input, output)) = sockets {
+            (
+                Box::new(UnixStream::from_std(input).unwrap()),
+                Box::new(UnixStream::from_std(output).unwrap()),
+            )
+        } else {
+            (
+                Box::new(child.stdin.take().unwrap()),
+                Box::new(child.stdout.take().unwrap()),
+            )
+        };
+    let mut output = BufReader::new(output).lines();
+    for (request, expected) in [
+        (
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": [{ "name": "read" }], "nextCursor": "page-2" } }),
+        ),
+        (
+            json!({ "jsonrpc": "2.0", "id": "future", "method": "tools/call", "params": { "name": "new_write" } }),
+            json!({ "jsonrpc": "2.0", "id": "future", "error": { "code": -32602, "message": "This MCP tool is not enabled." } }),
+        ),
+        (
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "read" } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "result": { "content": [{ "type": "text", "text": "read" }] } }),
+        ),
+    ] {
+        input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(5), output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+    }
+    let large = json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "read", "large": true },
+    });
+    input
+        .write_all(format!("{large}\n").as_bytes())
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), output.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let response: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .map(str::len),
+        Some(2_000_001)
+    );
+    input.shutdown().await.unwrap();
+    drop(input);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+}
+
 fn plan_turn(root: &TempDir) -> Value {
     let mut p = plan(root, "fixture:plan-turn");
     // Chat plans make every plan turn read-only, including YOLO agents' turns.

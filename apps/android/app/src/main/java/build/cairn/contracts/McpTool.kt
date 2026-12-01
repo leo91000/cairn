@@ -6,6 +6,8 @@ import kotlinx.serialization.Serializable
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class McpTool(
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val annotations: McpToolAnnotations? = null,
     val description: String?,
     val inputSchema: kotlinx.serialization.json.JsonElement?,
     val name: String,

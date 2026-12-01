@@ -1251,16 +1251,20 @@ pub async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
             if s.mcps.capture_native_callback(s, &parameters).await? {
                 return Ok(json!({ "result": "native" }));
             }
-            let result = s
+            let outcome = s
                 .mcps
-                .callback(s, &parameters, oauth_binding(input)?)
+                .callback_outcome(s, &parameters, oauth_binding(input)?)
                 .await?;
-            Ok(json!({ "result": result }))
+            Ok(json!({
+                "result": outcome.result,
+                "connectionId": outcome.connection_id,
+            }))
         }
         _ => {
             let (name, body) = match (input.method.as_str(), segments.as_slice()) {
                 ("GET", ["mcps"]) => ("list_mcps", json!({})),
                 ("POST", ["mcps"]) => ("create_mcp", input.body.clone()),
+                ("POST", ["mcps", "probe"]) => ("probe_mcp", input.body.clone()),
                 ("PUT", ["mcps", id]) => {
                     let command: cairn_contracts::UpdateMcpInput =
                         serde_json::from_value(input.body.clone())
@@ -1272,6 +1276,15 @@ pub async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
                 }
                 ("DELETE", ["mcps", id]) => ("delete_mcp", json!({"id":id})),
                 ("POST", ["mcps", id, "test"]) => ("test_mcp", json!({"id":id})),
+                ("POST", ["mcps", id, "test-at-revision"]) => {
+                    let command: cairn_contracts::TestMcpAtRevisionInput =
+                        serde_json::from_value(input.body.clone())
+                            .map_err(|e| Error::bad(e.to_string()))?;
+                    if command.id != *id {
+                        return Err(Error::bad("Connection identity does not match the path."));
+                    }
+                    ("test_mcp", input.body.clone())
+                }
                 ("POST", ["mcps", id, "disconnect"]) => ("disconnect_mcp", json!({"id":id})),
                 ("POST", ["mcps", id, "connect"]) => {
                     let mut body = input.body.clone();

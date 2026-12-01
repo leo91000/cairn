@@ -256,7 +256,8 @@ jobs:
     needs: resolve
     if: always() && !cancelled() && inputs.ci-diagnostic != 'native' && (inputs.ci-diagnostic == 'backend' || inputs.backend-only == true || (needs.resolve.result == 'success' && (inputs.backend-qualification == 'backend-migration' || needs.resolve.outputs.reuse != 'true' || github.ref == 'refs/heads/main')))
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Keep time for the post-test namespace qualification and doctests after a cold build.
+    timeout-minutes: ${{ inputs.ci-diagnostic == 'backend' && 30 || 40 }}
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
