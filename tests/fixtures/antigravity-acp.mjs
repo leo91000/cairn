@@ -55,6 +55,19 @@ async function main() {
       else if (request.method === 'session/prompt') {
         const text = request.params.prompt.map(block => block.text).join('\n')
         const update = update => send({ method: 'session/update', params: { sessionId, update } })
+        const hold = () => {
+          interruptedPrompt = {
+            id: request.id,
+            step: text.includes('fixture:late-acp-step'),
+            stopReason: /fixture:late-acp-stop=(\w+)/.exec(text)?.[1]
+              ?? (text.includes('fixture:late-acp-completion') ? 'end_turn' : 'cancelled'),
+            wait: text.includes('fixture:late-acp-step-without-reply'),
+            permission: text.includes('fixture:acp-permission-on-stop'),
+            warning: text.includes('fixture:late-acp-warning'),
+          }
+          appendFileSync('acp-accepted-steering', 'received\n')
+        }
+
         if (text.includes('fixture:acp-oauth') || text.startsWith('Your access was renewed after an expired token.')) {
           appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
           const expired = path.join(directory, 'expired-fixture-token')
@@ -136,6 +149,28 @@ async function main() {
           })
           update({
             sessionUpdate: 'tool_call',
+            toolCallId: 'oversized-error',
+            kind: 'read',
+            name: 'read_file',
+            status: 'failed',
+            rawInput: { Path: 'oversized.txt' },
+            rawOutput: `${'x'.repeat(2040)}private-fixture-value`,
+          })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'late-command',
+            kind: 'execute',
+            name: 'run_command',
+            status: 'completed',
+            rawInput: { CommandLine: 'printf late-tool' },
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'late-command',
+            rawOutput: { output: 'late command output' },
+          })
+          update({
+            sessionUpdate: 'tool_call',
             toolCallId: 'mcp',
             kind: 'other',
             name: 'call_mcp_tool',
@@ -152,16 +187,20 @@ async function main() {
           })
           respond({ stopReason: 'end_turn' })
         }
-        else if (text.includes('fixture:hold-acp-steer')) {
-          interruptedPrompt = {
-            id: request.id,
-            step: text.includes('fixture:late-acp-step'),
-            stopReason: /fixture:late-acp-stop=(\w+)/.exec(text)?.[1]
-              ?? (text.includes('fixture:late-acp-completion') ? 'end_turn' : 'cancelled'),
-            wait: text.includes('fixture:late-acp-step-without-reply'),
-            permission: text.includes('fixture:acp-permission-on-stop'),
+        else if (text.includes('fixture:acp-retry-before-ack')) {
+          appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
+          const refused = path.join(directory, 'first-acp-refusal')
+          if (existsSync(refused)) {
+            hold()
           }
-          appendFileSync('acp-accepted-steering', 'received\n')
+          else {
+            writeFileSync(refused, '')
+            process.stderr.write(`AGY_ERROR: ${JSON.stringify(capacity)}\n`)
+            send({ id: request.id, error: { code: -32603, message: 'Synthetic capacity' } })
+          }
+        }
+        else if (text.includes('fixture:hold-acp-steer')) {
+          hold()
         }
         else if (text.includes('fixture:accept-acp-steer')) {
           appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
@@ -362,6 +401,16 @@ async function main() {
 
         await new Promise(resolve => setTimeout(resolve, 50))
         writeFileSync('acp-cancellation-reply', '')
+        if (interruptedPrompt.warning) {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${warning}\n` } },
+            },
+          })
+        }
+
         if (interruptedPrompt.step) {
           send({
             method: 'session/update',

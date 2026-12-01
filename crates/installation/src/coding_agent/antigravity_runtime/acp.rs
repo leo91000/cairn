@@ -349,6 +349,16 @@ impl Session {
         // The caller bounds this drain when the agent does not respond.
         while let Ok(Some(message)) = self.client.receive().await {
             match message {
+                Message::Reply { id, result } if id == prompt_id => {
+                    // This proof is independent of stderr and survives a slow
+                    // or missing diagnostic record.
+                    if let Ok(result) = result
+                        && let Ok((_, _, acknowledged)) = prompt_stop(&result)
+                    {
+                        *admitted |= acknowledged;
+                    }
+                    return;
+                }
                 Message::Request { id, method, .. } if method == "session/request_permission" => {
                     let result = Ok(json!({ "outcome": { "outcome": "cancelled" } }));
                     if self.client.reply(id, result).await.is_err() {
@@ -356,8 +366,6 @@ impl Session {
                     }
                 }
                 message => {
-                    let terminal =
-                        matches!(&message, Message::Reply { id, .. } if *id == prompt_id);
                     let Ok(events) = self.events(message).await else {
                         return;
                     };
@@ -365,9 +373,6 @@ impl Session {
                         Event::Step(_) => true,
                         Event::Result { acknowledged, .. } => *acknowledged,
                     });
-                    if terminal {
-                        return;
-                    }
                 }
             }
         }
@@ -470,13 +475,18 @@ impl Session {
                         });
                         let call = &mut tool.fields;
                         if matches!(text(call, "status"), "completed" | "failed") {
-                            // A late content update can carry the file diff after
-                            // the tool ended. The tool item itself is already closed.
                             update["status"] = call["status"].clone();
-                            return Ok(file_changes(tool.index, &update, &mut tool.file_changes)
+                            if !updates_tool_activity(&update) {
+                                // Diff-only updates have their own activity item.
+                                return Ok(file_changes(
+                                    tool.index,
+                                    &update,
+                                    &mut tool.file_changes,
+                                )
                                 .into_iter()
                                 .map(Event::Step)
                                 .collect());
+                            }
                         }
                         for (name, value) in update.as_object().into_iter().flatten() {
                             if !value.is_null() {
@@ -493,16 +503,15 @@ impl Session {
                             ));
                         }
 
-                        let mut events = vec![Event::Step(tool_step(tool.index, call))];
-                        if let Some(changes) =
-                            file_changes(tool.index, call, &mut tool.file_changes)
-                        {
-                            events.push(Event::Step(changes));
-                        }
+                        let step = tool_step(tool.index, call);
+                        let changes = file_changes(tool.index, call, &mut tool.file_changes);
                         if terminal {
-                            *call = json!({ "status": call["status"].take() });
+                            *call = completed_tool_metadata(call, &step);
                         }
-                        return Ok(events);
+                        return Ok(std::iter::once(step)
+                            .chain(changes)
+                            .map(Event::Step)
+                            .collect());
                     }
                     // A thought is evidence of execution but is not user output.
                     "agent_thought_chunk" => json!({ "step_type": "checkpoint" }),
@@ -537,25 +546,10 @@ impl Session {
                         _ => {}
                     }
                 }
-                let acknowledged = result
-                    .as_ref()
-                    .is_ok_and(|result| result["stopReason"] != "cancelled");
-                let (status, error) = match &result {
-                    Ok(result) => match result["stopReason"].as_str() {
-                        Some("end_turn") => ("SUCCESS", ""),
-                        Some("max_tokens") => ("ERROR", "Antigravity reached its output limit."),
-                        Some("cancelled") => ("ERROR", "Antigravity cancelled this prompt."),
-                        Some("max_turn_requests" | "refusal") => {
-                            ("ERROR", "Antigravity stopped before completing the prompt.")
-                        }
-                        _ => {
-                            return Err(Error::bad_gateway(
-                                "Antigravity returned an invalid ACP prompt result.",
-                            ));
-                        }
-                    },
+                let (status, error, acknowledged) = match &result {
+                    Ok(result) => prompt_stop(result)?,
                     // JSON-RPC error messages are not native provider diagnostics.
-                    Err(_) => ("ERROR", ""),
+                    Err(_) => ("ERROR", "", false),
                 };
                 let mut events = Vec::new();
                 let mut refusal = None;
@@ -616,6 +610,25 @@ impl Session {
         }
         Ok(Vec::new())
     }
+}
+
+fn prompt_stop(result: &Value) -> Result<(&'static str, &'static str, bool)> {
+    let outcome = match result["stopReason"].as_str() {
+        Some("end_turn") => ("SUCCESS", "", true),
+        Some("max_tokens") => ("ERROR", "Antigravity reached its output limit.", true),
+        Some("cancelled") => ("ERROR", "Antigravity cancelled this prompt.", false),
+        Some("max_turn_requests" | "refusal") => (
+            "ERROR",
+            "Antigravity stopped before completing the prompt.",
+            true,
+        ),
+        _ => {
+            return Err(Error::bad_gateway(
+                "Antigravity returned an invalid ACP prompt result.",
+            ));
+        }
+    };
+    Ok(outcome)
 }
 
 fn executor_warning(delta: &str) -> Option<&str> {
@@ -744,6 +757,74 @@ fn answer_step(index: i64, state: &str, delta: &str) -> Value {
     })
 }
 
+fn native_file_tool(call: &Value, name: &str) -> bool {
+    !matches!(name, "call_mcp_tool" | "run_command")
+        && (matches!(
+            text(call, "kind"),
+            "read" | "edit" | "delete" | "move" | "search"
+        ) || matches!(
+            name,
+            "read_file" | "view_file" | "write_file" | "replace_file_content"
+        ))
+}
+
+fn updates_tool_activity(update: &Value) -> bool {
+    [
+        "title",
+        "name",
+        "kind",
+        "args",
+        "rawInput",
+        "rawOutput",
+        "locations",
+    ]
+    .into_iter()
+    .any(|name| !update[name].is_null())
+        || update["content"].as_array().is_some_and(|content| {
+            content.is_empty() || content.iter().any(|item| item["type"] != "diff")
+        })
+}
+
+fn completed_tool_metadata(call: &Value, step: &Value) -> Value {
+    // Keep only enough bounded metadata to project sparse late updates.
+    // File parameters use the path-only projection and diff bodies are dropped.
+    let file_tool = native_file_tool(call, text(step, "tool_name"));
+    let mut remaining = 2048;
+    let mut retained = serde_json::Map::new();
+    for name in [
+        "status",
+        "name",
+        "kind",
+        "title",
+        "args",
+        "rawInput",
+        "rawOutput",
+        "content",
+    ] {
+        let value = match name {
+            "args" if file_tool => &step["tool_info"]["parameters"],
+            "rawOutput" if file_tool => &step["tool_info"]["error"]["message"],
+            "rawInput" | "content" if file_tool => continue,
+            "content"
+                if call["content"]
+                    .as_array()
+                    .is_some_and(|content| content.iter().any(|item| item["type"] == "diff")) =>
+            {
+                continue;
+            }
+            _ => &call[name],
+        };
+        if !value.is_null() {
+            let bytes = name.len() + value.to_string().len() + 4;
+            if bytes <= remaining {
+                retained.insert(name.into(), value.clone());
+                remaining -= bytes;
+            }
+        }
+    }
+    retained.into()
+}
+
 fn tool_step(index: i64, call: &Value) -> Value {
     let input = &call["rawInput"];
     let name = match text(call, "name") {
@@ -761,14 +842,7 @@ fn tool_step(index: i64, call: &Value) -> Value {
     } else {
         json!({})
     };
-    let file_tool = !matches!(name, "call_mcp_tool" | "run_command")
-        && (matches!(
-            text(call, "kind"),
-            "read" | "edit" | "delete" | "move" | "search"
-        ) || matches!(
-            name,
-            "read_file" | "view_file" | "write_file" | "replace_file_content"
-        ));
+    let file_tool = native_file_tool(call, name);
     if file_tool {
         // Native file tools expose full bodies and diffs through ACP. Keep
         // the paths in activity and leave the contents in native history.
@@ -820,7 +894,12 @@ fn tool_step(index: i64, call: &Value) -> Value {
         // The native failure string explains rejected parameters and I/O errors.
         // The worker redacts it before saving the activity.
         let guidance = call["rawOutput"].as_str().unwrap_or_default();
-        json!({ "message": &guidance[..guidance.floor_char_boundary(2048)] })
+        let guidance = if guidance.len() <= 2048 {
+            guidance
+        } else {
+            "Antigravity reported a file tool error."
+        };
+        json!({ "message": guidance })
     } else {
         json!({ "message": output.as_str().unwrap_or_default() })
     };

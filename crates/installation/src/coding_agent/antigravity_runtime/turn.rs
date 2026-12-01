@@ -46,6 +46,8 @@ struct Receipt {
     delivered: HashSet<String>,
     previously_delivered: HashSet<String>,
     operational_notices: HashSet<String>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    admitted_acp_notices: HashSet<String>,
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed_attempt: Option<String>,
@@ -53,6 +55,8 @@ struct Receipt {
     acp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_submission_acp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_acp_admission: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acp_prepared_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -694,11 +698,19 @@ impl Turn<'_> {
     }
 
     async fn deliver(&mut self, id: &str) -> Result<()> {
-        if self.receipt.operational_notices.contains(id) {
-            return Ok(());
+        let acp_admitted = self.receipt.pending_acp_admission.as_deref() == Some(id);
+        let operational = self.receipt.operational_notices.contains(id);
+        if acp_admitted {
+            self.receipt.pending_acp_admission = None;
+            if operational {
+                self.receipt.admitted_acp_notices.insert(id.into());
+            }
         }
-        if self.receipt.delivered.insert(id.into()) {
+        let chat_delivered = !operational && self.receipt.delivered.insert(id.into());
+        if acp_admitted || chat_delivered {
             self.receipt.save(&self.receipt_path).await?;
+        }
+        if chat_delivered {
             emit(
                 &self.events,
                 json!({ "type": "chat.delivered", "messageId": id }),
@@ -732,10 +744,14 @@ impl Turn<'_> {
         let previous_refusal = self.receipt.acp_refusal.take();
         let previous_acp = self.receipt.acp;
         let previous_transport = self.receipt.last_submission_acp;
+        let previous_admission = self.receipt.pending_acp_admission.clone();
         if self.receipt.submissions.is_empty() || acp_prompt.is_some() {
             self.receipt.acp = acp_prompt.is_some();
         }
         self.receipt.last_submission_acp = Some(acp_prompt.is_some());
+        if acp_prompt.is_some() {
+            self.receipt.pending_acp_admission = Some(id.into());
+        }
         self.receipt.submissions.push(id.into());
         self.receipt.save(&self.receipt_path).await?;
         if acp_prompt.is_some() {
@@ -748,6 +764,7 @@ impl Turn<'_> {
             self.receipt.acp_refusal = previous_refusal;
             self.receipt.acp = previous_acp;
             self.receipt.last_submission_acp = previous_transport;
+            self.receipt.pending_acp_admission = previous_admission;
             self.receipt.save(&self.receipt_path).await?;
             return Err(Error::bad_gateway(STOPPED));
         }
@@ -848,7 +865,7 @@ impl Turn<'_> {
         self.replayable = false;
         if self.finished.contains(&index) {
             if matches!(self.transport, Transport::Acp(_))
-                && step["step_type"] == "file_change"
+                && matches!(text(step, "step_type"), "file_change" | "tool")
                 && let Some(item) = step_item(&self.item_id(index), step, "")
             {
                 emit(
@@ -1222,11 +1239,15 @@ async fn execute(
     if let Some(receipt) = saved.as_ref().filter(|receipt| {
         manual_resume
             && receipt.acp
-            && receipt.submissions.iter().any(|id| {
-                id != initial
-                    && !receipt.delivered.contains(id)
-                    && !receipt.operational_notices.contains(id)
-            })
+            && (receipt
+                .pending_acp_admission
+                .as_ref()
+                .is_some_and(|id| !receipt.operational_notices.contains(id))
+                || receipt.submissions.iter().any(|id| {
+                    id != initial
+                        && !receipt.delivered.contains(id)
+                        && !receipt.operational_notices.contains(id)
+                }))
     }) {
         // Stop can requeue a message that agy accepted before it streamed an
         // acknowledgement. The saved conversation cannot settle that delivery.
@@ -1433,12 +1454,7 @@ async fn execute(
             submitted: receipt
                 .delivered
                 .iter()
-                .chain(
-                    receipt
-                        .submissions
-                        .iter()
-                        .filter(|id| receipt.operational_notices.contains(*id)),
-                )
+                .chain(receipt.admitted_acp_notices.iter())
                 .cloned()
                 .collect(),
             replayable,
@@ -1714,8 +1730,15 @@ async fn drive_acp(
             biased;
             () = cancel.cancelled() => {
                 let mut admitted = false;
-                let _ = tokio::time::timeout(Duration::from_millis(800), session.cancel(&mut admitted)).await;
-                if admitted && let Some(id) = turn.unconfirmed.pop_front() {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    session.cancel(&mut admitted),
+                )
+                .await;
+
+                if admitted
+                    && let Some(id) = turn.unconfirmed.pop_front()
+                {
                     turn.deliver(&id).await?;
                 }
                 return Err(Error::bad_gateway(STOPPED));
@@ -1728,8 +1751,11 @@ async fn drive_acp(
             message = session.receive() => {
                 let Some(message) = message? else {
                     let diagnostic = receive_acp_diagnostics(errors).await;
-                    return turn.report_failure(diagnostic.verified_error(), "", true, Refusal::Unknown).await;
+                    return turn
+                        .report_failure(diagnostic.verified_error(), "", true, Refusal::Unknown)
+                        .await;
                 };
+
                 for event in session.events(message).await? {
                     match event {
                         acp::Event::Step(step) => {
@@ -1740,7 +1766,11 @@ async fn drive_acp(
                             }
                             turn.on_step(&step).await?;
                         }
-                        acp::Event::Result { mut result, diagnostic, acknowledged } => {
+                        acp::Event::Result {
+                            mut result,
+                            diagnostic,
+                            acknowledged,
+                        } => {
                             let structured = if result["status"] == "ERROR" {
                                 receive_acp_diagnostics(errors).await
                             } else {
@@ -1750,21 +1780,31 @@ async fn drive_acp(
                             // on its own unless stderr also verified the ACP warning.
                             let native_error = structured.verified_error();
                             let verified_structured = native_error.is_some_and(|error| {
-                                failure::confirms_provider_failure(error) || expired_token(Some(error), "")
+                                failure::confirms_provider_failure(error)
+                                    || expired_token(Some(error), "")
                             });
                             let warning = match &diagnostic {
-                                Some(acp::NativeWarning::Complete(warning)) => Some(json!({ "short_error": warning })),
+                                Some(acp::NativeWarning::Complete(warning)) => {
+                                    Some(json!({ "short_error": warning }))
+                                }
                                 _ => None,
                             };
-                            let warning = warning.as_ref().filter(|error| failure::well_formed_acp_diagnostic(error));
+                            let warning = warning
+                                .as_ref()
+                                .filter(|error| failure::well_formed_acp_diagnostic(error));
                             let damaged_warning = diagnostic.is_some() && warning.is_none();
                             if damaged_warning {
                                 result["error"] = Value::Null;
                             }
-                            let complete = !structured.damaged && !damaged_warning
+
+                            let complete = !structured.damaged
+                                && !damaged_warning
                                 && (verified_structured || warning.is_some());
                             let error = native_error.or(warning);
-                            let finished = turn.on_result(&result, error, complete, acknowledged || complete).await?;
+                            let finished = turn
+                                .on_result(&result, error, complete, acknowledged || complete)
+                                .await?;
+
                             if turn.renew {
                                 return Ok(Outcome::Renew);
                             }
@@ -1844,8 +1884,13 @@ async fn drive(
                             DiagnosticRead::default()
                         };
                         // A delayed diagnostic may prohibit replay or require a longer wait.
-                        let complete = stdout_complete && !diagnostic.damaged && !diagnostic.timed_out;
-                        if turn.on_result(&event["result"], diagnostic.error.as_ref(), complete, true).await? {
+                        let complete = stdout_complete
+                            && !diagnostic.damaged
+                            && !diagnostic.timed_out;
+                        if turn
+                            .on_result(&event["result"], diagnostic.error.as_ref(), complete, true)
+                            .await?
+                        {
                             turn.poll_inbox(errors).await?;
                             if turn.unanswered.is_empty() {
                                 turn.complete().await?;

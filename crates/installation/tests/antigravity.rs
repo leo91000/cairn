@@ -1581,6 +1581,7 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
         let event = event.to_string();
         assert!(!event.contains("synthetic-read-body"));
         assert!(!event.contains("synthetic-write-body"));
+        assert!(!event.contains("private-"));
     }
     let tools = completed(&events, "mcp_tool_call");
     for (name, path) in [("read_file", "read.txt"), ("write_file", "write.txt")] {
@@ -1593,10 +1594,27 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
     }
     let failed = tools
         .iter()
-        .find(|tool| tool["status"] == "failed")
+        .find(|tool| tool["arguments"]["Path"] == "missing.txt")
         .unwrap();
     assert_eq!(failed["error"], "File missing.txt was not found");
     assert!(failed["result"].is_null());
+    let oversized = tools
+        .iter()
+        .find(|tool| tool["arguments"]["Path"] == "oversized.txt")
+        .unwrap();
+    assert_eq!(
+        oversized["error"],
+        "Antigravity reported a file tool error."
+    );
+    let commands = completed(&events, "command_execution");
+    assert_eq!(commands[0]["aggregated_output"], "");
+    let late = events
+        .iter()
+        .find(|event| event["type"] == "item.updated" && event["item"]["id"] == commands[0]["id"])
+        .unwrap();
+    assert_eq!(late["item"]["command"], "printf late-tool");
+    assert_eq!(late["item"]["status"], "completed");
+    assert_eq!(late["item"]["aggregated_output"], "late command output");
     let mcp = tools
         .iter()
         .find(|tool| tool["server"] == "fixture")
@@ -1763,6 +1781,11 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         (false, "fixture:late-acp-stop=refusal", true),
         (false, "fixture:late-acp-stop=max_tokens", true),
         (false, "fixture:late-acp-stop=max_turn_requests", true),
+        (
+            false,
+            "fixture:late-acp-warning fixture:late-acp-completion",
+            true,
+        ),
         (false, "fixture:late-acp-step-without-reply", true),
         (false, "fixture:acp-permission-on-stop", false),
     ] {
@@ -1831,6 +1854,59 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         }
         assert_eq!(std::fs::read_to_string(accepted).unwrap(), "received\n");
     }
+}
+
+#[tokio::test]
+async fn an_old_acp_acknowledgement_does_not_authorize_resume_after_a_new_send() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(&root, "gemini-4-neon-high", "fixture:acp-retry-before-ack");
+    let (result, events) = run(&s, input.clone()).await;
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_model_capacity")
+    );
+    assert!(delivered(&events, "initial"));
+    input["sessionId"] = thread(&events).into();
+    input["execution"]["recovery"] = true.into();
+    input["antigravityManualResume"] = true.into();
+
+    let accepted = root.path().join("acp-accepted-steering");
+    let cancel = CancellationToken::new();
+    let stop = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !accepted.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the ACP retry reached the fixture");
+        cancel.cancel();
+    };
+    let ((result, _), ()) = tokio::join!(
+        run_cancellable(&s, input.clone(), cancel.clone(), 256, |_| {}),
+        stop
+    );
+    assert!(result.unwrap_err().message.contains("execution stopped"));
+
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["pendingAcpAdmission"], "initial");
+    assert_eq!(receipt["delivered"], json!(["initial"]));
+    let (result, events) = run(&s, input).await;
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_acp_unconfirmed")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["error"]["requiresFreshInput"] == true)
+    );
+    assert_eq!(records(root.path(), "acp_prompt").len(), 2);
 }
 
 #[tokio::test]
@@ -2581,6 +2657,37 @@ async fn expired_google_tokens_are_renewed_by_the_manager_and_the_turn_relaunche
         std::fs::read_to_string(root.path().join("result.md"))
             .unwrap()
             .contains("Earlier steps in this conversation: 1.")
+    );
+}
+
+#[tokio::test]
+async fn headless_token_renewal_retries_an_unacknowledged_notice() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    sign_in_google(&s).await;
+    let notice = "fixture:agy-expired-before-user-step Disk space is low.";
+    write_inbox(
+        &root,
+        &json!([{ "id": "disk-notice", "text": notice, "operationalNotice": true }]),
+    );
+
+    let (result, events) = run(
+        &s,
+        plan(&root, "gemini-4-neon-high", "Build the status panel."),
+    )
+    .await;
+
+    result.unwrap();
+    assert!(events.iter().any(|event| event["type"] == "turn.completed"));
+    assert!(!delivered(&events, "disk-notice"));
+    let home = native_home(&s);
+    assert_eq!(records(&home, "launch").len(), 2);
+    assert_eq!(
+        records(&home, "message")
+            .iter()
+            .filter(|message| text(message, "content") == notice)
+            .count(),
+        2
     );
 }
 
