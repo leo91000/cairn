@@ -223,8 +223,12 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
     await expect(page).toHaveURL(`${hostedOrigin}/agents`)
     await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible()
+    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
     await expect(page).toHaveURL(`${hostedOrigin}/projects`)
+    await page.goBack()
+    await expect(page).toHaveURL(`${hostedOrigin}/agents`)
+    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
     // Reloading a Settings page preserves the saved workspace return path in tab storage.
     await page.reload()
     await expect(page.getByRole('heading', { name: 'Projects', exact: true, level: 1 })).toBeVisible()

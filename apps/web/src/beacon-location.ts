@@ -91,8 +91,6 @@ export function consumeWorkspaceReturnPath(): string | undefined {
   const raw = url.searchParams.get(workspaceReturnParam)
   if (!raw)
     return undefined
-  url.searchParams.delete(workspaceReturnParam)
-  window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
   try {
     const parsed = new URL(raw, window.location.origin)
     if (parsed.origin !== window.location.origin || parsed.username || parsed.password)

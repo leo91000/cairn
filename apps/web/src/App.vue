@@ -26,6 +26,7 @@ import {
   consumeWorkspaceReturnPath,
   rememberWorkspacePath,
   storedWorkspacePath,
+  workspaceReturnParam,
 } from './beacon-location'
 import { useChatList } from './chat-list'
 import AccountMenu from './components/AccountMenu.vue'
@@ -106,6 +107,13 @@ const integrationSection = computed(() => integrationPage(route.path) && !route.
 const restoredWorkspacePath = consumeWorkspaceReturnPath() ?? storedWorkspacePath(state.accountId, state.installationId)
 const workspacePath = ref(restoredWorkspacePath && !settingsPage(new URL(restoredWorkspacePath, window.location.origin).pathname) ? restoredWorkspacePath : '/')
 rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
+void router.isReady().then(() => {
+  if (workspaceReturnParam in route.query) {
+    const query = { ...route.query }
+    delete query[workspaceReturnParam]
+    void router.replace({ path: route.path, query, hash: route.hash })
+  }
+})
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
 const sidebarBackLink = ref<HTMLAnchorElement>()
@@ -305,16 +313,37 @@ function openShortcuts() {
 }
 
 const snoozeNow = ref(Date.now())
+const lastSnoozeKey = ref<string | null>(null)
 const snoozeDeadline = computed(() => scheduledTimestamp(filSnoozeDate.value, Intl.DateTimeFormat().resolvedOptions().timeZone))
 watch(filSnoozing, (item) => {
   if (!item)
     return
+  lastSnoozeKey.value = item.key
   snoozeNow.value = Date.now()
   const timer = window.setInterval(() => {
     snoozeNow.value = Date.now()
   }, 30_000)
   onWatcherCleanup(() => window.clearInterval(timer))
 })
+
+function snoozeReturnFocus() {
+  const key = lastSnoozeKey.value
+  const visibleFil = [...document.querySelectorAll<HTMLElement>('.fil')]
+    .find(el => el.getClientRects().length > 0)
+  if (!visibleFil)
+    return undefined
+  if (key) {
+    const row = visibleFil.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(key)}"]`)
+    const more = row?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')
+    if (more?.getClientRects().length)
+      return more
+  }
+
+  const toggle = visibleFil.querySelector<HTMLButtonElement>('[data-fil-section] button[aria-expanded]:not(:disabled)')
+  if (toggle?.getClientRects().length)
+    return toggle
+  return visibleFil.querySelector<HTMLButtonElement>('button[aria-label="Filter the Fil"]') ?? undefined
+}
 
 function submitSnooze() {
   const item = filSnoozing.value
@@ -482,7 +511,7 @@ function submitSnooze() {
       </footer>
     </aside>
     <main
-      class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
+      class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 phone:[&.page-default]:[scroll-padding-bottom:calc(6.5rem+env(safe-area-inset-bottom))] [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
       :class="{
         'page-fil': filPage,
         'page-tasks': route.path === '/rules',
@@ -602,7 +631,12 @@ function submitSnooze() {
     @trash="openTrash"
   />
   <ShortcutSheet v-if="shortcutsOpen" @close="shortcutsOpen = false" />
-  <Modal v-if="filSnoozing" title="Snooze conversation" @close="filSnoozing = null">
+  <Modal
+    v-if="filSnoozing"
+    title="Snooze conversation"
+    :return-focus="snoozeReturnFocus"
+    @close="filSnoozing = null"
+  >
     <form class="grid gap-4 p-5" @submit.prevent="submitSnooze">
       <label>Until<input v-model="filSnoozeDate" type="datetime-local" required></label>
       <UiButton type="submit" variant="primary" :disabled="snoozeDeadline === null || snoozeDeadline <= snoozeNow">

@@ -149,6 +149,18 @@ async function copy(value: string) {
   <!-- Wide screens list the sections in the settings sidebar; on phones bare /settings is that list. -->
   <div class="grid min-w-0 grid-cols-1">
     <SettingsNav v-if="!section && phone" variant="page" class="grid" />
+    <section
+      v-if="!section && phone"
+      class="panel border-b border-line overflow-hidden settings-section mt-6 mb-5.5 appearance-section px-0 py-5"
+    >
+      <div class="section-intro flex gap-[13px] items-start mb-6">
+        <div><h2>Appearance</h2></div>
+      </div>
+      <ThemeControl />
+      <p class="appearance-hint text-2xs text-muted mt-4">
+        Saved in this browser. System follows your device’s appearance automatically.
+      </p>
+    </section>
     <div v-if="panelInitialized" v-show="section || !phone" class="min-w-0">
       <UiButton
         v-if="section"

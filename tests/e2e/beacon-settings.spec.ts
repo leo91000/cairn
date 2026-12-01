@@ -456,6 +456,7 @@ test('resizing bare settings across 640 px keeps the account panel mounted', asy
   await page.setViewportSize({ width: 390, height: 800 })
   const settingsNav = page.getByRole('navigation', { name: 'Settings sections', exact: true })
   await expect(settingsNav).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Appearance', exact: true })).toBeVisible()
   await expect(report).toBeHidden()
   // Mobile Settings cards draw their keyboard focus ring inside the link so overflow-hidden cannot clip it.
   const runsLink = settingsNav.getByRole('link', { name: 'Runs', exact: true })

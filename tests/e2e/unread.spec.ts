@@ -382,6 +382,15 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await expect(snoozeInput).toHaveValue('2099-05-01T10:30')
   await page.keyboard.press('Escape')
   await expect(snoozeDialog).toHaveCount(0)
+  await expect(page.locator(`aside[aria-label="Sidebar"] [data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })).toBeFocused()
+
+  await page.setViewportSize({ width: 320, height: 550 })
+  await expect(phoneScroller).toBeVisible()
+  const dockBox = await page.getByRole('navigation', { name: 'Quick navigation', exact: true }).boundingBox()
+  const dockFootprint = 550 - dockBox!.y
+  const scrollPaddingBottom = await phoneScroller.evaluate(el => Number.parseFloat(getComputedStyle(el).scrollPaddingBottom))
+  expect(scrollPaddingBottom).toBeGreaterThanOrEqual(dockFootprint)
+  await page.setViewportSize({ width: 680, height: 800 })
 
   // Widening back to desktop while another input (Search rules) holds focus does not steal focus to an old Fil filter.
   await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Rules', exact: true }).click()
