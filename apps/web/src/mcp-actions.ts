@@ -165,12 +165,14 @@ export async function signIn(id: string, revision: number | undefined, stillOnPa
   if (!sameScope())
     return false
   const item = state.mcps.find(entry => entry.id === id)
-  if (!stillOnPage() || item?.revision !== expectedRevision) {
+  const removed = !item && !!original
+  const newer = item && expectedRevision !== undefined && item.revision > expectedRevision
+  if (!stillOnPage() || removed || newer) {
     void refreshMcps().catch(() => {})
     return false
   }
 
-  if (item && item === original) {
+  if (item && item === original && item.revision === expectedRevision) {
     fenceMcpRefresh()
     item.state = 'needs-auth'
   }

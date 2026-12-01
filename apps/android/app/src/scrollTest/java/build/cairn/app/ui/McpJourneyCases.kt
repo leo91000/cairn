@@ -793,7 +793,10 @@ abstract class McpJourneyCases {
             } finally {
                 release.countDown()
             }
-            compose.waitUntil(15000) { !model.state.value.busy }
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy
+            }
             assertTrue(fixture.browserUrls.isEmpty())
             assertTrue(fixture.bodies("POST /mcps/${linear.id}/callback").isEmpty())
         }
@@ -827,11 +830,17 @@ abstract class McpJourneyCases {
                 waitForWrite(fixture, "POST /mcps/${linear.id}/connect")
                 fixture.mcps[0] = linear.copy(auth = "none", revision = linear.revision + 1)
                 compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
-                compose.waitUntil(15000) { model.state.value.mcps.singleOrNull()?.auth == "none" }
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    model.state.value.mcps.singleOrNull()?.auth == "none"
+                }
             } finally {
                 release.countDown()
             }
-            compose.waitUntil(15000) { !model.state.value.busy }
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy
+            }
             assertTrue(fixture.browserUrls.isEmpty())
             assertTrue(fixture.bodies("POST /mcps/${linear.id}/callback").isEmpty())
         }
@@ -2455,6 +2464,27 @@ abstract class McpJourneyCases {
                 !model.state.value.busy
             }
             assertNull(model.state.value.error)
+        }
+
+    @Test
+    fun signInUsesTheSavedRevisionWhenTheListIsBehind() =
+        journey(mcpRoute(linear.id, McpSection.Server), mcps = listOf(linear)) { fixture, _ ->
+            waitForTag("mcp-page")
+            fixture.frozenList = fixture.mcps.toList()
+            compose.onNodeWithText("Nom").performTextReplacement("Linear mis à jour")
+            compose.onNodeWithText("Enregistrer").performClick()
+            waitForWrite(fixture, "PUT /mcps/${linear.id}")
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy
+            }
+            compose.onNodeWithContentDescription("Retour").performClick()
+            waitForText("Linear mis à jour")
+            compose.onNodeWithText("Se connecter").performClick()
+            waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+            val request = fixture.bodies("POST /mcps/${linear.id}/connect").single()
+            assertEquals(JsonPrimitive(linear.revision + 1), request["revision"])
+            assertEquals(listOf(fixture.consentUrl), fixture.browserUrls)
         }
 
     @Test

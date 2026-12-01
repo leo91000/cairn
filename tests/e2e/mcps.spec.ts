@@ -2211,6 +2211,32 @@ test('a lower-revision list does not change the displayed settings or the discar
   expect(await response.json()).toMatchObject({ enabled: false, name: unicodeName, revision: created.revision + 2 })
 })
 
+test('sign-in from a saved connection still works when the list is a revision behind', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const created = await workspace.api('/api/mcps', 'POST', {
+    name: 'OAuth on a stale list',
+    url: 'https://stale-oauth.example.test/mcp',
+    auth: 'oauth',
+    clientId: 'fixture-client',
+  })
+  const provider = `${workspace.url}/current-oauth-provider`
+  await page.route(/\/api\/mcps$/, route => route.fulfill({ json: { mcps: [created] } }))
+  await page.route(`**/mcps/${created.id}/connect`, route => route.fulfill({ json: { url: provider } }))
+  await page.route(provider, route => route.fulfill({ body: 'OAuth provider' }))
+  await page.goto(workspacePath(`/mcps/${created.id}?section=server`))
+  await authenticateWorkspace(page)
+  await page.getByLabel('Name', { exact: true }).fill('Updated OAuth connection')
+  const footer = page.getByRole('region', { name: 'Unsaved changes' })
+  await footer.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(footer).toBeHidden()
+  await expect(page.getByRole('heading', { name: 'Updated OAuth connection', exact: true })).toBeVisible()
+  const request = page.waitForRequest(item => item.url().endsWith(`/mcps/${created.id}/connect`))
+  await page.getByRole('button', { name: 'Actions for Updated OAuth connection' }).click()
+  await page.getByRole('menuitem', { name: 'Sign in', exact: true }).click()
+  expect((await request).postDataJSON().revision).toBe(created.revision + 1)
+  await expect(page).toHaveURL(provider)
+})
+
 test('a replacement token follows its endpoint and automatic tests follow the saved revision', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.setViewportSize({ width: 1200, height: 900 })
