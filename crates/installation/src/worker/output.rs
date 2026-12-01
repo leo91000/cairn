@@ -337,6 +337,40 @@ pub(super) async fn record(
         mark_output_interrupted(checkpoint).await?;
         return Ok(false);
     }
+    if event["type"] == "antigravity.stop_unconfirmed" {
+        if attempt.antigravity_adapter
+            && let Some(execution) = event["attemptId"].as_str().filter(|id| !id.is_empty())
+            && let Some(message) = event["messageId"].as_str().filter(|id| !id.is_empty())
+        {
+            let (id, execution, message) =
+                (id.to_owned(), execution.to_owned(), message.to_owned());
+            checkpoint
+                .decide(move |saved, db| {
+                    let current_attempt = saved
+                        .progress
+                        .as_ref()
+                        .is_some_and(|progress| progress.execution_id == execution);
+                    if current_attempt
+                        && saved.launched_turn.as_deref() == Some(message.as_str())
+                        && db
+                            .run(&id)?
+                            .is_some_and(|run| run["chatExecution"]["messageId"] == message)
+                    {
+                        saved.antigravity_fresh_input_for = Some(message);
+                        db.change_run(
+                            &id,
+                            crate::runs::RunChanges {
+                                resume_available: Some(false),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        return Ok(false);
+    }
     if event["type"] == "runner.start_rejected" {
         let run = s.store.run(id).await?;
         let capacity_rejected = event["capacityRejection"] == true;

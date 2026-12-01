@@ -446,11 +446,19 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
         home.parent().unwrap().display()
     )));
     assert!(shell.contains("unset GEMINI_API_KEY"));
-    let receipt =
-        std::fs::read_to_string(root.path().join("result.antigravity-receipt.json")).unwrap();
+    let receipt_path = root.path().join("result.antigravity-receipt.json");
+    let receipt = std::fs::read_to_string(&receipt_path).unwrap();
     assert!(!receipt.contains(KEY));
 
-    // A completed receipt replays without starting the CLI again.
+    // A completed receipt from the original schema still replays without agy.
+    let mut legacy: Value = serde_json::from_str(&receipt).unwrap();
+    let answer_id = legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("answerItemId")
+        .unwrap();
+    legacy["items"] = json!([{ "id": answer_id, "type": "agent_message", "text": answer }]);
+    std::fs::write(receipt_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     let (tx, mut rx) = mpsc::channel(128);
     let config = Config {
         antigravity_bin: "/nonexistent-agy".into(),
@@ -1824,6 +1832,167 @@ async fn interrupted_headless_turns_keep_their_input_after_an_acp_upgrade() {
 }
 
 #[tokio::test]
+async fn managed_antigravity_stop_relays_late_activity_from_the_same_turn() {
+    use axum::{
+        Json, Router,
+        body::Body,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use futures_util::{StreamExt, stream};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let stopped = CancellationToken::new();
+    let stop_request = stopped.clone();
+    let stop_logs = stopped.clone();
+    let attempt = uuid::Uuid::new_v4().to_string();
+    let turn = uuid::Uuid::new_v4().to_string();
+    let receipt = json!({
+        "attemptId": attempt, "turnId": turn, "generation": "fixture",
+        "code": 143, "logStart": 0, "logEnd": 2,
+    });
+    let frame = |offset, event: Value| {
+        let data = STANDARD.encode(format!("{event}\n"));
+        format!(
+            "{}\n",
+            json!({
+                "type": "log", "offset": offset,
+                "event": { "type": "output", "stderr": false, "data": data },
+            })
+        )
+        .into_bytes()
+    };
+    let initial = frame(1, json!({ "type": "thread.started" }));
+    let late = frame(
+        2,
+        json!({ "type": "chat.delivered", "messageId": "initial" }),
+    );
+    let app = Router::new()
+        .route(
+            "/runs/{attempt}",
+            post(|| async { StatusCode::OK }).delete(move || async move {
+                stop_request.cancel();
+                StatusCode::OK
+            }),
+        )
+        .route(
+            "/runs/{attempt}/turn/{turn}/start",
+            get(|| async { Json(json!({ "offset": 0 })) }),
+        )
+        .route(
+            "/runs/{attempt}/turn/{turn}",
+            get(move || async move {
+                stopped.cancelled().await;
+                Json(receipt)
+            }),
+        )
+        .route(
+            "/runs/{attempt}/logs",
+            get(move || async move {
+                Body::from_stream(
+                    stream::once(async move { Ok::<_, std::io::Error>(initial) }).chain(
+                        stream::once(async move {
+                            stop_logs.cancelled().await;
+                            Ok(late)
+                        }),
+                    ),
+                )
+            }),
+        );
+    let (url, server) = common::serve_locally(app).await;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .args(["runner-client", &attempt])
+        .env("RUNNER_URL", url)
+        .env("RUNNER_TOKEN", "synthetic-stop-relay-token")
+        .env("CAIRN_PROVIDER_TURN", turn)
+        .env("CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN", "1")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap()["type"],
+        "thread.started"
+    );
+    let pid = i32::try_from(child.id().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
+    let tail = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&tail).unwrap()["messageId"],
+        "initial"
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.code(), Some(143));
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_large_completed_acp_answer_replays_from_its_receipt() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(&root, "gemini-4-neon-high", "fixture:large-acp-answer");
+    let (result, events) = run(&s, input.clone()).await;
+    result.unwrap();
+    let answer_id = text(completed(&events, "agent_message").last().unwrap(), "id").to_owned();
+    drop(events);
+
+    let (result, replayed) = run(&s, input).await;
+
+    result.unwrap();
+    let answers = completed(&replayed, "agent_message");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["id"], answer_id);
+    assert_eq!(text(answers[0], "text").len(), 4_100_000);
+    assert_eq!(
+        std::fs::metadata(root.path().join("result.md"))
+            .unwrap()
+            .len(),
+        4_100_000
+    );
+    assert_eq!(records(root.path(), "acp_prompt").len(), 1);
+}
+
+#[tokio::test]
+async fn stderr_only_acp_quota_refusal_overrides_an_empty_end_turn() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:acp-stderr-quota-end-turn",
+    );
+
+    let (result, events) = run(&s, input).await;
+
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("usage_limit_reached")
+    );
+    assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    assert!(cairn_installation::run_output::exhausted(failure));
+    assert_eq!(failure["error"]["automaticRecovery"], false);
+}
+
+#[tokio::test]
 async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
     for (steering, marker, admitted) in [
         (false, "", false),
@@ -1853,6 +2022,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             &held
         };
         let mut input = plan(&root, "gemini-4-neon-high", body);
+        input["attemptId"] = "fixture-attempt".into();
         if steering {
             write_inbox(&root, &json!([{ "id": "steer", "text": held }]));
         }
@@ -1873,6 +2043,14 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             stopped
         );
         assert!(result.unwrap_err().message.contains("execution stopped"));
+        let notice = events
+            .iter()
+            .find(|e| e["type"] == "antigravity.stop_unconfirmed");
+        assert_eq!(notice.is_some(), !admitted);
+        if let Some(notice) = notice {
+            assert_eq!(notice["messageId"], "initial");
+            assert_eq!(notice["attemptId"], "fixture-attempt");
+        }
         assert_eq!(delivered(&events, "initial"), steering || admitted);
         if marker == "fixture:acp-permission-on-stop" {
             let outcome =

@@ -62,8 +62,10 @@ un refus confirmé avant le début du travail. Après une réponse partielle,
 une action d'outil ou le refus d'une notification interne, Reprendre repart
 de la session sauvegardée. Après un arrêt, l'action reprend dans cette session
 à partir de son historique lorsque Cairn a reçu l'accusé du message initial.
-L'arrêt attend brièvement la réponse d'annulation d'ACP et enregistre les mises
-à jour reçues pendant cette attente avant de fermer `agy`.
+L'arrêt attend brièvement la réponse d'annulation d'ACP avant de fermer `agy`.
+Le relais continue de lire les mises à jour du même tour pendant l'arrêt.
+Le manager retire l'action Reprendre quand le relais lui signale une admission
+non confirmée pour la tentative courante.
 Un message initial ou de pilotage envoyé sans accusé exige un nouveau message.
 Après l'action Reprendre, un reçu de préparation permet de conserver le texte et
 les pièces jointes d'origine.

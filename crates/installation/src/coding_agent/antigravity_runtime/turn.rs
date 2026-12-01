@@ -28,6 +28,9 @@ use tokio_util::sync::CancellationToken;
 
 const LIMIT: usize = 2_000_000;
 const LINE_LIMIT: usize = 16_000_000;
+pub(super) const ANSWER_LIMIT: usize = 8_000_000;
+// Every answer byte can expand to six JSON bytes. Allow room for the turn's metadata.
+const RECEIPT_LIMIT: usize = 6 * ANSWER_LIMIT + 8_000_000;
 const STOPPED: &str = "Antigravity execution stopped.";
 /// The fresh native HOME of a plan turn, inside the run's native state.
 pub(crate) const PLAN_HOME: &str = "plan-turn";
@@ -68,6 +71,10 @@ struct Receipt {
     #[serde(skip)]
     previous_turn_headless: bool,
     answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answer_item_id: Option<String>,
+    // Older receipts carry the full replay item instead of its identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     items: Vec<Value>,
 }
 
@@ -88,7 +95,9 @@ pub(super) async fn emit(events: &mpsc::Sender<Value>, value: Value) -> Result<(
 impl Receipt {
     async fn read(path: &Path, id: &str) -> Option<Self> {
         let file = tokio::fs::File::open(path).await.ok()?;
-        let bytes = crate::process::read_bounded(file, 8_000_000).await.ok()?;
+        let bytes = crate::process::read_bounded(file, RECEIPT_LIMIT)
+            .await
+            .ok()?;
         let value = serde_json::from_slice::<Self>(&bytes).ok()?;
         if value.message_id == id {
             return Some(value);
@@ -108,7 +117,13 @@ impl Receipt {
     }
 
     async fn save(&self, path: &Path) -> Result<()> {
-        atomic_write(path, &serde_json::to_vec(self)?).await
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() > RECEIPT_LIMIT {
+            return Err(Error::bad_gateway(
+                "Antigravity receipt exceeded the supported limit.",
+            ));
+        }
+        atomic_write(path, &bytes).await
     }
 
     async fn replay_deliveries(&self, events: &mpsc::Sender<Value>) -> Result<()> {
@@ -121,8 +136,19 @@ impl Receipt {
     async fn replay(&self, plan: &Value, events: &mpsc::Sender<Value>) -> Result<()> {
         self.replay_deliveries(events).await?;
         atomic_write(Path::new(text(plan, "output")), self.answer.as_bytes()).await?;
-        for item in &self.items {
-            emit(events, json!({ "type": "item.completed", "item": item })).await?;
+        if let Some(id) = &self.answer_item_id {
+            emit(
+                events,
+                json!({
+                    "type": "item.completed",
+                    "item": { "id": id, "type": "agent_message", "text": self.answer },
+                }),
+            )
+            .await?;
+        } else {
+            for item in &self.items {
+                emit(events, json!({ "type": "item.completed", "item": item })).await?;
+            }
         }
         emit(events, json!({ "type": "turn.completed" })).await
     }
@@ -887,7 +913,7 @@ impl Turn<'_> {
             .entry(index)
             .or_insert_with(|| (id.clone(), String::new()));
         entry.1.push_str(text(step, "text_delta"));
-        if entry.1.len() > 8_000_000 {
+        if entry.1.len() > ANSWER_LIMIT {
             return Err(Error::bad_gateway(
                 "Antigravity response exceeded the supported limit.",
             ));
@@ -1082,17 +1108,8 @@ impl Turn<'_> {
             return Ok(false);
         }
         self.receipt.answer = text(result, "response").trim_end().to_owned();
-        self.receipt.items = self
-            .last_answer
-            .as_ref()
-            .map(|id| {
-                vec![json!({
-                    "id": id,
-                    "type": "agent_message",
-                    "text": self.receipt.answer,
-                })]
-            })
-            .unwrap_or_default();
+        self.receipt.answer_item_id.clone_from(&self.last_answer);
+        self.receipt.items.clear();
         self.receipt.save(&self.receipt_path).await?;
         Ok(true)
     }
@@ -1715,11 +1732,12 @@ async fn receive_provider_error(errors: &mut mpsc::Receiver<ProviderDiagnostic>)
 
 async fn receive_acp_diagnostics(
     errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+    wait: Duration,
 ) -> DiagnosticRead {
     let mut result = DiagnosticRead::default();
     // ACP has one prompt in flight. Inspect the bounded stderr window even
     // after a valid record so a later damaged or second record vetoes replay.
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+    let _ = tokio::time::timeout(wait, async {
         while let Some(diagnostic) = errors.recv().await {
             match diagnostic {
                 Ok(error)
@@ -1761,6 +1779,15 @@ async fn drive_acp(
                 {
                     turn.deliver(&id).await?;
                 }
+                if turn.receipt.pending_acp_admission.as_ref().is_some_and(|id| {
+                    !turn.receipt.operational_notices.contains(id)
+                }) {
+                    emit(&turn.events, json!({
+                        "type": "antigravity.stop_unconfirmed",
+                        "attemptId": turn.plan["attemptId"],
+                        "messageId": turn.receipt.message_id,
+                    })).await?;
+                }
                 for step in drain.steps {
                     turn.on_step(&step).await?;
                 }
@@ -1773,7 +1800,7 @@ async fn drive_acp(
             }
             message = session.receive() => {
                 let Some(message) = message? else {
-                    let diagnostic = receive_acp_diagnostics(errors).await;
+                    let diagnostic = receive_acp_diagnostics(errors, Duration::from_secs(1)).await;
                     return turn
                         .report_failure(diagnostic.verified_error(), "", true, Refusal::Unknown)
                         .await;
@@ -1804,11 +1831,19 @@ async fn drive_acp(
                             diagnostic,
                             acknowledged,
                         } => {
-                            let structured = if result["status"] == "ERROR" {
-                                receive_acp_diagnostics(errors).await
+                            // An empty end_turn can be agy's only ACP reply to a
+                            // provider error. Give its stderr the full window.
+                            let wait = if result["status"] == "ERROR"
+                                || text(&result, "response").is_empty()
+                            {
+                                Duration::from_secs(1)
                             } else {
-                                DiagnosticRead::default()
+                                Duration::from_millis(50)
                             };
+                            let structured = receive_acp_diagnostics(errors, wait).await;
+                            if structured.error.is_some() || structured.damaged {
+                                result["status"] = "ERROR".into();
+                            }
                             // A structured diagnostic must substantiate the refusal
                             // on its own unless stderr also verified the ACP warning.
                             let native_error = structured.verified_error();

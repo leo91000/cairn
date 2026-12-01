@@ -55,6 +55,19 @@ async function main() {
       else if (request.method === 'session/prompt') {
         const text = request.params.prompt.map(block => block.text).join('\n')
         const update = update => send({ method: 'session/update', params: { sessionId, update } })
+        if (text.includes('fixture:large-acp-answer')) {
+          appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a'.repeat(4_100_000) } })
+          respond({ stopReason: 'end_turn' })
+          continue
+        }
+
+        if (text.includes('fixture:acp-stderr-quota-end-turn')) {
+          process.stderr.write(`AGY_ERROR: ${JSON.stringify({ ...capacity, reason: 'QUOTA_EXHAUSTED' })}\n`)
+          respond({ stopReason: 'end_turn' })
+          continue
+        }
+
         const hold = () => {
           interruptedPrompt = {
             id: request.id,

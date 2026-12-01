@@ -608,6 +608,13 @@ impl Execution<'_> {
         let mut relay_env = workspace.env.clone();
         relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
         relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
+        relay_env.remove(crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV);
+        if self.provider == Provider::Antigravity && workspace.isolated() {
+            relay_env.insert(
+                crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV.into(),
+                "1".into(),
+            );
+        }
         if codex_turn.is_some() {
             relay_env.insert(crate::runner::MANAGED_CODEX_RUN_ENV.into(), self.id.clone());
             relay_env.insert(
@@ -826,7 +833,27 @@ impl Execution<'_> {
             tokio::select! {
                 () = cancel.cancelled(), if running => {
                     self.revoke_output_scope();
-                    child.stop().await;
+                    if attempt.antigravity_adapter {
+                        // Keep the worker's bounded output channel open while
+                        // the relay drains the controller's last frames.
+                        let stop = child.stop();
+                        tokio::pin!(stop);
+                        loop {
+                            tokio::select! {
+                                () = &mut stop => break,
+                                event = events.recv(), if open => match event {
+                                    Some(output) => {
+                                        exit.exhausted |= self.record_relay_output(
+                                            &output, attempt, log_total, &mut activity,
+                                        ).await?;
+                                    }
+                                    None => open = false,
+                                },
+                            }
+                        }
+                    } else {
+                        child.stop().await;
+                    }
                     exit.code = Some(STOPPED);
                 }
                 () = s.shutdown.cancelled(), if running => {

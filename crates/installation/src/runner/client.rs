@@ -12,7 +12,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -38,6 +42,9 @@ pub(crate) const NATIVE_CLEANUP_RETIREMENT_QUERY: &str = "cleanupRetirement=1";
 pub(crate) const CODEX_CLOSE_WAIT_QUERY: &str = "observe=codex-close";
 pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
 pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
+pub(crate) const MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV: &str = "CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN";
+// Stay inside the supervisor's two-second child grace period.
+const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
 
 struct Controller {
     http: reqwest::Client,
@@ -168,11 +175,14 @@ impl Controller {
         .await
     }
 
-    async fn run(&self) -> Result<i32> {
-        if let Ok(turn) = std::env::var("CAIRN_PROVIDER_TURN") {
-            return self.run_turn(&turn).await;
+    async fn run(&self, turn: Option<&str>, started: Option<&AtomicBool>) -> Result<i32> {
+        if let Some(turn) = turn {
+            return self.run_turn(turn, started).await;
         }
         self.start().await?;
+        if let Some(started) = started {
+            started.store(true, Ordering::Relaxed);
+        }
         let output = self.output();
         let (output, status) = collect_completion(output, self.wait()).await;
         if let Err(error) = output {
@@ -207,9 +217,12 @@ impl Controller {
         }
     }
 
-    async fn run_turn(&self, turn: &str) -> Result<i32> {
+    async fn run_turn(&self, turn: &str, started: Option<&AtomicBool>) -> Result<i32> {
         uuid(turn)?;
         self.start().await?;
+        if let Some(started) = started {
+            started.store(true, Ordering::Relaxed);
+        }
         let start_url = format!("{}/turn/{turn}/start", self.url);
         let offset = tokio::time::timeout(TURN_START_TIMEOUT, async {
             loop {
@@ -1023,13 +1036,19 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         url: format!("{base}/runs/{id}"),
         token,
     };
-    let result = tokio::select! {
-        () = stop.cancelled() => Ok(STOPPED),
-        result = controller.run() => result,
+    let turn = std::env::var("CAIRN_PROVIDER_TURN").ok();
+    let result = if std::env::var_os(MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV).is_some() {
+        controller.run_antigravity(turn.as_deref(), &stop).await
+    } else {
+        let result = tokio::select! {
+            () = stop.cancelled() => Ok(STOPPED),
+            result = controller.run(turn.as_deref(), None) => result,
+        };
+        if stop.is_cancelled() && !preserve_codex_attempt(id).await {
+            controller.stop().await;
+        }
+        result
     };
-    if stop.is_cancelled() && !preserve_codex_attempt(id).await {
-        controller.stop().await;
-    }
     match result {
         Err(error) if error.is_unavailable() => {
             eprintln!("{}", error.message);
@@ -1037,6 +1056,28 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         }
         Ok(STOPPED) if !stop.is_cancelled() => Ok(CONTROLLER_INTERRUPTED),
         result => result,
+    }
+}
+
+impl Controller {
+    async fn run_antigravity(&self, turn: Option<&str>, stop: &CancellationToken) -> Result<i32> {
+        let started = AtomicBool::new(false);
+        let relay = self.run(turn, Some(&started));
+        tokio::pin!(relay);
+
+        tokio::select! {
+            result = &mut relay => result,
+            () = stop.cancelled() => {
+                if started.load(Ordering::Relaxed) {
+                    let _ = tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN, async {
+                        tokio::join!(&mut relay, self.stop())
+                    }).await;
+                } else {
+                    let _ = tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN, self.stop()).await;
+                }
+                Ok(STOPPED)
+            }
+        }
     }
 }
 
@@ -1123,7 +1164,7 @@ mod tests {
                     token: "fixture".into(),
                 };
                 assert_eq!(
-                    controller.run().await.unwrap(),
+                    controller.run(None, None).await.unwrap(),
                     code,
                     "logs_first={logs_first}"
                 );
@@ -1210,7 +1251,13 @@ mod tests {
             url: format!("http://{address}/runs/fixture"),
             token: "fixture".into(),
         };
-        assert!(controller.run().await.unwrap_err().is_unavailable());
+        assert!(
+            controller
+                .run(None, None)
+                .await
+                .unwrap_err()
+                .is_unavailable()
+        );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         server.abort();
     }
@@ -1521,7 +1568,7 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
         let turn = crate::config::id();
-        let run = controller.run_turn(&turn);
+        let run = controller.run_turn(&turn, None);
         tokio::pin!(run);
         tokio::select! {
             () = request_received.notified() => {}
@@ -1579,7 +1626,10 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
 
-        let error = controller.run_turn(&crate::config::id()).await.unwrap_err();
+        let error = controller
+            .run_turn(&crate::config::id(), None)
+            .await
+            .unwrap_err();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .unwrap()
@@ -1646,7 +1696,7 @@ mod physical_result_tests {
             url: format!("http://{address}/runs/{attempt}"),
             token: "fixture".into(),
         };
-        let result = controller.run_turn(&turn).await;
+        let result = controller.run_turn(&turn, None).await;
         server.abort();
 
         assert_eq!(result.unwrap(), 0);
@@ -1785,7 +1835,8 @@ mod physical_result_tests {
                 });
             }
         });
-        let result = tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn)).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn, None)).await;
         server.abort();
 
         assert_eq!(start_requests.load(Ordering::SeqCst), 1);
@@ -2180,7 +2231,8 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
         let turn = crate::config::id();
-        let result = tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn)).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn, None)).await;
         server.abort();
 
         assert!(result.unwrap().unwrap_err().is_unavailable());

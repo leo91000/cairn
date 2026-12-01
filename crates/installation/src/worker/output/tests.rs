@@ -19,6 +19,87 @@ async fn antigravity_probe_retry_only_survives_a_proven_capacity_rejection() {
 }
 
 #[tokio::test]
+async fn an_unconfirmed_antigravity_stop_disables_resume_for_the_current_attempt() {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    f.checkpoint
+        .update(|saved| saved.record_launch(Some("progress-turn".into())))
+        .await
+        .unwrap();
+    f.service
+        .store
+        .change_run(
+            &f.id,
+            crate::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                session_id: Some(Some("saved-session".into())),
+                resume_available: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    for (provider, execution, message, blocked) in [
+        (false, "progress-execution", "progress-turn", false),
+        (true, "old-execution", "progress-turn", false),
+        (true, "progress-execution", "old-input", false),
+        (true, "progress-execution", "progress-turn", true),
+    ] {
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": "antigravity.stop_unconfirmed",
+                    "attemptId": execution,
+                    "messageId": message,
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt {
+                antigravity_adapter: provider,
+                ..Attempt::default()
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+        let saved = f.checkpoint.snapshot().await;
+        assert_eq!(
+            saved.antigravity_replay_refused(Some("progress-turn")),
+            blocked
+        );
+        assert!(!saved.provider_failed());
+    }
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    crate::worker::execution::record_failure_fixture(
+        &f.service,
+        &f.checkpoint,
+        &cancel,
+        &crate::error::Error::unavailable("Execution stopped."),
+        &[],
+    )
+    .await
+    .unwrap();
+    let run = f.service.store.run(&f.id).await.unwrap();
+    assert_eq!(run["status"], "cancelled");
+    assert_eq!(run["resumeAvailable"], false);
+    let error = f
+        .service
+        .worker
+        .resume(&f.service, &f.id)
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, crate::antigravity::FRESH_INPUT_MESSAGE);
+}
+
+#[tokio::test]
 async fn only_canonical_antigravity_start_rejection_can_restore_unsent_input() {
     let message = "current-input";
     for (prior, canonical) in [

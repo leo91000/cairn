@@ -10,10 +10,10 @@ mod routes;
 pub(crate) use broker::validate as validate_plan;
 pub(crate) use client::cleanup_result as client_cleanup_result;
 pub(crate) use client::{
-    CODEX_CLOSE_WAIT_QUERY, ControllerResult, MANAGED_CODEX_RECOVERY_DIR_ENV,
-    MANAGED_CODEX_RUN_ENV, NATIVE_CLEANUP_RETIREMENT_QUERY, observe_cleanup_retirement,
-    observe_plain_finalization_failure, plain_finalization_failure, read_cleanup_retirement,
-    read_codex_close, wait_for_exit,
+    CODEX_CLOSE_WAIT_QUERY, ControllerResult, MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV,
+    MANAGED_CODEX_RECOVERY_DIR_ENV, MANAGED_CODEX_RUN_ENV, NATIVE_CLEANUP_RETIREMENT_QUERY,
+    observe_cleanup_retirement, observe_plain_finalization_failure, plain_finalization_failure,
+    read_cleanup_retirement, read_codex_close, wait_for_exit,
 };
 pub use client::{TerminalReason, client};
 

@@ -478,7 +478,7 @@ impl Session {
                             .len()
                             .saturating_add(prompt.deferred_bytes)
                             .saturating_add(delta.len())
-                            > 8_000_000
+                            > turn::ANSWER_LIMIT
                         {
                             return Err(Error::bad_gateway(
                                 "Antigravity response exceeded the supported limit.",
