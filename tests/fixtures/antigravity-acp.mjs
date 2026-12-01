@@ -113,6 +113,19 @@ async function main() {
             content: [{ type: 'diff', path: 'write.txt', newText: 'synthetic-write-body' }],
           })
           update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'write',
+            content: [
+              { type: 'diff', path: 'write.txt', newText: 'synthetic-write-body' },
+              {
+                type: 'diff',
+                path: 'additional.txt',
+                oldText: 'before',
+                newText: 'synthetic-write-body',
+              },
+            ],
+          })
+          update({
             sessionUpdate: 'tool_call',
             toolCallId: 'failed-read',
             kind: 'read',
@@ -143,7 +156,8 @@ async function main() {
           interruptedPrompt = {
             id: request.id,
             step: text.includes('fixture:late-acp-step'),
-            completed: text.includes('fixture:late-acp-completion'),
+            stopReason: /fixture:late-acp-stop=(\w+)/.exec(text)?.[1]
+              ?? (text.includes('fixture:late-acp-completion') ? 'end_turn' : 'cancelled'),
             wait: text.includes('fixture:late-acp-step-without-reply'),
             permission: text.includes('fixture:acp-permission-on-stop'),
           }
@@ -355,7 +369,7 @@ async function main() {
         }
 
         if (!interruptedPrompt.wait) {
-          send({ id: interruptedPrompt.id, result: { stopReason: interruptedPrompt.completed ? 'end_turn' : 'cancelled' } })
+          send({ id: interruptedPrompt.id, result: { stopReason: interruptedPrompt.stopReason } })
         }
 
         interruptedPrompt = undefined

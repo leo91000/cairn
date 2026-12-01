@@ -1548,9 +1548,21 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
         .unwrap();
     assert_eq!(mcp["arguments"], json!({ "visible": true }));
     assert_eq!(mcp["result"], json!({ "retained": true }));
+    let changes = completed(&events, "file_change");
     assert_eq!(
-        completed(&events, "file_change")[0]["changes"],
+        changes[0]["changes"],
         json!([{ "path": "write.txt", "kind": "add" }])
+    );
+    let replacement = events
+        .iter()
+        .find(|event| event["type"] == "item.updated" && event["item"]["id"] == changes[0]["id"])
+        .unwrap();
+    assert_eq!(
+        replacement["item"]["changes"],
+        json!([
+            { "path": "write.txt", "kind": "add" },
+            { "path": "additional.txt", "kind": "update" },
+        ])
     );
 }
 
@@ -1693,6 +1705,9 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         (true, "", false),
         (false, "fixture:late-acp-step", true),
         (false, "fixture:late-acp-completion", true),
+        (false, "fixture:late-acp-stop=refusal", true),
+        (false, "fixture:late-acp-stop=max_tokens", true),
+        (false, "fixture:late-acp-stop=max_turn_requests", true),
         (false, "fixture:late-acp-step-without-reply", true),
         (false, "fixture:acp-permission-on-stop", false),
     ] {
@@ -2679,10 +2694,12 @@ async fn gemini_server(
                     && !contents.contains("Continue from the saved Antigravity conversation.");
                 let quota_after_tool = contents.contains("NATIVE-QUOTA-AFTER-TOOL");
                 if quota && (!quota_after_tool || responses > 0) {
-                    let message = if quota_after_tool {
-                        "Synthetic quota refusal\nPlease check the next reset."
+                    let message = if contents.contains("NATIVE-QUOTA-OVERSIZED") {
+                        "é".repeat(75_000)
+                    } else if quota_after_tool {
+                        "Synthetic quota refusal\nPlease check the next reset.".into()
                     } else {
-                        "Synthetic quota refusal"
+                        "Synthetic quota refusal".into()
                     };
                     return (StatusCode::TOO_MANY_REQUESTS, Json(json!({
                         "error": {
@@ -3074,6 +3091,33 @@ async fn native_cli_preserves_quota_reason_and_reset_from_a_gemini_429() {
         )
     );
     assert_eq!(failure["error"]["automaticRecovery"], false);
+}
+
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_fails_closed_when_agy_truncates_a_provider_diagnostic() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut input = plan(&root, &slug, "NATIVE-QUOTA-OVERSIZED Reply with OK.");
+    input["model"] = model.into();
+
+    let (result, events) = run(&s, input).await;
+
+    server.abort();
+    assert!(!requests.lock().unwrap().is_empty());
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_error")
+    );
+    assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+    assert!(!events.iter().any(|e| e.to_string().contains("ééééé")));
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    assert_eq!(failure["error"]["requiresFreshInput"], true);
+    assert_eq!(failure["error"]["automaticRecovery"], false);
+    assert!(!cairn_installation::run_output::exhausted(failure));
 }
 
 #[tokio::test]

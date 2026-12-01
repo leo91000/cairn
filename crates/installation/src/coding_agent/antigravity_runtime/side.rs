@@ -3,7 +3,7 @@
 //! refused, then the copy is deleted. The running turn and its history are untouched.
 use super::{
     hook::Mode,
-    turn::{Group, emit, launch, read_line},
+    turn::{Group, emit, launch, read_line, read_line_bytes},
 };
 use crate::{
     config::Config,
@@ -230,7 +230,7 @@ impl Task {
         let drain = tokio::spawn(async move {
             if use_acp {
                 let mut reader = BufReader::new(stderr);
-                while let Ok(Some(line)) = read_line(&mut reader).await {
+                while let Ok(Some(line)) = read_line_bytes(&mut reader).await {
                     capture.record(&line);
                 }
             } else {

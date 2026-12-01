@@ -1,13 +1,13 @@
 use super::{GEMINI, GOOGLE_CLOUD, hook::Mode, turn};
 use crate::{
     attachments,
-    coding_agent::acp::{Client, Message, PreparedRequest, RequestResult},
+    coding_agent::acp::{Client, Message, PreparedRequest, RequestResult, SESSION_ID_MISMATCH},
     error::{Error, Result},
     rpc::jsonrpc::{self, ErrorObject},
     validation::text,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use regex::Regex;
+use regex::bytes::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,6 +22,8 @@ use tokio::{
 };
 
 const EXECUTOR_WARNING: &str = "\n⚠ agent executor error: ";
+// agy 1.5.21 limits the raw worker record, including its header and newline.
+const WORKER_RECORD_LIMIT: usize = 15_000;
 
 static WORKER_LOG_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -52,9 +54,14 @@ pub(super) enum Event {
     Step(Value),
     Result {
         result: Value,
-        diagnostic: Option<Value>,
+        diagnostic: Option<NativeWarning>,
         acknowledged: bool,
     },
+}
+
+pub(super) enum NativeWarning {
+    Complete(String),
+    Incomplete,
 }
 
 /// Translates Antigravity's ACP events into native steps for the same Cairn
@@ -77,17 +84,25 @@ pub(super) struct WorkerStderr {
 
 #[derive(Default)]
 struct StderrLines {
-    lines: VecDeque<String>,
+    lines: VecDeque<Vec<u8>>,
     bytes: usize,
 }
 
+#[derive(Default)]
+struct WorkerErrorCount {
+    complete: usize,
+    capped: usize,
+}
+
+type WorkerErrors = HashMap<Vec<u8>, WorkerErrorCount>;
+
 impl WorkerStderr {
-    pub fn record(&self, line: &str) {
+    pub fn record(&self, line: &[u8]) {
         const LIMIT: usize = 128 * 1024;
-        if line.trim_start().starts_with("AGY_ERROR:") {
+        if line.trim_ascii_start().starts_with(b"AGY_ERROR:") {
             return;
         }
-        let size = line.len() + 1;
+        let size = line.len();
         let mut capture = self.capture.lock().unwrap();
         while capture.bytes.saturating_add(size) > LIMIT {
             let Some(discarded) = capture.lines.pop_front() else {
@@ -95,7 +110,7 @@ impl WorkerStderr {
             };
             capture.bytes -= discarded.len();
         }
-        capture.lines.push_back(format!("{line}\n"));
+        capture.lines.push_back(line.to_vec());
         capture.bytes += size;
         self.changed.notify_one();
     }
@@ -104,21 +119,22 @@ impl WorkerStderr {
         *self.capture.lock().unwrap() = StderrLines::default();
     }
 
-    fn errors(&self) -> HashMap<String, usize> {
-        let log: String = self
+    fn errors(&self) -> WorkerErrors {
+        let log: Vec<u8> = self
             .capture
             .lock()
             .unwrap()
             .lines
             .iter()
-            .map(String::as_str)
+            .flatten()
+            .copied()
             .collect();
         let mut errors = HashMap::new();
         collect_worker_errors(&log, &mut errors);
         errors
     }
 
-    async fn executor_errors(&self, text: &[DeferredText]) -> HashMap<String, usize> {
+    async fn executor_errors(&self, text: &[DeferredText]) -> WorkerErrors {
         let mut expected = HashMap::<&str, usize>::new();
         for chunk in text {
             if let DeferredText::Warning(delta) = chunk
@@ -133,10 +149,11 @@ impl WorkerStderr {
             loop {
                 let changed = self.changed.notified();
                 let errors = self.errors();
-                if expected
-                    .iter()
-                    .all(|(warning, count)| errors.get(*warning).is_some_and(|seen| seen >= count))
-                {
+                if expected.iter().all(|(warning, count)| {
+                    errors
+                        .get(warning.as_bytes())
+                        .is_some_and(|seen| seen.complete + seen.capped >= *count)
+                }) {
                     return errors;
                 }
                 changed.await;
@@ -161,6 +178,7 @@ struct ToolCall {
     index: i64,
     fields: Value,
     bytes: usize,
+    file_changes: Option<[u8; 32]>,
 }
 
 enum DeferredText {
@@ -212,13 +230,10 @@ impl Session {
                 Some("acp_-32000") => Error::conflict(
                     "Antigravity could not use this account. Reconnect it or update its credentials in Connections.",
                 ),
-                Some("acp_-32002") if !previous.is_empty() => turn::unavailable_session(),
+                Some("acp_-32002" | SESSION_ID_MISMATCH) if !previous.is_empty() => turn::unavailable_session(),
                 _ => error,
             })?;
         let id = turn::conversation_id(text(&session, "sessionId"))?.to_owned();
-        if !previous.is_empty() && previous != id {
-            return Err(turn::unavailable_session());
-        }
         let model = text(plan, "antigravityModel");
         if !super::valid_slug(model) {
             return Err(Error::bad("Choose an Antigravity model."));
@@ -348,7 +363,7 @@ impl Session {
                     };
                     *admitted |= events.iter().any(|event| match event {
                         Event::Step(_) => true,
-                        Event::Result { result, .. } => result["status"] == "SUCCESS",
+                        Event::Result { acknowledged, .. } => *acknowledged,
                     });
                     if terminal {
                         return;
@@ -450,6 +465,7 @@ impl Session {
                                 index: self.next_step,
                                 fields: json!({}),
                                 bytes: 0,
+                                file_changes: None,
                             }
                         });
                         let call = &mut tool.fields;
@@ -457,7 +473,7 @@ impl Session {
                             // A late content update can carry the file diff after
                             // the tool ended. The tool item itself is already closed.
                             update["status"] = call["status"].clone();
-                            return Ok(file_changes(tool.index, &update)
+                            return Ok(file_changes(tool.index, &update, &mut tool.file_changes)
                                 .into_iter()
                                 .map(Event::Step)
                                 .collect());
@@ -478,7 +494,9 @@ impl Session {
                         }
 
                         let mut events = vec![Event::Step(tool_step(tool.index, call))];
-                        if let Some(changes) = file_changes(tool.index, call) {
+                        if let Some(changes) =
+                            file_changes(tool.index, call, &mut tool.file_changes)
+                        {
                             events.push(Event::Step(changes));
                         }
                         if terminal {
@@ -519,7 +537,9 @@ impl Session {
                         _ => {}
                     }
                 }
-                let acknowledged = result.is_ok();
+                let acknowledged = result
+                    .as_ref()
+                    .is_ok_and(|result| result["stopReason"] != "cancelled");
                 let (status, error) = match &result {
                     Ok(result) => match result["stopReason"].as_str() {
                         Some("end_turn") => ("SUCCESS", ""),
@@ -546,11 +566,11 @@ impl Session {
                     for chunk in prompt.deferred_text.iter_mut().rev() {
                         if let DeferredText::Warning(delta) = chunk
                             && let Some(warning) = executor_warning(delta)
-                            && let Some(count) = errors.get_mut(warning)
-                            && *count > 0
+                            && let Some(matched) = take_worker_warning(&mut errors, warning)
                         {
-                            *count -= 1;
-                            refusal.get_or_insert_with(|| warning.to_owned());
+                            if refusal.is_none() || matches!(matched, NativeWarning::Incomplete) {
+                                refusal = Some(matched);
+                            }
                             delta.clear();
                         }
                     }
@@ -570,12 +590,11 @@ impl Session {
                         )));
                     }
                 }
-                let diagnostic = refusal
-                    .as_deref()
-                    .map(|warning| json!({ "short_error": warning }));
-                let (status, error) = refusal
-                    .as_deref()
-                    .map_or((status, error), |warning| ("ERROR", warning));
+                let (status, error) = match &refusal {
+                    Some(NativeWarning::Complete(warning)) => ("ERROR", warning.as_str()),
+                    Some(NativeWarning::Incomplete) => ("ERROR", ""),
+                    None => (status, error),
+                };
                 let finished = answer_step(prompt.answer_step, "DONE", "");
                 let result = json!({
                     "status": status,
@@ -587,7 +606,7 @@ impl Session {
                 }
                 events.push(Event::Result {
                     result,
-                    diagnostic,
+                    diagnostic: refusal,
                     acknowledged,
                 });
                 return Ok(events);
@@ -632,7 +651,7 @@ fn reject_request(method: &str, params: &Value) -> RequestResult {
     })
 }
 
-fn collect_worker_errors(log: &str, errors: &mut HashMap<String, usize>) {
+fn collect_worker_errors(log: &[u8], errors: &mut WorkerErrors) {
     let mut headers = WORKER_LOG_HEADER.captures_iter(log).peekable();
     while let Some(header) = headers.next() {
         let frame = header.get(0).expect("log header capture");
@@ -640,15 +659,44 @@ fn collect_worker_errors(log: &str, errors: &mut HashMap<String, usize>) {
             .peek()
             .and_then(|next| next.get(0))
             .map_or(log.len(), |next| next.start());
-        if frame.as_str().starts_with('E')
-            && &header[1] == "errorreport.go"
+        if frame.as_bytes().starts_with(b"E")
+            && &header[1] == b"errorreport.go"
             && let Some(warning) = log[frame.end()..next]
-                .strip_suffix('\n')
-                .and_then(|record| record.strip_prefix("agent executor error: "))
+                .strip_suffix(b"\n")
+                .and_then(|record| record.strip_prefix(b"agent executor error: "))
         {
-            *errors.entry(warning.to_owned()).or_default() += 1;
+            let capped = next - frame.start() == WORKER_RECORD_LIMIT;
+            let warning = warning.strip_suffix(b"\r").unwrap_or(warning);
+            if capped {
+                errors.entry(warning.to_vec()).or_default().capped += 1;
+            } else {
+                let warning = String::from_utf8_lossy(warning).into_owned().into_bytes();
+                errors.entry(warning).or_default().complete += 1;
+            }
         }
     }
+}
+
+fn take_worker_warning(errors: &mut WorkerErrors, warning: &str) -> Option<NativeWarning> {
+    let bytes = warning.as_bytes();
+    if let Some(count) = errors.get_mut(bytes) {
+        if count.complete > 0 {
+            count.complete -= 1;
+            return Some(NativeWarning::Complete(warning.to_owned()));
+        }
+        if count.capped > 0 {
+            count.capped -= 1;
+            return Some(NativeWarning::Incomplete);
+        }
+    }
+    // A cap can bisect a UTF-8 character, so compare the original prefix bytes.
+    for (prefix, count) in errors {
+        if count.capped > 0 && prefix.len() < bytes.len() && bytes.starts_with(prefix) {
+            count.capped -= 1;
+            return Some(NativeWarning::Incomplete);
+        }
+    }
+    None
 }
 
 /// Keep the existing file reference for images that cannot fit inline. Only
@@ -789,7 +837,7 @@ fn tool_step(index: i64, call: &Value) -> Value {
     })
 }
 
-fn file_changes(index: i64, call: &Value) -> Option<Value> {
+fn file_changes(index: i64, call: &Value, previous: &mut Option<[u8; 32]>) -> Option<Value> {
     if call["status"] != "completed" {
         return None;
     }
@@ -809,9 +857,14 @@ fn file_changes(index: i64, call: &Value) -> Option<Value> {
             Some(json!({ "path": path, "kind": kind }))
         })
         .collect::<Vec<_>>();
-    if changes.is_empty() {
+    if changes.is_empty() && previous.is_none() {
         return None;
     }
+    let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&changes).ok()?).into();
+    if *previous == Some(fingerprint) {
+        return None;
+    }
+    *previous = Some(fingerprint);
     Some(json!({
         "step_type": "file_change",
         // ACP tool calls also have their own item. Keep this ID stable on
@@ -820,4 +873,43 @@ fn file_changes(index: i64, call: &Value) -> Option<Value> {
         "state": "DONE",
         "changes": changes,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_capped_raw_native_prefix_matches_even_when_it_splits_utf8() {
+        let header = b"E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ";
+        let cap = WORKER_RECORD_LIMIT - header.len() - 1;
+        let warning = format!("{}é remaining details", "x".repeat(cap - 1));
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&warning.as_bytes()[..cap]);
+        bytes.push(b'\n');
+        assert!(std::str::from_utf8(&bytes).is_err());
+
+        let mut errors = WorkerErrors::new();
+        collect_worker_errors(&bytes, &mut errors);
+        assert!(take_worker_warning(&mut errors, &format!("z{warning}")).is_none());
+        assert!(matches!(
+            take_worker_warning(&mut errors, &warning),
+            Some(NativeWarning::Incomplete)
+        ));
+        assert!(take_worker_warning(&mut errors, &warning).is_none());
+    }
+
+    #[test]
+    fn an_exact_match_to_a_capped_record_is_still_incomplete() {
+        let header = "E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ";
+        let warning = "x".repeat(WORKER_RECORD_LIMIT - header.len() - 1);
+        let bytes = format!("{header}{warning}\n");
+        let mut errors = WorkerErrors::new();
+        collect_worker_errors(bytes.as_bytes(), &mut errors);
+
+        assert!(matches!(
+            take_worker_warning(&mut errors, &warning),
+            Some(NativeWarning::Incomplete)
+        ));
+    }
 }

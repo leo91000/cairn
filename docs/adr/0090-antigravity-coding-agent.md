@@ -181,7 +181,9 @@ fragment de réponse, Cairn vérifie que le même diagnostic est arrivé sur le
 canal d'erreur du processus `agy` pendant le prompt. Il redirige les
 diagnostics natifs vers ce canal avec `--log-file /dev/stderr`. La confirmation
 d'un refus ou de l'épuisement du compte exige ce diagnostic natif. Un diagnostic
-structuré endommagé empêche une relance automatique. Cairn suit la reprise bornée d'un tour
+structuré endommagé empêche une relance automatique. Un avertissement corroboré
+par un diagnostic tronqué signale l'échec du tour et exige un nouveau message.
+Cairn suit la reprise bornée d'un tour
 confirmé en échec. Une relance automatique attend au moins le délai fournisseur
 et la fin de l'exécution précédente. Seul un refus confirmé avant une réponse
 ou un appel d'outil permet une reprise automatique. Un tour où un message de

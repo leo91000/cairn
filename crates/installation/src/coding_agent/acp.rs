@@ -23,6 +23,7 @@ use tokio::{
 
 const MAX_LINE: u64 = 16_000_000;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const SESSION_ID_MISMATCH: &str = "acp_session_identity_mismatch";
 
 pub(super) type RequestResult = std::result::Result<Value, jsonrpc::ErrorObject>;
 
@@ -201,11 +202,18 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         if result.is_null() {
             result = json!({});
         }
-        result
-            .as_object_mut()
-            .ok_or_else(invalid_message)?
-            .entry("sessionId")
-            .or_insert_with(|| id.into());
+        let fields = result.as_object_mut().ok_or_else(invalid_message)?;
+        if let Some(returned) = fields.get("sessionId") {
+            if returned.as_str() != Some(id) {
+                return Err(Error::coded(
+                    502,
+                    SESSION_ID_MISMATCH,
+                    "The ACP agent returned a different session identity.",
+                ));
+            }
+        } else {
+            fields.insert("sessionId".into(), id.into());
+        }
         Ok(result)
     }
 
@@ -234,8 +242,9 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             .map_err(|error| method_failure(method, error.code))
     }
 
-    /// Deliver updates and notifications while a request is pending. Dropping
-    /// an incomplete exchange retires the stream and prevents later writes.
+    /// Run an exclusive exchange and deliver its updates and notifications.
+    /// Dropping an incomplete exchange retires the stream. Streaming callers
+    /// can prepare individual requests and match their replies by ID instead.
     pub async fn call_with_events(
         &mut self,
         method: &str,
@@ -275,7 +284,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         }
     }
 
-    fn prepare_request(&mut self, method: &str, params: Value) -> Result<PreparedRequest> {
+    pub fn prepare_request(&mut self, method: &str, params: Value) -> Result<PreparedRequest> {
         self.next_id += 1;
         let id = self.next_id;
         let frame = encode(&Frame::strict(Wire::Request {
@@ -608,6 +617,58 @@ mod tests {
                 invalid_message().message
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_a_different_identity_when_reopening_a_saved_session() {
+        for id in [json!("other-session"), json!(null), json!(9)] {
+            let error = reopen(json!({ "sessionId": id })).await.unwrap_err();
+            assert_eq!(error.code.as_deref(), Some(SESSION_ID_MISMATCH));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streaming_caller_can_match_prompt_and_custom_replies_by_id() {
+        let (client_io, agent_io) = tokio::io::duplex(8192);
+        let (input, output) = tokio::io::split(client_io);
+        let (agent_input, mut agent_output) = tokio::io::split(agent_io);
+        let mut lines = BufReader::new(agent_input).lines();
+        let agent = async {
+            for (method, result) in [
+                ("session/prompt", json!({ "stopReason": "end_turn" })),
+                ("_fixture/detail", json!({ "active": true })),
+            ] {
+                let request: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["method"], method);
+                let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
+                agent_output
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let streaming = async {
+            let mut client = Client::new(output, input, |_, _| async { Ok(Value::Null) });
+            let prompt = client
+                .prepare_prompt(
+                    "saved-session",
+                    vec![json!({ "type": "text", "text": "Work" })],
+                )
+                .unwrap();
+            let prompt = client.dispatch(prompt).await.unwrap();
+            let extension = client
+                .prepare_request("_fixture/detail", json!({ "sessionId": "saved-session" }))
+                .unwrap();
+            let extension = client.dispatch(extension).await.unwrap();
+            assert_ne!(prompt, extension);
+            for expected in [prompt, extension] {
+                assert!(
+                    matches!(client.receive().await.unwrap(), Some(Message::Reply { id, result: Ok(_) }) if id == expected)
+                );
+            }
+        };
+        tokio::join!(agent, streaming);
     }
 
     #[test]

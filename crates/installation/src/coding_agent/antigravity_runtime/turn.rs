@@ -575,6 +575,18 @@ fn kill_group(group: i32) {
 pub(super) async fn read_line(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
 ) -> Result<Option<String>> {
+    Ok(read_line_bytes(reader).await?.map(|line| line_text(&line)))
+}
+
+fn line_text(line: &[u8]) -> String {
+    String::from_utf8_lossy(line)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned()
+}
+
+pub(super) async fn read_line_bytes(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     let read = reader
         .take(LINE_LIMIT as u64 + 1)
@@ -588,11 +600,7 @@ pub(super) async fn read_line(
             "Antigravity output exceeded the supported limit.",
         ));
     }
-    Ok(Some(
-        String::from_utf8_lossy(&line)
-            .trim_end_matches(['\r', '\n'])
-            .to_owned(),
-    ))
+    Ok(Some(line))
 }
 
 struct Turn<'a> {
@@ -833,6 +841,16 @@ impl Turn<'_> {
         }
         self.replayable = false;
         if self.finished.contains(&index) {
+            if matches!(self.transport, Transport::Acp(_))
+                && step["step_type"] == "file_change"
+                && let Some(item) = step_item(&self.item_id(index), step, "")
+            {
+                emit(
+                    &self.events,
+                    json!({ "type": "item.updated", "item": item }),
+                )
+                .await?;
+            }
             return Ok(());
         }
         let id = self.item_id(index);
@@ -1330,7 +1348,7 @@ async fn execute(
         let drain = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             loop {
-                let line = match read_line(&mut reader).await {
+                let line = match read_line_bytes(&mut reader).await {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
                     Err(_) => {
@@ -1341,6 +1359,7 @@ async fn execute(
                 if use_acp {
                     capture.record(&line);
                 }
+                let line = line_text(&line);
                 let line = line.trim_start();
                 if line.starts_with("AGY_ERROR:")
                     && error_tx
@@ -1709,7 +1728,11 @@ async fn drive_acp(
                             let verified_structured = native_error.is_some_and(|error| {
                                 failure::confirms_provider_failure(error) || expired_token(Some(error), "")
                             });
-                            let warning = diagnostic.as_ref().filter(|error| failure::well_formed_acp_diagnostic(error));
+                            let warning = match &diagnostic {
+                                Some(acp::NativeWarning::Complete(warning)) => Some(json!({ "short_error": warning })),
+                                _ => None,
+                            };
+                            let warning = warning.as_ref().filter(|error| failure::well_formed_acp_diagnostic(error));
                             let damaged_warning = diagnostic.is_some() && warning.is_none();
                             if damaged_warning {
                                 result["error"] = Value::Null;
