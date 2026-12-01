@@ -382,14 +382,24 @@ private suspend fun CairnViewModel.checkMcpSignIn(attempt: McpSignIn) {
     }
 }
 
-private fun McpSignIn.Result.notice() =
-    when (this) {
-        McpSignIn.Result.MISSING -> "Cette connexion n’est plus disponible." to NoticeTone.WARNING
-        McpSignIn.Result.CONNECTED -> "MCP connecté." to NoticeTone.SUCCESS
-        McpSignIn.Result.DENIED -> "Autorisation annulée." to NoticeTone.WARNING
-        McpSignIn.Result.FAILED ->
-            "Autorisation expirée ou échouée. Réessayez la connexion." to NoticeTone.ERROR
-    }
+internal data class McpSignInNotice(
+    val outcome: McpSignIn.Outcome,
+    val message: String,
+    val tone: NoticeTone,
+)
+
+private fun McpSignIn.Outcome.notice(): McpSignInNotice {
+    val (message, tone) =
+        when (result) {
+            McpSignIn.Result.MISSING ->
+                "Cette connexion n’est plus disponible." to NoticeTone.WARNING
+            McpSignIn.Result.CONNECTED -> "MCP connecté." to NoticeTone.SUCCESS
+            McpSignIn.Result.DENIED -> "Autorisation annulée." to NoticeTone.WARNING
+            McpSignIn.Result.FAILED ->
+                "Autorisation expirée ou échouée. Réessayez la connexion." to NoticeTone.ERROR
+        }
+    return McpSignInNotice(this, message, tone)
+}
 
 private fun CairnViewModel.takeMcpSignInOutcome(settled: McpSignIn?): McpSignIn.Outcome? {
     val outcome = settled?.outcome ?: return null
@@ -404,7 +414,7 @@ internal fun PollMcpConnections(
     attempt: McpSignIn?,
     onLoaded: () -> Unit,
     pageConnectionId: String? = null,
-    onSignInOutcome: (Pair<String, NoticeTone>) -> Unit,
+    onSignInOutcome: (McpSignInNotice) -> Unit,
 ) {
     // Start promptly for a new attempt. Settlement keeps this poll alive for its list read.
     Poll(destination to attempt?.pollKey) {
@@ -423,8 +433,11 @@ internal fun PollMcpConnections(
                 // This warning stays on the current page while the list may still be stale.
                 if (vm.takeMcpSignInOutcome(settled) != null)
                     onSignInOutcome(
-                        "L’autorisation OAuth de l’autre MCP n’est plus disponible." to
-                            NoticeTone.WARNING
+                        McpSignInNotice(
+                            outcome,
+                            "L’autorisation OAuth de l’autre MCP n’est plus disponible.",
+                            NoticeTone.WARNING,
+                        )
                     )
                 settled = null
             }
@@ -448,10 +461,10 @@ internal fun PollMcpConnections(
             if (outcome.result == McpSignIn.Result.CONNECTED && !signedIn) return@Poll
         }
 
-        val notice = outcome.result.notice()
+        val notice = outcome.notice()
         if (pageConnectionId == null || pageConnectionId == outcome.connectionId)
             onSignInOutcome(notice)
-        else vm.notify(notice.first)
+        else vm.notify(notice.message)
     }
 }
 
@@ -569,7 +582,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
         }
     val attempt = rememberMcpSignIn(vm)
     val oauth = attempt?.id
-    var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
+    var oauthNotice by remember { mutableStateOf<McpSignInNotice?>(null) }
     val captureBrowser = LocalMcpBrowserTarget.current
     LaunchedEffect(state.origin, state.installation?.id) {
         try {
@@ -643,8 +656,8 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
                 adding = true
             }
         }
-        oauthNotice?.let { (message, tone) ->
-            DismissibleNotice(message, tone) { oauthNotice = null }
+        oauthNotice?.let { notice ->
+            DismissibleNotice(notice.message, notice.tone) { oauthNotice = null }
         }
         if (oauth != null)
             SignInProgress(

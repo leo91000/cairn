@@ -1217,6 +1217,16 @@ abstract class McpJourneyCases {
     }
 
     @Test
+    fun theMissingDetailDoesNotShowAnEarlierSignInSuccess() =
+        journey(mcpRoute(linear.id, signingIn = true), mcps = listOf(linear)) { fixture, _ ->
+            waitForText("MCP connecté.")
+            fixture.mcps.removeIf { it.id == linear.id }
+
+            waitForText("Ce MCP n’existe plus")
+            compose.onNodeWithText("MCP connecté.").assertDoesNotExist()
+        }
+
+    @Test
     fun removingCredentialsClearsTheUndeliveredSignInOutcome() {
         val held = HeldMcpList()
         journey(
