@@ -518,4 +518,121 @@ class FilUnreadJourneyTest {
             }
         }
     }
+
+    @Test
+    fun `pager follows local read marks immediately before the stream echoes them`() {
+        val unreadResult =
+            Chat(
+                id = "a2b21257-b699-5665-82a6-6ee68c85fe62",
+                title = "Résultat terminé",
+                agentName = "Rédacteur",
+                status = "succeeded",
+                updatedAt = now - 60_000,
+                finishedAt = now - 60_000,
+                unread = true,
+            )
+        val runningChat =
+            Chat(
+                id = "451f26a2-b83b-5559-b07e-9a031e6de7cb",
+                title = "Travail en cours",
+                agentName = "Rédacteur",
+                status = "running",
+                updatedAt = now - 120_000,
+            )
+        val streamChats = listOf(unreadResult, runningChat)
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val path = request.path!!.substringBefore('?')
+                        val json = { body: String ->
+                            MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(body)
+                        }
+                        return when {
+                            path == "/api/installations" -> json(beaconInstallationsFixture())
+                            path == "/api/account/session" -> json(beaconAccountFixture("fixture"))
+                            path == "/api/installations/fixture/api/agents" ->
+                                json(
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.ListAgentsOutput(listOf(main))
+                                    )
+                                )
+                            path == "/api/installations/fixture/api/chats/stream" ->
+                                stream(LiveState(chats = streamChats))
+                            path.startsWith("/api/installations/fixture/api/chats/") &&
+                                path.endsWith("/stream") ->
+                                stream(
+                                    LiveState(
+                                        chat =
+                                            streamChats.first {
+                                                path.endsWith("/chats/${it.id}/stream")
+                                            }
+                                    )
+                                )
+                            path == "/api/installations/fixture/api/reads" ->
+                                json("{\"read\":1,\"readAt\":1}")
+                            path == "/api/installations/fixture/api/overview" ||
+                                path.endsWith("/models") ||
+                                path == "/api/installations/fixture/api/accounts" -> json("{}")
+                            else ->
+                                json(
+                                    when {
+                                        path.endsWith("/api/projects") -> """{"projects":[]}"""
+                                        path.endsWith("/api/agents") -> """{"agents":[]}"""
+                                        path.endsWith("/api/tasks") -> """{"tasks":[]}"""
+                                        path.endsWith("/api/mcps") -> """{"mcps":[]}"""
+                                        else -> "[]"
+                                    }
+                                )
+                        }
+                    }
+                }
+            val origin = server.url("/").toString()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
+            compose.setContent {
+                LaunchedEffect(Unit) {
+                    vm.state.first { it.ready }
+                    vm.connect(origin)
+                }
+                CairnTheme("light") { CairnApp(vm = vm) }
+            }
+            try {
+                compose.waitUntil(20000) {
+                    compose
+                        .onAllNodesWithTag("fil-section-unread")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                // Mark the unread result read locally; the mock stream never re-emits unread=false.
+                compose
+                    .onNodeWithContentDescription("Marquer comme lu : Résultat terminé")
+                    .performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithTag("fil-section-unread").fetchSemanticsNodes().isEmpty()
+                }
+                // Open the running conversation; the locally read result must sit AFTER it (in
+                // Récent),
+                // so swiping left reveals the read result rather than swiping right.
+                compose.onNodeWithText("Travail en cours").performClick()
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasTestTag("chat-page:${runningChat.id}") and isSelected())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithTag("conversation-pager").performTouchInput { swipeLeft() }
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasTestTag("chat-page:${unreadResult.id}") and isSelected())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+            } finally {
+                vm.api.closeStreams()
+            }
+        }
+    }
 }

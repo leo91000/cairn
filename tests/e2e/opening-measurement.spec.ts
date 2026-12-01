@@ -8,6 +8,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { showWholeFil } from './navigation'
 
 // Opt-in: CAIRN_MEASURE_OPENING=1 pnpm exec playwright test --project=measure-opening
 // Records what a reader sees in the frames after opening a conversation from the Fil.
@@ -176,9 +177,11 @@ test('measure conversation opening', async ({ page, workspace }) => {
     await page.goto(workspacePath(`/chats/${first.id}`))
     await authenticateWorkspace(page)
     await expect(page.locator('.activity-message').getByText(firstText, { exact: true }).first()).toBeVisible()
+    await showWholeFil(page)
     await page.waitForTimeout(500)
 
     results.push({ round, scenario: 'first open', ...await open(page, `chat:${second.id}`, firstText, latest) })
+    await showWholeFil(page)
     await page.waitForTimeout(500)
     results.push({ round, scenario: 'back to a saved conversation', ...await open(page, `chat:${first.id}`, latest, firstText) })
     await page.waitForTimeout(500)

@@ -290,7 +290,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     compose.setContent { CairnTheme("light") { CairnApp(vm = vm) } }
                     compose.waitUntil(30000) {
                         compose
-                            .onAllNodesWithTag("fil-section-waiting")
+                            .onAllNodesWithTag("fil-section-needs_you")
                             .fetchSemanticsNodes()
                             .isNotEmpty()
                     }
@@ -304,9 +304,11 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     compose
                         .onNodeWithTag("fil-section-needs_you")
                         .assertTextContains("Besoin de vous")
+                    list.performScrollToNode(hasTestTag("fil-section-unread"))
                     compose.onNodeWithTag("fil-section-unread").assertTextContains("À lire")
-                    compose.onNodeWithTag("fil-section-live").assertTextContains("En cours")
                     compose.onNodeWithText("Tout marquer lu").assertExists()
+                    list.performScrollToNode(hasTestTag("fil-section-live"))
+                    compose.onNodeWithTag("fil-section-live").assertTextContains("En cours")
                     list.performScrollToNode(hasTestTag("fil-section-recent"))
                     recent.assert(collapsed).assertTextContains("1")
                     compose.onNodeWithText(chat.title).assertDoesNotExist()

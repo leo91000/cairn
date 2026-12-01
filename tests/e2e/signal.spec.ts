@@ -309,8 +309,16 @@ test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page,
   await expectSingleScroll(page)
   await capture(page, testInfo, 'signal-fil-desktop')
 
-  // J selects the first item and Enter opens its conversation beside the Fil.
+  // Clicking "at work" clears an active filter so the Running section is revealed.
+  await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
+  await page.getByLabel('Filter conversations', { exact: true }).fill('Nightly security audit')
+  await expect(live.locator('[data-fil-section="running"]')).toHaveCount(0)
+  await page.getByTestId('fil-at-work').click()
+  await expect(live.locator('[data-fil-section="running"]')).toBeVisible()
+
+  // J focuses the first item's open button and Enter opens its conversation beside the Fil.
   await page.keyboard.press('j')
+  await expect(forYou.getByRole('button', { name: 'Open “Nightly security audit”', exact: true })).toBeFocused()
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(workspacePath(`/chats/${audit.slug}`))
   await showWholeFil(page)

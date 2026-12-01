@@ -421,6 +421,11 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await expect(row).toHaveAttribute('data-health', 'connected')
     await expect(row).toContainText('1 of 2')
     await page.screenshot({ path: testInfo.outputPath('dark-1440-list.png'), animations: 'disabled' })
+    // Narrow desktops switch to compact rows so connection names keep readable width beside the sidebar.
+    await page.setViewportSize({ width: 920, height: 900 })
+    const nameBox = await row.getByRole('link', { name: 'Design workspace', exact: true }).boundingBox()
+    expect(nameBox?.width ?? 0).toBeGreaterThanOrEqual(100)
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
 
     // A pasted command keeps its variables and opens on its own page once added.
     await page.setViewportSize({ width: 390, height: 844 })

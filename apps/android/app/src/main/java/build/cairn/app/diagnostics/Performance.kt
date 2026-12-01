@@ -42,7 +42,10 @@ enum class PerfScreen {
                 "plugins/{id}",
                 "mcps",
                 "mcps/{id}?section={section}&oauth={oauth}" -> ATELIER
-                "settings" -> SETTINGS
+                "settings",
+                "settings/notifications",
+                "settings/account",
+                "settings/appearance" -> SETTINGS
                 else -> OTHER
             }
     }

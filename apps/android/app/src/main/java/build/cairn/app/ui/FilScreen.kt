@@ -247,6 +247,13 @@ internal fun buildFeed(
                     unread = unread,
                 )
             val wait = chatWaitNotice(chat.run)
+            val requiredAccount =
+                if (!chat.paused && chat.status in setOf("running", "queued")) {
+                    wait?.account
+                        ?: (chat.accountRequired ?: chat.run?.accountRequired)
+                            ?.ifBlank { null }
+                            ?.let(::providerLabel)
+                } else null
             when {
                 snoozed -> waiting += item(FeedKind.SNOOZED, "Reportée").copy(wakeAt = until)
                 chat.pendingQuestions > 0 && !canDirectChat(usable, chat, chats) ->
@@ -262,9 +269,9 @@ internal fun buildFeed(
                             if (chat.pendingQuestions == 1L) "Une question vous attend"
                             else "${chat.pendingQuestions} questions vous attendent",
                         )
-                wait?.account != null ->
+                requiredAccount != null ->
                     forYou +=
-                        item(FeedKind.RECONNECT, "Compte ${wait.account} requis pour continuer")
+                        item(FeedKind.RECONNECT, "Compte $requiredAccount requis pour continuer")
                 chat.status in setOf("failed", "interrupted") ||
                     (chat.paused && chat.error != null) ->
                     forYou +=

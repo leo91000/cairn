@@ -1,6 +1,7 @@
 package build.cairn.app.ui
 
 import build.cairn.app.data.*
+import build.cairn.app.diagnostics.PerfScreen
 import build.cairn.contracts.ChatRequester
 import build.cairn.contracts.ConversationRequester
 import org.junit.Assert.*
@@ -142,5 +143,12 @@ class CompactFilTest {
             ),
             buildFeed(chats).keys(),
         )
+    }
+
+    @Test
+    fun `direct settings destinations keep settings diagnostic classification`() {
+        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/notifications"))
+        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/account"))
+        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/appearance"))
     }
 }

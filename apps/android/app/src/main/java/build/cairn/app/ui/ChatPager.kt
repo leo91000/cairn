@@ -113,13 +113,15 @@ private fun FilPager(
                 Performance.swiping = false
             }
         }
+        val reads = vm.localReads.toMap()
         val filKeys =
-            remember(conversations.state?.chats, state.usableAgents) {
+            remember(conversations.state?.chats, reads, state.usableAgents) {
                 val chats = conversations.state?.chats
                 if (chats == null) null
                 else
                     buildFeed(
                             chats.filter { it.lifecycle == "active" },
+                            read = reads,
                             usable = state.usableAgents,
                         )
                         .keys()

@@ -195,16 +195,16 @@ async function recordFrames(page: Page) {
   await page.evaluate(() => {
     const w = window as any
     w.__frames = []
-    document.querySelector('aside[aria-label="Sidebar"]')!.setAttribute('data-probe', '1')
+    document.querySelector('aside[aria-label="Sidebar"] .fil')!.setAttribute('data-probe', '1')
     document.querySelector('textarea')!.setAttribute('data-probe', '1')
     const sample = () => {
       const heading = document.querySelector('.chat-page h1:not(.sr-only)')
       w.__frames.push({
         path: location.pathname,
         loading: !!Array.from(document.querySelectorAll('[role="status"]')).some(e => e.textContent?.includes('Loading conversation')),
-        filRemounted: !document.querySelector('aside[aria-label="Sidebar"][data-probe]'),
+        filRemounted: !document.querySelector('aside[aria-label="Sidebar"] .fil[data-probe]'),
         composerRemounted: !document.querySelector('textarea[data-probe]'),
-        filItems: document.querySelectorAll('aside[aria-label="Sidebar"] [data-fil-key]').length,
+        filItems: document.querySelectorAll('aside[aria-label="Sidebar"] .fil [data-fil-key]').length,
         title: heading?.textContent?.trim() ?? '',
         messages: Array.from(document.querySelectorAll('.activity-message'), message => message.textContent ?? ''),
       })

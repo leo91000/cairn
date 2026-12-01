@@ -76,14 +76,14 @@ const sections = computed(() => filSections(fil.value).map((section) => {
   const items = query.value
     ? section.items.filter(item => [item.title, item.subtitle, item.agent, item.project ?? ''].some(value => value.toLowerCase().includes(query.value)))
     : section.items
-  const rows = filThread(items)
   const collapsed = !query.value && collapsedFilSections.value.includes(section.key)
+  const rows = filThread(collapsed ? items.filter(opened) : items)
   return {
     ...section,
     items,
     count: items.length,
     collapsed,
-    rows: collapsed ? rows.filter(row => opened(row.item)) : rows,
+    rows,
   }
 }).filter(section => !query.value || section.rows.length))
 const flat = computed(() => sections.value.flatMap(section => section.rows.map(row => row.item)))
@@ -241,6 +241,8 @@ function read(item: FilItem) {
 }
 
 async function showSection(key: 'running') {
+  if (filter.value)
+    closeSearch()
   collapsedFilSections.value = collapsedFilSections.value.filter(item => item !== key)
   await nextTick()
   document.querySelector(`[data-fil-section="${key}"]`)?.scrollIntoView({ block: 'nearest' })
@@ -273,12 +275,12 @@ function move(delta: number) {
   const items = flat.value
   if (!items.length)
     return
-  if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body)
-    document.activeElement.blur()
   const index = items.findIndex(item => item.key === cursor.value)
   const next = items[Math.min(items.length - 1, Math.max(0, index < 0 ? 0 : index + delta))]
   cursor.value = next.key
-  document.querySelector(`[data-fil-key="${CSS.escape(next.key)}"]`)?.scrollIntoView({ block: 'nearest' })
+  const row = document.querySelector(`[data-fil-key="${CSS.escape(next.key)}"]`)
+  row?.scrollIntoView({ block: 'nearest' })
+  row?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true })
 }
 
 function key(event: KeyboardEvent) {

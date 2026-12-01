@@ -112,13 +112,45 @@ class SignalPresentationTest {
                 it.subtitle == "En attente de quota" && it.wakeAt == null && !it.working
             }
         )
-        assertEquals(listOf("chat:question", "chat:failed"), feed.forYou.map { it.key })
+        assertEquals(
+            listOf("chat:question", "chat:failed", "chat:reconnect"),
+            feed.forYou.map { it.key },
+        )
+        assertEquals(FeedKind.RECONNECT, feed.forYou.last().kind)
+        assertEquals("Compte Codex requis pour continuer", feed.forYou.last().subtitle)
         assertEquals(listOf("chat:paused"), feed.recent.map { it.key })
-        assertEquals(listOf("chat:reconnect", "chat:suspended"), feed.running.map { it.key })
+        assertEquals(listOf("chat:suspended"), feed.running.map { it.key })
         assertEquals(
             FeedKind.RUNNING_CHAT,
             buildFeed(listOf(quota.copy(accountWaitReason = null))).running.single().kind,
         )
+        // The live conversation list projects accountRequired on the chat without embedding run.
+        val listProjected =
+            buildFeed(
+                listOf(
+                    Chat(
+                        id = "claude-missing",
+                        status = "queued",
+                        accountRequired = "claude",
+                        accountWaitReason =
+                            "Connect a Claude Code account in Connections before running this agent.",
+                    ),
+                    Chat(
+                        id = "paused-missing",
+                        status = "queued",
+                        paused = true,
+                        accountRequired = "claude",
+                    ),
+                )
+            )
+        assertEquals(listOf("chat:claude-missing"), listProjected.forYou.map { it.key })
+        assertEquals(FeedKind.RECONNECT, listProjected.forYou.single().kind)
+        assertEquals(
+            "Compte Claude Code requis pour continuer",
+            listProjected.forYou.single().subtitle,
+        )
+        assertTrue(listProjected.running.isEmpty())
+        assertEquals(listOf("chat:paused-missing"), listProjected.recent.map { it.key })
     }
 
     private val zone = ZoneId.of("Europe/Paris")
