@@ -230,7 +230,8 @@ pub(super) fn require_retained_workspace(
             }
             let workload = workspace::workload(state, run)?;
             workspace::require_no_mounts_in(&workload, mounts)?;
-            return super::directory::require_retained_tree(&workload);
+            super::directory::require_retained_tree(&workload)?;
+            return super::quota::require_retained_owner(&workload);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),

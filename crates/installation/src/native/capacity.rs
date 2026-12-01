@@ -903,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_workspace_proof_checks_the_directory_tree_without_quota_metadata() {
+    fn retained_workspace_proof_checks_the_directory_tree_without_capacity_accounting() {
         let state = tempfile::tempdir().unwrap();
         let (run, attempt) = (crate::config::id(), crate::config::id());
         let environment = crate::storage::environment::directory(state.path(), &run).unwrap();
@@ -929,6 +929,8 @@ mod tests {
             serde_json::to_vec(&super::super::directory::format(&Value::Null)).unwrap(),
         )
         .unwrap();
+        assert!(!sample().workspace_attempts.contains_key(&run));
+        super::super::quota::write_retained_owner_fixture(&workload).unwrap();
         let intact = sample();
         assert_eq!(intact.workspace_attempts.get(&run), Some(&attempt));
         assert!(intact.quotas.is_empty());
@@ -947,7 +949,15 @@ mod tests {
         std::fs::rename(&workspaces, &alias).unwrap();
         assert!(!sample().workspace_attempts.contains_key(&run));
 
-        std::os::unix::fs::symlink(alias, workspaces).unwrap();
+        std::os::unix::fs::symlink(&alias, &workspaces).unwrap();
+        assert!(!sample().workspace_attempts.contains_key(&run));
+
+        std::fs::remove_file(workspaces).unwrap();
+        std::fs::rename(alias, workload.join("data/workspaces")).unwrap();
+        std::fs::rename(&workload, workload.with_file_name("previous-workload")).unwrap();
+        for path in ["data/home", "data/workspaces", "data/output"] {
+            std::fs::create_dir_all(workload.join(path)).unwrap();
+        }
         assert!(!sample().workspace_attempts.contains_key(&run));
     }
 

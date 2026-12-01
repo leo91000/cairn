@@ -103,6 +103,14 @@ async fn retained_only_start_refuses_a_missing_or_incomplete_workspace() {
     )
     .await
     .unwrap();
+    assert!(
+        bases
+            .initialize(&plan, &stop)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    super::quota::write_retained_owner_fixture(&workload).unwrap();
     assert!(!bases.initialize(&plan, &stop).await.unwrap());
     assert_eq!(tokio::fs::read(held).await.unwrap(), b"saved files");
 }
