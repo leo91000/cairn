@@ -47,8 +47,8 @@ requête JSON-RPC. L'adaptateur Antigravity configure le processus, le modèle e
 les comptes, puis traduit les événements ACP vers les événements de Cairn.
 `stream-json` reste utilisé sur les nœuds plus anciens et pour les agents
 qui configurent des restrictions natives de terminal ou des règles `deny`.
-Si le reçu identifie un tour `stream-json` interrompu, Cairn le reprend avec
-ce protocole même après une mise à jour d'`agy`.
+Lors d'une reprise explicite, le reçu permet de conserver `stream-json` pour
+un tour interrompu même après une mise à jour d'`agy`.
 Le worker ACP testé n'appliquait pas toujours les règles de la CLI issues de ses
 réglages sur disque.
 
@@ -60,12 +60,14 @@ interruption et que son résultat reste inconnu, Cairn demande un nouveau
 message. Reprendre autorise un seul nouvel essai du message après un refus
 terminal confirmé. Après un arrêt, l'action reprend dans la session sauvegardée
 à partir de son historique. Un message de pilotage déjà envoyé mais sans
-accusé de réception exige un nouveau message. Si le reçu confirme que le
-message n'était pas encore parti, Cairn envoie le texte et les pièces jointes
-d'origine. Cairn prépare le message et valide sa taille avant d'enregistrer
-un envoi possible.
-Le manager conserve cette autorisation pendant la préparation de l'exécution
-et la lie à une seule tentative au démarrage. L'annulation et la fin de
+accusé de réception exige un nouveau message. Après l'action Reprendre, un
+reçu de préparation permet de conserver le texte et les pièces jointes d'origine.
+Cairn prépare le message et valide sa taille avant d'enregistrer un envoi possible.
+Le manager conserve l'autorisation donnée par Reprendre pendant la préparation
+de l'exécution et la lie à une seule tentative au démarrage. La reprise automatique
+d'un tour envoyé exige une autorisation du manager. Elle conserve le chemin
+`stream-json` quand les restrictions natives figées du tour l'imposent.
+L'annulation et la fin de
 l'exécution arrêtent l'arbre de processus d'`agy`, y compris les groupes de ses
 commandes. Les deux modes rouvrent le
 même identifiant de conversation dans le même répertoire de travail.

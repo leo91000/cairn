@@ -40,7 +40,10 @@ pub(super) enum Message {
         session_id: String,
         update: Value,
     },
-    Notification,
+    Notification {
+        method: String,
+        params: Value,
+    },
 }
 
 pub(super) struct Client<W> {
@@ -128,13 +131,14 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         cwd: &Path,
         id: Option<&str>,
         mcp_servers: Value,
+        mut on_event: impl FnMut(Message) + Send,
     ) -> Result<Value> {
         let mut params = json!({
             "cwd": cwd,
             "mcpServers": mcp_servers,
         });
         let Some(id) = id else {
-            return self.call("session/new", params).await;
+            return self.call_with_events("session/new", params, on_event).await;
         };
         params["sessionId"] = id.into();
         let method = if self.capabilities["sessionCapabilities"]["resume"].is_object() {
@@ -146,7 +150,9 @@ impl<W: AsyncWrite + Unpin> Client<W> {
                 "This ACP agent cannot reopen a saved session.",
             ));
         };
-        let opened = self.call(method, params.clone()).await;
+        let opened = self
+            .call_with_events(method, params.clone(), &mut on_event)
+            .await;
         let mut result = match opened {
             // Some agents report a failed native lookup as an internal error
             // from resume. Load confirms the outcome for the same ID.
@@ -155,7 +161,8 @@ impl<W: AsyncWrite + Unpin> Client<W> {
                     && self.capabilities["loadSession"] == true
                     && matches!(error.code.as_deref(), Some("acp_-32601" | "acp_-32603")) =>
             {
-                self.call("session/load", params).await?
+                self.call_with_events("session/load", params, on_event)
+                    .await?
             }
             opened => opened?,
         };
@@ -191,6 +198,16 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.call_with_events(method, params, |_| {}).await
+    }
+
+    /// Deliver updates and notifications that arrive while a request is pending.
+    pub async fn call_with_events(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut on_event: impl FnMut(Message) + Send,
+    ) -> Result<Value> {
         tokio::time::timeout(SETUP_TIMEOUT, async {
             let request = self.prepare_request(method, params)?;
             let expected = self.dispatch(request).await?;
@@ -210,7 +227,9 @@ impl<W: AsyncWrite + Unpin> Client<W> {
                     Message::Request { id, method, params } => {
                         self.respond(id, method, params).await?;
                     }
-                    Message::Update { .. } | Message::Notification => {}
+                    event @ (Message::Update { .. } | Message::Notification { .. }) => {
+                        on_event(event);
+                    }
                 }
             }
             Err(Error::bad_gateway(
@@ -233,9 +252,14 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     pub async fn cancel(&mut self, session_id: &str) -> Result<()> {
+        self.notify("session/cancel", json!({ "sessionId": session_id }))
+            .await
+    }
+
+    pub async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
         self.send(Frame::strict(Wire::Notification {
-            method: "session/cancel".into(),
-            params: json!({ "sessionId": session_id }),
+            method: method.into(),
+            params,
         }))
         .await
     }
@@ -286,11 +310,18 @@ fn decode(mut value: Value) -> Result<Message> {
     if value["jsonrpc"] != jsonrpc::VERSION {
         return Err(invalid_message());
     }
-    if let Some(method) = value["method"].as_str() {
-        if let Some(id) = value
-            .get("id")
-            .filter(|id| id.is_number() || id.is_string())
-        {
+    if let Some(method) = value.get("method") {
+        let method = method
+            .as_str()
+            .filter(|method| !method.is_empty())
+            .ok_or_else(invalid_message)?;
+        if value.get("result").is_some() || value.get("error").is_some() {
+            return Err(invalid_message());
+        }
+        if let Some(id) = value.get("id") {
+            if !(id.is_i64() || id.is_u64() || id.is_string()) {
+                return Err(invalid_message());
+            }
             return Ok(Message::Request {
                 id: id.clone(),
                 method: method.into(),
@@ -318,7 +349,10 @@ fn decode(mut value: Value) -> Result<Message> {
                 update,
             });
         }
-        return Ok(Message::Notification);
+        return Ok(Message::Notification {
+            method: method.into(),
+            params: value["params"].take(),
+        });
     }
     let id = value["id"].as_u64().ok_or_else(invalid_message)?;
     let result = match (value.get("result"), value.get("error")) {
@@ -371,6 +405,23 @@ mod tests {
             assert_eq!(request["method"], "session/load");
             assert_eq!(request["params"]["sessionId"], "saved-session");
             assert_eq!(request["params"]["mcpServers"], servers);
+            let history = json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "saved-session",
+                    "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Earlier answer" } },
+                },
+            });
+            let extension = json!({
+                "jsonrpc": "2.0",
+                "method": "_fixture/notice",
+                "params": { "received": true },
+            });
+            agent_output
+                .write_all(format!("{history}\n{extension}\n").as_bytes())
+                .await
+                .unwrap();
             let permission = json!({
                 "jsonrpc": "2.0",
                 "id": "permission",
@@ -394,19 +445,39 @@ mod tests {
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
                 .unwrap();
+            let notice: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(notice["method"], "_fixture/seen");
+            assert_eq!(notice["params"], json!({ "count": 2 }));
+            assert!(notice.get("id").is_none());
         };
         let attached = async {
             client
                 .initialize(&json!({ "terminal": true }))
                 .await
                 .unwrap();
-            client
+            let mut events = Vec::new();
+            let result = client
                 .open(
                     Path::new("/project"),
                     Some("saved-session"),
                     servers.clone(),
+                    |event| events.push(event),
                 )
+                .await;
+            assert!(matches!(
+                events.as_slice(),
+                [Message::Update { session_id, update }, Message::Notification { method, params }]
+                    if session_id == "saved-session"
+                        && update["content"]["text"] == "Earlier answer"
+                        && method == "_fixture/notice"
+                        && params["received"] == true
+            ));
+            client
+                .notify("_fixture/seen", json!({ "count": events.len() }))
                 .await
+                .unwrap();
+            result
         };
         let ((), session) = tokio::join!(test_agent, attached);
         session
@@ -431,6 +502,17 @@ mod tests {
                 reopen(result).await.unwrap_err().message,
                 invalid_message().message
             );
+        }
+    }
+
+    #[test]
+    fn rejects_messages_with_mixed_roles_and_invalid_request_ids() {
+        for frame in [
+            json!({ "jsonrpc": "2.0", "id": false, "method": "_fixture/notice" }),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": [], "result": {} }),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "_fixture/notice", "result": {} }),
+        ] {
+            assert!(decode(frame).is_err());
         }
     }
 }

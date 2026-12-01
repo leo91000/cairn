@@ -1471,10 +1471,19 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
     }
     let tools = completed(&events, "mcp_tool_call");
     for (name, path) in [("read_file", "read.txt"), ("write_file", "write.txt")] {
-        let tool = tools.iter().find(|tool| tool["tool"] == name).unwrap();
+        let tool = tools
+            .iter()
+            .find(|tool| tool["tool"] == name && tool["status"] == "completed")
+            .unwrap();
         assert_eq!(tool["arguments"], json!({ "Path": path }));
         assert!(tool["result"].is_null());
     }
+    let failed = tools
+        .iter()
+        .find(|tool| tool["status"] == "failed")
+        .unwrap();
+    assert_eq!(failed["error"], "File missing.txt was not found");
+    assert!(failed["result"].is_null());
     let mcp = tools
         .iter()
         .find(|tool| tool["server"] == "fixture")
@@ -1484,6 +1493,36 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
     assert_eq!(
         completed(&events, "file_change")[0]["changes"],
         json!([{ "path": "write.txt", "kind": "add" }])
+    );
+}
+
+#[tokio::test]
+async fn an_acp_request_rejected_before_admission_does_not_deliver_a_question_answer() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    write_inbox(
+        &root,
+        &json!([{
+            "id": "answer",
+            "questionId": "fixture-question",
+            "text": "fixture:acp-reject-before-admission",
+        }]),
+    );
+    let input = plan(&root, "gemini-4-neon-high", "fixture:accept-acp-steer");
+
+    let (result, events) = run(&s, input).await;
+
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_acp_unconfirmed")
+    );
+    assert!(delivered(&events, "initial"));
+    assert!(!delivered(&events, "answer"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["error"]["requiresFreshInput"] == true)
     );
 }
 
@@ -1567,9 +1606,22 @@ async fn interrupted_headless_turns_keep_their_input_after_an_acp_upgrade() {
         input["antigravityManualResume"] = manual.into();
         let (result, events) = run(&s, input).await;
 
+        let messages = records(&native_home(&s), "message");
+        if !manual {
+            assert_eq!(
+                result.unwrap_err().code.as_deref(),
+                Some("antigravity_resume_required")
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e["error"]["requiresFreshInput"] == true)
+            );
+            assert_eq!(messages.len(), 1);
+            continue;
+        }
         result.unwrap();
         assert_eq!(thread(&events), conversation);
-        let messages = records(&native_home(&s), "message");
         assert_eq!(messages.len(), 2);
         let sent = text(messages.last().unwrap(), "content");
         assert!(sent.contains(body) && sent.contains("pre-upgrade-notes.md"));
@@ -3032,6 +3084,28 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
     input["execution"]["recovery"] = true.into();
     let receipt_path = root.path().join("result.antigravity-receipt.json");
     let saved = std::fs::read(&receipt_path).unwrap();
+    for prepared in [false, true] {
+        let mut stale: Value = serde_json::from_slice(&saved).unwrap();
+        stale["acp"] = prepared.into();
+        if prepared {
+            stale["acpPreparedSession"] = conversation.clone().into();
+            stale["submissions"] = json!([]);
+        }
+        std::fs::write(&receipt_path, stale.to_string()).unwrap();
+
+        let (result, events) = run(&s, input.clone()).await;
+
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("antigravity_resume_required")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["error"]["requiresFreshInput"] == true)
+        );
+        assert_eq!(requests.lock().unwrap().len(), count);
+    }
     for fallback in [false, true] {
         let mut recovery = input.clone();
         if fallback {
@@ -3073,7 +3147,7 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
 #[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
 async fn native_acp_recovery_sends_prepared_input_with_attachments() {
-    for manual in [false, true] {
+    for fallback in [false, true] {
         let root = TempDir::new().unwrap();
         let (url, requests, server) = gemini_server(root.path()).await;
         let s = native_service(&root, Some(&url)).await;
@@ -3107,7 +3181,22 @@ async fn native_acp_recovery_sends_prepared_input_with_attachments() {
 
         input["sessionId"] = conversation.into();
         input["execution"]["recovery"] = true.into();
-        input["antigravityManualResume"] = manual.into();
+        if fallback {
+            input["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
+        }
+        let (result, events) = run(&s, input.clone()).await;
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("antigravity_resume_required")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["error"]["requiresFreshInput"] == true)
+        );
+        assert!(requests.lock().unwrap().is_empty());
+
+        input["antigravityManualResume"] = true.into();
         let (result, _) = run(&s, input).await;
         server.abort();
         result.unwrap();
@@ -3115,6 +3204,11 @@ async fn native_acp_recovery_sends_prepared_input_with_attachments() {
             let contents = request["contents"].to_string();
             contents.contains(original) && contents.contains("prepared-notes.md")
         }));
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["acp"], !fallback);
     }
 }
 

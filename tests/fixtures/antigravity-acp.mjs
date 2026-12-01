@@ -17,7 +17,7 @@ async function main() {
   if (command === '--version') {
     process.stdout.write('1.5.21\n')
   }
-  else if (command !== 'acp') {
+  else if (command !== 'acp' || process.argv.includes('--login')) {
     await import('./antigravity.mjs')
   }
   else {
@@ -101,7 +101,20 @@ async function main() {
             toolCallId: 'write',
             status: 'completed',
             rawOutput: {},
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'write',
             content: [{ type: 'diff', path: 'write.txt', newText: 'synthetic-write-body' }],
+          })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'failed-read',
+            kind: 'read',
+            name: 'read_file',
+            status: 'failed',
+            rawInput: { Path: 'missing.txt' },
+            rawOutput: 'File missing.txt was not found',
           })
           update({
             sessionUpdate: 'tool_call',
@@ -119,6 +132,9 @@ async function main() {
         }
         else if (text.includes('fixture:accept-acp-steer')) {
           respond({ stopReason: 'end_turn' })
+        }
+        else if (text.includes('fixture:acp-reject-before-admission')) {
+          send({ id: request.id, error: { code: -32602, message: 'ACP parameters rejected' } })
         }
         else if (text.includes('fixture:bad-acp-frame')) {
           process.stdout.write('malformed frame\n')

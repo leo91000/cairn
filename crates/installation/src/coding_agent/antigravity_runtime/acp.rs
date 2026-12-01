@@ -53,6 +53,7 @@ pub(super) enum Event {
     Result {
         result: Value,
         diagnostic: Option<Value>,
+        acknowledged: bool,
     },
 }
 
@@ -197,7 +198,8 @@ impl Session {
         let session = client
             // The private native MCP configuration preserves enabledTools as well
             // as headers. ACP's MCP server descriptors carry connection details.
-            .open(cwd, (!previous.is_empty()).then_some(previous), json!([]))
+            // Cairn already has the conversation history.
+            .open(cwd, (!previous.is_empty()).then_some(previous), json!([]), |_| {})
             .await
             .map_err(|error| match error.code.as_deref() {
                 Some("acp_-32000") => Error::conflict(
@@ -325,7 +327,10 @@ impl Session {
             Message::Request { id, method, params } => {
                 self.client.respond(id, method, params).await?;
             }
-            Message::Update { session_id, update } if session_id == self.id => {
+            Message::Update {
+                session_id,
+                mut update,
+            } if session_id == self.id => {
                 let Some(prompt) = &mut self.pending else {
                     return Ok(Vec::new());
                 };
@@ -387,21 +392,38 @@ impl Session {
                     }
                     "tool_call" | "tool_call_update" => {
                         let id = text(&update, "toolCallId");
-                        if id.is_empty() {
+                        if id.is_empty() || id.len() > 256 {
                             return Err(Error::bad_gateway(
-                                "Antigravity returned a tool call without an ID.",
+                                "Antigravity returned an invalid tool call ID.",
+                            ));
+                        }
+                        if prompt.tools.len() >= 16_384 && !prompt.tools.contains_key(id) {
+                            return Err(Error::bad_gateway(
+                                "Antigravity returned too many tool calls.",
                             ));
                         }
                         let (index, call) = prompt.tools.entry(id.into()).or_insert_with(|| {
                             self.next_step += 1;
                             (self.next_step, json!({}))
                         });
+                        if matches!(text(call, "status"), "completed" | "failed") {
+                            // A late content update can carry the file diff after
+                            // the tool ended. The tool item itself is already closed.
+                            update["status"] = call["status"].clone();
+                            return Ok(file_changes(*index, &update)
+                                .into_iter()
+                                .map(Event::Step)
+                                .collect());
+                        }
                         for (name, value) in update.as_object().into_iter().flatten() {
                             call[name] = value.clone();
                         }
                         let mut events = vec![Event::Step(tool_step(*index, call))];
                         if let Some(changes) = file_changes(*index, call) {
                             events.push(Event::Step(changes));
+                        }
+                        if matches!(text(call, "status"), "completed" | "failed") {
+                            *call = json!({ "status": call["status"].take() });
                         }
                         return Ok(events);
                     }
@@ -419,6 +441,17 @@ impl Session {
                     .ok_or_else(|| {
                         Error::bad_gateway("Antigravity returned an unexpected ACP response.")
                     })?;
+                if result.as_ref().err().is_some_and(|error| {
+                    matches!(
+                        error["code"].as_i64(),
+                        Some(-32600 | -32601 | -32602 | -32000 | -32002)
+                    )
+                }) {
+                    return Err(Error::bad_gateway(
+                        "Antigravity rejected the ACP prompt request.",
+                    ));
+                }
+                let acknowledged = result.is_ok();
                 let (status, error) = match &result {
                     Ok(result) => match result["stopReason"].as_str() {
                         Some("end_turn") => ("SUCCESS", ""),
@@ -484,10 +517,15 @@ impl Session {
                 if !prompt.answer.is_empty() {
                     events.push(Event::Step(finished));
                 }
-                events.push(Event::Result { result, diagnostic });
+                events.push(Event::Result {
+                    result,
+                    diagnostic,
+                    acknowledged,
+                });
                 return Ok(events);
             }
-            Message::Notification | Message::Update { .. } => {}
+            Message::Notification { method, params } => drop((method, params)),
+            Message::Update { .. } => {}
         }
         Ok(Vec::new())
     }
@@ -660,6 +698,16 @@ fn tool_step(index: i64, call: &Value) -> Value {
         "failed" => "ERROR",
         _ => "ACTIVE",
     };
+    let error = if state != "ERROR" {
+        Value::Null
+    } else if file_tool {
+        // The native failure string explains rejected parameters and I/O errors.
+        // The worker redacts it before saving the activity.
+        let guidance = call["rawOutput"].as_str().unwrap_or_default();
+        json!({ "message": &guidance[..guidance.floor_char_boundary(2048)] })
+    } else {
+        json!({ "message": output.as_str().unwrap_or_default() })
+    };
     json!({
         "step_type": "tool",
         "step_index": index,
@@ -668,11 +716,7 @@ fn tool_step(index: i64, call: &Value) -> Value {
         "tool_info": {
             "parameters": parameters,
             "output": output,
-            "error": if state == "ERROR" {
-                json!({ "message": output.as_str().unwrap_or_default() })
-            } else {
-                Value::Null
-            },
+            "error": error,
         },
     })
 }

@@ -694,6 +694,9 @@ impl Turn<'_> {
         };
         self.receipt.acp_refusal_confirmed = false;
         self.receipt.acp_prepared_session = None;
+        if self.receipt.submissions.is_empty() {
+            self.receipt.acp = acp_prompt.is_some();
+        }
         self.receipt.submissions.push(id.into());
         self.receipt.save(&self.receipt_path).await?;
         self.submission_started = true;
@@ -905,6 +908,7 @@ impl Turn<'_> {
         result: &Value,
         stderr_error: Option<&Value>,
         diagnostic_complete: bool,
+        acknowledged: bool,
     ) -> Result<bool> {
         let correlated = self.unanswered.len() == 1;
         let Some(id) = self.unanswered.pop_front() else {
@@ -936,9 +940,9 @@ impl Turn<'_> {
         }
         if let Some(position) = self.unconfirmed.iter().position(|pending| *pending == id) {
             self.unconfirmed.remove(position);
-            if !renew {
+            if !renew && acknowledged {
                 self.deliver(&id).await?;
-            } else if !acp {
+            } else if renew && !acp {
                 // Stream-json acknowledges the native user step before answering.
                 self.resend.push(id.clone());
             }
@@ -1103,12 +1107,32 @@ async fn execute(
         return report_uncertain_retry(&events).await;
     }
     let manual_resume = plan["antigravityManualResume"] == true;
+    let headless_receipt = saved
+        .as_ref()
+        .is_some_and(|receipt| !receipt.acp && !receipt.submissions.is_empty());
+    let restricted_headless = requires_headless(&plan) && headless_receipt;
+    if recovering
+        && !manual_resume
+        && !retry_authorized
+        && plan["sessionId"]
+            .as_str()
+            .is_some_and(|session| !session.is_empty())
+        && (prepared_acp || (headless_receipt && !restricted_headless))
+    {
+        // Local hints can choose the payload and transport of an authorized
+        // Resume. They cannot establish that an automatic resend is safe.
+        return failure::report(
+            &events,
+            json!({
+                "code": "antigravity_resume_required",
+                "message": "Cairn could not confirm what happened in the interrupted Antigravity turn. Resume the conversation to continue.",
+            }),
+        )
+        .await;
+    }
     // Finish an interrupted headless turn with its original transport even
     // when the new node now has an ACP-capable agy.
-    let continue_headless = (recovering || manual_resume)
-        && saved
-            .as_ref()
-            .is_some_and(|receipt| !receipt.acp && !receipt.submissions.is_empty());
+    let continue_headless = (recovering || manual_resume) && headless_receipt;
     if let Some(receipt) = saved.as_ref().filter(|receipt| {
         manual_resume
             && receipt.acp
@@ -1216,7 +1240,6 @@ async fn execute(
             && !conversation.is_empty()
             && !retry_authorized
             && !manual_resume
-            && !prepared_acp
         {
             // An absent or older local receipt does not prove that the manager's
             // interrupted input never reached this saved conversation.
@@ -1596,7 +1619,7 @@ async fn drive_acp(
                             }
                             turn.on_step(&step).await?;
                         }
-                        acp::Event::Result { mut result, diagnostic } => {
+                        acp::Event::Result { mut result, diagnostic, acknowledged } => {
                             let structured = if result["status"] == "ERROR" {
                                 receive_acp_diagnostics(errors).await
                             } else {
@@ -1616,7 +1639,7 @@ async fn drive_acp(
                             let complete = !structured.damaged && !damaged_warning
                                 && (verified_structured || warning.is_some());
                             let error = native_error.or(warning);
-                            let finished = turn.on_result(&result, error, complete).await?;
+                            let finished = turn.on_result(&result, error, complete, acknowledged || complete).await?;
                             if turn.renew {
                                 return Ok(Outcome::Renew);
                             }
@@ -1697,7 +1720,7 @@ async fn drive(
                         };
                         // A delayed diagnostic may prohibit replay or require a longer wait.
                         let complete = stdout_complete && !diagnostic.damaged && !diagnostic.timed_out;
-                        if turn.on_result(&event["result"], diagnostic.error.as_ref(), complete).await? {
+                        if turn.on_result(&event["result"], diagnostic.error.as_ref(), complete, true).await? {
                             turn.poll_inbox(errors).await?;
                             if turn.unanswered.is_empty() {
                                 turn.complete().await?;
