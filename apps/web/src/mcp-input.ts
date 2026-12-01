@@ -135,7 +135,7 @@ const PROGRAM_SUBCOMMANDS = new Map([
 ])
 const OPAQUE_LAUNCHERS = new Set(['bash', 'busybox', 'cmd', 'command', 'corepack', 'csh', 'dash', 'doas', 'dotnet', 'env', 'fish', 'go', 'java', 'ksh', 'mise', 'pwsh', 'sh', 'ssh', 'stdbuf', 'sudo', 'time', 'timeout', 'xargs', 'zsh'])
 
-type InterpreterOption = 'program' | 'next-program' | 'value' | 'switch' | 'diagnostic'
+type InterpreterOption = 'program' | 'next-program' | 'value' | 'switch' | 'diagnostic' | 'separator'
 
 function programArgumentIndex(
   args: string[],
@@ -144,15 +144,14 @@ function programArgumentIndex(
 ) {
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!
-    if (arg === '--')
-      return index + 1
     if (arg === '-' || !arg.startsWith('-'))
       return index
 
-    const kind = option(arg)
+    const kind = arg === '--' ? 'separator' : option(arg)
     if (kind)
       onOption?.(arg, index, kind)
     switch (kind) {
+      case 'separator': return index + 1
       case 'program': return index
       case 'next-program': return index + 1 < args.length ? index + 1 : -1
       case 'value':
@@ -189,11 +188,24 @@ function pythonOption(arg: string): InterpreterOption | undefined {
   return option[3] ? 'switch' : 'value'
 }
 
-function pythonLookupOption(arg: string) {
-  if (PYTHON_SWITCHES.test(arg))
-    return arg.replace(/[quv]/g, '')
+function pythonLookupOption(arg: string, index: number, args: string[], rewrites: Map<number, string[]>) {
+  const switches = (letters: string) => [...letters.replace(/[quv]/g, '')].map(letter => `-${letter}`)
+  if (PYTHON_SWITCHES.test(arg)) {
+    rewrites.set(index, switches(arg.slice(1)))
+    return
+  }
+
   const parsed = PYTHON_ARGUMENT_OPTION.exec(arg)
-  return parsed ? `-${parsed[1]!.replace(/[quv]/g, '')}${parsed[2]}${parsed[3]}` : arg
+  if (!parsed)
+    return
+  const [, flags, operation, attached] = parsed
+  const value = attached || args[index + 1]
+  if (value === undefined)
+    return
+
+  rewrites.set(index, [...switches(flags!), `-${operation}`, value])
+  if (!attached)
+    rewrites.set(index + 1, [])
 }
 
 function pythonModuleDelegates(args: string[], target: number) {
@@ -222,18 +234,15 @@ function nodeOption(arg: string): InterpreterOption | undefined {
     return 'switch'
 }
 
-function canonicalNodeValue(arg: string, index: number, args: string[], rewrites: Map<number, string | null>) {
+function rewriteValueOption(arg: string, index: number, args: string[], name: string, rewrites: Map<number, string[]>) {
   const equal = arg.indexOf('=')
-  const name = equal < 0 ? arg : arg.slice(0, equal)
-  if (!NODE_VALUE_OPTIONS.has(name))
-    return
   const value = equal < 0 ? args[index + 1] : arg.slice(equal + 1)
   if (value === undefined)
     return
 
-  rewrites.set(index, `${name === '-r' ? '--require' : name}=${value}`)
+  rewrites.set(index, [name, value])
   if (equal < 0)
-    rewrites.set(index + 1, null)
+    rewrites.set(index + 1, [])
 }
 
 const PACKAGE_VALUE_OPTIONS = new Set(['-p', '--package', '--from', '--with', '--with-editable', '--with-requirements', '--python', '--project', '--config', '--registry', '--cwd', '--dir', '-C', '--filter', '--prefix', '-w', '--workspace', '--cache', '--userconfig', '--globalconfig', '--allow-build'])
@@ -322,21 +331,36 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
   if (interpreter) {
     const leading = tsxWatch ? args.slice(0, 1) : []
     const remaining = args.slice(leading.length)
-    const rewrites = new Map<number, string | null>()
+    const rewrites = new Map<number, string[]>()
+    let separatedTarget = false
     const target = programArgumentIndex(remaining, interpreter, (arg, index, kind) => {
-      if (kind === 'diagnostic')
-        rewrites.set(index, null)
-      else if (python)
-        rewrites.set(index, pythonLookupOption(arg))
-      else
-        canonicalNodeValue(arg, index, remaining, rewrites)
+      if (kind === 'separator') {
+        separatedTarget = true
+        const script = remaining[index + 1]
+        const subcommand = !python && (script === 'inspect' || (launcher === 'tsx' && script === 'watch'))
+        if (script && !script.startsWith('-') && !subcommand)
+          rewrites.set(index, [])
+      }
+      else if (kind === 'diagnostic') {
+        rewrites.set(index, [])
+      }
+      else if (python) {
+        pythonLookupOption(arg, index, remaining, rewrites)
+      }
+      else {
+        const name = arg.split('=', 1)[0]!
+        if (NODE_VALUE_OPTIONS.has(name))
+          rewriteValueOption(arg, index, remaining, name === '-r' ? '--require' : name, rewrites)
+      }
     })
-    const known = target >= 0 && target < remaining.length && remaining[target] !== '-' && (!python || !pythonModuleDelegates(remaining, target))
-    const optionsAndTarget = remaining.slice(0, target + 1).flatMap((arg, index) => {
-      const option = rewrites.get(index)
-      return option === null ? [] : [option ?? arg]
-    })
-    return known ? [command, ...leading, ...optionsAndTarget] : tokens
+    const script = remaining[target]
+    if (!script || script === '-' || (!python && script === 'inspect' && !separatedTarget)
+      || (python && pythonModuleDelegates(remaining, target))) {
+      return tokens
+    }
+
+    const optionsAndTarget = remaining.slice(0, target + 1).flatMap((arg, index) => rewrites.get(index) ?? [arg])
+    return [command, ...leading, ...optionsAndTarget]
   }
 
   const subcommandIndex = launcher === 'pnpm' ? programArgumentIndex(args, pnpmOption) : 0
@@ -345,20 +369,26 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
   if (hasSubcommand || PROGRAM_LAUNCHERS.has(launcher)) {
     const start = hasSubcommand ? subcommandIndex + 1 : 0
     const option = launcher === 'pnpm' ? pnpmOption : packageOption
-    const shortYes = new Set<number>()
-    const offset = programArgumentIndex(args.slice(start), option, (arg, index, kind) => {
-      if (launcher === 'npx' && kind === 'switch' && arg === '-y')
-        shortYes.add(start + index + 1)
+    const remaining = args.slice(start)
+    const rewrites = new Map<number, string[]>()
+    const offset = programArgumentIndex(remaining, option, (arg, index, kind) => {
+      if (launcher !== 'npx')
+        return
+      if (kind === 'switch' && arg === '-y')
+        rewrites.set(index, ['--yes'])
+      else if (arg === '-p' || arg === '--package' || arg.startsWith('--package='))
+        rewriteValueOption(arg, index, remaining, '--package', rewrites)
     })
     const target = start + offset
     if (offset >= 0 && target < args.length && !delegatesProgram(args[target]!)) {
       const tail = args.slice(target + 1)
       if (tail[0] && delegatesProgram(tail[0]))
         return tokens
-      const identity = shortYes.size ? tokens.map((token, index) => shortYes.has(index) ? '--yes' : token) : tokens
+      const optionsAndTarget = remaining.slice(0, offset + 1).flatMap((arg, index) => rewrites.get(index) ?? [arg])
+      const prefix = [command, ...args.slice(0, start), ...optionsAndTarget]
       const pnpmExec = launcher === 'pnpm' && subcommand === 'exec'
       if (pnpmExec || (launcher === 'npx' && NAMED_NPM_PACKAGE.test(args[target]!)))
-        return identity.slice(0, target + 2)
+        return prefix
 
       // npx passes later flags to the program. Other package runners may still use them.
       for (const arg of launcher === 'npx' ? [] : tail) {
@@ -372,7 +402,7 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
       // Other launchers can read a nested target from their first operands.
       const firstOption = tail.findIndex(arg => arg.startsWith('-'))
       const operands = firstOption < 0 ? tail.length : firstOption
-      return identity.slice(0, target + 2 + operands)
+      return [...prefix, ...tail.slice(0, operands)]
     }
 
     return tokens

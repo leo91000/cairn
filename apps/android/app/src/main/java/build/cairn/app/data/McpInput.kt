@@ -297,6 +297,7 @@ private enum class InterpreterOption {
     Value,
     Switch,
     Diagnostic,
+    Separator,
 }
 
 private fun programArgumentIndex(
@@ -307,11 +308,11 @@ private fun programArgumentIndex(
     var index = 0
     while (index < args.size) {
         val arg = args[index]
-        if (arg == "--") return index + 1
         if (arg == "-" || !arg.startsWith('-')) return index
-        val kind = option(arg) ?: return -1
+        val kind = if (arg == "--") InterpreterOption.Separator else option(arg) ?: return -1
         onOption?.invoke(arg, index, kind)
         when (kind) {
+            InterpreterOption.Separator -> return index + 1
             InterpreterOption.Program -> return index
             InterpreterOption.NextProgram -> return if (index + 1 < args.size) index + 1 else -1
             InterpreterOption.Value -> {
@@ -339,11 +340,23 @@ private fun pythonOption(arg: String): InterpreterOption? {
     return if (value.isEmpty()) InterpreterOption.Value else InterpreterOption.Switch
 }
 
-private fun pythonLookupOption(arg: String): String {
-    if (PYTHON_SWITCHES.matches(arg)) return arg.filterNot { it in "quv" }
-    val (flags, operation, value) =
-        PYTHON_ARGUMENT_OPTION.matchEntire(arg)?.destructured ?: return arg
-    return "-${flags.filterNot { it in "quv" }}$operation$value"
+private fun pythonLookupOption(
+    arg: String,
+    index: Int,
+    args: List<String>,
+    rewrites: MutableMap<Int, List<String>>,
+) {
+    fun switches(letters: String) = letters.filterNot { it in "quv" }.map { "-$it" }
+    if (PYTHON_SWITCHES.matches(arg)) {
+        rewrites[index] = switches(arg.drop(1))
+        return
+    }
+
+    val (flags, operation, attached) =
+        PYTHON_ARGUMENT_OPTION.matchEntire(arg)?.destructured ?: return
+    val value = attached.ifEmpty { args.getOrNull(index + 1) } ?: return
+    rewrites[index] = switches(flags) + listOf("-$operation", value)
+    if (attached.isEmpty()) rewrites[index + 1] = emptyList()
 }
 
 private fun pythonModuleDelegates(args: List<String>, target: Int): Boolean {
@@ -392,20 +405,18 @@ private fun nodeOption(arg: String): InterpreterOption? {
     return if (arg in NODE_SWITCHES) InterpreterOption.Switch else null
 }
 
-private fun canonicalNodeValue(
+private fun rewriteValueOption(
     arg: String,
     index: Int,
     args: List<String>,
-    rewrites: MutableMap<Int, String?>,
+    name: String,
+    rewrites: MutableMap<Int, List<String>>,
 ) {
     val equal = arg.indexOf('=')
-    val name = arg.substringBefore('=')
-    if (name !in NODE_VALUE_OPTIONS) return
     val value = if (equal < 0) args.getOrNull(index + 1) ?: return else arg.substring(equal + 1)
 
-    val canonical = if (name == "-r") "--require" else name
-    rewrites[index] = "$canonical=$value"
-    if (equal < 0) rewrites[index + 1] = null
+    rewrites[index] = listOf(name, value)
+    if (equal < 0) rewrites[index + 1] = emptyList()
 }
 
 private val PACKAGE_VALUE_OPTIONS =
@@ -533,26 +544,48 @@ private fun commandArguments(server: McpDraft): List<String> {
     if (interpreter != null) {
         val leading = if (tsxWatch) server.args.take(1) else emptyList()
         val remaining = server.args.drop(leading.size)
-        val rewrites = mutableMapOf<Int, String?>()
+        val rewrites = mutableMapOf<Int, List<String>>()
+        var separatedTarget = false
         val target =
             programArgumentIndex(remaining, interpreter) { arg, index, kind ->
                 when {
-                    kind == InterpreterOption.Diagnostic -> rewrites[index] = null
-                    python -> rewrites[index] = pythonLookupOption(arg)
-                    else -> canonicalNodeValue(arg, index, remaining, rewrites)
+                    kind == InterpreterOption.Separator -> {
+                        separatedTarget = true
+                        val script = remaining.getOrNull(index + 1)
+                        val subcommand =
+                            !python &&
+                                (script == "inspect" || (launcher == "tsx" && script == "watch"))
+                        if (!script.isNullOrEmpty() && !script.startsWith('-') && !subcommand)
+                            rewrites[index] = emptyList()
+                    }
+                    kind == InterpreterOption.Diagnostic -> rewrites[index] = emptyList()
+                    python -> pythonLookupOption(arg, index, remaining, rewrites)
+                    else -> {
+                        val name = arg.substringBefore('=')
+                        if (name in NODE_VALUE_OPTIONS)
+                            rewriteValueOption(
+                                arg,
+                                index,
+                                remaining,
+                                if (name == "-r") "--require" else name,
+                                rewrites,
+                            )
+                    }
                 }
             }
-        val known =
-            target in remaining.indices &&
-                remaining[target] != "-" &&
-                (!python || !pythonModuleDelegates(remaining, target))
-        return if (known)
-            listOf(server.command) +
-                leading +
-                remaining.take(target + 1).mapIndexedNotNull { index, arg ->
-                    rewrites.getOrDefault(index, arg)
-                }
-        else tokens
+        val script = remaining.getOrNull(target)
+        if (
+            script.isNullOrEmpty() ||
+                script == "-" ||
+                (!python && script == "inspect" && !separatedTarget) ||
+                (python && pythonModuleDelegates(remaining, target))
+        )
+            return tokens
+        val optionsAndTarget =
+            remaining.take(target + 1).flatMapIndexed { index, arg ->
+                rewrites[index] ?: listOf(arg)
+            }
+        return listOf(server.command) + leading + optionsAndTarget
     }
     val subcommandIndex =
         if (launcher == "pnpm") programArgumentIndex(server.args, ::pnpmOption) else 0
@@ -561,23 +594,30 @@ private fun commandArguments(server: McpDraft): List<String> {
     if (hasSubcommand || launcher in PROGRAM_LAUNCHERS) {
         val start = if (hasSubcommand) subcommandIndex + 1 else 0
         val option = if (launcher == "pnpm") ::pnpmOption else ::packageOption
-        val shortYes = mutableSetOf<Int>()
+        val remaining = server.args.drop(start)
+        val rewrites = mutableMapOf<Int, List<String>>()
         val offset =
-            programArgumentIndex(server.args.drop(start), option) { arg, index, kind ->
-                if (launcher == "npx" && kind == InterpreterOption.Switch && arg == "-y")
-                    shortYes.add(start + index + 1)
+            programArgumentIndex(remaining, option) { arg, index, kind ->
+                if (launcher == "npx") {
+                    if (kind == InterpreterOption.Switch && arg == "-y")
+                        rewrites[index] = listOf("--yes")
+                    else if (arg == "-p" || arg == "--package" || arg.startsWith("--package="))
+                        rewriteValueOption(arg, index, remaining, "--package", rewrites)
+                }
             }
         val target = start + offset
         if (offset >= 0 && target < server.args.size && !delegatesProgram(server.args[target])) {
             val tail = server.args.drop(target + 1)
             if (tail.firstOrNull()?.let(::delegatesProgram) == true) return tokens
-            val identity =
-                if (shortYes.isEmpty()) tokens
-                else tokens.mapIndexed { index, token -> if (index in shortYes) "--yes" else token }
+            val optionsAndTarget =
+                remaining.take(offset + 1).flatMapIndexed { index, arg ->
+                    rewrites[index] ?: listOf(arg)
+                }
+            val prefix = listOf(server.command) + server.args.take(start) + optionsAndTarget
             val pnpmExec = launcher == "pnpm" && subcommand == "exec"
             val namedNpxPackage =
                 launcher == "npx" && NAMED_NPM_PACKAGE.matches(server.args[target])
-            if (pnpmExec || namedNpxPackage) return identity.take(target + 2)
+            if (pnpmExec || namedNpxPackage) return prefix
 
             // npx passes later flags to the program. Other package runners may still use them.
             val lateOptions = if (launcher == "npx") emptyList() else tail.takeWhile { it != "--" }
@@ -588,7 +628,7 @@ private fun commandArguments(server: McpDraft): List<String> {
                 }
             ) {
                 val operands = tail.takeWhile { !it.startsWith('-') }
-                return identity.take(target + 2 + operands.size)
+                return prefix + operands
             }
         }
         return tokens

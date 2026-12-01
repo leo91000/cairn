@@ -56,6 +56,12 @@ class McpInputTest {
         assertFalse(program("python3 -uv -I ./server.py") == program("python3 ./server.py"))
         assertEquals(program("python3 -Buq ./server.py"), program("python3 -B ./server.py"))
         assertEquals(program("python3 -Bum vendor_mcp"), program("python3 -Bm vendor_mcp"))
+        assertEquals(program("python3 -m vendor_mcp"), program("python3 -mvendor_mcp"))
+        assertEquals(program("python3 -Bum vendor_mcp"), program("python3 -B -mvendor_mcp"))
+        assertEquals(
+            program("python3 -W ignore ./server.py"),
+            program("python3 -Wignore ./server.py"),
+        )
         assertFalse(program("python3 -Bum vendor_mcp") == program("python3 -m vendor_mcp"))
         assertFalse(
             program("python3 -W ignore ./server.py") == program("python3 -W error ./server.py")
@@ -91,6 +97,11 @@ class McpInputTest {
         assertFalse(
             program("node -r ./setup.cjs ./server.js") == program("node -r=./setup.cjs ./server.js")
         )
+        assertEquals(program("node -- server.js"), program("node server.js"))
+        assertFalse(program("node -r -- server.js") == program("node server.js"))
+        assertFalse(program("node -- inspect") == program("node inspect"))
+        assertFalse(program("node inspect alpha.js") == program("node inspect beta.js"))
+        assertFalse(program("tsx -- watch") == program("tsx watch"))
         assertFalse(program("node --print --eval=first") == program("node --print --eval=second"))
         assertFalse(
             program("npm exec mcp-server --package=alpha") ==
@@ -105,6 +116,18 @@ class McpInputTest {
             program("npx --package -y mcp-server") == program("npx --package --yes mcp-server")
         )
         assertFalse(program("npx -y @example/mcp") == program("npx @example/mcp"))
+        assertEquals(
+            program("npx --yes --package @vendor/mcp server"),
+            program("npx -y -p @vendor/mcp server"),
+        )
+        assertEquals(
+            program("npx --yes --package=@vendor/mcp server"),
+            program("npx -y -p @vendor/mcp server"),
+        )
+        assertFalse(
+            program("npx --yes --package @vendor/other server") ==
+                program("npx -y -p @vendor/mcp server")
+        )
         assertEquals(
             program("npx -y @modelcontextprotocol/server-filesystem \"/home/me/My Notes\""),
             program("npx -y @modelcontextprotocol/server-filesystem \"/home/me/Other Notes\""),
