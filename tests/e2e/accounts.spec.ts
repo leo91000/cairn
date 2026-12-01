@@ -74,6 +74,15 @@ test('both coding agents share one account list, detail panel and sign-in', asyn
     }
   }
 
+  // Narrow desktop widths beside the sidebar switch account rows to their compact layout so names stay legible.
+  await page.setViewportSize({ width: 768, height: 900 })
+  await expectSingleScroll(page)
+  for (const accountName of ['Work', 'Personal']) {
+    const label = codex.getByRole('button', { name: new RegExp(`^${accountName},`) }).getByText(accountName, { exact: true })
+    await expect(label).toBeVisible()
+    expect((await label.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(30)
+  }
+
   await workspace.api(`/api/runs/${run.id}/cancel`, 'POST')
   await expect(codex.getByRole('button', { name: /^Work,/ })).not.toContainText('running', { timeout: 20000 })
 

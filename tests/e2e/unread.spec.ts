@@ -18,14 +18,19 @@ async function seed(workspace: Workspace) {
   await workspace.api('/api/chats')
   const agent = workspace.service.agent({ name: 'Writer' })
   const { chat: notes, run: done } = await startConversation(workspace, 'Weekly release notes', 'Summarize what shipped this week.', agent.id)
-  const { run: failed } = await startConversation(workspace, 'Nightly security audit', 'Audit dependencies. fixture:fail', agent.id)
+  const { chat: failedChat, run: failed } = await startConversation(workspace, 'Nightly security audit', 'Audit dependencies. fixture:fail', agent.id)
   await expect.poll(() => workspace.service.store.run(done.id)?.status, { timeout: 30000 }).toBe('succeeded')
   await expect.poll(() => workspace.service.store.run(failed.id)?.status, { timeout: 30000 }).toBe('failed')
 
   const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Draft the changelog for 0.53.' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).status, { timeout: 30000 }).toBe('succeeded')
-  return { chat, done, notes }
+  return {
+    chat,
+    done,
+    failedChat,
+    notes,
+  }
 }
 
 async function capture(page: Page, testInfo: TestInfo, name: string) {
@@ -203,7 +208,12 @@ isolatedWorkspaceTest('filtered Mark read acknowledges only visible matching unr
 
 isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays disabled while reading on phones', async ({ page, workspace }) => {
   test.setTimeout(120000)
-  const { chat, notes } = await seed(workspace)
+  const { chat, failedChat, notes } = await seed(workspace)
+  for (let index = 0; index < 4; index++) {
+    const extra = await workspace.api('/api/chats', 'POST', {})
+    await workspace.api(`/api/chats/${extra.id}`, 'PUT', { title: `Extra recent ${index + 1}`, revision: extra.revision })
+  }
+
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   const inbox = filList(page)
@@ -220,13 +230,38 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await expect.poll(() => unreadOf(workspace, notes.id)).toBe(false)
   expect(await unreadOf(workspace, chat.id)).toBe(true)
 
-  // On phones, opening /chats hides the Fil and disables its keyboard shortcuts.
-  await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath('/chats'))
+  // Resizing from desktop to phone while reading a conversation restores the desktop Fil scroll position once returning to the Fil.
+  await page.setViewportSize({ width: 1280, height: 360 })
+  await showWholeFil(page)
+  const desktopScroller = page.locator('aside[aria-label="Sidebar"] .fil > div.overflow-y-auto')
+  await expect.poll(() => desktopScroller.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true)
+  await desktopScroller.evaluate((el) => {
+    el.scrollTop = 90
+    el.dispatchEvent(new Event('scroll'))
+  })
+  const scrolled = await desktopScroller.evaluate(el => el.scrollTop)
+  expect(scrolled).toBeGreaterThanOrEqual(40)
+
+  // Open a conversation in-app on desktop, then cross the 640 px breakpoint while reading so the phone Fil mounts hidden.
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: /^New conversation/ }).click()
   await expect(page.getByRole('heading', { name: 'What are we building?' })).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 360 })
+
+  // On phones, opening /chats hides the Fil and disables its keyboard shortcuts across every seeded unread row.
+  await expect(page.locator(`aside[aria-label="Fil"] [data-fil-key="chat:${failedChat.id}"]`)).toHaveCount(1)
+  await expect(page.locator(`aside[aria-label="Fil"] [data-fil-key="chat:${chat.id}"]`)).toHaveCount(1)
+  expect(await unreadOf(workspace, failedChat.id)).toBe(true)
+  expect(await unreadOf(workspace, chat.id)).toBe(true)
   await page.getByRole('heading', { name: 'What are we building?' }).click()
   await page.keyboard.press('j')
   await page.keyboard.press('e')
   await page.waitForTimeout(300)
+  expect(await unreadOf(workspace, failedChat.id)).toBe(true)
   expect(await unreadOf(workspace, chat.id)).toBe(true)
+
+  // Returning to the Fil on phone restores the scroll position saved before the resize.
+  await page.getByRole('link', { name: 'Back to the Fil' }).click()
+  const phoneScroller = page.locator('aside[aria-label="Fil"] .fil > div.overflow-y-auto')
+  await expect(phoneScroller).toBeVisible()
+  await expect.poll(() => phoneScroller.evaluate(el => el.scrollTop)).toBeGreaterThanOrEqual(40)
 })

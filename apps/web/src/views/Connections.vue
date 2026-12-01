@@ -142,12 +142,13 @@ function closeSignIn() {
           :key="account.id"
           class="flex items-stretch"
         >
-          <AccountRow
-            class="min-w-0 flex-1"
-            :account="account"
-            :selected="account.id === opened"
-            @open="opened = account.id"
-          />
+          <div class="@container min-w-0 flex-1">
+            <AccountRow
+              :account="account"
+              :selected="account.id === opened"
+              @open="opened = account.id"
+            />
+          </div>
           <div v-if="providers[group.provider].ordered && group.items.length > 1" class="flex shrink-0 flex-col justify-center gap-0.5 border-t border-line pr-3">
             <button
               type="button"

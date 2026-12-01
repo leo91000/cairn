@@ -53,6 +53,7 @@ import UiButton from './components/UiButton.vue'
 import VirtualSelect from './components/VirtualSelect.vue'
 import WebUpdateNotice from './components/WebUpdateNotice.vue'
 import { restoreInstallationDrafts, transferInstallationDrafts } from './draft-transfer'
+import { resetFilView } from './fil-view'
 import {
   KeyRound,
   Mail,
@@ -151,6 +152,8 @@ const accountReturn = new URL(window.location.href).searchParams.get('return_to'
 watch(deviceCode, () => deviceReview.value = null)
 
 watch(session, (value) => {
+  const previousAccount = state.accountId
+  const previousInstallation = state.installationId
   state.accountId = value?.account?.id || ''
   state.csrf = value?.csrf || ''
   const requested = installationRoute
@@ -160,6 +163,8 @@ watch(session, (value) => {
   state.installationId = installation.value?.id || ''
   state.authenticated = value?.authenticated || false
   state.ready = ready.value
+  if (!value?.authenticated || (previousAccount && state.accountId !== previousAccount) || (previousInstallation && state.installationId !== previousInstallation))
+    resetFilView()
   if (!value?.authenticated) {
     if (installationHost && !state.signingOut) {
       const login = new URL('/', beaconOrigin)
@@ -225,6 +230,8 @@ watch(session, (value) => {
 }, { flush: 'sync' })
 
 watch(() => state.authenticated, (authenticated) => {
+  if (!authenticated)
+    resetFilView()
   if (!authenticated && session.value?.authenticated) {
     session.value = null
     installation.value = null
@@ -694,6 +701,12 @@ function selectInstallation(id: string) {
     openInstallation(selected)
 }
 
+const accountReturnUrl = computed(() => {
+  if (!installationSubdomains || !centralAccount || !accountPage || !session.value)
+    return undefined
+  return workspaceReturn(accountReturn, session.value.installations)
+})
+
 // Phones hide the installation bar: the Fil header and the Connection sheet carry it instead.
 provide(installationKey, {
   current: computed(() => installation.value && session.value
@@ -707,6 +720,7 @@ provide(installationKey, {
         options: installationOptions.value,
         email: session.value.account?.email || '',
         disabled: busy.value || methodBusy.value || state.redirecting,
+        returnTo: accountReturnUrl.value,
       }
     : null),
   select: selectInstallation,
@@ -858,7 +872,12 @@ onMounted(async () => {
     </p>
     <App v-if="!navigationPending && ((!installation.updateRequired && !state.protocolError) || router.currentRoute.value.path.startsWith('/settings'))">
       <template #settings-account>
-        <UiButton v-if="installationSubdomains && centralAccount" size="small" @click="openInstallation(installation)">
+        <UiButton
+          v-if="installationSubdomains && centralAccount"
+          size="small"
+          :disabled="busy || methodBusy || state.redirecting"
+          @click="openInstallation(installation)"
+        >
           Back to installation
         </UiButton>
         <section aria-label="Profile" class="border-b border-line py-6">

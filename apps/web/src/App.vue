@@ -28,6 +28,7 @@ import Icon from './components/Icon.vue'
 import InstallationHeader from './components/InstallationHeader.vue'
 import SettingsNav from './components/SettingsNav.vue'
 import ShortcutSheet from './components/ShortcutSheet.vue'
+import { resetFilView } from './fil-view'
 import {
   Activity,
   ArrowLeft,
@@ -95,10 +96,16 @@ const integrationSection = computed(() => integrationPage(route.path) && !route.
   : undefined)
 // Leaving the Settings mode returns to the last page outside it.
 const workspacePath = ref('/')
+const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
+const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
 watch(() => route.fullPath, () => {
   if (!settingsPage(route.path))
     workspacePath.value = route.fullPath
 }, { immediate: true })
+watch(() => [state.authenticated, state.accountId, state.installationId], ([authenticated, accountId, installationId], [, previousAccount, previousInstallation]) => {
+  if (!authenticated || (previousAccount && accountId !== previousAccount) || (previousInstallation && installationId !== previousInstallation))
+    resetFilView()
+})
 
 const phoneQuery = window.matchMedia('(width <= 640px)')
 const phone = ref(phoneQuery.matches)
@@ -190,7 +197,7 @@ let chord = 0
 const chordHint = ref(false)
 
 function key(event: KeyboardEvent) {
-  if (!state.authenticated)
+  if (!state.authenticated || navigationDisabled.value)
     return
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
@@ -328,13 +335,38 @@ function openShortcuts() {
         />
       </template>
       <template v-else>
-        <RouterLink :to="workspacePath" class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink">
+        <a
+          v-if="backToWorkspaceUrl"
+          :href="backToWorkspaceUrl"
+          class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink"
+          :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
+          :aria-disabled="navigationDisabled ? 'true' : undefined"
+          :tabindex="navigationDisabled ? -1 : undefined"
+          @click="(event) => { if (navigationDisabled) event.preventDefault() }"
+        >
           <Icon :name="ArrowLeft" :size="16" />Back to Cairn
+        </a>
+        <RouterLink
+          v-else
+          v-slot="{ href, navigate }"
+          :to="workspacePath"
+          custom
+        >
+          <a
+            :href="href"
+            class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink"
+            :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
+            :aria-disabled="navigationDisabled ? 'true' : undefined"
+            :tabindex="navigationDisabled ? -1 : undefined"
+            @click="(event) => navigationDisabled ? event.preventDefault() : navigate(event)"
+          >
+            <Icon :name="ArrowLeft" :size="16" />Back to Cairn
+          </a>
         </RouterLink>
         <p class="px-4.5 pb-3 pt-3 font-heading text-xl font-extrabold tracking-tight text-ink">
           Settings
         </p>
-        <SettingsNav class="min-h-0 flex-1 overflow-y-auto px-2.5 pb-4 [scrollbar-width:thin]" />
+        <SettingsNav :disabled="navigationDisabled" class="min-h-0 flex-1 overflow-y-auto px-2.5 pb-4 [scrollbar-width:thin]" />
       </template>
       <footer class="flex items-center gap-1 border-t border-line px-2.5 py-2">
         <AccountMenu
@@ -356,17 +388,22 @@ function openShortcuts() {
         >
           <Icon :name="LogOut" :size="16" />Sign out
         </button>
-        <RouterLink
-          to="/settings"
-          class="grid size-9 shrink-0 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink"
-          :class="{ 'bg-hover text-ink!': settingsMode }"
-          aria-label="Settings"
-          :aria-current="settingsMode ? 'page' : undefined"
-          data-tip="Settings"
-          data-kbd="G S"
-          data-side="top"
-        >
-          <Icon :name="Settings" :size="18" />
+        <RouterLink v-slot="{ href, navigate }" to="/settings" custom>
+          <a
+            :href="href"
+            class="grid size-9 shrink-0 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink"
+            :class="{ 'bg-hover text-ink!': settingsMode, 'pointer-events-none opacity-50': navigationDisabled }"
+            aria-label="Settings"
+            :aria-current="settingsMode ? 'page' : undefined"
+            :aria-disabled="navigationDisabled ? 'true' : undefined"
+            :tabindex="navigationDisabled ? -1 : undefined"
+            data-tip="Settings"
+            data-kbd="G S"
+            data-side="top"
+            @click="(event) => navigationDisabled ? event.preventDefault() : navigate(event)"
+          >
+            <Icon :name="Settings" :size="18" />
+          </a>
         </RouterLink>
       </footer>
     </aside>
@@ -431,23 +468,32 @@ function openShortcuts() {
       <RouterLink
         v-for="(item, index) in places"
         :key="item.to"
+        v-slot="{ href, navigate }"
         :to="item.to"
-        class="relative grid h-13 w-19 place-items-center rounded-full text-muted"
-        :class="{ 'text-ink!': place === index }"
-        :aria-label="item.label"
-        :aria-current="place === index ? 'page' : undefined"
-        :aria-description="index === 0 && filBadge ? filBadgeLabel : undefined"
+        custom
       >
-        <span class="relative flex flex-col items-center gap-0.5">
-          <Icon :name="item.icon" :size="20" />
-          <span class="text-[10.5px] font-semibold">{{ item.label }}</span>
-          <span
-            v-if="index === 0 && filBadge"
-            class="absolute -right-3 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-bold"
-            :class="needsYou ? 'bg-coral text-white' : 'bg-accent text-surface'"
-            aria-hidden="true"
-          >{{ filBadge }}</span>
-        </span>
+        <a
+          :href="href"
+          class="relative grid h-13 w-19 place-items-center rounded-full text-muted"
+          :class="{ 'text-ink!': place === index, 'pointer-events-none opacity-50': navigationDisabled }"
+          :aria-label="item.label"
+          :aria-current="place === index ? 'page' : undefined"
+          :aria-disabled="navigationDisabled ? 'true' : undefined"
+          :tabindex="navigationDisabled ? -1 : undefined"
+          :aria-description="index === 0 && filBadge ? filBadgeLabel : undefined"
+          @click="(event) => navigationDisabled ? event.preventDefault() : navigate(event)"
+        >
+          <span class="relative flex flex-col items-center gap-0.5">
+            <Icon :name="item.icon" :size="20" />
+            <span class="text-[10.5px] font-semibold">{{ item.label }}</span>
+            <span
+              v-if="index === 0 && filBadge"
+              class="absolute -right-3 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-bold"
+              :class="needsYou ? 'bg-coral text-white' : 'bg-accent text-surface'"
+              aria-hidden="true"
+            >{{ filBadge }}</span>
+          </span>
+        </a>
       </RouterLink>
       <RouterLink v-slot="{ href }" to="/chats" custom>
         <a

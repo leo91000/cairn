@@ -330,15 +330,26 @@ function key(event: KeyboardEvent) {
   }
 }
 
+function restoreScroll() {
+  if (props.active && listScroller.value && filScrollTop.value > 0)
+    listScroller.value.scrollTop = filScrollTop.value
+}
+
 function onScroll() {
   unpeek()
-  if (listScroller.value)
+  if (props.active && listScroller.value)
     filScrollTop.value = listScroller.value.scrollTop
 }
 
+watch(() => props.active, async (active) => {
+  if (!active)
+    return
+  await nextTick()
+  restoreScroll()
+})
+
 onMounted(() => {
-  if (listScroller.value && filScrollTop.value > 0)
-    listScroller.value.scrollTop = filScrollTop.value
+  restoreScroll()
   document.addEventListener('keydown', key)
 })
 onBeforeUnmount(() => document.removeEventListener('keydown', key))

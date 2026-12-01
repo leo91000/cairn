@@ -18,10 +18,15 @@ conversations suit l’ordre affiché des sections et du regroupement par demand
 **Activité** et **Installation et compte**. Les destinations existantes
 restent accessibles selon le rôle dans l’installation.
 
-Le web passe à une barre latérale unique, retire sa barre supérieure et
-affiche les réglages dans un mode de la barre latérale. Android conserve son
-dock sur téléphone et son rail sur grand écran. Ses destinations principales
-s’affichent sans barre supérieure et les réglages s’ouvrent sur leur propre écran.
+Le web passe à une barre latérale unique, n’affiche plus de barre supérieure
+permanente (elle reste affichée en secours lorsqu’une mise à jour d’installation
+est requise ou en cas d’erreur de protocole) et affiche les réglages dans un mode
+de la barre latérale. Android conserve son dock sur téléphone et son rail sur
+grand écran. Ses destinations principales s’affichent sans barre supérieure et
+les réglages s’ouvrent sur leur propre écran. Sur une ligne signalant un compte
+à reconnecter dans **Besoin de vous**, Android ouvre **Connexions** pour le
+propriétaire et la conversation pour un membre, tandis que le web ouvre la
+conversation dans les deux cas.
 
 ## Programmations et Fil (ADR-0094)
 

@@ -295,11 +295,25 @@ test('account method changes keep header actions disabled while the request is p
   try {
     await page.goto(workspacePath('/settings/account'))
     const panel = sidebar(page)
+    const settingsLink = panel.getByRole('link', { name: 'Settings', exact: true })
+    const backLink = panel.getByRole('link', { name: 'Back to Cairn', exact: true })
+    const accountButton = panel.getByRole('button', { name: 'Account', exact: true })
     await expect(panel.getByRole('combobox', { name: 'Current installation', exact: true })).toHaveCount(0)
     await page.getByRole('button', { name: 'Remove Backup key', exact: true }).click()
-    await expect(panel.getByRole('button', { name: 'Account', exact: true })).toBeDisabled()
+    await expect(accountButton).toBeDisabled()
+    await expect(settingsLink).toBeDisabled()
+    await expect(backLink).toBeDisabled()
+    // Attempting to leave via the Settings gear or shortcuts while the removal is held stays on Account settings.
+    await settingsLink.click({ force: true })
+    await page.keyboard.press('g')
+    await page.keyboard.press('s')
+    await expect(page).toHaveURL(/\/settings\/account$/)
+    await expect(accountButton).toBeDisabled()
+    await expect(settingsLink).toBeDisabled()
     finish()
-    await expect(panel.getByRole('button', { name: 'Account', exact: true })).toBeEnabled()
+    await expect(accountButton).toBeEnabled()
+    await expect(settingsLink).toBeEnabled()
+    await expect(backLink).toBeEnabled()
   }
   finally {
     finish()

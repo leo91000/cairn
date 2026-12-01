@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { IconName } from '../icons'
-import { computed } from 'vue'
+import { computed, inject } from 'vue'
 import { useRoute } from 'vue-router'
 import { ownerPage, state } from '../api'
 import {
@@ -15,14 +15,17 @@ import {
   ShieldAlert,
   Users,
 } from '../icons'
+import { installationKey } from '../installation-context'
 import { integrationPaths } from '../settings-paths'
 import Icon from './Icon.vue'
 
 // Everything that equips the agents and configures Cairn, in one place: the settings sidebar on
 // wide screens, the Settings screen itself on phones. Phones also reach the run journal here,
 // since their dock only holds the Fil, Rules and Settings.
-const props = withDefaults(defineProps<{ variant?: 'sidebar' | 'page' }>(), { variant: 'sidebar' })
+const props = withDefaults(defineProps<{ variant?: 'sidebar' | 'page', disabled?: boolean }>(), { variant: 'sidebar', disabled: false })
 const route = useRoute()
+const installation = inject(installationKey, null)
+const navigationDisabled = computed(() => props.disabled || Boolean(installation?.current.value?.disabled))
 
 interface Item {
   to: string
@@ -89,23 +92,33 @@ function active(item: Item) {
         <RouterLink
           v-for="item in group.items"
           :key="item.to"
+          v-slot="{ href, navigate }"
           :to="item.to"
-          class="flex items-center gap-2.5 text-[13.5px] font-medium transition-colors"
-          :class="[
-            variant === 'page' ? 'min-h-12 border-b border-line px-4 last:border-0 hover:bg-hover' : 'h-8 rounded-lg px-2',
-            item.danger
-              ? active(item) ? 'bg-danger-surface font-semibold text-danger shadow-arcade' : 'text-danger hover:bg-danger-surface'
-              : active(item) ? 'bg-surface font-semibold text-ink shadow-arcade' : 'text-muted hover:bg-hover hover:text-ink',
-          ]"
-          :aria-current="active(item) ? 'page' : undefined"
+          custom
         >
-          <Icon :name="item.icon" :size="16" class="shrink-0" />{{ item.label }}
-          <Icon
-            v-if="variant === 'page'"
-            :name="ChevronRight"
-            :size="16"
-            class="ml-auto text-subtle"
-          />
+          <a
+            :href="href"
+            class="flex items-center gap-2.5 text-[13.5px] font-medium transition-colors"
+            :class="[
+              variant === 'page' ? 'min-h-12 border-b border-line px-4 last:border-0 hover:bg-hover' : 'h-8 rounded-lg px-2',
+              item.danger
+                ? active(item) ? 'bg-danger-surface font-semibold text-danger shadow-arcade' : 'text-danger hover:bg-danger-surface'
+                : active(item) ? 'bg-surface font-semibold text-ink shadow-arcade' : 'text-muted hover:bg-hover hover:text-ink',
+              navigationDisabled ? 'pointer-events-none opacity-50' : '',
+            ]"
+            :aria-current="active(item) ? 'page' : undefined"
+            :aria-disabled="navigationDisabled ? 'true' : undefined"
+            :tabindex="navigationDisabled ? -1 : undefined"
+            @click="(event) => navigationDisabled ? event.preventDefault() : navigate(event)"
+          >
+            <Icon :name="item.icon" :size="16" class="shrink-0" />{{ item.label }}
+            <Icon
+              v-if="variant === 'page'"
+              :name="ChevronRight"
+              :size="16"
+              class="ml-auto text-subtle"
+            />
+          </a>
         </RouterLink>
       </div>
     </div>

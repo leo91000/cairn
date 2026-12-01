@@ -137,6 +137,13 @@ test('shows disk accounting and keeps the storage draft revision through invento
   })
   await page.goto(workspacePath('/nodes'))
   await workspace.signIn(page)
+  // Narrow desktop widths beside the sidebar switch the Machines table to its compact layout so names keep usable width.
+  await page.setViewportSize({ width: 680, height: 900 })
+  const machineName = nodeRow(page, 'Disk capacity fixture').locator('[title="Disk capacity fixture"]')
+  await expect(machineName).toBeVisible()
+  expect((await machineName.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(80)
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+  await page.setViewportSize({ width: 1280, height: 800 })
   const panel = await openNode(page, 'Disk capacity fixture')
   // A failed action is reported inside the panel, above the page it covers.
   await panel.getByRole('button', { name: 'Release reservation', exact: true }).click()

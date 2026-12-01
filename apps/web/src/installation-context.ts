@@ -13,6 +13,7 @@ export interface CurrentInstallation {
   options: SelectOption[]
   email: string
   disabled: boolean
+  returnTo?: string
 }
 
 export interface InstallationControls {

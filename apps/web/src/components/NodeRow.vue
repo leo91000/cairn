@@ -49,7 +49,7 @@ const label = computed(() => {
 <template>
   <button
     type="button"
-    class="node-row group grid w-full grid-cols-[minmax(0,1fr)_7rem_5.5rem_8.5rem_5rem_1rem] items-center gap-4 border-t border-line px-4.5 py-3.5 text-left transition-colors hover:bg-hover/40 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent max-[1024px]:grid-cols-[minmax(0,1fr)_7rem_5.5rem_1rem] phone:grid-cols-[minmax(0,1fr)_auto]! phone:gap-3 phone:px-4"
+    class="node-row group grid w-full grid-cols-[minmax(0,1fr)_7rem_5.5rem_8.5rem_5rem_1rem] items-center gap-4 border-t border-line px-4.5 py-3.5 text-left transition-colors hover:bg-hover/40 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent @max-[760px]:grid-cols-[minmax(0,1fr)_7rem_5.5rem_1rem] @max-[520px]:grid-cols-[minmax(0,1fr)_auto]! @max-[520px]:gap-3 @max-[520px]:px-4"
     :class="{ 'bg-soft/40': selected }"
     :aria-label="label"
     :data-node-id="node.id"
@@ -62,7 +62,7 @@ const label = computed(() => {
       </span>
       <span class="block truncate text-xs" :class="['offline', 'attention'].includes(health.state) ? 'text-coral' : 'text-muted'">{{ node.local ? `Built-in runner · ${health.detail}` : health.detail }}</span>
     </span>
-    <span class="phone:hidden">
+    <span class="@max-[520px]:hidden">
       <span class="inline-flex h-[22px] items-center rounded-full px-2.5 text-[11.5px] font-semibold whitespace-nowrap" :class="runtime === 'Native · admin' ? 'bg-power-surface text-power' : 'bg-hover text-muted'">{{ runtime }}</span>
     </span>
     <span class="text-sm tabular-nums" :class="{ 'text-muted': !live }">
@@ -71,7 +71,7 @@ const label = computed(() => {
       </template>
       <template v-else>—</template>
     </span>
-    <span class="grid gap-1.5 text-[11px] text-muted max-[1024px]:hidden" :class="{ 'opacity-40': !live }">
+    <span class="grid gap-1.5 text-[11px] text-muted @max-[760px]:hidden" :class="{ 'opacity-40': !live }">
       <template v-if="node.usage && live">
         <span class="grid grid-cols-[2.2rem_minmax(0,1fr)] items-center gap-2" :title="`${formatMiB(node.usage.memoryMiB)} of ${formatMiB(node.limits.memoryMiB)} RAM`">RAM<NodeMeter :used="usedPercent(node.usage.memoryMiB, node.limits.memoryMiB)" :label="`${node.name} RAM in use`" /></span>
         <span class="grid grid-cols-[2.2rem_minmax(0,1fr)] items-center gap-2" :title="`${formatMiB(node.usage.diskMiB)} of ${formatMiB(node.limits.diskMiB)} disk`">Disk<NodeMeter :used="usedPercent(node.usage.diskMiB, node.limits.diskMiB)" :label="`${node.name} disk in use`" /></span>
@@ -80,7 +80,7 @@ const label = computed(() => {
         Usage unavailable
       </template>
     </span>
-    <span class="flex items-center max-[1024px]:hidden">
+    <span class="flex items-center @max-[760px]:hidden">
       <AgentAvatar
         v-for="agent in agents.slice(0, 3)"
         :key="agent.id"
@@ -92,6 +92,6 @@ const label = computed(() => {
       <span v-if="agents.length > 3" class="ml-1 text-xs text-muted">+{{ agents.length - 3 }}</span>
       <span v-if="!agents.length" class="text-xs text-muted">None</span>
     </span>
-    <Icon :name="ChevronRight" :size="16" class="text-subtle transition-transform group-hover:translate-x-0.5 phone:hidden" />
+    <Icon :name="ChevronRight" :size="16" class="text-subtle transition-transform group-hover:translate-x-0.5 @max-[520px]:hidden" />
   </button>
 </template>

@@ -4,6 +4,7 @@ import type { InstallationSettings } from '../../../../packages/contracts/genera
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
+  inject,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -37,10 +38,13 @@ import {
   KeyRound,
   Plus,
 } from '../icons'
+import { installationKey } from '../installation-context'
 import { iconButton } from '../ui'
 
 const route = useRoute()
 const router = useRouter()
+const installation = inject(installationKey, null)
+const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const section = computed(() => String(route.params.section || ''))
 // Bare /settings shows Account on wide screens, and only the list of sections on phones.
 const phoneQuery = window.matchMedia('(width <= 640px)')
@@ -144,6 +148,7 @@ async function copy(value: string) {
         v-if="section"
         size="small"
         class="mb-5 hidden phone:inline-flex"
+        :disabled="navigationDisabled"
         @click="backToSettings"
       >
         Back to settings
