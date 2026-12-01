@@ -28,9 +28,16 @@ export function installationUrl(slug: string, path = '/') {
   return new URL(`/installations/${encodeURIComponent(slug)}${path}`, url).href
 }
 
+let lastWorkspacePath = '/'
+
+export function rememberWorkspacePath(path: string) {
+  lastWorkspacePath = path.startsWith('/') && !path.startsWith('//') ? path : '/'
+}
+
 export function accountSettingsUrl(slug: string, confirm = false) {
   const url = new URL(`/installations/${encodeURIComponent(slug)}/settings/account`, beaconOrigin)
   url.searchParams.set('return_to', window.location.pathname === '/settings/account' ? installationUrl(slug, '/settings') : window.location.href)
+  url.searchParams.set('workspace_return', installationUrl(slug, lastWorkspacePath))
   if (confirm)
     url.searchParams.set('confirm_identity', '1')
   return url.href

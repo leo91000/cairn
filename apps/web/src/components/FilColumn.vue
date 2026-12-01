@@ -17,7 +17,9 @@ import {
   collapsedFilSections,
   filFilter,
   filScrollTop,
+  filSearchFocused,
   filSearchOpen,
+  setFilSectionCollapsed,
   toggleFilSection,
 } from '../fil-view'
 import {
@@ -251,7 +253,7 @@ function read(item: FilItem) {
 async function showSection(key: 'running') {
   if (filter.value)
     closeSearch()
-  collapsedFilSections.value = collapsedFilSections.value.filter(item => item !== key)
+  setFilSectionCollapsed(key, false)
   await nextTick()
   document.querySelector(`[data-fil-section="${key}"]`)?.scrollIntoView({ block: 'nearest' })
 }
@@ -348,11 +350,38 @@ watch(() => props.active, async (active) => {
   restoreScroll()
 })
 
-onMounted(() => {
+let unmounting = false
+
+function onFilterFocus() {
+  filSearchFocused.value = true
+}
+
+function onFilterBlur() {
+  if (unmounting)
+    return
+  filSearchFocused.value = false
+  searchOpen.value = !!filter.value
+}
+
+onMounted(async () => {
   restoreScroll()
   document.addEventListener('keydown', key)
+  if (!props.active) {
+    filSearchFocused.value = false
+    return
+  }
+
+  if (filSearchFocused.value && searchOpen.value) {
+    await nextTick()
+    filterInput.value?.focus()
+    const end = filter.value.length
+    filterInput.value?.setSelectionRange(end, end)
+  }
 })
-onBeforeUnmount(() => document.removeEventListener('keydown', key))
+onBeforeUnmount(() => {
+  unmounting = true
+  document.removeEventListener('keydown', key)
+})
 </script>
 
 <template>
@@ -427,7 +456,8 @@ onBeforeUnmount(() => document.removeEventListener('keydown', key))
               placeholder="Title, agent or project"
               aria-label="Filter conversations"
               @keydown.esc.stop="closeSearch"
-              @blur="searchOpen = !!filter"
+              @focus="onFilterFocus"
+              @blur="onFilterBlur"
             >
             <button
               type="button"
@@ -460,7 +490,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', key))
           <button
             type="button"
             class="flex items-center gap-1.5 rounded-md text-[12px] font-semibold transition-colors disabled:cursor-default"
-            :class="section.key === 'needs' ? 'text-coral' : section.key === 'running' ? 'text-accent' : 'text-muted hover:text-ink'"
+            :class="section.key === 'needs' ? 'text-danger' : section.key === 'running' ? 'text-accent' : 'text-muted hover:text-ink'"
             :aria-label="`${section.label} ${section.count}`"
             :aria-expanded="!section.collapsed"
             :disabled="!!query"
@@ -468,7 +498,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', key))
           >
             <Icon :name="section.collapsed ? ChevronRight : ChevronDown" :size="13" class="text-subtle" />{{ section.label }}<span
               class="min-w-4 rounded-full px-1.5 text-center text-[10.5px] font-bold leading-4 tabular-nums"
-              :class="section.key === 'needs' ? 'bg-coral-soft text-coral' : section.key === 'running' ? 'bg-soft text-accent' : 'bg-hover text-muted'"
+              :class="section.key === 'needs' ? 'bg-coral-soft text-danger' : section.key === 'running' ? 'bg-soft text-accent' : 'bg-hover text-muted'"
             >{{ section.count }}</span>
           </button>
           <button

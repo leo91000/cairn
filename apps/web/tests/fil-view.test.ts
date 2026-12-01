@@ -59,18 +59,45 @@ describe('fil-view', () => {
     browser.store.set('cairn.fil.collapsed', JSON.stringify(['waiting', 'recent']))
     browser.emitStorage('cairn.fil.collapsed')
     expect(mod.collapsedFilSections.value).toEqual(['waiting', 'recent'])
+
+    // Expanding via setFilSectionCollapsed persists so a subsequent toggle cannot re-fold it.
+    mod.toggleFilSection('running')
+    expect(mod.collapsedFilSections.value).toContain('running')
+    mod.setFilSectionCollapsed('running', false)
+    expect(mod.collapsedFilSections.value).not.toContain('running')
+    expect(JSON.parse(browser.store.get('cairn.fil.collapsed') ?? 'null')).not.toContain('running')
+    mod.toggleFilSection('waiting')
+    expect(mod.collapsedFilSections.value).not.toContain('running')
   })
 
-  it('resets shared filter, search toggle and scroll position', async () => {
+  it('keeps subsequent in-memory toggles when storage writes are blocked', async () => {
+    const browser = installBrowserStub()
+    localStorage.setItem = () => {
+      throw new Error('QuotaExceededError')
+    }
+
+    const mod = await import('../src/fil-view')
+    expect(mod.collapsedFilSections.value).toEqual(['recent'])
+
+    mod.toggleFilSection('recent')
+    expect(mod.collapsedFilSections.value).toEqual([])
+    mod.toggleFilSection('waiting')
+    expect(mod.collapsedFilSections.value).toEqual(['waiting'])
+    expect(browser.store.size).toBe(0)
+  })
+
+  it('resets shared filter, search toggle, focus flag and scroll position', async () => {
     installBrowserStub()
     const mod = await import('../src/fil-view')
     mod.filFilter.value = 'sensitive query'
     mod.filSearchOpen.value = true
+    mod.filSearchFocused.value = true
     mod.filScrollTop.value = 240
 
     mod.resetFilView()
     expect(mod.filFilter.value).toBe('')
     expect(mod.filSearchOpen.value).toBe(false)
+    expect(mod.filSearchFocused.value).toBe(false)
     expect(mod.filScrollTop.value).toBe(0)
   })
 })

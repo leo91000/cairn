@@ -5,17 +5,25 @@ agents at work.
 
 ## Places
 
-- **Fil** (`/`) groups questions, failures, blocked outcomes, unread results and
-  live or recent conversations. On wide screens it stays beside the open conversation.
+- **Fil** (`/`) groups active conversations into five collapsible sections:
+  **Needs you**, **Unread**, **Running**, **Waiting** and **Recent** (collapsed by
+  default, with the open conversation kept visible). On wide screens it lives inside
+  the single workspace sidebar beside the open conversation.
 - **Rules** (`/rules`) contains hook rules and their histories. **Schedule an agent**
   creates a rule that uses the Clock to start a conversation.
-- **Atelier** (`/atelier`) contains agents, projects, skills, MCP servers,
-  connections, the run journal and settings. Its pages share a section bar.
+- **Settings** (`/settings`, `/atelier` redirects here) holds agents, projects,
+  skills, **Integrations** (Connections, Plugins, MCPs), nodes, installation,
+  account and the sensitive zone. On wide screens it replaces the workspace sidebar
+  with the settings sidebar (**Back to Cairn** returns to the workspace); on phones
+  it opens as its own grouped screen (including the run journal).
 
-Desktop and tablet use a rail with a sliding indicator, badges (coral count of
-what needs you, a live dot while a conversation runs), the new-conversation button,
-search, shortcuts, appearance and sign-out. Phones use a floating dock that hides
-while reading a conversation or a run. Conversations opened from the Fil return to it.
+Desktop and tablet use one workspace sidebar with the installation switcher,
+**New conversation**, **Search**, **Rules**, **Runs**, the Fil, and a footer with
+the account menu and **Settings** (a fallback topbar appears only when an
+installation update is required or a protocol error occurs). Phones use a floating
+dock (**Fil**, **Rules**, **Settings**, plus **New conversation**) that hides
+while reading a conversation, a run or a settings section. Conversations opened
+from the Fil return to it.
 
 ## Keyboard
 
@@ -23,7 +31,7 @@ while reading a conversation or a run. Conversations opened from the Fil return 
 | --- | --- |
 | ⌘K / Ctrl+K | Search for conversations, agents, projects, skills, places, and commands |
 | C | New conversation |
-| G then F / R / A | Fil / Rules / Atelier |
+| G then F / R / S | Fil / Rules / Settings (`G then A` stays as a legacy alias for Settings) |
 | J / K, Enter, E, / | Move in the Fil, open, mark finished work as read, filter |
 | R, Esc | Reply in the open conversation, leave the field |
 | Enter, Shift+Enter, Alt+Enter | Send (steering while the agent works), new line, queue for the next turn |
@@ -33,10 +41,12 @@ Single keys never fire while typing or while a dialog is open (`apps/web/src/sho
 
 ## Unread work
 
-The **À lire** view shows unread results, errors, blocked outcomes and pending
-questions for the signed-in account. A conversation started by a rule stays quiet
-until someone participates or the conversation needs attention. **Mark as read**,
-E on the selection and **Mark all as read** acknowledge the displayed activity.
+The Fil highlights unread results in **Unread** and unread failures, blocked
+outcomes or pending questions in **Needs you** for the signed-in account. A
+conversation started by a rule stays quiet until someone participates or the
+conversation needs attention. **Mark as read**, E on the focused/selected row,
+**Mark read** on **Unread** and **Mark all as read** acknowledge the displayed
+activity.
 
 Read marks live on the installation per account. The generated `mark_read`
 operation at `POST /api/reads` takes items shaped as

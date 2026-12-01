@@ -205,7 +205,16 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await expect(page).toHaveURL(`${hostedOrigin}/`)
     await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
-    // Account settings open from the account menu on the canonical origin, and Back to Cairn returns to the conversation.
+    // Opening Settings then Account from a conversation preserves the conversation as Back to Cairn across origins.
+    await page.getByRole('link', { name: 'Settings', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Open account settings', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Open account settings', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    expect(new URL(page.url()).origin).toBe(origin)
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+    await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
+    await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+    // Account settings also open directly from the account menu on the canonical origin and return to the conversation.
     await page.getByRole('button', { name: 'Account', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()

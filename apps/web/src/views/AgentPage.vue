@@ -1068,30 +1068,30 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
 </script>
 
 <template>
-  <div class="agent-page mx-auto flex w-full max-w-310 min-w-0 flex-col">
-    <header class="mb-6 flex min-w-0 items-center gap-4 phone:mb-4 phone:gap-3">
+  <div class="agent-page @container mx-auto flex w-full max-w-310 min-w-0 flex-col">
+    <header class="mb-6 flex min-w-0 items-center gap-4 @max-[660px]:mb-4 @max-[660px]:flex-wrap @max-[660px]:gap-3">
       <RouterLink
         to="/agents"
-        class="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg text-sm text-muted hover:text-ink phone:min-w-11 phone:justify-center"
+        class="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg text-sm text-muted hover:text-ink @max-[660px]:min-w-11 @max-[660px]:justify-center"
         aria-label="Back to agents"
       >
-        <span class="hidden phone:inline-flex"><Icon :name="ArrowLeft" :size="18" /></span><span class="inline-flex items-center gap-1 phone:hidden">Agents<Icon :name="ChevronRight" :size="14" /></span>
+        <span class="hidden @max-[660px]:inline-flex"><Icon :name="ArrowLeft" :size="18" /></span><span class="inline-flex items-center gap-1 @max-[660px]:hidden">Agents<Icon :name="ChevronRight" :size="14" /></span>
       </RouterLink>
       <AgentAvatar :name="draft.name || 'New agent'" :identity="isNew ? '' : id" :size="44" />
       <div class="min-w-0 flex-1">
-        <h1 class="truncate text-2xl! leading-tight! tracking-[-0.03em]! phone:text-xl!">
+        <h1 class="truncate text-2xl! leading-tight! tracking-[-0.03em]! @max-[660px]:text-xl!">
           {{ isNew ? (draft.name.trim() || 'New agent') : (saved.name || 'Agent') }}
         </h1>
         <p v-if="!isNew && saved.description" class="truncate text-sm text-muted">
           {{ saved.description }}
         </p>
       </div>
-      <div v-if="!isNew && loaded && !loadError && !notFound" class="flex shrink-0 items-center gap-2">
+      <div v-if="!isNew && loaded && !loadError && !notFound" class="flex shrink-0 items-center gap-2 @max-[660px]:w-full">
         <RouterLink :to="{ path: '/rules', query: { agent: id } }" :class="linkButton" aria-label="Rules for this agent">
           Rules
         </RouterLink>
         <RouterLink :to="{ path: '/chats', query: { agent: id } }" :class="linkButton" aria-label="Chat with this agent">
-          <Icon :name="MessageCircle" :size="15" /><span class="phone:hidden">Chat</span>
+          <Icon :name="MessageCircle" :size="15" /><span class="@max-[660px]:hidden">Chat</span>
         </RouterLink>
         <UiButton
           v-if="!isMain"
@@ -1100,7 +1100,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
           :aria-label="`Delete ${saved.name}`"
           @click="deleting = true"
         >
-          <Icon :name="Trash2" :size="15" /><span class="phone:hidden">Delete</span>
+          <Icon :name="Trash2" :size="15" /><span class="@max-[660px]:hidden">Delete</span>
         </UiButton>
       </div>
     </header>

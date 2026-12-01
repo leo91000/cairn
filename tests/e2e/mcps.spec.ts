@@ -389,7 +389,10 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
       await page.setViewportSize({ width, height: 900 })
       const nameBox = await page.getByLabel('Name', { exact: true }).boundingBox()
       expect(nameBox?.width ?? 0).toBeGreaterThanOrEqual(240)
+      const headingBox = await page.getByRole('heading', { level: 1 }).boundingBox()
+      expect(headingBox?.width ?? 0).toBeGreaterThanOrEqual(100)
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+      await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
     }
 
     await page.setViewportSize({ width: 390, height: 844 })
@@ -406,15 +409,24 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     const reader = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === agentId)
     expect(reader.access.mcpTools).toEqual({ [reader.access.mcps[0]]: ['echo'] })
 
+    // Existing non-main agent headers with Rules, Chat and Delete keep their title and avoid pane overflow at 680 px.
+    await page.setViewportSize({ width: 680, height: 900 })
+    const agentHeadingBox = await page.getByRole('heading', { name: 'MCP reader', level: 1 }).boundingBox()
+    expect(agentHeadingBox?.width ?? 0).toBeGreaterThanOrEqual(100)
+    await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+
     // The connection lists the agents that reach it and links to their access.
     await page.goto(workspacePath(`/mcps/${id}?section=agents`))
-    // Tablet widths beside the sidebar switch MCP editor to single-column so form panes keep usable width.
+    // Tablet widths beside the sidebar switch MCP editor and header to compact layout without pane overflow.
     for (const width of [680, 768]) {
       await page.setViewportSize({ width, height: 900 })
       const agentsRegion = page.getByRole('region', { name: 'Agents', exact: true })
       const box = await agentsRegion.boundingBox()
       expect(box?.width ?? 0).toBeGreaterThanOrEqual(240)
+      const mcpHeadingBox = await page.getByRole('heading', { name: 'Design workspace', level: 1 }).boundingBox()
+      expect(mcpHeadingBox?.width ?? 0).toBeGreaterThanOrEqual(100)
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+      await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
     }
 
     await page.setViewportSize({ width: 390, height: 844 })

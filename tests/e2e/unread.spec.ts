@@ -218,17 +218,40 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await authenticateWorkspace(page)
   const inbox = filList(page)
   const unreadSection = inbox.getByRole('region', { name: 'Unread', exact: true })
-  const firstOpen = unreadSection.locator(`[data-fil-key="chat:${chat.id}"]`).getByRole('button', { name: /^Open “/ })
+  const firstRow = unreadSection.locator(`[data-fil-key="chat:${chat.id}"]`)
+  const firstOpen = firstRow.getByRole('button', { name: /^Open “/ })
+  const firstMore = firstRow.getByRole('button', { name: /^More actions for “/ })
   const secondOpen = unreadSection.locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^Open “/ })
   await expect(firstOpen).toBeVisible()
   await expect(secondOpen).toBeVisible()
 
-  await page.keyboard.press('j')
+  // Put the cursor on the second unread row, then Shift+Tab to the first row's More actions button
+  // (which does not move the cursor) so E must resolve the focused row rather than the stale cursor.
   await secondOpen.focus()
   await expect(secondOpen).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  await expect(firstMore).toBeFocused()
   await page.keyboard.press('e')
-  await expect.poll(() => unreadOf(workspace, notes.id)).toBe(false)
-  expect(await unreadOf(workspace, chat.id)).toBe(true)
+  await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
+  expect(await unreadOf(workspace, notes.id)).toBe(true)
+
+  // Crossing 640 px in either direction while typing in the Fil filter keeps focus so 'c' types into the filter.
+  await page.getByRole('button', { name: 'Filter conversations', exact: true }).click()
+  const desktopFilter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
+  await desktopFilter.fill('Weekly')
+  await expect(desktopFilter).toBeFocused()
+  await page.setViewportSize({ width: 390, height: 844 })
+  const phoneFilter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
+  await expect(phoneFilter).toBeFocused()
+  await page.keyboard.press('c')
+  await expect(phoneFilter).toHaveValue('Weeklyc')
+  await expect(page).toHaveURL(workspacePath('/'))
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect(desktopFilter).toBeFocused()
+  await page.keyboard.press('c')
+  await expect(desktopFilter).toHaveValue('Weeklycc')
+  await expect(page).toHaveURL(workspacePath('/'))
+  await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
 
   // Resizing from desktop to phone while reading a conversation restores the desktop Fil scroll position once returning to the Fil.
   await page.setViewportSize({ width: 1280, height: 360 })
@@ -249,15 +272,15 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
 
   // On phones, opening /chats hides the Fil and disables its keyboard shortcuts across every seeded unread row.
   await expect(page.locator(`aside[aria-label="Fil"] [data-fil-key="chat:${failedChat.id}"]`)).toHaveCount(1)
-  await expect(page.locator(`aside[aria-label="Fil"] [data-fil-key="chat:${chat.id}"]`)).toHaveCount(1)
+  await expect(page.locator(`aside[aria-label="Fil"] [data-fil-key="chat:${notes.id}"]`)).toHaveCount(1)
   expect(await unreadOf(workspace, failedChat.id)).toBe(true)
-  expect(await unreadOf(workspace, chat.id)).toBe(true)
+  expect(await unreadOf(workspace, notes.id)).toBe(true)
   await page.getByRole('heading', { name: 'What are we building?' }).click()
   await page.keyboard.press('j')
   await page.keyboard.press('e')
   await page.waitForTimeout(300)
   expect(await unreadOf(workspace, failedChat.id)).toBe(true)
-  expect(await unreadOf(workspace, chat.id)).toBe(true)
+  expect(await unreadOf(workspace, notes.id)).toBe(true)
 
   // Returning to the Fil on phone restores the scroll position saved before the resize.
   await page.getByRole('link', { name: 'Back to the Fil' }).click()

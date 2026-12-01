@@ -719,14 +719,14 @@ const accountState = computed(() => {
 </script>
 
 <template>
-  <div class="mx-auto flex w-full max-w-310 min-w-0 flex-col">
-    <header class="mb-6 flex min-w-0 items-center gap-4 phone:mb-4 phone:flex-wrap phone:gap-3">
+  <div class="@container mx-auto flex w-full max-w-310 min-w-0 flex-col">
+    <header class="mb-6 flex min-w-0 items-center gap-4 @max-[660px]:mb-4 @max-[660px]:flex-wrap @max-[660px]:gap-3">
       <RouterLink
         to="/mcps"
-        class="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg text-sm text-muted hover:text-ink phone:min-w-11 phone:justify-center"
+        class="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg text-sm text-muted hover:text-ink @max-[660px]:min-w-11 @max-[660px]:justify-center"
         aria-label="Back to MCPs"
       >
-        <span class="hidden phone:inline-flex"><Icon :name="ArrowLeft" :size="18" /></span><span class="inline-flex items-center gap-1 phone:hidden">MCPs<Icon :name="ChevronRight" :size="14" /></span>
+        <span class="hidden @max-[660px]:inline-flex"><Icon :name="ArrowLeft" :size="18" /></span><span class="inline-flex items-center gap-1 @max-[660px]:hidden">MCPs<Icon :name="ChevronRight" :size="14" /></span>
       </RouterLink>
       <McpMark
         :name="draft.name || connection?.name || '?'"
@@ -735,7 +735,7 @@ const accountState = computed(() => {
         :muted="connection && !connection.enabled"
       />
       <div class="min-w-0 flex-1">
-        <h1 class="truncate text-2xl! leading-tight! tracking-[-0.03em]! phone:text-xl!">
+        <h1 class="truncate text-2xl! leading-tight! tracking-[-0.03em]! @max-[660px]:text-xl!">
           {{ connection?.name ?? 'MCP' }}
         </h1>
         <p v-if="connection" class="mt-1 flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted">
@@ -748,20 +748,20 @@ const accountState = computed(() => {
             <span class="size-1.75 rounded-full bg-current" />{{ healthLabels[health] }}
           </span>
           <span v-if="connection.checkedAt">{{ checkedLabel(connection.checkedAt) }}</span>
-          <span class="phone:hidden">· {{ connection.transport === 'stdio' ? 'Runs in the agent VM' : authLabels[connection.auth] }}</span>
+          <span class="@max-[660px]:hidden">· {{ connection.transport === 'stdio' ? 'Runs in the agent VM' : authLabels[connection.auth] }}</span>
         </p>
       </div>
-      <div v-if="connection" class="flex shrink-0 items-center gap-2 phone:w-full">
+      <div v-if="connection" class="flex shrink-0 items-center gap-2 @max-[660px]:w-full">
         <UiButton
           :disabled="!!busy || dirty"
           :title="dirty ? 'Save your changes before testing' : undefined"
-          class="phone:flex-1"
+          class="@max-[660px]:flex-1"
           @click="act('test')"
         >
           <Icon :name="busy === 'test' ? LoaderCircle : Activity" :size="15" :class="{ 'animate-spin motion-reduce:animate-none': busy === 'test' }" />Test now
         </UiButton>
-        <span class="flex h-9 items-center gap-1 rounded-lg border border-line pl-3 text-xs font-semibold whitespace-nowrap phone:flex-1 phone:justify-between">
-          <span class="phone:hidden">Available to agents</span><span class="hidden phone:inline">For agents</span>
+        <span class="flex h-9 items-center gap-1 rounded-lg border border-line pl-3 text-xs font-semibold whitespace-nowrap @max-[660px]:flex-1 @max-[660px]:justify-between">
+          <span class="@max-[660px]:hidden">Available to agents</span><span class="hidden @max-[660px]:inline">For agents</span>
           <UiSwitch v-model="draft.enabled" label="Available to agents" :disabled="!!busy" />
         </span>
         <MenuButton :label="`Actions for ${connection.name}`" :trigger-class="twMerge(iconButton, 'icon-button size-9 border border-line')">

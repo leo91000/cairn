@@ -20,6 +20,7 @@ import {
   signOut,
   state,
 } from './api'
+import { rememberWorkspacePath } from './beacon-location'
 import { useChatList } from './chat-list'
 import AccountMenu from './components/AccountMenu.vue'
 import CommandPalette from './components/CommandPalette.vue'
@@ -99,8 +100,10 @@ const workspacePath = ref('/')
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
 watch(() => route.fullPath, () => {
-  if (!settingsPage(route.path))
+  if (!settingsPage(route.path)) {
     workspacePath.value = route.fullPath
+    rememberWorkspacePath(route.fullPath)
+  }
 }, { immediate: true })
 watch(() => [state.authenticated, state.accountId, state.installationId], ([authenticated, accountId, installationId], [, previousAccount, previousInstallation]) => {
   if (!authenticated || (previousAccount && accountId !== previousAccount) || (previousInstallation && installationId !== previousInstallation))

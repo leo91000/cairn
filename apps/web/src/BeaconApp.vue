@@ -147,7 +147,9 @@ if (pluginCallbackPage)
   window.history.replaceState(null, '', window.location.pathname)
 
 const accountPage = window.location.pathname.endsWith('/settings/account')
-const accountReturn = new URL(window.location.href).searchParams.get('return_to')
+const accountUrlParams = new URL(window.location.href).searchParams
+const accountReturn = accountUrlParams.get('return_to')
+const accountWorkspaceReturn = accountUrlParams.get('workspace_return')
 
 watch(deviceCode, () => deviceReview.value = null)
 
@@ -704,7 +706,8 @@ function selectInstallation(id: string) {
 const accountReturnUrl = computed(() => {
   if (!installationSubdomains || !centralAccount || !accountPage || !session.value)
     return undefined
-  return workspaceReturn(accountReturn, session.value.installations)
+  return workspaceReturn(accountWorkspaceReturn, session.value.installations)
+    ?? workspaceReturn(accountReturn, session.value.installations)
 })
 
 // Phones hide the installation bar: the Fil header and the Connection sheet carry it instead.
