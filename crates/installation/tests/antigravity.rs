@@ -1382,6 +1382,39 @@ async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
 }
 
 #[tokio::test]
+async fn embedded_acp_refusals_require_valid_native_retry_metadata() {
+    for (prompt, valid) in [
+        ("fixture:embedded-acp-diagnostic", false),
+        ("fixture:embedded-acp-diagnostic-warning", false),
+        ("fixture:embedded-acp-diagnostic-valid", true),
+        (
+            "fixture:embedded-acp-diagnostic-warning fixture:embedded-acp-diagnostic-valid",
+            true,
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", prompt)).await;
+
+        let code = if valid {
+            "antigravity_model_capacity"
+        } else {
+            "antigravity_error"
+        };
+        assert_eq!(result.unwrap_err().code.as_deref(), Some(code), "{prompt}");
+        let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+        assert_eq!(failure["error"]["automaticRecovery"], valid, "{prompt}");
+        if valid {
+            assert_eq!(failure["error"]["retryAfterMs"], 19_000, "{prompt}");
+        } else {
+            assert_eq!(failure["error"]["requiresFreshInput"], true, "{prompt}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn unverified_acp_errors_cannot_report_account_failures() {
     for fault in [
         "fixture:unverified-acp-quota",

@@ -65,14 +65,15 @@ async function main() {
         }
         else if (text.includes('fixture:unverified-acp-quota')) {
           const damaged = { error_code: '429', status: 'RESOURCE_EXHAUSTED', reason: 'QUOTA_EXHAUSTED' }
+          const eof = text.includes('fixture:unverified-acp-quota-eof')
           if (text.includes('fixture:unverified-acp-quota-empty'))
             process.stderr.write('AGY_ERROR: {}\n')
-          if (text.includes('fixture:unverified-acp-quota-damaged') || text.includes('fixture:unverified-acp-quota-eof'))
-            process.stderr.write(`AGY_ERROR: ${JSON.stringify(damaged)}\n`)
+          if (text.includes('fixture:unverified-acp-quota-damaged') || eof)
+            await new Promise(resolve => process.stderr.write(`AGY_ERROR: ${JSON.stringify(damaged)}\n`, resolve))
 
-          if (text.includes('fixture:unverified-acp-quota-eof')) {
-            process.stdout.end()
-            return
+          if (eof) {
+            await new Promise(resolve => process.stdout.end(resolve))
+            process.exit(3)
           }
 
           const message = 'Error 429, Message: Individual quota reached, Status: RESOURCE_EXHAUSTED'
@@ -82,6 +83,34 @@ async function main() {
           const diagnostic = text.includes('fixture:empty-acp-diagnostic') ? {} : { error_code: '429', status: [] }
           process.stderr.write(`AGY_ERROR: ${JSON.stringify(diagnostic)}\n`)
           send({ id: request.id, error: { code: -32603, message: warning } })
+        }
+        else if (text.includes('fixture:embedded-acp-diagnostic')) {
+          const delay = text.includes('fixture:embedded-acp-diagnostic-valid') ? '19s' : []
+          const embedded = `Error 429: ${JSON.stringify({
+            error: {
+              code: 429,
+              status: 'RESOURCE_EXHAUSTED',
+              details: [
+                { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', 'reason': 'MODEL_CAPACITY_EXHAUSTED' },
+                { '@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': delay },
+              ],
+            },
+          })}`
+          if (text.includes('fixture:embedded-acp-diagnostic-warning')) {
+            process.stderr.write(`E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ${embedded}\n`)
+            send({
+              method: 'session/update',
+              params: {
+                sessionId,
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${embedded}\n` } },
+              },
+            })
+            respond({ stopReason: 'end_turn' })
+          }
+          else {
+            process.stderr.write(`AGY_ERROR: ${JSON.stringify({ ...capacity, short_error: embedded })}\n`)
+            send({ id: request.id, error: { code: -32603, message: 'Synthetic capacity refusal' } })
+          }
         }
         else if (['fixture:malformed-acp-update', 'fixture:malformed-acp-reply-error', 'fixture:malformed-acp-prompt-result', 'fixture:malformed-acp-text-chunk', 'fixture:nontext-acp-chunk'].some(marker => text.includes(marker))) {
           if (text.includes('fixture:malformed-acp-update')) {

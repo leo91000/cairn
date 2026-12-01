@@ -125,7 +125,7 @@ fn provider_error_id(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
-fn split_diagnostic(source: &str) -> (&str, Option<Value>) {
+fn split_diagnostic(source: &str) -> (&str, serde_json::Result<Option<Value>>) {
     let mut end = source.len().min(16_384);
     while !source.is_char_boundary(end) {
         end -= 1;
@@ -135,14 +135,14 @@ fn split_diagnostic(source: &str) -> (&str, Option<Value>) {
         .find('{')
         .filter(|_| !source.contains(", Details: ["))
     else {
-        return (source, None);
+        return (source, Ok(None));
     };
     let (prefix, json) = source.split_at(start);
     // agy can prefix the Google JSON object with its transport status.
     let body = serde_json::Deserializer::from_str(json)
         .into_iter::<Value>()
         .next()
-        .and_then(std::result::Result::ok);
+        .transpose();
     (prefix, body)
 }
 
@@ -278,28 +278,24 @@ impl<'a> TextDetail<'a> {
     }
 }
 
-fn legacy_fields(text: &str) -> Vec<TextDetail<'_>> {
+fn legacy_fields(text: &str) -> Option<Vec<TextDetail<'_>>> {
     if text.starts_with("reason:") || text.starts_with("Resource has been exhausted. reason:") {
-        return vec![TextDetail::Inline(text)];
+        return Some(vec![TextDetail::Inline(text)]);
     }
     let Some((prefix, details)) = text.trim_end().rsplit_once(", Details: [") else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if !prefix.ends_with(", Status: RESOURCE_EXHAUSTED") {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let Some(mut rest) = details.strip_suffix(']') else {
-        return Vec::new();
-    };
+    let mut rest = details.strip_suffix(']')?;
     // agy 1.5 renders Google RPC details using Go map notation. Parse full
     // top-level entries so the message and unrelated maps cannot supply fields.
     let mut recognized = Vec::new();
     while let Some((entry, tail)) = take_go_map(rest) {
         rest = tail;
-        if let Some((kind, fields)) = entry
-            .strip_prefix("@type:type.googleapis.com/google.rpc.")
-            .and_then(|entry| entry.split_once(' '))
-        {
+        if let Some(entry) = entry.strip_prefix("@type:type.googleapis.com/google.rpc.") {
+            let (kind, fields) = entry.split_once(' ').unwrap_or((entry, ""));
             match kind {
                 "ErrorInfo" => {
                     // fmt prints the map's keys in order. The top-level reason
@@ -317,9 +313,8 @@ fn legacy_fields(text: &str) -> Vec<TextDetail<'_>> {
                     recognized.push(TextDetail::ErrorInfo { reason, metadata });
                 }
                 "RetryInfo" => {
-                    if let Some(delay) = fields.strip_prefix("retryDelay:") {
-                        recognized.push(TextDetail::RetryInfo(delay));
-                    }
+                    let delay = fields.strip_prefix("retryDelay:").unwrap_or_default();
+                    recognized.push(TextDetail::RetryInfo(delay));
                 }
                 "QuotaFailure" => {
                     if let Some(violations) = fields
@@ -333,18 +328,23 @@ fn legacy_fields(text: &str) -> Vec<TextDetail<'_>> {
             }
         }
     }
-    if !rest.is_empty() {
-        return Vec::new();
-    }
-    recognized
+    rest.is_empty().then_some(recognized)
 }
 
 fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
     let [(short, short_body), (result, result_body)] =
         [text(value, "short_error"), message].map(split_diagnostic);
     let texts = [short, result];
-    let legacy: Vec<_> = texts.into_iter().flat_map(legacy_fields).collect();
-    let payloads = [Some(value), short_body.as_ref(), result_body.as_ref()];
+    let legacy: Vec<_> = texts
+        .into_iter()
+        .filter_map(legacy_fields)
+        .flatten()
+        .collect();
+    let payloads = [
+        Some(value),
+        short_body.as_ref().ok().and_then(Option::as_ref),
+        result_body.as_ref().ok().and_then(Option::as_ref),
+    ];
     let fields = || {
         payloads
             .into_iter()
@@ -572,7 +572,23 @@ pub(super) fn normalize(
 }
 
 pub(super) fn well_formed_acp_diagnostic(value: &Value) -> bool {
-    well_formed_error_fields(value)
+    let (text, embedded) = split_diagnostic(text(value, "short_error"));
+    well_formed_error_payload(value)
+        && embedded.is_ok_and(|embedded| embedded.as_ref().is_none_or(well_formed_error_payload))
+        && legacy_fields(text).is_some_and(|details| {
+            details.iter().all(|detail| match detail {
+                TextDetail::RetryInfo(delay) => delay_ms(delay).is_some(),
+                TextDetail::Inline(fields) if fields.contains("retryDelay:") => {
+                    detail.delay("retryDelay").is_some()
+                }
+                _ => true,
+            })
+        })
+}
+
+fn well_formed_error_payload(value: &Value) -> bool {
+    value.is_object()
+        && well_formed_error_fields(value)
         && value
             .get("error")
             .is_none_or(|error| error.is_object() && well_formed_error_fields(error))
@@ -813,6 +829,19 @@ mod tests {
             }],
         });
         assert_eq!(diagnostic(&native, "", 1000)["code"], REFUSED);
+    }
+
+    #[test]
+    fn acp_diagnostic_validation_requires_the_reported_go_map_retry_delay() {
+        let report = |retry: &str| {
+            json!({
+                "short_error": format!("Error 429, Message: Busy, Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo reason:MODEL_CAPACITY_EXHAUSTED] map[@type:type.googleapis.com/google.rpc.RetryInfo{retry}]]"),
+            })
+        };
+        assert!(well_formed_acp_diagnostic(&report(" retryDelay:42s")));
+        for retry in ["", " retryDelay:unknown", " retryDelay:[42s]"] {
+            assert!(!well_formed_acp_diagnostic(&report(retry)), "{retry}");
+        }
     }
 
     #[test]

@@ -1555,7 +1555,7 @@ async fn drive_acp(
                             }
                             turn.on_step(&step).await?;
                         }
-                        acp::Event::Result { result, diagnostic } => {
+                        acp::Event::Result { mut result, diagnostic } => {
                             let structured = if result["status"] == "ERROR" {
                                 receive_acp_diagnostics(errors).await
                             } else {
@@ -1567,8 +1567,14 @@ async fn drive_acp(
                             let verified_structured = native_error.is_some_and(|error| {
                                 failure::confirms_provider_failure(error) || expired_token(Some(error), "")
                             });
-                            let complete = !structured.damaged && (verified_structured || diagnostic.is_some());
-                            let error = native_error.or(diagnostic.as_ref());
+                            let warning = diagnostic.as_ref().filter(|error| failure::well_formed_acp_diagnostic(error));
+                            let damaged_warning = diagnostic.is_some() && warning.is_none();
+                            if damaged_warning {
+                                result["error"] = Value::Null;
+                            }
+                            let complete = !structured.damaged && !damaged_warning
+                                && (verified_structured || warning.is_some());
+                            let error = native_error.or(warning);
                             let finished = turn.on_result(&result, error, complete).await?;
                             if turn.renew {
                                 return Ok(Outcome::Renew);
