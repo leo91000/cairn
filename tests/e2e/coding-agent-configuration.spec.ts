@@ -10,6 +10,7 @@ import {
   test,
   workspacePath,
 } from './fixtures'
+import { openSettings } from './navigation'
 
 const read = (workspace: Workspace, provider = 'codex', agentId: string | null = null) => workspace.api('/api/settings/coding-agents/read', 'POST', { provider, agentId })
 test.beforeEach(async ({ page, workspace }) => {
@@ -38,13 +39,13 @@ test('new agents inherit installation preferences saved after the catalog was lo
   await expect(page.getByRole('dialog', { name: 'Agent & model' }).getByRole('radio', { name: 'Ling 3.1 Flash Free', exact: true })).toBeVisible()
   await page.keyboard.press('Escape')
   await page.getByRole('link', { name: 'Back to agents', exact: true }).click()
-  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Installation', exact: true }).click()
+  await openSettings(page, 'Installation')
   await page.getByRole('link', { name: 'OpenCode opencode.jsonc', exact: true }).click()
   await page.getByLabel('Model', { exact: true }).fill('opencode/configured-selection')
   await page.getByRole('button', { name: 'Save configuration', exact: true }).click()
   await expect(page.getByText('All changes saved', { exact: true })).toBeVisible()
   await page.getByRole('link', { name: 'Back to installation settings', exact: true }).click()
-  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+  await openSettings(page, 'Agents')
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await page.getByLabel('Name', { exact: true }).fill('Inherited catalog selection')
   await grantFullAccess(page)

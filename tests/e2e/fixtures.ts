@@ -276,9 +276,9 @@ async function withWorkspace(
     // Navigation's load event can precede the SPA's first session request.
     // Settle that view before adding cookies, so its installation redirect
     // cannot race the reload below.
-    const initialAccountView = page.getByLabel('Email address').or(
-      page.getByRole('button', { name: 'Sign out', exact: true, includeHidden: true }),
-    )
+    const initialAccountView = page.getByLabel('Email address')
+      .or(page.getByRole('button', { name: 'Sign out', exact: true, includeHidden: true }))
+      .or(page.getByRole('button', { name: 'Account', exact: true, includeHidden: true }))
     await expect(initialAccountView.first()).toBeAttached()
 
     // An authenticated root briefly renders Sign out before choosing its

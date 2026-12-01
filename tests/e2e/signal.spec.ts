@@ -52,11 +52,12 @@ async function seed(workspace: Workspace) {
   return { chat, audit }
 }
 
-async function signIn(page: Page) {
+async function signIn(page: Page, unfold = true) {
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   await expect(page.getByRole('heading', { name: 'Fil', exact: true }).first()).toBeVisible({ timeout: 30000 })
-  await showWholeFil(page)
+  if (unfold)
+    await showWholeFil(page)
 }
 
 async function capture(page: Page, testInfo: TestInfo, name: string) {
@@ -65,7 +66,7 @@ async function capture(page: Page, testInfo: TestInfo, name: string) {
 }
 
 test('the Fil search toggle closes an empty focused search', async ({ page }) => {
-  await signIn(page)
+  await signIn(page, false)
   const toggle = page.getByRole('button', { name: 'Filter the Fil', exact: true })
   const input = page.getByRole('textbox', { name: 'Filter conversations' })
   await toggle.click()

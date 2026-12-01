@@ -245,7 +245,7 @@ test('an installation awaiting an update still permits account and installation 
   })
   await page.reload()
   await expect(page.getByRole('alert')).toContainText('Mise à jour nécessaire')
-  await openSettings(page, 'Installation')
+  await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'General', exact: true })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Members & invitations', exact: true })).toBeVisible()
   await expect(page.getByRole('alert')).toHaveCount(1)

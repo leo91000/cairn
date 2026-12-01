@@ -10,9 +10,13 @@ export function filList(page: Page) {
 export async function showWholeFil(page: Page) {
   const list = filList(page)
   await expect(list).toBeVisible()
-  for (const toggle of await list.locator('section > div > button[aria-expanded="false"]').all())
-    await toggle.click()
-  await expect(list.locator('section > div > button[aria-expanded="false"]')).toHaveCount(0)
+  await expect(list.locator('section').first()).toBeVisible()
+  const collapsed = list.locator('section > div > button[aria-expanded="false"]')
+  await expect(async () => {
+    while (await collapsed.count())
+      await collapsed.first().click()
+    await expect(collapsed).toHaveCount(0, { timeout: 500 })
+  }).toPass({ timeout: 7000 })
 }
 
 /** The workspace sidebar of wide screens, with the installation, navigation, Fil and account. */
@@ -22,18 +26,26 @@ export function sidebar(page: Page) {
 
 /** Open the Settings mode, then one of its sections when named. */
 export async function openSettings(page: Page, section?: string) {
-  const wide = await sidebar(page).isVisible()
-  if (wide)
-    await sidebar(page).getByRole('link', { name: 'Settings', exact: true }).click()
-  else
-    await page.getByRole('navigation', { name: 'Quick navigation' }).getByRole('link', { name: 'Settings', exact: true }).click()
+  const settingsNav = page.getByRole('navigation', { name: 'Settings sections' })
+  if (!section || !await settingsNav.isVisible()) {
+    const trigger = sidebar(page).getByRole('link', { name: 'Settings', exact: true }).or(page.getByRole('navigation', { name: 'Quick navigation' }).getByRole('link', { name: 'Settings', exact: true })).or(page.getByRole('button', { name: 'Back to settings', exact: true }))
+    await trigger.first().click()
+  }
+
   if (section)
-    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: section, exact: true }).click()
+    await settingsNav.getByRole('link', { name: section, exact: true }).click()
 }
 
 /** The account menu at the foot of the sidebar, or beside the installation on phones. */
 export async function openAccountMenu(page: Page) {
-  await page.getByRole('button', { name: 'Account', exact: true }).click()
+  const account = page.getByRole('button', { name: 'Account', exact: true })
+  if (!await account.isVisible()) {
+    const fil = page.getByRole('navigation', { name: 'Quick navigation' }).getByRole('link', { name: 'Fil', exact: true })
+    if (await fil.isVisible())
+      await fil.click()
+  }
+
+  await account.click()
   return page.getByRole('menu', { name: 'Account' })
 }
 

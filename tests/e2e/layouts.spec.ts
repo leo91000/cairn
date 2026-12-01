@@ -61,7 +61,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       pageWindow.__cairnLayoutDocumentIdentity = identity
     }, documentIdentity)
 
-    const destination = url.startsWith('/runs/') ? '/runs' : url === '/settings/installation' ? '/settings' : url
+    const destination = url.startsWith('/runs/') ? '/runs' : url
     const settingsSections: Record<string, string> = {
       '/agents': 'Agents',
       '/projects': 'Projects',
@@ -69,6 +69,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       '/connections': 'Integrations',
       '/mcps': 'Integrations',
       '/settings': 'Account',
+      '/settings/installation': 'Installation',
     }
     const sidebar = page.getByRole('complementary', { name: 'Sidebar', exact: true })
     if (await sidebar.isVisible()) {
@@ -113,12 +114,11 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       '/skills': 'Skills library',
       '/connections': 'Connections',
       '/settings': 'Settings',
+      '/settings/installation': 'Settings',
       '/mcps': 'MCPs',
     }
     if (headings[destination])
       await expect(page.getByRole('heading', { name: headings[destination], exact: true }).first()).toBeVisible()
-    if (url === '/settings/installation')
-      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Installation', exact: true }).click()
     if (url.startsWith('/runs/')) {
       await page.locator(`.run-table a[href="${workspacePath(url)}"]`).first().click()
       await expect(page.locator('.run-title-meta')).toBeVisible()

@@ -156,6 +156,7 @@ test('selects installations, remembers the last one and honours deep workspace U
       return session.installations.length
     }, { timeout: 30000 }).toBe(2)
     await page.reload()
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
     const selector = page.getByRole('combobox', { name: 'Current installation' })
     await expect(selector).toBeVisible()
     await selector.press('ArrowDown')
@@ -189,35 +190,35 @@ test('selects installations, remembers the last one and honours deep workspace U
     await page.goto(url)
     await expect(page).toHaveURL(officeUrl)
     await expect(selector).toHaveValue('Office')
+    const homeUrl = firstUrl.replace(/agents$/, '')
     await page.goto(firstUrl)
     await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible()
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
     await expect(selector).toHaveValue('Home')
     await page.goto(url)
-    await expect(page).toHaveURL(firstUrl.replace(/agents$/, ''))
+    await expect(page).toHaveURL(homeUrl)
     await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Rename installation', exact: true }).click({ timeout: 7000 })
     const homeName = 'My home · Paris · Atelier de développement et de maintenance'
     await page.getByLabel('Installation name', { exact: true }).fill(homeName)
     await page.getByRole('button', { name: 'Save installation name', exact: true }).click()
-    await expect(selector).toHaveValue(homeName)
+    await expect(page.getByRole('heading', { name: `Installation “${homeName}”`, exact: true })).toBeVisible()
     await page.reload()
-    await expect(selector).toHaveValue(homeName)
-    const settingsUrl = page.url()
+    await expect(page.getByRole('heading', { name: `Installation “${homeName}”`, exact: true })).toBeVisible()
     for (const theme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme: theme })
       for (const width of [1440, 390, 320]) {
         await page.setViewportSize({ width, height: width === 320 ? 568 : 900 })
+        await page.goto(homeUrl)
         // Phones fold the installation into the Fil header and its Connection sheet.
         if (width < 641) {
           await expect(sidebar(page)).toBeHidden()
-          await page.goto(firstUrl.replace(/agents$/, ''))
           const header = page.getByRole('group', { name: 'Installation', exact: true })
           await expect(header.getByRole('status', { name: 'Installation availability', exact: true })).toHaveText('Online')
           await header.getByRole('button', { name: homeName, exact: true }).click()
           await expect(page.getByRole('dialog', { name: 'Connection', exact: true })).toBeVisible()
         }
         else {
-          await page.goto(settingsUrl)
           await expect(sidebar(page).getByRole('group', { name: 'Installation', exact: true })).toBeVisible()
         }
 
@@ -239,9 +240,9 @@ test('selects installations, remembers the last one and honours deep workspace U
       }
     }
 
-    await page.goto(settingsUrl)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.emulateMedia({ colorScheme: 'light' })
+    await page.goto(homeUrl)
     await page.getByRole('link', { name: 'New conversation', exact: true }).first().click()
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill('A conversation at home')
     await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -390,6 +391,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await revokeMcpClient(page, () => page.getByText('Browser OAuth client', { exact: true }).locator('..').locator('..').getByRole('button', { name: 'Revoke', exact: true }).click(), url)
     await expect(page.getByText('Browser OAuth client', { exact: true })).toHaveCount(0)
     expect((await page.request.post(`${url}/mcp`, { headers: { authorization: `Bearer ${oauthToken}` }, data: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })).status()).toBe(401)
+    await page.goto(homeUrl)
     for (const width of [1440, 390, 320]) {
       await page.setViewportSize({ width, height: 900 })
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
@@ -404,7 +406,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await page.goto(`${url}/installations/${randomUUID()}/agents`)
     await expect(page.getByRole('alert')).toContainText('unavailable or no longer accessible')
     await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toHaveCount(0)
-    await page.goto(firstUrl)
+    await page.goto(homeUrl)
     await expect(selector).toHaveValue(homeName)
     await selector.click()
     await page.getByRole('option', { name: 'Office', exact: true }).click()

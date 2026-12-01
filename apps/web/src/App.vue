@@ -283,12 +283,9 @@ function openShortcuts() {
             <a
               :href="href"
               class="press mb-2 flex h-9.5 items-center gap-2 rounded-[10px] bg-accent px-3 text-[13.5px] font-semibold text-surface shadow-[0_8px_18px_-10px_var(--color-accent)]"
-              data-tip="New conversation"
-              data-kbd="C"
-              data-side="right"
               @click="followNewConversation"
             >
-              <Icon :name="Plus" :size="17" />New conversation<kbd class="keycap ml-auto border-surface/30! bg-transparent! text-surface/80!">C</kbd>
+              <Icon :name="Plus" :size="17" />New conversation<kbd aria-hidden="true" class="keycap ml-auto border-surface/30! bg-transparent! text-surface/80!">C</kbd>
             </a>
           </RouterLink>
           <button
@@ -304,9 +301,6 @@ function openShortcuts() {
             class="sidebar-item"
             :class="{ 'sidebar-item-current': route.path.startsWith('/rules') }"
             :aria-current="route.path.startsWith('/rules') ? 'page' : undefined"
-            data-tip="Rules"
-            data-kbd="G R"
-            data-side="right"
           >
             <Icon :name="Zap" :size="16" />Rules
           </RouterLink>

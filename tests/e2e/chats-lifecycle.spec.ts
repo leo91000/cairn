@@ -13,7 +13,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { filList } from './navigation'
+import { filList, showWholeFil } from './navigation'
 
 test('conversation navigation uses desktop search and the phone switcher without losing drafts', async ({ page, workspace }) => {
   test.setTimeout(60000)
@@ -354,7 +354,7 @@ test('phone headers carry the installation, its route and the conversation conne
   await connection.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await expect(connection).toHaveCount(0)
 
-  // Desktop starts conversations from the navigation rail, and keeps its installation bar on the Fil.
+  // Desktop puts the installation in the sidebar instead of a separate topbar.
   await page.setViewportSize({ width: 1280, height: 800 })
   await expect(header.getByRole('heading', { name: 'Check the phone header.', exact: true })).toBeVisible()
   await expect(header.getByRole('img', { name: 'Latest harness: Codex', exact: true })).toBeVisible()
@@ -362,8 +362,8 @@ test('phone headers carry the installation, its route and the conversation conne
   await expect(header.getByRole('button', { name: /^Files: / })).toBeHidden()
   await page.goto(workspacePath('/'))
   await expect(page.locator('.installation-header')).toHaveCount(1)
-  await expect(installation).toBeHidden()
-  await expect(banner).toBeVisible()
+  await expect(installation).toBeVisible()
+  await expect(banner).toBeHidden()
 
   // The phone account menu still reaches sign-out. Not clicked: the worker's session is shared with later tests.
   await page.setViewportSize({ width: 390, height: 844 })
@@ -786,8 +786,8 @@ test('a renamed conversation keeps its title and Cairn stops naming it', async (
   await expect(dialog).toHaveCount(0)
   await expect(details).toBeFocused()
   await expect(page.locator('.chat-header').getByRole('heading', { name: 'Release notes', exact: true })).toBeVisible()
+  await showWholeFil(page)
   const fil = filList(page)
-  await fil.getByRole('tab', { name: /^Tout/ }).click()
   await expect(fil.locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Release notes')
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).title).toBe('Release notes')
 

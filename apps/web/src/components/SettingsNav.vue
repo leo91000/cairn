@@ -80,7 +80,7 @@ function active(item: Item) {
 </script>
 
 <template>
-  <nav aria-label="Settings sections" class="grid" :class="variant === 'page' ? 'gap-5' : 'gap-3'">
+  <nav aria-label="Settings sections" class="grid content-start" :class="variant === 'page' ? 'gap-5' : 'gap-4'">
     <div v-for="group in groups" :key="group.title || 'sensitive'">
       <p v-if="group.title" class="mb-1 px-2 text-[11px] font-bold uppercase tracking-[0.06em] text-subtle" :class="variant === 'page' ? 'px-4 text-xs' : ''">
         {{ group.title }}

@@ -407,6 +407,7 @@ test('owner shares an installation and member works without management controls'
     await expect(member.getByRole('heading', { name: 'General', exact: true })).toBeVisible()
     await expect(member.getByRole('heading', { name: 'Worker environment', exact: true })).toHaveCount(0)
     await expect(member.getByRole('button', { name: 'New token', exact: true })).toHaveCount(0)
+    await member.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
     await member.getByRole('link', { name: 'New conversation', exact: true }).first().click()
     await member.getByRole('textbox', { name: 'Message', exact: true }).fill('Shared conversation')
     await member.getByRole('button', { name: 'Send', exact: true }).click()

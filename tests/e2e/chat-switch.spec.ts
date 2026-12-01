@@ -153,7 +153,7 @@ test('returning from the Fil restores a saved conversation before its stream res
     await expect(message).toBeVisible()
     await expectSavedStream(page, `/chats/${detail.slug}/stream`)
 
-    await page.getByRole('link', { name: 'Cairn home', exact: true }).click()
+    await page.getByRole('link', { name: 'Fil', exact: true }).click()
     await expect(page).toHaveURL(workspacePath('/'))
     await page.route(`**/api/chats/${detail.slug}/stream?**`, async (route) => {
       await pending
@@ -177,11 +177,11 @@ test('the Fil keeps receiving conversations after a missing deep link fails', as
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(workspacePath(`/chats/${missing}`))
   await authenticateWorkspace(page)
-  await showWholeFil(page)
   await failed
 
   const chat = await workspace.api('/api/chats', 'POST', {})
   try {
+    await showWholeFil(page)
     await expect(filList(page).locator(`[data-fil-key="chat:${chat.id}"]`)).toBeVisible()
   }
   finally {
@@ -195,16 +195,16 @@ async function recordFrames(page: Page) {
   await page.evaluate(() => {
     const w = window as any
     w.__frames = []
-    document.querySelector('aside[aria-label="Fil"]')!.setAttribute('data-probe', '1')
+    document.querySelector('aside[aria-label="Sidebar"]')!.setAttribute('data-probe', '1')
     document.querySelector('textarea')!.setAttribute('data-probe', '1')
     const sample = () => {
       const heading = document.querySelector('.chat-page h1:not(.sr-only)')
       w.__frames.push({
         path: location.pathname,
         loading: !!Array.from(document.querySelectorAll('[role="status"]')).some(e => e.textContent?.includes('Loading conversation')),
-        filRemounted: !document.querySelector('aside[aria-label="Fil"][data-probe]'),
+        filRemounted: !document.querySelector('aside[aria-label="Sidebar"][data-probe]'),
         composerRemounted: !document.querySelector('textarea[data-probe]'),
-        filItems: document.querySelectorAll('aside[aria-label="Fil"] [data-fil-key]').length,
+        filItems: document.querySelectorAll('aside[aria-label="Sidebar"] [data-fil-key]').length,
         title: heading?.textContent?.trim() ?? '',
         messages: Array.from(document.querySelectorAll('.activity-message'), message => message.textContent ?? ''),
       })

@@ -269,6 +269,8 @@ function move(delta: number) {
   const items = flat.value
   if (!items.length)
     return
+  if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body)
+    document.activeElement.blur()
   const index = items.findIndex(item => item.key === cursor.value)
   const next = items[Math.min(items.length - 1, Math.max(0, index < 0 ? 0 : index + delta))]
   cursor.value = next.key
