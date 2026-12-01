@@ -513,7 +513,7 @@ describe('parallel CI coverage', () => {
     expect(browser.needs).toBe('scope')
     expect(browser.if).toBe('needs.scope.outputs.browser == \'true\'')
     expect(browser.permissions).toEqual({ contents: 'read' })
-    expect(browser['timeout-minutes']).toBe(40)
+    expect(browser['timeout-minutes']).toBe(45)
     const dependencies = browser.steps.find(step => step.name === 'Install the pinned Rust toolchain and build dependencies')
     expect(dependencies.run).toContain('node scripts/ci/prepare-browser-build-dependencies.mjs')
     expect(dependencies.run).toContain('--default-toolchain 1.97.1')
@@ -538,6 +538,9 @@ describe('parallel CI coverage', () => {
 
     const existingRuleEditorJourneys = browser.steps.find(step => step.name === 'Run existing rule editor journeys')
     expect(existingRuleEditorJourneys['timeout-minutes']).toBe(7)
+
+    const deliverableJourneys = browser.steps.find(step => step.name === 'Run deliverable preview and sharing journeys')
+    expect(deliverableJourneys['timeout-minutes']).toBe(15)
 
     const journey = browser.steps.find(step => step.name === 'Run the saved-chat resume journey')
     expect(journey['timeout-minutes']).toBe(10)
