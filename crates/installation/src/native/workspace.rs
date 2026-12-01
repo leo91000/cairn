@@ -129,7 +129,11 @@ pub(super) fn contains_mount(root: &Path, mounts: &[PathBuf]) -> bool {
 /// An ordinary retained tree must contain no controller-visible submounts.
 /// Never recursively erase data supplied by an unrecognized bind or filesystem.
 pub(super) fn require_no_mounts(root: &Path) -> Result<()> {
-    if contains_mount(root, &mount_points()?) {
+    require_no_mounts_in(root, &mount_points()?)
+}
+
+pub(super) fn require_no_mounts_in(root: &Path, mounts: &[PathBuf]) -> Result<()> {
+    if contains_mount(root, mounts) {
         return Err(Error::conflict(
             "Native directory contains an unrecognized mount; ownership is retained without removing its contents.",
         ));

@@ -1291,6 +1291,59 @@ async fn compaction_explains_why_it_is_unavailable() {
 }
 
 #[tokio::test]
+async fn expired_chat_unpauses_without_replaying_a_retired_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let service = crate::service::Service::new(crate::common::config(root.path()))
+        .await
+        .unwrap();
+    let chat_id = crate::config::id();
+    let run_id = crate::config::id();
+    service
+        .store
+        .transaction({
+            let chat_id = chat_id.clone();
+            let run_id = run_id.clone();
+            move |db| {
+                db.add_run_fixture(
+                    &json!({
+                        "id": run_id, "taskId": chat_id, "status": "failed", "finishedAt": 10,
+                        "environmentState": "expired",
+                    }),
+                    None,
+                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": chat_id, "runId": run_id, "paused": true, "environmentState": "expired",
+                    "agentId": crate::config::MAIN_AGENT_ID,
+                    "nativeProvenanceUnknown": false,
+                }))?;
+                db.put_message(&json!({
+                    "id": "answer", "chatId": chat_id, "questionId": "question",
+                    "text": "Held answer", "status": "queued", "createdAt": 5,
+                }))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let chat = crate::mcp_server::chat_tools::invoke(
+        &service,
+        "set_chat_paused",
+        json!({"chatId": chat_id, "paused": false}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(chat["paused"], false);
+    assert_eq!(
+        service.store.run(&run_id).await.unwrap()["status"],
+        "failed"
+    );
+}
+
+#[tokio::test]
 async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_failure() {
     use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 

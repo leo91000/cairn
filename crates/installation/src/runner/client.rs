@@ -132,6 +132,8 @@ impl Controller {
             let error = serde_json::from_slice::<Value>(&body).unwrap_or_default();
             let reason = error["error"].as_str();
             let native_refusal = native_preparation_refused(status, reason, error["code"].as_str());
+            let retained_refusal = status == StatusCode::CONFLICT
+                && error["code"] == crate::native::RETAINED_WORKSPACE_UNAVAILABLE;
             let (message, capacity_rejection) = startup_rejection(status, reason, native_refusal);
             let message = run_output::redact(&message, std::slice::from_ref(&self.token));
 
@@ -142,6 +144,7 @@ impl Controller {
                 "message": message,
                 "capacityRejection": capacity_rejection,
                 "nativePreparationRefusal": native_refusal,
+                "retainedWorkspaceRefusal": retained_refusal,
             });
 
             let mut stdout = tokio::io::stdout();
@@ -328,9 +331,6 @@ impl Controller {
         let started_at = Instant::now();
         let mut deadline = started_at + TURN_START_TIMEOUT;
         let mut phase = TurnStartPhase::Unconfirmed;
-        // The manager already knows the controller's backend. Only a
-        // preparation observation can extend the ordinary start deadline.
-        let mut native_confirmed = native;
         let mut delay = Duration::ZERO;
         loop {
             let timed_out = || {
@@ -345,7 +345,7 @@ impl Controller {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                self.observe_turn_start(url, phase, native_confirmed).await
+                self.observe_turn_start(url, phase, native).await
             })
             .await
             .map_err(|_| timed_out())??;
@@ -356,12 +356,11 @@ impl Controller {
                 TurnStart::Started(offset) => return Ok(offset),
                 TurnStart::NativePreparation if !matches!(phase, TurnStartPhase::Provider) => {
                     phase = TurnStartPhase::NativePreparation;
-                    native_confirmed = true;
                     deadline = (Instant::now() + TURN_START_TIMEOUT)
                         .min(started_at + NATIVE_PREPARATION_TIMEOUT);
                 }
                 TurnStart::ProviderPending => {
-                    if matches!(phase, TurnStartPhase::NativePreparation) {
+                    if native && !matches!(phase, TurnStartPhase::Provider) {
                         deadline = Instant::now() + TURN_START_TIMEOUT;
                     }
                     phase = TurnStartPhase::Provider;
@@ -380,10 +379,10 @@ impl Controller {
         &self,
         url: &str,
         phase: TurnStartPhase,
-        native_confirmed: bool,
+        native: bool,
     ) -> Result<TurnStart> {
         let observation_url;
-        let url = if matches!(phase, TurnStartPhase::NativePreparation) {
+        let url = if native && !matches!(phase, TurnStartPhase::Provider) {
             observation_url = format!("{url}?{NATIVE_PREPARATION_QUERY}");
             &observation_url
         } else {
@@ -398,7 +397,7 @@ impl Controller {
             .await
         {
             Ok(response) => response,
-            Err(_) if native_confirmed => return Ok(TurnStart::Unavailable),
+            Err(_) if native => return Ok(TurnStart::Unavailable),
             Err(_) => {
                 return Err(Error::unavailable(
                     "Provider turn start response was unavailable.",
@@ -406,8 +405,11 @@ impl Controller {
             }
         };
         let status = response.status();
-        if status == StatusCode::SERVICE_UNAVAILABLE && !native_confirmed
-            || native_confirmed
+        if status == StatusCode::ACCEPTED && !native {
+            return Ok(TurnStart::ProviderPending);
+        }
+        if status == StatusCode::SERVICE_UNAVAILABLE && !native
+            || native
                 && matches!(
                     status,
                     StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
@@ -415,7 +417,7 @@ impl Controller {
         {
             return Ok(TurnStart::Unavailable);
         }
-        let reconnecting = native_confirmed && status == StatusCode::BAD_GATEWAY;
+        let reconnecting = native && status == StatusCode::BAD_GATEWAY;
         if !status.is_success() && status != StatusCode::SERVICE_UNAVAILABLE && !reconnecting {
             return Err(Error::unavailable(format!(
                 "Provider turn did not start (HTTP {status})."
@@ -469,7 +471,7 @@ impl Controller {
         }
         let body = match body {
             Ok(body) => body,
-            Err(_) if native_confirmed => return Ok(TurnStart::Unavailable),
+            Err(_) if native => return Ok(TurnStart::Unavailable),
             Err(_) => {
                 return Err(Error::unavailable(
                     "Provider turn start response body was interrupted.",
@@ -1764,6 +1766,51 @@ mod physical_result_tests {
     }
 
     #[tokio::test]
+    async fn non_native_start_can_poll_again_while_the_pending_body_is_stalled() {
+        use axum::{Json, Router, body::Body, response::IntoResponse, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let requests = polls.clone();
+        let app = Router::new().route(
+            "/start",
+            get(move || {
+                let requests = requests.clone();
+                async move {
+                    if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let stalled = Body::from_stream(futures_util::stream::pending::<
+                            std::result::Result<Vec<u8>, std::io::Error>,
+                        >());
+                        return (StatusCode::ACCEPTED, stalled).into_response();
+                    }
+                    Json(json!({ "offset": 17 })).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let offset = tokio::time::timeout(
+            Duration::from_secs(3),
+            controller.wait_for_turn_start(&format!("http://{address}/start"), false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+        assert_eq!(offset, 17);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn confirmed_native_preparation_survives_lost_start_observations() {
         observe_interrupted_native_start(false).await;
     }
@@ -1773,7 +1820,7 @@ mod physical_result_tests {
         observe_interrupted_native_start(true).await;
     }
 
-    async fn observe_interrupted_native_start(known_native: bool) {
+    async fn observe_interrupted_native_start(lose_first_observation: bool) {
         use tokio::io::AsyncBufReadExt;
 
         let pending = r#"{"pending":true,"nativePreparation":true}"#;
@@ -1791,23 +1838,18 @@ mod physical_result_tests {
                 started.len()
             ),
         ];
-        let marker_index = usize::from(known_native);
-        if known_native {
+        if lose_first_observation {
             replies.insert(0, String::new());
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for (index, reply) in replies.into_iter().enumerate() {
+            for reply in replies {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
-                let path = if index <= marker_index {
-                    "/start".to_owned()
-                } else {
-                    format!("/start?{NATIVE_PREPARATION_QUERY}")
-                };
+                let path = format!("/start?{NATIVE_PREPARATION_QUERY}");
                 assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
                 loop {
                     line.clear();
@@ -1827,7 +1869,7 @@ mod physical_result_tests {
         };
         let offset = tokio::time::timeout(
             Duration::from_secs(12),
-            controller.wait_for_turn_start(&format!("http://{address}/start"), known_native),
+            controller.wait_for_turn_start(&format!("http://{address}/start"), true),
         )
         .await
         .unwrap()
@@ -1838,9 +1880,12 @@ mod physical_result_tests {
 
     #[tokio::test(start_paused = true)]
     async fn provider_turn_can_start_after_a_slow_filesystem_preparation() {
-        let (result, _) =
-            simulate_native_preparation(Some(Duration::from_secs(205)), Duration::from_secs(5))
-                .await;
+        let (result, _) = simulate_native_preparation(
+            Some(Duration::from_secs(205)),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        )
+        .await;
         assert_eq!(result.unwrap(), 0);
     }
 
@@ -1849,6 +1894,7 @@ mod physical_result_tests {
         let (result, elapsed) = simulate_native_preparation(
             Some(NATIVE_PREPARATION_TIMEOUT - Duration::from_secs(10)),
             Duration::from_secs(15),
+            Duration::ZERO,
         )
         .await;
         assert_eq!(result.unwrap(), 0);
@@ -1857,14 +1903,28 @@ mod physical_result_tests {
 
     #[tokio::test(start_paused = true)]
     async fn lost_native_preparation_keeps_a_bounded_wait() {
-        let (result, elapsed) = simulate_native_preparation(None, Duration::ZERO).await;
+        let (result, elapsed) =
+            simulate_native_preparation(None, Duration::ZERO, Duration::ZERO).await;
         assert!(result.unwrap_err().is_unavailable());
         assert!(elapsed < Duration::from_secs(240), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_provider_window_starts_even_when_all_preparation_responses_were_lost() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(140)),
+            Duration::from_secs(50),
+            Duration::from_secs(170),
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(elapsed > TURN_START_TIMEOUT);
     }
 
     async fn simulate_native_preparation(
         preparation: Option<Duration>,
         provider: Duration,
+        observations_after: Duration,
     ) -> (Result<i32>, Duration) {
         use axum::{
             Json, Router, body::Body, extract::OriginalUri, response::IntoResponse, routing::get,
@@ -1890,6 +1950,9 @@ mod physical_result_tests {
                 "/runs/{attempt}/turn/{turn}/start",
                 get(move |OriginalUri(uri): OriginalUri| async move {
                     let now = tokio::time::Instant::now();
+                    if now < started_at + observations_after {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
                     if preparation.is_none() && now >= started_at + Duration::from_secs(10) {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
@@ -1940,7 +2003,7 @@ mod physical_result_tests {
                 }
             }
         });
-        let run = controller.run_turn(&turn, false);
+        let run = controller.run_turn(&turn, true);
         tokio::pin!(run);
         let result = loop {
             tokio::select! {
@@ -1976,7 +2039,7 @@ mod physical_result_tests {
                             Json(json!({ (NATIVE_PREPARATION_PENDING): true })),
                         )
                             .into_response(),
-                        2 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        0 | 2 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                         _ => (
                             StatusCode::SERVICE_UNAVAILABLE,
                             Json(json!({ "code": TURN_RECEIPT_TERMINAL })),
@@ -1996,7 +2059,7 @@ mod physical_result_tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(8),
-            controller.wait_for_turn_start(&format!("http://{address}/start"), false),
+            controller.wait_for_turn_start(&format!("http://{address}/start"), true),
         )
         .await;
         server.abort();

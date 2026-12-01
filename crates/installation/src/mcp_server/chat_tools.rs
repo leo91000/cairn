@@ -472,6 +472,7 @@ pub(crate) async fn invoke(
         if !paused
             && !record.0.cancelled_by_deletion
             && !record.0.session_restart_requested
+            && record.0.environment_state.is_none()
             && !record.2
             && let Some(run) = record.1.filter(|run| run.status.is_resumable())
         {

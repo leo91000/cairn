@@ -94,6 +94,9 @@ pub struct RunCheckpoint {
     /// Canonical capacity refusal before the native attempt started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_preparation_refused_at: Option<i64>,
+    /// The controller refused a retained-only launch before materializing this attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retained_workspace_refused: Option<bool>,
     /// The first admission consumed an explicit target or movement reservation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fixed_destination_admission: Option<bool>,
@@ -1067,7 +1070,8 @@ impl RunCheckpoint {
     /// it to be reused until an explicit capacity rejection proves no start.
     pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::RunState) {
         if self.runner_id() != Some(runner) {
-            if self.native_preparation_refused_at.take().is_some() {
+            let refused_retained = self.retained_workspace_refused.take().is_some();
+            if self.native_preparation_refused_at.take().is_some() || refused_retained {
                 self.start_rejected = None;
             }
             self.acknowledged_finalization_failure_attempt = None;

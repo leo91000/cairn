@@ -2240,7 +2240,9 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     db.save_attempt(&record)?;
     super::disk_capacity::release_stage(db, attempt)?;
     let returned_provisional = rejected.is_some();
-    if let Some(checkpoint) = rejected {
+    if let Some(checkpoint) =
+        rejected.filter(|checkpoint| checkpoint["retainedWorkspaceRefused"] != true)
+    {
         restore_rejected_automatic_backend(db, &record, checkpoint)?;
     }
     let volume_id = format!("{}:{}", record.run_id, record.node_id);
@@ -2283,8 +2285,9 @@ fn rejected_native_preparation(db: &Db<'_>, attempt: &Attempt) -> Result<Option<
     Ok((checkpoint["runnerId"] == attempt.id
         && checkpoint["nodeId"] == attempt.node_id
         && checkpoint["startRejected"] == true
-        && checkpoint["launched"] != true
-        && checkpoint["nativePreparationRefusedAt"].is_number())
+        && (checkpoint["retainedWorkspaceRefused"] == true
+            || (checkpoint["launched"] != true
+                && checkpoint["nativePreparationRefusedAt"].is_number())))
     .then_some(checkpoint))
 }
 
@@ -2610,6 +2613,76 @@ mod tests {
             }
             Ok(())
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_workspace_refusal_releases_only_the_unmaterialized_attempt() {
+        use crate::{attempt_fixture::DbAttemptFixture, config::id};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (node_id, run_id, owner, rejected) = (id(), id(), id(), id());
+                let mut node = json!({
+                    "id": node_id, "capabilities": { "backend": "native" },
+                });
+                db.put_node_fixture(&node)?;
+                db.add_run_fixture(
+                    &json!({
+                        "id": run_id, "taskId": id(), "status": "failed",
+                        "nodeId": node_id, "executionBackend": "native",
+                    }),
+                    None,
+                )?;
+                for (attempt, created_at, released) in [(&owner, 1, true), (&rejected, 2, false)] {
+                    db.put_attempt_fixture(&json!({
+                        "id": attempt, "nodeId": node_id, "runId": run_id,
+                        "createdAt": created_at, "released": released, "diskMaterialized": true,
+                    }))?;
+                }
+                let volume_id = format!("{run_id}:{node_id}");
+                db.put(
+                    "node-volumes",
+                    &json!({
+                        "id": volume_id, "runId": run_id, "nodeId": node_id,
+                        "materialized": true, "materializedBy": owner, "diskMiB": 256,
+                    }),
+                )?;
+                db.save_checkpoint_boundary(
+                    &run_id,
+                    &json!({
+                        "nodeId": node_id, "runnerId": rejected,
+                        "startRejected": true, "retainedWorkspaceRefused": true,
+                    }),
+                )?;
+                release_in(db, &rejected)?;
+                let released = db.attempt(&rejected)?.unwrap();
+                assert!(released.released);
+                assert!(!released.disk_materialized);
+                assert!(db.attempt(&owner)?.unwrap().disk_materialized);
+                let volume = db.get("node-volumes", &volume_id)?.unwrap();
+                assert_eq!(volume["materializedBy"], owner);
+                assert_eq!(volume["materialized"], true);
+                assert_eq!(db.run(&run_id)?.unwrap()["nodeId"], node_id);
+
+                super::super::disk_capacity::report(
+                    db,
+                    &mut node,
+                    &json!({
+                        "protocol": 1, "capturedAt": now(), "usedBytes": 4096,
+                        "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                        "stamp": { "bootId": "node", "bootMs": 1 },
+                        "retainedWorkspaceAttempts": { (&run_id): owner },
+                    }),
+                )?;
+                assert!(super::super::disk_capacity::reports_retained_workspace(
+                    db, &node, &run_id, 0, None,
+                )?);
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

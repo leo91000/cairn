@@ -203,7 +203,11 @@ fn probe_reflink(pool: &Path) -> std::io::Result<bool> {
 }
 
 /// Verify the existing initialized data while the caller owns the workspace.
-pub(super) fn require_retained_workspace(state: &Path, run: &str) -> Result<()> {
+pub(super) fn require_retained_workspace(
+    state: &Path,
+    run: &str,
+    mounts: &[PathBuf],
+) -> Result<()> {
     let directory = environment::directory(state, run)?;
     let root = workspace::directory(state, run)?;
     let missing = || Error::conflict("The original native workspace is unavailable.");
@@ -224,7 +228,9 @@ pub(super) fn require_retained_workspace(state: &Path, run: &str) -> Result<()> 
             if !super::directory::same_format(&record, &super::directory::format(&Value::Null)) {
                 return Err(missing());
             }
-            return super::directory::require_retained_tree(&workspace::workload(state, run)?);
+            let workload = workspace::workload(state, run)?;
+            workspace::require_no_mounts_in(&workload, mounts)?;
+            return super::directory::require_retained_tree(&workload);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -790,11 +796,16 @@ impl Bases {
         if plan["requireRetainedWorkspace"] != true {
             return Ok(());
         }
-        require_retained_workspace(&self.state, text(plan, "runId")).map_err(|error| {
+        require_retained_workspace(
+            &self.state,
+            text(plan, "runId"),
+            &workspace::mount_points()?,
+        )
+        .map_err(|error| {
             if error.is_conflict() {
                 Error::coded(
                     409,
-                    "retained_native_workspace_unavailable",
+                    super::RETAINED_WORKSPACE_UNAVAILABLE,
                     "The original native workspace is unavailable.",
                 )
             } else {

@@ -538,9 +538,8 @@ fn retained_credits(
         Err(error) if error.status == 409 => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mounts = active_only
-        .then(|| super::workspace::mount_points().ok())
-        .flatten();
+    let mount_points = super::workspace::mount_points().ok();
+    let mounts = mount_points.as_deref().filter(|_| active_only);
     let entries = match std::fs::read_dir(state.join("native")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -551,12 +550,7 @@ fn retained_credits(
     for entry in entries {
         let entry = entry?;
         let run = entry.file_name().to_string_lossy().into_owned();
-        if inventory
-            .credits
-            .len()
-            .max(inventory.workspace_attempts.len())
-            >= 4096
-        {
+        if inventory.credits.len() >= 4096 {
             // Directory order is arbitrary. A partial inventory can provide
             // ordinary reuse credits but must not justify a retirement.
             inventory.targets.clear();
@@ -578,8 +572,10 @@ fn retained_credits(
         let environment = crate::storage::environment::directory(state, &run)?;
         let direct = environment.join("directory.json").exists();
         let attempt = std::fs::read_to_string(root.join("attempt")).unwrap_or_default();
-        if crate::validation::uuid(&attempt).is_ok()
-            && super::bases::require_retained_workspace(state, &run).is_ok()
+        if inventory.workspace_attempts.len() < 4096
+            && crate::validation::uuid(&attempt).is_ok()
+            && let Some(points) = mount_points.as_deref()
+            && super::bases::require_retained_workspace(state, &run, points).is_ok()
         {
             inventory
                 .workspace_attempts
@@ -645,7 +641,7 @@ fn retained_credits(
             }
             let owned = usage.map_or(0, |(bytes, _, _)| bytes.min(workspace));
             if owned > 0
-                && let Some(mounts) = &mounts
+                && let Some(mounts) = mounts
             {
                 if super::workspace::contains_mount(&workload, mounts) {
                     // A mounted generation cannot be retired while the mount is
@@ -908,6 +904,15 @@ mod tests {
         let intact = sample();
         assert_eq!(intact.workspace_attempts.get(&run), Some(&attempt));
         assert!(intact.quotas.is_empty());
+        assert!(
+            super::super::bases::require_retained_workspace(
+                state.path(),
+                &run,
+                &[workload.join("data/workspaces/foreign-mount")],
+            )
+            .unwrap_err()
+            .is_conflict()
+        );
 
         let workspaces = workload.join("data/workspaces");
         let alias = workload.join("data/old-workspaces");
