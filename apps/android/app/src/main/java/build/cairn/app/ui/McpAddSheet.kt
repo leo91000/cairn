@@ -923,7 +923,7 @@ internal fun McpAddSheet(
                 }
             }
         return result.also {
-            rememberMcpView(target, it.first)
+            rememberMcpView(target, it.first, allowInsert = true)
             clearUnconfirmed(id)
         }
     }

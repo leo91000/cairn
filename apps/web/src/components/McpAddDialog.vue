@@ -738,7 +738,7 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
   function acknowledge(created: McpView, guardsRevision: boolean) {
     clearUnconfirmed(creationId)
     if (sameCreateScope()) {
-      rememberMcpView(created)
+      rememberMcpView(created, { allowInsert: true })
     }
 
     return { created, guardsRevision }

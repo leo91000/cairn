@@ -486,19 +486,25 @@ export function fenceMcpRefresh() {
   appliedMcpRefresh = ++mcpRefresh
 }
 
-export function rememberMcpView(view: McpView) {
-  fenceMcpRefresh()
+export function rememberMcpView(view: McpView, { allowInsert = false } = {}): McpView | undefined {
   const index = state.mcps.findIndex(item => item.id === view.id)
   if (index < 0) {
+    if (!allowInsert)
+      return
+    fenceMcpRefresh()
     state.mcps.push(view)
+    return view
   }
-  else {
-    const previous = state.mcps[index]!
-    if (previous.revision < view.revision || (previous.revision === view.revision
-      && (previous.checkedAt ?? 0) <= (view.checkedAt ?? 0))) {
-      state.mcps.splice(index, 1, view)
-    }
+
+  const previous = state.mcps[index]!
+  if (previous.revision > view.revision || (previous.revision === view.revision
+    && (previous.checkedAt ?? 0) > (view.checkedAt ?? 0))) {
+    return previous
   }
+
+  fenceMcpRefresh()
+  state.mcps.splice(index, 1, view)
+  return view
 }
 
 export async function refreshMcps() {

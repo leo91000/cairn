@@ -128,7 +128,7 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
     return result
   if (result.id === id)
     rememberMcpView(result)
-  else
+  else if (state.mcps.some(item => item.id === id))
     fenceMcpRefresh()
 
   try {
@@ -139,7 +139,7 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
       throw error
   }
 
-  if (!sameScope())
+  if (!sameScope() || !state.mcps.some(item => item.id === id))
     return result
   notify(result.state === 'connected' ? `${result.tools.length} ${result.tools.length === 1 ? 'tool' : 'tools'} available` : result.error || 'Connection failed')
   return result

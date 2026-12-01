@@ -1992,6 +1992,43 @@ test('discarding a draft continues the original browser Back navigation', async 
   await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
 })
 
+test('a late test result cannot restore a deleted connection when refreshing fails', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const name = 'Deleted during test'
+  const created = await workspace.api('/api/mcps', 'POST', { name, transport: 'stdio', command: 'printf' })
+  const received = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let listUnavailable = false
+  await page.route(/\/api\/mcps$/, route => listUnavailable && route.request().method() === 'GET'
+    ? route.fulfill({ status: 503, json: { error: 'List unavailable' } })
+    : route.continue())
+  await page.route(new RegExp(`/mcps/${created.id}/test(?:-at-revision)?$`), async (route) => {
+    received.resolve()
+    await release.promise
+    await route.fulfill({ json: { ...created, state: 'connected', checkedAt: Date.now() } })
+  }, { times: 1 })
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  const link = page.getByRole('link', { name, exact: true })
+  const row = page.locator('.mcp-row').filter({ has: link })
+  try {
+    await row.getByRole('button', { name: 'Test', exact: true }).click()
+    await received.promise
+    await workspace.api(`/api/mcps/${created.id}`, 'DELETE')
+    await link.click()
+    await expect(page.getByText('This MCP no longer exists.', { exact: false })).toBeVisible()
+    listUnavailable = true
+    const refreshed = page.waitForResponse(response => response.url().endsWith('/api/mcps') && response.status() === 503)
+    release.resolve()
+    await refreshed
+    await expect(page.getByText('This MCP no longer exists.', { exact: false })).toBeVisible()
+    await expect(page.getByRole('heading', { name, exact: true })).toHaveCount(0)
+  }
+  finally {
+    release.resolve()
+  }
+})
+
 test('a late deletion does not change the destination chosen with Back', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const name = 'Delayed deletion'

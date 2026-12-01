@@ -255,7 +255,7 @@ internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? =
     } catch (e: Exception) {
         if (revision == null || e is kotlinx.coroutines.CancellationException) throw e
     }
-    if (!isCurrentMcpTarget(target)) return result
+    if (!isCurrentMcpTarget(target) || state.value.mcps.none { it.id == id }) return result
     notify(
         if (result.state == "connected")
             "${plural(result.tools.size, "outil")} disponible${if (result.tools.size == 1) "" else "s"}"

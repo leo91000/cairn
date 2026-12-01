@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -225,26 +226,27 @@ internal constructor(
         mutable.update { state -> state.copy(mcps = state.mcps.filterNot { it.id == id }) }
     }
 
-    internal fun rememberMcpView(target: CairnApi, view: Mcp) {
+    internal fun rememberMcpView(target: CairnApi, view: Mcp, allowInsert: Boolean = false) {
         synchronized(mcpReadLock) {
             if (connection !== target || !state.value.isOwner || !state.value.session.authenticated)
                 return
-            lastMcpRead = mcpReadSequence.incrementAndGet()
-            mutable.update { workspace ->
+            val updated = mutable.updateAndGet { workspace ->
                 if (connection !== target || !workspace.isOwner || !workspace.session.authenticated)
-                    return@update workspace
+                    return@updateAndGet workspace
                 val previous = workspace.mcps.find { it.id == view.id }
                 val mcps =
                     when {
-                        previous == null -> workspace.mcps + view
+                        previous == null && allowInsert -> workspace.mcps + view
+                        previous == null -> return@updateAndGet workspace
                         previous.revision < view.revision ||
                             (previous.revision == view.revision &&
                                 (previous.checkedAt ?: 0) <= (view.checkedAt ?: 0)) ->
                             workspace.mcps.map { if (it.id == view.id) view else it }
-                        else -> workspace.mcps
+                        else -> return@updateAndGet workspace
                     }
                 workspace.copy(mcps = mcps)
             }
+            if (updated.mcps.any { it === view }) lastMcpRead = mcpReadSequence.incrementAndGet()
         }
     }
 

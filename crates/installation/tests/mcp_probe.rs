@@ -16,7 +16,7 @@ use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tempfile::TempDir;
 
@@ -1293,6 +1293,53 @@ async fn a_denied_probe_keeps_the_token_requirement_when_well_known_metadata_sta
     assert_eq!(answer.auth, AuthKind::Bearer);
     assert_eq!(answer.tool_count, None);
     assert_eq!(answer.error, "The server took too long to answer.");
+}
+
+#[tokio::test]
+async fn a_denied_catalogue_keeps_its_advertised_oauth_while_metadata_is_pending() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let denied = Arc::new(AtomicBool::new(false));
+    let (listener, address) = common::bind().await;
+    let origin = format!("http://{address}");
+    let app = Router::new()
+        .route(
+            "/mcp",
+            post({
+                let denied = denied.clone();
+                move |State(origin): State<String>, request: Json<Value>| {
+                    let denied = denied.clone();
+                    async move {
+                        if request["method"] == "tools/list" {
+                            denied.store(true, Ordering::SeqCst);
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+
+                        tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+                        let mut reply = modern(request).await;
+                        let challenge =
+                            format!(r#"Bearer resource_metadata="{origin}/slow-metadata""#);
+                        reply
+                            .headers_mut()
+                            .insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
+                        reply
+                    }
+                }
+            }),
+        )
+        .route("/slow-metadata", get(std::future::pending::<Response>))
+        .with_state(origin.clone());
+    common::serve(listener, app);
+
+    let answer = probe(&s, format!("{origin}/mcp"), true).await;
+    assert!(denied.load(Ordering::SeqCst));
+    assert!(answer.reachable);
+    assert_eq!(answer.auth, AuthKind::OAuth);
+    assert_eq!(answer.tool_count, None);
+    assert_eq!(
+        answer.error,
+        "The advertised OAuth metadata took too long to answer."
+    );
 }
 
 async fn denied_probe_with_stalled_metadata(advertised: bool) -> ProbeMcpOutput {

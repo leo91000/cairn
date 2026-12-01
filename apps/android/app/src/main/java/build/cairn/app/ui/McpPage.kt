@@ -252,6 +252,7 @@ private fun McpPage(
                     UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
                 )
             if (!isCurrentMcpTarget(target)) return@perform
+            if (this.state.value.mcps.none { it.id == saved.id }) return@perform
             rememberMcpView(target, saved)
             reset(saved)
             notify("MCP enregistré")
@@ -468,8 +469,9 @@ private fun McpPage(
                 } else {
                     val removed = target.disconnectMcp(McpIdInput(connection.id))
                     if (!isCurrentMcpTarget(target)) return@perform
-                    fenceMcpRefresh()
                     removing = null
+                    if (this.state.value.mcps.none { it.id == connection.id }) return@perform
+                    fenceMcpRefresh()
                     // Only advance the draft past our own removal. An intervening edit must
                     // still conflict.
                     val current = editing

@@ -1050,6 +1050,15 @@ impl Mcps {
                                 if let Ok(tools) = &tools {
                                     catalogue_count =
                                         Some(tools.len().try_into().unwrap_or(u32::MAX));
+                                } else if tools
+                                    .as_ref()
+                                    .is_err_and(crate::mcp_client::upstream_access_denied)
+                                {
+                                    pending_sign_in = Some(if client.has_advertised_oauth() {
+                                        AuthKind::OAuth
+                                    } else {
+                                        AuthKind::Bearer
+                                    });
                                 }
                                 tools
                             };

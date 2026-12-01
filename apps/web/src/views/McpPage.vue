@@ -121,10 +121,10 @@ function observeConnection(item: McpView | undefined) {
 }
 
 function rememberMutation(item: McpView) {
-  observeConnection(item)
-  const latest = connection.value ?? item
-  rememberMcpView(latest)
-  return latest
+  const displayed = connection.value
+  if (!displayed)
+    return
+  return rememberMcpView(displayed.revision > item.revision ? displayed : item)
 }
 
 watch(() => state.mcps.find(item => item.id === id.value), observeConnection, { immediate: true, flush: 'sync' })
@@ -480,7 +480,10 @@ async function save() {
     const updated = await updateMcp(api, { id: saved.id, revision: saved.revision, connection: payload() })
     if (!sameScope() || id.value !== updated.id)
       return
-    reset(rememberMutation(updated))
+    const latest = rememberMutation(updated)
+    if (!latest)
+      return
+    reset(latest)
     notify('MCP saved')
     await refreshMcps().catch(() => {})
     if (sameScope() && retest && !(updated.auth === 'oauth' && updated.signedIn === false))
@@ -558,13 +561,17 @@ async function confirmRemoval() {
       const removed = await disconnectMcp(api, { id: saved.id })
       if (!sameScope())
         return
-      fenceMcpRefresh()
       removing.value = null
+      if (!connection.value)
+        return
+      fenceMcpRefresh()
       // Only advance the draft past our own removal. An intervening edit must still conflict.
       const baseline = base.value
       if (baseline?.id === saved.id && id.value === saved.id && removed.revision === baseline.revision + 1) {
         const committed = afterCredentialRemoval(baseline, removed.revision)
         const latest = rememberMutation(committed)
+        if (!latest)
+          return
         if (dirty.value) {
           base.value = committed
           draft.value.env = draft.value.env.flatMap(row =>

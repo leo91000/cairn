@@ -886,6 +886,30 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun aLateTestResultCannotRestoreADeletedConnection() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey("mcps", mcps = listOf(notes), prepare = { holdTest = release }) { fixture, _ ->
+            try {
+                waitForTag("mcp-${notes.id}")
+                compose.onNodeWithText("Tester").performClick()
+                waitForWrite(fixture, "POST /mcps/${notes.id}/test")
+                fixture.frozenList = emptyList()
+                compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
+                waitForText("Connectez vos outils")
+                fixture.failList = true
+            } finally {
+                release.countDown()
+            }
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                !model.state.value.busy
+            }
+            compose.onNodeWithTag("mcp-${notes.id}").assertDoesNotExist()
+            assertTrue(model.state.value.mcps.isEmpty())
+        }
+    }
+
+    @Test
     fun aDeletedConnectionDoesNotLeaveTheListWaitingForSignIn() =
         journey("mcps", mcps = listOf(linear, notes), prepare = { holdCallback = true }) {
             fixture,
