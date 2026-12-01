@@ -3206,6 +3206,36 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
     );
     assert!(!controller.active.lock().await.contains_key(&attempt));
     assert!(!controller.file(&attempt, "active").exists());
+
+    let root = workspace::directory(&controller.state, &run).unwrap();
+    atomic_write(&root.join("block-initialized"), b"1")
+        .await
+        .unwrap();
+    let directory = crate::storage::environment::directory(&controller.state, &run).unwrap();
+    let source = directory.join("resize-source");
+    private_dir(&source).await.unwrap();
+    atomic_write(&directory.join("bootstrap.pending"), b"resizing")
+        .await
+        .unwrap();
+    let journal = source.join("journal-v2.sqlite");
+    atomic_write(&journal, b"unreadable journal").await.unwrap();
+
+    let error = handler(
+        State(controller.clone()),
+        request(&format!("/runs/{attempt}"), &Value::Null),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, 409);
+    assert_eq!(
+        error.code.as_deref(),
+        Some("retained_native_workspace_unavailable")
+    );
+    assert!(!controller.file(&attempt, "active").exists());
+    assert_eq!(
+        tokio::fs::read(journal).await.unwrap(),
+        b"unreadable journal"
+    );
 }
 
 #[tokio::test]

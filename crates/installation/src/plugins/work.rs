@@ -524,8 +524,10 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             let mut chat = db.conversation_boundary(&chat_id)?
                 .ok_or_else(|| Error::not_found("Conversation no longer exists."))?;
             crate::conversation_lifecycle::require_active(&chat)?;
-            chat["paused"] = json!(false);
-            db.save_conversation_boundary(&chat)?;
+            if chat["sessionRestartRequested"] != true {
+                chat["paused"] = json!(false);
+                db.save_conversation_boundary(&chat)?;
+            }
             let counters = limits(db, &connection, &author, plugins.rate_limit_now())?;
             let message_id = id();
             let queued = crate::chats::send_as_in(
@@ -1013,4 +1015,79 @@ pub async fn finish(s: &Service, delivery: &Delivery, status: &'static str) -> R
             Ok(())
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn plugin_messages_respect_a_confirmed_session_restart_pause() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let mut connection = Connection::draft(&id(), "fixture", json!({}), Vec::new());
+        let settings = serde_json::from_value(json!({
+            "name": "Fixture agent", "provider": "codex",
+            "access": cairn_contracts::AccessPolicy::default(),
+            "exclusiveNodes": [], "plugins": [],
+        }))
+        .unwrap();
+        let agent = crate::agents::new_agent(settings, None);
+        connection.agent_id = agent.id.to_string();
+        connection.granted_access = Some(agent.settings.access.clone());
+        connection.enabled = true;
+        connection.revision = id();
+        connection.user_ids = vec!["fixture-person".into()];
+        connection.max_messages_per_hour = 10;
+        let saved = connection.clone();
+        service
+            .store
+            .transaction(move |db| {
+                db.save_agent(&agent)?;
+                db.save_plugin_instance(&saved)
+            })
+            .await
+            .unwrap();
+        let mut context = Context {
+            management: None,
+            package_digest: None,
+            link: None,
+            draft: None,
+            manifest: serde_json::from_value(json!({
+                "id": "fixture", "name": "Fixture", "version": "1.0.0", "apiVersion": 2,
+                "capabilities": ["conversations.submit"],
+            }))
+            .unwrap(),
+            event: json!({
+                "name": "message", "authorId": "fixture-person", "revision": connection.revision,
+                "payload": { "id": "first", "author": { "name": "Fixture person" } },
+            }),
+            connection,
+        };
+        let args = json!({ "thread": "fixture-thread", "text": "A fixture message" });
+        let first = submit(&service, &context, &args).await.unwrap();
+        let chat_id = text(&first, "chatId").to_owned();
+        for (event_id, restart) in [("second", true), ("third", false)] {
+            let chat = chat_id.clone();
+            service
+                .store
+                .transaction(move |db| {
+                    let mut row = db.conversation_boundary(&chat)?.unwrap();
+                    row["paused"] = json!(true);
+                    row["sessionRestartRequested"] = json!(restart);
+                    db.save_conversation_boundary(&row)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            context.event["payload"]["id"] = json!(event_id);
+            let receipt = submit(&service, &context, &args).await.unwrap();
+            assert_eq!(receipt["chatId"], chat_id);
+            let chat = service.conversation_boundary(&chat_id).await.unwrap();
+            assert_eq!(chat["paused"], restart);
+        }
+        service.shutdown.cancel();
+    }
 }

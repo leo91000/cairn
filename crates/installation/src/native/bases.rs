@@ -797,22 +797,16 @@ impl Bases {
         if plan["requireRetainedWorkspace"] != true {
             return Ok(());
         }
-        require_retained_workspace(
-            &self.state,
-            text(plan, "runId"),
-            &workspace::mount_points()?,
-        )
-        .map_err(|error| {
-            if error.is_conflict() {
+        workspace::mount_points()
+            .and_then(|mounts| require_retained_workspace(&self.state, text(plan, "runId"), &mounts))
+            .map_err(|error| {
+                tracing::warn!(message = %error.message, "Native retained workspace validation failed");
                 Error::coded(
                     409,
                     super::RETAINED_WORKSPACE_UNAVAILABLE,
                     "The original native workspace is unavailable.",
                 )
-            } else {
-                error
-            }
-        })
+            })
     }
 
     pub async fn initialize_reserved(

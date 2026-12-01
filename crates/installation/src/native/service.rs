@@ -731,6 +731,16 @@ impl Controller {
         }
         trace.phase(Phase::StorageAdmission);
         let disk = self.start_storage(id, &plan).await?;
+        let run = text(&plan, "runId");
+        let retained_owner = if plan["requireRetainedWorkspace"] == true {
+            trace.phase(Phase::WorkspaceOwnership);
+            let owner = workspace::execution_ownership(&self.state, run).await?;
+            // Check the retained source before capacity accounting can try to open it.
+            self.bases().check_retained_workspace(&plan)?;
+            Some(owner)
+        } else {
+            None
+        };
         trace.phase(Phase::PoolAccounting);
         let space = self.check_preparation_space(&plan, true).await?;
         let pool = workspace::data_root(&self.state);
@@ -741,12 +751,13 @@ impl Controller {
         };
         let preparation =
             disk::Preparation::reserve_on(&self.state, id, space.incoming, filesystem).await?;
-        trace.phase(Phase::WorkspaceOwnership);
-        let owner =
-            Arc::new(workspace::execution_ownership(&self.state, text(&plan, "runId")).await?);
-        // Refuse under the workspace fence before acknowledging a launch.
-        // The manager can then return input the provider never received.
-        self.bases().check_retained_workspace(&plan)?;
+        let owner = Arc::new(match retained_owner {
+            Some(owner) => owner,
+            None => {
+                trace.phase(Phase::WorkspaceOwnership);
+                workspace::execution_ownership(&self.state, run).await?
+            }
+        });
         let stop = self.stop.child_token();
         let live_access = Arc::new(Mutex::new(()));
         atomic_write(&self.file(id, "run"), text(&plan, "runId").as_bytes()).await?;
