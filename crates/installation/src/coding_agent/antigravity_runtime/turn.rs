@@ -958,9 +958,13 @@ impl Turn<'_> {
         refusal: Refusal<'_>,
     ) -> Result<T> {
         let confirmed = matches!(refusal, Refusal::BeforeResponse(_));
+        let native_stop = matches!(refusal, Refusal::NativeStop(_));
         let mut error = failure::normalize(native, message, correlated, self.recovery(confirmed));
         if self.paid_retry {
-            if confirmed && text(&error, "code") != "antigravity_error" {
+            let outcome_known = correlated
+                && !matches!(refusal, Refusal::Unknown)
+                && (native_stop || text(&error, "code") != "antigravity_error");
+            if outcome_known {
                 error["providerOutcomeConfirmed"] = true.into();
             } else {
                 failure::require_fresh_input(&mut error);
@@ -969,7 +973,6 @@ impl Turn<'_> {
         if error["code"] == "usage_limit_reached" || error["accountQuotaExhausted"] == true {
             error["refusalId"] = crate::config::id().into();
         }
-        let native_stop = matches!(refusal, Refusal::NativeStop(_));
         if native_stop && error["code"] == "antigravity_error" {
             error["message"] = message.into();
         }

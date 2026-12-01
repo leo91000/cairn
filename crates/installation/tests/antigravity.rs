@@ -1658,6 +1658,20 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
             { "path": "additional.txt", "kind": "update" },
         ])
     );
+    let mixed = changes
+        .iter()
+        .find(|item| item["changes"][0]["path"] == "mixed.txt")
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| { event["type"] == "item.updated" && event["item"]["id"] == mixed["id"] })
+    );
+    assert!(
+        changes.iter().any(|item| {
+            item["changes"] == json!([{ "path": "removed.txt", "kind": "delete" }])
+        })
+    );
 }
 
 #[tokio::test]
@@ -1807,6 +1821,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             "fixture:late-acp-warning fixture:late-acp-completion",
             true,
         ),
+        (false, "fixture:late-acp-literal", true),
         (false, "fixture:late-acp-step-without-reply", true),
         (false, "fixture:acp-permission-on-stop", false),
     ] {
@@ -1988,6 +2003,48 @@ async fn native_stop_reasons_keep_admission_and_resume_from_history() {
         let prompts = records(root.path(), "acp_prompt");
         assert_eq!(prompts.len(), 2);
         assert_eq!(text(&prompts[0], "text"), original);
+        let continuation = text(&prompts[1], "text");
+        assert!(continuation.contains("Continue from the saved Antigravity conversation."));
+        assert!(!continuation.contains(original));
+    }
+}
+
+#[tokio::test]
+async fn a_paid_acp_retry_with_a_known_terminal_outcome_can_resume_history() {
+    for (original, code) in [
+        ("fixture:acp-native-limit", "antigravity_error"),
+        (
+            "fixture:partial-acp-paid-refusal",
+            "antigravity_model_capacity",
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let mut input = fixture_paid_retry(&s, &root, original).await;
+
+        let (result, events) = run(&s, input.clone()).await;
+
+        assert_eq!(result.unwrap_err().code.as_deref(), Some(code));
+        let failure = events
+            .iter()
+            .find(|event| event["type"] == "turn.failed")
+            .unwrap();
+        assert_eq!(failure["error"]["providerOutcomeConfirmed"], true);
+        assert_eq!(failure["error"]["automaticRecovery"], false);
+        assert_ne!(failure["error"]["requiresFreshInput"], true);
+        assert!(delivered(&events, "initial"));
+
+        input["antigravityRetryAttempt"] = 0.into();
+        input["antigravityRetryAuthorized"] = false.into();
+        input["antigravityManualResume"] = true.into();
+        let (result, events) = run(&s, input).await;
+
+        result.unwrap();
+        assert!(events.iter().any(|event| event["type"] == "turn.completed"));
+        let prompts = records(root.path(), "acp_prompt");
+        assert_eq!(prompts.len(), 2);
+        assert!(text(&prompts[0], "text").contains(original));
         let continuation = text(&prompts[1], "text");
         assert!(continuation.contains("Continue from the saved Antigravity conversation."));
         assert!(!continuation.contains(original));

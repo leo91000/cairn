@@ -463,7 +463,13 @@ impl Session {
                                     .deferred_text
                                     .push(DeferredText::Literal(delta.into()));
                             }
-                            return Ok(Vec::new());
+                            return if warning {
+                                Ok(Vec::new())
+                            } else {
+                                // Literal text proves admission even while its
+                                // display waits behind a possible diagnostic.
+                                Ok(vec![Event::Step(json!({ "step_type": "checkpoint" }))])
+                            };
                         }
                         prompt.answer.push_str(delta);
                         answer_step(prompt.answer_step, "ACTIVE", delta)
@@ -497,6 +503,9 @@ impl Session {
                             if !updates_tool_activity(&update) || !tool.retained_details {
                                 // Keep the last complete projection when there is
                                 // not enough retained state to merge a sparse update.
+                                if update["kind"].is_null() && call["kind"] == "delete" {
+                                    update["kind"] = "delete".into();
+                                }
                                 return Ok(file_changes(
                                     tool.index,
                                     &update,
@@ -527,7 +536,11 @@ impl Session {
                         }
 
                         let step = tool_step(tool.index, call);
-                        let changes = file_changes(tool.index, call, &mut tool.file_changes);
+                        let changes = if !was_terminal || update["content"].is_array() {
+                            file_changes(tool.index, call, &mut tool.file_changes)
+                        } else {
+                            None
+                        };
                         if terminal {
                             let metadata = completed_tool_metadata(call, &step);
                             let bytes = metadata.to_string().len();
@@ -538,7 +551,12 @@ impl Session {
                                 tool.bytes = bytes;
                                 prompt.terminal_tool_bytes += bytes;
                             } else {
-                                *call = json!({ "status": call["status"].take() });
+                                let kind = if call["kind"] == "delete" {
+                                    "delete"
+                                } else {
+                                    ""
+                                };
+                                *call = json!({ "status": call["status"].take(), "kind": kind });
                                 tool.bytes = 0;
                             }
                         }
@@ -985,7 +1003,9 @@ fn file_changes(index: i64, call: &Value, previous: &mut Option<[u8; 32]>) -> Op
             if content["type"] != "diff" || path.is_empty() {
                 return None;
             }
-            let kind = if content["oldText"].is_null() {
+            let kind = if call["kind"] == "delete" {
+                "delete"
+            } else if content["oldText"].is_null() {
                 "add"
             } else {
                 "update"

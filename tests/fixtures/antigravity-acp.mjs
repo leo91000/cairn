@@ -63,7 +63,8 @@ async function main() {
               ?? (text.includes('fixture:late-acp-completion') ? 'end_turn' : 'cancelled'),
             wait: text.includes('fixture:late-acp-step-without-reply'),
             permission: text.includes('fixture:acp-permission-on-stop'),
-            warning: text.includes('fixture:late-acp-warning'),
+            literal: text.includes('fixture:late-acp-literal'),
+            warning: text.includes('fixture:late-acp-warning') || text.includes('fixture:late-acp-literal'),
           }
           appendFileSync('acp-accepted-steering', 'received\n')
         }
@@ -206,6 +207,37 @@ async function main() {
           update({ sessionUpdate: 'tool_call_update', toolCallId: 'location-only', locations: [{ path: 'new-location.txt' }] })
           update({
             sessionUpdate: 'tool_call',
+            toolCallId: 'mixed-content',
+            kind: 'execute',
+            name: 'run_command',
+            status: 'completed',
+            rawInput: { CommandLine: 'printf mixed-tool' },
+            content: [
+              { type: 'diff', path: 'mixed.txt', newText: 'synthetic-write-body' },
+              { type: 'content', content: { type: 'text', text: 'mixed output' } },
+            ],
+          })
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'mixed-content', title: 'Updated command title' })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'delete-file',
+            kind: 'delete',
+            name: 'delete_file',
+            status: 'completed',
+            rawInput: { Path: 'removed.txt' },
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'delete-file',
+            content: [{
+              type: 'diff',
+              path: 'removed.txt',
+              oldText: 'previous file',
+              newText: '',
+            }],
+          })
+          update({
+            sessionUpdate: 'tool_call',
             toolCallId: 'mcp',
             kind: 'other',
             name: 'call_mcp_tool',
@@ -330,7 +362,8 @@ async function main() {
           }
         }
         else {
-          if (text.includes('fixture:operational-acp-refusal') || text.startsWith('Continue from the saved Antigravity conversation.')) {
+          if (['fixture:operational-acp-refusal', 'fixture:partial-acp-paid-refusal'].some(marker => text.includes(marker))
+            || text.startsWith('Continue from the saved Antigravity conversation.')) {
             appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
           }
 
@@ -382,7 +415,8 @@ async function main() {
               error: { details: [{ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [false] }] },
             })}\n`)
           }
-          else if (text.includes('fixture:worker-stderr-acp-capacity') || text.includes('fixture:operational-acp-refusal')) {
+          else if (['fixture:worker-stderr-acp-capacity', 'fixture:operational-acp-refusal', 'fixture:partial-acp-paid-refusal']
+            .some(marker => text.includes(marker))) {
             process.stderr.write(record)
           }
           else if (text.includes('fixture:unrelated-acp-warning')) {
@@ -401,7 +435,7 @@ async function main() {
           })
           const warningChunk = `\n⚠ agent executor error: ${warning}\n`
           const literal = text.includes('fixture:literal-before-acp-refusal')
-          const surround = literal || ['fixture:stale-acp-warning', 'fixture:unrelated-acp-warning']
+          const surround = literal || ['fixture:stale-acp-warning', 'fixture:unrelated-acp-warning', 'fixture:partial-acp-paid-refusal']
             .some(marker => text.includes(marker))
           if (surround) {
             chunk('Before the diagnostic example.')
@@ -442,6 +476,16 @@ async function main() {
             params: {
               sessionId,
               update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${warning}\n` } },
+            },
+          })
+        }
+
+        if (interruptedPrompt.literal) {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ordinary partial answer' } },
             },
           })
         }
