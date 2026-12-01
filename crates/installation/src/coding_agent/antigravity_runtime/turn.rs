@@ -597,6 +597,7 @@ pub(super) async fn read_line(
 
 struct Turn<'a> {
     plan: &'a Value,
+    cancel: &'a CancellationToken,
     events: mpsc::Sender<Value>,
     transport: Transport,
     receipt: Receipt,
@@ -634,6 +635,17 @@ enum Outcome {
     Complete,
     /// The access token expired: relaunch the same conversation with a new one.
     Renew,
+}
+
+async fn prepare_before_stop<T>(
+    cancel: &CancellationToken,
+    preparation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::bad_gateway(STOPPED)),
+        result = preparation => result,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -688,20 +700,43 @@ impl Turn<'_> {
         attachments: &Value,
         errors: &mut mpsc::Receiver<ProviderDiagnostic>,
     ) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::bad_gateway(STOPPED));
+        }
         let inbox = Path::new(text(self.plan, "inputDirectory"));
         let acp_prompt = if let Transport::Acp(session) = &mut self.transport {
-            Some(session.prepare_prompt(body, attachments, inbox).await?)
+            let preparation = session.prepare_prompt(body, attachments, inbox);
+            Some(prepare_before_stop(self.cancel, preparation).await?)
         } else {
             None
         };
+        if self.cancel.is_cancelled() {
+            return Err(Error::bad_gateway(STOPPED));
+        }
+        let previous_preparation = self.receipt.acp_prepared_session.take();
+        let previous_refusal = self.receipt.acp_refusal_confirmed;
+        let previous_acp = self.receipt.acp;
+        let previous_transport = self.receipt.last_submission_acp;
         self.receipt.acp_refusal_confirmed = false;
-        self.receipt.acp_prepared_session = None;
         if self.receipt.submissions.is_empty() || acp_prompt.is_some() {
             self.receipt.acp = acp_prompt.is_some();
         }
         self.receipt.last_submission_acp = Some(acp_prompt.is_some());
         self.receipt.submissions.push(id.into());
         self.receipt.save(&self.receipt_path).await?;
+        if acp_prompt.is_some() {
+            while errors.try_recv().is_ok() {}
+        }
+        if self.cancel.is_cancelled() {
+            // The durable marker was armed, but no bytes reached the transport.
+            self.receipt.submissions.pop();
+            self.receipt.acp_prepared_session = previous_preparation;
+            self.receipt.acp_refusal_confirmed = previous_refusal;
+            self.receipt.acp = previous_acp;
+            self.receipt.last_submission_acp = previous_transport;
+            self.receipt.save(&self.receipt_path).await?;
+            return Err(Error::bad_gateway(STOPPED));
+        }
         self.submission_started = true;
         match &mut self.transport {
             Transport::Headless(stdin) => {
@@ -717,7 +752,6 @@ impl Turn<'_> {
                 stdin.flush().await?;
             }
             Transport::Acp(session) => {
-                while errors.try_recv().is_ok() {}
                 session
                     .dispatch(acp_prompt.expect("prepared ACP prompt"))
                     .await?;
@@ -739,6 +773,9 @@ impl Turn<'_> {
             return Ok(());
         };
         for message in messages {
+            if self.cancel.is_cancelled() {
+                break;
+            }
             let id = text(&message, "id");
             if message["operationalNotice"] == true {
                 self.receipt.operational_notices.insert(id.to_owned());
@@ -1230,6 +1267,9 @@ async fn execute(
     }
     let mut attachments = plan["execution"]["attachments"].clone();
     for renewal in 0.. {
+        if cancel.is_cancelled() {
+            return Err(Error::bad_gateway(STOPPED));
+        }
         let (state, credentials) = credentials(config).await?;
         // A plan turn runs in a fresh native HOME with only its conversation.
         let home = if mode == Mode::Plan {
@@ -1347,6 +1387,7 @@ async fn execute(
         };
         let mut turn = Turn {
             plan: &plan,
+            cancel: &cancel,
             events: events.clone(),
             transport,
             submitted: receipt.delivered.iter().cloned().collect(),
@@ -1764,6 +1805,24 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_during_prompt_preparation_prevents_dispatch() {
+        let cancel = CancellationToken::new();
+        let (started, preparation_started) = tokio::sync::oneshot::channel();
+        let preparing = async {
+            started.send(()).unwrap();
+            std::future::pending::<Result<()>>().await
+        };
+        let stop = async {
+            preparation_started.await.unwrap();
+            cancel.cancel();
+        };
+
+        let (result, ()) = tokio::join!(prepare_before_stop(&cancel, preparing), stop);
+
+        assert_eq!(result.unwrap_err().message, STOPPED);
+    }
 
     #[test]
     fn tool_steps_become_conversation_items() {

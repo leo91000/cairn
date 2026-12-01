@@ -51,6 +51,7 @@ pub(super) struct Client<W> {
     input: mpsc::Receiver<Result<Message>>,
     reader: JoinHandle<()>,
     next_id: u64,
+    invalidated: bool,
     capabilities: Value,
     handle_request: RequestHandler,
 }
@@ -97,6 +98,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             input: receiver,
             reader,
             next_id: 0,
+            invalidated: false,
             capabilities: Value::Null,
             handle_request: Box::new(move |method, params| {
                 Box::pin(handle_request(method, params))
@@ -139,7 +141,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         });
         let Some(id) = id else {
             return self
-                .call_with_events("session/new", params, on_event)
+                .call_with_events("session/new", params, SETUP_TIMEOUT, on_event)
                 .await?
                 .map_err(|error| method_failure("session/new", error.code));
         };
@@ -154,7 +156,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             ));
         };
         let opened = self
-            .call_with_events(method, params.clone(), &mut on_event)
+            .call_with_events(method, params.clone(), SETUP_TIMEOUT, &mut on_event)
             .await?;
         let mut result = match opened {
             // Some agents report a failed native lookup as an internal error
@@ -164,7 +166,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
                     && self.capabilities["loadSession"] == true
                     && matches!(error.code, -32601 | -32603) =>
             {
-                self.call_with_events("session/load", params, on_event)
+                self.call_with_events("session/load", params, SETUP_TIMEOUT, on_event)
                     .await?
                     .map_err(|error| method_failure("session/load", error.code))?
             }
@@ -202,19 +204,21 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.call_with_events(method, params, |_| {})
+        self.call_with_events(method, params, SETUP_TIMEOUT, |_| {})
             .await?
             .map_err(|error| method_failure(method, error.code))
     }
 
-    /// Deliver updates and notifications that arrive while a request is pending.
+    /// Deliver updates and notifications while a request is pending. A timed
+    /// out exchange retires the stream because a request may be partly written.
     pub async fn call_with_events(
         &mut self,
         method: &str,
         params: Value,
+        timeout: Duration,
         mut on_event: impl FnMut(Message) + Send,
     ) -> Result<RequestResult> {
-        tokio::time::timeout(SETUP_TIMEOUT, async {
+        let result = tokio::time::timeout(timeout, async {
             let request = self.prepare_request(method, params)?;
             let expected = self.dispatch(request).await?;
             while let Some(message) = self.receive().await? {
@@ -233,8 +237,16 @@ impl<W: AsyncWrite + Unpin> Client<W> {
                 "The ACP agent closed before responding.",
             ))
         })
-        .await
-        .map_err(|_| Error::unavailable(format!("ACP {method} timed out.")))?
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                self.invalidated = true;
+                self.input.close();
+                self.reader.abort();
+                Err(Error::unavailable(format!("ACP {method} timed out.")))
+            }
+        }
     }
 
     fn prepare_request(&mut self, method: &str, params: Value) -> Result<PreparedRequest> {
@@ -270,6 +282,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     pub async fn receive(&mut self) -> Result<Option<Message>> {
+        self.require_connection()?;
         self.input.recv().await.transpose()
     }
 
@@ -278,8 +291,18 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     async fn write(&mut self, frame: &[u8]) -> Result<()> {
+        self.require_connection()?;
         self.output.write_all(frame).await?;
         self.output.flush().await?;
+        Ok(())
+    }
+
+    fn require_connection(&self) -> Result<()> {
+        if self.invalidated {
+            return Err(Error::unavailable(
+                "The ACP connection closed after a request timed out.",
+            ));
+        }
         Ok(())
     }
 }
@@ -499,7 +522,7 @@ mod tests {
                 .await
                 .unwrap();
             let rejection = client
-                .call_with_events("_fixture/example", json!({}), |_| {})
+                .call_with_events("_fixture/example", json!({}), SETUP_TIMEOUT, |_| {})
                 .await
                 .unwrap()
                 .unwrap_err();
@@ -543,5 +566,50 @@ mod tests {
         ] {
             assert!(decode(frame).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_exchange_retires_the_stream_before_the_late_reply() {
+        let (client_io, agent_io) = tokio::io::duplex(8192);
+        let (input, output) = tokio::io::split(client_io);
+        let (agent_input, mut agent_output) = tokio::io::split(agent_io);
+        let mut lines = BufReader::new(agent_input).lines();
+        let (timed_out, request_timed_out) = tokio::sync::oneshot::channel();
+        let (late, peer_sent_late) = tokio::sync::oneshot::channel();
+        let agent = async {
+            let first: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(first["method"], "_fixture/slow");
+            request_timed_out.await.unwrap();
+            let reply = json!({ "jsonrpc": "2.0", "id": first["id"], "result": {} });
+            agent_output
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            late.send(()).unwrap();
+            assert!(lines.next_line().await.unwrap().is_none());
+        };
+        let exchange = async {
+            let mut client = Client::new(output, input, |_, _| async { Ok(Value::Null) });
+            let error = client
+                .call_with_events(
+                    "_fixture/slow",
+                    json!({}),
+                    Duration::from_millis(10),
+                    |_| {},
+                )
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("timed out"));
+            timed_out.send(()).unwrap();
+            peer_sent_late.await.unwrap();
+            let error = client.call("_fixture/next", json!({})).await.unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("connection closed after a request timed out")
+            );
+        };
+        tokio::join!(agent, exchange);
     }
 }
