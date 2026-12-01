@@ -700,16 +700,23 @@ fn retained_workspace_without_codex_session(db: &Db<'_>, run: &Value) -> Result<
         Some("unavailable") => return Ok(false),
         _ => {}
     }
-    // A stopped attempt may never have received a storage sample. The current
-    // disk ownership survives settlement, including after an earlier expiration.
+    // A stopped attempt may never have received a storage sample. The
+    // authenticated controller's retained inventory can confirm its disk.
+    let run_id = text(run, "id");
+    let node_id = crate::nodes::owner_node(run);
+    let Some(node) = db.node_boundary(node_id)? else {
+        return Ok(false);
+    };
     let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
-    let node = crate::nodes::owner_node(run);
-    Ok(db.run_attempts(text(run, "id"))?.iter().any(|attempt| {
-        attempt.node_id == node
-            && attempt.role == crate::nodes::attempts::AttemptRole::Execution
-            && attempt.disk_materialized
-            && attempt.created_at >= environment_since
-    }))
+    let attempts = db.run_attempts(run_id)?;
+    let current_attempts = attempts
+        .iter()
+        .filter(|attempt| attempt.created_at >= environment_since);
+    Ok(crate::nodes::disk_capacity::reports_retained_workspace(
+        &node,
+        run_id,
+        current_attempts,
+    ))
 }
 
 pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {

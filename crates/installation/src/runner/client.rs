@@ -23,6 +23,7 @@ const ERROR_BODY_LIMIT: usize = 10_000;
 const LOCAL_OUTPUT_FAILURE: &str = "Local output forwarding failed.";
 const OUTPUT_INTERRUPTED_EVENT: &[u8] = b"\n{\"type\":\"runner.output_interrupted\"}\n";
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(180);
+const TURN_START_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 // Native bootstraps include disk ownership, seed extraction and identity
 // reconciliation. The workload and its provider have not started yet.
 const NATIVE_PREPARATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -327,21 +328,40 @@ impl Controller {
         let mut phase = TurnStartPhase::Unconfirmed;
         let mut delay = Duration::ZERO;
         loop {
-            let observation = tokio::time::timeout_at(deadline, async {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                self.observe_turn_start(url).await
-            })
-            .await
-            .map_err(|_| {
+            let timed_out = || {
                 Error::unavailable(match phase {
                     TurnStartPhase::NativePreparation => {
                         "Native environment did not become ready before the preparation deadline."
                     }
                     _ => "Provider turn did not start before the preparation deadline.",
                 })
-            })??;
+            };
+            tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
+                .await
+                .map_err(|_| timed_out())?;
+            let polling_at = Instant::now();
+            if polling_at >= deadline {
+                return Err(timed_out());
+            }
+            // An admitted native poll can be long-polling the provider after the
+            // environment became ready. Give that observation its request budget.
+            let request_deadline = if matches!(phase, TurnStartPhase::NativePreparation) {
+                deadline.max(polling_at + TURN_START_REQUEST_TIMEOUT)
+            } else {
+                deadline
+            };
+            let observation =
+                tokio::time::timeout_at(request_deadline, self.observe_turn_start(url))
+                    .await
+                    .map_err(|_| timed_out())??;
+            if Instant::now() >= deadline
+                && matches!(
+                    observation,
+                    TurnStart::NativePreparation | TurnStart::Unavailable
+                )
+            {
+                return Err(timed_out());
+            }
             match observation {
                 TurnStart::Started(offset) => return Ok(offset),
                 TurnStart::NativePreparation if !matches!(phase, TurnStartPhase::Provider) => {
@@ -372,7 +392,7 @@ impl Controller {
             .http
             .get(url)
             .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(30))
+            .timeout(TURN_START_REQUEST_TIMEOUT)
             .send()
             .await
             .map_err(|_| Error::unavailable("Provider turn start response was unavailable."))?;
@@ -392,19 +412,26 @@ impl Controller {
             tokio_util::io::StreamReader::new(stream),
             ERROR_BODY_LIMIT,
         )
-        .await
-        .map_err(|_| Error::unavailable("Provider turn start response body was interrupted."))?;
+        .await;
         if status == StatusCode::ACCEPTED {
+            // A relay can deliver the response head before losing the body.
+            // Neither interrupt the attempt nor renew the deadline without evidence.
             return Ok(
-                if serde_json::from_slice::<Value>(&body)
-                    .is_ok_and(|value| value[NATIVE_PREPARATION_PENDING] == true)
+                match body
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 {
-                    TurnStart::NativePreparation
-                } else {
-                    TurnStart::ProviderPending
+                    Some(value) if value[NATIVE_PREPARATION_PENDING] == true => {
+                        TurnStart::NativePreparation
+                    }
+                    Some(value) if value["pending"] == true => TurnStart::ProviderPending,
+                    _ => TurnStart::Unavailable,
                 },
             );
         }
+        let body = body.map_err(|_| {
+            Error::unavailable("Provider turn start response body was interrupted.")
+        })?;
         let started: Value = serde_json::from_slice(&body).map_err(Error::internal)?;
         started["offset"]
             .as_u64()
@@ -1609,21 +1636,52 @@ mod physical_result_tests {
 
     #[tokio::test]
     async fn provider_turn_start_truncated_response_is_a_controller_interruption() {
+        let error = observe_truncated_turn_start("200 OK", false)
+            .await
+            .unwrap_err();
+        assert!(error.is_unavailable(), "{error:?}");
+        assert_eq!(
+            error.message,
+            "Provider turn start response body was interrupted."
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_pending_turn_start_is_observed_again() {
+        assert_eq!(
+            observe_truncated_turn_start("202 Accepted", true)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    async fn observe_truncated_turn_start(status: &str, continued: bool) -> Result<u64> {
         use tokio::io::AsyncBufReadExt;
 
+        let mut responses = vec![
+            (
+                "POST ",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            (
+                "GET ",
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{{\"offset\":"
+                ),
+            ),
+        ];
+        if continued {
+            responses.push((
+                "GET ",
+                "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"offset\":0}"
+                    .to_owned(),
+            ));
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for (method, response) in [
-                (
-                    "POST ",
-                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                ),
-                (
-                    "GET ",
-                    "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"offset\":",
-                ),
-            ] {
+            for (method, response) in responses {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
@@ -1646,39 +1704,48 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
 
-        let error = controller.run_turn(&crate::config::id()).await.unwrap_err();
+        controller.start().await.unwrap();
+        let url = format!("{}/turn/{}/start", controller.url, crate::config::id());
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), controller.wait_for_turn_start(&url))
+                .await
+                .unwrap();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .unwrap()
             .unwrap();
-
-        assert!(error.is_unavailable(), "{error:?}");
-        assert_eq!(
-            error.message,
-            "Provider turn start response body was interrupted."
-        );
+        result
     }
 
     #[tokio::test(start_paused = true)]
     async fn provider_turn_can_start_after_a_slow_filesystem_preparation() {
-        assert_eq!(simulate_native_preparation(true).await.0.unwrap(), 0);
+        assert_eq!(simulate_native_preparation(Some(205)).await.0.unwrap(), 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn lost_native_preparation_keeps_a_bounded_wait() {
-        let (result, elapsed) = simulate_native_preparation(false).await;
+        let (result, elapsed) = simulate_native_preparation(None).await;
         assert!(result.unwrap_err().is_unavailable());
         assert!(elapsed < Duration::from_secs(240), "{elapsed:?}");
     }
 
-    async fn simulate_native_preparation(completes: bool) -> (Result<i32>, Duration) {
+    #[tokio::test(start_paused = true)]
+    async fn provider_start_long_poll_can_handoff_at_the_native_deadline() {
+        let (result, elapsed) = simulate_native_preparation(Some(895)).await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(elapsed > NATIVE_PREPARATION_TIMEOUT, "{elapsed:?}");
+    }
+
+    async fn simulate_native_preparation(
+        environment_after: Option<u64>,
+    ) -> (Result<i32>, Duration) {
         use axum::{Json, Router, body::Body, response::IntoResponse, routing::get, routing::post};
 
         let attempt = crate::config::id();
         let turn = crate::config::id();
         let started_at = tokio::time::Instant::now();
-        let environment_at = started_at + Duration::from_secs(205);
-        let prepared_at = environment_at + Duration::from_secs(5);
+        let environment_at = started_at + Duration::from_secs(environment_after.unwrap_or(205));
+        let prepared_at = environment_at + Duration::from_secs(25);
         let receipt = json!({
             "attemptId": attempt,
             "generation": "fixture",
@@ -1693,7 +1760,7 @@ mod physical_result_tests {
                 "/runs/{attempt}/turn/{turn}/start",
                 get(move || async move {
                     let now = tokio::time::Instant::now();
-                    if !completes && now >= started_at + Duration::from_secs(10) {
+                    if environment_after.is_none() && now >= started_at + Duration::from_secs(10) {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
                     if now < environment_at {
@@ -1704,8 +1771,13 @@ mod physical_result_tests {
                             .into_response();
                     }
                     if now < prepared_at {
-                        return (StatusCode::ACCEPTED, Json(json!({"pending": true})))
-                            .into_response();
+                        // Native control holds a pending provider observation for
+                        // up to 20 seconds once the environment is present.
+                        tokio::time::sleep((prepared_at - now).min(Duration::from_secs(20))).await;
+                        if Instant::now() < prepared_at {
+                            return (StatusCode::ACCEPTED, Json(json!({"pending": true})))
+                                .into_response();
+                        }
                     }
                     Json(json!({"offset": 0})).into_response()
                 }),

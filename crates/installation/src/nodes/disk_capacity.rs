@@ -1072,6 +1072,38 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
     value.is_current().then_some(value)
 }
 
+/// Confirm retained storage without treating an admission reservation as a disk.
+pub(crate) fn reports_retained_workspace<'a>(
+    node: &Value,
+    run: &str,
+    attempts: impl Iterator<Item = &'a super::attempts::Attempt> + Clone,
+) -> bool {
+    let Some(sample) = observation(node) else {
+        return false;
+    };
+    let node_id = text(node, "id");
+    if let Some(quota) = sample.retained_quota.get(run) {
+        return quota.initialized
+            && matches_retained_generation(attempts, node_id, &quota.attempt_id);
+    }
+    // Older reports verify the retained journal when building the credit
+    // inventory but do not include an attempt ID alongside each credit.
+    sample.retained_bytes.contains_key(run)
+        && attempts
+            .filter(|attempt| {
+                attempt.node_id == node_id
+                    && attempt.disk_materialized
+                    && attempt.role == super::attempts::AttemptRole::Execution
+            })
+            .max_by_key(|attempt| attempt.created_at)
+            .is_some_and(|attempt| {
+                attempt.released
+                    && attempt
+                        .released_at
+                        .is_some_and(|released| released < sample.captured_at)
+            })
+}
+
 fn retirement_baseline_key(node: &str) -> String {
     format!("{RETIREMENT_BASELINES}:{node}")
 }

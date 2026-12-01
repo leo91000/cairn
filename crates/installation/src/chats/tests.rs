@@ -1337,13 +1337,23 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
             };
             assert!(!eligible(&run)?);
             assert_eq!(run["nodeId"], node_id);
-            for (created_at, should_offer) in [(99, false), (101, true)] {
+            for created_at in [99, 101] {
                 db.put_attempt_fixture(&json!({
                     "id": crate::config::id(), "runId": "run", "nodeId": node_id,
                     "released": true, "diskMaterialized": true, "createdAt": created_at,
+                    "releasedAt": created_at + 1,
                 }))?;
-                assert_eq!(eligible(&run)?, should_offer);
+                assert!(!eligible(&run)?);
             }
+            db.put_node_fixture(&json!({
+                "id": node_id, "capabilities": { "backend": "native" },
+                "diskCapacity": {
+                    "protocol": 1, "capturedAt": crate::config::now(),
+                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {},
+                    "retainedBytes": { "run": 4096 }, "requests": [],
+                },
+            }))?;
+            assert!(eligible(&run)?);
             let mut unavailable = run.clone();
             unavailable["storage"]["availability"] = "unavailable".into();
             assert!(!eligible(&unavailable)?);
