@@ -67,22 +67,14 @@ fun McpScreen(
             back()
         }
     }
-    val pending = rememberMcpSignInId(vm, if (signingIn) id else null)
+    val attempt = rememberMcpSignIn(vm, if (signingIn) id else null)
+    val pending = attempt?.id
     val oauth = pending?.takeIf { it == id }
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
-    // A sign-in that starts or ends is checked at once, then every few seconds.
-    Poll("mcp-$id-${pending.orEmpty()}", 3000) {
-        try {
-            pending?.let { connectionId ->
-                vm.signInOutcome(connectionId)?.let {
-                    if (connectionId == id) oauthNotice = it else vm.notify(it.first)
-                }
-            }
-            vm.refreshMcps()
-            loaded = true
-        } catch (e: Exception) {
-            vm.report(e)
-        }
+    PollMcpConnections(vm, resourceKey, attempt, onLoaded = { loaded = true }) {
+        connectionId,
+        outcome ->
+        if (connectionId == id) oauthNotice = outcome else vm.notify(outcome.first)
     }
 
     val connection = items.find { it.id == id }

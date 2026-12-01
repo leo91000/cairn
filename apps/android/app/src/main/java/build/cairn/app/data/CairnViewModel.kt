@@ -56,7 +56,9 @@ fun segment(value: String): String = java.net.URLEncoder.encode(value, "UTF-8").
 private fun ModelCatalog.withCachedInventory(cached: ModelCatalog): ModelCatalog =
     if (connected == true && stale && models.isEmpty()) copy(models = cached.models) else this
 
-internal class McpSignIn(val id: String?)
+internal class McpSignIn(val id: String?, val pollKey: Any = Any()) {
+    fun settled() = McpSignIn(null, pollKey)
+}
 
 data class Workspace(
     val ready: Boolean = false,

@@ -151,8 +151,8 @@ uses a modal bottom sheet instead of a dialog, and the page uses pushed section 
 system back that first returns to the overview, like the agent page. On wide screens, unsaved
 edits hide the navigation rail so leaving uses the discard confirmation. OAuth sign-in opens a
 Custom Tab and the list or connection page polls the native sign-in until it ends instead of
-redirecting the whole page. Android refreshes the connection list before settling a sign-in whose
-status check returns 404. After « Ajouter et se connecter » Android opens the new connection's
+redirecting the whole page. Android ends the pending sign-in and refreshes the connection list
+before showing the outcome. After « Ajouter et se connecter » Android opens the new connection's
 page already waiting for that sign-in. Both editors use one field per command argument and
 preserve embedded line breaks. Both refresh agent grants when opening the MCP list or a
 connection, and when opening the Agents section. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through

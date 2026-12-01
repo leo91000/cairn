@@ -323,16 +323,16 @@ internal suspend fun CairnViewModel.beginSignIn(
 }
 
 @Composable
-internal fun rememberMcpSignInId(vm: CairnViewModel, initial: String? = null): String? {
+internal fun rememberMcpSignIn(vm: CairnViewModel, initial: String? = null): McpSignIn? {
     var saved by rememberSaveable { mutableStateOf(initial) }
     val current by vm.mcpSignIn.collectAsStateWithLifecycle()
+    val restored = remember(saved) { saved?.let { McpSignIn(it) } }
     LaunchedEffect(current) {
         val attempt = current
-        if (attempt == null) saved?.let { vm.mcpSignIn.compareAndSet(null, McpSignIn(it)) }
+        if (attempt == null) restored?.let { vm.mcpSignIn.compareAndSet(null, it) }
         else saved = attempt.id
     }
-    val attempt = current
-    return if (attempt == null) saved else attempt.id
+    return current ?: restored
 }
 
 internal fun CairnViewModel.clearMcpSignIn(id: String) {
@@ -363,23 +363,12 @@ internal suspend fun CairnViewModel.signInOutcome(id: String): Pair<String, Noti
                 target.mcpConnectionStatus(McpIdInput(id))
             } catch (e: ApiException) {
                 if (e.status != 404) throw e
-                if (mcpSignIn.value !== attempt || !isCurrentMcpTarget(target)) return null
-                // Clearing the attempt restarts either screen's poll. Reconcile the list before
-                // that can interrupt the refresh or show this warning above a deleted row.
-                val refreshError =
-                    try {
-                        refreshMcps()
-                        null
-                    } catch (error: Exception) {
-                        if (error is kotlinx.coroutines.CancellationException) throw error
-                        error
-                    }
-                if (!mcpSignIn.compareAndSet(attempt, McpSignIn(null))) return null
-                if (refreshError != null) throw refreshError
-                return "Cette connexion n’est plus disponible." to NoticeTone.WARNING
+                null
             }
-        if (result.pending || !mcpSignIn.compareAndSet(attempt, McpSignIn(null))) return null
+        if (result?.pending == true || !isCurrentMcpTarget(target)) return null
+        if (!mcpSignIn.compareAndSet(attempt, attempt.settled())) return null
         fenceMcpRefresh()
+        if (result == null) return "Cette connexion n’est plus disponible." to NoticeTone.WARNING
         return when (result.result) {
             "connected" -> "MCP connecté." to NoticeTone.SUCCESS
             "denied" -> "Autorisation annulée." to NoticeTone.WARNING
@@ -387,6 +376,29 @@ internal suspend fun CairnViewModel.signInOutcome(id: String): Pair<String, Noti
         }
     } finally {
         mcpSignInLock.unlock()
+    }
+}
+
+@Composable
+internal fun PollMcpConnections(
+    vm: CairnViewModel,
+    destination: String,
+    attempt: McpSignIn?,
+    onLoaded: () -> Unit,
+    onSignInOutcome: (String, Pair<String, NoticeTone>) -> Unit,
+) {
+    // Start promptly for a new attempt. Settlement keeps this poll alive for its list read.
+    Poll(destination to attempt?.pollKey) {
+        val id = attempt?.id
+        var outcome: Pair<String, NoticeTone>? = null
+        try {
+            outcome = id?.let { vm.signInOutcome(it) }
+            vm.refreshMcps()
+            onLoaded()
+        } catch (error: Exception) {
+            vm.report(error)
+        }
+        if (id != null && outcome != null) onSignInOutcome(id, outcome)
     }
 }
 
@@ -502,7 +514,8 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
         rememberInMemory("mcp-pending-creates-$scope") {
             emptyMap<String, PendingMcpCreate>()
         }
-    val oauth = rememberMcpSignInId(vm)
+    val attempt = rememberMcpSignIn(vm)
+    val oauth = attempt?.id
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
     val captureBrowser = LocalMcpBrowserTarget.current
     LaunchedEffect(state.origin, state.installation?.id) {
@@ -513,19 +526,8 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
             vm.report(e)
         }
     }
-    // A sign-in that starts or ends is checked at once, then every few seconds.
-    Poll("mcps-${oauth.orEmpty()}", 3000) {
-        try {
-            oauth?.let { id ->
-                vm.signInOutcome(id)?.let {
-                    oauthNotice = it
-                }
-            }
-            vm.refreshMcps()
-            loaded = true
-        } catch (e: Exception) {
-            vm.report(e)
-        }
+    PollMcpConnections(vm, scope, attempt, onLoaded = { loaded = true }) { _, outcome ->
+        oauthNotice = outcome
     }
 
     fun test(item: Mcp) = vm.perform { testConnection(item.id, item.actionRevision()) }

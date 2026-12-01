@@ -205,6 +205,7 @@ abstract class McpJourneyCases {
         /** A list the server keeps answering, as a late refresh would. */
         @Volatile var frozenList: List<Mcp>? = null
         val holdNextList = java.util.concurrent.atomic.AtomicReference<HeldMcpList?>()
+        var holdListAfterMissingCallback: HeldMcpList? = null
         /** Probes that wait for their latch before answering, by URL. */
         val heldProbes =
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
@@ -378,7 +379,13 @@ abstract class McpJourneyCases {
                             val id = mcpPath.removePrefix("/").substringBefore('/')
                             val action = mcpPath.removePrefix("/$id").removePrefix("/")
                             val index = fixture.mcps.indexOfFirst { it.id == id }
-                            if (index < 0) return MockResponse().setResponseCode(404)
+                            if (index < 0) {
+                                if (action == "callback")
+                                    fixture.holdListAfterMissingCallback?.let {
+                                        fixture.holdNextList.compareAndSet(null, it)
+                                    }
+                                return MockResponse().setResponseCode(404)
+                            }
                             val current = fixture.mcps[index]
                             when {
                                 action == "test-at-revision" && fixture.revisionTestConflict ->
@@ -983,19 +990,37 @@ abstract class McpJourneyCases {
         }
 
     @Test
-    fun aDeletedConnectionDoesNotLeaveTheListWaitingForSignIn() =
-        journey("mcps", mcps = listOf(linear, notes), prepare = { holdCallback = true }) {
-            fixture,
-            _ ->
-            waitForTag("mcp-${linear.id}")
-            compose.onNodeWithText("Se connecter").performClick()
-            waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
-            fixture.mcps.remove(linear)
-            waitForText("Cette connexion n’est plus disponible.")
-            compose.onNodeWithTag("mcp-${linear.id}").assertDoesNotExist()
-            compose.onNodeWithText("Tester").assertIsEnabled().performClick()
-            waitForWrite(fixture, "POST /mcps/${notes.id}/test")
+    fun aDeletedConnectionDoesNotLeaveTheListWaitingForSignIn() {
+        val held = HeldMcpList()
+        journey(
+            "mcps",
+            mcps = listOf(linear, notes),
+            prepare = {
+                holdCallback = true
+                holdListAfterMissingCallback = held
+            },
+        ) { fixture, _ ->
+            try {
+                waitForTag("mcp-${linear.id}")
+                compose.onNodeWithText("Se connecter").performClick()
+                waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+                fixture.mcps.remove(linear)
+                compose.waitUntil(15000) { held.started.get() }
+                compose.onNodeWithText("Tester").assertIsEnabled()
+                compose
+                    .onNodeWithText("Cette connexion n’est plus disponible.")
+                    .assertDoesNotExist()
+
+                held.release.countDown()
+                waitForText("Cette connexion n’est plus disponible.")
+                compose.onNodeWithTag("mcp-${linear.id}").assertDoesNotExist()
+                compose.onNodeWithText("Tester").performClick()
+                waitForWrite(fixture, "POST /mcps/${notes.id}/test")
+            } finally {
+                held.release.countDown()
+            }
         }
+    }
 
     @Test
     fun aMissingSignInSettlesEvenWhenTheListReadFails() =
@@ -1012,7 +1037,7 @@ abstract class McpJourneyCases {
                 model.mcpSignIn.value?.id == null &&
                     model.state.value.error == "Liste indisponible."
             }
-            compose.onNodeWithText("Cette connexion n’est plus disponible.").assertDoesNotExist()
+            waitForText("Cette connexion n’est plus disponible.")
             compose.onNodeWithText("Tester").assertIsEnabled()
         }
 
