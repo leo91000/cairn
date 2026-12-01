@@ -579,6 +579,12 @@ class FilUnreadJourneyTest {
                             else ->
                                 json(
                                     when {
+                                        path.endsWith("/api/usable-agents") ->
+                                            wireJson.encodeToString(
+                                                build.cairn.contracts.UsableAgentsOutput(
+                                                    listOf(MAIN_AGENT_ID)
+                                                )
+                                            )
                                         path.endsWith("/api/projects") -> """{"projects":[]}"""
                                         path.endsWith("/api/agents") -> """{"agents":[]}"""
                                         path.endsWith("/api/tasks") -> """{"tasks":[]}"""
@@ -687,6 +693,12 @@ class FilUnreadJourneyTest {
                             else ->
                                 json(
                                     when {
+                                        path.endsWith("/api/usable-agents") ->
+                                            wireJson.encodeToString(
+                                                build.cairn.contracts.UsableAgentsOutput(
+                                                    listOf(MAIN_AGENT_ID)
+                                                )
+                                            )
                                         path.endsWith("/api/projects") -> """{"projects":[]}"""
                                         path.endsWith("/api/agents") -> """{"agents":[]}"""
                                         path.endsWith("/api/tasks") -> """{"tasks":[]}"""
