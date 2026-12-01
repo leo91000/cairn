@@ -1294,7 +1294,7 @@ async fn compaction_explains_why_it_is_unavailable() {
 async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_failure() {
     use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 
-    for retire_after_confirmation in [false, true] {
+    for retirement in [None, Some(false), Some(true)] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
@@ -1366,6 +1366,10 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     "id": "unsent", "chatId": "chat", "text": "Unsent follow-up",
                     "status": "queued", "createdAt": 2,
                 }))?;
+                let answer = db.put_message(&json!({
+                    "id": "answer", "chatId": "chat", "questionId": "question",
+                    "text": "Held answer", "status": "queued", "createdAt": 3,
+                }))?;
                 crate::conversation_writers::record_message(
                     db,
                     "chat",
@@ -1388,6 +1392,14 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 let restart = crate::conversation_lifecycle::request_new_session(db, "chat")?;
                 assert_eq!(restart["paused"], true);
                 assert_eq!(restart["sessionRestartRequested"], true);
+                assert!(next_queued(db, "chat")?.is_none());
+                let confirmed = db.run("run")?.unwrap();
+                launch_turn(db, "chat", Some(&confirmed), answer, confirmed.clone())?;
+                assert_eq!(db.run("run")?.unwrap()["status"], "failed");
+                assert_eq!(
+                    find_message(db, "chat", "answer")?.unwrap().status,
+                    MessageStatus::Queued
+                );
                 assert_eq!(
                     find_message(db, "chat", "next")?.unwrap().status,
                     MessageStatus::Queued
@@ -1395,21 +1407,28 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 // The confirmation is durable after the supporting heartbeat expires.
                 node["diskCapacity"] = Value::Null;
                 db.put_node_fixture(&node)?;
-                if retire_after_confirmation {
+                if let Some(live) = retirement {
                     let expiration = crate::environment_expiration::Expiration::new(
                         cairn_contracts::EnvironmentExpirationCause::Inactivity,
                     );
-                    assert!(!crate::environment_expiration::request_in(
-                        db,
-                        "run",
-                        &expiration,
-                        false
-                    )?);
+                    assert_eq!(
+                        crate::environment_expiration::request_in(db, "run", &expiration, live)?,
+                        live
+                    );
                     assert!(!conversation(db, "chat")?.session_restart_requested);
                     assert_eq!(
                         find_message(db, "chat", "next")?.unwrap().status,
                         MessageStatus::Queued
                     );
+                    assert!(
+                        crate::conversation_lifecycle::request_new_session(db, "chat")
+                            .unwrap_err()
+                            .is_conflict()
+                    );
+                    if live {
+                        assert!(db.run("run")?.unwrap()["freshSessionWorkspaceNode"].is_null());
+                        return Ok(());
+                    }
                 }
                 pause_in(db, "chat", false)?;
                 let previous = db.run("run")?.unwrap();
@@ -1423,7 +1442,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 );
                 assert!(next["sessionId"].is_null());
                 let checkpoint = db.checkpoint_boundary("run")?.unwrap();
-                if retire_after_confirmation {
+                if retirement.is_some() {
                     assert!(checkpoint["prepared"].is_null());
                     assert!(checkpoint["requiredNativeWorkspaceNode"].is_null());
                 } else {

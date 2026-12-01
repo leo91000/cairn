@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -209,8 +210,24 @@ pub(super) fn require_retained_workspace(state: &Path, run: &str) -> Result<()> 
     if !regular_file(&root.join("block-initialized"))? {
         return Err(missing());
     }
-    if directory.join("directory.json").try_exists()? {
-        return super::directory::require_retained_tree(&workspace::workload(state, run)?);
+    let marker = directory.join("directory.json");
+    match marker.symlink_metadata() {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.len() > 4096 {
+                return Err(missing());
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(marker)?
+                .take(4097)
+                .read_to_end(&mut bytes)?;
+            let record: Value = serde_json::from_slice(&bytes).map_err(|_| missing())?;
+            if !super::directory::same_format(&record, &super::directory::format(&Value::Null)) {
+                return Err(missing());
+            }
+            return super::directory::require_retained_tree(&workspace::workload(state, run)?);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     if regular_file(&directory.join("lazy/journal-v2.sqlite"))?
         || storage::bootstrap::resize_source(&directory)?.is_some()
@@ -802,10 +819,7 @@ impl Bases {
                     &tokio::fs::read(lease.directory.join("directory.json")).await?,
                 )?;
                 let expected = super::directory::format(plan);
-                if ["backend", "storage", "os", "arch"]
-                    .iter()
-                    .any(|key| record[*key] != expected[*key])
-                {
+                if !super::directory::same_format(&record, &expected) {
                     return Err(Error::conflict(
                         "Prepared native directory platform changed.",
                     ));

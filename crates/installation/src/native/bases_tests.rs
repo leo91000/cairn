@@ -90,6 +90,19 @@ async fn retained_only_start_refuses_a_missing_or_incomplete_workspace() {
     }
     let held = workload.join("data/workspaces/retained");
     tokio::fs::write(&held, b"saved files").await.unwrap();
+    assert!(
+        bases
+            .initialize(&plan, &stop)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    tokio::fs::write(
+        directory.join("directory.json"),
+        serde_json::to_vec(&super::directory::format(&plan)).unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(!bases.initialize(&plan, &stop).await.unwrap());
     assert_eq!(tokio::fs::read(held).await.unwrap(), b"saved files");
 }

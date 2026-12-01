@@ -39,6 +39,7 @@ pub(crate) const NATIVE_CLEANUP_RETIREMENT_QUERY: &str = "cleanupRetirement=1";
 pub(crate) const CODEX_CLOSE_WAIT_QUERY: &str = "observe=codex-close";
 pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
 pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
+pub(crate) const MANAGED_NATIVE_RUN_ENV: &str = "CAIRN_MANAGED_NATIVE_RUN";
 
 struct Controller {
     http: reqwest::Client,
@@ -185,7 +186,8 @@ impl Controller {
 
     async fn run(&self) -> Result<i32> {
         if let Ok(turn) = std::env::var("CAIRN_PROVIDER_TURN") {
-            return self.run_turn(&turn).await;
+            let native = std::env::var(MANAGED_NATIVE_RUN_ENV).is_ok_and(|value| value == "1");
+            return self.run_turn(&turn, native).await;
         }
         self.start().await?;
         let output = self.output();
@@ -222,11 +224,11 @@ impl Controller {
         }
     }
 
-    async fn run_turn(&self, turn: &str) -> Result<i32> {
+    async fn run_turn(&self, turn: &str, native: bool) -> Result<i32> {
         uuid(turn)?;
         self.start().await?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
-        let offset = self.wait_for_turn_start(&start_url).await?;
+        let offset = self.wait_for_turn_start(&start_url, native).await?;
         // Keep collecting output while completion is pending. A provider can
         // remain active arbitrarily long; waiting for its receipt first would
         // hide tool activity and progress from the conversation.
@@ -322,13 +324,23 @@ impl Controller {
         .await
     }
 
-    async fn wait_for_turn_start(&self, url: &str) -> Result<u64> {
+    async fn wait_for_turn_start(&self, url: &str, native: bool) -> Result<u64> {
         let started_at = Instant::now();
         let mut deadline = started_at + TURN_START_TIMEOUT;
         let mut phase = TurnStartPhase::Unconfirmed;
-        let mut native_confirmed = false;
+        // The manager already knows the controller's backend. Only a
+        // preparation observation can extend the ordinary start deadline.
+        let mut native_confirmed = native;
         let mut delay = Duration::ZERO;
         loop {
+            let timed_out = || {
+                Error::unavailable(match phase {
+                    TurnStartPhase::NativePreparation => {
+                        "Native environment did not become ready before the preparation deadline."
+                    }
+                    _ => "Provider turn did not start before the preparation deadline.",
+                })
+            };
             let observation = tokio::time::timeout_at(deadline, async {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
@@ -336,14 +348,10 @@ impl Controller {
                 self.observe_turn_start(url, phase, native_confirmed).await
             })
             .await
-            .map_err(|_| {
-                Error::unavailable(match phase {
-                    TurnStartPhase::NativePreparation => {
-                        "Native environment did not become ready before the preparation deadline."
-                    }
-                    _ => "Provider turn did not start before the preparation deadline.",
-                })
-            })??;
+            .map_err(|_| timed_out())??;
+            if matches!(phase, TurnStartPhase::NativePreparation) && Instant::now() >= deadline {
+                return Err(timed_out());
+            }
             match observation {
                 TurnStart::Started(offset) => return Ok(offset),
                 TurnStart::NativePreparation if !matches!(phase, TurnStartPhase::Provider) => {
@@ -1651,7 +1659,7 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
         let turn = crate::config::id();
-        let run = controller.run_turn(&turn);
+        let run = controller.run_turn(&turn, false);
         tokio::pin!(run);
         tokio::select! {
             () = request_received.notified() => {}
@@ -1742,10 +1750,12 @@ mod physical_result_tests {
 
         controller.start().await.unwrap();
         let url = format!("{}/turn/{}/start", controller.url, crate::config::id());
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), controller.wait_for_turn_start(&url))
-                .await
-                .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            controller.wait_for_turn_start(&url, false),
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .unwrap()
@@ -1755,11 +1765,20 @@ mod physical_result_tests {
 
     #[tokio::test]
     async fn confirmed_native_preparation_survives_lost_start_observations() {
+        observe_interrupted_native_start(false).await;
+    }
+
+    #[tokio::test]
+    async fn planned_native_start_survives_a_lost_first_observation() {
+        observe_interrupted_native_start(true).await;
+    }
+
+    async fn observe_interrupted_native_start(known_native: bool) {
         use tokio::io::AsyncBufReadExt;
 
         let pending = r#"{"pending":true,"nativePreparation":true}"#;
         let started = r#"{"offset":17}"#;
-        let replies = [
+        let mut replies = vec![
             format!(
                 "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pending}",
                 pending.len()
@@ -1772,6 +1791,10 @@ mod physical_result_tests {
                 started.len()
             ),
         ];
+        let marker_index = usize::from(known_native);
+        if known_native {
+            replies.insert(0, String::new());
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1780,7 +1803,7 @@ mod physical_result_tests {
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
-                let path = if index == 0 {
+                let path = if index <= marker_index {
                     "/start".to_owned()
                 } else {
                     format!("/start?{NATIVE_PREPARATION_QUERY}")
@@ -1804,7 +1827,7 @@ mod physical_result_tests {
         };
         let offset = tokio::time::timeout(
             Duration::from_secs(12),
-            controller.wait_for_turn_start(&format!("http://{address}/start")),
+            controller.wait_for_turn_start(&format!("http://{address}/start"), known_native),
         )
         .await
         .unwrap()
@@ -1917,7 +1940,7 @@ mod physical_result_tests {
                 }
             }
         });
-        let run = controller.run_turn(&turn);
+        let run = controller.run_turn(&turn, false);
         tokio::pin!(run);
         let result = loop {
             tokio::select! {
@@ -1973,7 +1996,7 @@ mod physical_result_tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(8),
-            controller.wait_for_turn_start(&format!("http://{address}/start")),
+            controller.wait_for_turn_start(&format!("http://{address}/start"), false),
         )
         .await;
         server.abort();
@@ -2118,7 +2141,8 @@ mod physical_result_tests {
                 });
             }
         });
-        let result = tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn)).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn, false)).await;
         server.abort();
 
         assert_eq!(start_requests.load(Ordering::SeqCst), 1);
@@ -2513,7 +2537,8 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
         let turn = crate::config::id();
-        let result = tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn)).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn, false)).await;
         server.abort();
 
         assert!(result.unwrap().unwrap_err().is_unavailable());

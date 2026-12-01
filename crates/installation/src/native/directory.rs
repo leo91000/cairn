@@ -211,10 +211,7 @@ pub async fn mount(
     let marker = owner.directory.join("directory.json");
     if marker.exists() {
         let previous: Value = serde_json::from_slice(&tokio::fs::read(&marker).await?)?;
-        if ["backend", "storage", "os", "arch"]
-            .iter()
-            .any(|key| previous[*key] != runtime[*key])
-        {
+        if !same_format(&previous, &runtime) {
             return Err(Error::conflict("Native directory platform changed."));
         }
     }
@@ -273,6 +270,12 @@ pub(super) fn format(plan: &Value) -> Value {
         "arch": "x86_64",
         "runtimeId": plan["runtimeId"]
     })
+}
+
+pub(super) fn same_format(stored: &Value, expected: &Value) -> bool {
+    ["backend", "storage", "os", "arch"]
+        .into_iter()
+        .all(|key| stored[key] == expected[key])
 }
 
 /// Caller owns the environment lease, and data publication is already durable.

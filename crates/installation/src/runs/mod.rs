@@ -385,7 +385,11 @@ impl Db<'_> {
                 'environmentState',json(boundary -> '$.environmentState'),
                 'environmentExpiredAt',json(boundary -> '$.environmentExpiredAt'),
                 'environmentExpirationCause',json(boundary -> '$.environmentExpirationCause'),
-                'storage',json(boundary -> '$.storage'),
+                'storage',json_object(
+                    'availability',json_extract(boundary,'$.storage.availability'),
+                    'waitingFor',json_extract(boundary,'$.storage.waitingFor'),
+                    'availabilityObservedAt',json_extract(boundary,'$.storage.availabilityObservedAt')
+                ),
                 'nodeId',placement_node_id, 'executionBackend',placement_execution_backend,
                 'suspendedByExclusive',json(placement_suspended_by_exclusive),
                 'restoredAt',json(boundary -> '$.restoredAt'),

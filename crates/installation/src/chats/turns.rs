@@ -103,7 +103,7 @@ pub(super) fn claim_steering(
 
 /// Requeues messages left sending by an interrupted turn and returns the next one.
 pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
-    let paused = conversation(db, chat_id)?.paused;
+    let chat = conversation(db, chat_id)?;
     let mut messages = db.conversation_messages(chat_id)?;
     for message in &mut messages {
         if message.status == MessageStatus::Sending {
@@ -114,7 +114,9 @@ pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
     messages
         .into_iter()
         .find(|message| {
-            message.status == MessageStatus::Queued && (!paused || message.question_id.is_some())
+            message.status == MessageStatus::Queued
+                && (!chat.paused
+                    || (!chat.session_restart_requested && message.question_id.is_some()))
         })
         .map(serde_json::to_value)
         .transpose()
@@ -684,7 +686,8 @@ pub(super) fn launch_turn(
                     .is_ok_and(|message| same_content(&current, &message))
         })
     };
-    let held_by_pause = chat.paused && !message["questionId"].is_string();
+    let held_by_pause =
+        chat.paused && (chat.session_restart_requested || !message["questionId"].is_string());
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
         || held_by_pause
         || !unchanged

@@ -844,6 +844,9 @@ pub(crate) fn request_in(
         chat.environment_expired_at = Some(expired_at);
         chat.environment_error = None;
         chat.environment_retry_after = None;
+        if run["freshSessionWorkspaceNode"].is_string() {
+            chat.session_restart_requested = false;
+        }
         db.save_conversation(&chat)?;
     }
     db.update_run_boundary(
@@ -853,6 +856,7 @@ pub(crate) fn request_in(
             "environmentExpiredAt": expired_at,
             "environmentExpirationCause": expiration.cause,
             "environmentAdmissionRevision": id(),
+            "freshSessionWorkspaceNode": null,
         }),
     )?;
     db.revoke_mcp_run(run_id)?;

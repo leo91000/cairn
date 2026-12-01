@@ -894,6 +894,12 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
+        assert!(!sample().workspace_attempts.contains_key(&run));
+        std::fs::write(
+            environment.join("directory.json"),
+            serde_json::to_vec(&super::super::directory::format(&Value::Null)).unwrap(),
+        )
+        .unwrap();
         let intact = sample();
         assert_eq!(intact.workspace_attempts.get(&run), Some(&attempt));
         assert!(intact.quotas.is_empty());

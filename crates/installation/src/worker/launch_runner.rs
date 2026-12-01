@@ -605,6 +605,10 @@ impl Execution<'_> {
         let mut relay_env = workspace.env.clone();
         relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
         relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
+        relay_env.remove(crate::runner::MANAGED_NATIVE_RUN_ENV);
+        if workspace.prepared["backend"] == "native" && controller_turn.is_some() {
+            relay_env.insert(crate::runner::MANAGED_NATIVE_RUN_ENV.into(), "1".into());
+        }
         if codex_turn.is_some() {
             relay_env.insert(crate::runner::MANAGED_CODEX_RUN_ENV.into(), self.id.clone());
             relay_env.insert(
