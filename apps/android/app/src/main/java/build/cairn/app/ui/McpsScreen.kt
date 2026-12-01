@@ -336,8 +336,9 @@ internal fun rememberMcpSignIn(vm: CairnViewModel, initial: String? = null): Mcp
 }
 
 internal fun CairnViewModel.clearMcpSignIn(id: String) {
-    val attempt = mcpSignIn.value
-    if (attempt?.id == id) mcpSignIn.compareAndSet(attempt, McpSignIn(null))
+    val attempt = mcpSignIn.value ?: return
+    if (attempt.id == id || attempt.outcome?.connectionId == id)
+        mcpSignIn.compareAndSet(attempt, McpSignIn(null))
 }
 
 internal suspend fun CairnViewModel.cancelMcpSignIn(id: String) {
@@ -428,6 +429,12 @@ internal fun PollMcpConnections(
             if (!applied) return@Poll
         } catch (error: Exception) {
             vm.report(error)
+            val outcome = settled?.outcome
+            if (
+                outcome?.result == McpSignIn.Result.MISSING &&
+                    vm.state.value.mcps.any { it.id == outcome.connectionId }
+            )
+                return@Poll
         }
 
         vm.takeMcpSignInOutcome(settled)?.let { onSignInOutcome(it.result.notice()) }

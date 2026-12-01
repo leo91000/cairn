@@ -213,7 +213,7 @@ abstract class McpJourneyCases {
         /** A list the server keeps answering, as a late refresh would. */
         @Volatile var frozenList: List<Mcp>? = null
         val holdNextList = java.util.concurrent.atomic.AtomicReference<HeldMcpList?>()
-        var holdListAfterMissingCallback: HeldMcpList? = null
+        var holdListAfterCallback: HeldMcpList? = null
         var lifecycleOwner: LifecycleOwner? = null
         /** Probes that wait for their latch before answering, by URL. */
         val heldProbes =
@@ -225,6 +225,12 @@ abstract class McpJourneyCases {
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
         /** Names whose next creation fails once. */
         val failCreate: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+        fun holdNextListAfterCallback() {
+            val held = holdListAfterCallback ?: return
+            frozenList = null
+            holdNextList.compareAndSet(null, held)
+        }
 
         fun bodies(path: String) =
             writes
@@ -389,10 +395,7 @@ abstract class McpJourneyCases {
                             val action = mcpPath.removePrefix("/$id").removePrefix("/")
                             val index = fixture.mcps.indexOfFirst { it.id == id }
                             if (index < 0) {
-                                if (action == "callback")
-                                    fixture.holdListAfterMissingCallback?.let {
-                                        fixture.holdNextList.compareAndSet(null, it)
-                                    }
+                                if (action == "callback") fixture.holdNextListAfterCallback()
                                 return MockResponse().setResponseCode(404)
                             }
                             val current = fixture.mcps[index]
@@ -443,6 +446,7 @@ abstract class McpJourneyCases {
                                     wireJson.encodeToString(McpConnectionStatus(true, null))
                                 action == "callback" -> {
                                     fixture.mcps[index] = current.copy(state = "connected")
+                                    fixture.holdNextListAfterCallback()
                                     wireJson.encodeToString(McpConnectionStatus(false, "connected"))
                                 }
                                 action == "disconnect" -> {
@@ -1010,7 +1014,7 @@ abstract class McpJourneyCases {
             mcps = listOf(linear, notes),
             prepare = {
                 holdCallback = true
-                holdListAfterMissingCallback = held
+                holdListAfterCallback = held
                 lifecycleOwner = owner
             },
         ) { fixture, _ ->
@@ -1053,8 +1057,13 @@ abstract class McpJourneyCases {
                 model.mcpSignIn.value?.id == null &&
                     model.state.value.error == "Liste indisponible."
             }
-            waitForText("Cette connexion n’est plus disponible.")
+            compose.onNodeWithTag("mcp-${linear.id}").assertExists()
+            compose.onNodeWithText("Cette connexion n’est plus disponible.").assertDoesNotExist()
             compose.onNodeWithText("Tester").assertIsEnabled()
+
+            fixture.failList = false
+            waitForText("Cette connexion n’est plus disponible.")
+            compose.onNodeWithTag("mcp-${linear.id}").assertDoesNotExist()
         }
 
     @Test
@@ -1066,7 +1075,8 @@ abstract class McpJourneyCases {
             mcps = listOf(linear),
             prepare = {
                 holdCallback = true
-                holdListAfterMissingCallback = discarded
+                frozenList = listOf(linear)
+                holdListAfterCallback = discarded
             },
         ) { fixture, _ ->
             try {
@@ -1120,7 +1130,7 @@ abstract class McpJourneyCases {
             mcps = listOf(linear, notes),
             prepare = {
                 holdCallback = true
-                holdListAfterMissingCallback = held
+                holdListAfterCallback = held
             },
         ) { fixture, _ ->
             try {
@@ -1133,6 +1143,34 @@ abstract class McpJourneyCases {
                 fixture.mcps.remove(linear)
                 compose.waitUntil(15000) { held.started.get() }
                 assertEquals("Cette connexion n’est plus disponible.", model.state.value.notice)
+            } finally {
+                held.release.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun deletingTheConnectionClearsItsUndeliveredSignInOutcome() {
+        val held = HeldMcpList()
+        journey(
+            mcpRoute(linear.id, signingIn = true),
+            mcps = listOf(linear),
+            prepare = { holdListAfterCallback = held },
+        ) { fixture, _ ->
+            try {
+                waitForTag("mcp-page")
+                compose.waitUntil(15000) { held.started.get() }
+                compose.onNodeWithContentDescription("Plus d’actions").performClick()
+                compose.onNodeWithText("Supprimer le MCP").performClick()
+                waitForText("Supprimer ${linear.name} ?")
+                compose.onNodeWithText("Confirmer").performClick()
+                waitForWrite(fixture, "DELETE /mcps/${linear.id}")
+                waitForTag("mcps")
+
+                held.release.countDown()
+                assertNull(model.mcpSignIn.value?.outcome)
+                assertEquals("MCP supprimé", model.state.value.notice)
+                compose.onNodeWithText("MCP connecté.").assertDoesNotExist()
             } finally {
                 held.release.countDown()
             }
