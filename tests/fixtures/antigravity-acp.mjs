@@ -104,6 +104,7 @@ async function main() {
             completeTool: text.includes('fixture:late-tool-completion'),
             saturated: text.includes('fixture:saturate-stop-steps'),
             file: text.includes('fixture:late-acp-file-effects'),
+            replaceFile: text.includes('fixture:initially-finished-file'),
             nativeWarning: text.includes('fixture:late-acp-native-warning'),
             warning: ['fixture:late-acp-warning', 'fixture:late-acp-literal', 'fixture:late-acp-native-warning']
               .some(marker => text.includes(marker)),
@@ -309,6 +310,17 @@ async function main() {
           }
         }
         else if (text.includes('fixture:hold-acp-steer')) {
+          if (text.includes('fixture:initially-finished-file')) {
+            update({
+              sessionUpdate: 'tool_call',
+              toolCallId: 'late-file-write',
+              kind: 'edit',
+              name: 'write_file',
+              status: 'completed',
+              content: [{ type: 'diff', path: 'old-stop.txt', newText: 'synthetic write' }],
+            })
+          }
+
           if (text.includes('fixture:cancel-open-tool')) {
             const finished = text.includes('fixture:initially-finished-tool')
             update({
@@ -602,18 +614,25 @@ async function main() {
         }
 
         if (interruptedPrompt.file) {
+          const content = interruptedPrompt.replaceFile
+            ? Array.from({ length: 48 }, (_, index) => ({
+                type: 'diff',
+                path: `late-${index}-${'p'.repeat(48)}.txt`,
+                newText: 'synthetic write',
+              }))
+            : [{ type: 'diff', path: 'late-write.txt', newText: 'synthetic write' }]
           send({
             method: 'session/update',
             params: {
               sessionId,
               update: {
-                sessionUpdate: 'tool_call',
+                sessionUpdate: interruptedPrompt.replaceFile ? 'tool_call_update' : 'tool_call',
                 toolCallId: 'late-file-write',
                 kind: 'edit',
                 name: 'write_file',
                 status: 'completed',
                 rawInput: { Path: 'late-write.txt' },
-                content: [{ type: 'diff', path: 'late-write.txt', newText: 'synthetic write' }],
+                content,
               },
             },
           })

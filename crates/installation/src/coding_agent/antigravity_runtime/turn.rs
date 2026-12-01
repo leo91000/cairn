@@ -1860,6 +1860,9 @@ async fn drive_acp(
                         turn.on_step(&overflow.step).await?;
                     }
                 }
+                for (_, step, _) in drain.overflow_files {
+                    turn.on_step(&step).await?;
+                }
                 if let Some((index, answer)) = drain.answer {
                     if let Some((_, text)) = turn.items.get_mut(&index) {
                         text.clear();

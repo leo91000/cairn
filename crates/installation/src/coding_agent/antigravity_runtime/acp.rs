@@ -72,7 +72,9 @@ pub(super) struct CancellationDrain {
     pub answer: Option<(i64, String)>,
     pub cancelled_tools: Vec<Value>,
     pub overflow_steps: HashMap<i64, OverflowStep>,
+    pub overflow_files: VecDeque<(i64, Value, usize)>,
     bytes: usize,
+    file_bytes: usize,
 }
 
 pub(super) struct OverflowStep {
@@ -90,20 +92,43 @@ impl CancellationDrain {
             return;
         }
         let index = step["step_index"].as_i64();
-        let terminal_activity = matches!(kind, "tool" | "file_change")
-            && matches!(text(&step, "state"), "DONE" | "ERROR" | "CANCELLED");
+        let terminal_tool =
+            kind == "tool" && matches!(text(&step, "state"), "DONE" | "ERROR" | "CANCELLED");
+        let file_change = kind == "file_change";
         let bytes = step.to_string().len();
+        if file_change
+            && let Some(index) = index
+            && let Some(position) = self
+                .overflow_files
+                .iter()
+                .position(|(id, _, _)| *id == index)
+        {
+            let (_, _, old_size) = self.overflow_files.remove(position).unwrap();
+            self.file_bytes -= old_size;
+        }
         if self.steps.len() < 256 && self.bytes + bytes <= 8 * 1024 * 1024 {
             if let Some(index) = index {
                 self.overflow_steps.remove(&index);
             }
             self.steps.push(step);
             self.bytes += bytes;
-        } else if terminal_activity && let Some(index) = index {
-            // Keep one bounded terminal or file-change snapshot per item.
+        } else if file_change
+            && let Some(index) = index
+            && bytes <= MAX_TOOL_STATE_BYTES
+        {
+            // File projections contain paths only. Keep the latest full path
+            // set per item and evict old projections only at the aggregate cap.
+            while self.file_bytes + bytes > MAX_TOOL_STATE_BYTES {
+                let (_, _, old_size) = self.overflow_files.pop_front().unwrap();
+                self.file_bytes -= old_size;
+            }
+            self.overflow_files.push_back((index, step, bytes));
+            self.file_bytes += bytes;
+        } else if terminal_tool && let Some(index) = index {
+            // Keep one bounded terminal tool snapshot per item.
             let compact = bytes > 2048;
             if compact {
-                compact_stop_step(&mut step);
+                compact_stop_tool(&mut step);
             }
             self.overflow_steps
                 .insert(index, OverflowStep { step, compact });
@@ -111,28 +136,16 @@ impl CancellationDrain {
     }
 }
 
-fn compact_stop_step(step: &mut Value) {
-    if let Some(changes) = step.get_mut("changes").and_then(Value::as_array_mut) {
-        let mut remaining = 1536;
-        changes.retain(|change| {
-            let bytes = change.to_string().len() + 1;
-            if bytes > remaining {
-                return false;
-            }
-            remaining -= bytes;
-            true
-        });
-    } else {
-        if step["tool_name"].to_string().len() > 256 {
-            step["tool_name"] = "Antigravity tool".into();
-        }
-        let info = &mut step["tool_info"];
-        if info["parameters"].to_string().len() > 1024 {
-            info["parameters"] = json!({});
-        }
-        info["output"] = Value::Null;
-        info["error"] = Value::Null;
+fn compact_stop_tool(step: &mut Value) {
+    if step["tool_name"].to_string().len() > 256 {
+        step["tool_name"] = "Antigravity tool".into();
     }
+    let info = &mut step["tool_info"];
+    if info["parameters"].to_string().len() > 1024 {
+        info["parameters"] = json!({});
+    }
+    info["output"] = Value::Null;
+    info["error"] = Value::Null;
 }
 
 /// Translates Antigravity's ACP events into native steps for the same Cairn
@@ -462,7 +475,6 @@ impl Session {
             .await;
         prompt.answer.push_str(&delta);
         if !prompt.answer.is_empty() {
-            drain.admitted = true;
             drain.answer = Some((prompt.answer_step, prompt.answer));
         }
         for mut tool in prompt.tools.into_values() {

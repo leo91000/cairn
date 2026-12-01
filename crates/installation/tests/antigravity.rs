@@ -2113,6 +2113,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             true,
         ),
         (false, "fixture:late-acp-literal", true),
+        (false, "fixture:late-acp-warning", false),
         (false, "fixture:late-acp-native-warning", false),
         (false, "fixture:late-acp-answer-burst", true),
         (false, "fixture:cancel-open-tool", true),
@@ -2123,7 +2124,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         ),
         (
             false,
-            "fixture:cancel-open-tool fixture:late-tool-completion fixture:saturate-stop-steps fixture:late-acp-file-effects",
+            "fixture:cancel-open-tool fixture:late-tool-completion fixture:saturate-stop-steps fixture:late-acp-file-effects fixture:initially-finished-file",
             true,
         ),
         (
@@ -2191,6 +2192,11 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         if marker == "fixture:late-acp-native-warning" {
             assert!(completed(&events, "agent_message").is_empty());
         }
+        if marker == "fixture:late-acp-warning" {
+            let answers = completed(&events, "agent_message");
+            assert!(text(answers[0], "text").contains("⚠ agent executor error: "));
+            assert!(!delivered(&events, "initial"));
+        }
         if marker == "fixture:late-acp-answer-burst" {
             let answers = completed(&events, "agent_message");
             assert_eq!(text(answers[0], "text"), "a".repeat(15_000));
@@ -2221,12 +2227,32 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             }
         }
         if marker.contains("fixture:late-acp-file-effects") {
-            assert_eq!(
-                completed(&events, "file_change")[0]["changes"],
-                json!([
-                    { "path": "late-write.txt", "kind": "add" },
-                ])
-            );
+            let changes = completed(&events, "file_change");
+            if marker.contains("fixture:initially-finished-file") {
+                assert_eq!(
+                    changes[0]["changes"],
+                    json!([{ "path": "old-stop.txt", "kind": "add" }])
+                );
+                let replacement = events
+                    .iter()
+                    .find(|event| {
+                        event["type"] == "item.updated" && event["item"]["id"] == changes[0]["id"]
+                    })
+                    .unwrap();
+                let expected: Vec<_> = (0..48)
+                    .map(|index| {
+                        json!({
+                            "path": format!("late-{index}-{}.txt", "p".repeat(48)), "kind": "add",
+                        })
+                    })
+                    .collect();
+                assert_eq!(replacement["item"]["changes"], json!(expected));
+            } else {
+                assert_eq!(
+                    changes[0]["changes"],
+                    json!([{ "path": "late-write.txt", "kind": "add" }])
+                );
+            }
             assert_eq!(
                 completed(&events, "agent_message")[0]["text"],
                 "Late partial output"
