@@ -751,7 +751,7 @@ const accountState = computed(() => {
           <span class="@max-[660px]:hidden">· {{ connection.transport === 'stdio' ? 'Runs in the agent VM' : authLabels[connection.auth] }}</span>
         </p>
       </div>
-      <div v-if="connection" class="flex shrink-0 items-center gap-2 @max-[660px]:w-full">
+      <div v-if="connection" class="flex shrink-0 items-center gap-2 @max-[660px]:w-full @max-[660px]:flex-wrap">
         <UiButton
           :disabled="!!busy || dirty"
           :title="dirty ? 'Save your changes before testing' : undefined"
@@ -761,7 +761,7 @@ const accountState = computed(() => {
           <Icon :name="busy === 'test' ? LoaderCircle : Activity" :size="15" :class="{ 'animate-spin motion-reduce:animate-none': busy === 'test' }" />Test now
         </UiButton>
         <span class="flex h-9 items-center gap-1 rounded-lg border border-line pl-3 text-xs font-semibold whitespace-nowrap @max-[660px]:flex-1 @max-[660px]:justify-between">
-          <span class="@max-[660px]:hidden">Available to agents</span><span class="hidden @max-[660px]:inline">For agents</span>
+          <span>Available to agents</span>
           <UiSwitch v-model="draft.enabled" label="Available to agents" :disabled="!!busy" />
         </span>
         <MenuButton :label="`Actions for ${connection.name}`" :trigger-class="twMerge(iconButton, 'icon-button size-9 border border-line')">

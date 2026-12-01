@@ -143,3 +143,27 @@ test('a plugin project source handles retry, search, keyboard selection and impo
     baseBranch: 'develop',
   })
 })
+
+test('project rows keep readable names beside the sidebar at 680 px', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/projects', route => route.fulfill({
+    json: [{
+      id: 'long-branch-project',
+      name: 'Platform Workspace Service',
+      description: 'Core repository',
+      path: '/workspaces/platform-workspace-service',
+      origin: 'https://github.com/example/platform-workspace-service.git',
+      baseBranch: 'release/2026-q4-platform-stabilization-branch',
+      sourceMode: 'remote',
+      revision: '1',
+    }],
+  }))
+  await page.setViewportSize({ width: 680, height: 900 })
+  await page.goto(workspacePath('/projects'))
+  await authenticateWorkspace(page)
+  const name = page.getByRole('button', { name: 'Platform Workspace Service', exact: true })
+  await expect(name).toBeVisible()
+  expect((await name.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(80)
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+  await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+})

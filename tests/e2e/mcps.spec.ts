@@ -425,11 +425,15 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
       expect(box?.width ?? 0).toBeGreaterThanOrEqual(240)
       const mcpHeadingBox = await page.getByRole('heading', { name: 'Design workspace', level: 1 }).boundingBox()
       expect(mcpHeadingBox?.width ?? 0).toBeGreaterThanOrEqual(100)
+      await expect(page.getByRole('switch', { name: 'Available to agents', exact: true })).toBeVisible()
+      await expect(page.getByText('Available to agents', { exact: true })).toBeVisible()
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
       await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
     }
 
     await page.setViewportSize({ width: 390, height: 844 })
+    await expect(page.getByRole('switch', { name: 'Available to agents', exact: true })).toBeVisible()
+    await expect(page.getByText('Available to agents', { exact: true })).toBeVisible()
     const reach = page.getByRole('region', { name: 'Agents', exact: true })
     await expect(reach.getByText('MCP reader', { exact: true })).toBeVisible()
     await expect(reach.getByText('1 of 1 tool', { exact: true })).toBeVisible()

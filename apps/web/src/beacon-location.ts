@@ -28,10 +28,46 @@ export function installationUrl(slug: string, path = '/') {
   return new URL(`/installations/${encodeURIComponent(slug)}${path}`, url).href
 }
 
+export const workspaceReturnParam = 'cairn_workspace_return'
 let lastWorkspacePath = '/'
 
 export function rememberWorkspacePath(path: string) {
   lastWorkspacePath = path.startsWith('/') && !path.startsWith('//') ? path : '/'
+}
+
+export function consumeWorkspaceReturnPath(): string | undefined {
+  if (typeof window === 'undefined')
+    return undefined
+  const url = new URL(window.location.href)
+  const raw = url.searchParams.get(workspaceReturnParam)
+  if (!raw)
+    return undefined
+  url.searchParams.delete(workspaceReturnParam)
+  window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+  try {
+    const parsed = new URL(raw, window.location.origin)
+    if (parsed.origin !== window.location.origin || parsed.username || parsed.password)
+      return undefined
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+  }
+  catch {
+    return undefined
+  }
+}
+
+export function installationReturnPath(slug: string, candidate: string | null): string | undefined {
+  if (!candidate)
+    return undefined
+  try {
+    const expectedOrigin = new URL(installationUrl(slug)).origin
+    const parsed = new URL(candidate, beaconOrigin)
+    if (parsed.origin !== expectedOrigin || parsed.username || parsed.password)
+      return undefined
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+  }
+  catch {
+    return undefined
+  }
 }
 
 export function accountSettingsUrl(slug: string, confirm = false) {

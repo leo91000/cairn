@@ -42,30 +42,30 @@ describe('fil-view', () => {
     vi.resetModules()
   })
 
-  it('merges section toggles with changes written by another tab and syncs on storage events', async () => {
-    const browser = installBrowserStub()
+  it('stores each section independently so concurrent tabs never overwrite each other and migrates legacy arrays', async () => {
+    const browser = installBrowserStub({ 'cairn.fil.collapsed': JSON.stringify(['waiting']) })
     const mod = await import('../src/fil-view')
-    expect(mod.collapsedFilSections.value).toEqual(['recent'])
+    expect(mod.collapsedFilSections.value).toEqual(['waiting'])
+    expect(browser.store.has('cairn.fil.collapsed')).toBe(false)
+    expect(browser.store.get('cairn.fil.collapsed.waiting')).toBe('1')
+    expect(browser.store.get('cairn.fil.collapsed.recent')).toBe('0')
 
-    // Tab A expands Recent in shared storage while Tab B still holds ['recent'].
-    browser.store.set('cairn.fil.collapsed', JSON.stringify([]))
+    // Simulate concurrent tab A collapsing Unread while tab B collapses Running without overwriting each other.
+    browser.store.set('cairn.fil.collapsed.unread', '1')
+    mod.setFilSectionCollapsed('running', true)
+    expect(mod.collapsedFilSections.value).toEqual(['unread', 'running', 'waiting'])
+    expect(browser.store.get('cairn.fil.collapsed.unread')).toBe('1')
+    expect(browser.store.get('cairn.fil.collapsed.running')).toBe('1')
 
-    // Tab B collapses Running: it must preserve Tab A's expansion of Recent.
-    mod.toggleFilSection('running')
-    expect(mod.collapsedFilSections.value).toEqual(['running'])
-    expect(JSON.parse(browser.store.get('cairn.fil.collapsed') ?? 'null')).toEqual(['running'])
-
-    // Another tab updates storage and fires a storage event.
-    browser.store.set('cairn.fil.collapsed', JSON.stringify(['waiting', 'recent']))
-    browser.emitStorage('cairn.fil.collapsed')
-    expect(mod.collapsedFilSections.value).toEqual(['waiting', 'recent'])
+    // Storage event for another tab's per-section key synchronizes immediately.
+    browser.store.set('cairn.fil.collapsed.recent', '1')
+    browser.emitStorage('cairn.fil.collapsed.recent')
+    expect(mod.collapsedFilSections.value).toEqual(['unread', 'running', 'waiting', 'recent'])
 
     // Expanding via setFilSectionCollapsed persists so a subsequent toggle cannot re-fold it.
-    mod.toggleFilSection('running')
-    expect(mod.collapsedFilSections.value).toContain('running')
     mod.setFilSectionCollapsed('running', false)
     expect(mod.collapsedFilSections.value).not.toContain('running')
-    expect(JSON.parse(browser.store.get('cairn.fil.collapsed') ?? 'null')).not.toContain('running')
+    expect(browser.store.get('cairn.fil.collapsed.running')).toBe('0')
     mod.toggleFilSection('waiting')
     expect(mod.collapsedFilSections.value).not.toContain('running')
   })
@@ -94,6 +94,7 @@ describe('fil-view', () => {
     mod.filSearchFocused.value = true
     mod.filSearchSelection.value = { start: 0, end: 4, direction: 'backward' }
     mod.filScrollTop.value = 240
+    mod.filScrollAnchor.value = { key: 'chat:1', offset: 12 }
 
     mod.resetFilView()
     expect(mod.filFilter.value).toBe('')
@@ -101,5 +102,6 @@ describe('fil-view', () => {
     expect(mod.filSearchFocused.value).toBe(false)
     expect(mod.filSearchSelection.value).toBeNull()
     expect(mod.filScrollTop.value).toBe(0)
+    expect(mod.filScrollAnchor.value).toBeNull()
   })
 })

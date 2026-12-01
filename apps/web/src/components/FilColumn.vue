@@ -16,6 +16,7 @@ import { restoreConversation, snoozeConversation } from '../dismissals'
 import {
   collapsedFilSections,
   filFilter,
+  filScrollAnchor,
   filScrollTop,
   filSearchFocused,
   filSearchOpen,
@@ -187,12 +188,12 @@ function tone(item: FilItem) {
   if (item.kind === 'question')
     return 'text-answer'
   if (item.kind === 'failed' || item.kind === 'reconnect')
-    return 'text-coral'
+    return 'text-danger'
   if (item.kind === 'review')
     return 'text-warning'
   if (['running', 'queued', 'waiting', 'snoozed', 'suspended'].includes(item.kind))
     return 'text-accent'
-  return 'text-muted'
+  return 'text-[light-dark(#5c5968,var(--dark-muted))]'
 }
 
 // The corner of the agent's avatar: what the row asks for, while finished work stays quiet.
@@ -333,15 +334,87 @@ function key(event: KeyboardEvent) {
   }
 }
 
-function restoreScroll() {
-  if (props.active && listScroller.value && filScrollTop.value > 0)
-    listScroller.value.scrollTop = filScrollTop.value
+let hostScroller: HTMLElement | null = null
+let shortViewport: MediaQueryList | null = null
+
+function activeScroller() {
+  const list = listScroller.value
+  if (!list)
+    return null
+  const overflow = getComputedStyle(list).overflowY
+  if (overflow === 'auto' || overflow === 'scroll')
+    return list
+  return list.closest<HTMLElement>('[data-fil-scroller]') ?? list
 }
 
-function onScroll() {
+function restoreScroll() {
+  if (!props.active)
+    return
+  const scroller = activeScroller()
+  const list = listScroller.value
+  if (!scroller || !list)
+    return
+  if (filScrollAnchor.value) {
+    const row = list.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(filScrollAnchor.value.key)}"]`)
+    if (row) {
+      const delta = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+      scroller.scrollTop = Math.max(0, scroller.scrollTop + delta + filScrollAnchor.value.offset)
+      return
+    }
+  }
+
+  if (filScrollTop.value > 0) {
+    if (scroller !== list) {
+      const listOffset = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+      scroller.scrollTop = Math.max(0, scroller.scrollTop + listOffset + filScrollTop.value)
+    }
+    else {
+      scroller.scrollTop = filScrollTop.value
+    }
+  }
+}
+
+function onShortViewportChange() {
+  requestAnimationFrame(restoreScroll)
+}
+
+function onScroll(event: Event) {
   unpeek()
-  if (props.active && listScroller.value)
-    filScrollTop.value = listScroller.value.scrollTop
+  if (!props.active)
+    return
+  const scroller = activeScroller()
+  const list = listScroller.value
+  if (!scroller || !list || event.currentTarget !== scroller)
+    return
+  const top = scroller.getBoundingClientRect().top
+  if (scroller !== list) {
+    const listTop = list.getBoundingClientRect().top
+    if (listTop >= top) {
+      filScrollTop.value = 0
+      filScrollAnchor.value = null
+      return
+    }
+
+    filScrollTop.value = Math.max(0, Math.round(top - listTop))
+  }
+  else {
+    filScrollTop.value = scroller.scrollTop
+    if (scroller.scrollTop <= 0) {
+      filScrollAnchor.value = null
+      return
+    }
+  }
+
+  const rows = list.querySelectorAll<HTMLElement>('[data-fil-key]')
+  for (const row of rows) {
+    const rect = row.getBoundingClientRect()
+    if (rect.bottom > top + 1) {
+      filScrollAnchor.value = { key: row.dataset.filKey!, offset: Math.max(0, top - rect.top) }
+      return
+    }
+  }
+
+  filScrollAnchor.value = null
 }
 
 watch(() => props.active, async (active) => {
@@ -350,6 +423,34 @@ watch(() => props.active, async (active) => {
   await nextTick()
   restoreScroll()
 })
+
+// Live updates can move a focused conversation between sections; preserve focus on its corresponding control.
+watch(sections, async () => {
+  const list = listScroller.value
+  const active = document.activeElement
+  if (!list || !(active instanceof HTMLElement) || !list.contains(active))
+    return
+  const row = active.closest<HTMLElement>('[data-fil-key]')
+  const key = row?.dataset.filKey
+  if (!key)
+    return
+  const control = active.dataset.filControl
+    ?? (active.getAttribute('aria-haspopup') === 'menu' ? 'more' : undefined)
+  if (!control)
+    return
+  await nextTick()
+  if (document.activeElement && list.contains(document.activeElement))
+    return
+  const nextRow = list.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(key)}"]`)
+  if (!nextRow)
+    return
+  const selector = control === 'more'
+    ? 'button[aria-haspopup="menu"]'
+    : `button[data-fil-control="${control}"]`
+  const target = nextRow.querySelector<HTMLButtonElement>(selector)
+    ?? nextRow.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')
+  target?.focus({ preventScroll: true })
+}, { flush: 'pre' })
 
 let unmounting = false
 
@@ -381,6 +482,13 @@ function onFilterBlur() {
 }
 
 onMounted(async () => {
+  hostScroller = listScroller.value?.closest<HTMLElement>('[data-fil-scroller]') ?? null
+  hostScroller?.addEventListener('scroll', onScroll, { passive: true })
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    shortViewport = window.matchMedia('(max-height: 480px)')
+    shortViewport.addEventListener('change', onShortViewportChange)
+  }
+
   restoreScroll()
   document.addEventListener('keydown', key)
   if (!props.active) {
@@ -405,6 +513,10 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   unmounting = true
+  hostScroller?.removeEventListener('scroll', onScroll)
+  hostScroller = null
+  shortViewport?.removeEventListener('change', onShortViewportChange)
+  shortViewport = null
   if (filterInput.value && document.activeElement === filterInput.value)
     captureFilterSelection()
   document.removeEventListener('keydown', key)
@@ -530,7 +642,7 @@ onBeforeUnmount(() => {
           >
             <Icon :name="section.collapsed ? ChevronRight : ChevronDown" :size="13" class="text-subtle" />{{ section.label }}<span
               class="min-w-4 rounded-full px-1.5 text-center text-[10.5px] font-bold leading-4 tabular-nums"
-              :class="section.key === 'needs' ? 'bg-coral-soft text-danger' : section.key === 'running' ? 'bg-soft text-accent' : 'bg-hover text-muted'"
+              :class="section.key === 'needs' ? 'bg-coral-soft text-danger' : section.key === 'running' ? 'bg-soft text-accent' : 'bg-hover text-[light-dark(#5c5968,var(--dark-muted))]'"
             >{{ section.count }}</span>
           </button>
           <button
@@ -553,6 +665,7 @@ onBeforeUnmount(() => {
           >
             <button
               type="button"
+              data-fil-control="open"
               class="flex min-w-0 flex-1 items-start gap-2 py-2.5 pr-2 text-left"
               :class="nested ? 'pl-2.5' : 'pl-1.5'"
               :aria-label="`Open “${item.title}”`"
@@ -585,21 +698,22 @@ onBeforeUnmount(() => {
                   v-if="!item.finished && item.kind !== 'running'"
                   class="absolute -right-1.5 -bottom-1 grid size-4 place-items-center rounded-full bg-(--fil-bg)"
                   data-testid="fil-mark"
-                ><Icon :name="mark(item)" :size="13" :class="tone(item) === 'text-muted' ? 'text-subtle' : tone(item)" /></span>
+                ><Icon :name="mark(item)" :size="13" :class="tone(item)" /></span>
               </span>
               <span class="min-w-0 flex-1">
-                <span class="flex items-baseline gap-2"><span class="truncate text-[13px] leading-snug" :class="[isUnread(item) ? 'font-semibold text-ink' : 'font-medium', !isUnread(item) && (nested ? 'text-muted' : 'text-ink/85')]">{{ item.title }}</span><span class="ml-auto shrink-0 text-[10px] tabular-nums text-subtle phone:visible! group-hover:invisible group-has-[[aria-expanded=true]]:invisible">{{ shortAge(item.at, now) }}</span></span>
-                <span v-if="!nested || !item.finished" class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-subtle">
+                <span class="flex items-baseline gap-2"><span class="truncate text-[13px] leading-snug" :class="[isUnread(item) ? 'font-semibold text-ink' : 'font-medium', !isUnread(item) && (nested ? 'text-[light-dark(#5c5968,var(--dark-muted))]' : 'text-ink/85')]">{{ item.title }}</span><span class="ml-auto shrink-0 text-[10px] tabular-nums text-[light-dark(#5c5968,var(--dark-muted))] phone:visible! group-hover:invisible group-has-[[aria-expanded=true]]:invisible">{{ shortAge(item.at, now) }}</span></span>
+                <span v-if="!nested || !item.finished" class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-[light-dark(#5c5968,var(--dark-muted))]">
                   <span :class="item.finished ? 'sr-only' : ['truncate font-medium', tone(item)]">{{ label(item) }}</span><span v-if="!item.finished && !nested">·</span><template v-if="!nested"><HarnessMark v-if="item.harness" :provider="item.harness" /><span class="truncate">{{ item.project || item.agent }}</span></template>
                 </span>
-                <span v-if="item.requester && !nested" class="mt-0.5 flex items-center gap-1 truncate text-[10px] text-subtle" data-testid="fil-requester"><Icon :name="CornerDownRight" :size="10" />Delegated by {{ item.requester.title }}</span>
-                <span v-if="item.originRule" class="mt-0.5 block truncate text-[10px] text-subtle">{{ item.originRule.schedule ? 'Schedule' : 'Rule' }} · {{ item.originRule.ruleName }}</span>
+                <span v-if="item.requester && !nested" class="mt-0.5 flex items-center gap-1 truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]" data-testid="fil-requester"><Icon :name="CornerDownRight" :size="10" />Delegated by {{ item.requester.title }}</span>
+                <span v-if="item.originRule" class="mt-0.5 block truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]">{{ item.originRule.schedule ? 'Schedule' : 'Rule' }} · {{ item.originRule.ruleName }}</span>
                 <span v-if="item.wakeAt !== undefined" class="mt-0.5 block text-[10px] text-accent">{{ waitLeft({ wakeAt: item.wakeAt, condition: item.condition, resolved: item.resolved }, now) }}</span>
               </span>
             </button>
             <button
               v-if="isUnread(item) && item.readAt"
               type="button"
+              data-fil-control="read"
               :aria-label="`Mark “${item.title}” as read`"
               title="Mark as read"
               class="absolute right-9 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink phone:static phone:bg-transparent phone:opacity-100"

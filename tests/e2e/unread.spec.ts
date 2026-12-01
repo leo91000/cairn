@@ -235,6 +235,20 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
   expect(await unreadOf(workspace, notes.id)).toBe(true)
 
+  // Live updates that move a row between sections keep keyboard focus on its corresponding control.
+  const notesUnreadMore = unreadSection.locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })
+  await notesUnreadMore.focus()
+  await expect(notesUnreadMore).toBeFocused()
+  const observedNotes = (await workspace.api('/api/chats')).find((entry: { id: string }) => entry.id === notes.id)
+  await workspace.api('/api/snoozes', 'POST', {
+    chatId: notes.id,
+    action: { kind: 'snooze', finishedAt: observedNotes.updatedAt, until: Date.now() + 60000 },
+  })
+  const notesWaitingMore = inbox.getByRole('region', { name: 'Waiting', exact: true }).locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })
+  await expect(notesWaitingMore).toBeFocused()
+  await workspace.api('/api/snoozes', 'POST', { chatId: notes.id, action: { kind: 'restore' } })
+  await expect(notesUnreadMore).toBeFocused()
+
   // Crossing 640 px in either direction preserves focus and text selection so typing replaces the selection instead of triggering shortcuts.
   await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
   const desktopFilter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
@@ -292,6 +306,18 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   // Returning to the Fil on phone restores the scroll position saved before the resize.
   await page.getByRole('link', { name: 'Back to the Fil' }).click()
   const phoneScroller = page.locator('aside[aria-label="Fil"] .fil > div.overflow-y-auto')
+  await expect(phoneScroller).toBeVisible()
+  await expect.poll(() => phoneScroller.evaluate(el => el.scrollTop)).toBeGreaterThanOrEqual(40)
+
+  // In short landscape windows (720 x 320), scrolling the unified sidebar restores the Fil position after rotating back to phone.
+  await page.setViewportSize({ width: 720, height: 320 })
+  const landscapeScroller = page.locator('aside[aria-label="Sidebar"] [data-fil-scroller]')
+  await expect.poll(() => landscapeScroller.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true)
+  await landscapeScroller.evaluate((el) => {
+    el.scrollTop = Math.min(420, el.scrollHeight - el.clientHeight)
+    el.dispatchEvent(new Event('scroll'))
+  })
+  await page.setViewportSize({ width: 390, height: 680 })
   await expect(phoneScroller).toBeVisible()
   await expect.poll(() => phoneScroller.evaluate(el => el.scrollTop)).toBeGreaterThanOrEqual(40)
 

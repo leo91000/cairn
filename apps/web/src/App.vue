@@ -20,7 +20,7 @@ import {
   signOut,
   state,
 } from './api'
-import { rememberWorkspacePath } from './beacon-location'
+import { consumeWorkspaceReturnPath, rememberWorkspacePath } from './beacon-location'
 import { useChatList } from './chat-list'
 import AccountMenu from './components/AccountMenu.vue'
 import CommandPalette from './components/CommandPalette.vue'
@@ -96,7 +96,9 @@ const integrationSection = computed(() => integrationPage(route.path) && !route.
   ? integrations.value.find(item => route.path === item.to || route.path.startsWith(`${item.to}/`))
   : undefined)
 // Leaving the Settings mode returns to the last page outside it.
-const workspacePath = ref('/')
+const restoredWorkspacePath = consumeWorkspaceReturnPath()
+const workspacePath = ref(restoredWorkspacePath && !settingsPage(new URL(restoredWorkspacePath, window.location.origin).pathname) ? restoredWorkspacePath : '/')
+rememberWorkspacePath(workspacePath.value)
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
 watch(() => route.fullPath, () => {
@@ -277,7 +279,7 @@ function openShortcuts() {
     </p>
     <aside class="sidebar z-30 flex w-68 shrink-0 flex-col border-r border-line bg-sidebar phone:hidden" aria-label="Sidebar">
       <template v-if="!settingsMode">
-        <div class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin]">
+        <div data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin]">
           <div class="shrink-0 px-3.5 pb-2 pt-3.5">
             <InstallationHeader v-if="installation?.current.value" sidebar />
             <RouterLink

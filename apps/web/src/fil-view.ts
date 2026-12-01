@@ -2,19 +2,59 @@ import type { FilSectionKey } from './signal'
 import { ref } from 'vue'
 import { rememberWorkspacePath } from './beacon-location'
 
-const storageKey = 'cairn.fil.collapsed'
-const defaultCollapsed: FilSectionKey[] = ['recent']
-const sectionKeys = new Set<unknown>(['needs', 'unread', 'running', 'waiting', 'recent'])
-let storageWriteFailed = false
+const legacyStorageKey = 'cairn.fil.collapsed'
+const sectionKeyPrefix = 'cairn.fil.collapsed.'
+const sectionKeys: FilSectionKey[] = ['needs', 'unread', 'running', 'waiting', 'recent']
+const sectionKeySet = new Set<unknown>(sectionKeys)
+const defaultCollapsed = new Set<FilSectionKey>(['recent'])
 
-function stored(): FilSectionKey[] {
+function legacyCollapsed(): Set<FilSectionKey> | null {
   try {
-    const value = JSON.parse(localStorage.getItem(storageKey) ?? 'null')
-    return Array.isArray(value) ? value.filter((item): item is FilSectionKey => sectionKeys.has(item)) : [...defaultCollapsed]
+    const raw = localStorage.getItem(legacyStorageKey)
+    if (raw === null)
+      return null
+    const value = JSON.parse(raw)
+    return Array.isArray(value)
+      ? new Set(value.filter((item): item is FilSectionKey => sectionKeySet.has(item)))
+      : null
   }
   catch {
-    return [...defaultCollapsed]
+    return null
   }
+}
+
+function migrateLegacyIfNeeded() {
+  const legacy = legacyCollapsed()
+  if (!legacy)
+    return
+  try {
+    for (const key of sectionKeys) {
+      if (localStorage.getItem(`${sectionKeyPrefix}${key}`) === null)
+        localStorage.setItem(`${sectionKeyPrefix}${key}`, legacy.has(key) ? '1' : '0')
+    }
+
+    localStorage.removeItem(legacyStorageKey)
+  }
+  catch {}
+}
+
+function readSectionCollapsed(key: FilSectionKey, fallback: Set<FilSectionKey>): boolean {
+  try {
+    const value = localStorage.getItem(`${sectionKeyPrefix}${key}`)
+    if (value === '1')
+      return true
+    if (value === '0')
+      return false
+  }
+  catch {}
+
+  return fallback.has(key)
+}
+
+function stored(): FilSectionKey[] {
+  migrateLegacyIfNeeded()
+  const fallback = legacyCollapsed() ?? defaultCollapsed
+  return sectionKeys.filter(key => readSectionCollapsed(key, fallback))
 }
 
 /** The Fil sections folded on this device; Recent starts folded so what needs action stays in view. */
@@ -22,10 +62,8 @@ export const collapsedFilSections = ref<FilSectionKey[]>(stored())
 
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
-    if (event.key === null || event.key === storageKey) {
-      storageWriteFailed = false
+    if (event.key === null || event.key === legacyStorageKey || event.key.startsWith(sectionKeyPrefix))
       collapsedFilSections.value = stored()
-    }
   })
 }
 
@@ -35,12 +73,18 @@ export interface FilFilterSelection {
   direction: 'forward' | 'backward' | 'none'
 }
 
+export interface FilScrollAnchor {
+  key: string
+  offset: number
+}
+
 /** Shared Fil filter and scroll state so crossing the 640 px layout switch preserves them. */
 export const filFilter = ref('')
 export const filSearchOpen = ref(false)
 export const filSearchFocused = ref(false)
 export const filSearchSelection = ref<FilFilterSelection | null>(null)
 export const filScrollTop = ref(0)
+export const filScrollAnchor = ref<FilScrollAnchor | null>(null)
 
 export function resetFilView() {
   filFilter.value = ''
@@ -48,24 +92,22 @@ export function resetFilView() {
   filSearchFocused.value = false
   filSearchSelection.value = null
   filScrollTop.value = 0
+  filScrollAnchor.value = null
   rememberWorkspacePath('/')
 }
 
 export function setFilSectionCollapsed(key: FilSectionKey, collapse: boolean) {
-  const base = storageWriteFailed ? collapsedFilSections.value : stored()
-  const next = collapse
-    ? (base.includes(key) ? base : [...base, key])
-    : base.filter(item => item !== key)
-
+  migrateLegacyIfNeeded()
   try {
-    localStorage.setItem(storageKey, JSON.stringify(next))
-    storageWriteFailed = false
+    localStorage.setItem(`${sectionKeyPrefix}${key}`, collapse ? '1' : '0')
+    collapsedFilSections.value = stored()
+    return
   }
-  catch {
-    storageWriteFailed = true
-  }
+  catch {}
 
-  collapsedFilSections.value = next
+  collapsedFilSections.value = collapse
+    ? (collapsedFilSections.value.includes(key) ? collapsedFilSections.value : [...collapsedFilSections.value, key])
+    : collapsedFilSections.value.filter(item => item !== key)
 }
 
 export function toggleFilSection(key: FilSectionKey) {
