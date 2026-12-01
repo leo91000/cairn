@@ -462,6 +462,8 @@ class McpModelTest {
         assertNull(savedMcpPageEdit(McpPageEdit(baseline, groupedHeader)))
         val commandWithKey = command.copy(args = listOf("server.js", "V3dvZGZkbmdwMDM4/x3cN4=="))
         assertNull(savedMcpPageEdit(McpPageEdit(baseline, commandWithKey)))
+        val unpaddedKey = command.copy(args = listOf("server.js", "AQIDBP///wgJCgsMDQ4PEA"))
+        assertNull(savedMcpPageEdit(McpPageEdit(baseline, unpaddedKey)))
         val databaseCommand =
             command.copy(
                 args = listOf("db-mcp.js", "postgresql://alice:fixture@db.example.test/app")

@@ -83,6 +83,11 @@ class McpInputTest {
             program("npx -y @example/mcp --config=alpha"),
             program("npx -y @example/mcp --config=beta"),
         )
+        assertEquals(program("npx -y @example/mcp"), program("npx --yes @example/mcp"))
+        assertFalse(
+            program("npx --package -y mcp-server") == program("npx --package --yes mcp-server")
+        )
+        assertFalse(program("npx -y @example/mcp") == program("npx @example/mcp"))
         assertEquals(
             program("npx -y @modelcontextprotocol/server-filesystem \"/home/me/My Notes\""),
             program("npx -y @modelcontextprotocol/server-filesystem \"/home/me/Other Notes\""),
@@ -402,6 +407,7 @@ class McpInputTest {
                 """{"mcpServers":{"a":{"command":"npx","env":{"TOKEN":"<YOUR_TOKEN>"}}}}""",
                 """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"Authorization":"Bearer ${'$'}{TOKEN}"}}}}""",
                 "npx -y @modelcontextprotocol/server-filesystem /home/me/notes",
+                "node /home/me/project123/tools/server.ts",
                 "uvx mcp-server-time --local-timezone Europe/Paris",
                 "npx -y @upstash/context7-mcp --api-key <YOUR_API_KEY>",
                 "https://mcp.example.com/v1/mcp",
@@ -483,6 +489,8 @@ class McpInputTest {
         assertNull(savedMcpPaste("node -- DEMO12345678901234567890"))
         assertEquals("Node", command("node -- V3dvZGZkbmdwMDM4/x3cN4==").name)
         assertNull(savedMcpPaste("node -- V3dvZGZkbmdwMDM4/x3cN4=="))
+        assertEquals("Node", command("node -- AQIDBP///wgJCgsMDQ4PEA").name)
+        assertNull(savedMcpPaste("node -- AQIDBP///wgJCgsMDQ4PEA"))
     }
 
     @Test

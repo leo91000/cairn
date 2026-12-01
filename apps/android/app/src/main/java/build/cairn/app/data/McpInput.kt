@@ -303,6 +303,7 @@ private fun programArgumentIndex(
     args: List<String>,
     option: (String) -> InterpreterOption?,
     diagnostics: MutableSet<Int>? = null,
+    onSwitch: ((String, Int) -> Unit)? = null,
 ): Int {
     var index = 0
     while (index < args.size) {
@@ -316,7 +317,7 @@ private fun programArgumentIndex(
                 if (index + 1 >= args.size) return -1
                 index++
             }
-            InterpreterOption.Switch -> Unit
+            InterpreterOption.Switch -> onSwitch?.invoke(arg, index)
             InterpreterOption.Diagnostic -> diagnostics?.add(index)
             null -> return -1
         }
@@ -524,15 +525,22 @@ private fun commandArguments(server: McpDraft): List<String> {
     if (hasSubcommand || launcher in PROGRAM_LAUNCHERS) {
         val start = if (hasSubcommand) subcommandIndex + 1 else 0
         val option = if (launcher == "pnpm") ::pnpmOption else ::packageOption
-        val offset = programArgumentIndex(server.args.drop(start), option)
+        val shortYes = mutableSetOf<Int>()
+        val offset =
+            programArgumentIndex(server.args.drop(start), option) { arg, index ->
+                if (launcher == "npx" && arg == "-y") shortYes.add(start + index + 1)
+            }
         val target = start + offset
         if (offset >= 0 && target < server.args.size && !delegatesProgram(server.args[target])) {
             val tail = server.args.drop(target + 1)
             if (tail.firstOrNull()?.let(::delegatesProgram) == true) return tokens
+            val identity =
+                if (shortYes.isEmpty()) tokens
+                else tokens.mapIndexed { index, token -> if (index in shortYes) "--yes" else token }
             val pnpmExec = launcher == "pnpm" && subcommand == "exec"
             val namedNpxPackage =
                 launcher == "npx" && NAMED_NPM_PACKAGE.matches(server.args[target])
-            if (pnpmExec || namedNpxPackage) return tokens.take(target + 2)
+            if (pnpmExec || namedNpxPackage) return identity.take(target + 2)
 
             // npx passes later flags to the program. Other package runners may still use them.
             val lateOptions = if (launcher == "npx") emptyList() else tail.takeWhile { it != "--" }
@@ -543,7 +551,7 @@ private fun commandArguments(server: McpDraft): List<String> {
                 }
             ) {
                 val operands = tail.takeWhile { !it.startsWith('-') }
-                return tokens.take(target + 2 + operands.size)
+                return identity.take(target + 2 + operands.size)
             }
         }
         return tokens
@@ -1058,12 +1066,14 @@ private val BASE64_KEY_CHARACTERS = Regex("[A-Za-z0-9+/]+={0,2}")
  * A value shaped like a generated key, including JWT and Base64 characters. The manager's anonymous
  * probe uses the same conservative check for URL paths.
  */
-private fun looksLikeKey(value: String) =
-    value.length >= 20 &&
-        (KEY_CHARACTERS.matches(value) ||
-            (value.length % 4 == 0 && BASE64_KEY_CHARACTERS.matches(value))) &&
+private fun looksLikeKey(value: String): Boolean {
+    val remainder = value.length % 4
+    val base64Length = remainder == 0 || (!value.endsWith('=') && remainder != 1)
+    return value.length >= 20 &&
+        (KEY_CHARACTERS.matches(value) || (base64Length && BASE64_KEY_CHARACTERS.matches(value))) &&
         value.any { it.isDigit() } &&
         value.any { it.isLetter() }
+}
 
 private fun urlHoldsSecret(value: String): Boolean {
     value.toHttpUrlOrNull()?.let { url ->

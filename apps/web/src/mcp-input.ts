@@ -106,7 +106,9 @@ function hostName(url: string) {
 }
 
 function confidentialNamePart(value: string) {
-  const keyCharacters = /^[\w.~+%=-]+$/.test(value) || (value.length % 4 === 0 && /^[a-z0-9+/]+={0,2}$/i.test(value))
+  const remainder = value.length % 4
+  const base64Length = remainder === 0 || (!value.endsWith('=') && remainder !== 1)
+  const keyCharacters = /^[\w.~+%=-]+$/.test(value) || (base64Length && /^[a-z0-9+/]+={0,2}$/i.test(value))
   const generatedKey = value.length >= 20 && keyCharacters && /[a-z]/i.test(value) && /\d/.test(value)
   return /^[a-z][\w+.-]*:\/\//i.test(value) || /authorization:|^bearer\s/i.test(value)
     || /^[A-Z_]\w*=/i.test(value) || generatedKey
@@ -135,7 +137,12 @@ const OPAQUE_LAUNCHERS = new Set(['bash', 'busybox', 'cmd', 'command', 'corepack
 
 type InterpreterOption = 'program' | 'next-program' | 'value' | 'switch' | 'diagnostic'
 
-function programArgumentIndex(args: string[], option: (arg: string) => InterpreterOption | undefined, diagnostics?: Set<number>) {
+function programArgumentIndex(
+  args: string[],
+  option: (arg: string) => InterpreterOption | undefined,
+  diagnostics?: Set<number>,
+  onSwitch?: (arg: string, index: number) => void,
+) {
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!
     if (arg === '--')
@@ -154,7 +161,9 @@ function programArgumentIndex(args: string[], option: (arg: string) => Interpret
       case 'diagnostic':
         diagnostics?.add(index)
         break
-      case 'switch': break
+      case 'switch':
+        onSwitch?.(arg, index)
+        break
       default: return -1
     }
   }
@@ -297,15 +306,20 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
   if (hasSubcommand || PROGRAM_LAUNCHERS.has(launcher)) {
     const start = hasSubcommand ? subcommandIndex + 1 : 0
     const option = launcher === 'pnpm' ? pnpmOption : packageOption
-    const offset = programArgumentIndex(args.slice(start), option)
+    const shortYes = new Set<number>()
+    const offset = programArgumentIndex(args.slice(start), option, undefined, (arg, index) => {
+      if (launcher === 'npx' && arg === '-y')
+        shortYes.add(start + index + 1)
+    })
     const target = start + offset
     if (offset >= 0 && target < args.length && !delegatesProgram(args[target]!)) {
       const tail = args.slice(target + 1)
       if (tail[0] && delegatesProgram(tail[0]))
         return tokens
+      const identity = shortYes.size ? tokens.map((token, index) => shortYes.has(index) ? '--yes' : token) : tokens
       const pnpmExec = launcher === 'pnpm' && subcommand === 'exec'
       if (pnpmExec || (launcher === 'npx' && NAMED_NPM_PACKAGE.test(args[target]!)))
-        return tokens.slice(0, target + 2)
+        return identity.slice(0, target + 2)
 
       // npx passes later flags to the program. Other package runners may still use them.
       for (const arg of launcher === 'npx' ? [] : tail) {
@@ -319,7 +333,7 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
       // Other launchers can read a nested target from their first operands.
       const firstOption = tail.findIndex(arg => arg.startsWith('-'))
       const operands = firstOption < 0 ? tail.length : firstOption
-      return tokens.slice(0, target + 2 + operands)
+      return identity.slice(0, target + 2 + operands)
     }
 
     return tokens

@@ -44,6 +44,9 @@ it('distinguishes command programs while allowing flag edits on the same target'
   expect(program('node --print --eval=first')).not.toBe(program('node --print --eval=second'))
   expect(program('npm exec mcp-server --package=alpha')).not.toBe(program('npm exec mcp-server --package=beta'))
   expect(program('npx -y @example/mcp --config=alpha')).toBe(program('npx -y @example/mcp --config=beta'))
+  expect(program('npx -y @example/mcp')).toBe(program('npx --yes @example/mcp'))
+  expect(program('npx --package -y mcp-server')).not.toBe(program('npx --package --yes mcp-server'))
+  expect(program('npx -y @example/mcp')).not.toBe(program('npx @example/mcp'))
   expect(program('npx -y @modelcontextprotocol/server-filesystem "/home/me/My Notes"')).toBe(program('npx -y @modelcontextprotocol/server-filesystem "/home/me/Other Notes"'))
   expect(program('npx -y --package=alpha mcp-server')).not.toBe(program('npx -y --package=beta mcp-server'))
   expect(program('pnpm exec service-mcp --config=alpha')).toBe(program('pnpm exec service-mcp --config=beta'))
@@ -173,6 +176,9 @@ describe('parseMcpInput', () => {
       draft: { name: 'Node' },
     })
     expect(parseMcpInput('node -- V3dvZGZkbmdwMDM4/x3cN4==')).toMatchObject({
+      draft: { name: 'Node' },
+    })
+    expect(parseMcpInput('node -- AQIDBP///wgJCgsMDQ4PEA')).toMatchObject({
       draft: { name: 'Node' },
     })
     expect(parseMcpInput('/tmp/abc123def456ghi789jkl012')).toMatchObject({
