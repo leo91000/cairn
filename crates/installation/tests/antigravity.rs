@@ -1593,6 +1593,82 @@ async fn setup_failure_keeps_the_unsent_input_available_for_explicit_acp_resume(
 }
 
 #[tokio::test]
+async fn manual_acp_resume_sends_proven_unstarted_input_in_a_saved_session() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let mut previous = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:accept-acp-steer Prepare a session.",
+    );
+    previous["execution"]["messageId"] = "prior".into();
+    let (result, events) = run(&s, previous).await;
+    result.unwrap();
+
+    let original = "fixture:accept-acp-steer Handle a new input.";
+    let mut input = plan(&root, "gemini-4-neon-high", original);
+    input["sessionId"] = thread(&events).into();
+    input["execution"]["recovery"] = true.into();
+    input["antigravityManualResume"] = true.into();
+    input["antigravityInputNeverStarted"] = true.into();
+    input["execution"]["attachments"] = json!([{
+        "id": uuid::Uuid::new_v4(), "kind": "file", "name": "unstarted-notes.md",
+    }]);
+
+    let (result, events) = run(&s, input).await;
+
+    result.unwrap();
+    assert!(delivered(&events, "initial"));
+    let prompts = records(root.path(), "acp_prompt");
+    assert_eq!(prompts.len(), 2);
+    let sent = text(&prompts[1], "text");
+    assert!(sent.starts_with(original) && sent.contains("unstarted-notes.md"));
+    assert_eq!(prompts[0]["sessionId"], prompts[1]["sessionId"]);
+}
+
+#[tokio::test]
+async fn acp_side_question_rejects_a_partial_answer_with_stderr_failure() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let home = native_home(&s);
+    let input = plan(&root, "gemini-4-neon-high", "fixture:hold-main-for-side");
+
+    let (result, events) = run_with(&s, input, |event| {
+        if event["type"] == "thread.started" {
+            let directory = home.join(".gemini/antigravity-cli/conversations");
+            std::fs::create_dir_all(&directory).unwrap();
+            rusqlite::Connection::open(directory.join(format!("{}.db", text(event, "thread_id"))))
+                .unwrap()
+                .execute_batch("CREATE TABLE fixture (id INTEGER)")
+                .unwrap();
+            write_inbox(
+                &root,
+                &json!([{
+                    "id": "side-message",
+                    "sideQuestion": { "id": "side-1", "text": "fixture:side-stderr-quota" },
+                }]),
+            );
+        }
+    })
+    .await;
+
+    result.unwrap();
+    let failure = events
+        .iter()
+        .find(|e| e["type"] == "chat.side.failed")
+        .unwrap();
+    assert_eq!(failure["sideQuestionId"], "side-1");
+    assert!(text(failure, "error").contains("could not answer"));
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == "chat.side.answered" || e["type"] == "turn.failed")
+    );
+}
+
+#[tokio::test]
 async fn acp_projects_native_file_paths_without_recording_the_bodies() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;

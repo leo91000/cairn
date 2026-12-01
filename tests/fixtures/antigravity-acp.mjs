@@ -77,6 +77,20 @@ async function main() {
           continue
         }
 
+        if (text.includes('fixture:side-stderr-quota')) {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial side text' } })
+          process.stderr.write(`AGY_ERROR: ${JSON.stringify({ ...capacity, reason: 'QUOTA_EXHAUSTED' })}\n`)
+          respond({ stopReason: 'end_turn' })
+          continue
+        }
+
+        if (text.includes('fixture:hold-main-for-side')) {
+          await new Promise(resolve => setTimeout(resolve, 1500))
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Main answer' } })
+          respond({ stopReason: 'end_turn' })
+          continue
+        }
+
         const hold = () => {
           interruptedPrompt = {
             id: request.id,

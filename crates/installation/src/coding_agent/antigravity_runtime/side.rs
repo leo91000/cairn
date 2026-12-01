@@ -3,7 +3,9 @@
 //! refused, then the copy is deleted. The running turn and its history are untouched.
 use super::{
     hook::Mode,
-    turn::{Group, emit, launch, read_line, read_line_bytes},
+    turn::{
+        Group, ProviderDiagnostic, apply_acp_stderr, drain_provider_stderr, emit, launch, read_line,
+    },
 };
 use crate::{
     config::Config,
@@ -224,25 +226,33 @@ impl Task {
         .await?;
         let mut group = Group::of(&child);
         // An undrained stderr pipe would block `agy` once it fills.
-        let mut stderr = child.stderr.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (error_tx, mut errors) = mpsc::channel(8);
         let worker_stderr = Arc::new(super::acp::WorkerStderr::default());
-        let capture = worker_stderr.clone();
-        let drain = tokio::spawn(async move {
-            if use_acp {
-                let mut reader = BufReader::new(stderr);
-                while let Ok(Some(line)) = read_line_bytes(&mut reader).await {
-                    capture.record(&line);
-                }
-            } else {
+        let drain = if use_acp {
+            tokio::spawn(drain_provider_stderr(
+                stderr,
+                Some(worker_stderr.clone()),
+                error_tx,
+            ))
+        } else {
+            tokio::spawn(async move {
+                let mut stderr = stderr;
                 let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-            }
-        });
+            })
+        };
         let prompt = format!(
             "Side question about this conversation. Answer briefly from the conversation so far. Tools are unavailable, and neither the question nor the answer is added to the conversation.\n\n{question}"
         );
         let outcome = if use_acp {
-            self.acp_answer(&mut child, &credentials, &prompt, worker_stderr)
-                .await
+            self.acp_answer(
+                &mut child,
+                &credentials,
+                &prompt,
+                worker_stderr,
+                &mut errors,
+            )
+            .await
         } else {
             let stdin = child.stdin.take().unwrap();
             let stdout = child.stdout.take().unwrap();
@@ -260,6 +270,7 @@ impl Task {
         credentials: &Value,
         prompt: &str,
         stderr: Arc<super::acp::WorkerStderr>,
+        errors: &mut mpsc::Receiver<ProviderDiagnostic>,
     ) -> Result<String> {
         let mut session = super::acp::Session::open(
             child,
@@ -273,10 +284,12 @@ impl Task {
         let prepared = session
             .prepare_prompt(prompt, &Value::Null, Path::new(""))
             .await?;
+        while errors.try_recv().is_ok() {}
         session.dispatch(prepared).await?;
         while let Some(message) = session.receive().await? {
             for event in session.events(message).await? {
-                if let super::acp::Event::Result { result, .. } = event {
+                if let super::acp::Event::Result { mut result, .. } = event {
+                    apply_acp_stderr(&mut result, errors).await;
                     return side_answer(&result);
                 }
             }

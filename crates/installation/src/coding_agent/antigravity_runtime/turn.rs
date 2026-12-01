@@ -1333,6 +1333,7 @@ async fn execute(
         return report_unconfirmed_acp(&events).await;
     }
     let continue_saved_session = manual_resume
+        && !input_never_started
         && !prepared_input
         && !saved
             .as_ref()
@@ -1460,33 +1461,11 @@ async fn execute(
         // queued message's failure cannot overwrite the preceding result.
         let (error_tx, mut error_rx) = mpsc::channel::<ProviderDiagnostic>(8);
         let worker_stderr = Arc::new(acp::WorkerStderr::default());
-        let capture = worker_stderr.clone();
-        let drain = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            loop {
-                let line = match read_line_bytes(&mut reader).await {
-                    Ok(Some(line)) => line,
-                    Ok(None) => break,
-                    Err(_) => {
-                        let _ = error_tx.send(Err(())).await;
-                        break;
-                    }
-                };
-                if use_acp {
-                    capture.record(&line);
-                }
-                let line = line_text(&line);
-                let line = line.trim_start();
-                if line.starts_with("AGY_ERROR:")
-                    && error_tx
-                        .send(parse_agy_error(line).ok_or(()))
-                        .await
-                        .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        let drain = tokio::spawn(drain_provider_stderr(
+            stderr,
+            use_acp.then(|| worker_stderr.clone()),
+            error_tx,
+        ));
         // Keep partial lines even as the execution polls its inbox and timers.
         let (line_tx, mut lines) = mpsc::channel::<Result<String>>(64);
         let (transport, reader) = if use_acp {
@@ -1742,13 +1721,41 @@ async fn await_paid_init(
         .map_err(|_| Error::unavailable("Antigravity timed out confirming the saved session."))?
 }
 
-type ProviderDiagnostic = std::result::Result<Value, ()>;
+pub(super) type ProviderDiagnostic = std::result::Result<Value, ()>;
 
 #[derive(Default)]
-struct DiagnosticRead {
+pub(super) struct DiagnosticRead {
     error: Option<Value>,
     damaged: bool,
     timed_out: bool,
+}
+
+pub(super) async fn drain_provider_stderr(
+    stderr: tokio::process::ChildStderr,
+    capture: Option<Arc<acp::WorkerStderr>>,
+    errors: mpsc::Sender<ProviderDiagnostic>,
+) {
+    let mut reader = BufReader::new(stderr);
+    loop {
+        let line = match read_line_bytes(&mut reader).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(_) => {
+                let _ = errors.send(Err(())).await;
+                break;
+            }
+        };
+        if let Some(capture) = &capture {
+            capture.record(&line);
+        }
+        let line = line_text(&line);
+        let line = line.trim_start();
+        if line.starts_with("AGY_ERROR:")
+            && errors.send(parse_agy_error(line).ok_or(())).await.is_err()
+        {
+            break;
+        }
+    }
 }
 
 impl DiagnosticRead {
@@ -1799,6 +1806,23 @@ async fn receive_acp_diagnostics(
     })
     .await;
     result
+}
+
+pub(super) async fn apply_acp_stderr(
+    result: &mut Value,
+    errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+) -> DiagnosticRead {
+    // An empty end_turn can be agy's only ACP reply to a provider error.
+    let wait = if result["status"] == "ERROR" || text(result, "response").is_empty() {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(50)
+    };
+    let structured = receive_acp_diagnostics(errors, wait).await;
+    if structured.error.is_some() || structured.damaged {
+        result["status"] = "ERROR".into();
+    }
+    structured
 }
 
 async fn drive_acp(
@@ -1881,19 +1905,7 @@ async fn drive_acp(
                             diagnostic,
                             acknowledged,
                         } => {
-                            // An empty end_turn can be agy's only ACP reply to a
-                            // provider error. Give its stderr the full window.
-                            let wait = if result["status"] == "ERROR"
-                                || text(&result, "response").is_empty()
-                            {
-                                Duration::from_secs(1)
-                            } else {
-                                Duration::from_millis(50)
-                            };
-                            let structured = receive_acp_diagnostics(errors, wait).await;
-                            if structured.error.is_some() || structured.damaged {
-                                result["status"] = "ERROR".into();
-                            }
+                            let structured = apply_acp_stderr(&mut result, errors).await;
                             // A structured diagnostic must substantiate the refusal
                             // on its own unless stderr also verified the ACP warning.
                             let native_error = structured.verified_error();
