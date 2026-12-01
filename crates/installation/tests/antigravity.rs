@@ -2424,12 +2424,12 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
     let (result, events) = run(&s, input.clone()).await;
     assert_eq!(
         result.unwrap_err().code.as_deref(),
-        Some("antigravity_acp_unconfirmed")
+        Some("antigravity_acp_refusal_confirmed")
     );
     assert!(
         events
             .iter()
-            .any(|e| e["error"]["requiresFreshInput"] == true)
+            .any(|e| e["type"] == "turn.failed" && e["error"]["requiresFreshInput"] != true)
     );
     assert_eq!(requests.lock().unwrap().len(), count);
 

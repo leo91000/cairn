@@ -1048,9 +1048,19 @@ async fn execute(
     if let Some(receipt) = saved.as_ref().filter(|receipt| {
         receipt.acp && !retry_authorized && !acp_manual_resume && !receipt.submissions.is_empty()
     }) {
-        // A crash between an ACP request and its response leaves no durable
-        // request ID at the agent. Restore confirmed deliveries, never resend.
+        // The adapter receipt alone cannot authorize another prompt. A terminal
+        // refusal may have reached disk before the manager observed its event.
         receipt.replay_deliveries(&events).await?;
+        if receipt.acp_refusal_confirmed {
+            return failure::report(
+                &events,
+                json!({
+                    "code": "antigravity_acp_refusal_confirmed",
+                    "message": "Antigravity refused the last request. Resume the conversation to continue.",
+                }),
+            )
+            .await;
+        }
         return failure::report(
             &events,
             json!({
