@@ -745,6 +745,8 @@ impl Controller {
     }
 
     pub(super) async fn stop_attempt(&self, id: &str) -> Result<()> {
+        use crate::background_jobs::controller::UNSTARTED_TURN_FILE;
+
         uuid(id)?;
         // Publish cancellation before waiting for an admission that may itself
         // be waiting for storage. Its waiter observes this durable marker.
@@ -761,9 +763,6 @@ impl Controller {
                 "Could not persist the native stop marker.",
             ));
         }
-        {
-            let _admission = self.admission.lock().await;
-        }
         // A dropped request may interrupt the drain, but must still stop the
         // owned unit through its existing attempt cancellation token.
         let _stop_on_drop = self
@@ -775,8 +774,13 @@ impl Controller {
         if !self.stop.is_cancelled() {
             let control = self.environments.lock().await.get(id).cloned();
             if let Some(control) = control {
-                control.drain_antigravity_stop().await;
+                control
+                    .drain_antigravity_stop_to(&self.file(id, UNSTARTED_TURN_FILE))
+                    .await;
             }
+        }
+        {
+            let _admission = self.admission.lock().await;
         }
         self.stop_admitted(id).await
     }

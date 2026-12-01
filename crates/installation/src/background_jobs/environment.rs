@@ -42,6 +42,24 @@ type Preparation = Pin<Box<dyn Future<Output = Result<Launch>> + Send>>;
 struct TurnStop {
     cancel: CancellationToken,
     graceful: CancellationToken,
+    unstarted_output: Option<String>,
+}
+
+fn unstarted_turn_output(plan: &Value) -> Option<String> {
+    let chat = &plan["chat"];
+    if chat["provider"] != "antigravity" {
+        return None;
+    }
+    let attempt = chat["attemptId"].as_str()?;
+    let message = chat["execution"]["messageId"].as_str()?;
+    let output = serde_json::json!({
+        "type": "antigravity.stop_disposition",
+        "attemptId": attempt,
+        "messageId": message,
+        "requiresFreshInput": false,
+        "inputNeverStarted": true,
+    });
+    Some(STANDARD.encode(format!("{output}\n")))
 }
 
 /// Pin the managed credential directory before a provider can change paths.
@@ -271,7 +289,8 @@ pub async fn serve(
                                         wire::write(&mut write, &Event::TurnStarted { turn_id: turn_id.clone() }).await?;
                                         turn_stop = TurnStop {
                                             cancel: lifetime.child_token(),
-                                            ..TurnStop::default()
+                                            graceful: CancellationToken::new(),
+                                            unstarted_output: unstarted_turn_output(&plan),
                                         };
                                         let helper = spawn_turn((command, credentials), &executable, deadline, turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
                                         turn = Some((turn_id.clone(), helper));
@@ -401,12 +420,37 @@ fn spawn_turn(
     Ok(tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
         let mut control = control;
-        let delivered = tokio::select! {
+        let body = tokio::select! {
             () = stop.cancel.cancelled() => Err(std::io::Error::other("Provider launch cancelled")),
-            result = async {
-                control.write_all(&encoded).await?;
-                control.write_all(b"\n").await
-            } => result,
+            result = control.write_all(&encoded) => result,
+        };
+        if stop.cancel.is_cancelled()
+            && let Some(data) = stop.unstarted_output.as_ref()
+        {
+            // The helper cannot launch without the terminating newline.
+            let _ = control.shutdown().await;
+            child.kill().await?;
+            stdin.abort();
+            events
+                .send(Event::Output {
+                    turn_id: turn_id.clone(),
+                    stderr: false,
+                    data: data.clone(),
+                })
+                .await
+                .map_err(Error::internal)?;
+            events
+                .send(Event::TurnFinished { turn_id, code: 143 })
+                .await
+                .map_err(Error::internal)?;
+            return Ok(());
+        }
+        let delivered = match body {
+            Ok(()) => tokio::select! {
+                () = stop.cancel.cancelled() => Err(std::io::Error::other("Provider launch cancelled")),
+                result = control.write_all(b"\n") => result,
+            },
+            Err(error) => Err(error),
         };
         if delivered.is_err() {
             poisoned.cancel();
@@ -473,6 +517,19 @@ fn spawn_turn(
         if !closed {
             poisoned.cancel();
         }
+        let no_spawn = closed
+            && receipt.as_ref().is_some_and(|receipt| {
+                receipt.stopped && receipt.exit_code.is_none() && receipt.signal.is_none()
+            });
+        let unstarted = if no_spawn {
+            stop.unstarted_output.map(|data| Event::Output {
+                turn_id: turn_id.clone(),
+                stderr: false,
+                data,
+            })
+        } else {
+            None
+        };
         let event = match closed {
             true => Event::TurnFinished { turn_id, code },
             _ => Event::TurnFailed {
@@ -484,8 +541,14 @@ fn spawn_turn(
                 },
             },
         };
+        let forwarding = async {
+            if let Some(unstarted) = unstarted {
+                events.send(unstarted).await?;
+            }
+            events.send(event).await
+        };
         let delivered = matches!(
-            tokio::time::timeout(Duration::from_secs(2), events.send(event)).await,
+            tokio::time::timeout(Duration::from_secs(2), forwarding).await,
             Ok(Ok(()))
         );
         if !delivered {
@@ -528,6 +591,59 @@ async fn forward(
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopped_launch_reports_that_the_provider_wrapper_never_started() {
+        let directory = tempfile::tempdir().unwrap();
+        let plan = serde_json::json!({
+            "chat": { "provider": "antigravity", "attemptId": "execution", "execution": { "messageId": "input" } },
+        });
+        let stop = TurnStop {
+            unstarted_output: unstarted_turn_output(&plan),
+            ..TurnStop::default()
+        };
+        stop.cancel.cancel();
+        let launch = Launch {
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            cwd: directory.path().into(),
+            environment: crate::process::Environment::new(),
+            prompt: String::new(),
+        };
+        let (events, mut output) = mpsc::channel(4);
+        let poisoned = CancellationToken::new();
+        let turn = spawn_turn(
+            (launch, TurnCredentials(None)),
+            &std::env::current_exe().unwrap(),
+            super::super::process::boot_ms().unwrap() + 5000,
+            "provider-turn".into(),
+            events,
+            stop,
+            poisoned.clone(),
+        )
+        .unwrap();
+
+        turn.await.unwrap().unwrap();
+
+        let Some(Event::Output {
+            turn_id,
+            data,
+            stderr: false,
+        }) = output.recv().await
+        else {
+            panic!("expected unstarted provider proof");
+        };
+        assert_eq!(turn_id, "provider-turn");
+        let proof: Value = serde_json::from_slice(&STANDARD.decode(data).unwrap()).unwrap();
+        assert_eq!(proof["attemptId"], "execution");
+        assert_eq!(proof["messageId"], "input");
+        assert_eq!(proof["inputNeverStarted"], true);
+        assert!(matches!(
+            output.recv().await,
+            Some(Event::TurnFinished { code: 143, .. })
+        ));
+        assert!(!poisoned.is_cancelled());
+    }
 
     #[test]
     fn manages_claude_credentials_after_switching_a_retained_firecracker_home() {

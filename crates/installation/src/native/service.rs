@@ -686,6 +686,18 @@ impl Controller {
         let result = self.start_observed(id, &mut observation).await;
         if result.is_err() {
             observation.rejected();
+            if !self.active.lock().await.contains_key(id) {
+                let control = self.environments.lock().await.remove(id);
+                if self.file(id, "stopped").exists()
+                    && let Some(control) = control
+                {
+                    control
+                        .drain_antigravity_stop_to(
+                            &self.file(id, crate::background_jobs::controller::UNSTARTED_TURN_FILE),
+                        )
+                        .await;
+                }
+            }
         }
         result
     }
@@ -714,6 +726,10 @@ impl Controller {
         let trace = observation.trace();
         trace.phase(Phase::Plan);
         let plan = self.plan(id).await?;
+        if plan["environmentProtocol"] == 1 {
+            let control = crate::background_jobs::controller::Control::for_plan(plan.clone());
+            self.environments.lock().await.insert(id.into(), control);
+        }
         super::cleanup::check(&self.state, text(&plan, "runId"))?;
         observation.context(text(&plan, "runId"), plan["runtimeId"].as_str());
         mode::check_plan(&*self.mode.lock().await, &plan)?;
@@ -744,6 +760,9 @@ impl Controller {
         trace.phase(Phase::WorkspaceOwnership);
         let owner =
             Arc::new(workspace::execution_ownership(&self.state, text(&plan, "runId")).await?);
+        if self.file(id, "stopped").exists() {
+            return Err(Error::conflict("Attempt stopped during preparation."));
+        }
         let stop = self.stop.child_token();
         let live_access = Arc::new(Mutex::new(()));
         atomic_write(&self.file(id, "run"), text(&plan, "runId").as_bytes()).await?;
@@ -761,10 +780,6 @@ impl Controller {
                 live_access: live_access.clone(),
             },
         );
-        if plan["environmentProtocol"] == 1 {
-            let control = crate::background_jobs::controller::Control::for_plan(plan.clone());
-            self.environments.lock().await.insert(id.into(), control);
-        }
         self.capacity.lock().await.register(
             id,
             text(&plan, "runId"),

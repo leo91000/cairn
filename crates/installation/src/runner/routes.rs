@@ -349,15 +349,23 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
             Ok(Json(environment.request(request).await?).into_response())
         }
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
+            use crate::background_jobs::controller::{UNSTARTED_TURN_FILE, check_unstarted_turn};
+
             crate::validation::uuid(turn)?;
+            let starting = segments.last() == Some(&"start");
             let environment = broker
                 .active
                 .lock()
                 .await
                 .get(*id)
-                .map(|a| a.environment.clone())
-                .ok_or_else(|| turn_receipt_unavailable("Environment is not active."))?;
-            if segments.last() == Some(&"start") {
+                .map(|a| a.environment.clone());
+            let Some(environment) = environment else {
+                if starting {
+                    check_unstarted_turn(&broker.state_file(id, UNSTARTED_TURN_FILE), turn).await?;
+                }
+                return Err(turn_receipt_unavailable("Environment is not active."));
+            };
+            if starting {
                 match tokio::time::timeout(Duration::from_secs(20), environment.start_offset(turn))
                     .await
                 {

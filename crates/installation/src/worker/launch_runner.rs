@@ -58,8 +58,7 @@ impl Execution<'_> {
         let turn = launched_turn(self.run);
         self.checkpoint
             .update(|c| {
-                c.launched_turn_before = c.launched_turn.take();
-                c.launched_turn = turn;
+                c.record_launch(turn);
             })
             .await?;
         if paid_retry {
@@ -649,7 +648,9 @@ impl Execution<'_> {
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
                     c.codex_close_lease_until = None;
-                    c.record_launch(launched_turn.clone());
+                    if !self.retained {
+                        c.record_launch(launched_turn.clone());
+                    }
                     c.start_rejected = Some(false);
                     c.native_preparation_refused_at = None;
                     c.output_interrupted = None;

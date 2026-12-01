@@ -5,14 +5,42 @@ use super::{
 };
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify};
 
 pub(crate) const TURN_RECEIPT_TERMINAL: &str = "environment_turn_receipt_terminal";
 pub(crate) const ANTIGRAVITY_TURN_NOT_ADMITTED: &str = "antigravity_turn_not_admitted";
+pub(crate) const UNSTARTED_TURN_FILE: &str = "unstarted-turn";
 
 pub(crate) fn turn_receipt_unavailable(message: impl Into<String>) -> Error {
     Error::coded(503, TURN_RECEIPT_TERMINAL, message)
+}
+
+fn turn_not_admitted() -> Error {
+    Error::coded(
+        409,
+        ANTIGRAVITY_TURN_NOT_ADMITTED,
+        "Antigravity was stopped before the controller admitted its turn.",
+    )
+}
+
+pub(crate) async fn check_unstarted_turn(path: &Path, turn: &str) -> Result<()> {
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await;
+    if let Ok(file) = file
+        && file
+            .metadata()
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        && let Ok(raw) = crate::process::read_bounded(file, 36).await
+        && raw == turn.as_bytes()
+    {
+        return Err(turn_not_admitted());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,7 +71,7 @@ struct State {
     starts: HashMap<String, u64>,
     failure: Option<Error>,
     stopping: bool,
-    resume_requested: bool,
+    requested_turn: Option<String>,
     stopped_before_admission: Option<String>,
     canonical_plan: Option<serde_json::Value>,
     native_bindings: Vec<NativeBinding>,
@@ -178,9 +206,19 @@ impl Control {
         self.state.lock().await.canonical_plan = Some(plan);
     }
 
+    pub(crate) async fn drain_antigravity_stop_to(&self, path: &Path) {
+        if let Some(turn) = self.drain_antigravity_stop().await {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                crate::skills::atomic_write(path, turn.as_bytes()),
+            )
+            .await;
+        }
+    }
+
     /// Keep the controller's output reader alive until it has sealed the
     /// stopped Antigravity turn's log range. Hard retirement still follows.
-    pub(crate) async fn drain_antigravity_stop(&self) {
+    pub(crate) async fn drain_antigravity_stop(&self) -> Option<String> {
         let turn = {
             let mut state = self.state.lock().await;
             if state.failure.is_some()
@@ -189,26 +227,34 @@ impl Control {
                     .as_ref()
                     .is_some_and(|plan| plan["chat"]["provider"] == "antigravity")
             {
-                return;
+                return None;
             }
             state.stopping = true;
-            if !state.resume_requested && state.starts.is_empty() {
+            if state.requested_turn.is_none() && state.starts.is_empty() {
                 state.stopped_before_admission = state
                     .canonical_plan
                     .as_ref()
                     .and_then(|plan| plan["turnId"].as_str())
                     .map(str::to_owned);
                 self.changed.notify_waiters();
+                return state.stopped_before_admission.clone();
             }
             state
                 .starts
                 .keys()
                 .find(|turn| !state.turns.contains_key(*turn))
+                .or_else(|| {
+                    state
+                        .requested_turn
+                        .as_ref()
+                        .filter(|turn| !state.turns.contains_key(*turn))
+                })
                 .cloned()
         };
-        let Some(turn) = turn else { return };
+        let turn = turn?;
 
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), async {
+        let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+            self.start_offset(&turn).await?;
             self.request(Request::CancelTurn {
                 request_id: format!("stop-{turn}"),
                 turn_id: turn.clone(),
@@ -217,13 +263,11 @@ impl Control {
             self.wait(&turn).await
         })
         .await;
+        None
     }
 
     pub async fn request(&self, mut request: Request) -> Result<Event> {
-        let _transition = if matches!(
-            request,
-            Request::ResumeTurn { .. } | Request::CancelTurn { .. } | Request::Close { .. }
-        ) {
+        let _transition = if matches!(request, Request::ResumeTurn { .. } | Request::Close { .. }) {
             Some(self.transition.lock().await)
         } else {
             None
@@ -241,7 +285,7 @@ impl Control {
             {
                 return Err(Error::conflict("The execution environment is stopping."));
             }
-            if let Request::ResumeTurn { plan, .. } = &mut request {
+            if let Request::ResumeTurn { plan, turn_id, .. } = &mut request {
                 if state
                     .starts
                     .keys()
@@ -275,7 +319,7 @@ impl Control {
                 // Once a dispatch can leave this lock, a lost reply cannot
                 // prove that the provider never received the turn.
                 if state.channel.is_some() || state.guest_socket.is_some() {
-                    state.resume_requested = true;
+                    state.requested_turn = Some(turn_id.clone());
                 }
             }
             (
@@ -453,11 +497,7 @@ impl Control {
             {
                 let state = self.state.lock().await;
                 if state.stopped_before_admission.as_deref() == Some(turn) {
-                    return Err(Error::coded(
-                        409,
-                        ANTIGRAVITY_TURN_NOT_ADMITTED,
-                        "Antigravity was stopped before the controller admitted its turn.",
-                    ));
+                    return Err(turn_not_admitted());
                 }
                 if let Some(error) = &state.failure {
                     return Err(error.clone());
@@ -545,7 +585,7 @@ mod tests {
                 in_flight = Some((peer, events, request));
             }
 
-            control.drain_antigravity_stop().await;
+            let unstarted = control.drain_antigravity_stop().await;
             control.fail("Stopped".into()).await;
 
             let error = control.start_offset("turn").await.unwrap_err();
@@ -561,11 +601,89 @@ mod tests {
                     .code
                     .is_none()
             );
+            assert_eq!(unstarted.as_deref(), (!dispatch_started).then_some("turn"));
+            if let Some(turn) = unstarted {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join(UNSTARTED_TURN_FILE);
+                crate::skills::atomic_write(&path, turn.as_bytes())
+                    .await
+                    .unwrap();
+                drop(control);
+                let error = check_unstarted_turn(&path, &turn).await.unwrap_err();
+                assert_eq!(error.code.as_deref(), Some(ANTIGRAVITY_TURN_NOT_ADMITTED));
+                check_unstarted_turn(&path, "different-turn").await.unwrap();
+            }
             if let Some((peer, _, request)) = in_flight {
                 drop(peer);
                 assert!(request.await.unwrap().is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn antigravity_stop_drains_a_turn_seen_before_its_admission_acknowledgement() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let plan = serde_json::json!({
+            "id": "attempt", "runId": "run", "turnId": "turn",
+            "chat": { "provider": "antigravity" },
+        });
+        let control = Control::for_plan(plan.clone());
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        let launching = control.clone();
+        let admission = tokio::spawn(async move {
+            launching
+                .request(Request::ResumeTurn {
+                    request_id: "start".into(),
+                    turn_id: "turn".into(),
+                    plan,
+                })
+                .await
+        });
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        let request = wire::read(&mut read).await.unwrap().unwrap();
+        assert_eq!(request["operation"], "resume_turn");
+
+        let stopping = control.clone();
+        let drained = tokio::spawn(async move { stopping.drain_antigravity_stop().await });
+        tokio::task::yield_now().await;
+        assert!(!drained.is_finished());
+        control.begin("turn", 0).await.unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(1), wire::read(&mut read))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Request::CancelTurn {
+            turn_id,
+            request_id,
+        } = serde_json::from_value(request).unwrap()
+        else {
+            panic!("expected cancellation after the observed turn start");
+        };
+        assert_eq!(turn_id, "turn");
+        wire::write(&mut write, &Event::Accepted { request_id })
+            .await
+            .unwrap();
+        assert!(!admission.is_finished());
+        control.finished("attempt", "turn", 143, 128).await.unwrap();
+        assert!(drained.await.unwrap().is_none());
+        wire::write(
+            &mut write,
+            &Event::Accepted {
+                request_id: "start".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            admission.await.unwrap().unwrap(),
+            Event::Accepted { .. }
+        ));
     }
 
     #[tokio::test]
@@ -611,7 +729,7 @@ mod tests {
         assert!(!drained.is_finished());
 
         control.finished("attempt", "turn", 143, 128).await.unwrap();
-        drained.await.unwrap();
+        assert!(drained.await.unwrap().is_none());
         assert_eq!(control.wait("turn").await.unwrap().log_end, 128);
     }
 

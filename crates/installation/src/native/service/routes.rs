@@ -451,19 +451,23 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             serde_json::to_value(control.request(operation).await?)?
         }
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
+            use crate::background_jobs::controller::{UNSTARTED_TURN_FILE, check_unstarted_turn};
+
+            uuid(id)?;
             crate::validation::uuid(turn)?;
-            let control = controller
-                .environments
-                .lock()
-                .await
-                .get(*id)
-                .cloned()
-                .ok_or_else(|| {
+            let starting = parts.last() == Some(&"start");
+            let control = controller.environments.lock().await.get(*id).cloned();
+            let Some(control) = control else {
+                if starting {
+                    check_unstarted_turn(&controller.file(id, UNSTARTED_TURN_FILE), turn).await?;
+                }
+                return Err(
                     crate::background_jobs::controller::turn_receipt_unavailable(
                         "Execution environment is not active.",
-                    )
-                })?;
-            if parts.last() == Some(&"start") {
+                    ),
+                );
+            };
+            if starting {
                 match tokio::time::timeout(Duration::from_secs(20), control.start_offset(turn))
                     .await
                 {
