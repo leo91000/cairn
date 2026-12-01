@@ -3423,12 +3423,14 @@ abstract class McpJourneyCases {
             waitForText("Complétez le texte entre guillemets ou échappé dans la commande.")
             compose
                 .onNodeWithTag("mcp-paste")
-                .performTextReplacement("TOKEN=<t> npx -y pkg --flag --label 'new'")
+                .performTextReplacement(
+                    "TOKEN=<t> npx -y pkg --flag --label 'new' --config=local.json"
+                )
             compose.onNodeWithText("Ajouter et tester").assertIsEnabled().performClick()
             waitForWrite(fixture, "POST /mcps")
             val created = fixture.bodies("POST /mcps").single()
             assertEquals(
-                listOf("-y", "pkg", "--flag", "--label", "new"),
+                listOf("-y", "pkg", "--flag", "--label", "new", "--config=local.json"),
                 created["args"]!!.jsonArray.map { it.jsonPrimitive.content },
             )
             assertEquals(

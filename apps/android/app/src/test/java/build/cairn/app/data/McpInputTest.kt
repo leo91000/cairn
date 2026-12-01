@@ -69,6 +69,14 @@ class McpInputTest {
                 program("npm exec mcp-server --package=beta")
         )
         assertEquals(
+            program("npx -y @example/mcp --config=alpha"),
+            program("npx -y @example/mcp --config=beta"),
+        )
+        assertFalse(
+            program("npx -y --package=alpha mcp-server") ==
+                program("npx -y --package=beta mcp-server")
+        )
+        assertEquals(
             program("npm exec --package=alpha -- mcp-server --first"),
             program("npm exec --package=alpha -- mcp-server --second"),
         )

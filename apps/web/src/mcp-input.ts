@@ -268,7 +268,8 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
       const tail = args.slice(target + 1)
       if (!tsxWatch && tail[0] && delegatesProgram(tail[0]))
         return tokens
-      for (const arg of tsxWatch ? [] : tail) {
+      // npx forwards the arguments after its first positional to the selected program.
+      for (const arg of tsxWatch || launcher === 'npx' ? [] : tail) {
         if (arg === '--')
           break
         const name = arg.split('=', 1)[0]!

@@ -1893,6 +1893,8 @@ test('editing a pasted command keeps edits to unchanged environment assignments'
   await value.fill('edited-fixture')
   await paste.fill('SERVICE_KEY=original-fixture npx tools --second')
   await expect(value).toHaveValue('edited-fixture')
+  await paste.fill('SERVICE_KEY=original-fixture npx tools --config=local.json')
+  await expect(value).toHaveValue('edited-fixture')
   await paste.fill('SERVICE_KEY=original-fixture npx tools --label \'new')
   await expect(dialog.getByText('Complete the quoted or escaped text in the command.')).toBeVisible()
   await paste.fill('SERVICE_KEY=original-fixture npx tools --label \'new\'')

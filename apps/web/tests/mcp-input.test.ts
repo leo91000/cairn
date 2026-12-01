@@ -37,6 +37,8 @@ it('distinguishes command programs while allowing flag edits on the same target'
   expect(program('node --require first ./server.js')).not.toBe(program('node --require second ./server.js'))
   expect(program('node --print --eval=first')).not.toBe(program('node --print --eval=second'))
   expect(program('npm exec mcp-server --package=alpha')).not.toBe(program('npm exec mcp-server --package=beta'))
+  expect(program('npx -y @example/mcp --config=alpha')).toBe(program('npx -y @example/mcp --config=beta'))
+  expect(program('npx -y --package=alpha mcp-server')).not.toBe(program('npx -y --package=beta mcp-server'))
   expect(program('npm exec --package=alpha -- mcp-server --first')).toBe(program('npm exec --package=alpha -- mcp-server --second'))
   expect(program('npm exec mcp-server --workspace=alpha -- --first')).not.toBe(program('npm exec mcp-server --workspace=beta -- --first'))
   expect(program('npm exec npx -- -y first-mcp')).not.toBe(program('npm exec npx -- -y second-mcp'))

@@ -498,7 +498,9 @@ private fun commandArguments(server: McpDraft): List<String> {
         if (offset >= 0 && target < server.args.size && !delegatesProgram(server.args[target])) {
             val tail = server.args.drop(target + 1)
             if (!tsxWatch && tail.firstOrNull()?.let(::delegatesProgram) == true) return tokens
-            val lateOptions = if (tsxWatch) emptyList() else tail.takeWhile { it != "--" }
+            // npx forwards the arguments after its first positional to the selected program.
+            val lateOptions =
+                if (tsxWatch || launcher == "npx") emptyList() else tail.takeWhile { it != "--" }
             if (
                 lateOptions.none { arg ->
                     val name = arg.substringBefore('=')
