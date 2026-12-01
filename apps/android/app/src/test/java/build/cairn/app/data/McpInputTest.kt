@@ -404,6 +404,7 @@ class McpInputTest {
                 "https://mcp.example.com/v1/mcp",
                 "npx -y mcp-remote https://x.example.com/sse",
                 "npx -y mcp-remote https://x.example.com/sse --transport http-only",
+                "npx -y @modelcontextprotocol/server-postgres postgresql://db.example.test/app",
             )) assertNotNull(text, savedMcpPaste(text))
         for (text in
             listOf(
@@ -446,6 +447,10 @@ class McpInputTest {
                 // Headers and addresses given as arguments.
                 "npx -y mcp-remote https://x.example.com/sse --header \"Authorization: Bearer sk_live_x\"",
                 "npx mcp-remote \"https://x.example.com/mcp?api_key=abc\"",
+                "npx -y @modelcontextprotocol/server-postgres postgresql://alice:fixture@db.example.test/app",
+                "node db-mcp.js --dsn=redis://cache.example.test/1?password=fixture",
+                """{"mcpServers":{"db":{"command":"node","args":["db-mcp.js","mongodb+srv://alice:fixture@db.example.test/app"]}}}""",
+                "node db-mcp.js mongodb://alice:fixture@db.example.test,replica.example.test/app",
                 "npx mcp-remote https://x.example.com/mcp -H X-Team:abc",
                 "curl -H'X-Service-Key: fixture-local' https://example.test/mcp",
                 "curl -fsSH'X-Service-Key: fixture-local' https://example.test/mcp",

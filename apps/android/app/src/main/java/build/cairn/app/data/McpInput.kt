@@ -129,6 +129,7 @@ private val YOUR_PLACEHOLDER = Regex("^your[-_ ]", RegexOption.IGNORE_CASE)
 private val HERE_PLACEHOLDER = Regex("[-_ ]here$", RegexOption.IGNORE_CASE)
 private val X_PLACEHOLDER = Regex("^x{4,}$", RegexOption.IGNORE_CASE)
 private val ENV_ASSIGNMENT_ANY_CASE = Regex("^[A-Z_]\\w*=", RegexOption.IGNORE_CASE)
+private val URL_WITH_AUTHORITY = Regex("^[a-z][\\w+.-]*://", RegexOption.IGNORE_CASE)
 private val OPTIONS_WITHOUT_VALUES =
     setOf(
         "--",
@@ -193,7 +194,7 @@ private fun hostName(url: String): String {
 }
 
 private fun confidentialNamePart(value: String) =
-    Regex("^[a-z][\\w+.-]*://", RegexOption.IGNORE_CASE).containsMatchIn(value) ||
+    URL_WITH_AUTHORITY.containsMatchIn(value) ||
         AUTHORIZATION.containsMatchIn(value) ||
         ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(value) ||
         looksLikeKey(value)
@@ -937,7 +938,7 @@ fun parseMcpInput(text: String): McpPaste {
         return McpPaste.Url(server.copy(name = suggestedName(server)))
     }
 
-    if (Regex("^[a-z][\\w+.-]*://", RegexOption.IGNORE_CASE).containsMatchIn(input))
+    if (URL_WITH_AUTHORITY.containsMatchIn(input))
         return McpPaste.Invalid("Utilisez une URL http:// ou https://.")
 
     val parts =
@@ -1062,15 +1063,24 @@ private fun looksLikeKey(value: String) =
         value.any { it.isDigit() } &&
         value.any { it.isLetter() }
 
-private fun urlHoldsSecret(value: String): Boolean =
+private fun urlHoldsSecret(value: String): Boolean {
     value.toHttpUrlOrNull()?.let { url ->
-        url.query != null ||
+        return url.query != null ||
             url.fragment != null ||
             url.username.isNotEmpty() ||
             url.password.isNotEmpty() ||
             url.encodedPathSegments.any(::looksLikeKey) ||
             url.pathSegments.any(::looksLikeKey)
-    } == true
+    }
+
+    // Command arguments can carry connection strings outside HTTP, including multi-host DSNs.
+    val argument = value.trim()
+    val prefix = URL_WITH_AUTHORITY.find(argument) ?: return false
+    val address = argument.drop(prefix.value.length)
+    if ('?' in address || '#' in address || '@' in address.substringBefore('/')) return true
+
+    return address.substringAfter('/', "").split('/').any(::looksLikeKey)
+}
 
 fun endpointHoldsSecret(url: String, command: String, args: List<String>): Boolean =
     urlHoldsSecret(url) ||
