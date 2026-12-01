@@ -123,7 +123,19 @@ impl<W: AsyncWrite + Unpin> Client<W> {
                 "This ACP agent cannot reopen a saved session.",
             ));
         };
-        let mut result = self.call(method, params).await?;
+        let opened = self.call(method, params.clone()).await;
+        let mut result = match opened {
+            // Some agents report a failed native lookup as an internal error
+            // from resume. Load confirms the outcome for the same ID.
+            Err(error)
+                if method == "session/resume"
+                    && self.capabilities["loadSession"] == true
+                    && matches!(error.code.as_deref(), Some("acp_-32601" | "acp_-32603")) =>
+            {
+                self.call("session/load", params).await?
+            }
+            opened => opened?,
+        };
         // Older agents omit the ID when reopening the session.
         if result.get("sessionId").is_none() {
             result["sessionId"] = id.into();

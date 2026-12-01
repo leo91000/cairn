@@ -79,6 +79,9 @@ pub struct RunCheckpoint {
     /// probe failure. It needs the prepared environment and no provider session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_probe_retry: Option<AntigravityProbeRetry>,
+    /// One explicit Resume of this Antigravity input, consumed before launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_manual_resume_turn: Option<String>,
     /// Small durable row, loaded separately from the retained workspace.
     #[serde(skip)]
     pub progress: Option<super::progress::Progress>,

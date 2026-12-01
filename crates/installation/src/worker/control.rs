@@ -719,6 +719,17 @@ pub(crate) fn requeue(
         checkpoint.recovery_deadline_ms = None;
         checkpoint.output_interrupted = None;
         checkpoint.provider_failed = None;
+        checkpoint.antigravity_manual_resume_turn = if resumable
+            && state.session_id.is_some()
+            && crate::provider::Provider::of_run(&run).ok()
+                == Some(crate::provider::Provider::Antigravity)
+        {
+            run["chatExecution"]["messageId"]
+                .as_str()
+                .map(str::to_owned)
+        } else {
+            None
+        };
         if let Some((_, execution)) = &antigravity_retry {
             // Keep the wrapper launch recorded so a different failure before
             // the next launch cannot use the generic before-launch replay.
@@ -1375,6 +1386,39 @@ mod tests {
                     assert_eq!(error.message, crate::antigravity::FRESH_INPUT_MESSAGE);
                     assert_eq!(db.run(&run)?.unwrap()["status"], "failed");
                 }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_resume_authorizes_the_saved_antigravity_message() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "failed",
+                        "sessionId": "saved-session", "resumeAvailable": true,
+                        "chatExecution": { "messageId": "turn", "text": "Review work", "attachments": [] },
+                        "snapshot": { "agent": { "provider": "antigravity" } },
+                    }),
+                    None,
+                )?;
+                db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
+                db.save_checkpoint_boundary(
+                    "run",
+                    &json!({ "launched": true, "prepared": { "cwd": "/workspace" } }),
+                )?;
+
+                let resumed = requeue(db, "run", Some("turn"), None, None, None)?;
+
+                assert_eq!(resumed["status"], "queued");
+                assert_eq!(resumed["chatExecution"]["messageId"], "turn");
+                let checkpoint = RunCheckpoint::load_in(db, "run")?.unwrap();
+                assert_eq!(checkpoint.antigravity_manual_resume_turn.as_deref(), Some("turn"));
                 Ok(())
             })
             .await

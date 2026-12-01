@@ -214,6 +214,28 @@ impl Execution<'_> {
         )?;
         chat["runId"] = self.id.clone().into();
         chat["attemptId"] = self.attempt_id.clone().into();
+        if self.provider == Provider::Antigravity
+            && resume.is_some()
+            && let Some(message) = chat["execution"]["messageId"].as_str()
+        {
+            let mut authorized = false;
+            self.checkpoint
+                .update_and_publish_if(
+                    |saved| {
+                        if saved.antigravity_manual_resume_turn.as_deref() != Some(message) {
+                            return false;
+                        }
+                        saved.antigravity_manual_resume_turn = None;
+                        authorized = true;
+                        true
+                    },
+                    |_| Ok(()),
+                )
+                .await?;
+            if authorized {
+                chat["antigravityManualResume"] = true.into();
+            }
+        }
         if chat["antigravityRetryAuthorized"] == false
             && chat["antigravityRetryAttempt"].is_number()
         {

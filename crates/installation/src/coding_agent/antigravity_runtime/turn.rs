@@ -49,6 +49,8 @@ struct Receipt {
     completed_attempt: Option<String>,
     #[serde(default)]
     acp: bool,
+    #[serde(default)]
+    acp_refusal_confirmed: bool,
     answer: String,
     items: Vec<Value>,
 }
@@ -617,6 +619,13 @@ enum Outcome {
     Renew,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    Unknown,
+    Terminal,
+    BeforeResponse,
+}
+
 fn expired_token(error: Option<&Value>, message: &str) -> bool {
     let reported = error.map(|e| text(e, "short_error")).unwrap_or_default();
     [reported, message]
@@ -657,6 +666,7 @@ impl Turn<'_> {
 
     async fn submit(&mut self, id: &str, body: &str, attachments: &Value) -> Result<()> {
         let inbox = Path::new(text(self.plan, "inputDirectory"));
+        self.receipt.acp_refusal_confirmed = false;
         self.receipt.submissions.push(id.into());
         self.receipt.save(&self.receipt_path).await?;
         self.submission_started = true;
@@ -830,8 +840,9 @@ impl Turn<'_> {
         native: Option<&Value>,
         message: &str,
         correlated: bool,
-        confirmed: bool,
+        refusal: Refusal,
     ) -> Result<T> {
+        let confirmed = refusal == Refusal::BeforeResponse;
         let mut error = failure::normalize(native, message, correlated, self.recovery(confirmed));
         if self.paid_retry {
             if confirmed && text(&error, "code") != "antigravity_error" {
@@ -842,6 +853,18 @@ impl Turn<'_> {
         }
         if error["code"] == "usage_limit_reached" || error["accountQuotaExhausted"] == true {
             error["refusalId"] = crate::config::id().into();
+        }
+        if matches!(self.transport, Transport::Acp(_)) {
+            if correlated
+                && refusal != Refusal::Unknown
+                && text(&error, "code") != "antigravity_error"
+                && error["requiresFreshInput"] != true
+            {
+                self.receipt.acp_refusal_confirmed = true;
+                self.receipt.save(&self.receipt_path).await?;
+            } else {
+                failure::require_fresh_input(&mut error);
+            }
         }
         failure::report(&self.events, error).await
     }
@@ -885,16 +908,18 @@ impl Turn<'_> {
                 return Ok(false);
             }
             _ => {
+                let refusal =
+                    if result["status"] == "ERROR" && diagnostic_complete && !token_expired {
+                        if text(result, "response").trim().is_empty() {
+                            Refusal::BeforeResponse
+                        } else {
+                            Refusal::Terminal
+                        }
+                    } else {
+                        Refusal::Unknown
+                    };
                 return self
-                    .report_failure(
-                        stderr_error,
-                        text(result, "error"),
-                        correlated,
-                        result["status"] == "ERROR"
-                            && text(result, "response").trim().is_empty()
-                            && diagnostic_complete
-                            && !token_expired,
-                    )
+                    .report_failure(stderr_error, text(result, "error"), correlated, refusal)
                     .await;
             }
         }
@@ -1016,10 +1041,13 @@ async fn execute(
         }
         return report_uncertain_retry(&events).await;
     }
-    if let Some(receipt) = saved
-        .as_ref()
-        .filter(|receipt| receipt.acp && !retry_authorized && !receipt.submissions.is_empty())
-    {
+    let acp_manual_resume = plan["antigravityManualResume"] == true
+        && saved
+            .as_ref()
+            .is_some_and(|receipt| receipt.acp_refusal_confirmed);
+    if let Some(receipt) = saved.as_ref().filter(|receipt| {
+        receipt.acp && !retry_authorized && !acp_manual_resume && !receipt.submissions.is_empty()
+    }) {
         // A crash between an ACP request and its response leaves no durable
         // request ID at the agent. Restore confirmed deliveries, never resend.
         receipt.replay_deliveries(&events).await?;
@@ -1054,10 +1082,10 @@ async fn execute(
     let mut conversation = match plan["sessionId"].as_str().filter(|id| !id.is_empty()) {
         Some(id) => match conversation_id(id) {
             Ok(id) => id.to_owned(),
-            Err(_) if retry_authorized => return Err(unavailable_session()),
+            Err(_) if retry_authorized || acp_manual_resume => return Err(unavailable_session()),
             Err(error) => return Err(error),
         },
-        None if retry_authorized => return Err(unavailable_session()),
+        None if retry_authorized || acp_manual_resume => return Err(unavailable_session()),
         None => String::new(),
     };
     let mut message = crate::chats::execution_text(&plan);
@@ -1371,7 +1399,7 @@ async fn drive_acp(
             message = session.receive() => {
                 let Some(message) = message? else {
                     let (diagnostic, _) = receive_provider_error(errors).await;
-                    return turn.report_failure(diagnostic.as_ref(), "", true, false).await;
+                    return turn.report_failure(diagnostic.as_ref(), "", true, Refusal::Unknown).await;
                 };
                 for event in session.events(message).await? {
                     match event {
@@ -1448,11 +1476,11 @@ async fn drive(
                     return match &first_error {
                         Some(error) if session_not_found(error, &turn.conversation) => Err(unavailable_session()),
                         Some(error) => {
-                            turn.report_failure(Some(error), "", turn.unanswered.len() <= 1, false).await
+                            turn.report_failure(Some(error), "", turn.unanswered.len() <= 1, Refusal::Unknown).await
                         }
                         None if turn.paid_retry => report_uncertain_retry(&turn.events).await,
                         None if matches!(turn.recovery(false), failure::Recovery::FollowUp) => {
-                            turn.report_failure(None, "", false, false).await
+                            turn.report_failure(None, "", false, Refusal::Unknown).await
                         }
                         None => Err(Error::bad_gateway(format!("Antigravity stopped unexpectedly ({status})."))),
                     };

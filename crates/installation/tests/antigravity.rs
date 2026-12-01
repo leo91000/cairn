@@ -2025,7 +2025,11 @@ async fn gemini_server(
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 let contents = request["contents"].to_string();
                 recorded.lock().unwrap().push(request);
-                if contents.contains("NATIVE-QUOTA") {
+                let responses = contents.matches("functionResponse").count();
+                let quota = contents.contains("NATIVE-QUOTA")
+                    && !contents.contains("Continue the interrupted request.");
+                let quota_after_tool = contents.contains("NATIVE-QUOTA-AFTER-TOOL");
+                if quota && (!quota_after_tool || responses > 0) {
                     return (StatusCode::TOO_MANY_REQUESTS, Json(json!({
                         "error": {
                             "code": 429, "status": "RESOURCE_EXHAUSTED",
@@ -2039,14 +2043,19 @@ async fn gemini_server(
                         },
                     }))).into_response();
                 }
-                let responses = contents.matches("functionResponse").count();
                 let side = contents.contains("Side question about this conversation")
                     && contents.contains("ACP-SIDE-PROBE");
                 let main_pending = !side && contents.contains("ACP-MAIN-PENDING");
                 if main_pending {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
-                let part = if contents.contains("ACP-WORKSPACE-TOOLS") && responses < 2 {
+                let part = if quota && quota_after_tool {
+                    json!({ "functionCall": { "name": "run_command", "args": {
+                        "CommandLine": "printf quota-fixture",
+                        "WaitMsBeforeAsync": 3000,
+                        "toolSummary": "Run a fixture command.",
+                    } } })
+                } else if contents.contains("ACP-WORKSPACE-TOOLS") && responses < 2 {
                     let tool = if responses == 0 { "ask_questions" } else { "publish_artifact" };
                     json!({ "functionCall": { "name": "call_mcp_tool", "args": {
                         "ServerName": "cairn_workspace", "ToolName": tool, "Arguments": {},
@@ -2380,6 +2389,81 @@ async fn native_cli_preserves_quota_reason_and_reset_from_a_gemini_429() {
         )
     );
     assert_eq!(failure["error"]["automaticRecovery"], false);
+}
+
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut input = plan(
+        &root,
+        &slug,
+        "NATIVE-QUOTA-AFTER-TOOL Use the checked fixture command.",
+    );
+    input["model"] = model.into();
+
+    let (result, events) = run(&s, input.clone()).await;
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("usage_limit_reached")
+    );
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    assert_eq!(failure["error"]["providerReason"], "QUOTA_EXHAUSTED");
+    assert_eq!(failure["error"]["automaticRecovery"], false);
+    assert_ne!(failure["error"]["requiresFreshInput"], true);
+    assert_eq!(completed(&events, "command_execution").len(), 1);
+    let conversation = thread(&events);
+    let count = requests.lock().unwrap().len();
+
+    input["sessionId"] = conversation.clone().into();
+    input["execution"]["recovery"] = true.into();
+    let (result, events) = run(&s, input.clone()).await;
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_acp_unconfirmed")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["error"]["requiresFreshInput"] == true)
+    );
+    assert_eq!(requests.lock().unwrap().len(), count);
+
+    input["antigravityManualResume"] = true.into();
+    let (result, events) = run(&s, input).await;
+    server.abort();
+    result.unwrap();
+    assert_eq!(thread(&events), conversation);
+    assert!(requests.lock().unwrap()[count..].iter().any(|request| {
+        let contents = request["contents"].to_string();
+        contents.contains("Continue the interrupted request.") && contents.contains("quota-fixture")
+    }));
+}
+
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_reports_a_missing_saved_conversation_without_sending_input() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut input = plan(&root, &slug, "This message should not be sent.");
+    input["model"] = model.into();
+    input["sessionId"] = uuid::Uuid::new_v4().to_string().into();
+
+    let (result, events) = run(&s, input).await;
+    server.abort();
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some(antigravity::SESSION_UNAVAILABLE_CODE)
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(!delivered(&events, "initial"));
 }
 
 /// Optional native qualification of plan-turn isolation: the real release resumes a

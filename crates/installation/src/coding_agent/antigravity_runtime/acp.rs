@@ -264,11 +264,9 @@ impl Session {
                 let mut diagnostic = None;
                 let warning = prompt.warning.take();
                 if let Some(warning) = warning.as_deref() {
-                    if result
-                        .as_ref()
-                        .is_ok_and(|reply| reply.get("usage").is_none())
-                        && self.confirm_executor_error(warning).await
-                    {
+                    // ACP may report usage from an earlier model call in
+                    // the same prompt, before a tool or the final refusal.
+                    if self.confirm_executor_error(warning).await {
                         diagnostic = Some(json!({ "short_error": warning }));
                     } else {
                         let delta = format!("{EXECUTOR_WARNING}{warning}\n");
