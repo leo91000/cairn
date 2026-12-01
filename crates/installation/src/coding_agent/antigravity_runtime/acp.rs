@@ -6,11 +6,13 @@ use crate::{
     validation::text,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
@@ -19,11 +21,20 @@ use tokio::{
 
 const EXECUTOR_WARNING: &str = "\n⚠ agent executor error: ";
 
+static WORKER_LOG_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^[IWEF][0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+ +[0-9]+ ([^:\s]+):[0-9]+\] ",
+    )
+    .expect("valid Antigravity worker log header")
+});
+
 pub(super) fn args(mode: Mode) -> Vec<String> {
     let mut args: Vec<_> = ["acp", "--process-per-session", "--disable-telemetry"]
         .map(str::to_owned)
         .into();
-    if mode == Mode::Turn {
+    if mode != Mode::Side {
+        // The native hook enforces the Plan allowlist even when agy skips its
+        // own consent prompts. Cairn's MCP endpoint also enforces turn scope.
         args.push("--dangerously-skip-permissions".into());
     }
     args
@@ -359,15 +370,30 @@ async fn log_contains_error(path: &Path, warning: &str) -> bool {
         file.take(LIMIT).read_to_end(&mut content).await?;
         Ok(String::from_utf8_lossy(&content).into_owned())
     }
-    read(path).await.is_ok_and(|content| {
-        content.lines().any(|line| {
-            line.starts_with('E')
-                && line.split_once("errorreport.go:").is_some_and(|(_, rest)| {
-                    rest.split_once("] agent executor error: ")
-                        .is_some_and(|(_, detail)| detail == warning)
-                })
-        })
-    })
+    read(path)
+        .await
+        .is_ok_and(|content| worker_log_matches(&content, warning))
+}
+
+fn worker_log_matches(log: &str, warning: &str) -> bool {
+    let mut headers = WORKER_LOG_HEADER.captures_iter(log).peekable();
+    while let Some(header) = headers.next() {
+        let frame = header.get(0).expect("log header capture");
+        let next = headers
+            .peek()
+            .and_then(|next| next.get(0))
+            .map_or(log.len(), |next| next.start());
+        if frame.as_str().starts_with('E')
+            && &header[1] == "errorreport.go"
+            && log[frame.end()..next]
+                .strip_suffix('\n')
+                .and_then(|record| record.strip_prefix("agent executor error: "))
+                == Some(warning)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Keep the existing file reference for images that cannot fit inline. Only

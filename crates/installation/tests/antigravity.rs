@@ -2030,10 +2030,15 @@ async fn gemini_server(
                     && !contents.contains("Continue the interrupted request.");
                 let quota_after_tool = contents.contains("NATIVE-QUOTA-AFTER-TOOL");
                 if quota && (!quota_after_tool || responses > 0) {
+                    let message = if quota_after_tool {
+                        "Synthetic quota refusal\nPlease check the next reset."
+                    } else {
+                        "Synthetic quota refusal"
+                    };
                     return (StatusCode::TOO_MANY_REQUESTS, Json(json!({
                         "error": {
                             "code": 429, "status": "RESOURCE_EXHAUSTED",
-                            "message": "Synthetic quota refusal",
+                            "message": message,
                             "details": [{
                                 "@type": "type.googleapis.com/google.rpc.ErrorInfo",
                                 "domain": "generativelanguage.googleapis.com",
@@ -2049,14 +2054,20 @@ async fn gemini_server(
                 if main_pending {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
+                let workspace_tools: &[&str] = if contents.contains("ACP-WORKSPACE-TOOLS") {
+                    &["ask_questions", "publish_artifact"]
+                } else if contents.contains("ACP-PLAN-MCP") {
+                    &["ask_questions"]
+                } else {
+                    &[]
+                };
                 let part = if quota && quota_after_tool {
                     json!({ "functionCall": { "name": "run_command", "args": {
                         "CommandLine": "printf quota-fixture",
                         "WaitMsBeforeAsync": 3000,
                         "toolSummary": "Run a fixture command.",
                     } } })
-                } else if contents.contains("ACP-WORKSPACE-TOOLS") && responses < 2 {
-                    let tool = if responses == 0 { "ask_questions" } else { "publish_artifact" };
+                } else if let Some(tool) = workspace_tools.get(responses) {
                     json!({ "functionCall": { "name": "call_mcp_tool", "args": {
                         "ServerName": "cairn_workspace", "ToolName": tool, "Arguments": {},
                     } } })
@@ -2344,9 +2355,7 @@ async fn native_acp_discovers_and_calls_workspace_tools() {
     input["antigravityPolicyMcp"] =
         json!({ "cairn_workspace": ["ask_questions", "publish_artifact"] });
 
-    let (result, events) = run(&s, input).await;
-    workspace_server.abort();
-    server.abort();
+    let (result, events) = run(&s, input.clone()).await;
     result.unwrap();
     assert_eq!(
         *calls.lock().unwrap(),
@@ -2355,6 +2364,25 @@ async fn native_acp_discovers_and_calls_workspace_tools() {
     assert!(
         completed(&events, "mcp_tool_call").iter().any(|item| {
             item["server"] == "cairn_workspace" && item["tool"] == "publish_artifact"
+        }),
+        "{events:?}"
+    );
+
+    calls.lock().unwrap().clear();
+    input["execution"]["messageId"] = "plan-with-question".into();
+    input["execution"]["text"] = "ACP-PLAN-MCP Ask which approach I prefer.".into();
+    input["planning"] = true.into();
+    input["sandbox"] = "read-only".into();
+    let (result, events) = run(&s, input).await;
+    workspace_server.abort();
+    server.abort();
+    result.unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["ask_questions"]);
+    assert!(
+        completed(&events, "mcp_tool_call").iter().any(|item| {
+            item["server"] == "cairn_workspace"
+                && item["tool"] == "ask_questions"
+                && item["status"] == "completed"
         }),
         "{events:?}"
     );
@@ -2415,6 +2443,8 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
     assert_eq!(failure["error"]["providerReason"], "QUOTA_EXHAUSTED");
     assert_eq!(failure["error"]["automaticRecovery"], false);
     assert_ne!(failure["error"]["requiresFreshInput"], true);
+    let reset = chrono::DateTime::parse_from_rfc3339("2030-11-28T08:35:49Z").unwrap();
+    assert_eq!(failure["error"]["resetsAt"], reset.timestamp_millis());
     assert_eq!(completed(&events, "command_execution").len(), 1);
     let conversation = thread(&events);
     let count = requests.lock().unwrap().len();

@@ -137,9 +137,14 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             opened => opened?,
         };
         // Older agents omit the ID when reopening the session.
-        if result.get("sessionId").is_none() {
-            result["sessionId"] = id.into();
+        if result.is_null() {
+            result = json!({});
         }
+        result
+            .as_object_mut()
+            .ok_or_else(invalid_message)?
+            .entry("sessionId")
+            .or_insert_with(|| id.into());
         Ok(result)
     }
 
@@ -289,8 +294,7 @@ fn decode(mut value: Value) -> Result<Message> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn reopens_a_session_and_passes_mcp_servers_to_an_independent_agent() {
+    async fn reopen(result: Value) -> Result<Value> {
         let (client, agent) = tokio::io::duplex(16 * 1024);
         let (input, output) = tokio::io::split(client);
         let (agent_input, mut agent_output) = tokio::io::split(agent);
@@ -321,7 +325,7 @@ mod tests {
             assert_eq!(request["method"], "session/load");
             assert_eq!(request["params"]["sessionId"], "saved-session");
             assert_eq!(request["params"]["mcpServers"], servers);
-            let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} });
+            let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
             agent_output
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
@@ -336,9 +340,30 @@ mod tests {
                     servers.clone(),
                 )
                 .await
-                .unwrap()
         };
         let ((), session) = tokio::join!(test_agent, attached);
-        assert_eq!(session["sessionId"], "saved-session");
+        session
+    }
+
+    #[tokio::test]
+    async fn reopens_a_session_and_passes_mcp_servers_to_an_independent_agent() {
+        assert_eq!(
+            reopen(json!({})).await.unwrap()["sessionId"],
+            "saved-session"
+        );
+        assert_eq!(
+            reopen(Value::Null).await.unwrap()["sessionId"],
+            "saved-session"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_session_reopen_results() {
+        for result in [json!([]), json!("invalid"), json!(true), json!(1)] {
+            assert_eq!(
+                reopen(result).await.unwrap_err().message,
+                invalid_message().message
+            );
+        }
     }
 }
