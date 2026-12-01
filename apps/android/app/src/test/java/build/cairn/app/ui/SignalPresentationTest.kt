@@ -333,7 +333,7 @@ class SignalPresentationTest {
         val before = buildFeed(chats).keys()
         val after =
             buildFeed(chats.map { if (it.id == "a") it.copy(unread = false) else it }).keys()
-        assertEquals(listOf("chat:a", "chat:b", "chat:c"), after)
+        assertEquals(listOf("chat:b", "chat:a", "chat:c"), after)
         val held = pagerKeys(after, before, 0)
         assertEquals(listOf("chat:a", "chat:b", "chat:c"), held)
         assertEquals("chat:b", held[1])
