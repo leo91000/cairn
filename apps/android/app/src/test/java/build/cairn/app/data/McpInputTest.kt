@@ -28,6 +28,12 @@ class McpInputTest {
         assertEquals(program("my-mcp-server --first"), program("my-mcp-server --second"))
         assertFalse(program("node first.js --flag") == program("node second.js --flag"))
         assertFalse(program("sh -c 'first' --flag") == program("sh -c 'second' --flag"))
+        assertFalse(program("mise exec -- first-mcp") == program("mise exec -- second-mcp"))
+        assertFalse(program("go run ./first") == program("go run ./second"))
+        assertFalse(program("wrapper first --flag") == program("wrapper second --flag"))
+        assertFalse(program("wrapper --target=first") == program("wrapper --target=second"))
+        assertEquals(program("python -m package alpha"), program("python -m package beta"))
+        assertFalse(program("python -m package alpha") == program("python -m other alpha"))
     }
 
     @Test

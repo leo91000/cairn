@@ -22,6 +22,12 @@ it('distinguishes command programs while allowing flag edits on the same target'
   expect(program('pnpm dlx @example/other --first')).not.toBe(program('pnpm dlx @example/mcp --first'))
   expect(program('my-mcp-server --first')).toBe(program('my-mcp-server --second'))
   expect(program('node first.js --flag')).not.toBe(program('node second.js --flag'))
+  expect(program('mise exec -- first-mcp')).not.toBe(program('mise exec -- second-mcp'))
+  expect(program('go run ./first')).not.toBe(program('go run ./second'))
+  expect(program('wrapper first --flag')).not.toBe(program('wrapper second --flag'))
+  expect(program('wrapper --target=first')).not.toBe(program('wrapper --target=second'))
+  expect(program('python -m package alpha')).toBe(program('python -m package beta'))
+  expect(program('python -m package alpha')).not.toBe(program('python -m other alpha'))
   expect(program('sh -c \'first\' --flag')).not.toBe(program('sh -c \'second\' --flag'))
 })
 

@@ -129,22 +129,35 @@ const PROGRAM_SUBCOMMANDS = new Map([
   ['pipx', ['run']],
   ['deno', ['run']],
 ])
-const OPAQUE_LAUNCHERS = new Set(['bash', 'busybox', 'cmd', 'command', 'csh', 'dash', 'doas', 'dotnet', 'env', 'fish', 'java', 'ksh', 'pwsh', 'sh', 'ssh', 'stdbuf', 'sudo', 'time', 'timeout', 'xargs', 'zsh'])
+const OPAQUE_LAUNCHERS = new Set(['bash', 'busybox', 'cmd', 'command', 'csh', 'dash', 'doas', 'dotnet', 'env', 'fish', 'go', 'java', 'ksh', 'mise', 'pwsh', 'sh', 'ssh', 'stdbuf', 'sudo', 'time', 'timeout', 'xargs', 'zsh'])
 
 /** Preserve pasted credentials only when we can identify the same executable or script. */
 export function commandProgram({ command, args }: Pick<McpDraft, 'command' | 'args'>) {
   const tokens = [command, ...args]
   const launcher = command.split('/').at(-1)?.toLowerCase() ?? ''
+  const python = /^python(?:\d+(?:\.\d+)*)?$/.test(launcher)
   const launchesProgram = PROGRAM_LAUNCHERS.has(launcher)
-    || /^python(?:\d+(?:\.\d+)*)?$/.test(launcher)
+    || python
     || PROGRAM_SUBCOMMANDS.get(launcher)?.includes(args[0] ?? '')
   if (launchesProgram) {
     const target = packageArgumentIndex(['', ...args])
+    if (python) {
+      const separator = args.indexOf('--')
+      const limit = Math.min(target > 0 ? target - 1 : args.length, separator < 0 ? args.length : separator)
+      const flag = args.slice(0, limit).findIndex(arg => arg === '-m' || arg === '-c')
+      if (flag >= 0 && args[flag + 1] !== undefined)
+        return JSON.stringify(tokens.slice(0, flag + 3))
+    }
+
     return JSON.stringify(target > 0 ? tokens.slice(0, target + 1) : tokens)
   }
 
-  // An opaque launcher can select a target anywhere in its arguments.
-  return JSON.stringify(RUNNERS.has(launcher) || OPAQUE_LAUNCHERS.has(launcher) ? tokens : [command])
+  if (RUNNERS.has(launcher) || OPAQUE_LAUNCHERS.has(launcher))
+    return JSON.stringify(tokens)
+
+  // Keep operands and valued options in the identity of an unknown command.
+  const lastOperand = args.findLastIndex(arg => !/^--[a-z][a-z0-9-]*$/i.test(arg))
+  return JSON.stringify(tokens.slice(0, lastOperand + 2))
 }
 
 function packageName(command: string, args: string[]) {

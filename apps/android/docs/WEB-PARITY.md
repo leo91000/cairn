@@ -105,7 +105,9 @@ visible while a new probe runs. A URL or command already used by a connection th
 a warning that adding it creates a
 second connection. Commands get their environment rows. Editing the same executable or package keeps
 typed replacements for matching pasted variables. A different program uses the values or
-placeholders in its own paste. Hand-added rows and values stay in the form. A
+placeholders in its own paste. A temporary syntax error keeps the previous command available
+for comparison until the command is valid again. Hand-added rows and values stay in the form.
+A pasted literal with the same name leaves both rows visible so the user can resolve the duplicate. A
 URL never carries variables. Configurations become a checklist that disables servers
 already added (as the list shows them), carrying headers other than `Authorization: Bearer`
 (« En-têtes non pris en charge ») or configured for the legacy SSE transport (« SSE non pris en

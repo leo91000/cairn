@@ -2483,6 +2483,11 @@ abstract class McpJourneyCases {
                 .performTextReplacement("EXTRA=<TOKEN> npx other-package")
             waitForText("Other Package")
             compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextReplacement("EXTRA=literal npx other-package")
+            waitForText("Nom de la variable 2")
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
             compose.onNodeWithTag("mcp-paste").performTextClearance()
             compose.onNodeWithTag("mcp-paste").performTextInput("npx @playwright/mcp")
             waitForText("Playwright")
@@ -3412,11 +3417,18 @@ abstract class McpJourneyCases {
 
             compose.onNodeWithTag("mcp-paste").performTextInput(" --flag")
             waitForText("TOKEN=<t> npx -y pkg --flag")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextReplacement("TOKEN=<t> npx -y pkg --flag --label 'new")
+            waitForText("Complétez le texte entre guillemets ou échappé dans la commande.")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextReplacement("TOKEN=<t> npx -y pkg --flag --label 'new'")
             compose.onNodeWithText("Ajouter et tester").assertIsEnabled().performClick()
             waitForWrite(fixture, "POST /mcps")
             val created = fixture.bodies("POST /mcps").single()
             assertEquals(
-                listOf("-y", "pkg", "--flag"),
+                listOf("-y", "pkg", "--flag", "--label", "new"),
                 created["args"]!!.jsonArray.map { it.jsonPrimitive.content },
             )
             assertEquals(

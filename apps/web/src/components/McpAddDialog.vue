@@ -284,7 +284,8 @@ watch(() => single.value?.transport === 'http' ? single.value.url : '', () => {
   scopes.value = ''
 })
 
-watch(() => JSON.stringify(single.value), (_, previous) => {
+let previousCommand: McpDraft | undefined
+watch([() => JSON.stringify(single.value), () => parsed.value.kind], ([, kind], [previous]) => {
   const server = single.value
   const previousServer = JSON.parse(previous) as McpDraft | null
   if (previousServer) {
@@ -296,6 +297,8 @@ watch(() => JSON.stringify(single.value), (_, previous) => {
 
   lastNetworkProbe.value = null
   if (!server) {
+    if (kind !== 'invalid')
+      previousCommand = undefined
     // Nothing to probe any more: an earlier URL must not be probed after all.
     allowPrivate.value = false
     scheduleProbe()
@@ -306,22 +309,32 @@ watch(() => JSON.stringify(single.value), (_, previous) => {
     name.value = server.name
   if (server.transport === 'stdio') {
     // Keep typed replacements for the same program and keep hand-added rows.
-    const typed = new Map(env.value.map(variable => [variable.key.trim(), variable]))
-    const sameProgram = previousServer?.transport === 'stdio' && commandProgram(previousServer) === commandProgram(server)
-    const pastedValues = new Map(sameProgram ? previousServer.env.map(variable => [variable.key, variable]) : [])
-    const parsedKeys = new Set(server.env.map(variable => variable.key))
+    const manual = env.value.filter(variable => !variable.pasted)
+    const manualByKey = new Map(manual.map(variable => [variable.key.trim(), variable]))
+    const typed = new Map(env.value.filter(variable => variable.pasted).map(variable => [variable.key.trim(), variable]))
+    const lastValid = previousCommand
+    const sameProgram = lastValid && commandProgram(lastValid) === commandProgram(server)
+    const pastedValues = new Map(sameProgram ? lastValid.env.map(variable => [variable.key, variable]) : [])
+    const borrowed = new Set<McpVariable>()
     env.value = [
       ...server.env.map((variable) => {
         const previousValue = pastedValues.get(variable.key)
-        const draft = typed.get(variable.key)
-        if (variable.missing && draft && !draft.pasted)
-          return { ...draft, key: variable.key }
+        const manualValue = manualByKey.get(variable.key)
+        if (variable.missing && manualValue) {
+          borrowed.add(manualValue)
+          return { ...manualValue, key: variable.key }
+        }
+
         const keep = (previousValue?.value === variable.value && previousValue.missing === variable.missing)
-        const value = keep ? draft?.value ?? variable.value : variable.value
+        const value = keep ? typed.get(variable.key)?.value ?? variable.value : variable.value
         return { ...variable, value, pasted: true }
       }),
-      ...env.value.filter(variable => !variable.pasted && !parsedKeys.has(variable.key.trim())),
+      ...manual.filter(variable => !borrowed.has(variable)),
     ]
+    previousCommand = server
+  }
+  else {
+    previousCommand = undefined
   }
 
   if (!allowPrivate.value)

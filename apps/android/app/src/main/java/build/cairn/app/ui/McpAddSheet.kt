@@ -466,7 +466,8 @@ internal fun McpAddSheet(
         env = env.filter { !it.pasted }
     }
 
-    LaunchedEffect(single) {
+    val invalidPaste = parsed is McpPaste.Invalid
+    LaunchedEffect(single, invalidPaste) {
         val server = single
         val key = server?.creationKey()
         val previous = previousSingleKey
@@ -479,8 +480,10 @@ internal fun McpAddSheet(
         previousSingleKey = key
         if (server == null) {
             resetSignIn()
-            pastedEnv = emptyList()
-            pastedProgram = null
+            if (!invalidPaste) {
+                pastedEnv = emptyList()
+                pastedProgram = null
+            }
             appliedSingle = null
             privateUrlHash = ""
             lastNetworkProbe = null

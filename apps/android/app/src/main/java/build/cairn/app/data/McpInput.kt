@@ -32,13 +32,19 @@ fun mergeCommandVariables(
     parsed: List<McpVariable>,
     previous: List<McpVariable> = emptyList(),
 ): List<McpVariable> {
-    val typed = current.associateBy { it.key.trim() }
+    val typed = current.filter { it.pasted }.associateBy { it.key.trim() }
+    val manual = current.withIndex().filter { !it.value.pasted }
+    val manualByKey = manual.associateBy { it.value.key.trim() }
     val pastedValues = previous.associateBy { it.key }
-    val keys = parsed.map { it.key }.toSet()
+    val borrowed = mutableSetOf<Int>()
     return parsed.map { variable ->
         val previousValue = pastedValues[variable.key]
+        val manualValue = manualByKey[variable.key]
+        if (variable.missing && manualValue != null) {
+            borrowed += manualValue.index
+            return@map manualValue.value.copy(key = variable.key)
+        }
         val draft = typed[variable.key]
-        if (variable.missing && draft?.pasted == false) return@map draft.copy(key = variable.key)
         val keep =
             previousValue != null &&
                 previousValue.value == variable.value &&
@@ -49,7 +55,7 @@ fun mergeCommandVariables(
             missing = variable.missing || (keep && draft?.missing == true),
             pasted = true,
         )
-    } + current.filter { !it.pasted && it.key.trim() !in keys }
+    } + manual.filter { it.index !in borrowed }.map { it.value }
 }
 
 @Serializable
@@ -244,8 +250,10 @@ private val OPAQUE_LAUNCHERS =
         "dotnet",
         "env",
         "fish",
+        "go",
         "java",
         "ksh",
+        "mise",
         "pwsh",
         "sh",
         "ssh",
@@ -257,23 +265,33 @@ private val OPAQUE_LAUNCHERS =
         "zsh",
     )
 private val PYTHON_EXECUTABLE = Regex("python(?:\\d+(?:\\.\\d+)*)?")
+private val TRAILING_SWITCH = Regex("--[a-z][a-z0-9-]*", RegexOption.IGNORE_CASE)
 
 /** Preserve pasted credentials only when we can identify the same executable or script. */
 internal fun commandProgram(server: McpDraft): List<String> {
     val tokens = listOf(server.command) + server.args
     val launcher = server.command.substringAfterLast('/').lowercase()
+    val python = PYTHON_EXECUTABLE.matches(launcher)
     val launchesProgram =
         launcher in PROGRAM_LAUNCHERS ||
-            PYTHON_EXECUTABLE.matches(launcher) ||
+            python ||
             PROGRAM_SUBCOMMANDS[launcher]?.contains(server.args.firstOrNull().orEmpty()) == true
     if (launchesProgram) {
         val target = packageArgumentIndex(listOf("") + server.args)
+        if (python) {
+            val separator = server.args.indexOf("--").takeIf { it >= 0 } ?: server.args.size
+            val limit = minOf(if (target > 0) target - 1 else server.args.size, separator)
+            val flag = server.args.take(limit).indexOfFirst { it == "-m" || it == "-c" }
+            if (flag >= 0 && server.args.getOrNull(flag + 1) != null) return tokens.take(flag + 3)
+        }
         return if (target > 0) tokens.take(target + 1) else tokens
     }
 
-    // An opaque launcher can select a target anywhere in its arguments.
-    return if (launcher in RUNNERS || launcher in OPAQUE_LAUNCHERS) tokens
-    else listOf(server.command)
+    if (launcher in RUNNERS || launcher in OPAQUE_LAUNCHERS) return tokens
+
+    // Keep operands and valued options in the identity of an unknown command.
+    val lastOperand = server.args.indexOfLast { !TRAILING_SWITCH.matches(it) }
+    return tokens.take(lastOperand + 2)
 }
 
 private fun packageName(command: String, args: List<String>): String {
