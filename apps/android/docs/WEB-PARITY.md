@@ -152,10 +152,12 @@ system back that first returns to the overview, like the agent page. On wide scr
 edits hide the navigation rail so leaving uses the discard confirmation. OAuth sign-in opens a
 Custom Tab and the list or connection page polls the native sign-in until it ends instead of
 redirecting the whole page. Android ends the pending sign-in and checks the latest connection list
-before showing the result. If the read fails, Android reports the error and keeps a missing-connection
-warning pending while the affected row is still cached. After « Ajouter et se connecter » Android
-opens the new connection's page already waiting for that sign-in. Both editors use one field per
-command argument and preserve embedded line breaks. Both refresh agent grants when opening the MCP list or a
+before showing the result. If the list read fails, Android reports the error and keeps the sign-in
+result for the next read. A missing-connection warning can appear right away when the connection
+is absent from the cached list. A warning about another MCP stays on the detail page that received
+it. After « Ajouter et se connecter » Android opens the new connection's page already waiting for
+that sign-in. Both editors use one field per command argument and preserve embedded line breaks.
+Both refresh agent grants when opening the MCP list or a
 connection, and when opening the Agents section. « Modifier l’accès » opens the agent page directly on its « MCP & outils » section through
 an optional `section` route argument. Android keeps the page's draft and the add sheet's choices (name, chosen sign-in, client
 ID, scopes, private-network grants, a pasted configuration's selection and names) in saved

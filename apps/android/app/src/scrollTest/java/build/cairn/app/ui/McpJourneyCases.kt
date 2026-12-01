@@ -171,10 +171,13 @@ abstract class McpJourneyCases {
         )
 
     /** The fixture's connections and every write the screens send, as "METHOD path body". */
-    private class HeldMcpList {
+    private class HeldMcpList(val failsAfterRelease: Boolean = false) {
         val started = java.util.concurrent.atomic.AtomicBoolean(false)
         val release = java.util.concurrent.CountDownLatch(1)
     }
+
+    private fun unavailableMcpList() =
+        MockResponse().setResponseCode(502).setBody("""{"error":"Liste indisponible."}""")
 
     private class McpLifecycleOwner : LifecycleOwner {
         override val lifecycle = LifecycleRegistry(this)
@@ -282,16 +285,14 @@ abstract class McpJourneyCases {
                             )
                         path == "/api/installations/fixture/api/mcps" &&
                             request.method == "GET" &&
-                            fixture.failList ->
-                            return MockResponse()
-                                .setResponseCode(502)
-                                .setBody("""{"error":"Liste indisponible."}""")
+                            fixture.failList -> return unavailableMcpList()
                         path == "/api/installations/fixture/api/mcps" &&
                             request.method == "GET" -> {
                             val snapshot = fixture.frozenList ?: fixture.mcps.toList()
                             fixture.holdNextList.getAndSet(null)?.let { held ->
                                 held.started.set(true)
                                 held.release.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                                if (held.failsAfterRelease) return unavailableMcpList()
                             }
                             wireJson.encodeToString(ListMcpsOutput(snapshot))
                         }
@@ -1193,7 +1194,7 @@ abstract class McpJourneyCases {
 
     @Test
     fun aCompletedSignInIsNotShownAfterAnotherClientDeletesTheConnection() {
-        val held = HeldMcpList()
+        val held = HeldMcpList(failsAfterRelease = true)
         journey(
             mcpRoute(linear.id, signingIn = true),
             mcps = listOf(linear),
@@ -1203,10 +1204,11 @@ abstract class McpJourneyCases {
                 waitForTag("mcp-page")
                 compose.waitUntil(15000) { held.started.get() }
                 fixture.mcps.removeIf { it.id == linear.id }
-                compose.runOnIdle { model.fenceMcpRefresh() }
+                compose.runOnIdle { model.viewModelScope.launch { model.refreshMcps() } }
+                waitForText("Ce MCP n’existe plus")
 
                 held.release.countDown()
-                waitForText("Ce MCP n’existe plus")
+                compose.waitUntil(15000) { model.state.value.error == "Liste indisponible." }
                 compose.onNodeWithText("MCP connecté.").assertDoesNotExist()
             } finally {
                 held.release.countDown()

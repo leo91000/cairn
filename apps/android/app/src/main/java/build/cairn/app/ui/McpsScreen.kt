@@ -409,7 +409,6 @@ internal fun PollMcpConnections(
     // Start promptly for a new attempt. Settlement keeps this poll alive for its list read.
     Poll(destination to attempt?.pollKey) {
         var settled: McpSignIn? = null
-        var listApplied = false
         try {
             attempt?.let { vm.checkMcpSignIn(it) }
             // Only acknowledge outcomes observed before this read, even if another poll settles
@@ -429,21 +428,21 @@ internal fun PollMcpConnections(
                     )
                 settled = null
             }
-            listApplied = vm.refreshMcps()
+            val applied = vm.refreshMcps()
             onLoaded()
-            if (!listApplied) return@Poll
+            if (!applied) return@Poll
         } catch (error: Exception) {
             vm.report(error)
-            val outcome = settled?.outcome
+            val outcome = settled?.outcome ?: return@Poll
             if (
-                outcome?.result == McpSignIn.Result.MISSING &&
+                outcome.result != McpSignIn.Result.MISSING ||
                     vm.state.value.mcps.any { it.id == outcome.connectionId }
             )
                 return@Poll
         }
 
         val outcome = vm.takeMcpSignInOutcome(settled) ?: return@Poll
-        if (listApplied && outcome.result != McpSignIn.Result.MISSING) {
+        if (outcome.result != McpSignIn.Result.MISSING) {
             val current = vm.state.value.mcps.find { it.id == outcome.connectionId } ?: return@Poll
             val signedIn = current.signedIn ?: (current.state == "connected")
             if (outcome.result == McpSignIn.Result.CONNECTED && !signedIn) return@Poll
