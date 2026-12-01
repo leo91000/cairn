@@ -818,6 +818,26 @@ abstract class McpJourneyCases {
     }
 
     @Test
+    fun aLateSignInCannotOpenTheProviderForAnOlderSettingsRevision() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey("mcps", mcps = listOf(linear), prepare = { holdConnect = release }) { fixture, _ ->
+            try {
+                waitForTag("mcp-${linear.id}")
+                compose.onNodeWithText("Se connecter").performClick()
+                waitForWrite(fixture, "POST /mcps/${linear.id}/connect")
+                fixture.mcps[0] = linear.copy(auth = "none", revision = linear.revision + 1)
+                compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
+                compose.waitUntil(15000) { model.state.value.mcps.singleOrNull()?.auth == "none" }
+            } finally {
+                release.countDown()
+            }
+            compose.waitUntil(15000) { !model.state.value.busy }
+            assertTrue(fixture.browserUrls.isEmpty())
+            assertTrue(fixture.bodies("POST /mcps/${linear.id}/callback").isEmpty())
+        }
+    }
+
+    @Test
     fun aListReadStartedBeforeTestingCannotRestoreTheUntestedResult() =
         journey("mcps", mcps = listOf(notes)) { fixture, _ ->
             val held = HeldMcpList()

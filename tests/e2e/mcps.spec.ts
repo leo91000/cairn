@@ -2096,6 +2096,46 @@ test('a late sign-in does not redirect a new instance of the MCP list', async ({
   }
 })
 
+test('a late OAuth response preserves the health of the replacement settings', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const name = 'Replaced OAuth settings'
+  const created = await workspace.api('/api/mcps', 'POST', {
+    name,
+    url: 'https://oauth-delayed.example.test/mcp',
+    auth: 'oauth',
+  })
+  const received = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route(`**/mcps/${created.id}/connect`, async (route) => {
+    received.resolve()
+    await release.promise
+    await route.fulfill({ json: { url: `${workspace.url}/outdated-provider` } })
+  }, { times: 1 })
+
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  try {
+    await page.getByRole('button', { name: `Sign in to ${name}`, exact: true }).click()
+    await received.promise
+    await page.getByRole('link', { name, exact: true }).click()
+    await page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Sign-in/ }).click()
+    await page.getByRole('radio', { name: /^No sign-in/ }).click()
+    const save = page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true })
+    await save.click()
+    await expect(save).toBeHidden()
+    await expect(connectionState(page)).toHaveText('Not tested')
+
+    const refreshed = page.waitForResponse(response => response.url().endsWith('/api/mcps') && response.request().method() === 'GET')
+    release.resolve()
+    await refreshed
+    await expect(connectionState(page)).toHaveText('Not tested')
+    await expect(page).toHaveURL(url => url.pathname.endsWith(`/mcps/${created.id}`))
+  }
+  finally {
+    release.resolve()
+  }
+})
+
 test('a created connection page can render before the list recovers', async ({ page }) => {
   await useRelayForHttpMocks(page)
   let listUnavailable = false

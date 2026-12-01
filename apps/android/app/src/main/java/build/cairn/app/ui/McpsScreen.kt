@@ -276,6 +276,7 @@ internal suspend fun CairnViewModel.beginSignIn(
     if (!browser.isCurrent()) return false
     check(mcpSignIn.value?.id == null) { "Terminez la connexion OAuth en cours." }
     val connection = api
+    val expectedRevision = revision ?: state.value.mcps.find { it.id == id }?.revision
     val result =
         try {
             connection.beginMcpConnection(
@@ -292,9 +293,10 @@ internal suspend fun CairnViewModel.beginSignIn(
             throw e
         }
     if (!isCurrentMcpTarget(connection)) return false
-    fenceMcpRefresh()
     val context = browser.context() ?: return false
     if (!browser.isCurrent() || !isCurrentMcpTarget(connection)) return false
+    if (state.value.mcps.find { it.id == id }?.revision != expectedRevision) return false
+    fenceMcpRefresh()
     browse(context, result.url)
     mcpSignIn.value = McpSignIn(id)
     return true

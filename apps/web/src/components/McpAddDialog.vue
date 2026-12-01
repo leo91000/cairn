@@ -926,7 +926,8 @@ async function addSingle() {
 
     busy.value = 'Opening sign-in…'
     try {
-      await signIn(created.id, created.revision, stillOnAddPage)
+      if (!await signIn(created.id, created.revision, stillOnAddPage))
+        await openCreatedConnection(created.id)
     }
     catch (e) {
       // The connection exists: continue on its page rather than offering to create it again.

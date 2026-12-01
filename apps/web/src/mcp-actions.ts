@@ -148,6 +148,8 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
 /** Leaves for the provider's sign-in page; the callback returns to this connection. */
 export async function signIn(id: string, revision: number | undefined, stillOnPage: () => boolean) {
   const sameScope = captureMcpScope()
+  const original = state.mcps.find(item => item.id === id)
+  const expectedRevision = revision ?? original?.revision
   let result
   try {
     result = await beginMcpConnection(api, { id, native: false, ...(revision === undefined ? {} : { revision }) })
@@ -161,13 +163,20 @@ export async function signIn(id: string, revision: number | undefined, stillOnPa
   }
 
   if (!sameScope())
-    return
-  fenceMcpRefresh()
+    return false
   const item = state.mcps.find(entry => entry.id === id)
-  if (item)
+  if (!stillOnPage() || item?.revision !== expectedRevision) {
+    void refreshMcps().catch(() => {})
+    return false
+  }
+
+  if (item && item === original) {
+    fenceMcpRefresh()
     item.state = 'needs-auth'
-  if (stillOnPage())
-    redirect(result.url)
+  }
+
+  redirect(result.url)
+  return true
 }
 
 export const oauthMessages: Record<string, string> = {
