@@ -889,13 +889,29 @@ impl Turn<'_> {
         format!("agy-{}-{index}", self.nonce)
     }
 
-    async fn settle_pending_acp_tools(&mut self) -> Result<()> {
+    async fn finish_interrupted_acp_prompt(&mut self, stopped: bool) -> Result<()> {
         let Transport::Acp(session) = &mut self.transport else {
             return Ok(());
         };
-        for step in session.settle_pending_tools() {
+        let Some(prompt) = session.finish_interrupted_prompt().await else {
+            return Ok(());
+        };
+        if let Some((index, answer)) = prompt.answer {
+            // Replace the interim preview with the complete partial answer.
+            if let Some((_, text)) = self.items.get_mut(&index) {
+                text.clear();
+            }
+            self.on_step(&json!({
+                "step_type": "agent_response",
+                "step_index": index,
+                "state": "DONE",
+                "text_delta": answer,
+            }))
+            .await?;
+        }
+        for step in prompt.cancelled_tools {
             let index = step["step_index"].as_i64().unwrap_or(-1);
-            if self.started.contains(&index) {
+            if stopped || self.started.contains(&index) {
                 self.on_step(&step).await?;
             }
         }
@@ -1584,7 +1600,7 @@ async fn execute(
         if outcome.is_err() {
             // Invalid frames and output errors can interrupt a pending prompt.
             // Keep the original error if forwarding the final activity also fails.
-            let _ = turn.settle_pending_acp_tools().await;
+            let _ = turn.finish_interrupted_acp_prompt(false).await;
         }
         let outcome = match outcome {
             Err(error)
@@ -1862,7 +1878,6 @@ async fn drive_acp(
                     session.cancel(&mut drain),
                 )
                 .await;
-                session.finish_cancelled_turn(&mut drain).await;
 
                 if drain.admitted
                     && let Some(id) = turn.unconfirmed.pop_front()
@@ -1880,20 +1895,7 @@ async fn drive_acp(
                 for (_, step, _) in drain.overflow_files {
                     turn.on_step(&step).await?;
                 }
-                if let Some((index, answer)) = drain.answer {
-                    if let Some((_, text)) = turn.items.get_mut(&index) {
-                        text.clear();
-                    }
-                    turn.on_step(&json!({
-                        "step_type": "agent_response",
-                        "step_index": index,
-                        "state": "DONE",
-                        "text_delta": answer,
-                    })).await?;
-                }
-                for step in drain.cancelled_tools {
-                    turn.on_step(&step).await?;
-                }
+                turn.finish_interrupted_acp_prompt(true).await?;
                 return Err(Error::bad_gateway(STOPPED));
             }
             _ = timer.tick() => {
@@ -1903,7 +1905,7 @@ async fn drive_acp(
             }
             message = session.receive() => {
                 let Some(message) = message? else {
-                    turn.settle_pending_acp_tools().await?;
+                    turn.finish_interrupted_acp_prompt(false).await?;
                     let diagnostic = receive_acp_diagnostics(errors, Duration::from_secs(1)).await;
                     return turn
                         .report_failure(diagnostic.verified_error(), "", true, Refusal::Unknown)

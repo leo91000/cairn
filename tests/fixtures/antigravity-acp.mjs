@@ -385,6 +385,19 @@ async function main() {
         else if (text.includes('fixture:wrong-acp-id')) {
           send({ id: request.id + 1, result: { stopReason: 'end_turn' } })
         }
+        else if (text.includes('fixture:acp-interrupted-answer')) {
+          for (const text of ['First part, ', 'second part.']) {
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+          }
+
+          if (text.includes('fixture:acp-interrupted-answer-eof')) {
+            await new Promise(resolve => process.stdout.end(resolve))
+            process.exit(3)
+          }
+          else {
+            process.stdout.write('malformed frame\n')
+          }
+        }
         else if (text.includes('fixture:unfinished-acp-tool')) {
           update({
             sessionUpdate: 'tool_call',

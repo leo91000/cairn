@@ -69,12 +69,15 @@ pub(super) enum NativeWarning {
 pub(super) struct CancellationDrain {
     pub admitted: bool,
     pub steps: Vec<Value>,
-    pub answer: Option<(i64, String)>,
-    pub cancelled_tools: Vec<Value>,
     pub overflow_steps: HashMap<i64, OverflowStep>,
     pub overflow_files: VecDeque<(i64, Value, usize)>,
     bytes: usize,
     file_bytes: usize,
+}
+
+pub(super) struct InterruptedPrompt {
+    pub answer: Option<(i64, String)>,
+    pub cancelled_tools: Vec<Value>,
 }
 
 pub(super) struct OverflowStep {
@@ -486,24 +489,18 @@ impl Session {
         }
     }
 
-    pub async fn finish_cancelled_turn(&mut self, drain: &mut CancellationDrain) {
-        let Some(mut prompt) = self.pending.take() else {
-            return;
-        };
+    pub async fn finish_interrupted_prompt(&mut self) -> Option<InterruptedPrompt> {
+        let mut prompt = self.pending.take()?;
         let (delta, _) = self
             .flush_deferred_text(&mut prompt, Duration::from_millis(100))
             .await;
         prompt.answer.push_str(&delta);
-        drain.cancelled_tools = prompt.settle_tools();
-        if !prompt.answer.is_empty() {
-            drain.answer = Some((prompt.answer_step, prompt.answer));
-        }
-    }
-
-    pub fn settle_pending_tools(&mut self) -> Vec<Value> {
-        self.pending
-            .as_mut()
-            .map_or_else(Vec::new, Prompt::settle_tools)
+        let cancelled_tools = prompt.settle_tools();
+        let answer = (!prompt.answer.is_empty()).then_some((prompt.answer_step, prompt.answer));
+        Some(InterruptedPrompt {
+            answer,
+            cancelled_tools,
+        })
     }
 
     async fn flush_deferred_text(

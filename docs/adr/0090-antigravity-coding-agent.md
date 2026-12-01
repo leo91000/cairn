@@ -67,6 +67,8 @@ Le relais continue de lire les mises à jour du même tour pendant l'arrêt.
 Le client clôt les outils encore en cours lorsque le tour se termine ou que
 le canal se ferme. L'activité indique que leur résultat reste non confirmé et
 conserve celui des outils déjà terminés.
+Si le canal se ferme ou renvoie une trame invalide, Cairn conserve le texte
+partiel déjà reçu dans la conversation et affiche l'échec du tour.
 Le manager retire l'action Reprendre lorsque l'admission de la tentative
 courante reste incertaine, y compris si l'arrêt interrompt l'observation du relais.
 Un message initial ou de pilotage envoyé sans accusé exige un nouveau message.

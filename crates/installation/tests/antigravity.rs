@@ -1284,6 +1284,34 @@ async fn malformed_acp_frames_after_submission_require_a_new_message() {
 }
 
 #[tokio::test]
+async fn interrupted_acp_streams_publish_the_complete_partial_answer_before_failure() {
+    for (marker, code) in [
+        (
+            "fixture:acp-interrupted-answer",
+            "antigravity_acp_unconfirmed",
+        ),
+        ("fixture:acp-interrupted-answer-eof", "antigravity_error"),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", marker)).await;
+
+        assert_eq!(result.unwrap_err().code.as_deref(), Some(code), "{marker}");
+        let failure = events
+            .iter()
+            .position(|event| event["type"] == "turn.failed")
+            .unwrap();
+        assert_eq!(events[failure]["error"]["requiresFreshInput"], true);
+        let answers = completed(&events[..failure], "agent_message");
+        assert_eq!(answers.len(), 1, "{marker}");
+        assert_eq!(answers[0]["text"], "First part, second part.", "{marker}");
+        assert!(!events.iter().any(|event| event["type"] == "turn.completed"));
+    }
+}
+
+#[tokio::test]
 async fn terminal_acp_failures_settle_only_unfinished_tool_activity() {
     for (marker, code) in [
         ("fixture:unfinished-acp-tool", "antigravity_error"),
