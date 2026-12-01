@@ -670,6 +670,7 @@ async fn prepare_before_stop<T>(
 #[derive(Clone, Copy)]
 enum Refusal<'a> {
     Unknown,
+    NativeStop(&'a str),
     Terminal(&'a str),
     BeforeResponse(&'a str),
 }
@@ -968,14 +969,20 @@ impl Turn<'_> {
         if error["code"] == "usage_limit_reached" || error["accountQuotaExhausted"] == true {
             error["refusalId"] = crate::config::id().into();
         }
+        let native_stop = matches!(refusal, Refusal::NativeStop(_));
+        if native_stop && error["code"] == "antigravity_error" {
+            error["message"] = message.into();
+        }
         if matches!(self.transport, Transport::Acp(_)) {
             let submission_id = match refusal {
-                Refusal::Terminal(id) | Refusal::BeforeResponse(id) => Some(id),
+                Refusal::NativeStop(id) | Refusal::Terminal(id) | Refusal::BeforeResponse(id) => {
+                    Some(id)
+                }
                 Refusal::Unknown => None,
             };
             if correlated
                 && let Some(submission_id) = submission_id
-                && text(&error, "code") != "antigravity_error"
+                && (native_stop || text(&error, "code") != "antigravity_error")
                 && error["requiresFreshInput"] != true
             {
                 self.receipt.acp_refusal = Some(AcpRefusal {
@@ -1046,16 +1053,20 @@ impl Turn<'_> {
                 return Ok(false);
             }
             _ => {
-                let refusal =
-                    if result["status"] == "ERROR" && diagnostic_complete && !token_expired {
-                        if text(result, "response").trim().is_empty() {
-                            Refusal::BeforeResponse(&id)
-                        } else {
-                            Refusal::Terminal(&id)
-                        }
+                let refusal = if result["status"] == "ERROR"
+                    && diagnostic_complete
+                    && !token_expired
+                {
+                    if text(result, "response").trim().is_empty() {
+                        Refusal::BeforeResponse(&id)
                     } else {
-                        Refusal::Unknown
-                    };
+                        Refusal::Terminal(&id)
+                    }
+                } else if acp && acknowledged && !token_expired && result["resumeHistory"] == true {
+                    Refusal::NativeStop(&id)
+                } else {
+                    Refusal::Unknown
+                };
                 return self
                     .report_failure(stderr_error, text(result, "error"), correlated, refusal)
                     .await;
@@ -1756,7 +1767,17 @@ async fn drive_acp(
                         .await;
                 };
 
-                for event in session.events(message).await? {
+                if session.admits_before_diagnostics(&message)
+                    && let Some(id) = turn.unconfirmed.pop_front()
+                {
+                    turn.deliver(&id).await?;
+                }
+
+                let Transport::Acp(session) = &mut turn.transport else {
+                    unreachable!("ACP was selected for this launch");
+                };
+                let events = session.events(message).await?;
+                for event in events {
                     match event {
                         acp::Event::Step(step) => {
                             // Unlike stream-json, ACP has no live user_input step.
@@ -1795,6 +1816,9 @@ async fn drive_acp(
                             let damaged_warning = diagnostic.is_some() && warning.is_none();
                             if damaged_warning {
                                 result["error"] = Value::Null;
+                            }
+                            if structured.damaged || damaged_warning {
+                                result["resumeHistory"] = false.into();
                             }
 
                             let complete = !structured.damaged

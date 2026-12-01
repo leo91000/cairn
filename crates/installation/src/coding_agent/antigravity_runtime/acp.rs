@@ -24,6 +24,7 @@ use tokio::{
 const EXECUTOR_WARNING: &str = "\n⚠ agent executor error: ";
 // agy 1.5.21 limits the raw worker record, including its header and newline.
 const WORKER_RECORD_LIMIT: usize = 15_000;
+const MAX_TOOL_STATE_BYTES: usize = 32 * 1024 * 1024;
 
 static WORKER_LOG_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -170,6 +171,7 @@ struct Prompt {
     answer_step: i64,
     tools: HashMap<String, ToolCall>,
     active_tool_bytes: usize,
+    terminal_tool_bytes: usize,
     deferred_text: Vec<DeferredText>,
     deferred_bytes: usize,
 }
@@ -178,6 +180,7 @@ struct ToolCall {
     index: i64,
     fields: Value,
     bytes: usize,
+    retained_details: bool,
     file_changes: Option<[u8; 32]>,
 }
 
@@ -331,6 +334,7 @@ impl Session {
             answer_step: self.next_step,
             tools: HashMap::new(),
             active_tool_bytes: 0,
+            terminal_tool_bytes: 0,
             deferred_text: Vec::new(),
             deferred_bytes: 0,
         });
@@ -380,6 +384,18 @@ impl Session {
 
     pub async fn receive(&mut self) -> Result<Option<Message>> {
         self.client.receive().await
+    }
+
+    pub fn admits_before_diagnostics(&self, message: &Message) -> bool {
+        let Message::Reply {
+            id,
+            result: Ok(result),
+        } = message
+        else {
+            return false;
+        };
+        self.pending.as_ref().is_some_and(|prompt| prompt.id == *id)
+            && explicit_terminal_stop(result)
     }
 
     pub async fn events(&mut self, message: Message) -> Result<Vec<Event>> {
@@ -470,14 +486,17 @@ impl Session {
                                 index: self.next_step,
                                 fields: json!({}),
                                 bytes: 0,
+                                retained_details: true,
                                 file_changes: None,
                             }
                         });
                         let call = &mut tool.fields;
-                        if matches!(text(call, "status"), "completed" | "failed") {
+                        let was_terminal = matches!(text(call, "status"), "completed" | "failed");
+                        if was_terminal {
                             update["status"] = call["status"].clone();
-                            if !updates_tool_activity(&update) {
-                                // Diff-only updates have their own activity item.
+                            if !updates_tool_activity(&update) || !tool.retained_details {
+                                // Keep the last complete projection when there is
+                                // not enough retained state to merge a sparse update.
                                 return Ok(file_changes(
                                     tool.index,
                                     &update,
@@ -487,6 +506,9 @@ impl Session {
                                 .map(Event::Step)
                                 .collect());
                             }
+                            prompt.terminal_tool_bytes -= tool.bytes;
+                        } else {
+                            prompt.active_tool_bytes -= tool.bytes;
                         }
                         for (name, value) in update.as_object().into_iter().flatten() {
                             if !value.is_null() {
@@ -494,19 +516,31 @@ impl Session {
                             }
                         }
                         let terminal = matches!(text(call, "status"), "completed" | "failed");
-                        prompt.active_tool_bytes -= tool.bytes;
-                        tool.bytes = if terminal { 0 } else { call.to_string().len() };
-                        prompt.active_tool_bytes += tool.bytes;
-                        if prompt.active_tool_bytes > 32 * 1024 * 1024 {
-                            return Err(Error::bad_gateway(
-                                "Antigravity returned too much active tool data.",
-                            ));
+                        if !terminal {
+                            tool.bytes = call.to_string().len();
+                            prompt.active_tool_bytes += tool.bytes;
+                            if prompt.active_tool_bytes > MAX_TOOL_STATE_BYTES {
+                                return Err(Error::bad_gateway(
+                                    "Antigravity returned too much active tool data.",
+                                ));
+                            }
                         }
 
                         let step = tool_step(tool.index, call);
                         let changes = file_changes(tool.index, call, &mut tool.file_changes);
                         if terminal {
-                            *call = completed_tool_metadata(call, &step);
+                            let metadata = completed_tool_metadata(call, &step);
+                            let bytes = metadata.to_string().len();
+                            tool.retained_details =
+                                prompt.terminal_tool_bytes + bytes <= MAX_TOOL_STATE_BYTES;
+                            if tool.retained_details {
+                                *call = metadata;
+                                tool.bytes = bytes;
+                                prompt.terminal_tool_bytes += bytes;
+                            } else {
+                                *call = json!({ "status": call["status"].take() });
+                                tool.bytes = 0;
+                            }
                         }
                         return Ok(std::iter::once(step)
                             .chain(changes)
@@ -551,6 +585,7 @@ impl Session {
                     // JSON-RPC error messages are not native provider diagnostics.
                     Err(_) => ("ERROR", "", false),
                 };
+                let explicit_stop = result.as_ref().is_ok_and(explicit_terminal_stop);
                 let mut events = Vec::new();
                 let mut refusal = None;
                 if !prompt.deferred_text.is_empty() {
@@ -594,6 +629,7 @@ impl Session {
                     "status": status,
                     "response": prompt.answer,
                     "error": error,
+                    "resumeHistory": explicit_stop && refusal.is_none(),
                 });
                 if !prompt.answer.is_empty() {
                     events.push(Event::Step(finished));
@@ -629,6 +665,13 @@ fn prompt_stop(result: &Value) -> Result<(&'static str, &'static str, bool)> {
         }
     };
     Ok(outcome)
+}
+
+fn explicit_terminal_stop(result: &Value) -> bool {
+    matches!(
+        result["stopReason"].as_str(),
+        Some("max_tokens" | "max_turn_requests" | "refusal")
+    )
 }
 
 fn executor_warning(delta: &str) -> Option<&str> {
@@ -786,10 +829,9 @@ fn updates_tool_activity(update: &Value) -> bool {
 }
 
 fn completed_tool_metadata(call: &Value, step: &Value) -> Value {
-    // Keep only enough bounded metadata to project sparse late updates.
-    // File parameters use the path-only projection and diff bodies are dropped.
+    // Keep fields needed for sparse updates within the prompt's terminal budget.
+    // Keep `locations` distinct from native parameters so it can be replaced.
     let file_tool = native_file_tool(call, text(step, "tool_name"));
-    let mut remaining = 2048;
     let mut retained = serde_json::Map::new();
     for name in [
         "status",
@@ -800,29 +842,48 @@ fn completed_tool_metadata(call: &Value, step: &Value) -> Value {
         "rawInput",
         "rawOutput",
         "content",
+        "locations",
     ] {
         let value = match name {
-            "args" if file_tool => &step["tool_info"]["parameters"],
-            "rawOutput" if file_tool => &step["tool_info"]["error"]["message"],
-            "rawInput" | "content" if file_tool => continue,
-            "content"
-                if call["content"]
-                    .as_array()
-                    .is_some_and(|content| content.iter().any(|item| item["type"] == "diff")) =>
-            {
-                continue;
+            "args" if file_tool && call[name].is_object() => path_parameters(&call[name]),
+            "rawInput" if file_tool && call[name]["parameters"].is_object() => {
+                json!({ "parameters": path_parameters(&call[name]["parameters"]) })
             }
-            _ => &call[name],
+            "rawInput" if file_tool && call[name].is_object() => path_parameters(&call[name]),
+            "rawOutput" if file_tool => step["tool_info"]["error"]["message"].clone(),
+            "content" if file_tool => continue,
+            "content" if call[name].is_array() => Value::Array(
+                call[name]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["type"] != "diff")
+                    .cloned()
+                    .collect(),
+            ),
+            _ => call[name].clone(),
         };
         if !value.is_null() {
-            let bytes = name.len() + value.to_string().len() + 4;
-            if bytes <= remaining {
-                retained.insert(name.into(), value.clone());
-                remaining -= bytes;
-            }
+            retained.insert(name.into(), value);
         }
     }
     retained.into()
+}
+
+fn path_parameters(parameters: &Value) -> Value {
+    parameters
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, value)| {
+            matches!(
+                name.as_str(),
+                "Path" | "path" | "FilePath" | "SourcePath" | "DestinationPath"
+            ) && value.is_string()
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<serde_json::Map<String, Value>>()
+        .into()
 }
 
 fn tool_step(index: i64, call: &Value) -> Value {
@@ -837,21 +898,17 @@ fn tool_step(index: i64, call: &Value) -> Value {
         .get("args")
         .or_else(|| input.get("parameters"))
         .unwrap_or(input);
-    let mut parameters = if parameters.is_object() {
+    let file_tool = native_file_tool(call, name);
+    let mut parameters = if file_tool {
+        path_parameters(parameters)
+    } else if parameters.is_object() {
         parameters.clone()
     } else {
         json!({})
     };
-    let file_tool = native_file_tool(call, name);
     if file_tool {
         // Native file tools expose full bodies and diffs through ACP. Keep
         // the paths in activity and leave the contents in native history.
-        parameters.as_object_mut().unwrap().retain(|key, value| {
-            matches!(
-                key.as_str(),
-                "Path" | "path" | "FilePath" | "SourcePath" | "DestinationPath"
-            ) && value.is_string()
-        });
         if parameters
             .as_object()
             .is_some_and(serde_json::Map::is_empty)

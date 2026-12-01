@@ -84,6 +84,22 @@ async function main() {
             respond({ stopReason: 'end_turn' })
           }
         }
+        else if (text.includes('fixture:acp-native-limit') || text.includes('fixture:acp-diagnostic-stop-race')) {
+          appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
+          const delayed = text.includes('fixture:acp-diagnostic-stop-race')
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: delayed ? `\n⚠ agent executor error: ${warning}\n` : 'Partial answer',
+            },
+          })
+          respond({ stopReason: 'max_tokens' })
+          if (delayed) {
+            await new Promise(resolve => setTimeout(resolve, 100))
+            writeFileSync('acp-terminal-reply-sent', '')
+          }
+        }
         else if (text.includes('fixture:acp-file-projection')) {
           const read = { Path: 'read.txt' }
           const write = { Path: 'write.txt', Content: 'synthetic-write-body', Overwrite: true }
@@ -169,6 +185,25 @@ async function main() {
             toolCallId: 'late-command',
             rawOutput: { output: 'late command output' },
           })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'large-command',
+            kind: 'execute',
+            name: 'run_command',
+            status: 'completed',
+            rawInput: { CommandLine: 'printf large-tool' },
+            rawOutput: { output: 'ordinary output '.repeat(200) },
+          })
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'large-command', title: 'Updated display label' })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'location-only',
+            kind: 'read',
+            name: 'read_file',
+            status: 'completed',
+            locations: [{ path: 'old-location.txt' }],
+          })
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'location-only', locations: [{ path: 'new-location.txt' }] })
           update({
             sessionUpdate: 'tool_call',
             toolCallId: 'mcp',

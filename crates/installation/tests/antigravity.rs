@@ -1615,6 +1615,27 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
     assert_eq!(late["item"]["command"], "printf late-tool");
     assert_eq!(late["item"]["status"], "completed");
     assert_eq!(late["item"]["aggregated_output"], "late command output");
+    let large = commands
+        .iter()
+        .find(|item| item["command"] == "printf large-tool")
+        .unwrap();
+    let late = events
+        .iter()
+        .find(|event| event["type"] == "item.updated" && event["item"]["id"] == large["id"])
+        .unwrap();
+    assert_eq!(
+        late["item"]["aggregated_output"],
+        "ordinary output ".repeat(200)
+    );
+    let location = tools
+        .iter()
+        .find(|item| item["arguments"]["Path"] == "old-location.txt")
+        .unwrap();
+    let late = events
+        .iter()
+        .find(|event| event["type"] == "item.updated" && event["item"]["id"] == location["id"])
+        .unwrap();
+    assert_eq!(late["item"]["arguments"]["Path"], "new-location.txt");
     let mcp = tools
         .iter()
         .find(|tool| tool["server"] == "fixture")
@@ -1907,6 +1928,70 @@ async fn an_old_acp_acknowledgement_does_not_authorize_resume_after_a_new_send()
             .any(|e| e["error"]["requiresFreshInput"] == true)
     );
     assert_eq!(records(root.path(), "acp_prompt").len(), 2);
+}
+
+#[tokio::test]
+async fn native_stop_reasons_keep_admission_and_resume_from_history() {
+    for stop_during_diagnostics in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let original = if stop_during_diagnostics {
+            "fixture:acp-diagnostic-stop-race Continue the original work."
+        } else {
+            "fixture:acp-native-limit Continue the original work."
+        };
+        let mut input = plan(&root, "gemini-4-neon-high", original);
+
+        let (result, events) = if stop_during_diagnostics {
+            let reply = root.path().join("acp-terminal-reply-sent");
+            let cancel = CancellationToken::new();
+            let stop = async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !reply.exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("the ACP fixture sent the terminal reply");
+                cancel.cancel();
+            };
+            let (outcome, ()) = tokio::join!(
+                run_cancellable(&s, input.clone(), cancel.clone(), 256, |_| {}),
+                stop
+            );
+            outcome
+        } else {
+            run(&s, input.clone()).await
+        };
+
+        let error = result.unwrap_err();
+        if stop_during_diagnostics {
+            assert!(error.message.contains("execution stopped"));
+        } else {
+            assert_eq!(error.message, "Antigravity reached its output limit.");
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e["error"]["requiresFreshInput"] == true)
+            );
+        }
+        assert!(delivered(&events, "initial"));
+        input["sessionId"] = thread(&events).into();
+        input["execution"]["recovery"] = true.into();
+        input["antigravityManualResume"] = true.into();
+
+        let (result, events) = run(&s, input).await;
+
+        result.unwrap();
+        assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+        let prompts = records(root.path(), "acp_prompt");
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(text(&prompts[0], "text"), original);
+        let continuation = text(&prompts[1], "text");
+        assert!(continuation.contains("Continue from the saved Antigravity conversation."));
+        assert!(!continuation.contains(original));
+    }
 }
 
 #[tokio::test]
