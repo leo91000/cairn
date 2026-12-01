@@ -64,6 +64,11 @@ de la session sauvegardée. Après un arrêt, l'action reprend dans cette sessio
 à partir de son historique lorsque Cairn a reçu l'accusé du message initial.
 L'arrêt attend brièvement la réponse d'annulation d'ACP avant de fermer `agy`.
 Le relais continue de lire les mises à jour du même tour pendant l'arrêt.
+Sur les nœuds natifs et les VM, le contrôleur demande d'abord l'annulation
+du tour Antigravity actif et attend jusqu'à 1,5 s que ses dernières lignes
+arrivent dans le journal. Le superviseur donne brièvement au wrapper Cairn
+le temps de transmettre l'annulation à `agy` avant de signaler ses descendants.
+La fermeture forcée de l'environnement reste la dernière étape.
 Le client clôt les outils encore en cours lorsque le tour se termine ou que
 le canal se ferme. L'activité indique que leur résultat reste non confirmé et
 conserve celui des outils déjà terminés.

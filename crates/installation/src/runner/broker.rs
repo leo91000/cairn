@@ -343,6 +343,18 @@ impl Broker {
             }
             return Err(Error::unavailable("Could not persist the VM stop marker."));
         }
+        let draining = self.active.lock().await.get(id).map(|attempt| {
+            (
+                attempt.stop.clone().drop_guard(),
+                attempt.environment.clone(),
+            )
+        });
+        if let Some((_stop_on_drop, environment)) = draining
+            && !self.stop.is_cancelled()
+        {
+            // A disconnected DELETE must still cancel the owned attempt.
+            environment.drain_antigravity_stop().await;
+        }
         let attempt = {
             let active = self.active.lock().await;
             active.get(id).map(|a| {

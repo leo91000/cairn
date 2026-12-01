@@ -46,6 +46,10 @@ pub enum Request {
         turn_id: String,
         plan: Value,
     },
+    CancelTurn {
+        request_id: String,
+        turn_id: String,
+    },
     Close {
         request_id: String,
     },

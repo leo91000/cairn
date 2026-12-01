@@ -38,6 +38,12 @@ pub struct Launch {
 
 type Preparation = Pin<Box<dyn Future<Output = Result<Launch>> + Send>>;
 
+#[derive(Clone, Default)]
+struct TurnStop {
+    cancel: CancellationToken,
+    graceful: CancellationToken,
+}
+
 /// Pin the managed credential directory before a provider can change paths.
 /// The environment, which outlives that provider, removes its access snapshot
 /// before publishing completion, including when the provider was killed.
@@ -179,7 +185,7 @@ pub async fn serve(
     let mut job_admission =
         initial["chat"]["planning"] != true && initial["chat"]["sandbox"] != "read-only";
     let mut turn = None;
-    let mut turn_stop = CancellationToken::new();
+    let mut turn_stop = TurnStop::default();
     let operation = async {
         loop {
             tokio::select! {
@@ -263,13 +269,29 @@ pub async fn serve(
                                         // Publish the boundary before spawning: the controller must
                                         // record the log cursor before any provider output arrives.
                                         wire::write(&mut write, &Event::TurnStarted { turn_id: turn_id.clone() }).await?;
-                                        turn_stop = lifetime.child_token();
-                                        turn = Some(spawn_turn((command, credentials), &executable, deadline, turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?);
+                                        turn_stop = TurnStop {
+                                            cancel: lifetime.child_token(),
+                                            ..TurnStop::default()
+                                        };
+                                        let helper = spawn_turn((command, credentials), &executable, deadline, turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
+                                        turn = Some((turn_id.clone(), helper));
                                         job_admission = plan["chat"]["planning"] != true && plan["chat"]["sandbox"] != "read-only";
                                         turns.insert(turn_id, plan);
                                         Event::Accepted { request_id }
                                     }
                                 }
+                            }
+                        }
+                        Ok(Request::CancelTurn { request_id, turn_id }) => {
+                            if initial["chat"]["provider"] == "antigravity"
+                                && turn.as_ref().is_some_and(|(active, _)| *active == turn_id)
+                            {
+                                job_admission = false;
+                                turn_stop.graceful.cancel();
+                                turn_stop.cancel.cancel();
+                                Event::Accepted { request_id }
+                            } else {
+                                Event::Refused { request_id, message: "The Antigravity turn is no longer active.".into() }
                             }
                         }
                         Ok(Request::Close { request_id }) => {
@@ -291,9 +313,9 @@ pub async fn serve(
     };
     watchdog.abort();
     reader.abort();
-    turn_stop.cancel();
+    turn_stop.cancel.cancel();
     let jobs_closed = jobs.lock().await.close().await;
-    let provider_closed = if let Some(turn) = turn {
+    let provider_closed = if let Some((_, turn)) = turn {
         tokio::time::timeout(Duration::from_secs(4), turn)
             .await
             .map_err(|_| {
@@ -325,7 +347,7 @@ fn spawn_turn(
     deadline_boot_ms: u64,
     turn_id: String,
     events: mpsc::Sender<Event>,
-    stop: CancellationToken,
+    stop: TurnStop,
     poisoned: CancellationToken,
 ) -> Result<tokio::task::JoinHandle<Result<()>>> {
     let (launch, credentials) = prepared;
@@ -380,7 +402,7 @@ fn spawn_turn(
         use tokio::io::AsyncWriteExt;
         let mut control = control;
         let delivered = tokio::select! {
-            () = stop.cancelled() => Err(std::io::Error::other("Provider launch cancelled")),
+            () = stop.cancel.cancelled() => Err(std::io::Error::other("Provider launch cancelled")),
             result = async {
                 control.write_all(&encoded).await?;
                 control.write_all(b"\n").await
@@ -418,7 +440,10 @@ fn spawn_turn(
         tokio::pin!(receiving);
         let result = tokio::select! {
             result = &mut receiving => result,
-            () = stop.cancelled() => {
+            () = stop.cancel.cancelled() => {
+                if stop.graceful.is_cancelled() {
+                    let _ = write.write_all(super::process::GRACEFUL_PROVIDER_STOP).await;
+                }
                 let _ = write.shutdown().await;
                 receiving.await
             }

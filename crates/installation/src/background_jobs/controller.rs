@@ -41,6 +41,7 @@ struct State {
     turns: HashMap<String, TurnReceipt>,
     starts: HashMap<String, u64>,
     failure: Option<Error>,
+    stopping: bool,
     canonical_plan: Option<serde_json::Value>,
     native_bindings: Vec<NativeBinding>,
 }
@@ -164,8 +165,44 @@ impl Control {
         self.state.lock().await.canonical_plan = Some(plan);
     }
 
+    /// Keep the controller's output reader alive until it has sealed the
+    /// stopped Antigravity turn's log range. Hard retirement still follows.
+    pub(crate) async fn drain_antigravity_stop(&self) {
+        let turn = {
+            let mut state = self.state.lock().await;
+            if state.failure.is_some()
+                || !state
+                    .canonical_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan["chat"]["provider"] == "antigravity")
+            {
+                return;
+            }
+            state.stopping = true;
+            state
+                .starts
+                .keys()
+                .find(|turn| !state.turns.contains_key(*turn))
+                .cloned()
+        };
+        let Some(turn) = turn else { return };
+
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), async {
+            self.request(Request::CancelTurn {
+                request_id: format!("stop-{turn}"),
+                turn_id: turn.clone(),
+            })
+            .await?;
+            self.wait(&turn).await
+        })
+        .await;
+    }
+
     pub async fn request(&self, mut request: Request) -> Result<Event> {
-        let _transition = if matches!(request, Request::ResumeTurn { .. } | Request::Close { .. }) {
+        let _transition = if matches!(
+            request,
+            Request::ResumeTurn { .. } | Request::CancelTurn { .. } | Request::Close { .. }
+        ) {
             Some(self.transition.lock().await)
         } else {
             None
@@ -174,6 +211,14 @@ impl Control {
             let state = self.state.lock().await;
             if let Some(error) = &state.failure {
                 return Err(error.clone());
+            }
+            if state.stopping
+                && matches!(
+                    request,
+                    Request::ResumeTurn { .. } | Request::StartJob { .. }
+                )
+            {
+                return Err(Error::conflict("The execution environment is stopping."));
             }
             if let Request::ResumeTurn { plan, .. } = &mut request {
                 if state
@@ -434,6 +479,53 @@ fn replace_origin(value: &mut serde_json::Value, origin: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn antigravity_stop_waits_for_the_controller_to_seal_the_turn_log() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let control = Control::default();
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        control
+            .canonical_plan(serde_json::json!({ "chat": { "provider": "antigravity" } }))
+            .await;
+        control.begin("turn", 0).await.unwrap();
+
+        let stopping = control.clone();
+        let drained = tokio::spawn(async move { stopping.drain_antigravity_stop().await });
+        let (read, mut write) = peer.into_split();
+        let request = wire::read(&mut BufReader::new(read))
+            .await
+            .unwrap()
+            .unwrap();
+        let Request::CancelTurn {
+            request_id,
+            turn_id,
+        } = serde_json::from_value(request).unwrap()
+        else {
+            panic!("expected a turn cancellation request");
+        };
+        assert_eq!(turn_id, "turn");
+        wire::write(&mut write, &Event::Accepted { request_id })
+            .await
+            .unwrap();
+        let next = control
+            .request(Request::ResumeTurn {
+                request_id: "next".into(),
+                turn_id: "next".into(),
+                plan: serde_json::Value::Null,
+            })
+            .await;
+        assert!(next.unwrap_err().message.contains("stopping"));
+        assert!(!drained.is_finished());
+
+        control.finished("attempt", "turn", 143, 128).await.unwrap();
+        drained.await.unwrap();
+        assert_eq!(control.wait("turn").await.unwrap().log_end, 128);
+    }
 
     #[tokio::test]
     async fn guest_control_distinguishes_io_errors_from_a_missing_endpoint() {

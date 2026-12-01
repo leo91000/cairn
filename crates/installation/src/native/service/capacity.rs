@@ -764,6 +764,20 @@ impl Controller {
         {
             let _admission = self.admission.lock().await;
         }
+        // A dropped request may interrupt the drain, but must still stop the
+        // owned unit through its existing attempt cancellation token.
+        let _stop_on_drop = self
+            .active
+            .lock()
+            .await
+            .get(id)
+            .map(|attempt| attempt.stop.clone().drop_guard());
+        if !self.stop.is_cancelled() {
+            let control = self.environments.lock().await.get(id).cloned();
+            if let Some(control) = control {
+                control.drain_antigravity_stop().await;
+            }
+        }
         self.stop_admitted(id).await
     }
 
