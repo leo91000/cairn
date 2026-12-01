@@ -236,7 +236,7 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   expect(await unreadOf(workspace, notes.id)).toBe(true)
 
   // Crossing 640 px in either direction while typing in the Fil filter keeps focus so 'c' types into the filter.
-  await page.getByRole('button', { name: 'Filter conversations', exact: true }).click()
+  await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
   const desktopFilter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
   await desktopFilter.fill('Weekly')
   await expect(desktopFilter).toBeFocused()
