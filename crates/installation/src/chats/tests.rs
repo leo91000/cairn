@@ -1292,10 +1292,16 @@ async fn compaction_explains_why_it_is_unavailable() {
 
 #[tokio::test]
 async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_failure() {
+    use crate::{common::attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
+            let node_id = crate::config::id();
+            db.put_node_fixture(&json!({
+                "id": node_id, "capabilities": { "backend": "native" },
+            }))?;
             let run = db.add_run_fixture(
                 &json!({
                     "id": "run",
@@ -1304,7 +1310,9 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     "status": "failed",
                     "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
                     "executionBackend": "native",
-                    "storage": { "mode": "native", "availability": "available" },
+                    "environmentExpiredAt": 100,
+                    "nodeId": node_id,
+                    "storage": { "mode": "on-demand" },
                     "snapshot": { "agent": { "provider": "codex" } },
                 }),
                 None,
@@ -1323,19 +1331,29 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
             )?;
 
             let chat = conversation(db, "chat")?;
-            assert!(crate::conversation_lifecycle::can_request_new_session(
-                &chat,
-                Some(&run)
-            ));
+            assert_eq!(run["environmentExpiredAt"], 100);
+            let eligible = |run: &Value| {
+                crate::conversation_lifecycle::can_request_new_session(db, &chat, Some(run))
+            };
+            assert!(!eligible(&run)?);
+            assert_eq!(run["nodeId"], node_id);
+            for (created_at, should_offer) in [(99, false), (101, true)] {
+                db.put_attempt_fixture(&json!({
+                    "id": crate::config::id(), "runId": "run", "nodeId": node_id,
+                    "released": true, "diskMaterialized": true, "createdAt": created_at,
+                }))?;
+                assert_eq!(eligible(&run)?, should_offer);
+            }
             let mut unavailable = run.clone();
             unavailable["storage"]["availability"] = "unavailable".into();
-            assert!(!crate::conversation_lifecycle::can_request_new_session(
-                &chat,
-                Some(&unavailable)
-            ));
+            assert!(!eligible(&unavailable)?);
             let restart = crate::conversation_lifecycle::request_new_session(db, "chat")?;
             assert_eq!(restart["paused"], true);
             assert_eq!(restart["sessionRestartRequested"], true);
+            assert_eq!(
+                db.checkpoint_boundary("run")?.unwrap()["workspaceInitialized"],
+                true
+            );
             let message = db.put_message(&json!({
                 "id": "next",
                 "chatId": "chat",

@@ -301,7 +301,9 @@ fn conversation_view_with_run(
         .transpose()?;
     let mut view = Chat {
         next_selection: None,
-        can_request_new_session: crate::conversation_lifecycle::can_request_new_session(&chat, run),
+        can_request_new_session: crate::conversation_lifecycle::can_request_new_session(
+            db, &chat, run,
+        )?,
         turn_returned: run
             .map(|run| turn_returned(db, text(run, "id")))
             .transpose()?

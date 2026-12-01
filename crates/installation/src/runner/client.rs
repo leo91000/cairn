@@ -344,9 +344,12 @@ impl Controller {
             })??;
             match observation {
                 TurnStart::Started(offset) => return Ok(offset),
-                TurnStart::NativePreparation if matches!(phase, TurnStartPhase::Unconfirmed) => {
+                TurnStart::NativePreparation if !matches!(phase, TurnStartPhase::Provider) => {
                     phase = TurnStartPhase::NativePreparation;
-                    deadline = started_at + NATIVE_PREPARATION_TIMEOUT;
+                    // If the preparation disappears, recent evidence only buys the
+                    // ordinary startup window. Even continuous evidence has a cap.
+                    deadline = (Instant::now() + TURN_START_TIMEOUT)
+                        .min(started_at + NATIVE_PREPARATION_TIMEOUT);
                 }
                 TurnStart::ProviderPending => {
                     if matches!(phase, TurnStartPhase::NativePreparation) {
@@ -1658,11 +1661,23 @@ mod physical_result_tests {
 
     #[tokio::test(start_paused = true)]
     async fn provider_turn_can_start_after_a_slow_filesystem_preparation() {
+        assert_eq!(simulate_native_preparation(true).await.0.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_native_preparation_keeps_a_bounded_wait() {
+        let (result, elapsed) = simulate_native_preparation(false).await;
+        assert!(result.unwrap_err().is_unavailable());
+        assert!(elapsed < Duration::from_secs(240), "{elapsed:?}");
+    }
+
+    async fn simulate_native_preparation(completes: bool) -> (Result<i32>, Duration) {
         use axum::{Json, Router, body::Body, response::IntoResponse, routing::get, routing::post};
 
         let attempt = crate::config::id();
         let turn = crate::config::id();
-        let environment_at = tokio::time::Instant::now() + Duration::from_secs(205);
+        let started_at = tokio::time::Instant::now();
+        let environment_at = started_at + Duration::from_secs(205);
         let prepared_at = environment_at + Duration::from_secs(5);
         let receipt = json!({
             "attemptId": attempt,
@@ -1678,6 +1693,9 @@ mod physical_result_tests {
                 "/runs/{attempt}/turn/{turn}/start",
                 get(move || async move {
                     let now = tokio::time::Instant::now();
+                    if !completes && now >= started_at + Duration::from_secs(10) {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                     if now < environment_at {
                         return (
                             StatusCode::ACCEPTED,
@@ -1736,7 +1754,7 @@ mod physical_result_tests {
         clock.await.unwrap();
         server.abort();
 
-        assert_eq!(result.unwrap(), 0);
+        (result, started_at.elapsed())
     }
 
     #[tokio::test]

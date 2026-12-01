@@ -666,30 +666,50 @@ impl Service {
 /// success. A retained native workspace can also outlive a Codex session lookup
 /// failure that left no session identifier to resume.
 pub(crate) fn can_request_new_session(
+    db: &Db<'_>,
     chat: &crate::chats::Conversation,
     run: Option<&Value>,
-) -> bool {
-    chat.lifecycle == Lifecycle::Active
-        && !chat.session_restart_requested
-        && run.is_some_and(|run| {
-            (!run["restoredAt"].is_null()
-                && matches!(
-                    RunStatus::of(run),
-                    Some(RunStatus::Failed | RunStatus::Interrupted)
-                ))
-                || retained_workspace_without_codex_session(run)
-        })
+) -> Result<bool> {
+    if chat.lifecycle != Lifecycle::Active || chat.session_restart_requested {
+        return Ok(false);
+    }
+    let Some(run) = run else { return Ok(false) };
+    if !run["restoredAt"].is_null()
+        && matches!(
+            RunStatus::of(run),
+            Some(RunStatus::Failed | RunStatus::Interrupted)
+        )
+    {
+        return Ok(true);
+    }
+    retained_workspace_without_codex_session(db, run)
 }
 
-pub(crate) fn retained_workspace_without_codex_session(run: &Value) -> bool {
-    run["status"] == RunStatus::Failed
-        && run["error"] == crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
-        && run["sessionId"].is_null()
-        && run["executionBackend"] == "native"
-        && run["environmentState"].is_null()
-        && run["environmentExpiredAt"].is_null()
-        && run["workspaceCleanedAt"].is_null()
-        && run["storage"]["availability"] == "available"
+fn retained_workspace_without_codex_session(db: &Db<'_>, run: &Value) -> Result<bool> {
+    if run["status"] != RunStatus::Failed
+        || run["error"] != crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+        || !run["sessionId"].is_null()
+        || run["executionBackend"] != "native"
+        || !run["environmentState"].is_null()
+        || !run["workspaceCleanedAt"].is_null()
+    {
+        return Ok(false);
+    }
+    match run["storage"]["availability"].as_str() {
+        Some("available") => return Ok(true),
+        Some("unavailable") => return Ok(false),
+        _ => {}
+    }
+    // A stopped attempt may never have received a storage sample. The current
+    // disk ownership survives settlement, including after an earlier expiration.
+    let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
+    let node = crate::nodes::owner_node(run);
+    Ok(db.run_attempts(text(run, "id"))?.iter().any(|attempt| {
+        attempt.node_id == node
+            && attempt.role == crate::nodes::attempts::AttemptRole::Execution
+            && attempt.disk_materialized
+            && attempt.created_at >= environment_since
+    }))
 }
 
 pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
@@ -706,13 +726,20 @@ pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
         return Ok(serde_json::to_value(chat)?);
     }
 
-    if !can_request_new_session(&chat, Some(&run)) {
+    if !can_request_new_session(db, &chat, Some(&run))? {
         return Err(Error::conflict(
             "This conversation cannot start a fresh session with its retained files.",
         ));
     }
+    let run_id = text(&run, "id");
+    if retained_workspace_without_codex_session(db, &run)?
+        && let Some(mut checkpoint) = crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?
+    {
+        checkpoint.workspace_initialized = Some(true);
+        checkpoint.store_in(db, run_id)?;
+    }
     db.change_run(
-        text(&run, "id"),
+        run_id,
         crate::runs::RunChanges {
             session_id: Some(None),
             resume_available: Some(false),

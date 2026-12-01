@@ -487,13 +487,9 @@ pub(super) fn continue_run(
         || chat.session_restart_requested
         || checkpoint.fresh_session == Some(true);
     if provider != Provider::of_run(run)? || restart_requested {
-        let restart_keeps_native_workspace = chat.session_restart_requested
-            && crate::conversation_lifecycle::retained_workspace_without_codex_session(run);
         if !expired
             && !retired_shared_checkout
-            && (run["sessionId"].is_string()
-                || new_input_without_antigravity_session
-                || restart_keeps_native_workspace)
+            && (run["sessionId"].is_string() || new_input_without_antigravity_session)
         {
             checkpoint.workspace_initialized = Some(true);
         }
