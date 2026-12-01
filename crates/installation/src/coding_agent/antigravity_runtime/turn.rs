@@ -57,8 +57,12 @@ struct Receipt {
     last_submission_acp: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_acp_admission: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    acp_prepared_session: Option<String>,
+    #[serde(
+        default,
+        alias = "acpPreparedSession",
+        skip_serializing_if = "Option::is_none"
+    )]
+    prepared_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acp_refusal: Option<AcpRefusal>,
     #[serde(skip)]
@@ -741,7 +745,7 @@ impl Turn<'_> {
         if self.cancel.is_cancelled() {
             return Err(Error::bad_gateway(STOPPED));
         }
-        let previous_preparation = self.receipt.acp_prepared_session.take();
+        let previous_preparation = self.receipt.prepared_session.take();
         let previous_refusal = self.receipt.acp_refusal.take();
         let previous_acp = self.receipt.acp;
         let previous_transport = self.receipt.last_submission_acp;
@@ -761,7 +765,7 @@ impl Turn<'_> {
         if self.cancel.is_cancelled() {
             // The durable marker was armed, but no bytes reached the transport.
             self.receipt.submissions.pop();
-            self.receipt.acp_prepared_session = previous_preparation;
+            self.receipt.prepared_session = previous_preparation;
             self.receipt.acp_refusal = previous_refusal;
             self.receipt.acp = previous_acp;
             self.receipt.last_submission_acp = previous_transport;
@@ -931,7 +935,7 @@ impl Turn<'_> {
 
     /// Recovery resubmits the execution input. Require a refusal before any
     /// native work or steering, since the original action could have succeeded.
-    fn recovery(&self, confirmed: bool) -> failure::Recovery {
+    fn recovery(&self, refused_before_response: bool, outcome_known: bool) -> failure::Recovery {
         let initial = text(&self.plan["execution"], "messageId");
         let mut extra = self
             .receipt
@@ -939,10 +943,10 @@ impl Turn<'_> {
             .iter()
             .filter(|submitted| *submitted != initial)
             .peekable();
-        if extra.peek().is_none() && confirmed && self.replayable {
+        if outcome_known && refused_before_response && self.replayable && extra.peek().is_none() {
             return failure::Recovery::Automatic;
         }
-        if (self.paid_retry && !confirmed)
+        if (self.paid_retry && !outcome_known)
             || extra.any(|id| !self.receipt.operational_notices.contains(id))
         {
             return failure::Recovery::FollowUp;
@@ -959,12 +963,11 @@ impl Turn<'_> {
     ) -> Result<T> {
         let confirmed = matches!(refusal, Refusal::BeforeResponse(_));
         let native_stop = matches!(refusal, Refusal::NativeStop(_));
-        let mut error = failure::normalize(native, message, correlated, self.recovery(confirmed));
+        let outcome_known = correlated && !matches!(refusal, Refusal::Unknown);
+        let recovery = self.recovery(confirmed, outcome_known);
+        let mut error = failure::normalize(native, message, correlated, recovery);
         if self.paid_retry {
-            let outcome_known = correlated
-                && !matches!(refusal, Refusal::Unknown)
-                && (native_stop || text(&error, "code") != "antigravity_error");
-            if outcome_known {
+            if outcome_known && (native_stop || text(&error, "code") != "antigravity_error") {
                 error["providerOutcomeConfirmed"] = true.into();
             } else {
                 failure::require_fresh_input(&mut error);
@@ -1184,11 +1187,10 @@ async fn execute(
     let paid_retry_attempt = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default();
     let recovering = plan["execution"]["recovery"] == true || paid_retry_attempt > 0;
     let saved = Receipt::read(&receipt_path, initial).await;
-    let prepared_acp = saved.as_ref().is_some_and(|receipt| {
-        receipt.acp
-            && receipt.submissions.is_empty()
+    let prepared_input = saved.as_ref().is_some_and(|receipt| {
+        receipt.submissions.is_empty()
             && receipt
-                .acp_prepared_session
+                .prepared_session
                 .as_deref()
                 .is_some_and(|session| plan["sessionId"] == session)
     });
@@ -1234,7 +1236,7 @@ async fn execute(
         && plan["sessionId"]
             .as_str()
             .is_some_and(|session| !session.is_empty())
-        && (prepared_acp || (headless_receipt && !restricted_headless))
+        && (prepared_input || (headless_receipt && !restricted_headless))
     {
         // Local hints can choose the payload and transport of an authorized
         // Resume. They cannot establish that an automatic resend is safe.
@@ -1269,7 +1271,7 @@ async fn execute(
         return report_unconfirmed_acp(&events).await;
     }
     let continue_saved_session = manual_resume
-        && !prepared_acp
+        && !prepared_input
         && !saved
             .as_ref()
             .and_then(|receipt| receipt.acp_refusal.as_ref())
@@ -1303,11 +1305,6 @@ async fn execute(
     } else {
         Mode::Turn
     };
-    if mode == Mode::Plan
-        && let Some(path) = super::repository_commands(Path::new(text(&plan, "cwd")))
-    {
-        return Err(super::repository_commands_refusal(&path));
-    }
     let mut receipt = saved.unwrap_or_else(|| Receipt {
         message_id: initial.into(),
         ..Receipt::default()
@@ -1321,13 +1318,24 @@ async fn execute(
         None if retry_authorized || manual_resume => return Err(unavailable_session()),
         None => String::new(),
     };
+    if !recovering && !manual_resume && !conversation.is_empty() && receipt.submissions.is_empty() {
+        // The saved session is already visible to the manager. Record that
+        // this new input is unsent before resolving credentials or any CLI setup.
+        receipt.prepared_session = Some(conversation.clone());
+        receipt.save(&receipt_path).await?;
+    }
+    if mode == Mode::Plan
+        && let Some(path) = super::repository_commands(Path::new(text(&plan, "cwd")))
+    {
+        return Err(super::repository_commands_refusal(&path));
+    }
     let mut message = crate::chats::execution_text(&plan);
     if mode == Mode::Plan {
         message = format!(
             "Shell commands, file changes and subagents are unavailable during this plan turn; read and search files instead.\n\n{message}"
         );
     }
-    if plan["execution"]["recovery"] == true && !prepared_acp {
+    if plan["execution"]["recovery"] == true && !prepared_input {
         message = format!(
             "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
         );
@@ -1380,13 +1388,6 @@ async fn execute(
             }
             message = RESUME_SAVED_ACP.into();
             attachments = json!([]);
-        }
-        if use_acp && receipt.submissions.is_empty() && !conversation.is_empty() {
-            // The manager already knows this session. Keep the current input
-            // available for explicit Resume if authentication or setup fails.
-            receipt.acp = true;
-            receipt.acp_prepared_session = Some(conversation.clone());
-            receipt.save(&receipt_path).await?;
         }
         let stderr = child.stderr.take().unwrap();
         // AGY_ERROR reports a terminal failure. Read in submission order so a
@@ -1495,11 +1496,11 @@ async fn execute(
             if let Transport::Acp(session) = &turn.transport {
                 let init = json!({ "conversation_id": session.id });
                 if turn.receipt.submissions.is_empty()
-                    && turn.receipt.acp_prepared_session.as_deref() != Some(session.id.as_str())
+                    && turn.receipt.prepared_session.as_deref() != Some(session.id.as_str())
                 {
                     // The session is visible for Resume only after this receipt
                     // proves the initial prompt has not been dispatched.
-                    turn.receipt.acp_prepared_session = Some(session.id.clone());
+                    turn.receipt.prepared_session = Some(session.id.clone());
                     turn.receipt.save(&turn.receipt_path).await?;
                 }
                 turn.initialize(&init).await?;
@@ -1891,7 +1892,7 @@ async fn drive(
                             turn.report_failure(Some(error), "", turn.unanswered.len() <= 1, Refusal::Unknown).await
                         }
                         None if turn.paid_retry => report_uncertain_retry(&turn.events).await,
-                        None if matches!(turn.recovery(false), failure::Recovery::FollowUp) => {
+                        None if matches!(turn.recovery(false, false), failure::Recovery::FollowUp) => {
                             turn.report_failure(None, "", false, Refusal::Unknown).await
                         }
                         None => Err(Error::bad_gateway(format!("Antigravity stopped unexpectedly ({status})."))),

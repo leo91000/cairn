@@ -162,7 +162,10 @@ fn transport_details(text: &str) -> Option<(u64, &str)> {
 
 enum TextDetail<'a> {
     Inline(&'a str),
-    ErrorInfo { reason: &'a str, metadata: &'a str },
+    ErrorInfo {
+        reason: &'a str,
+        metadata: Option<&'a str>,
+    },
     RetryInfo(&'a str),
     QuotaFailure(Option<&'a str>),
 }
@@ -224,13 +227,8 @@ impl<'a> TextDetail<'a> {
     fn delay(&self, key: &str) -> Option<i64> {
         let fields = match (self, key) {
             (Self::RetryInfo(delay), "retryDelay") => return delay_ms(delay),
-            (Self::Inline(fields), _)
-            | (
-                Self::ErrorInfo {
-                    metadata: fields, ..
-                },
-                "quotaResetDelay",
-            ) => fields,
+            (Self::Inline(fields), _) => *fields,
+            (Self::ErrorInfo { metadata, .. }, "quotaResetDelay") => metadata.unwrap_or_default(),
             _ => return None,
         };
         TEXT_DELAY
@@ -242,10 +240,8 @@ impl<'a> TextDetail<'a> {
 
     fn quota_reset(&self) -> Option<i64> {
         let fields = match self {
-            Self::Inline(fields)
-            | Self::ErrorInfo {
-                metadata: fields, ..
-            } => fields,
+            Self::Inline(fields) => *fields,
+            Self::ErrorInfo { metadata, .. } => metadata.unwrap_or_default(),
             Self::RetryInfo(_) | Self::QuotaFailure(_) => return None,
         };
         RESET_TIME
@@ -304,12 +300,14 @@ fn legacy_fields(text: &str) -> Option<Vec<TextDetail<'_>>> {
                         .strip_prefix("reason:")
                         .map(|reason| ("", reason))
                         .or_else(|| fields.rsplit_once(" reason:"))
-                        .filter(|(_, reason)| REASONS.contains(reason))
                         .unwrap_or((fields, ""));
                     let metadata = fields
-                        .split_once("metadata:map[")
-                        .and_then(|(_, metadata)| metadata.strip_suffix(']'))
-                        .unwrap_or_default();
+                        .strip_prefix("metadata:")
+                        .or_else(|| fields.split_once(" metadata:").map(|(_, encoded)| encoded))
+                        .map_or(Some(""), |encoded| {
+                            let (metadata, rest) = take_go_map(encoded)?;
+                            rest.is_empty().then_some(metadata)
+                        });
                     recognized.push(TextDetail::ErrorInfo { reason, metadata });
                 }
                 "RetryInfo" => {
@@ -584,6 +582,7 @@ pub(super) fn well_formed_acp_diagnostic(value: &Value) -> bool {
         && legacy_fields(text).is_some_and(|details| {
             details.iter().all(|detail| match detail {
                 TextDetail::RetryInfo(delay) => delay_ms(delay).is_some(),
+                TextDetail::ErrorInfo { metadata, .. } => metadata.is_some(),
                 TextDetail::Inline(fields) if fields.contains("retryDelay:") => {
                     detail.delay("retryDelay").is_some()
                 }

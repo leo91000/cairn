@@ -1415,6 +1415,7 @@ async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
         ),
         ("fixture:invalid-acp-diagnostic-fields", "antigravity_error"),
         ("fixture:empty-acp-diagnostic", "antigravity_error"),
+        ("fixture:invalid-acp-legacy-errorinfo", "antigravity_error"),
         (
             "fixture:empty-acp-with-warning",
             "antigravity_model_capacity",
@@ -1515,56 +1516,70 @@ async fn unverified_acp_errors_cannot_report_account_failures() {
 
 #[tokio::test]
 async fn setup_failure_keeps_the_unsent_input_available_for_explicit_acp_resume() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
-    let seed = plan(
-        &root,
-        "gemini-4-neon-high",
-        "fixture:accept-acp-steer Open a session.",
-    );
-    let (result, events) = run(&s, seed).await;
-    result.unwrap();
-    let conversation = thread(&events);
+    for before_spawn in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let seed = plan(
+            &root,
+            "gemini-4-neon-high",
+            "fixture:accept-acp-steer Open a session.",
+        );
+        let (result, events) = run(&s, seed).await;
+        result.unwrap();
+        let conversation = thread(&events);
 
-    let original = "fixture:accept-acp-steer Handle these new notes.";
-    let mut input = plan(&root, "gemini-4-neon-low", original);
-    input["sessionId"] = conversation.clone().into();
-    input["execution"]["messageId"] = "pending".into();
-    input["execution"]["attachments"] = json!([{
-        "id": uuid::Uuid::new_v4(),
-        "kind": "file",
-        "name": "preflight-notes.md",
-    }]);
-    let (result, events) = run(&s, input.clone()).await;
-    assert!(
-        result
-            .unwrap_err()
-            .message
-            .contains("does not offer the requested model")
-    );
-    assert!(!delivered(&events, "pending"));
-    assert_eq!(records(root.path(), "acp_prompt").len(), 1);
+        let original = "fixture:accept-acp-steer Handle these new notes.";
+        let mut input = plan(&root, "gemini-4-neon-low", original);
+        input["sessionId"] = conversation.clone().into();
+        input["execution"]["messageId"] = "pending".into();
+        input["execution"]["attachments"] = json!([{
+            "id": uuid::Uuid::new_v4(),
+            "kind": "file",
+            "name": "preflight-notes.md",
+        }]);
+        let launcher = Path::new(&s.config.antigravity_bin);
+        let saved_launcher = if before_spawn {
+            let saved = std::fs::read(launcher).unwrap();
+            std::fs::write(launcher, "#!/bin/sh\nexit 127\n").unwrap();
+            Some(saved)
+        } else {
+            None
+        };
+        let (result, events) = run(&s, input.clone()).await;
+        let error = result.unwrap_err();
+        if let Some(saved) = saved_launcher {
+            std::fs::write(launcher, saved).unwrap();
+            assert_eq!(
+                error.code.as_deref(),
+                Some(antigravity::CLI_UNAVAILABLE_CODE)
+            );
+        } else {
+            assert!(error.message.contains("does not offer the requested model"));
+        }
+        assert!(!delivered(&events, "pending"));
+        assert_eq!(records(root.path(), "acp_prompt").len(), 1);
 
-    let receipt: Value = serde_json::from_slice(
-        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(receipt["messageId"], "pending");
-    assert_eq!(receipt["acpPreparedSession"], conversation);
-    assert_eq!(receipt["submissions"], json!([]));
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["messageId"], "pending");
+        assert_eq!(receipt["preparedSession"], conversation);
+        assert_eq!(receipt["submissions"], json!([]));
 
-    input["antigravityModel"] = "gemini-4-neon-high".into();
-    input["execution"]["recovery"] = true.into();
-    input["antigravityManualResume"] = true.into();
-    let (result, events) = run(&s, input).await;
-    result.unwrap();
-    assert_eq!(thread(&events), conversation);
-    assert!(delivered(&events, "pending"));
-    let prompts = records(root.path(), "acp_prompt");
-    assert_eq!(prompts.len(), 2);
-    let sent = text(&prompts[1], "text");
-    assert!(sent.contains(original) && sent.contains("preflight-notes.md"));
+        input["antigravityModel"] = "gemini-4-neon-high".into();
+        input["execution"]["recovery"] = true.into();
+        input["antigravityManualResume"] = true.into();
+        let (result, events) = run(&s, input).await;
+        result.unwrap();
+        assert_eq!(thread(&events), conversation);
+        assert!(delivered(&events, "pending"));
+        let prompts = records(root.path(), "acp_prompt");
+        assert_eq!(prompts.len(), 2);
+        let sent = text(&prompts[1], "text");
+        assert!(sent.contains(original) && sent.contains("preflight-notes.md"));
+    }
 }
 
 #[tokio::test]
@@ -2109,7 +2124,7 @@ async fn an_oversized_acp_prompt_keeps_the_receipt_prepared() {
         &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(receipt["acpPreparedSession"], thread(&events));
+    assert_eq!(receipt["preparedSession"], thread(&events));
     assert_eq!(receipt["submissions"], json!([]));
 }
 
@@ -3540,7 +3555,7 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
         stale.as_object_mut().unwrap().remove("lastSubmissionAcp");
         stale["acp"] = prepared.into();
         if prepared {
-            stale["acpPreparedSession"] = conversation.clone().into();
+            stale["preparedSession"] = conversation.clone().into();
             stale["submissions"] = json!([]);
         }
         std::fs::write(&receipt_path, stale.to_string()).unwrap();
@@ -3692,7 +3707,7 @@ async fn native_acp_recovery_sends_prepared_input_with_attachments() {
             &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(receipt["acpPreparedSession"], conversation);
+        assert_eq!(receipt["preparedSession"], conversation);
         assert_eq!(receipt["submissions"], json!([]));
 
         input["sessionId"] = conversation.into();

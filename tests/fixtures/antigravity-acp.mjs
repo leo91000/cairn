@@ -285,6 +285,12 @@ async function main() {
         else if (text.includes('fixture:wrong-acp-id')) {
           send({ id: request.id + 1, result: { stopReason: 'end_turn' } })
         }
+        else if (text.includes('fixture:invalid-acp-legacy-errorinfo')) {
+          const invalid = warning.replace(' reason:MODEL_CAPACITY_EXHAUSTED', ' metadata:false reason:MODEL_CAPACITY_EXHAUSTED')
+          process.stderr.write(record.replace(warning, invalid))
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${invalid}\n` } })
+          respond({ stopReason: 'end_turn' })
+        }
         else if (text.includes('fixture:unverified-acp-auth')) {
           send({ id: request.id, error: { code: -32603, message: 'Authentication failed' } })
         }
