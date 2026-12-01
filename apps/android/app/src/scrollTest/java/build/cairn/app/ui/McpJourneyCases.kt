@@ -2815,6 +2815,8 @@ abstract class McpJourneyCases {
                     probes
                         .getValue("https://timeout.example.test/mcp")
                         .copy(auth = "oauth", reachable = false)
+                probes["https://bearer-timeout.example.test/mcp"] =
+                    probes.getValue("https://timeout.example.test/mcp").copy(auth = "bearer")
                 probes["https://private-oauth.example.test/mcp"] =
                     ProbeMcpOutput(
                         auth = "none",
@@ -2848,6 +2850,11 @@ abstract class McpJourneyCases {
             click("Aucune")
             compose.onNodeWithText("Autoriser le réseau privé").assertDoesNotExist()
             compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
+            paste.performTextReplacement(
+                """{"mcpServers":{"required-token":{"url":"https://bearer-timeout.example.test/mcp"}}}"""
+            )
+            waitForText("Jeton pour Required Token")
+            compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
         }
 
     @Test

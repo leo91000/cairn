@@ -416,8 +416,8 @@ function probeOf(server: McpDraft): ProbeMcpOutput | null {
 }
 
 function detectedAuth(result: ProbeMcpOutput | null) {
-  // Verified OAuth can coexist with an unsuccessful anonymous MCP handshake.
-  if (result && !result.skipped && (result.auth === 'oauth' || (result.reachable && !result.error)))
+  // A known sign-in requirement survives failures in the anonymous MCP check.
+  if (result && !result.skipped && (result.auth !== 'none' || (result.reachable && !result.error)))
     return result.auth
 }
 

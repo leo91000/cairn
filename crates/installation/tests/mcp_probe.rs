@@ -888,10 +888,16 @@ async fn probe_and_sign_in_use_well_known_metadata_after_anonymous_discovery_404
     well_known_sign_in_without_anonymous_session(AnonymousSession::MissingDiscovery).await;
 }
 
+#[tokio::test]
+async fn probe_and_sign_in_use_well_known_metadata_when_modern_discovery_stalls() {
+    well_known_sign_in_without_anonymous_session(AnonymousSession::StalledDiscovery).await;
+}
+
 #[derive(Clone, Copy)]
 enum AnonymousSession {
     MissingDiscovery,
     MissingInitialize,
+    StalledDiscovery,
     StalledInitialize,
 }
 
@@ -907,6 +913,8 @@ async fn well_known_sign_in_without_anonymous_session(session: AnonymousSession)
             post(move |Json(request): Json<Value>| async move {
                 if matches!(session, AnonymousSession::MissingDiscovery) {
                     StatusCode::NOT_FOUND.into_response()
+                } else if matches!(session, AnonymousSession::StalledDiscovery) {
+                    std::future::pending().await
                 } else if request["method"] == "server/discover" {
                     Json(json!({
                         "jsonrpc": "2.0", "id": request["id"],
@@ -937,10 +945,7 @@ async fn well_known_sign_in_without_anonymous_session(session: AnonymousSession)
     )
     .await
     .unwrap();
-    assert_eq!(
-        answer.reachable,
-        matches!(session, AnonymousSession::StalledInitialize)
-    );
+    assert!(!answer.reachable);
     assert_eq!(answer.auth, AuthKind::OAuth);
     assert_eq!(answer.tool_count, None);
     assert!(!answer.error.is_empty());
@@ -1272,13 +1277,44 @@ async fn slow_catalogues_do_not_hide_verified_oauth_or_delay_starting_sign_in() 
 
 #[tokio::test]
 async fn a_denied_probe_keeps_advertised_oauth_when_metadata_never_answers() {
+    let answer = denied_probe_with_stalled_metadata(true).await;
+    assert!(answer.reachable);
+    assert_eq!(answer.auth, AuthKind::OAuth);
+    assert_eq!(
+        answer.error,
+        "The advertised OAuth metadata took too long to answer."
+    );
+}
+
+#[tokio::test]
+async fn a_denied_probe_keeps_the_token_requirement_when_well_known_metadata_stalls() {
+    let answer = denied_probe_with_stalled_metadata(false).await;
+    assert!(answer.reachable);
+    assert_eq!(answer.auth, AuthKind::Bearer);
+    assert_eq!(answer.tool_count, None);
+    assert_eq!(answer.error, "The server took too long to answer.");
+}
+
+async fn denied_probe_with_stalled_metadata(advertised: bool) -> ProbeMcpOutput {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let started = std::sync::Arc::new(tokio::sync::Notify::new());
     let (listener, address) = common::bind().await;
     let origin = format!("http://{address}");
     let app = Router::new()
-        .route("/oauth/mcp", post(oauth))
+        .route(
+            "/oauth/mcp",
+            if advertised {
+                post(oauth)
+            } else {
+                post(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, r#"Bearer realm="fixture""#)],
+                    )
+                })
+            },
+        )
         .route(
             "/.well-known/oauth-protected-resource/oauth/mcp",
             get({
@@ -1300,12 +1336,7 @@ async fn a_denied_probe_keeps_advertised_oauth_when_metadata_never_answers() {
     tokio::time::advance(std::time::Duration::from_secs(31)).await;
     let answer = request.await.unwrap();
     tokio::time::resume();
-    assert!(answer.reachable);
-    assert_eq!(answer.auth, AuthKind::OAuth);
-    assert_eq!(
-        answer.error,
-        "The advertised OAuth metadata took too long to answer."
-    );
+    answer
 }
 
 #[tokio::test]

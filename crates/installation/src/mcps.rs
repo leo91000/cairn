@@ -969,7 +969,7 @@ impl Mcps {
                     ..ProbeMcpOutput::default()
                 };
                 let mut catalogue_count = None;
-                let mut waiting_for_advertised_oauth = false;
+                let mut pending_sign_in = None;
                 let mut selected_oauth = None;
                 let inspected = tokio::time::timeout_at(deadline, async {
                     let mut initial_advertisement = None;
@@ -1064,7 +1064,6 @@ impl Mcps {
                             {
                                 // The resource can conceal its MCP endpoint from an
                                 // anonymous client while publishing valid OAuth metadata.
-                                let verified_while_waiting = early_metadata.is_some();
                                 let known = match early_metadata {
                                     Some(known) => known,
                                     None => well_known.await,
@@ -1074,9 +1073,6 @@ impl Mcps {
                                     .is_ok_and(|(_, probe)| probe.token_error.is_none());
                                 selected_oauth =
                                     record_probe_sign_in(&mut output, known, false, false);
-                                output.reachable |= error.status == 504
-                                    && verified_while_waiting
-                                    && selected_oauth.is_some();
                             }
                             Err(error)
                         }
@@ -1129,9 +1125,13 @@ impl Mcps {
                             if required_advertisement {
                                 selected_oauth = None;
                             }
-                            waiting_for_advertised_oauth = final_advertisement.is_some();
+                            pending_sign_in = Some(if final_advertisement.is_some() {
+                                AuthKind::OAuth
+                            } else {
+                                AuthKind::Bearer
+                            });
                             let verified = verify.await;
-                            waiting_for_advertised_oauth = false;
+                            pending_sign_in = None;
                             Some(verified)
                         } else {
                             tokio::time::timeout(ADVERTISED_OAUTH_PROBE_LIMIT, verify)
@@ -1192,13 +1192,20 @@ impl Mcps {
                 // Attempt to close any upstream session even after a catalogue error.
                 let _ =
                     tokio::time::timeout_at(cleanup_deadline, client.close_catalog_refresh()).await;
-                if inspected.is_err() && waiting_for_advertised_oauth {
-                    output.auth = AuthKind::OAuth;
-                    if output.error.is_empty() {
-                        output.error = OAUTH_METADATA_TIMED_OUT.to_owned();
+                if inspected.is_err() {
+                    if output.auth == AuthKind::None
+                        && let Some(auth) = pending_sign_in
+                    {
+                        output.auth = auth;
                     }
-                } else if inspected.is_err() && output.error.is_empty() {
-                    output.error = PROBE_TIMED_OUT.to_owned();
+                    if output.error.is_empty() {
+                        let error = if pending_sign_in == Some(AuthKind::OAuth) {
+                            OAUTH_METADATA_TIMED_OUT
+                        } else {
+                            PROBE_TIMED_OUT
+                        };
+                        output.error = error.to_owned();
+                    }
                 }
                 output
             }

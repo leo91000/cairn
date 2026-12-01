@@ -1555,7 +1555,7 @@ test('probe errors keep verified sign-in distinct from an undetected one', async
   await page.route('**/mcps/probe', (route) => {
     const url = route.request().postDataJSON().url
     const skipped = url.includes('?')
-    const auth = url.includes('oauth-timeout') ? 'oauth' : 'none'
+    const auth = url.includes('oauth-timeout') ? 'oauth' : url.includes('bearer-timeout') ? 'bearer' : 'none'
     const privateProvider = url.includes('private-oauth.example.test')
     return route.fulfill({
       json: {
@@ -1589,6 +1589,9 @@ test('probe errors keep verified sign-in distinct from an undetected one', async
   await dialog.getByRole('radio', { name: /No sign-in/ }).click()
   await expect(dialog.getByRole('switch', { name: 'Allow private network' })).toHaveCount(0)
   await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeEnabled()
+  await paste.fill('{"mcpServers":{"required-token":{"url":"https://bearer-timeout.example.test/mcp"}}}')
+  await expect(dialog.getByLabel('Token for Required Token')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Add MCP', exact: true })).toBeDisabled()
 })
 
 test('an active effect filter remains clearable when a retest removes annotations', async ({ page, workspace }) => {

@@ -197,7 +197,7 @@ impl Client {
         Ok(())
     }
 
-    pub(crate) async fn negotiate_legacy_http(&mut self) -> Result<()> {
+    async fn negotiate_legacy_http(&mut self) -> Result<()> {
         if self.has_advertised_oauth() {
             // Retain the modern response's OAuth metadata even if legacy initialize stalls.
             tokio::time::timeout(
@@ -368,7 +368,7 @@ impl Client {
 
     /// True when the modern session is ready, false when legacy negotiation
     /// is appropriate for this transport and response.
-    pub(crate) async fn probe_modern(&mut self) -> Result<bool> {
+    async fn probe_modern(&mut self) -> Result<bool> {
         match self.request("server/discover", json!({})).await {
             Ok(discovery) => {
                 let modern = discovery["supportedVersions"]

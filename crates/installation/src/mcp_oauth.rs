@@ -392,47 +392,33 @@ async fn ready_oauth_candidate(
     .and_then(reachable_oauth_candidate)
 }
 
-/// A legacy endpoint can publish OAuth metadata while anonymous initialization
-/// stalls. Give its explicit advertisement the selection window and keep the
-/// well-known result for the caller if the anonymous session stays pending.
+/// Try the anonymous handshake first so its advertisement can choose the provider.
+/// After that window, verify well-known metadata even if negotiation is still pending.
 pub(crate) async fn negotiate_anonymous<T>(
     client: &mut Client,
     deadline: Instant,
     preferred_until: Instant,
     mut well_known: Pin<&mut impl Future<Output = Result<T>>>,
 ) -> (Result<()>, Option<Result<T>>) {
-    let modern = timeout_at(deadline, client.probe_modern())
-        .await
-        .unwrap_or_else(|_| Err(Error::gateway_timeout("MCP discovery timed out.")));
-    if !matches!(modern, Ok(false)) {
-        return (modern.map(|_| ()), None);
-    }
-
-    let advertised = client.has_advertised_oauth();
-    let legacy = timeout_at(deadline, client.negotiate_legacy_http());
-    tokio::pin!(legacy);
-    let (negotiated, fallback) = if advertised {
-        (legacy.await, None)
-    } else {
-        tokio::select! {
-            biased;
-            result = &mut legacy => (result, None),
-            fallback = &mut well_known => {
-                let result = if fallback.is_ok() {
-                    timeout_at(preferred_until, &mut legacy).await.unwrap_or_else(Err)
-                } else {
-                    legacy.await
-                };
-                (result, Some(fallback))
-            }
-        }
+    let handshake = timeout_at(deadline, client.negotiate_http());
+    let speculative = async {
+        tokio::time::sleep_until(preferred_until).await;
+        well_known.as_mut().await
     };
-    let result = negotiated.unwrap_or_else(|_| {
-        Err(Error::gateway_timeout(
-            "MCP legacy initialization timed out.",
-        ))
-    });
-    (result, fallback)
+    tokio::pin!(handshake, speculative);
+    let timed_out = || Err(Error::gateway_timeout("MCP negotiation timed out."));
+    tokio::select! {
+        biased;
+        result = &mut handshake => (result.unwrap_or_else(|_| timed_out()), None),
+        fallback = &mut speculative => {
+            let result = if fallback.is_ok() {
+                timed_out()
+            } else {
+                handshake.await.unwrap_or_else(|_| timed_out())
+            };
+            (result, Some(fallback))
+        }
+    }
 }
 
 async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<OAuthDiscovery> {
