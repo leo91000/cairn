@@ -2114,6 +2114,12 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         ),
         (false, "fixture:late-acp-literal", true),
         (false, "fixture:late-acp-answer-burst", true),
+        (false, "fixture:cancel-open-tool", true),
+        (
+            false,
+            "fixture:cancel-open-tool fixture:late-tool-completion",
+            true,
+        ),
         (false, "fixture:late-acp-file-effects", true),
         (false, "fixture:late-acp-step-without-reply", true),
         (false, "fixture:acp-permission-on-stop", false),
@@ -2168,6 +2174,26 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         if marker == "fixture:late-acp-answer-burst" {
             let answers = completed(&events, "agent_message");
             assert_eq!(text(answers[0], "text"), "a".repeat(15_000));
+        }
+        if marker.contains("fixture:cancel-open-tool") {
+            let started = events
+                .iter()
+                .find(|event| {
+                    event["type"] == "item.started" && event["item"]["type"] == "command_execution"
+                })
+                .unwrap();
+            let tools = completed(&events, "command_execution");
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["id"], started["item"]["id"]);
+            if marker.contains("fixture:late-tool-completion") {
+                assert_eq!(tools[0]["status"], "completed");
+                assert_eq!(
+                    tools[0]["aggregated_output"],
+                    "finished before cancellation"
+                );
+            } else {
+                assert_eq!(tools[0]["status"], "cancelled");
+            }
         }
         if marker == "fixture:late-acp-file-effects" {
             assert_eq!(

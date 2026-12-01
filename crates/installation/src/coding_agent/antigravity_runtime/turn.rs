@@ -173,6 +173,7 @@ fn input(body: &str, attachments: &Value, inbox: &Path) -> String {
 pub(super) fn step_item(id: &str, step: &Value, text_so_far: &str) -> Option<Value> {
     let status = match text(step, "state") {
         "DONE" => "completed",
+        "CANCELLED" if step["tool_info"]["status"] == "cancelled" => "cancelled",
         "ERROR" | "CANCELED" | "CANCELLED" => "failed",
         _ => "in_progress",
     };
@@ -1844,7 +1845,7 @@ async fn drive_acp(
                     session.cancel(&mut drain),
                 )
                 .await;
-                session.finish_cancelled_answer(&mut drain);
+                session.finish_cancelled_turn(&mut drain);
 
                 if drain.admitted
                     && let Some(id) = turn.unconfirmed.pop_front()
@@ -1864,6 +1865,9 @@ async fn drive_acp(
                         "state": "DONE",
                         "text_delta": answer,
                     })).await?;
+                }
+                for step in drain.cancelled_tools {
+                    turn.on_step(&step).await?;
                 }
                 return Err(Error::bad_gateway(STOPPED));
             }

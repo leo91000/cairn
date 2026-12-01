@@ -70,6 +70,7 @@ pub(super) struct CancellationDrain {
     pub admitted: bool,
     pub steps: Vec<Value>,
     pub answer: Option<(i64, String)>,
+    pub cancelled_tools: Vec<Value>,
     bytes: usize,
 }
 
@@ -406,7 +407,7 @@ impl Session {
         }
     }
 
-    pub fn finish_cancelled_answer(&mut self, drain: &mut CancellationDrain) {
+    pub fn finish_cancelled_turn(&mut self, drain: &mut CancellationDrain) {
         let Some(mut prompt) = self.pending.take() else {
             return;
         };
@@ -421,6 +422,17 @@ impl Session {
         prompt.answer.push_str(&literal);
         if !prompt.answer.is_empty() {
             drain.answer = Some((prompt.answer_step, prompt.answer));
+        }
+        for mut tool in prompt.tools.into_values() {
+            if !matches!(
+                text(&tool.fields, "status"),
+                "completed" | "failed" | "cancelled"
+            ) {
+                tool.fields["status"] = "cancelled".into();
+                drain
+                    .cancelled_tools
+                    .push(tool_step(tool.index, &tool.fields));
+            }
         }
     }
 
@@ -539,7 +551,8 @@ impl Session {
                             }
                         });
                         let call = &mut tool.fields;
-                        let was_terminal = matches!(text(call, "status"), "completed" | "failed");
+                        let was_terminal =
+                            matches!(text(call, "status"), "completed" | "failed" | "cancelled");
                         if was_terminal {
                             update["status"] = call["status"].clone();
                             if !updates_tool_activity(&update) || !tool.retained_details {
@@ -566,7 +579,8 @@ impl Session {
                                 call[name] = value.clone();
                             }
                         }
-                        let terminal = matches!(text(call, "status"), "completed" | "failed");
+                        let terminal =
+                            matches!(text(call, "status"), "completed" | "failed" | "cancelled");
                         if !terminal {
                             tool.bytes = call.to_string().len();
                             prompt.active_tool_bytes += tool.bytes;
@@ -1003,6 +1017,7 @@ fn tool_step(index: i64, call: &Value) -> Value {
     let state = match text(call, "status") {
         "completed" => "DONE",
         "failed" => "ERROR",
+        "cancelled" => "CANCELLED",
         _ => "ACTIVE",
     };
     let error = if state != "ERROR" {
@@ -1029,6 +1044,7 @@ fn tool_step(index: i64, call: &Value) -> Value {
             "parameters": parameters,
             "output": output,
             "error": error,
+            "status": call["status"],
         },
     })
 }

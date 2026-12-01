@@ -64,6 +64,7 @@ de la session sauvegardée. Après un arrêt, l'action reprend dans cette sessio
 à partir de son historique lorsque Cairn a reçu l'accusé du message initial.
 L'arrêt attend brièvement la réponse d'annulation d'ACP avant de fermer `agy`.
 Le relais continue de lire les mises à jour du même tour pendant l'arrêt.
+Le client clôt les outils encore en cours avec le statut annulé après cette attente.
 Le manager retire l'action Reprendre lorsque l'admission de la tentative
 courante reste incertaine, y compris si l'arrêt interrompt l'observation du relais.
 Un message initial ou de pilotage envoyé sans accusé exige un nouveau message.

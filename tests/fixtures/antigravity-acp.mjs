@@ -101,6 +101,7 @@ async function main() {
             permission: text.includes('fixture:acp-permission-on-stop'),
             literal: text.includes('fixture:late-acp-literal'),
             burst: text.includes('fixture:late-acp-answer-burst'),
+            completeTool: text.includes('fixture:late-tool-completion'),
             file: text.includes('fixture:late-acp-file-effects'),
             warning: text.includes('fixture:late-acp-warning') || text.includes('fixture:late-acp-literal'),
           }
@@ -305,6 +306,17 @@ async function main() {
           }
         }
         else if (text.includes('fixture:hold-acp-steer')) {
+          if (text.includes('fixture:cancel-open-tool')) {
+            update({
+              sessionUpdate: 'tool_call',
+              toolCallId: 'running-tool',
+              name: 'run_command',
+              kind: 'execute',
+              status: 'in_progress',
+              rawInput: { CommandLine: 'printf fixture-tool' },
+            })
+          }
+
           hold()
         }
         else if (text.includes('fixture:accept-acp-steer')) {
@@ -549,6 +561,21 @@ async function main() {
               },
             })
           }
+        }
+
+        if (interruptedPrompt.completeTool) {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'running-tool',
+                status: 'completed',
+                rawOutput: { output: 'finished before cancellation' },
+              },
+            },
+          })
         }
 
         if (interruptedPrompt.file) {
