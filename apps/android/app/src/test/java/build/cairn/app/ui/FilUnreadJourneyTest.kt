@@ -635,4 +635,98 @@ class FilUnreadJourneyTest {
             }
         }
     }
+
+    @Test
+    fun `member tapping an account-blocked Fil row opens the conversation instead of Connections`() {
+        val blockedChat =
+            Chat(
+                id = "a2b21257-b699-5665-82a6-6ee68c85fe62",
+                title = "Attente Claude membre",
+                agentName = "Rédacteur",
+                status = "queued",
+                accountRequired = "claude",
+                accountWaitReason =
+                    "Connect a Claude Code account in Connections before running this agent.",
+                updatedAt = now - 60_000,
+            )
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val path = request.path!!.substringBefore('?')
+                        val json = { body: String ->
+                            MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(body)
+                        }
+                        return when {
+                            path == "/api/installations" ->
+                                json(
+                                    beaconInstallationsFixture()
+                                        .replace("\"role\":\"owner\"", "\"role\":\"member\"")
+                                )
+                            path == "/api/account/session" ->
+                                json(
+                                    beaconAccountFixture("fixture")
+                                        .replace("\"role\":\"owner\"", "\"role\":\"member\"")
+                                )
+                            path == "/api/installations/fixture/api/agents" ->
+                                json(
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.ListAgentsOutput(listOf(main))
+                                    )
+                                )
+                            path == "/api/installations/fixture/api/chats/stream" ->
+                                stream(LiveState(chats = listOf(blockedChat)))
+                            path ==
+                                "/api/installations/fixture/api/chats/${blockedChat.id}/stream" ->
+                                stream(LiveState(chat = blockedChat))
+                            path == "/api/installations/fixture/api/overview" ||
+                                path.endsWith("/models") ||
+                                path == "/api/installations/fixture/api/accounts" -> json("{}")
+                            else ->
+                                json(
+                                    when {
+                                        path.endsWith("/api/projects") -> """{"projects":[]}"""
+                                        path.endsWith("/api/agents") -> """{"agents":[]}"""
+                                        path.endsWith("/api/tasks") -> """{"tasks":[]}"""
+                                        path.endsWith("/api/mcps") -> """{"mcps":[]}"""
+                                        else -> "[]"
+                                    }
+                                )
+                        }
+                    }
+                }
+            val origin = server.url("/").toString()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
+            compose.setContent {
+                LaunchedEffect(Unit) {
+                    vm.state.first { it.ready }
+                    vm.connect(origin)
+                }
+                CairnTheme("light") { CairnApp(vm = vm) }
+            }
+            try {
+                compose.waitUntil(20000) {
+                    compose
+                        .onAllNodesWithText("Attente Claude membre")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithText("Attente Claude membre").performClick()
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasTestTag("chat-page:${blockedChat.id}") and isSelected())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose
+                    .onNodeWithText("Demandez au propriétaire de reconnecter le compte.")
+                    .assertDoesNotExist()
+            } finally {
+                vm.api.closeStreams()
+            }
+        }
+    }
 }

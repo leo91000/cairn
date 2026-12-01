@@ -24,6 +24,11 @@ watch(collapsedFilSections, (value) => {
   catch {}
 })
 
+/** Shared Fil filter and scroll state so crossing the 640 px layout switch preserves them. */
+export const filFilter = ref('')
+export const filSearchOpen = ref(false)
+export const filScrollTop = ref(0)
+
 export function toggleFilSection(key: FilSectionKey) {
   collapsedFilSections.value = collapsedFilSections.value.includes(key)
     ? collapsedFilSections.value.filter(item => item !== key)

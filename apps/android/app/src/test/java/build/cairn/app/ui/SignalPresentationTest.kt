@@ -151,6 +151,25 @@ class SignalPresentationTest {
         )
         assertTrue(listProjected.running.isEmpty())
         assertEquals(listOf("chat:paused-missing"), listProjected.recent.map { it.key })
+        // An expired snooze on a reconnect-blocked chat returns to Besoin de vous while staying
+        // unread.
+        val expiredReconnect =
+            buildFeed(
+                listOf(
+                    Chat(
+                        id = "claude-reminder",
+                        status = "queued",
+                        accountRequired = "claude",
+                        snoozedUntil = 50,
+                        unread = true,
+                        readAt = 100,
+                    )
+                ),
+                now = 100,
+            )
+        assertEquals(listOf(FeedSectionKind.NEEDS_YOU), expiredReconnect.sections.map { it.kind })
+        assertEquals(FeedKind.RECONNECT, expiredReconnect.forYou.single().kind)
+        assertTrue(expiredReconnect.forYou.single().unread)
     }
 
     private val zone = ZoneId.of("Europe/Paris")

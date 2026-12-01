@@ -260,6 +260,19 @@ describe('the Fil', () => {
     const missing = filSections(filOf([chat('claude-missing', { status: 'queued', accountRequired: 'claude', accountWaitReason: 'Connect a Claude Code account in Connections before running this agent.' })]))
     expect(missing.map(section => section.key)).toEqual(['needs'])
     expect(missing[0]?.items[0]).toMatchObject({ kind: 'reconnect', subtitle: 'Claude Code account needed' })
+    const expiredSnooze = filSections(filOf([chat('claude-reminder', {
+      status: 'queued',
+      accountRequired: 'claude',
+      snoozedUntil: 50,
+      unread: true,
+      readAt: 100,
+    })], {}, 100))
+    expect(expiredSnooze.map(section => section.key)).toEqual(['needs'])
+    expect(expiredSnooze[0]?.items[0]).toMatchObject({
+      kind: 'reconnect',
+      subtitle: 'Claude Code account needed',
+      unread: true,
+    })
   })
 
   it('treats work read on this page as read until the server catches up, but not a later turn', () => {

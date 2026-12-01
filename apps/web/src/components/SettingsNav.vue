@@ -93,7 +93,9 @@ function active(item: Item) {
           class="flex items-center gap-2.5 text-[13.5px] font-medium transition-colors"
           :class="[
             variant === 'page' ? 'min-h-12 border-b border-line px-4 last:border-0 hover:bg-hover' : 'h-8 rounded-lg px-2',
-            item.danger ? 'text-danger hover:bg-danger-surface' : active(item) ? 'bg-surface font-semibold text-ink shadow-arcade' : 'text-muted hover:bg-hover hover:text-ink',
+            item.danger
+              ? active(item) ? 'bg-danger-surface font-semibold text-danger shadow-arcade' : 'text-danger hover:bg-danger-surface'
+              : active(item) ? 'bg-surface font-semibold text-ink shadow-arcade' : 'text-muted hover:bg-hover hover:text-ink',
           ]"
           :aria-current="active(item) ? 'page' : undefined"
         >

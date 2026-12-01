@@ -200,3 +200,33 @@ isolatedWorkspaceTest('filtered Mark read acknowledges only visible matching unr
   await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
   await expect(unreadSection.locator(`[data-fil-key="chat:${chat.id}"]`)).toBeVisible()
 })
+
+isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays disabled while reading on phones', async ({ page, workspace }) => {
+  test.setTimeout(120000)
+  const { chat, notes } = await seed(workspace)
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  const inbox = filList(page)
+  const unreadSection = inbox.getByRole('region', { name: 'Unread', exact: true })
+  const firstOpen = unreadSection.locator(`[data-fil-key="chat:${chat.id}"]`).getByRole('button', { name: /^Open “/ })
+  const secondOpen = unreadSection.locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^Open “/ })
+  await expect(firstOpen).toBeVisible()
+  await expect(secondOpen).toBeVisible()
+
+  await page.keyboard.press('j')
+  await secondOpen.focus()
+  await expect(secondOpen).toBeFocused()
+  await page.keyboard.press('e')
+  await expect.poll(() => unreadOf(workspace, notes.id)).toBe(false)
+  expect(await unreadOf(workspace, chat.id)).toBe(true)
+
+  // On phones, opening /chats hides the Fil and disables its keyboard shortcuts.
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(workspacePath('/chats'))
+  await expect(page.getByRole('heading', { name: 'What are we building?' })).toBeVisible()
+  await page.getByRole('heading', { name: 'What are we building?' }).click()
+  await page.keyboard.press('j')
+  await page.keyboard.press('e')
+  await page.waitForTimeout(300)
+  expect(await unreadOf(workspace, chat.id)).toBe(true)
+})

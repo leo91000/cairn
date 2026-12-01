@@ -4,6 +4,8 @@ import type { InstallationSettings } from '../../../../packages/contracts/genera
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
+  onBeforeUnmount,
+  onMounted,
   ref,
   watch,
 } from 'vue'
@@ -41,6 +43,11 @@ const route = useRoute()
 const router = useRouter()
 const section = computed(() => String(route.params.section || ''))
 // Bare /settings shows Account on wide screens, and only the list of sections on phones.
+const phoneQuery = window.matchMedia('(width <= 640px)')
+const phone = ref(phoneQuery.matches)
+const onPhone = () => phone.value = phoneQuery.matches
+onMounted(() => phoneQuery.addEventListener('change', onPhone))
+onBeforeUnmount(() => phoneQuery.removeEventListener('change', onPhone))
 
 // An installation awaiting an update cannot answer: its settings wait until it can.
 const installationSettingsAvailable = computed(() => section.value === 'installation' && state.installationRole === 'owner' && !state.installationUpdateRequired)
@@ -131,8 +138,8 @@ async function copy(value: string) {
   </UiAlert>
   <!-- Wide screens list the sections in the settings sidebar; on phones bare /settings is that list. -->
   <div class="grid min-w-0 grid-cols-1">
-    <SettingsNav v-if="!section" variant="page" class="hidden phone:grid" />
-    <div class="min-w-0" :class="!section ? 'phone:hidden' : ''">
+    <SettingsNav v-if="!section && phone" variant="page" class="grid" />
+    <div v-if="section || !phone" class="min-w-0">
       <UiButton
         v-if="section"
         size="small"

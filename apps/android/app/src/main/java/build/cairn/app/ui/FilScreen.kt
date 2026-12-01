@@ -468,7 +468,7 @@ fun FilScreen(
     var peeked by remember { mutableStateOf<FeedItem?>(null) }
     fun open(item: FeedItem) {
         when {
-            item.kind == FeedKind.RECONNECT -> openConnections()
+            item.kind == FeedKind.RECONNECT && state.isOwner -> openConnections()
             item.chatId != null -> openChat(item.chatId)
         }
     }

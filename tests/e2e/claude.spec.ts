@@ -677,7 +677,7 @@ test('plan drafts keep their mode across conversation switches and reloads', asy
   await expect(message).toHaveValue('')
 
   await showWholeFil(page)
-  await expect(fil.locator('[data-fil-key]').first()).toHaveAttribute('data-fil-key', `chat:${first.id}`)
+  await expect(fil.getByRole('region', { name: 'Recent', exact: true }).locator('[data-fil-key]').first()).toHaveAttribute('data-fil-key', `chat:${first.id}`)
   await fil.locator(`[data-fil-key="chat:${second.id}"]`).getByRole('button', { name: /^Open “/ }).click()
   await expect(page).toHaveURL(workspacePath(`/chats/${second.slug}`))
   await expect(message).toHaveValue('Implement the separate ordinary draft')

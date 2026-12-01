@@ -198,10 +198,11 @@ test('delegated conversations keep their requester in attention cards and live r
     })}\n\n`,
   }))
   await signIn(page)
-  const forYou = filList(page)
-  const live = filList(page)
-  for (const [index, task] of tasks.entries()) {
-    const section = index === tasks.length - 1 ? live : forYou
+  const fil = filList(page)
+  const expectedSection = (task: typeof tasks[number]) =>
+    task.status === 'running' ? 'Running' : task.title === 'Unread child report' ? 'Unread' : 'Needs you'
+  for (const task of tasks) {
+    const section = fil.getByRole('region', { name: expectedSection(task), exact: true })
     const row = section.locator(`[data-fil-key="chat:${task.id}"]`)
     await expect(row.getByTestId('fil-requester')).toHaveText('Delegated by Review the send queue')
     await expect(row.getByRole('img', { name: 'Latest harness: Claude Code', exact: true })).toBeVisible()

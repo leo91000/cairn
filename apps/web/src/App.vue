@@ -393,6 +393,7 @@ function openShortcuts() {
         <FilColumn
           :chats="chats"
           :selected="selectedChatId"
+          :active="!reading"
         />
       </aside>
       <nav v-if="integrationSection" class="integration-tabs -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Integrations">

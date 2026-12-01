@@ -385,6 +385,14 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
 
     await page.goto(workspacePath('/agents'))
     await page.getByRole('link', { name: 'New agent', exact: true }).click()
+    for (const width of [680, 768]) {
+      await page.setViewportSize({ width, height: 900 })
+      const nameBox = await page.getByLabel('Name', { exact: true }).boundingBox()
+      expect(nameBox?.width ?? 0).toBeGreaterThanOrEqual(240)
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+    }
+
+    await page.setViewportSize({ width: 390, height: 844 })
     await page.getByLabel('Name', { exact: true }).fill('MCP reader')
     await openAgentSection(page, 'MCP & tools')
     await page.getByRole('group', { name: 'MCP connections access' }).getByRole('button', { name: 'Choose', exact: true }).click()
@@ -400,6 +408,16 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
 
     // The connection lists the agents that reach it and links to their access.
     await page.goto(workspacePath(`/mcps/${id}?section=agents`))
+    // Tablet widths beside the sidebar switch MCP editor to single-column so form panes keep usable width.
+    for (const width of [680, 768]) {
+      await page.setViewportSize({ width, height: 900 })
+      const agentsRegion = page.getByRole('region', { name: 'Agents', exact: true })
+      const box = await agentsRegion.boundingBox()
+      expect(box?.width ?? 0).toBeGreaterThanOrEqual(240)
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+    }
+
+    await page.setViewportSize({ width: 390, height: 844 })
     const reach = page.getByRole('region', { name: 'Agents', exact: true })
     await expect(reach.getByText('MCP reader', { exact: true })).toBeVisible()
     await expect(reach.getByText('1 of 1 tool', { exact: true })).toBeVisible()

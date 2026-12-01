@@ -13,7 +13,13 @@ import { useRouter } from 'vue-router'
 import { state } from '../api'
 import { waitLeft } from '../chat-wait'
 import { restoreConversation, snoozeConversation } from '../dismissals'
-import { collapsedFilSections, toggleFilSection } from '../fil-view'
+import {
+  collapsedFilSections,
+  filFilter,
+  filScrollTop,
+  filSearchOpen,
+  toggleFilSection,
+} from '../fil-view'
 import {
   Check,
   CheckCheck,
@@ -57,10 +63,12 @@ const props = withDefaults(defineProps<{
   chats: ChatView[]
   selected?: string | null
   embedded?: boolean
-}>(), { selected: null, embedded: false })
+  active?: boolean
+}>(), { selected: null, embedded: false, active: true })
 const router = useRouter()
-const filter = ref('')
+const filter = filFilter
 const filterInput = ref<HTMLInputElement>()
+const listScroller = ref<HTMLElement>()
 const cursor = ref<string | null>(null)
 const now = ref(Date.now())
 const clock = setInterval(() => now.value = Date.now(), 30000)
@@ -153,7 +161,7 @@ const working = computed(() => [...new Map(views.value.all
   .filter(item => item.kind === 'running')
   .map(item => [item.agentKey || item.agent, item])).values()])
 // The filter opens on demand and stays open while it holds a query.
-const searchOpen = ref(false)
+const searchOpen = filSearchOpen
 const searching = computed(() => searchOpen.value || !!filter.value)
 
 async function openSearch() {
@@ -284,6 +292,8 @@ function move(delta: number) {
 }
 
 function key(event: KeyboardEvent) {
+  if (!props.active)
+    return
   if (!event.defaultPrevented && event.key === 'Escape' && (peeked.value || peekTimer)) {
     event.preventDefault()
     unpeek()
@@ -304,7 +314,11 @@ function key(event: KeyboardEvent) {
     }
   }
   else if (event.key === 'e') {
-    const item = flat.value.find(item => item.key === cursor.value)
+    const focusedKey = document.activeElement instanceof HTMLElement
+      ? document.activeElement.closest<HTMLElement>('[data-fil-key]')?.dataset.filKey
+      : undefined
+    const targetKey = focusedKey ?? cursor.value
+    const item = flat.value.find(item => item.key === targetKey)
     if (item && isUnread(item)) {
       event.preventDefault()
       read(item)
@@ -316,7 +330,17 @@ function key(event: KeyboardEvent) {
   }
 }
 
-onMounted(() => document.addEventListener('keydown', key))
+function onScroll() {
+  unpeek()
+  if (listScroller.value)
+    filScrollTop.value = listScroller.value.scrollTop
+}
+
+onMounted(() => {
+  if (listScroller.value && filScrollTop.value > 0)
+    listScroller.value.scrollTop = filScrollTop.value
+  document.addEventListener('keydown', key)
+})
 onBeforeUnmount(() => document.removeEventListener('keydown', key))
 </script>
 
@@ -406,10 +430,11 @@ onBeforeUnmount(() => document.removeEventListener('keydown', key))
       </div>
     </header>
     <div
+      ref="listScroller"
       class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-10 [scrollbar-width:thin] phone:pb-32"
       role="region"
       aria-label="Conversations"
-      @scroll.passive="unpeek"
+      @scroll.passive="onScroll"
     >
       <p v-if="!sections.length" class="px-3 py-10 text-center text-[13px] text-muted">
         {{ filter ? `Nothing matches “${filter}”.` : 'No conversations yet.' }}
@@ -467,7 +492,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', key))
               @pointerenter="warm(item, 120)"
               @pointerleave="unwarm"
               @pointerdown="warm(item)"
-              @focus="peek(item, $event); warm(item)"
+              @focus="cursor = item.key; peek(item, $event); warm(item)"
               @blur="leavePeek"
             >
               <span class="mt-[11px] w-1.5 shrink-0"><span

@@ -32,7 +32,6 @@ enum class PerfScreen {
                 "runs" -> MISSIONS
                 "run/{id}",
                 "fil/run/{id}" -> RUN
-                "atelier",
                 "agents",
                 "projects",
                 "skills",
@@ -42,6 +41,7 @@ enum class PerfScreen {
                 "plugins/{id}",
                 "mcps",
                 "mcps/{id}?section={section}&oauth={oauth}" -> ATELIER
+                "atelier",
                 "settings",
                 "settings/notifications",
                 "settings/account",

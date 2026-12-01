@@ -154,6 +154,9 @@ export function filOf(
     else if (chat.status === 'failed' || chat.status === 'interrupted' || (chat.paused && chat.error)) {
       forYou.push({ ...base, kind: 'failed', subtitle: chat.error || (chat.status === 'interrupted' ? 'Interrupted' : 'Failed') })
     }
+    else if (!chat.paused && ['running', 'queued'].includes(chat.status) && chat.accountRequired) {
+      forYou.push({ ...base, kind: 'reconnect', subtitle: `${providers[chat.accountRequired].label} account needed` })
+    }
     else if (blocked && (unread || !chat.wakeup || chat.paused)) {
       const item = {
         ...base,
@@ -176,9 +179,6 @@ export function filOf(
     }
     else if (chat.paused) {
       recent.push({ ...base, kind: 'paused', subtitle: 'Paused' })
-    }
-    else if (['running', 'queued'].includes(chat.status) && chat.accountRequired) {
-      forYou.push({ ...base, kind: 'reconnect', subtitle: `${providers[chat.accountRequired].label} account needed` })
     }
     else if (isExclusivelySuspended(chat)) {
       live.push({ ...base, kind: 'suspended', subtitle: exclusiveSuspensionLabel })
