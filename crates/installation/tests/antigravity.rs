@@ -1320,29 +1320,31 @@ async fn trusted_worker_stderr_authorizes_retry_before_any_native_work() {
 
 #[tokio::test]
 async fn corroborated_acp_refusals_keep_structured_retry_veto_and_delay() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
-    let input = plan(
-        &root,
-        "gemini-4-neon-high",
+    for prompt in [
         "fixture:structured-acp-refusal",
-    );
+        "fixture:structured-acp-refusal-nested",
+        "fixture:structured-acp-refusal-embedded",
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
 
-    let (result, events) = run(&s, input).await;
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", prompt)).await;
 
-    assert_eq!(
-        result.unwrap_err().code.as_deref(),
-        Some("antigravity_model_capacity")
-    );
-    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
-    assert_eq!(failure["error"]["retryable"], false);
-    assert_eq!(failure["error"]["retryAfterMs"], 21_000);
-    assert_eq!(
-        failure["error"]["providerErrorId"],
-        "13fc9f67-e977-4cf5-b873-ea8da69cc5ec"
-    );
-    assert_eq!(failure["error"]["automaticRecovery"], false);
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("antigravity_model_capacity"),
+            "{prompt}"
+        );
+        let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+        assert_eq!(failure["error"]["retryable"], false, "{prompt}");
+        assert_eq!(failure["error"]["retryAfterMs"], 21_000, "{prompt}");
+        assert_eq!(
+            failure["error"]["providerErrorId"], "13fc9f67-e977-4cf5-b873-ea8da69cc5ec",
+            "{prompt}"
+        );
+        assert_eq!(failure["error"]["automaticRecovery"], false, "{prompt}");
+    }
 }
 
 #[tokio::test]
@@ -1358,6 +1360,10 @@ async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
         ),
         ("fixture:invalid-acp-diagnostic-fields", "antigravity_error"),
         ("fixture:empty-acp-diagnostic", "antigravity_error"),
+        (
+            "fixture:empty-acp-with-warning",
+            "antigravity_model_capacity",
+        ),
         (
             "fixture:invalid-acp-retry-veto",
             "antigravity_model_capacity",
@@ -1446,6 +1452,39 @@ async fn unverified_acp_errors_cannot_report_account_failures() {
         );
         assert!(failure["error"]["refusalId"].is_null(), "{fault}");
     }
+}
+
+#[tokio::test]
+async fn acp_projects_native_file_paths_without_recording_the_bodies() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(&root, "gemini-4-neon-high", "fixture:acp-file-projection");
+
+    let (result, events) = run(&s, input).await;
+
+    result.unwrap();
+    for event in &events {
+        let event = event.to_string();
+        assert!(!event.contains("synthetic-read-body"));
+        assert!(!event.contains("synthetic-write-body"));
+    }
+    let tools = completed(&events, "mcp_tool_call");
+    for (name, path) in [("read_file", "read.txt"), ("write_file", "write.txt")] {
+        let tool = tools.iter().find(|tool| tool["tool"] == name).unwrap();
+        assert_eq!(tool["arguments"], json!({ "Path": path }));
+        assert!(tool["result"].is_null());
+    }
+    let mcp = tools
+        .iter()
+        .find(|tool| tool["server"] == "fixture")
+        .unwrap();
+    assert_eq!(mcp["arguments"], json!({ "visible": true }));
+    assert_eq!(mcp["result"], json!({ "retained": true }));
+    assert_eq!(
+        completed(&events, "file_change")[0]["changes"],
+        json!([{ "path": "write.txt", "kind": "add" }])
+    );
 }
 
 #[tokio::test]
@@ -2336,6 +2375,54 @@ async fn expired_google_tokens_are_renewed_by_the_manager_and_the_turn_relaunche
 }
 
 #[tokio::test]
+async fn acp_google_token_expiry_continues_history_without_replaying_input() {
+    for steering in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        sign_in_google(&s).await;
+        let expired = "fixture:acp-oauth-expired Read the attached notes.";
+        let original = if steering {
+            "fixture:acp-oauth Prepare the work."
+        } else {
+            expired
+        };
+        let mut input = plan(&root, "gemini-4-neon-high", original);
+        input["execution"]["attachments"] = json!([{
+            "id": uuid::Uuid::new_v4(),
+            "kind": "file",
+            "name": "one-copy-notes.md",
+        }]);
+        if steering {
+            write_inbox(&root, &json!([{ "id": "steer", "text": expired }]));
+        }
+
+        let (result, events) = run(&s, input).await;
+
+        let prompts = records(root.path(), "acp_prompt");
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["sessionId"], prompts[1]["sessionId"]);
+        assert!(text(&prompts[0], "text").contains(original));
+        assert!(text(&prompts[0], "text").contains("one-copy-notes.md"));
+        let follow_up = text(&prompts[1], "text");
+        if steering {
+            assert!(result.is_err());
+            assert_eq!(follow_up, expired);
+            assert!(!delivered(&events, "steer"));
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["error"]["requiresFreshInput"] == true)
+            );
+        } else {
+            result.unwrap();
+            assert!(follow_up.contains("Continue from the saved Antigravity conversation."));
+            assert!(!follow_up.contains(original));
+            assert!(!follow_up.contains("one-copy-notes.md"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn google_token_expiry_does_not_resubmit_an_authorized_retry() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
@@ -2985,48 +3072,50 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
 
 #[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
-async fn native_acp_resume_sends_input_stopped_before_dispatch_with_attachments() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
-    let original = "ACP-PREPARED-PROMPT Read the attached notes.";
-    let mut input = plan(&root, &slug, original);
-    input["model"] = model.into();
-    input["execution"]["attachments"] = json!([{
-        "id": uuid::Uuid::new_v4(),
-        "kind": "file",
-        "name": "prepared-notes.md",
-    }]);
+async fn native_acp_recovery_sends_prepared_input_with_attachments() {
+    for manual in [false, true] {
+        let root = TempDir::new().unwrap();
+        let (url, requests, server) = gemini_server(root.path()).await;
+        let s = native_service(&root, Some(&url)).await;
+        connect(&s, "gemini", KEY).await;
+        let (model, slug) = native_model(&s).await;
+        let original = "ACP-PREPARED-PROMPT Read the attached notes.";
+        let mut input = plan(&root, &slug, original);
+        input["model"] = model.into();
+        input["execution"]["attachments"] = json!([{
+            "id": uuid::Uuid::new_v4(),
+            "kind": "file",
+            "name": "prepared-notes.md",
+        }]);
 
-    let cancel = CancellationToken::new();
-    let (result, events) = run_cancellable(&s, input.clone(), cancel.clone(), 1, |event| {
-        if event["type"] == "thread.started" {
-            cancel.cancel();
-        }
-    })
-    .await;
-    assert!(result.unwrap_err().message.contains("execution stopped"));
-    let conversation = thread(&events);
-    assert!(requests.lock().unwrap().is_empty());
-    let receipt: Value = serde_json::from_slice(
-        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(receipt["acpPreparedSession"], conversation);
-    assert_eq!(receipt["submissions"], json!([]));
+        let cancel = CancellationToken::new();
+        let (result, events) = run_cancellable(&s, input.clone(), cancel.clone(), 1, |event| {
+            if event["type"] == "thread.started" {
+                cancel.cancel();
+            }
+        })
+        .await;
+        assert!(result.unwrap_err().message.contains("execution stopped"));
+        let conversation = thread(&events);
+        assert!(requests.lock().unwrap().is_empty());
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["acpPreparedSession"], conversation);
+        assert_eq!(receipt["submissions"], json!([]));
 
-    input["sessionId"] = conversation.into();
-    input["execution"]["recovery"] = true.into();
-    input["antigravityManualResume"] = true.into();
-    let (result, _) = run(&s, input).await;
-    server.abort();
-    result.unwrap();
-    assert!(requests.lock().unwrap().iter().any(|request| {
-        let contents = request["contents"].to_string();
-        contents.contains(original) && contents.contains("prepared-notes.md")
-    }));
+        input["sessionId"] = conversation.into();
+        input["execution"]["recovery"] = true.into();
+        input["antigravityManualResume"] = manual.into();
+        let (result, _) = run(&s, input).await;
+        server.abort();
+        result.unwrap();
+        assert!(requests.lock().unwrap().iter().any(|request| {
+            let contents = request["contents"].to_string();
+            contents.contains(original) && contents.contains("prepared-notes.md")
+        }));
+    }
 }
 
 /// Optional native qualification of plan-turn isolation: the real release resumes a

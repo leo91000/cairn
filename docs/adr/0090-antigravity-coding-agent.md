@@ -62,8 +62,8 @@ terminal confirmé. Après un arrêt, l'action reprend dans la session sauvegard
 à partir de son historique. Un message de pilotage déjà envoyé mais sans
 accusé de réception exige un nouveau message. Si le reçu confirme que le
 message n'était pas encore parti, Cairn envoie le texte et les pièces jointes
-d'origine. Cairn
-prépare le message et valide sa taille avant d'enregistrer un envoi possible.
+d'origine. Cairn prépare le message et valide sa taille avant d'enregistrer
+un envoi possible.
 Le manager conserve cette autorisation pendant la préparation de l'exécution
 et la lie à une seule tentative au démarrage. L'annulation et la fin de
 l'exécution arrêtent l'arbre de processus d'`agy`, y compris les groupes de ses
@@ -82,6 +82,8 @@ autorisés et les autorisations de l'exécution, dont les questionnaires et la
 publication d'artefacts. ACP reçoit aussi les images jointes si le serveur
 annonce cette capacité et que les fichiers préparés passent le contrôle
 d'intégrité. Les réglages du projet (`.agents/`) restent ceux du dépôt.
+Pour les outils natifs de fichiers, l'activité Cairn conserve les chemins,
+le statut et le type de modification. Le contenu reste dans la session native.
 
 **Le hook de Cairn est la frontière.** Il est le binaire Cairn lui-même
 (`cairn antigravity-hook`), qui lit sa politique dans un fichier du HOME privé :
@@ -143,7 +145,9 @@ rafraîchit lui-même, et Cairn n'embarque jamais le secret client OAuth de la C
 Un processus `agy` ne relit pas son fichier : quand son jeton expire pendant un tour,
 l'étape échoue (`token expired and refresh token is not set`). L'adaptateur obtient
 alors un nouveau jeton du courtier et relance la même conversation avec une consigne
-de reprise, au plus 48 fois par tour.
+de reprise, au plus 48 fois par tour. En ACP, cette consigne repart de l'historique
+de la session. Si l'expiration survient pendant un pilotage dont Cairn n'a pas reçu
+l'accusé, l'utilisateur envoie un nouveau message.
 
 Le propriétaire peut lire les quotas d'un compte Google actif avec le bouton de
 vérification dans Connexions. Le manager utilise `agy -p /usage --output-format json`

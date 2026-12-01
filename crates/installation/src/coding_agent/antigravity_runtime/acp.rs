@@ -607,10 +607,37 @@ fn tool_step(index: i64, call: &Value) -> Value {
     } else {
         json!({})
     };
+    let file_tool = !matches!(name, "call_mcp_tool" | "run_command")
+        && (matches!(
+            text(call, "kind"),
+            "read" | "edit" | "delete" | "move" | "search"
+        ) || matches!(
+            name,
+            "read_file" | "view_file" | "write_file" | "replace_file_content"
+        ));
+    if file_tool {
+        // Native file tools expose full bodies and diffs through ACP. Keep
+        // the paths in activity and leave the contents in native history.
+        parameters.as_object_mut().unwrap().retain(|key, value| {
+            matches!(
+                key.as_str(),
+                "Path" | "path" | "FilePath" | "SourcePath" | "DestinationPath"
+            ) && value.is_string()
+        });
+        if parameters
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+            && let Some(path) = call["locations"][0]["path"].as_str()
+        {
+            parameters["Path"] = path.into();
+        }
+    }
     if name == "run_command" && parameters.get("CommandLine").is_none() {
         parameters["CommandLine"] = text(call, "title").into();
     }
-    let output = if name == "run_command" {
+    let output = if file_tool {
+        Some(Value::Null)
+    } else if name == "run_command" {
         call["rawOutput"]
             .get("output")
             .cloned()

@@ -374,9 +374,12 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
         })
         .chain(legacy.iter().filter_map(TextDetail::gemini_quota))
         .max();
-    let code = value["error_code"]
-        .as_u64()
-        .or_else(|| fields().find_map(|body| body["code"].as_u64()))
+    let code = fields()
+        .find_map(|body| {
+            body["error_code"]
+                .as_u64()
+                .or_else(|| body["code"].as_u64())
+        })
         .or_else(|| {
             texts
                 .iter()
@@ -392,8 +395,9 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
         )
         .find(|status| !status.is_empty())
         .unwrap_or_default();
-    let candidates = [text(value, "reason"), status]
-        .into_iter()
+    let candidates = fields()
+        .map(|body| text(body, "reason"))
+        .chain(std::iter::once(status))
         .chain(error_info().map(|detail| text(detail, "reason")))
         .chain(legacy.iter().filter_map(TextDetail::reason))
         .filter(|reason| REASONS.contains(reason));
@@ -440,7 +444,9 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
                 || lower.starts_with("error 429:")
                 || lower.contains("error 429, message:")
         });
-    let retryable = value["retryable"].as_bool();
+    let retryable = fields()
+        .filter_map(|body| body["retryable"].as_bool())
+        .reduce(|first, second| first && second);
     let (kind, message) = if limited {
         match reason {
             Some("QUOTA_EXHAUSTED") => ("usage_limit_reached", QUOTA_MESSAGE),
@@ -478,7 +484,8 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
     };
 
     let quota_values = |key| {
-        std::iter::once(text(value, key))
+        fields()
+            .map(move |body| text(body, key))
             .chain(error_info().map(move |detail| text(&detail["metadata"], key)))
     };
     let deadline_delay = |key, values: Vec<&str>| {
@@ -490,7 +497,8 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
     };
     let retry_after_ms = deadline_delay(
         "retryDelay",
-        std::iter::once(text(value, "retryDelay"))
+        fields()
+            .map(|body| text(body, "retryDelay"))
             .chain(retry_info().map(|detail| text(detail, "retryDelay")))
             .collect(),
     );
@@ -532,7 +540,7 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
         "providerCode": code,
         "providerReason": reason,
         "retryable": retryable,
-        "providerErrorId": provider_error_id(text(value, "error_id"))
+        "providerErrorId": fields().find_map(|body| provider_error_id(text(body, "error_id")))
     })
 }
 
@@ -587,26 +595,47 @@ pub(super) fn well_formed_acp_diagnostic(value: &Value) -> bool {
 }
 
 fn well_formed_error_payload(value: &Value) -> bool {
-    value.is_object()
-        && well_formed_error_fields(value)
-        && value
-            .get("error")
-            .is_none_or(|error| error.is_object() && well_formed_error_fields(error))
+    if !value.is_object() || !well_formed_error_fields(value) {
+        return false;
+    }
+    match value.get("error") {
+        Some(error) => has_error_fields(error) && well_formed_error_fields(error),
+        None => has_error_fields(value),
+    }
+}
+
+const ERROR_TEXT_FIELDS: [&str; 7] = [
+    "short_error",
+    "message",
+    "status",
+    "reason",
+    "quotaResetDelay",
+    "quotaResetTimeStamp",
+    "error_id",
+];
+
+const ERROR_CODE_FIELDS: [&str; 2] = ["error_code", "code"];
+
+fn has_error_fields(value: &Value) -> bool {
+    ERROR_TEXT_FIELDS
+        .into_iter()
+        .chain(ERROR_CODE_FIELDS)
+        .chain(["retryable", "retryDelay", "details"])
+        .any(|key| {
+            value.get(key).is_some_and(|field| match field {
+                Value::String(text) => !text.trim().is_empty(),
+                Value::Array(values) => !values.is_empty(),
+                _ => !field.is_null(),
+            })
+        })
 }
 
 fn well_formed_error_fields(value: &Value) -> bool {
     let optional = |key, valid: fn(&Value) -> bool| value.get(key).is_none_or(valid);
-    [
-        "short_error",
-        "status",
-        "reason",
-        "quotaResetDelay",
-        "quotaResetTimeStamp",
-        "error_id",
-    ]
-    .into_iter()
-    .all(|key| optional(key, Value::is_string))
-        && ["error_code", "code"]
+    ERROR_TEXT_FIELDS
+        .into_iter()
+        .all(|key| optional(key, Value::is_string))
+        && ERROR_CODE_FIELDS
             .into_iter()
             .all(|key| optional(key, |code| code.as_u64().is_some_and(|code| code <= 599)))
         && optional("retryable", Value::is_boolean)

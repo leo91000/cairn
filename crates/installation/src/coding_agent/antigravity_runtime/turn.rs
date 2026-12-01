@@ -915,17 +915,32 @@ impl Turn<'_> {
         let token_expired = self.google
             && text(result, "status") != "SUCCESS"
             && expired_token(stderr_error.filter(|_| correlated), text(result, "error"));
-        let renew = token_expired
-            && !self.paid_retry
-            && (diagnostic_complete || !matches!(self.transport, Transport::Acp(_)));
-        // A turn that never reached its user step was still consumed by this result,
-        // unless it failed before reaching the model: a renewed launch sends it again.
+        let acp = matches!(self.transport, Transport::Acp(_));
+        let renew = token_expired && !self.paid_retry && (diagnostic_complete || !acp);
+        // ACP can persist a prompt before streaming any output. Renew an
+        // initial prompt from saved history, and let the user settle uncertain steering.
+        if renew
+            && acp
+            && id != self.receipt.message_id
+            && !self.receipt.operational_notices.contains(&id)
+            && self.unconfirmed.contains(&id)
+        {
+            return self
+                .report_failure(
+                    stderr_error,
+                    text(result, "error"),
+                    correlated,
+                    Refusal::Unknown,
+                )
+                .await;
+        }
         if let Some(position) = self.unconfirmed.iter().position(|pending| *pending == id) {
             self.unconfirmed.remove(position);
-            if renew {
-                self.resend.push(id.clone());
-            } else {
+            if !renew {
                 self.deliver(&id).await?;
+            } else if !acp {
+                // Stream-json acknowledges the native user step before answering.
+                self.resend.push(id.clone());
             }
         }
         match text(result, "status") {
@@ -1050,6 +1065,14 @@ async fn execute(
     let paid_retry_attempt = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default();
     let recovering = plan["execution"]["recovery"] == true || paid_retry_attempt > 0;
     let saved = Receipt::read(&receipt_path, initial).await;
+    let prepared_acp = saved.as_ref().is_some_and(|receipt| {
+        receipt.acp
+            && receipt.submissions.is_empty()
+            && receipt
+                .acp_prepared_session
+                .as_deref()
+                .is_some_and(|session| plan["sessionId"] == session)
+    });
     // A prior headless receipt and the run's explicit native restrictions
     // distinguish a legacy recovery from a possible ACP send without a receipt.
     let ambiguous_receipt = saved.as_ref().is_none_or(|receipt| {
@@ -1101,14 +1124,10 @@ async fn execute(
         return report_unconfirmed_acp(&events).await;
     }
     let continue_saved_session = manual_resume
-        && !saved.as_ref().is_some_and(|receipt| {
-            receipt.acp_refusal_confirmed
-                || (receipt.submissions.is_empty()
-                    && receipt
-                        .acp_prepared_session
-                        .as_deref()
-                        .is_some_and(|session| plan["sessionId"] == session))
-        });
+        && !prepared_acp
+        && !saved
+            .as_ref()
+            .is_some_and(|receipt| receipt.acp_refusal_confirmed);
     if let Some(receipt) = saved.as_ref().filter(|receipt| {
         receipt.acp && !retry_authorized && !manual_resume && !receipt.submissions.is_empty()
     }) {
@@ -1162,7 +1181,7 @@ async fn execute(
             "Shell commands, file changes and subagents are unavailable during this plan turn; read and search files instead.\n\n{message}"
         );
     }
-    if plan["execution"]["recovery"] == true {
+    if plan["execution"]["recovery"] == true && !prepared_acp {
         message = format!(
             "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
         );
@@ -1197,6 +1216,7 @@ async fn execute(
             && !conversation.is_empty()
             && !retry_authorized
             && !manual_resume
+            && !prepared_acp
         {
             // An absent or older local receipt does not prove that the manager's
             // interrupted input never reached this saved conversation.
@@ -1389,7 +1409,13 @@ async fn execute(
                 // The first message reaches the model with its own text when the
                 // failed launch never recorded it; later ones come back from the inbox.
                 if !resend.iter().any(|id| id == initial) {
-                    message = RENEWED.into();
+                    message = if use_acp {
+                        format!(
+                            "Your access was renewed after an expired token. {RESUME_SAVED_ACP}"
+                        )
+                    } else {
+                        RENEWED.into()
+                    };
                     attachments = json!([]);
                 }
             }

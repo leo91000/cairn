@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -48,7 +53,68 @@ async function main() {
       }
       else if (request.method === 'session/prompt') {
         const text = request.params.prompt.map(block => block.text).join('\n')
-        if (text.includes('fixture:hold-acp-steer')) {
+        const update = update => send({ method: 'session/update', params: { sessionId, update } })
+        if (text.includes('fixture:acp-oauth') || text.startsWith('Your access was renewed after an expired token.')) {
+          appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
+          const expired = path.join(directory, 'expired-fixture-token')
+          if (text.includes('fixture:acp-oauth-expired') && !existsSync(expired)) {
+            writeFileSync(expired, '')
+            process.stderr.write('AGY_ERROR: {"error_code":0,"short_error":"oauth2: token expired and refresh token is not set"}\n')
+            send({ id: request.id, error: { code: -32603, message: 'Synthetic expiry' } })
+          }
+          else {
+            respond({ stopReason: 'end_turn' })
+          }
+        }
+        else if (text.includes('fixture:acp-file-projection')) {
+          const read = { Path: 'read.txt' }
+          const write = { Path: 'write.txt', Content: 'synthetic-write-body', Overwrite: true }
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'read',
+            kind: 'read',
+            name: 'read_file',
+            title: 'File read.txt',
+            rawInput: read,
+            args: read,
+            status: 'pending',
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'read',
+            status: 'completed',
+            rawOutput: 'synthetic-read-body',
+            content: [{ type: 'content', content: { type: 'text', text: 'synthetic-read-body' } }],
+          })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'write',
+            kind: 'edit',
+            name: 'write_file',
+            title: 'File write.txt',
+            rawInput: write,
+            args: write,
+            status: 'pending',
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'write',
+            status: 'completed',
+            rawOutput: {},
+            content: [{ type: 'diff', path: 'write.txt', newText: 'synthetic-write-body' }],
+          })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'mcp',
+            kind: 'other',
+            name: 'call_mcp_tool',
+            status: 'completed',
+            rawInput: { ServerName: 'fixture', ToolName: 'example', Arguments: { visible: true } },
+            rawOutput: { retained: true },
+          })
+          respond({ stopReason: 'end_turn' })
+        }
+        else if (text.includes('fixture:hold-acp-steer')) {
           appendFileSync('acp-accepted-steering', 'received\n')
         }
         else if (text.includes('fixture:accept-acp-steer')) {
@@ -139,12 +205,28 @@ async function main() {
         else {
           if (text.includes('fixture:structured-acp-refusal')) {
             process.stderr.write(record)
-            process.stderr.write(`AGY_ERROR: ${JSON.stringify({
-              ...capacity,
+            const metadata = {
               retryable: false,
               retryDelay: '21s',
               error_id: '13fc9f67-e977-4cf5-b873-ea8da69cc5ec',
-            })}\n`)
+            }
+            let diagnostic = { ...capacity, ...metadata }
+            if (text.includes('fixture:structured-acp-refusal-nested')) {
+              diagnostic = {
+                ...capacity,
+                retryable: true,
+                retryDelay: '1s',
+                error: metadata,
+              }
+            }
+
+            if (text.includes('fixture:structured-acp-refusal-embedded'))
+              diagnostic = { short_error: `Error 429: ${JSON.stringify({ error: diagnostic })}` }
+            process.stderr.write(`AGY_ERROR: ${JSON.stringify(diagnostic)}\n`)
+          }
+          else if (text.includes('fixture:empty-acp-with-warning')) {
+            process.stderr.write(record)
+            process.stderr.write('AGY_ERROR: {}\n')
           }
           else if (text.includes('fixture:damaged-acp-diagnostic') || text.includes('fixture:damaged-acp-after-valid')) {
             process.stderr.write(record)
