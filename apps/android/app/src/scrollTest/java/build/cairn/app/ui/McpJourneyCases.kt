@@ -667,6 +667,14 @@ abstract class McpJourneyCases {
             compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
         }
 
+    // HTTP responses may post ViewModel work to the Android main looper between Compose frames.
+    private fun waitForModel(condition: () -> Boolean) =
+        compose.waitUntil(15000) { compose.runOnIdle(condition) }
+
+    private fun waitForUndeliveredSignIn(held: HeldMcpList) = waitForModel {
+        held.started.get() && model.mcpSignIn.value?.outcome?.result == McpSignIn.Result.CONNECTED
+    }
+
     private lateinit var model: CairnViewModel
     private lateinit var restoration: StateRestorationTester
     private lateinit var retainedOwner: RetainedOwner
@@ -1178,7 +1186,7 @@ abstract class McpJourneyCases {
         ) { fixture, _ ->
             try {
                 waitForTag("mcp-page")
-                compose.waitUntil(15000) { held.started.get() }
+                waitForUndeliveredSignIn(held)
                 compose.onNodeWithContentDescription("Plus d’actions").performClick()
                 compose.onNodeWithText("Supprimer le MCP").performClick()
                 waitForText("Supprimer ${linear.name} ?")
@@ -1186,9 +1194,9 @@ abstract class McpJourneyCases {
                 waitForWrite(fixture, "DELETE /mcps/${linear.id}")
                 waitForTag("mcps")
 
-                held.release.countDown()
                 assertNull(model.mcpSignIn.value?.outcome)
                 assertEquals("MCP supprimé", model.state.value.notice)
+                held.release.countDown()
                 compose.onNodeWithText("MCP connecté.").assertDoesNotExist()
             } finally {
                 held.release.countDown()
@@ -1212,7 +1220,7 @@ abstract class McpJourneyCases {
                 waitForText("Ce MCP n’existe plus")
 
                 held.release.countDown()
-                compose.waitUntil(15000) { model.state.value.error == "Liste indisponible." }
+                waitForModel { model.state.value.error == "Liste indisponible." }
                 compose.onNodeWithText("MCP connecté.").assertDoesNotExist()
             } finally {
                 held.release.countDown()
@@ -1240,15 +1248,15 @@ abstract class McpJourneyCases {
         ) { fixture, _ ->
             try {
                 waitForTag("mcp-page")
-                compose.waitUntil(15000) { held.started.get() }
+                waitForUndeliveredSignIn(held)
                 compose.onNodeWithContentDescription("Plus d’actions").performClick()
                 compose.onNodeWithText("Retirer les identifiants").performClick()
                 compose.onNodeWithText("Confirmer").performClick()
                 waitForWrite(fixture, "POST /mcps/${linear.id}/disconnect")
-                compose.waitUntil(15000) { model.state.value.notice == "Identifiants retirés" }
+                waitForModel { model.state.value.notice == "Identifiants retirés" }
 
-                held.release.countDown()
                 assertNull(model.mcpSignIn.value?.outcome)
+                held.release.countDown()
                 compose.onNodeWithText("MCP connecté.").assertDoesNotExist()
             } finally {
                 held.release.countDown()
@@ -1275,7 +1283,7 @@ abstract class McpJourneyCases {
                 waitForTag("mcp-page")
 
                 fixture.holdCallback = false
-                compose.waitUntil(15000) { held.started.get() }
+                waitForUndeliveredSignIn(held)
                 assertNull(model.state.value.notice)
 
                 val revision = linear.revision + 1
@@ -1286,8 +1294,9 @@ abstract class McpJourneyCases {
                 }
                 compose.runOnIdle { model.fenceMcpRefresh() }
                 held.release.countDown()
-                compose.waitUntil(15000) {
-                    model.state.value.mcps.any { it.id == linear.id && it.revision == revision }
+                waitForModel {
+                    model.state.value.mcps.any { it.id == linear.id && it.revision == revision } &&
+                        model.mcpSignIn.value?.outcome == null
                 }
                 assertNull(model.state.value.notice)
             } finally {
@@ -1663,8 +1672,7 @@ abstract class McpJourneyCases {
                     """{"mcpServers":{"manual":{"command":"printf","args":["manual-fixture"]}}}"""
                 )
             compose.onNodeWithText("Ajouter le MCP").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitForModel {
                 model.state.value.notice?.contains(
                     "Utilisez Tester pour vérifier leur connexion."
                 ) == true
@@ -2715,8 +2723,7 @@ abstract class McpJourneyCases {
                 waitForWrite(fixture, "PUT /mcps/${files.id}")
                 openSecondInstallation()
                 release.countDown()
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                waitForModel {
                     !model.state.value.busy
                 }
                 assertFalse(fixture.writes.any { it.first.endsWith("/test-at-revision") })
@@ -4133,8 +4140,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Nom").performTextReplacement(name)
             compose.onNodeWithText("Enregistrer").performClick()
             waitForWrite(fixture, "POST /mcps/${files.id}/test-at-revision")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitForModel {
                 model.state.value.error == "Ce MCP a changé avant le test."
             }
             assertEquals(name, fixture.mcps.single().name)
