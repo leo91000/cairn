@@ -1845,7 +1845,7 @@ async fn drive_acp(
                     session.cancel(&mut drain),
                 )
                 .await;
-                session.finish_cancelled_turn(&mut drain);
+                session.finish_cancelled_turn(&mut drain).await;
 
                 if drain.admitted
                     && let Some(id) = turn.unconfirmed.pop_front()
@@ -1854,6 +1854,11 @@ async fn drive_acp(
                 }
                 for step in drain.steps {
                     turn.on_step(&step).await?;
+                }
+                for (index, overflow) in drain.overflow_steps {
+                    if !overflow.compact || !turn.finished.contains(&index) {
+                        turn.on_step(&overflow.step).await?;
+                    }
                 }
                 if let Some((index, answer)) = drain.answer {
                     if let Some((_, text)) = turn.items.get_mut(&index) {

@@ -102,8 +102,11 @@ async function main() {
             literal: text.includes('fixture:late-acp-literal'),
             burst: text.includes('fixture:late-acp-answer-burst'),
             completeTool: text.includes('fixture:late-tool-completion'),
+            saturated: text.includes('fixture:saturate-stop-steps'),
             file: text.includes('fixture:late-acp-file-effects'),
-            warning: text.includes('fixture:late-acp-warning') || text.includes('fixture:late-acp-literal'),
+            nativeWarning: text.includes('fixture:late-acp-native-warning'),
+            warning: ['fixture:late-acp-warning', 'fixture:late-acp-literal', 'fixture:late-acp-native-warning']
+              .some(marker => text.includes(marker)),
           }
           appendFileSync('acp-accepted-steering', 'received\n')
         }
@@ -307,13 +310,15 @@ async function main() {
         }
         else if (text.includes('fixture:hold-acp-steer')) {
           if (text.includes('fixture:cancel-open-tool')) {
+            const finished = text.includes('fixture:initially-finished-tool')
             update({
               sessionUpdate: 'tool_call',
               toolCallId: 'running-tool',
               name: 'run_command',
               kind: 'execute',
-              status: 'in_progress',
+              status: finished ? 'completed' : 'in_progress',
               rawInput: { CommandLine: 'printf fixture-tool' },
+              ...(finished ? { rawOutput: { output: 'finished before Stop' } } : {}),
             })
           }
 
@@ -532,6 +537,8 @@ async function main() {
         await new Promise(resolve => setTimeout(resolve, 50))
         writeFileSync('acp-cancellation-reply', '')
         if (interruptedPrompt.warning) {
+          if (interruptedPrompt.nativeWarning)
+            process.stderr.write(record)
           send({
             method: 'session/update',
             params: {
@@ -564,6 +571,22 @@ async function main() {
         }
 
         if (interruptedPrompt.completeTool) {
+          if (interruptedPrompt.saturated) {
+            for (let i = 0; i < 260; i++) {
+              send({
+                method: 'session/update',
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: 'tool_call_update',
+                    toolCallId: 'running-tool',
+                    rawOutput: { output: `Progress ${i}` },
+                  },
+                },
+              })
+            }
+          }
+
           send({
             method: 'session/update',
             params: {

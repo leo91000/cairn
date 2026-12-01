@@ -2113,11 +2113,22 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             true,
         ),
         (false, "fixture:late-acp-literal", true),
+        (false, "fixture:late-acp-native-warning", false),
         (false, "fixture:late-acp-answer-burst", true),
         (false, "fixture:cancel-open-tool", true),
         (
             false,
             "fixture:cancel-open-tool fixture:late-tool-completion",
+            true,
+        ),
+        (
+            false,
+            "fixture:cancel-open-tool fixture:late-tool-completion fixture:saturate-stop-steps fixture:late-acp-file-effects",
+            true,
+        ),
+        (
+            false,
+            "fixture:cancel-open-tool fixture:initially-finished-tool fixture:late-tool-completion fixture:saturate-stop-steps",
             true,
         ),
         (false, "fixture:late-acp-file-effects", true),
@@ -2171,6 +2182,15 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             assert!(root.path().join("acp-cancellation-reply").exists());
         }
         assert!(!delivered(&events, "steer"));
+        if marker == "fixture:late-acp-literal" {
+            let answers = completed(&events, "agent_message");
+            let answer = text(answers[0], "text");
+            assert!(answer.contains("⚠ agent executor error: "));
+            assert!(answer.ends_with("Ordinary partial answer"));
+        }
+        if marker == "fixture:late-acp-native-warning" {
+            assert!(completed(&events, "agent_message").is_empty());
+        }
         if marker == "fixture:late-acp-answer-burst" {
             let answers = completed(&events, "agent_message");
             assert_eq!(text(answers[0], "text"), "a".repeat(15_000));
@@ -2185,17 +2205,22 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             let tools = completed(&events, "command_execution");
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0]["id"], started["item"]["id"]);
+            let latest = events
+                .iter()
+                .rev()
+                .find(|event| event["item"]["id"] == tools[0]["id"])
+                .unwrap();
             if marker.contains("fixture:late-tool-completion") {
-                assert_eq!(tools[0]["status"], "completed");
+                assert_eq!(latest["item"]["status"], "completed");
                 assert_eq!(
-                    tools[0]["aggregated_output"],
+                    latest["item"]["aggregated_output"],
                     "finished before cancellation"
                 );
             } else {
                 assert_eq!(tools[0]["status"], "cancelled");
             }
         }
-        if marker == "fixture:late-acp-file-effects" {
+        if marker.contains("fixture:late-acp-file-effects") {
             assert_eq!(
                 completed(&events, "file_change")[0]["changes"],
                 json!([

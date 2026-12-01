@@ -71,21 +71,67 @@ pub(super) struct CancellationDrain {
     pub steps: Vec<Value>,
     pub answer: Option<(i64, String)>,
     pub cancelled_tools: Vec<Value>,
+    pub overflow_steps: HashMap<i64, OverflowStep>,
     bytes: usize,
 }
 
+pub(super) struct OverflowStep {
+    pub step: Value,
+    pub compact: bool,
+}
+
 impl CancellationDrain {
-    fn record_step(&mut self, step: Value) {
+    fn record_step(&mut self, mut step: Value) {
         self.admitted = true;
-        if step["step_type"] == "agent_response" {
-            // Prompt.answer already contains these chunks in order.
+        let kind = text(&step, "step_type");
+        if matches!(kind, "agent_response" | "checkpoint") {
+            // Prompt.answer already contains answer chunks. Checkpoints only
+            // establish admission and have no visible activity.
             return;
         }
+        let index = step["step_index"].as_i64();
+        let terminal_activity = matches!(kind, "tool" | "file_change")
+            && matches!(text(&step, "state"), "DONE" | "ERROR" | "CANCELLED");
         let bytes = step.to_string().len();
         if self.steps.len() < 256 && self.bytes + bytes <= 8 * 1024 * 1024 {
+            if let Some(index) = index {
+                self.overflow_steps.remove(&index);
+            }
             self.steps.push(step);
             self.bytes += bytes;
+        } else if terminal_activity && let Some(index) = index {
+            // Keep one bounded terminal or file-change snapshot per item.
+            let compact = bytes > 2048;
+            if compact {
+                compact_stop_step(&mut step);
+            }
+            self.overflow_steps
+                .insert(index, OverflowStep { step, compact });
         }
+    }
+}
+
+fn compact_stop_step(step: &mut Value) {
+    if let Some(changes) = step.get_mut("changes").and_then(Value::as_array_mut) {
+        let mut remaining = 1536;
+        changes.retain(|change| {
+            let bytes = change.to_string().len() + 1;
+            if bytes > remaining {
+                return false;
+            }
+            remaining -= bytes;
+            true
+        });
+    } else {
+        if step["tool_name"].to_string().len() > 256 {
+            step["tool_name"] = "Antigravity tool".into();
+        }
+        let info = &mut step["tool_info"];
+        if info["parameters"].to_string().len() > 1024 {
+            info["parameters"] = json!({});
+        }
+        info["output"] = Value::Null;
+        info["error"] = Value::Null;
     }
 }
 
@@ -159,7 +205,7 @@ impl WorkerStderr {
         errors
     }
 
-    async fn executor_errors(&self, text: &[DeferredText]) -> WorkerErrors {
+    async fn executor_errors(&self, text: &[DeferredText], wait: Duration) -> WorkerErrors {
         let mut expected = HashMap::<&str, usize>::new();
         for chunk in text {
             if let DeferredText::Warning(delta) = chunk
@@ -170,7 +216,7 @@ impl WorkerStderr {
         }
         // The two subprocess pipes are drained independently. A reply can
         // arrive just before the corresponding stderr records are read.
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(wait, async {
             loop {
                 let changed = self.changed.notified();
                 let errors = self.errors();
@@ -407,20 +453,16 @@ impl Session {
         }
     }
 
-    pub fn finish_cancelled_turn(&mut self, drain: &mut CancellationDrain) {
+    pub async fn finish_cancelled_turn(&mut self, drain: &mut CancellationDrain) {
         let Some(mut prompt) = self.pending.take() else {
             return;
         };
-        let literal: String = prompt
-            .deferred_text
-            .into_iter()
-            .filter_map(|chunk| match chunk {
-                DeferredText::Literal(text) => Some(text),
-                DeferredText::Warning(_) => None,
-            })
-            .collect();
-        prompt.answer.push_str(&literal);
+        let (delta, _) = self
+            .flush_deferred_text(&mut prompt, Duration::from_millis(100))
+            .await;
+        prompt.answer.push_str(&delta);
         if !prompt.answer.is_empty() {
+            drain.admitted = true;
             drain.answer = Some((prompt.answer_step, prompt.answer));
         }
         for mut tool in prompt.tools.into_values() {
@@ -434,6 +476,41 @@ impl Session {
                     .push(tool_step(tool.index, &tool.fields));
             }
         }
+    }
+
+    async fn flush_deferred_text(
+        &mut self,
+        prompt: &mut Prompt,
+        wait: Duration,
+    ) -> (String, Option<NativeWarning>) {
+        if prompt.deferred_text.is_empty() {
+            return (String::new(), None);
+        }
+        let mut errors = self
+            .stderr
+            .executor_errors(&prompt.deferred_text, wait)
+            .await;
+        let mut refusal = None;
+        // A terminal warning follows model text. One observed log record
+        // corroborates one chunk, even for identical text.
+        for chunk in prompt.deferred_text.iter_mut().rev() {
+            if let DeferredText::Warning(delta) = chunk
+                && let Some(warning) = executor_warning(delta)
+                && let Some(matched) = take_worker_warning(&mut errors, warning)
+            {
+                if refusal.is_none() || matches!(matched, NativeWarning::Incomplete) {
+                    refusal = Some(matched);
+                }
+                delta.clear();
+            }
+        }
+        let text = std::mem::take(&mut prompt.deferred_text)
+            .into_iter()
+            .map(|chunk| match chunk {
+                DeferredText::Literal(delta) | DeferredText::Warning(delta) => delta,
+            })
+            .collect();
+        (text, refusal)
     }
 
     pub async fn receive(&mut self) -> Result<Option<Message>> {
@@ -660,38 +737,17 @@ impl Session {
                     Err(_) => ("ERROR", "", false),
                 };
                 let explicit_stop = result.as_ref().is_ok_and(explicit_terminal_stop);
+                let (delta, refusal) = self
+                    .flush_deferred_text(&mut prompt, Duration::from_secs(1))
+                    .await;
                 let mut events = Vec::new();
-                let mut refusal = None;
-                if !prompt.deferred_text.is_empty() {
-                    let mut errors = self.stderr.executor_errors(&prompt.deferred_text).await;
-                    // A terminal warning follows model text. One observed log
-                    // record corroborates one chunk, even for identical text.
-                    for chunk in prompt.deferred_text.iter_mut().rev() {
-                        if let DeferredText::Warning(delta) = chunk
-                            && let Some(warning) = executor_warning(delta)
-                            && let Some(matched) = take_worker_warning(&mut errors, warning)
-                        {
-                            if refusal.is_none() || matches!(matched, NativeWarning::Incomplete) {
-                                refusal = Some(matched);
-                            }
-                            delta.clear();
-                        }
-                    }
-                    let delta: String = prompt
-                        .deferred_text
-                        .into_iter()
-                        .map(|chunk| match chunk {
-                            DeferredText::Literal(delta) | DeferredText::Warning(delta) => delta,
-                        })
-                        .collect();
-                    if !delta.is_empty() {
-                        prompt.answer.push_str(&delta);
-                        events.push(Event::Step(answer_step(
-                            prompt.answer_step,
-                            "ACTIVE",
-                            &delta,
-                        )));
-                    }
+                if !delta.is_empty() {
+                    prompt.answer.push_str(&delta);
+                    events.push(Event::Step(answer_step(
+                        prompt.answer_step,
+                        "ACTIVE",
+                        &delta,
+                    )));
                 }
                 let (status, error) = match &refusal {
                     Some(NativeWarning::Complete(warning)) => ("ERROR", warning.as_str()),
