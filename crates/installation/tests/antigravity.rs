@@ -125,7 +125,11 @@ fn records(home: &Path, kind: &str) -> Vec<Value> {
 }
 
 fn write_inbox(root: &TempDir, messages: &Value) {
-    let inbox = root.path().join("inbox");
+    write_inbox_at(root.path(), messages);
+}
+
+fn write_inbox_at(root: &Path, messages: &Value) {
+    let inbox = root.join("inbox");
     std::fs::create_dir_all(&inbox).unwrap();
     let temporary = inbox.join(".messages.json.tmp");
     std::fs::write(&temporary, messages.to_string()).unwrap();
@@ -2036,7 +2040,24 @@ async fn gemini_server(
                     }))).into_response();
                 }
                 let responses = contents.matches("functionResponse").count();
-                let part = if contents.contains("ASK-NATIVE") && responses == 0 {
+                let side = contents.contains("Side question about this conversation")
+                    && contents.contains("ACP-SIDE-PROBE");
+                let main_pending = !side && contents.contains("ACP-MAIN-PENDING");
+                if main_pending {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                let part = if contents.contains("ACP-WORKSPACE-TOOLS") && responses < 2 {
+                    let tool = if responses == 0 { "ask_questions" } else { "publish_artifact" };
+                    json!({ "functionCall": { "name": "call_mcp_tool", "args": {
+                        "ServerName": "cairn_workspace", "ToolName": tool, "Arguments": {},
+                    } } })
+                } else if side && responses == 0 {
+                    json!({ "functionCall": { "name": "write_file", "args": {
+                        "Path": marker.to_string_lossy(), "Content": "x", "Overwrite": true,
+                    } } })
+                } else if side {
+                    json!({ "text": "Side answer from the copy." })
+                } else if contents.contains("ASK-NATIVE") && responses == 0 {
                     json!({ "functionCall": { "name": "ask_question", "args": {
                         "questions": [{ "question": "Which color?", "options": ["Red", "Blue"] }],
                     } } })
@@ -2134,6 +2155,25 @@ async fn native_cli_runs_and_resumes_a_conversation() {
     let first = requests.lock().unwrap().len();
     assert!(first > 0);
 
+    let receipt_path = root.path().join("result.antigravity-receipt.json");
+    let mut receipt: Value =
+        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    if receipt["acp"] == true {
+        let (result, _) = run(&s, input.clone()).await;
+        result.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), first);
+        receipt["complete"] = false.into();
+        std::fs::write(&receipt_path, receipt.to_string()).unwrap();
+        let (result, events) = run(&s, input.clone()).await;
+        assert!(result.is_err());
+        assert!(
+            events
+                .iter()
+                .any(|e| e["error"]["requiresFreshInput"] == true)
+        );
+        assert_eq!(requests.lock().unwrap().len(), first);
+    }
+
     input["sessionId"] = conversation.clone().into();
     input["execution"]["messageId"] = "follow-up".into();
     input["execution"]["text"] = "Continue in the same conversation. Do not call tools.".into();
@@ -2161,6 +2201,153 @@ async fn native_cli_runs_and_resumes_a_conversation() {
                 && contents.contains("Continue in the same conversation")
         }),
         "the resumed request did not carry the first turn"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_side_question_uses_a_copy_and_refuses_writes() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut input = plan(&root, &slug, "ACP-MAIN-PENDING Answer the main question.");
+    input["model"] = model.into();
+
+    let side = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request["contents"].to_string().contains("ACP-MAIN-PENDING"))
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        write_inbox_at(
+            root.path(),
+            &json!([{
+                "id": "side-message",
+                "sideQuestion": { "id": "side-1", "text": "ACP-SIDE-PROBE What did I ask for?" },
+            }]),
+        );
+    };
+    let ((result, events), ()) = tokio::join!(run(&s, input.clone()), side);
+    result.unwrap();
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "chat.side.answered" && event["text"] == "Side answer from the copy."
+        }),
+        "{events:?}"
+    );
+    assert!(!root.path().join("native-marker.txt").exists());
+    assert!(!native_home(&s).join("side-questions/side-1").exists());
+
+    write_inbox(&root, &json!([]));
+    let mut next = next_message(&root, &input, "next", "ACP-MAIN-FOLLOWUP");
+    next["sessionId"] = thread(&events).into();
+    run(&s, next).await.0.unwrap();
+    server.abort();
+    assert!(requests.lock().unwrap().iter().any(|request| {
+        let contents = request["contents"].to_string();
+        contents.contains("ACP-SIDE-PROBE")
+            && contents.contains("Tools are unavailable while answering")
+    }));
+    assert!(requests.lock().unwrap().iter().any(|request| {
+        let contents = request["contents"].to_string();
+        contents.contains("ACP-MAIN-FOLLOWUP") && !contents.contains("ACP-SIDE-PROBE")
+    }));
+}
+
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_discovers_and_calls_workspace_tools() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+    };
+    let root = TempDir::new().unwrap();
+    let (url, _, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    let workspace = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, Json(request): Json<Value>| {
+            let recorded = recorded.clone();
+            async move {
+                assert_eq!(
+                    headers["authorization"],
+                    "Bearer synthetic-workspace-fixture"
+                );
+                let result = match text(&request, "method") {
+                    "initialize" => json!({
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "cairn_workspace", "version": "1" },
+                    }),
+                    "tools/list" => {
+                        let tools = ["ask_questions", "publish_artifact"].map(|name| json!({
+                            "name": name, "description": name, "inputSchema": { "type": "object" },
+                        }));
+                        json!({ "tools": tools })
+                    }
+                    "tools/call" => {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(text(&request["params"], "name").to_owned());
+                        json!({ "content": [{ "type": "text", "text": "Test tool received." }] })
+                    }
+                    _ => json!({}),
+                };
+                if request.get("id").is_none() {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }))
+                    .into_response()
+            }
+        }),
+    );
+    let (workspace_url, workspace_server) = common::serve_locally(workspace).await;
+    let mut input = plan(
+        &root,
+        &slug,
+        "ACP-WORKSPACE-TOOLS Check the available tools.",
+    );
+    input["model"] = model.into();
+    input["antigravityMcp"] = json!({
+        "mcpServers": {
+            "cairn_workspace": {
+                "serverUrl": format!("{workspace_url}/mcp"),
+                "headers": { "Authorization": "Bearer synthetic-workspace-fixture" },
+            },
+        },
+    });
+    input["antigravityPolicyMcp"] =
+        json!({ "cairn_workspace": ["ask_questions", "publish_artifact"] });
+
+    let (result, events) = run(&s, input).await;
+    workspace_server.abort();
+    server.abort();
+    result.unwrap();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["ask_questions", "publish_artifact"]
+    );
+    assert!(
+        completed(&events, "mcp_tool_call").iter().any(|item| {
+            item["server"] == "cairn_workspace" && item["tool"] == "publish_artifact"
+        }),
+        "{events:?}"
     );
 }
 

@@ -1,0 +1,332 @@
+//! ACP v1 over stdio. Launch configuration and execution policy belong to the
+//! calling adapter. The client mediates JSON-RPC requests and session lifecycle.
+use crate::{
+    error::{Error, Result},
+    rpc::jsonrpc::{self, Frame, Message as Wire},
+};
+use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::mpsc,
+    task::JoinHandle,
+};
+
+const MAX_LINE: u64 = 16_000_000;
+const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) enum Message {
+    Reply {
+        id: u64,
+        result: std::result::Result<Value, Value>,
+    },
+    Request {
+        id: Value,
+        method: String,
+    },
+    Update {
+        session_id: String,
+        update: Value,
+    },
+    Notification,
+}
+
+pub(super) struct Client<W> {
+    output: W,
+    input: mpsc::Receiver<Result<Message>>,
+    reader: JoinHandle<()>,
+    next_id: u64,
+    capabilities: Value,
+}
+
+impl<W: AsyncWrite + Unpin> Client<W> {
+    pub fn new(output: W, input: impl AsyncRead + Unpin + Send + 'static) -> Self {
+        let (sender, receiver) = mpsc::channel(64);
+        // Keep partial lines even when the caller alternates between its own inbox
+        // and protocol traffic. Bound each frame and the queue independently.
+        let reader = tokio::spawn(async move {
+            let mut input = BufReader::new(input);
+            loop {
+                let mut line = Vec::new();
+                let message = match (&mut input)
+                    .take(MAX_LINE + 1)
+                    .read_until(b'\n', &mut line)
+                    .await
+                {
+                    Ok(0) => break,
+                    Ok(size) if size as u64 > MAX_LINE => Err(Error::bad_gateway(
+                        "ACP output exceeded the supported limit.",
+                    )),
+                    Ok(_) if line.iter().all(u8::is_ascii_whitespace) => continue,
+                    Ok(_) => serde_json::from_slice(&line)
+                        .map_err(|_| invalid_message())
+                        .and_then(decode),
+                    Err(error) => Err(error.into()),
+                };
+                let failed = message.is_err();
+                if sender.send(message).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            output,
+            input: receiver,
+            reader,
+            next_id: 0,
+            capabilities: Value::Null,
+        }
+    }
+
+    pub async fn initialize(&mut self) -> Result<()> {
+        let result = self
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientInfo": { "name": "cairn", "title": "Cairn" },
+                    "clientCapabilities": {},
+                }),
+            )
+            .await?;
+        if result["protocolVersion"] != 1 {
+            return Err(Error::bad_gateway(
+                "The agent does not support ACP version 1.",
+            ));
+        }
+        self.capabilities = result["agentCapabilities"].clone();
+        Ok(())
+    }
+
+    /// Opens a new session or explicitly reopens the requested native session.
+    /// An error from resume is returned without creating a different session.
+    pub async fn open(
+        &mut self,
+        cwd: &Path,
+        id: Option<&str>,
+        mcp_servers: Value,
+    ) -> Result<Value> {
+        let mut params = json!({
+            "cwd": cwd,
+            "mcpServers": mcp_servers,
+        });
+        let Some(id) = id else {
+            return self.call("session/new", params).await;
+        };
+        params["sessionId"] = id.into();
+        let method = if self.capabilities["sessionCapabilities"]["resume"].is_object() {
+            "session/resume"
+        } else if self.capabilities["loadSession"] == true {
+            "session/load"
+        } else {
+            return Err(Error::bad_gateway(
+                "This ACP agent cannot reopen a saved session.",
+            ));
+        };
+        let mut result = self.call(method, params).await?;
+        // Older agents omit the ID when reopening the session.
+        if result.get("sessionId").is_none() {
+            result["sessionId"] = id.into();
+        }
+        Ok(result)
+    }
+
+    pub fn accepts_images(&self) -> bool {
+        self.capabilities["promptCapabilities"]["image"] == true
+    }
+
+    pub async fn prompt(&mut self, session_id: &str, content: Vec<Value>) -> Result<u64> {
+        self.request(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": content,
+            }),
+        )
+        .await
+    }
+
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        tokio::time::timeout(SETUP_TIMEOUT, async {
+            let expected = self.request(method, params).await?;
+            while let Some(message) = self.receive().await? {
+                match message {
+                    Message::Reply { id, result } if id == expected => {
+                        return result.map_err(|error| {
+                            let code = error["code"].as_i64().unwrap_or_default();
+                            Error::coded(
+                                502,
+                                format!("acp_{code}"),
+                                format!("ACP {method} failed (error {code})."),
+                            )
+                        });
+                    }
+                    Message::Reply { .. } => return Err(invalid_message()),
+                    Message::Request { id, method } => self.deny(id, &method).await?,
+                    Message::Update { .. } | Message::Notification => {}
+                }
+            }
+            Err(Error::bad_gateway(
+                "The ACP agent closed before responding.",
+            ))
+        })
+        .await
+        .map_err(|_| Error::unavailable(format!("ACP {method} timed out.")))?
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(Frame::strict(Wire::Request {
+            id,
+            method: method.into(),
+            params,
+        }))
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn cancel(&mut self, session_id: &str) -> Result<()> {
+        self.send(Frame::strict(Wire::Notification {
+            method: "session/cancel".into(),
+            params: json!({ "sessionId": session_id }),
+        }))
+        .await
+    }
+
+    pub async fn deny(&mut self, id: Value, method: &str) -> Result<()> {
+        if method == "session/request_permission" {
+            self.send(Frame::strict(Wire::Result {
+                id,
+                result: json!({ "outcome": { "outcome": "cancelled" } }),
+            }))
+            .await
+        } else {
+            self.send(Frame::error(
+                id,
+                jsonrpc::METHOD_NOT_FOUND,
+                "Method not supported by this client.",
+                None,
+            ))
+            .await
+        }
+    }
+
+    pub async fn receive(&mut self) -> Result<Option<Message>> {
+        self.input.recv().await.transpose()
+    }
+
+    async fn send(&mut self, value: Frame) -> Result<()> {
+        let mut data = serde_json::to_vec(&value)?;
+        if data.len() as u64 >= MAX_LINE {
+            return Err(Error::bad("ACP input exceeded the supported limit."));
+        }
+        data.push(b'\n');
+        self.output.write_all(&data).await?;
+        self.output.flush().await?;
+        Ok(())
+    }
+}
+
+impl<W> Drop for Client<W> {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+fn invalid_message() -> Error {
+    Error::bad_gateway("The agent returned an invalid ACP message.")
+}
+
+fn decode(mut value: Value) -> Result<Message> {
+    if value["jsonrpc"] != jsonrpc::VERSION {
+        return Err(invalid_message());
+    }
+    if let Some(method) = value["method"].as_str() {
+        if let Some(id) = value
+            .get("id")
+            .filter(|id| id.is_number() || id.is_string())
+        {
+            return Ok(Message::Request {
+                id: id.clone(),
+                method: method.into(),
+            });
+        }
+        if method == "session/update" {
+            let params = &mut value["params"];
+            return Ok(Message::Update {
+                session_id: params["sessionId"]
+                    .as_str()
+                    .ok_or_else(invalid_message)?
+                    .into(),
+                update: params["update"].take(),
+            });
+        }
+        return Ok(Message::Notification);
+    }
+    let id = value["id"].as_u64().ok_or_else(invalid_message)?;
+    let result = match (value.get("result"), value.get("error")) {
+        (Some(_), None) => Ok(value["result"].take()),
+        (None, Some(error)) if error.is_object() => Err(value["error"].take()),
+        _ => return Err(invalid_message()),
+    };
+    Ok(Message::Reply { id, result })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reopens_a_session_and_passes_mcp_servers_to_an_independent_agent() {
+        let (client, agent) = tokio::io::duplex(16 * 1024);
+        let (input, output) = tokio::io::split(client);
+        let (agent_input, mut agent_output) = tokio::io::split(agent);
+        let mut lines = BufReader::new(agent_input).lines();
+        let servers = json!([{
+            "name": "workspace",
+            "command": "/bin/workspace-mcp",
+            "args": [],
+            "env": [],
+        }]);
+        let mut client = Client::new(output, input);
+        let test_agent = async {
+            let request: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], "initialize");
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } },
+            });
+            agent_output
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+
+            let request: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], "session/load");
+            assert_eq!(request["params"]["sessionId"], "saved-session");
+            assert_eq!(request["params"]["mcpServers"], servers);
+            let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} });
+            agent_output
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let attached = async {
+            client.initialize().await.unwrap();
+            client
+                .open(
+                    Path::new("/project"),
+                    Some("saved-session"),
+                    servers.clone(),
+                )
+                .await
+                .unwrap()
+        };
+        let ((), session) = tokio::join!(test_agent, attached);
+        assert_eq!(session["sessionId"], "saved-session");
+    }
+}

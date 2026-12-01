@@ -1,5 +1,5 @@
 use super::{
-    failure,
+    acp, failure,
     hook::{Mode, Policy},
     side::Sides,
 };
@@ -47,6 +47,8 @@ struct Receipt {
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed_attempt: Option<String>,
+    #[serde(default)]
+    acp: bool,
     answer: String,
     items: Vec<Value>,
 }
@@ -126,6 +128,11 @@ pub(super) fn step_item(id: &str, step: &Value, text_so_far: &str) -> Option<Val
             "type": "agent_message",
             "text": text_so_far,
         }),
+        "file_change" => json!({
+            "id": id,
+            "type": "file_change",
+            "changes": step["changes"],
+        }),
         "tool" => {
             let info = &step["tool_info"];
             let name = step["tool_name"]
@@ -176,8 +183,7 @@ pub(super) fn parse_agy_error(line: &str) -> Option<Value> {
         .filter(Value::is_object)
 }
 
-/// Launch arguments shared by turns and side questions.
-pub(super) fn args(plan: &Value, credentials: &Value, mode: Mode) -> Result<Vec<String>> {
+fn native_settings(plan: &Value, credentials: &Value, mode: Mode) -> Result<Value> {
     let mut settings = json!({
         "disableSlashCommands": true,
         "permissions": {
@@ -217,6 +223,12 @@ pub(super) fn args(plan: &Value, credentials: &Value, mode: Mode) -> Result<Vec<
     if credentials["kind"] == super::GEMINI {
         settings["modelProvider"] = super::GEMINI.into();
     }
+    Ok(settings)
+}
+
+/// Headless launch arguments on older native nodes.
+fn args(plan: &Value, credentials: &Value, mode: Mode) -> Result<Vec<String>> {
+    let settings = native_settings(plan, credentials, mode)?;
     let model = text(plan, "antigravityModel");
     if !super::valid_slug(model) {
         return Err(Error::bad("Choose an Antigravity model."));
@@ -247,7 +259,7 @@ pub(super) fn conversation_id(value: &str) -> Result<&str> {
 }
 
 /// Writes the per-launch native configuration into the private state.
-pub(super) async fn configure(home: &Path, plan: &Value, policy: &Policy) -> Result<()> {
+async fn configure(home: &Path, plan: &Value, policy: &Policy, settings: &Value) -> Result<()> {
     let config = home.join(".gemini/config");
     private_dir(&config).await?;
     let mcp = if policy.mode == Mode::Side || !plan["antigravityMcp"].is_object() {
@@ -262,11 +274,15 @@ pub(super) async fn configure(home: &Path, plan: &Value, policy: &Policy) -> Res
     )
     .await?;
     policy.save(home).await?;
-    // Settings an earlier YOLO turn may have written never outlive it: each launch
-    // passes its own with --settings.
+    // Replace any settings a previous turn wrote. ACP reads this file; old
+    // launches receive session settings on the command line.
     let native = home.join(".gemini/antigravity-cli");
     private_dir(&native).await?;
-    atomic_write(&native.join("settings.json"), b"{}").await?;
+    atomic_write(
+        &native.join("settings.json"),
+        &serde_json::to_vec(settings)?,
+    )
+    .await?;
     // Cairn's instructions are the user rules of every launch.
     atomic_write(
         &home.join(".gemini/GEMINI.md"),
@@ -275,27 +291,53 @@ pub(super) async fn configure(home: &Path, plan: &Value, policy: &Policy) -> Res
     .await
 }
 
-pub(super) fn policy(plan: &Value, mode: Mode) -> Policy {
+fn policy(plan: &Value, mode: Mode) -> Policy {
     Policy {
         mode,
         mcp: serde_json::from_value(plan["antigravityPolicyMcp"].clone()).unwrap_or_default(),
     }
 }
 
-pub(super) async fn spawn(
+pub(super) async fn launch(
     config: &Config,
     home: &Path,
-    cwd: &Path,
-    args: &[String],
+    plan: &Value,
     credentials: &Value,
-) -> Result<Child> {
+    mode: Mode,
+    conversation: &str,
+) -> Result<(Child, bool)> {
     let env = super::environment(config, home, Some(credentials));
-    super::check_version(config, &env).await?;
-    let mut command = crate::process::command(&config.antigravity_bin, args, &env, Some(cwd));
+    let version = super::check_version(config, &env).await?;
+    let use_acp = use_acp(version, plan);
+    let (launch, settings) = if use_acp {
+        (acp::args(mode), native_settings(plan, credentials, mode)?)
+    } else {
+        let mut launch = args(plan, credentials, mode)?;
+        if !conversation.is_empty() {
+            launch.extend(["--conversation".into(), conversation.into()]);
+        }
+        launch.push("-p=".into());
+        (launch, json!({}))
+    };
+    configure(home, plan, &policy(plan, mode), &settings).await?;
+    let cwd = Path::new(text(plan, "cwd"));
+    let mut command = crate::process::command(&config.antigravity_bin, &launch, &env, Some(cwd));
     command.stdin(Stdio::piped()).process_group(0);
-    command
+    let child = command
         .spawn()
-        .map_err(|_| Error::unavailable("Unable to start the Antigravity CLI."))
+        .map_err(|_| Error::unavailable("Unable to start the Antigravity CLI."))?;
+    Ok((child, use_acp))
+}
+
+fn use_acp(version: [u64; 3], plan: &Value) -> bool {
+    let settings = &plan["antigravitySettings"];
+    // The ACP worker did not enforce every CLI deny rule during qualification.
+    // Keep using per-launch CLI overrides for agents with operator restrictions.
+    version >= super::ACP_MINIMUM
+        && settings["enableTerminalSandbox"].as_bool().is_none()
+        && settings["permissions"]["deny"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
 }
 
 /// Resets a private native HOME for a turn that must have no effect. Removing it
@@ -537,7 +579,7 @@ pub(super) async fn read_line(
 struct Turn<'a> {
     plan: &'a Value,
     events: mpsc::Sender<Value>,
-    stdin: ChildStdin,
+    transport: Transport,
     receipt: Receipt,
     receipt_path: PathBuf,
     /// Cairn messages sent in this process, awaiting their native user step.
@@ -562,6 +604,11 @@ struct Turn<'a> {
     /// Messages a failed launch never recorded, sent again after renewal.
     resend: Vec<String>,
     group: Group,
+}
+
+enum Transport {
+    Headless(ChildStdin),
+    Acp(Box<acp::Session>),
 }
 
 enum Outcome {
@@ -609,24 +656,28 @@ impl Turn<'_> {
     }
 
     async fn submit(&mut self, id: &str, body: &str, attachments: &Value) -> Result<()> {
-        let content = input(
-            body,
-            attachments,
-            Path::new(text(self.plan, "inputDirectory")),
-        );
+        let inbox = Path::new(text(self.plan, "inputDirectory"));
         self.receipt.submissions.push(id.into());
         self.receipt.save(&self.receipt_path).await?;
-        let mut line = serde_json::to_vec(&json!({
-            "event": "user",
-            "message": { "content": content },
-        }))?;
-        line.push(b'\n');
         self.submission_started = true;
-        self.stdin
-            .write_all(&line)
-            .await
-            .map_err(|_| Error::bad_gateway("Antigravity stopped receiving messages."))?;
-        self.stdin.flush().await?;
+        match &mut self.transport {
+            Transport::Headless(stdin) => {
+                let mut line = serde_json::to_vec(&json!({
+                    "event": "user",
+                    "message": { "content": input(body, attachments, inbox) },
+                }))?;
+                line.push(b'\n');
+                stdin
+                    .write_all(&line)
+                    .await
+                    .map_err(|_| Error::bad_gateway("Antigravity stopped receiving messages."))?;
+                stdin.flush().await?;
+            }
+            Transport::Acp(session) => {
+                session.prompt(body, attachments, inbox).await?;
+                self.last_answer = None;
+            }
+        }
         self.submitted.insert(id.into());
         self.unconfirmed.push_back(id.into());
         self.unanswered.push_back(id.into());
@@ -666,6 +717,11 @@ impl Turn<'_> {
             }
             if message["questionCancelled"] == true {
                 self.submitted.insert(id.into());
+                continue;
+            }
+            // ACP streams updates by session, with no request ID on a chunk.
+            // An overlapping prompt would make receipt and error attribution ambiguous.
+            if matches!(self.transport, Transport::Acp(_)) && !self.unanswered.is_empty() {
                 continue;
             }
             self.submit(id, text(&message, "text"), &message["attachments"])
@@ -880,6 +936,7 @@ pub async fn run(
         && plan["antigravityRetryAuthorized"] == true;
     let mut submitted = false;
     let result = tokio::select! {
+        biased;
         result = execute(config, plan, events, cancel.clone(), retry_authorized, &mut submitted) => result,
         () = cancel.cancelled() => Err(Error::bad_gateway(STOPPED)),
     };
@@ -959,6 +1016,22 @@ async fn execute(
         }
         return report_uncertain_retry(&events).await;
     }
+    if let Some(receipt) = saved
+        .as_ref()
+        .filter(|receipt| receipt.acp && !retry_authorized && !receipt.submissions.is_empty())
+    {
+        // A crash between an ACP request and its response leaves no durable
+        // request ID at the agent. Restore confirmed deliveries, never resend.
+        receipt.replay_deliveries(&events).await?;
+        return failure::report(
+            &events,
+            json!({
+                "code": "antigravity_acp_unconfirmed",
+                "message": "Cairn could not confirm what happened in the interrupted Antigravity turn. Send a new message to continue.",
+                "requiresFreshInput": true,
+            }),
+        ).await;
+    }
     let mut replayable = retry_authorized
         || (!recovering
             && saved
@@ -1012,33 +1085,11 @@ async fn execute(
         // Credential files never stay on an execution node's disk after this launch.
         let _files = CredentialFiles(home.clone());
         super::prepare_native_home(config, &home, Some(&credentials)).await?;
-        configure(&home, &plan, &policy(&plan, mode)).await?;
-        let mut launch = args(&plan, &credentials, mode)?;
-        if !conversation.is_empty() {
-            launch.extend(["--conversation".into(), conversation.clone()]);
-        }
-        launch.push("-p=".into());
-        let cwd = PathBuf::from(text(&plan, "cwd"));
-        let mut child = tokio::select! {
-            result = spawn(config, &home, &cwd, &launch, &credentials) => result?,
-            () = cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
-        };
-        let group = Group::of(&child);
+        let (mut child, use_acp) =
+            launch(config, &home, &plan, &credentials, mode, &conversation).await?;
+        let mut group = Group::of(&child);
         let stdin = child.stdin.take().unwrap();
-        // A line read is not cancellation safe: a separate task keeps partial lines
-        // while the turn's loop also polls the inbox and timers.
-        let (line_tx, mut lines) = mpsc::channel::<Result<String>>(64);
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let reader = tokio::spawn(async move {
-            loop {
-                let line = read_line(&mut stdout).await.transpose();
-                let Some(line) = line else { break };
-                let failed = line.is_err();
-                if line_tx.send(line).await.is_err() || failed {
-                    break;
-                }
-            }
-        });
+        let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         // AGY_ERROR reports a terminal failure. Read in submission order so a
         // queued message's failure cannot overwrite the preceding result.
@@ -1065,10 +1116,49 @@ async fn execute(
                 }
             }
         });
+        // Keep partial lines even as the execution polls its inbox and timers.
+        let (line_tx, mut lines) = mpsc::channel::<Result<String>>(64);
+        let (transport, reader) = if use_acp {
+            let opened = acp::Session::open(
+                stdin,
+                stdout,
+                &home,
+                &plan,
+                &credentials,
+                mode,
+                &conversation,
+            )
+            .await;
+            let session = match opened {
+                Ok(session) => session,
+                Err(error) => {
+                    group.stop();
+                    let _ = child.wait().await;
+                    drain.abort();
+                    if mode == Mode::Plan {
+                        let _ = tokio::fs::remove_dir_all(&home).await;
+                    }
+                    return Err(error);
+                }
+            };
+            receipt.acp = true;
+            (Transport::Acp(Box::new(session)), None)
+        } else {
+            let reader = tokio::spawn(async move {
+                let mut stdout = BufReader::new(stdout);
+                while let Some(line) = read_line(&mut stdout).await.transpose() {
+                    let failed = line.is_err();
+                    if line_tx.send(line).await.is_err() || failed {
+                        break;
+                    }
+                }
+            });
+            (Transport::Headless(stdin), Some(reader))
+        };
         let mut turn = Turn {
             plan: &plan,
             events: events.clone(),
-            stdin,
+            transport,
             submitted: receipt.delivered.iter().cloned().collect(),
             replayable,
             paid_retry: retry_authorized,
@@ -1091,7 +1181,10 @@ async fn execute(
         };
         // Messages acknowledged before an interruption are already in the native history.
         let submission = async {
-            if retry_authorized {
+            if let Transport::Acp(session) = &turn.transport {
+                let init = json!({ "conversation_id": session.id });
+                turn.initialize(&init).await?;
+            } else if retry_authorized {
                 await_paid_init(&mut turn, &mut lines, &mut error_rx).await?;
             }
             turn.submit(initial, &message, &attachments).await
@@ -1099,6 +1192,7 @@ async fn execute(
         .await;
         *submitted |= turn.submission_started;
         let outcome = match submission {
+            Ok(()) if use_acp => drive_acp(&mut turn, &mut error_rx, &cancel).await,
             Ok(()) => drive(&mut turn, &mut child, &mut lines, &mut error_rx, &cancel).await,
             Err(error) => Err(error),
         };
@@ -1119,7 +1213,9 @@ async fn execute(
         conversation = std::mem::take(&mut turn.conversation);
         let resend = std::mem::take(&mut turn.resend);
         let Turn {
-            stdin, mut group, ..
+            transport,
+            mut group,
+            ..
         } = turn;
         if !matches!(outcome, Ok(Outcome::Complete)) || cancel.is_cancelled() {
             // Stop the tree while `agy` is still the parent of its commands.
@@ -1128,7 +1224,7 @@ async fn execute(
             group.refresh();
         }
         // stdin is closed: `agy` exits after its last turn.
-        drop(stdin);
+        drop(transport);
         if tokio::time::timeout(Duration::from_secs(30), child.wait())
             .await
             .is_err()
@@ -1142,7 +1238,9 @@ async fn execute(
             let _ = tokio::fs::remove_dir_all(&home).await;
         }
         drain.abort();
-        reader.abort();
+        if let Some(reader) = reader {
+            reader.abort();
+        }
         match outcome? {
             Outcome::Complete => return Ok(()),
             Outcome::Renew if renewal < RENEWALS && !conversation.is_empty() => {
@@ -1175,7 +1273,7 @@ async fn report_uncertain_retry<T>(events: &mpsc::Sender<Value>) -> Result<T> {
     .await
 }
 
-fn unavailable_session() -> Error {
+pub(super) fn unavailable_session() -> Error {
     Error::coded(
         409,
         super::SESSION_UNAVAILABLE_CODE,
@@ -1247,6 +1345,68 @@ async fn receive_provider_error(
     match diagnostic {
         Ok(error) => (error, complete),
         Err(_) => (None, false),
+    }
+}
+
+async fn drive_acp(
+    turn: &mut Turn<'_>,
+    errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+    cancel: &CancellationToken,
+) -> Result<Outcome> {
+    let mut timer = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        let Transport::Acp(session) = &mut turn.transport else {
+            unreachable!("ACP was selected for this launch");
+        };
+        tokio::select! {
+            () = cancel.cancelled() => {
+                let _ = tokio::time::timeout(Duration::from_millis(200), session.cancel()).await;
+                return Err(Error::bad_gateway(STOPPED));
+            }
+            _ = timer.tick() => {
+                turn.group.refresh();
+                turn.poll_inbox().await?;
+                turn.sides.settle().await?;
+            }
+            message = session.receive() => {
+                let Some(message) = message? else {
+                    let (diagnostic, _) = receive_provider_error(errors).await;
+                    return turn.report_failure(diagnostic.as_ref(), "", true, false).await;
+                };
+                for event in session.events(message).await? {
+                    match event {
+                        acp::Event::Step(step) => {
+                            // Unlike stream-json, ACP has no live user_input step.
+                            // The first streamed step confirms the prompt was consumed.
+                            if let Some(id) = turn.unconfirmed.pop_front() {
+                                turn.deliver(&id).await?;
+                            }
+                            turn.on_step(&step).await?;
+                        }
+                        acp::Event::Result { result, diagnostic } => {
+                            let (error, complete) = if let Some(diagnostic) = diagnostic {
+                                (Some(diagnostic), true)
+                            } else if result["status"] == "ERROR" {
+                                receive_provider_error(errors).await
+                            } else {
+                                (None, true)
+                            };
+                            let finished = turn.on_result(&result, error.as_ref(), complete).await?;
+                            if turn.renew {
+                                return Ok(Outcome::Renew);
+                            }
+                            if finished {
+                                turn.poll_inbox().await?;
+                                if turn.unanswered.is_empty() {
+                                    turn.complete().await?;
+                                    return Ok(Outcome::Complete);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -1,0 +1,511 @@
+use super::{GEMINI, GOOGLE_CLOUD, hook::Mode, turn};
+use crate::{
+    attachments,
+    coding_agent::acp::{Client, Message},
+    error::{Error, Result},
+    validation::text,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt},
+    process::{ChildStdin, ChildStdout},
+};
+
+const EXECUTOR_WARNING: &str = "\n⚠ agent executor error: ";
+
+pub(super) fn args(mode: Mode) -> Vec<String> {
+    let mut args: Vec<_> = ["acp", "--process-per-session", "--disable-telemetry"]
+        .map(str::to_owned)
+        .into();
+    if mode == Mode::Turn {
+        args.push("--dangerously-skip-permissions".into());
+    }
+    args
+}
+
+pub(super) enum Event {
+    Step(Value),
+    Result {
+        result: Value,
+        diagnostic: Option<Value>,
+    },
+}
+
+/// Translates Antigravity's ACP events into native steps for the same Cairn
+/// receipt, delivery and provider-diagnostic handling as the headless adapter.
+pub(super) struct Session {
+    client: Client<ChildStdin>,
+    pub id: String,
+    pending: Option<Prompt>,
+    next_step: i64,
+    log_directory: PathBuf,
+    previous_logs: HashSet<PathBuf>,
+}
+
+struct Prompt {
+    id: u64,
+    answer: String,
+    answer_step: i64,
+    tools: HashMap<String, (i64, Value)>,
+    warning: Option<String>,
+}
+
+impl Session {
+    pub async fn open(
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        home: &Path,
+        plan: &Value,
+        credentials: &Value,
+        mode: Mode,
+        previous: &str,
+    ) -> Result<Self> {
+        let log_directory = home.join(".gemini/antigravity-cli/log");
+        let previous_logs = worker_logs(&log_directory).await;
+        let mut client = Client::new(stdin, stdout);
+        client.initialize().await?;
+        // A consumer lease is already written to the private native HOME.
+        // Calling authenticate for it would start a fresh browser sign-in.
+        let auth_method = match text(credentials, "kind") {
+            GEMINI => Some("gemini-api-key"),
+            GOOGLE_CLOUD => Some("agent-platform"),
+            _ => None,
+        };
+        if let Some(method) = auth_method {
+            client
+                .call("authenticate", json!({ "methodId": method }))
+                .await?;
+        }
+        let cwd = Path::new(text(plan, "cwd"));
+        let session = client
+            // The private native MCP configuration preserves enabledTools as well
+            // as headers. ACP's MCP server descriptors carry connection details.
+            .open(cwd, (!previous.is_empty()).then_some(previous), json!([]))
+            .await
+            .map_err(|error| match error.code.as_deref() {
+                Some("acp_-32000") => Error::conflict(
+                    "Antigravity could not use this account. Reconnect it or update its credentials in Connections.",
+                ),
+                Some("acp_-32002") if !previous.is_empty() => turn::unavailable_session(),
+                _ => error,
+            })?;
+        let id = turn::conversation_id(text(&session, "sessionId"))?.to_owned();
+        if !previous.is_empty() && previous != id {
+            return Err(turn::unavailable_session());
+        }
+        let model = text(plan, "antigravityModel");
+        if !super::valid_slug(model) {
+            return Err(Error::bad("Choose an Antigravity model."));
+        }
+        let model_unavailable = || {
+            Error::conflict(
+                "The Antigravity ACP session does not offer the requested model or reasoning level.",
+            )
+        };
+        if let Some(models) = session["models"]["availableModels"].as_array()
+            && !models.is_empty()
+            && !models.iter().any(|entry| entry["modelId"] == model)
+        {
+            return Err(model_unavailable());
+        }
+        if model != text(&session["models"], "currentModelId") {
+            client
+                .call(
+                    "session/set_model",
+                    json!({ "sessionId": id, "modelId": model }),
+                )
+                .await
+                .map_err(|_| model_unavailable())?;
+        }
+        let mode = if mode == Mode::Plan {
+            "plan"
+        } else {
+            "default"
+        };
+        if mode != text(&session["modes"], "currentModeId") {
+            client
+                .call(
+                    "session/set_mode",
+                    json!({ "sessionId": id, "modeId": mode }),
+                )
+                .await?;
+        }
+        Ok(Self {
+            client,
+            id,
+            pending: None,
+            next_step: 0,
+            log_directory,
+            previous_logs,
+        })
+    }
+
+    pub async fn prompt(&mut self, body: &str, attachments: &Value, inbox: &Path) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(Error::conflict(
+                "Antigravity already has an active ACP prompt.",
+            ));
+        }
+        let input = attachments::input(body, attachments, inbox);
+        let mut prompt = Vec::new();
+        for part in input.as_array().into_iter().flatten() {
+            if part["type"] == "text" {
+                let mut value = text(part, "text").to_owned();
+                if prompt.is_empty() && value.trim_start().starts_with('/') {
+                    // ACP accepts native slash commands. Cairn chat messages
+                    // remain user text, including in protected plan turns.
+                    value = format!("User message:\n{value}");
+                }
+                if !value.is_empty() {
+                    prompt.push(json!({ "type": "text", "text": value }));
+                }
+            }
+        }
+        if self.client.accepts_images() {
+            let mut remaining = attachments::MAX_FILE;
+            for attachment in attachments.as_array().into_iter().flatten() {
+                if let Some((image, size)) = image_block(attachment, inbox, remaining).await {
+                    remaining -= size;
+                    prompt.push(image);
+                }
+            }
+        }
+        if prompt.is_empty() {
+            return Err(Error::bad("Give Antigravity a message or attachment."));
+        }
+        let id = self.client.prompt(&self.id, prompt).await?;
+        self.next_step += 1;
+        self.pending = Some(Prompt {
+            id,
+            answer: String::new(),
+            answer_step: self.next_step,
+            tools: HashMap::new(),
+            warning: None,
+        });
+        Ok(())
+    }
+
+    pub async fn cancel(&mut self) {
+        let _ = self.client.cancel(&self.id).await;
+    }
+
+    pub async fn receive(&mut self) -> Result<Option<Message>> {
+        self.client.receive().await
+    }
+
+    pub async fn events(&mut self, message: Message) -> Result<Vec<Event>> {
+        match message {
+            Message::Request { id, method } => self.client.deny(id, &method).await?,
+            Message::Update { session_id, update } if session_id == self.id => {
+                let Some(prompt) = &mut self.pending else {
+                    return Ok(Vec::new());
+                };
+                let step = match text(&update, "sessionUpdate") {
+                    "agent_message_chunk" => {
+                        let delta = text(&update["content"], "text");
+                        if let Some(message) = delta.strip_prefix(EXECUTOR_WARNING)
+                            && let Some(message) = message.strip_suffix('\n')
+                            && prompt.warning.is_none()
+                        {
+                            // agy can render a provider error as a warning followed
+                            // by end_turn. Verify its origin before classifying it.
+                            prompt.warning = Some(message.into());
+                            return Ok(Vec::new());
+                        }
+                        if prompt.answer.len().saturating_add(delta.len()) > 8_000_000 {
+                            return Err(Error::bad_gateway(
+                                "Antigravity response exceeded the supported limit.",
+                            ));
+                        }
+                        prompt.answer.push_str(delta);
+                        answer_step(prompt.answer_step, "ACTIVE", delta)
+                    }
+                    "tool_call" | "tool_call_update" => {
+                        let id = text(&update, "toolCallId");
+                        if id.is_empty() {
+                            return Err(Error::bad_gateway(
+                                "Antigravity returned a tool call without an ID.",
+                            ));
+                        }
+                        let (index, call) = prompt.tools.entry(id.into()).or_insert_with(|| {
+                            self.next_step += 1;
+                            (self.next_step, json!({}))
+                        });
+                        for (name, value) in update.as_object().into_iter().flatten() {
+                            call[name] = value.clone();
+                        }
+                        let mut events = vec![Event::Step(tool_step(*index, call))];
+                        if let Some(changes) = file_changes(*index, call) {
+                            events.push(Event::Step(changes));
+                        }
+                        return Ok(events);
+                    }
+                    // A thought is evidence of execution but is not user output.
+                    "agent_thought_chunk" => json!({ "step_type": "checkpoint" }),
+                    _ => return Ok(Vec::new()),
+                };
+                return Ok(vec![Event::Step(step)]);
+            }
+            Message::Reply { id, result } => {
+                let mut prompt = self
+                    .pending
+                    .take()
+                    .filter(|prompt| prompt.id == id)
+                    .ok_or_else(|| {
+                        Error::bad_gateway("Antigravity returned an unexpected ACP response.")
+                    })?;
+                let mut events = Vec::new();
+                let mut diagnostic = None;
+                let warning = prompt.warning.take();
+                if let Some(warning) = warning.as_deref() {
+                    if result
+                        .as_ref()
+                        .is_ok_and(|reply| reply.get("usage").is_none())
+                        && self.confirm_executor_error(warning).await
+                    {
+                        diagnostic = Some(json!({ "short_error": warning }));
+                    } else {
+                        let delta = format!("{EXECUTOR_WARNING}{warning}\n");
+                        if prompt.answer.len().saturating_add(delta.len()) > 8_000_000 {
+                            return Err(Error::bad_gateway(
+                                "Antigravity response exceeded the supported limit.",
+                            ));
+                        }
+                        prompt.answer.push_str(&delta);
+                        events.push(Event::Step(answer_step(
+                            prompt.answer_step,
+                            "ACTIVE",
+                            &delta,
+                        )));
+                    }
+                }
+                let (status, error) = match &result {
+                    _ if diagnostic.is_some() => ("ERROR", warning.as_deref().unwrap_or_default()),
+                    Ok(result) if result["stopReason"] == "end_turn" => ("SUCCESS", ""),
+                    Ok(result) if result["stopReason"] == "max_tokens" => {
+                        ("ERROR", "Antigravity reached its output limit.")
+                    }
+                    Ok(result) if result["stopReason"] == "cancelled" => {
+                        ("ERROR", "Antigravity cancelled this prompt.")
+                    }
+                    Ok(_) => ("ERROR", "Antigravity stopped before completing the prompt."),
+                    Err(error) => ("ERROR", text(error, "message")),
+                };
+                let finished = answer_step(prompt.answer_step, "DONE", "");
+                let result = json!({
+                    "status": status,
+                    "response": prompt.answer,
+                    "error": error,
+                });
+                if !prompt.answer.is_empty() {
+                    events.push(Event::Step(finished));
+                }
+                events.push(Event::Result { result, diagnostic });
+                return Ok(events);
+            }
+            Message::Notification | Message::Update { .. } => {}
+        }
+        Ok(Vec::new())
+    }
+
+    async fn confirm_executor_error(&self, warning: &str) -> bool {
+        // Inspect only this launch's ACP worker logs, never previous runs or
+        // model text alone. In particular, text cannot authorize a paid retry.
+        let logs = worker_logs(&self.log_directory).await;
+        for path in logs.difference(&self.previous_logs) {
+            if log_contains_error(path, warning).await {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+async fn worker_logs(directory: &Path) -> HashSet<PathBuf> {
+    let mut paths = HashSet::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(directory).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("acp-worker-") && name.ends_with(".log") {
+                paths.insert(entry.path());
+            }
+        }
+    }
+    paths
+}
+
+async fn log_contains_error(path: &Path, warning: &str) -> bool {
+    async fn read(path: &Path) -> std::io::Result<String> {
+        const LIMIT: u64 = 128 * 1024;
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .await?;
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            return Ok(String::new());
+        }
+        file.seek(std::io::SeekFrom::Start(
+            metadata.len().saturating_sub(LIMIT),
+        ))
+        .await?;
+        let mut content = Vec::new();
+        file.take(LIMIT).read_to_end(&mut content).await?;
+        Ok(String::from_utf8_lossy(&content).into_owned())
+    }
+    read(path).await.is_ok_and(|content| {
+        content.lines().any(|line| {
+            line.starts_with('E')
+                && line.split_once("errorreport.go:").is_some_and(|(_, rest)| {
+                    rest.split_once("] agent executor error: ")
+                        .is_some_and(|(_, detail)| detail == warning)
+                })
+        })
+    })
+}
+
+/// Keep the existing file reference for images that cannot fit inline. Only
+/// verified staged uploads can be read by the runner for inline submission.
+async fn image_block(attachment: &Value, inbox: &Path, remaining: usize) -> Option<(Value, usize)> {
+    let id = text(attachment, "id");
+    let mime = text(attachment, "mediaType");
+    if attachment["kind"] != "image" || !mime.starts_with("image/") || remaining == 0 {
+        return None;
+    }
+    crate::validation::uuid(id).ok()?;
+    let path = inbox
+        .join("attachments")
+        .join(id)
+        .join(attachments::filename(text(attachment, "name")));
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+        .ok()?;
+    if !file.metadata().await.ok()?.is_file() {
+        return None;
+    }
+    let bytes = crate::process::read_bounded(file, remaining).await.ok()?;
+    if hex::encode(Sha256::digest(&bytes)) != text(attachment, "digest") {
+        return None;
+    }
+    Some((
+        json!({
+            "type": "image",
+            "mimeType": mime,
+            "data": STANDARD.encode(&bytes),
+        }),
+        bytes.len(),
+    ))
+}
+
+fn answer_step(index: i64, state: &str, delta: &str) -> Value {
+    json!({
+        "step_type": "agent_response",
+        "step_index": index,
+        "state": state,
+        "text_delta": delta,
+    })
+}
+
+fn tool_step(index: i64, call: &Value) -> Value {
+    let input = &call["rawInput"];
+    let name = match text(call, "name") {
+        "" if !text(input, "ServerName").is_empty() => "call_mcp_tool",
+        "" if call["kind"] == "execute" => "run_command",
+        "" => text(call, "title"),
+        name => name,
+    };
+    let parameters = call
+        .get("args")
+        .or_else(|| input.get("parameters"))
+        .unwrap_or(input);
+    let mut parameters = if parameters.is_object() {
+        parameters.clone()
+    } else {
+        json!({})
+    };
+    if name == "run_command" && parameters.get("CommandLine").is_none() {
+        parameters["CommandLine"] = text(call, "title").into();
+    }
+    let output = if name == "run_command" {
+        call["rawOutput"]
+            .get("output")
+            .cloned()
+            .or_else(|| call["rawOutput"].as_str().map(Value::from))
+    } else {
+        call.get("rawOutput").cloned()
+    }
+    .unwrap_or_else(|| {
+        call["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["content"]["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into()
+    });
+    let state = match text(call, "status") {
+        "completed" => "DONE",
+        "failed" => "ERROR",
+        _ => "ACTIVE",
+    };
+    json!({
+        "step_type": "tool",
+        "step_index": index,
+        "state": state,
+        "tool_name": name,
+        "tool_info": {
+            "parameters": parameters,
+            "output": output,
+            "error": if state == "ERROR" {
+                json!({ "message": output.as_str().unwrap_or_default() })
+            } else {
+                Value::Null
+            },
+        },
+    })
+}
+
+fn file_changes(index: i64, call: &Value) -> Option<Value> {
+    if call["status"] != "completed" {
+        return None;
+    }
+    let changes = call["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|content| {
+            let path = text(content, "path");
+            if content["type"] != "diff" || path.is_empty() {
+                return None;
+            }
+            let kind = if content["oldText"].is_null() {
+                "add"
+            } else {
+                "update"
+            };
+            Some(json!({ "path": path, "kind": kind }))
+        })
+        .collect::<Vec<_>>();
+    if changes.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "step_type": "file_change",
+        // ACP tool calls also have their own item. Keep this ID stable on
+        // repeated notifications without consuming another native step index.
+        "step_index": -index,
+        "state": "DONE",
+        "changes": changes,
+    }))
+}
