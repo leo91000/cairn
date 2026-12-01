@@ -47,6 +47,8 @@ requête JSON-RPC. L'adaptateur Antigravity configure le processus, le modèle e
 les comptes, puis traduit les événements ACP vers les événements de Cairn.
 `stream-json` reste utilisé sur les nœuds plus anciens et pour les agents
 qui configurent des restrictions natives de terminal ou des règles `deny`.
+Si le reçu identifie un tour `stream-json` interrompu, Cairn le reprend avec
+ce protocole même après une mise à jour d'`agy`.
 Le worker ACP testé n'appliquait pas toujours les règles de la CLI issues de ses
 réglages sur disque.
 

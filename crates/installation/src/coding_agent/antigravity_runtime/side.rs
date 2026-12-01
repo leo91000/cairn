@@ -219,6 +219,7 @@ impl Task {
             &credentials,
             Mode::Side,
             &self.conversation,
+            false,
         )
         .await?;
         let mut group = Group::of(&child);

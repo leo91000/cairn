@@ -1492,6 +1492,52 @@ async fn restricted_headless_recovery_preserves_a_new_turns_input() {
 }
 
 #[tokio::test]
+async fn interrupted_headless_turns_keep_their_input_after_an_acp_upgrade() {
+    for manual in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s, "gemini", KEY).await;
+        let body = "fixture:agy-slow=1500 Continue the work with these notes.";
+        let mut input = plan(&root, "gemini-4-neon-high", body);
+        input["execution"]["attachments"] = json!([{
+            "id": uuid::Uuid::new_v4(),
+            "kind": "file",
+            "name": "pre-upgrade-notes.md",
+        }]);
+
+        let cancel = CancellationToken::new();
+        let (result, events) = run_cancellable(&s, input.clone(), cancel.clone(), 256, |event| {
+            if event["type"] == "chat.delivered" && event["messageId"] == "initial" {
+                cancel.cancel();
+            }
+        })
+        .await;
+        assert!(result.unwrap_err().message.contains("execution stopped"));
+        let conversation = thread(&events);
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["acp"], false);
+        assert_eq!(receipt["complete"], false);
+        assert_eq!(receipt["submissions"], json!(["initial"]));
+        launcher(root.path(), &common::fixture("antigravity-acp.mjs"), None);
+
+        input["sessionId"] = conversation.clone().into();
+        input["execution"]["recovery"] = true.into();
+        input["antigravityManualResume"] = manual.into();
+        let (result, events) = run(&s, input).await;
+
+        result.unwrap();
+        assert_eq!(thread(&events), conversation);
+        let messages = records(&native_home(&s), "message");
+        assert_eq!(messages.len(), 2);
+        let sent = text(messages.last().unwrap(), "content");
+        assert!(sent.contains(body) && sent.contains("pre-upgrade-notes.md"));
+    }
+}
+
+#[tokio::test]
 async fn acp_resume_requires_fresh_input_after_unacknowledged_steering() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;

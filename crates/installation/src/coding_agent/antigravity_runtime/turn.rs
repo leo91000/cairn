@@ -314,10 +314,11 @@ pub(super) async fn launch(
     credentials: &Value,
     mode: Mode,
     conversation: &str,
+    continue_headless: bool,
 ) -> Result<(Child, bool)> {
     let env = super::environment(config, home, Some(credentials));
     let version = super::check_version(config, &env).await?;
-    let use_acp = use_acp(version, plan);
+    let use_acp = !continue_headless && use_acp(version, plan);
     let (launch, settings) = if use_acp {
         (acp::args(mode), native_settings(plan, credentials, mode)?)
     } else {
@@ -1079,6 +1080,12 @@ async fn execute(
         return report_uncertain_retry(&events).await;
     }
     let manual_resume = plan["antigravityManualResume"] == true;
+    // Finish an interrupted headless turn with its original transport even
+    // when the new node now has an ACP-capable agy.
+    let continue_headless = (recovering || manual_resume)
+        && saved
+            .as_ref()
+            .is_some_and(|receipt| !receipt.acp && !receipt.submissions.is_empty());
     if let Some(receipt) = saved.as_ref().filter(|receipt| {
         manual_resume
             && receipt.acp
@@ -1174,8 +1181,16 @@ async fn execute(
         // Credential files never stay on an execution node's disk after this launch.
         let _files = CredentialFiles(home.clone());
         super::prepare_native_home(config, &home, Some(&credentials)).await?;
-        let (mut child, use_acp) =
-            launch(config, &home, &plan, &credentials, mode, &conversation).await?;
+        let (mut child, use_acp) = launch(
+            config,
+            &home,
+            &plan,
+            &credentials,
+            mode,
+            &conversation,
+            continue_headless,
+        )
+        .await?;
         let mut group = Group::of(&child);
         if (use_acp || ambiguous_receipt)
             && recovering
@@ -1761,9 +1776,11 @@ mod tests {
     #[test]
     fn only_an_expired_access_token_is_renewed() {
         let reported = parse_agy_error(
-            r#"AGY_ERROR: {"short_error":"request failed: oauth2: token expired and refresh token is not set"}"#,
-        );
-        assert!(expired_token(reported.as_ref(), ""));
+            r#"AGY_ERROR: {"error_code":0,"short_error":"request failed: oauth2: token expired and refresh token is not set"}"#,
+        )
+        .unwrap();
+        assert!(failure::well_formed_acp_diagnostic(&reported));
+        assert!(expired_token(Some(&reported), ""));
         assert!(expired_token(
             None,
             "oauth2: token expired and refresh token is not set"

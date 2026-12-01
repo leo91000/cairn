@@ -606,12 +606,9 @@ fn well_formed_error_fields(value: &Value) -> bool {
     ]
     .into_iter()
     .all(|key| optional(key, Value::is_string))
-        && ["error_code", "code"].into_iter().all(|key| {
-            optional(key, |code| {
-                code.as_u64()
-                    .is_some_and(|code| (100..=599).contains(&code))
-            })
-        })
+        && ["error_code", "code"]
+            .into_iter()
+            .all(|key| optional(key, |code| code.as_u64().is_some_and(|code| code <= 599)))
         && optional("retryable", Value::is_boolean)
         && optional("retryDelay", |delay| {
             delay.as_str().and_then(delay_ms).is_some()
