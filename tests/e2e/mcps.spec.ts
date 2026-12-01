@@ -2141,6 +2141,24 @@ test('discarding a draft continues the original browser Back navigation', async 
   await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
 })
 
+test('a browser history jump between connections asks before discarding edits', async ({ page, workspace }) => {
+  const command = { transport: 'stdio', command: 'node', args: ['history.js'] }
+  const first = await workspace.api('/api/mcps', 'POST', { ...command, name: 'Earlier connection' })
+  await workspace.api('/api/mcps', 'POST', { ...command, name: 'Edited connection' })
+  await page.goto(workspacePath(`/mcps/${first.id}`))
+  await authenticateWorkspace(page)
+  await expect(page.getByRole('heading', { name: 'Earlier connection', exact: true })).toBeVisible()
+  await page.getByRole('link', { name: 'Back to MCPs' }).click()
+  await page.getByRole('link', { name: 'Edited connection', exact: true }).click()
+  await page.getByRole('switch', { name: 'Available to agents' }).click()
+
+  await page.evaluate(() => history.go(-2))
+  const dialog = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('button', { name: 'Discard changes', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Earlier connection', exact: true })).toBeVisible()
+})
+
 test('a late test result cannot restore a deleted connection when refreshing fails', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const name = 'Deleted during test'

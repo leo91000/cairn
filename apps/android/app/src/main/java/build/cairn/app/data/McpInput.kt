@@ -295,11 +295,13 @@ private enum class InterpreterOption {
     NextProgram,
     Value,
     Switch,
+    Diagnostic,
 }
 
 private fun programArgumentIndex(
     args: List<String>,
     option: (String) -> InterpreterOption?,
+    diagnostics: MutableSet<Int>? = null,
 ): Int {
     var index = 0
     while (index < args.size) {
@@ -314,6 +316,7 @@ private fun programArgumentIndex(
                 index++
             }
             InterpreterOption.Switch -> Unit
+            InterpreterOption.Diagnostic -> diagnostics?.add(index)
             null -> return -1
         }
         index++
@@ -360,18 +363,19 @@ private val NODE_VALUE_OPTIONS =
     )
 private val NODE_SWITCHES =
     setOf(
-        "--no-warnings",
-        "--no-deprecation",
         "--enable-source-maps",
         "--watch",
         "--experimental-strip-types",
         "--no-strip-types",
     )
+private val NODE_DIAGNOSTICS =
+    setOf("--no-warnings", "--no-deprecation", "--trace-warnings", "--trace-deprecation")
 
 private fun nodeOption(arg: String): InterpreterOption? {
     // https://nodejs.org/api/cli.html
     if (arg.substringBefore('=') in NODE_VALUE_OPTIONS)
         return if ('=' in arg) InterpreterOption.Switch else InterpreterOption.Value
+    if (arg in NODE_DIAGNOSTICS) return InterpreterOption.Diagnostic
     return if (arg in NODE_SWITCHES) InterpreterOption.Switch else null
 }
 
@@ -470,6 +474,9 @@ private fun npmExecProgramIndex(args: List<String>): Int {
     else -1
 }
 
+private val NAMED_NPM_PACKAGE =
+    Regex("""(?:@[A-Za-z\d][\w.-]*/[A-Za-z\d][\w.-]*(?:@[^@\s]+)?|[A-Za-z\d][\w.-]*@[^@\s]+)""")
+
 private fun commandArguments(server: McpDraft): List<String> {
     val tokens = listOf(server.command) + server.args
     val launcher = server.command.substringAfterLast('/').lowercase()
@@ -485,12 +492,16 @@ private fun commandArguments(server: McpDraft): List<String> {
             else -> null
         }
     if (interpreter != null) {
-        val target = programArgumentIndex(server.args, interpreter)
+        val diagnostics = mutableSetOf<Int>()
+        val target = programArgumentIndex(server.args, interpreter, diagnostics)
         val known =
             target in server.args.indices &&
                 server.args[target] != "-" &&
                 (!python || !pythonModuleDelegates(server.args, target))
-        return if (known) tokens.take(target + 2) else tokens
+        return if (known)
+            listOf(server.command) +
+                server.args.take(target + 1).filterIndexed { index, _ -> index !in diagnostics }
+        else tokens
     }
     val subcommandIndex =
         if (launcher == "pnpm") programArgumentIndex(server.args, ::pnpmOption) else 0
@@ -510,19 +521,22 @@ private fun commandArguments(server: McpDraft): List<String> {
         if (offset >= 0 && target < server.args.size && !delegatesProgram(server.args[target])) {
             val tail = server.args.drop(target + 1)
             if (!tsxWatch && tail.firstOrNull()?.let(::delegatesProgram) == true) return tokens
+            if (tsxWatch || (launcher == "npx" && NAMED_NPM_PACKAGE.matches(server.args[target])))
+                return tokens.take(target + 2)
+
             // These launchers forward the arguments after the program to that program.
             val forwardsArguments =
-                tsxWatch || launcher == "npx" || (launcher == "pnpm" && subcommand == "exec")
+                launcher == "npx" || (launcher == "pnpm" && subcommand == "exec")
             val lateOptions = if (forwardsArguments) emptyList() else tail.takeWhile { it != "--" }
             if (
                 lateOptions.none { arg ->
                     val name = arg.substringBefore('=')
                     name in PACKAGE_VALUE_OPTIONS || name in OPAQUE_PACKAGE_OPTIONS
                 }
-            )
-                return tokens.take(
-                    target + 2 + if (tsxWatch) 0 else tail.takeWhile { !it.startsWith('-') }.size
-                )
+            ) {
+                val operands = tail.takeWhile { !it.startsWith('-') }
+                return tokens.take(target + 2 + operands.size)
+            }
         }
         return tokens
     }

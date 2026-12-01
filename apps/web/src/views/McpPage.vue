@@ -11,7 +11,12 @@ import {
   ref,
   watch,
 } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import {
+  onBeforeRouteLeave,
+  onBeforeRouteUpdate,
+  useRoute,
+  useRouter,
+} from 'vue-router'
 import { cancelMcpConnection } from '../../../../packages/contracts/generated/cancelMcpConnection'
 import { deleteMcp } from '../../../../packages/contracts/generated/deleteMcp'
 import { disconnectMcp } from '../../../../packages/contracts/generated/disconnectMcp'
@@ -615,7 +620,7 @@ function open(target?: Section, showOAuthSettings = false) {
   void router.push({ query })
 }
 
-onBeforeRouteLeave(() => {
+function confirmLeave() {
   // Deleting sets `leaving`; any other navigation with unsaved edits asks, even during an action.
   if (leaving.value || !dirty.value)
     return true
@@ -623,7 +628,10 @@ onBeforeRouteLeave(() => {
     pendingLeave.value?.(false)
     pendingLeave.value = resolve
   })
-})
+}
+
+onBeforeRouteLeave(confirmLeave)
+onBeforeRouteUpdate((to, from) => to.params.id !== from.params.id ? confirmLeave() : true)
 
 function resolveLeave(discard: boolean) {
   const resolve = pendingLeave.value

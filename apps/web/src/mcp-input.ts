@@ -134,9 +134,9 @@ const PROGRAM_SUBCOMMANDS = new Map([
 ])
 const OPAQUE_LAUNCHERS = new Set(['bash', 'busybox', 'cmd', 'command', 'corepack', 'csh', 'dash', 'doas', 'dotnet', 'env', 'fish', 'go', 'java', 'ksh', 'mise', 'pwsh', 'sh', 'ssh', 'stdbuf', 'sudo', 'time', 'timeout', 'xargs', 'zsh'])
 
-type InterpreterOption = 'program' | 'next-program' | 'value' | 'switch'
+type InterpreterOption = 'program' | 'next-program' | 'value' | 'switch' | 'diagnostic'
 
-function programArgumentIndex(args: string[], option: (arg: string) => InterpreterOption | undefined) {
+function programArgumentIndex(args: string[], option: (arg: string) => InterpreterOption | undefined, diagnostics?: Set<number>) {
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!
     if (arg === '--')
@@ -151,6 +151,9 @@ function programArgumentIndex(args: string[], option: (arg: string) => Interpret
         if (index + 1 >= args.length)
           return -1
         index++
+        break
+      case 'diagnostic':
+        diagnostics?.add(index)
         break
       case 'switch': break
       default: return -1
@@ -185,12 +188,15 @@ function pythonModuleDelegates(args: string[], target: number) {
 }
 
 const NODE_VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '--conditions', '--input-type', '--env-file', '--env-file-if-exists'])
-const NODE_SWITCHES = new Set(['--no-warnings', '--no-deprecation', '--enable-source-maps', '--watch', '--experimental-strip-types', '--no-strip-types'])
+const NODE_DIAGNOSTICS = new Set(['--no-warnings', '--no-deprecation', '--trace-warnings', '--trace-deprecation'])
+const NODE_SWITCHES = new Set(['--enable-source-maps', '--watch', '--experimental-strip-types', '--no-strip-types'])
 
 function nodeOption(arg: string): InterpreterOption | undefined {
   // https://nodejs.org/api/cli.html
   if (NODE_VALUE_OPTIONS.has(arg.split('=', 1)[0]!))
     return arg.includes('=') ? 'switch' : 'value'
+  if (NODE_DIAGNOSTICS.has(arg))
+    return 'diagnostic'
   if (NODE_SWITCHES.has(arg))
     return 'switch'
 }
@@ -247,6 +253,8 @@ function npmExecProgramIndex(args: string[]) {
   return after && !after.startsWith('-') && !delegatesProgram(after) ? separator + 1 : -1
 }
 
+const NAMED_NPM_PACKAGE = /^(?:@[a-z\d][\w.-]*\/[a-z\d][\w.-]*(?:@[^@\s]+)?|[a-z\d][\w.-]*@[^@\s]+)$/i
+
 function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>) {
   const tokens = [command, ...args]
   const launcher = command.split('/').at(-1)?.toLowerCase() ?? ''
@@ -260,9 +268,10 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
     ? pythonOption
     : launcher === 'node' || launcher === 'nodejs' ? nodeOption : undefined
   if (interpreter) {
-    const target = programArgumentIndex(args, interpreter)
+    const diagnostics = new Set<number>()
+    const target = programArgumentIndex(args, interpreter, diagnostics)
     const known = target >= 0 && target < args.length && args[target] !== '-' && (!python || !pythonModuleDelegates(args, target))
-    return known ? tokens.slice(0, target + 2) : tokens
+    return known ? [command, ...args.slice(0, target + 1).filter((_, index) => !diagnostics.has(index))] : tokens
   }
 
   const subcommandIndex = launcher === 'pnpm' ? programArgumentIndex(args, pnpmOption) : 0
@@ -278,8 +287,11 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
       const tail = args.slice(target + 1)
       if (!tsxWatch && tail[0] && delegatesProgram(tail[0]))
         return tokens
+      if (tsxWatch || (launcher === 'npx' && NAMED_NPM_PACKAGE.test(args[target]!)))
+        return tokens.slice(0, target + 2)
+
       // These launchers forward the arguments after the program to that program.
-      const forwardsArguments = tsxWatch || launcher === 'npx' || (launcher === 'pnpm' && subcommand === 'exec')
+      const forwardsArguments = launcher === 'npx' || (launcher === 'pnpm' && subcommand === 'exec')
       for (const arg of forwardsArguments ? [] : tail) {
         if (arg === '--')
           break
@@ -290,7 +302,7 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
 
       // Other launchers can read a nested target from their first operands.
       const firstOption = tail.findIndex(arg => arg.startsWith('-'))
-      const operands = tsxWatch ? 0 : firstOption < 0 ? tail.length : firstOption
+      const operands = firstOption < 0 ? tail.length : firstOption
       return tokens.slice(0, target + 2 + operands)
     }
 

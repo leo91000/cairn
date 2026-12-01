@@ -59,6 +59,14 @@ class McpInputTest {
             program("node --no-warnings ./server.js --mode fast"),
             program("node --no-warnings ./server.js --mode slow"),
         )
+        assertEquals(program("node --no-warnings ./server.js"), program("node ./server.js"))
+        assertEquals(
+            program("node --trace-warnings --require first ./server.js"),
+            program("node --require first ./server.js"),
+        )
+        assertFalse(
+            program("node --require=--no-warnings ./server.js") == program("node ./server.js")
+        )
         assertFalse(
             program("node --require first ./server.js") ==
                 program("node --require second ./server.js")
@@ -71,6 +79,10 @@ class McpInputTest {
         assertEquals(
             program("npx -y @example/mcp --config=alpha"),
             program("npx -y @example/mcp --config=beta"),
+        )
+        assertEquals(
+            program("npx -y @modelcontextprotocol/server-filesystem \"/home/me/My Notes\""),
+            program("npx -y @modelcontextprotocol/server-filesystem \"/home/me/Other Notes\""),
         )
         assertFalse(
             program("npx -y --package=alpha mcp-server") ==
