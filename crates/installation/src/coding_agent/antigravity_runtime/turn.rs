@@ -50,6 +50,8 @@ struct Receipt {
     completed_attempt: Option<String>,
     #[serde(default)]
     acp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acp_prepared_session: Option<String>,
     #[serde(default)]
     acp_refusal_confirmed: bool,
     answer: String,
@@ -668,6 +670,7 @@ impl Turn<'_> {
     async fn submit(&mut self, id: &str, body: &str, attachments: &Value) -> Result<()> {
         let inbox = Path::new(text(self.plan, "inputDirectory"));
         self.receipt.acp_refusal_confirmed = false;
+        self.receipt.acp_prepared_session = None;
         self.receipt.submissions.push(id.into());
         self.receipt.save(&self.receipt_path).await?;
         self.submission_started = true;
@@ -1044,9 +1047,14 @@ async fn execute(
     }
     let manual_resume = plan["antigravityManualResume"] == true;
     let continue_saved_session = manual_resume
-        && !saved
-            .as_ref()
-            .is_some_and(|receipt| receipt.acp_refusal_confirmed);
+        && !saved.as_ref().is_some_and(|receipt| {
+            receipt.acp_refusal_confirmed
+                || (receipt.submissions.is_empty()
+                    && receipt
+                        .acp_prepared_session
+                        .as_deref()
+                        .is_some_and(|session| plan["sessionId"] == session))
+        });
     if let Some(receipt) = saved.as_ref().filter(|receipt| {
         receipt.acp && !retry_authorized && !manual_resume && !receipt.submissions.is_empty()
     }) {
@@ -1229,9 +1237,18 @@ async fn execute(
         let submission = async {
             if let Transport::Acp(session) = &turn.transport {
                 let init = json!({ "conversation_id": session.id });
+                if turn.receipt.submissions.is_empty() {
+                    // The session is visible for Resume only after this receipt
+                    // proves the initial prompt has not been dispatched.
+                    turn.receipt.acp_prepared_session = Some(session.id.clone());
+                    turn.receipt.save(&turn.receipt_path).await?;
+                }
                 turn.initialize(&init).await?;
             } else if retry_authorized {
                 await_paid_init(&mut turn, &mut lines, &mut error_rx).await?;
+            }
+            if cancel.is_cancelled() {
+                return Err(Error::bad_gateway(STOPPED));
             }
             turn.submit(initial, &message, &attachments).await
         }
@@ -1250,6 +1267,14 @@ async fn execute(
                     && error.code.is_none() =>
             {
                 report_uncertain_retry(&events).await
+            }
+            Err(error)
+                if use_acp
+                    && turn.submission_started
+                    && !cancel.is_cancelled()
+                    && error.code.is_none() =>
+            {
+                report_unconfirmed_acp(&events).await
             }
             outcome => outcome,
         };
@@ -1442,13 +1467,15 @@ async fn drive_acp(
                             turn.on_step(&step).await?;
                         }
                         acp::Event::Result { result, diagnostic } => {
-                            let (error, complete) = if let Some(diagnostic) = diagnostic {
-                                (Some(diagnostic), true)
-                            } else if result["status"] == "ERROR" {
+                            let (structured, complete) = if result["status"] == "ERROR" {
                                 receive_provider_error(errors).await
                             } else {
                                 (None, true)
                             };
+                            // The result text still carries any corroborated warning.
+                            // Prefer the provider's structured veto and retry delay.
+                            let complete = complete || diagnostic.is_some();
+                            let error = structured.or(diagnostic);
                             let finished = turn.on_result(&result, error.as_ref(), complete).await?;
                             if turn.renew {
                                 return Ok(Outcome::Renew);

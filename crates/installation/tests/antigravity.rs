@@ -143,13 +143,14 @@ async fn run_with(
     plan: Value,
     react: impl FnMut(&Value) + Send,
 ) -> (cairn_installation::error::Result<()>, Vec<Value>) {
-    run_cancellable(s, plan, CancellationToken::new(), react).await
+    run_cancellable(s, plan, CancellationToken::new(), 256, react).await
 }
 
 async fn run_cancellable(
     s: &Service,
     plan: Value,
     cancel: CancellationToken,
+    output_capacity: usize,
     mut react: impl FnMut(&Value) + Send,
 ) -> (cairn_installation::error::Result<()>, Vec<Value>) {
     let lease = s
@@ -161,7 +162,7 @@ async fn run_cancellable(
     let broker = broker::serve(s, &lease).await.unwrap();
     let mut config = s.config.clone();
     config.home = lease.home.parent().unwrap().to_owned();
-    let (tx, mut rx) = mpsc::channel(256);
+    let (tx, mut rx) = mpsc::channel(output_capacity);
     let task = tokio::spawn(async move { antigravity::run(&config, plan, tx, cancel).await });
     let mut events = Vec::new();
     let collected = tokio::time::timeout(Duration::from_secs(30), async {
@@ -1242,6 +1243,55 @@ async fn a_manager_authorized_retry_uses_the_same_native_session() {
     result.unwrap();
     assert_eq!(thread(&events), thread(&initial));
     assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+}
+
+#[tokio::test]
+async fn malformed_acp_frames_after_submission_require_a_new_message() {
+    for fault in ["fixture:bad-acp-frame", "fixture:wrong-acp-id"] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", fault)).await;
+
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("antigravity_acp_unconfirmed")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["error"]["requiresFreshInput"] == true)
+        );
+        assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+    }
+}
+
+#[tokio::test]
+async fn corroborated_acp_refusals_keep_structured_retry_veto_and_delay() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:structured-acp-refusal",
+    );
+
+    let (result, events) = run(&s, input).await;
+
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_model_capacity")
+    );
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    assert_eq!(failure["error"]["retryable"], false);
+    assert_eq!(failure["error"]["retryAfterMs"], 21_000);
+    assert_eq!(
+        failure["error"]["providerErrorId"],
+        "13fc9f67-e977-4cf5-b873-ea8da69cc5ec"
+    );
+    assert_eq!(failure["error"]["automaticRecovery"], false);
 }
 
 #[tokio::test]
@@ -2526,7 +2576,7 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
     input["model"] = model.into();
 
     let cancel = CancellationToken::new();
-    let (result, events) = run_cancellable(&s, input.clone(), cancel.clone(), |event| {
+    let (result, events) = run_cancellable(&s, input.clone(), cancel.clone(), 256, |event| {
         if event["type"] == "item.completed" && event["item"]["type"] == "command_execution" {
             cancel.cancel();
         }
@@ -2570,6 +2620,52 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
         contents.contains("Continue from the saved Antigravity conversation.")
             && contents.contains("stop-fixture")
             && contents.matches("ACP-STOP-RESUME-ORIGINAL").count() == 1
+    }));
+}
+
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_resume_sends_input_stopped_before_dispatch_with_attachments() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let original = "ACP-PREPARED-PROMPT Read the attached notes.";
+    let mut input = plan(&root, &slug, original);
+    input["model"] = model.into();
+    input["execution"]["attachments"] = json!([{
+        "id": uuid::Uuid::new_v4(),
+        "kind": "file",
+        "name": "prepared-notes.md",
+    }]);
+
+    let cancel = CancellationToken::new();
+    let (result, events) = run_cancellable(&s, input.clone(), cancel.clone(), 1, |event| {
+        if event["type"] == "thread.started" {
+            cancel.cancel();
+        }
+    })
+    .await;
+    assert!(result.unwrap_err().message.contains("execution stopped"));
+    let conversation = thread(&events);
+    assert!(requests.lock().unwrap().is_empty());
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["acpPreparedSession"], conversation);
+    assert_eq!(receipt["submissions"], json!([]));
+
+    input["sessionId"] = conversation.into();
+    input["execution"]["recovery"] = true.into();
+    input["antigravityManualResume"] = true.into();
+    let (result, _) = run(&s, input).await;
+    server.abort();
+    result.unwrap();
+    assert!(requests.lock().unwrap().iter().any(|request| {
+        let contents = request["contents"].to_string();
+        contents.contains(original) && contents.contains("prepared-notes.md")
     }));
 }
 
