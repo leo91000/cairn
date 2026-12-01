@@ -29,6 +29,7 @@ async function main() {
     const directory = path.join(os.homedir(), '.gemini/antigravity-cli/log')
     const unrelated = path.join(directory, `acp-worker-unrelated-${process.pid}.log`)
     let sessionId
+    let interruptedPrompt
 
     for await (const line of lines) {
       const request = JSON.parse(line)
@@ -59,6 +60,10 @@ async function main() {
           const expired = path.join(directory, 'expired-fixture-token')
           if (text.includes('fixture:acp-oauth-expired') && !existsSync(expired)) {
             writeFileSync(expired, '')
+            if (text.includes('fixture:acp-oauth-accepted')) {
+              update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Started work' } })
+            }
+
             process.stderr.write('AGY_ERROR: {"error_code":0,"short_error":"oauth2: token expired and refresh token is not set"}\n')
             send({ id: request.id, error: { code: -32603, message: 'Synthetic expiry' } })
           }
@@ -121,20 +126,31 @@ async function main() {
             toolCallId: 'mcp',
             kind: 'other',
             name: 'call_mcp_tool',
-            status: 'completed',
+            status: 'pending',
             rawInput: { ServerName: 'fixture', ToolName: 'example', Arguments: { visible: true } },
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'mcp',
+            name: null,
+            rawInput: null,
+            status: 'completed',
             rawOutput: { retained: true },
           })
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:hold-acp-steer')) {
+          interruptedPrompt = request.id
           appendFileSync('acp-accepted-steering', 'received\n')
         }
         else if (text.includes('fixture:accept-acp-steer')) {
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:acp-reject-before-admission')) {
-          send({ id: request.id, error: { code: -32602, message: 'ACP parameters rejected' } })
+          const error = text.includes('fixture:acp-reject-before-admission-missing')
+            ? { code: -32002, message: 'Session unavailable', data: { sessionId } }
+            : { code: -32602, message: 'ACP parameters rejected' }
+          send({ id: request.id, error })
         }
         else if (text.includes('fixture:bad-acp-frame')) {
           process.stdout.write('malformed frame\n')
@@ -297,6 +313,12 @@ async function main() {
 
           respond({ stopReason: 'end_turn', usage: { inputTokens: 10 } })
         }
+      }
+      else if (request.method === 'session/cancel' && interruptedPrompt !== undefined) {
+        await new Promise(resolve => setTimeout(resolve, 50))
+        writeFileSync('acp-cancellation-reply', '')
+        send({ id: interruptedPrompt, result: { stopReason: 'cancelled' } })
+        interruptedPrompt = undefined
       }
       else if (typeof request.id === 'number') {
         respond({})

@@ -1498,32 +1498,32 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
 
 #[tokio::test]
 async fn an_acp_request_rejected_before_admission_does_not_deliver_a_question_answer() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
-    write_inbox(
-        &root,
-        &json!([{
-            "id": "answer",
-            "questionId": "fixture-question",
-            "text": "fixture:acp-reject-before-admission",
-        }]),
-    );
-    let input = plan(&root, "gemini-4-neon-high", "fixture:accept-acp-steer");
+    for (answer, code) in [
+        (
+            "fixture:acp-reject-before-admission",
+            "antigravity_acp_unconfirmed",
+        ),
+        (
+            "fixture:acp-reject-before-admission-missing",
+            antigravity::SESSION_UNAVAILABLE_CODE,
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        write_inbox(
+            &root,
+            &json!([{ "id": "answer", "questionId": "fixture-question", "text": answer }]),
+        );
+        let input = plan(&root, "gemini-4-neon-high", "fixture:accept-acp-steer");
 
-    let (result, events) = run(&s, input).await;
+        let (result, events) = run(&s, input).await;
 
-    assert_eq!(
-        result.unwrap_err().code.as_deref(),
-        Some("antigravity_acp_unconfirmed")
-    );
-    assert!(delivered(&events, "initial"));
-    assert!(!delivered(&events, "answer"));
-    assert!(
-        events
-            .iter()
-            .any(|e| e["error"]["requiresFreshInput"] == true)
-    );
+        assert_eq!(result.unwrap_err().code.as_deref(), Some(code));
+        assert!(delivered(&events, "initial"));
+        assert!(!delivered(&events, "answer"));
+        assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+    }
 }
 
 #[tokio::test]
@@ -1629,50 +1629,64 @@ async fn interrupted_headless_turns_keep_their_input_after_an_acp_upgrade() {
 }
 
 #[tokio::test]
-async fn acp_resume_requires_fresh_input_after_unacknowledged_steering() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
-    let mut input = plan(&root, "gemini-4-neon-high", "fixture:accept-acp-steer");
-    write_inbox(
-        &root,
-        &json!([{ "id": "steer", "text": "fixture:hold-acp-steer" }]),
-    );
-    let accepted = root.path().join("acp-accepted-steering");
-    let cancel = CancellationToken::new();
-    let stopped = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !accepted.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the ACP process received the steering prompt");
-        cancel.cancel();
-    };
-    let ((result, events), ()) = tokio::join!(
-        run_cancellable(&s, input.clone(), cancel.clone(), 256, |_| {}),
-        stopped
-    );
-    assert!(result.unwrap_err().message.contains("execution stopped"));
-    assert!(delivered(&events, "initial"));
-    assert!(!delivered(&events, "steer"));
+async fn acp_resume_requires_fresh_input_after_an_unacknowledged_prompt() {
+    for steering in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let body = if steering {
+            "fixture:accept-acp-steer"
+        } else {
+            "fixture:hold-acp-steer"
+        };
+        let mut input = plan(&root, "gemini-4-neon-high", body);
+        if steering {
+            write_inbox(
+                &root,
+                &json!([{ "id": "steer", "text": "fixture:hold-acp-steer" }]),
+            );
+        }
+        let accepted = root.path().join("acp-accepted-steering");
+        let cancel = CancellationToken::new();
+        let stopped = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !accepted.exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the ACP process received the prompt");
+            cancel.cancel();
+        };
+        let ((result, events), ()) = tokio::join!(
+            run_cancellable(&s, input.clone(), cancel.clone(), 256, |_| {}),
+            stopped
+        );
+        assert!(result.unwrap_err().message.contains("execution stopped"));
+        assert_eq!(delivered(&events, "initial"), steering);
+        assert!(root.path().join("acp-cancellation-reply").exists());
+        assert!(!delivered(&events, "steer"));
 
-    input["sessionId"] = thread(&events).into();
-    input["execution"]["recovery"] = true.into();
-    input["antigravityManualResume"] = true.into();
-    let (result, events) = run(&s, input).await;
+        input["sessionId"] = thread(&events).into();
+        input["execution"]["recovery"] = true.into();
+        input["antigravityManualResume"] = true.into();
+        let (result, events) = run(&s, input).await;
 
-    assert_eq!(
-        result.unwrap_err().code.as_deref(),
-        Some("antigravity_acp_unconfirmed")
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e["error"]["requiresFreshInput"] == true)
-    );
-    assert_eq!(std::fs::read_to_string(accepted).unwrap(), "received\n");
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("antigravity_acp_unconfirmed")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["error"]["requiresFreshInput"] == true)
+        );
+        assert!(!delivered(&events, "steer"));
+        if !steering {
+            assert!(!delivered(&events, "initial"));
+        }
+        assert_eq!(std::fs::read_to_string(accepted).unwrap(), "received\n");
+    }
 }
 
 #[tokio::test]
@@ -2428,13 +2442,15 @@ async fn expired_google_tokens_are_renewed_by_the_manager_and_the_turn_relaunche
 
 #[tokio::test]
 async fn acp_google_token_expiry_continues_history_without_replaying_input() {
-    for steering in [false, true] {
+    for (steering, acknowledged) in [(false, false), (false, true), (true, false)] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         sign_in_google(&s).await;
         let expired = "fixture:acp-oauth-expired Read the attached notes.";
         let original = if steering {
             "fixture:acp-oauth Prepare the work."
+        } else if acknowledged {
+            "fixture:acp-oauth-accepted fixture:acp-oauth-expired Read the attached notes."
         } else {
             expired
         };
@@ -2451,10 +2467,21 @@ async fn acp_google_token_expiry_continues_history_without_replaying_input() {
         let (result, events) = run(&s, input).await;
 
         let prompts = records(root.path(), "acp_prompt");
-        assert_eq!(prompts.len(), 2);
-        assert_eq!(prompts[0]["sessionId"], prompts[1]["sessionId"]);
         assert!(text(&prompts[0], "text").contains(original));
         assert!(text(&prompts[0], "text").contains("one-copy-notes.md"));
+        if !steering && !acknowledged {
+            assert!(result.is_err());
+            assert_eq!(prompts.len(), 1);
+            assert!(!delivered(&events, "initial"));
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["error"]["requiresFreshInput"] == true)
+            );
+            continue;
+        }
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["sessionId"], prompts[1]["sessionId"]);
         let follow_up = text(&prompts[1], "text");
         if steering {
             assert!(result.is_err());
@@ -3086,6 +3113,7 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
     let saved = std::fs::read(&receipt_path).unwrap();
     for prepared in [false, true] {
         let mut stale: Value = serde_json::from_slice(&saved).unwrap();
+        stale.as_object_mut().unwrap().remove("lastSubmissionAcp");
         stale["acp"] = prepared.into();
         if prepared {
             stale["acpPreparedSession"] = conversation.clone().into();
@@ -3141,6 +3169,70 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
         contents.contains("Continue from the saved Antigravity conversation.")
             && contents.contains("stop-fixture")
             && contents.matches("ACP-STOP-RESUME-ORIGINAL").count() == 1
+    }));
+}
+
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_interrupted_headless_continuation_keeps_its_transport() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let original = "ACP-STOP-RESUME-ORIGINAL Run the fixture command.";
+    let mut input = plan(&root, &slug, original);
+    input["model"] = model.into();
+    let cancel = CancellationToken::new();
+    let (result, events) = run_cancellable(&s, input.clone(), cancel.clone(), 256, |event| {
+        if event["type"] == "item.completed" && event["item"]["type"] == "command_execution" {
+            cancel.cancel();
+        }
+    })
+    .await;
+    assert!(result.unwrap_err().message.contains("execution stopped"));
+    let conversation = thread(&events);
+    assert!(delivered(&events, "initial"));
+
+    input["sessionId"] = conversation.clone().into();
+    input["execution"]["recovery"] = true.into();
+    input["antigravityManualResume"] = true.into();
+    let mut fallback = input.clone();
+    fallback["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
+    let cancel = CancellationToken::new();
+    let (result, _) = run_cancellable(&s, fallback, cancel.clone(), 256, |event| {
+        if event["type"] == "turn.started" {
+            cancel.cancel();
+        }
+    })
+    .await;
+    assert!(result.unwrap_err().message.contains("execution stopped"));
+
+    let receipt_path = root.path().join("result.antigravity-receipt.json");
+    let receipt: Value = serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["acp"], true);
+    assert_eq!(receipt["lastSubmissionAcp"], false);
+
+    let count = requests.lock().unwrap().len();
+    let mut recovery = input.clone();
+    recovery["antigravityManualResume"] = false.into();
+    let (result, _) = run(&s, recovery).await;
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_resume_required")
+    );
+    assert_eq!(requests.lock().unwrap().len(), count);
+
+    let (result, events) = run(&s, input).await;
+    server.abort();
+    result.unwrap();
+    assert_eq!(thread(&events), conversation);
+    let receipt: Value = serde_json::from_slice(&std::fs::read(receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["lastSubmissionAcp"], false);
+    assert!(requests.lock().unwrap()[count..].iter().any(|request| {
+        let contents = request["contents"].to_string();
+        contents.contains("Continue from the saved Antigravity conversation.")
+            && contents.matches(original).count() == 1
     }));
 }
 

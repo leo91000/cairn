@@ -52,6 +52,8 @@ struct Receipt {
     #[serde(default)]
     acp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_submission_acp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     acp_prepared_session: Option<String>,
     #[serde(default)]
     acp_refusal_confirmed: bool,
@@ -694,9 +696,10 @@ impl Turn<'_> {
         };
         self.receipt.acp_refusal_confirmed = false;
         self.receipt.acp_prepared_session = None;
-        if self.receipt.submissions.is_empty() {
+        if self.receipt.submissions.is_empty() || acp_prompt.is_some() {
             self.receipt.acp = acp_prompt.is_some();
         }
+        self.receipt.last_submission_acp = Some(acp_prompt.is_some());
         self.receipt.submissions.push(id.into());
         self.receipt.save(&self.receipt_path).await?;
         self.submission_started = true;
@@ -921,11 +924,10 @@ impl Turn<'_> {
             && expired_token(stderr_error.filter(|_| correlated), text(result, "error"));
         let acp = matches!(self.transport, Transport::Acp(_));
         let renew = token_expired && !self.paid_retry && (diagnostic_complete || !acp);
-        // ACP can persist a prompt before streaming any output. Renew an
-        // initial prompt from saved history, and let the user settle uncertain steering.
+        // ACP can persist a prompt before streaming any output. Renew from
+        // saved history only when Cairn saw the input reach the native turn.
         if renew
             && acp
-            && id != self.receipt.message_id
             && !self.receipt.operational_notices.contains(&id)
             && self.unconfirmed.contains(&id)
         {
@@ -1011,10 +1013,24 @@ pub async fn run(
     let retry_authorized = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default() > 0
         && plan["antigravityRetryAuthorized"] == true;
     let mut submitted = false;
-    let result = tokio::select! {
-        biased;
-        result = execute(config, plan, events, cancel.clone(), retry_authorized, &mut submitted) => result,
-        () = cancel.cancelled() => Err(Error::bad_gateway(STOPPED)),
+    let result = {
+        let execution = execute(
+            config,
+            plan,
+            events,
+            cancel.clone(),
+            retry_authorized,
+            &mut submitted,
+        );
+        tokio::pin!(execution);
+        tokio::select! {
+            biased;
+            result = &mut execution => result,
+            () = cancel.cancelled() => {
+                let _ = tokio::time::timeout(Duration::from_millis(1200), &mut execution).await;
+                Err(Error::bad_gateway(STOPPED))
+            }
+        }
     };
     result.map_err(|mut error| {
         if retry_authorized
@@ -1107,10 +1123,12 @@ async fn execute(
         return report_uncertain_retry(&events).await;
     }
     let manual_resume = plan["antigravityManualResume"] == true;
-    let headless_receipt = saved
-        .as_ref()
-        .is_some_and(|receipt| !receipt.acp && !receipt.submissions.is_empty());
-    let restricted_headless = requires_headless(&plan) && headless_receipt;
+    let headless_receipt = saved.as_ref().is_some_and(|receipt| {
+        !receipt.last_submission_acp.unwrap_or(receipt.acp) && !receipt.submissions.is_empty()
+    });
+    let restricted_headless = requires_headless(&plan)
+        && headless_receipt
+        && saved.as_ref().is_some_and(|receipt| !receipt.acp);
     if recovering
         && !manual_resume
         && !retry_authorized
@@ -1248,6 +1266,11 @@ async fn execute(
             return report_unconfirmed_acp(&events).await;
         }
         if renewal == 0 && (use_acp || receipt.acp || ambiguous_receipt) && continue_saved_session {
+            if !receipt.delivered.contains(initial) {
+                group.stop();
+                let _ = child.wait().await;
+                return report_unconfirmed_acp(&events).await;
+            }
             message = RESUME_SAVED_ACP.into();
             attachments = json!([]);
         }
@@ -1596,7 +1619,7 @@ async fn drive_acp(
         };
         tokio::select! {
             () = cancel.cancelled() => {
-                let _ = tokio::time::timeout(Duration::from_millis(200), session.cancel()).await;
+                let _ = tokio::time::timeout(Duration::from_millis(800), session.cancel()).await;
                 return Err(Error::bad_gateway(STOPPED));
             }
             _ = timer.tick() => {

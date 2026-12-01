@@ -59,8 +59,10 @@ nouvelle requête au modèle. Si un envoi ACP a été enregistré avant une
 interruption et que son résultat reste inconnu, Cairn demande un nouveau
 message. Reprendre autorise un seul nouvel essai du message après un refus
 terminal confirmé. Après un arrêt, l'action reprend dans la session sauvegardée
-à partir de son historique. Un message de pilotage déjà envoyé mais sans
-accusé de réception exige un nouveau message. Après l'action Reprendre, un
+à partir de son historique lorsque Cairn a reçu l'accusé du message initial.
+L'arrêt attend brièvement la réponse d'annulation d'ACP avant de fermer `agy`.
+Un message initial ou de pilotage envoyé sans accusé exige un nouveau message.
+Après l'action Reprendre, un
 reçu de préparation permet de conserver le texte et les pièces jointes d'origine.
 Cairn prépare le message et valide sa taille avant d'enregistrer un envoi possible.
 Le manager conserve l'autorisation donnée par Reprendre pendant la préparation
@@ -148,8 +150,8 @@ Un processus `agy` ne relit pas son fichier : quand son jeton expire pendant un 
 l'étape échoue (`token expired and refresh token is not set`). L'adaptateur obtient
 alors un nouveau jeton du courtier et relance la même conversation avec une consigne
 de reprise, au plus 48 fois par tour. En ACP, cette consigne repart de l'historique
-de la session. Si l'expiration survient pendant un pilotage dont Cairn n'a pas reçu
-l'accusé, l'utilisateur envoie un nouveau message.
+de la session pour un message déjà reçu. Si l'expiration survient avant l'accusé
+du message, l'utilisateur envoie un nouveau message.
 
 Le propriétaire peut lire les quotas d'un compte Google actif avec le bouton de
 vérification dans Connexions. Le manager utilise `agy -p /usage --output-format json`

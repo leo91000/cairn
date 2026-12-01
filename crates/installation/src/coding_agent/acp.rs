@@ -29,7 +29,7 @@ pub(super) struct PreparedRequest {
 pub(super) enum Message {
     Reply {
         id: u64,
-        result: std::result::Result<Value, Value>,
+        result: RequestResult,
     },
     Request {
         id: Value,
@@ -104,7 +104,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         }
     }
 
-    pub async fn initialize(&mut self, client_capabilities: &Value) -> Result<()> {
+    pub async fn initialize(&mut self, client_capabilities: &Value) -> Result<&Value> {
         let result = self
             .call(
                 "initialize",
@@ -121,7 +121,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             ));
         }
         self.capabilities = result["agentCapabilities"].clone();
-        Ok(())
+        Ok(&self.capabilities)
     }
 
     /// Opens a new session or explicitly reopens the requested native session.
@@ -138,7 +138,10 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             "mcpServers": mcp_servers,
         });
         let Some(id) = id else {
-            return self.call_with_events("session/new", params, on_event).await;
+            return self
+                .call_with_events("session/new", params, on_event)
+                .await?
+                .map_err(|error| method_failure("session/new", error.code));
         };
         params["sessionId"] = id.into();
         let method = if self.capabilities["sessionCapabilities"]["resume"].is_object() {
@@ -152,19 +155,20 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         };
         let opened = self
             .call_with_events(method, params.clone(), &mut on_event)
-            .await;
+            .await?;
         let mut result = match opened {
             // Some agents report a failed native lookup as an internal error
             // from resume. Load confirms the outcome for the same ID.
             Err(error)
                 if method == "session/resume"
                     && self.capabilities["loadSession"] == true
-                    && matches!(error.code.as_deref(), Some("acp_-32601" | "acp_-32603")) =>
+                    && matches!(error.code, -32601 | -32603) =>
             {
                 self.call_with_events("session/load", params, on_event)
                     .await?
+                    .map_err(|error| method_failure("session/load", error.code))?
             }
-            opened => opened?,
+            opened => opened.map_err(|error| method_failure(method, error.code))?,
         };
         // Older agents omit the ID when reopening the session.
         if result.is_null() {
@@ -198,7 +202,9 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.call_with_events(method, params, |_| {}).await
+        self.call_with_events(method, params, |_| {})
+            .await?
+            .map_err(|error| method_failure(method, error.code))
     }
 
     /// Deliver updates and notifications that arrive while a request is pending.
@@ -207,22 +213,13 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         method: &str,
         params: Value,
         mut on_event: impl FnMut(Message) + Send,
-    ) -> Result<Value> {
+    ) -> Result<RequestResult> {
         tokio::time::timeout(SETUP_TIMEOUT, async {
             let request = self.prepare_request(method, params)?;
             let expected = self.dispatch(request).await?;
             while let Some(message) = self.receive().await? {
                 match message {
-                    Message::Reply { id, result } if id == expected => {
-                        return result.map_err(|error| {
-                            let code = error["code"].as_i64().unwrap_or_default();
-                            Error::coded(
-                                502,
-                                format!("acp_{code}"),
-                                format!("ACP {method} failed (error {code})."),
-                            )
-                        });
-                    }
+                    Message::Reply { id, result } if id == expected => return Ok(result),
                     Message::Reply { .. } => return Err(invalid_message()),
                     Message::Request { id, method, params } => {
                         self.respond(id, method, params).await?;
@@ -306,6 +303,14 @@ fn invalid_message() -> Error {
     Error::bad_gateway("The agent returned an invalid ACP message.")
 }
 
+fn method_failure(method: &str, code: i64) -> Error {
+    Error::coded(
+        502,
+        format!("acp_{code}"),
+        format!("ACP {method} failed (error {code})."),
+    )
+}
+
 fn decode(mut value: Value) -> Result<Message> {
     if value["jsonrpc"] != jsonrpc::VERSION {
         return Err(invalid_message());
@@ -357,8 +362,8 @@ fn decode(mut value: Value) -> Result<Message> {
     let id = value["id"].as_u64().ok_or_else(invalid_message)?;
     let result = match (value.get("result"), value.get("error")) {
         (Some(_), None) => Ok(value["result"].take()),
-        (None, Some(error)) if error["code"].as_i64().is_some() && error["message"].is_string() => {
-            Err(value["error"].take())
+        (None, Some(_)) => {
+            Err(serde_json::from_value(value["error"].take()).map_err(|_| invalid_message())?)
         }
         _ => return Err(invalid_message()),
     };
@@ -393,7 +398,10 @@ mod tests {
             let reply = json!({
                 "jsonrpc": "2.0",
                 "id": request["id"],
-                "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } },
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "loadSession": true, "_meta": { "fixture/example": true } },
+                },
             });
             agent_output
                 .write_all(format!("{reply}\n").as_bytes())
@@ -450,12 +458,25 @@ mod tests {
             assert_eq!(notice["method"], "_fixture/seen");
             assert_eq!(notice["params"], json!({ "count": 2 }));
             assert!(notice.get("id").is_none());
+            let request: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], "_fixture/example");
+            let rejection = json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "error": { "code": -32001, "message": "Fixture rejected", "data": { "retry": false } },
+            });
+            agent_output
+                .write_all(format!("{rejection}\n").as_bytes())
+                .await
+                .unwrap();
         };
         let attached = async {
-            client
+            let capabilities = client
                 .initialize(&json!({ "terminal": true }))
                 .await
                 .unwrap();
+            assert_eq!(capabilities["_meta"]["fixture/example"], true);
             let mut events = Vec::new();
             let result = client
                 .open(
@@ -477,6 +498,14 @@ mod tests {
                 .notify("_fixture/seen", json!({ "count": events.len() }))
                 .await
                 .unwrap();
+            let rejection = client
+                .call_with_events("_fixture/example", json!({}), |_| {})
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(rejection.code, -32001);
+            assert_eq!(rejection.message, "Fixture rejected");
+            assert_eq!(rejection.data, Some(json!({ "retry": false })));
             result
         };
         let ((), session) = tokio::join!(test_agent, attached);

@@ -151,9 +151,16 @@ struct Prompt {
     id: u64,
     answer: String,
     answer_step: i64,
-    tools: HashMap<String, (i64, Value)>,
+    tools: HashMap<String, ToolCall>,
+    active_tool_bytes: usize,
     deferred_text: Vec<DeferredText>,
     deferred_bytes: usize,
+}
+
+struct ToolCall {
+    index: i64,
+    fields: Value,
+    bytes: usize,
 }
 
 enum DeferredText {
@@ -308,6 +315,7 @@ impl Session {
             answer: String::new(),
             answer_step: self.next_step,
             tools: HashMap::new(),
+            active_tool_bytes: 0,
             deferred_text: Vec::new(),
             deferred_bytes: 0,
         });
@@ -315,7 +323,26 @@ impl Session {
     }
 
     pub async fn cancel(&mut self) {
-        let _ = self.client.cancel(&self.id).await;
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let prompt_id = pending.id;
+        if self.client.cancel(&self.id).await.is_err() {
+            return;
+        }
+        // Let agy commit its interrupted session before the owner stops it.
+        // The caller bounds this drain when the agent does not respond.
+        while let Ok(Some(message)) = self.client.receive().await {
+            match message {
+                Message::Reply { id, .. } if id == prompt_id => return,
+                Message::Request { id, method, params } => {
+                    if self.client.respond(id, method, params).await.is_err() {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     pub async fn receive(&mut self) -> Result<Option<Message>> {
@@ -402,27 +429,44 @@ impl Session {
                                 "Antigravity returned too many tool calls.",
                             ));
                         }
-                        let (index, call) = prompt.tools.entry(id.into()).or_insert_with(|| {
+                        let tool = prompt.tools.entry(id.into()).or_insert_with(|| {
                             self.next_step += 1;
-                            (self.next_step, json!({}))
+                            ToolCall {
+                                index: self.next_step,
+                                fields: json!({}),
+                                bytes: 0,
+                            }
                         });
+                        let call = &mut tool.fields;
                         if matches!(text(call, "status"), "completed" | "failed") {
                             // A late content update can carry the file diff after
                             // the tool ended. The tool item itself is already closed.
                             update["status"] = call["status"].clone();
-                            return Ok(file_changes(*index, &update)
+                            return Ok(file_changes(tool.index, &update)
                                 .into_iter()
                                 .map(Event::Step)
                                 .collect());
                         }
                         for (name, value) in update.as_object().into_iter().flatten() {
-                            call[name] = value.clone();
+                            if !value.is_null() {
+                                call[name] = value.clone();
+                            }
                         }
-                        let mut events = vec![Event::Step(tool_step(*index, call))];
-                        if let Some(changes) = file_changes(*index, call) {
+                        let terminal = matches!(text(call, "status"), "completed" | "failed");
+                        prompt.active_tool_bytes -= tool.bytes;
+                        tool.bytes = if terminal { 0 } else { call.to_string().len() };
+                        prompt.active_tool_bytes += tool.bytes;
+                        if prompt.active_tool_bytes > 32 * 1024 * 1024 {
+                            return Err(Error::bad_gateway(
+                                "Antigravity returned too much active tool data.",
+                            ));
+                        }
+
+                        let mut events = vec![Event::Step(tool_step(tool.index, call))];
+                        if let Some(changes) = file_changes(tool.index, call) {
                             events.push(Event::Step(changes));
                         }
-                        if matches!(text(call, "status"), "completed" | "failed") {
+                        if terminal {
                             *call = json!({ "status": call["status"].take() });
                         }
                         return Ok(events);
@@ -441,15 +485,24 @@ impl Session {
                     .ok_or_else(|| {
                         Error::bad_gateway("Antigravity returned an unexpected ACP response.")
                     })?;
-                if result.as_ref().err().is_some_and(|error| {
-                    matches!(
-                        error["code"].as_i64(),
-                        Some(-32600 | -32601 | -32602 | -32000 | -32002)
-                    )
-                }) {
-                    return Err(Error::bad_gateway(
-                        "Antigravity rejected the ACP prompt request.",
-                    ));
+                if let Err(error) = &result {
+                    match error.code {
+                        -32002
+                            if error
+                                .data
+                                .as_ref()
+                                .and_then(|data| data["sessionId"].as_str())
+                                .is_none_or(|session| session == self.id) =>
+                        {
+                            return Err(turn::unavailable_session());
+                        }
+                        -32600 | -32601 | -32602 | -32000 | -32002 => {
+                            return Err(Error::bad_gateway(
+                                "Antigravity rejected the ACP prompt request.",
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
                 let acknowledged = result.is_ok();
                 let (status, error) = match &result {
