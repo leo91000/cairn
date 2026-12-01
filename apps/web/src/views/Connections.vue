@@ -64,7 +64,7 @@ function closeSignIn() {
 </script>
 
 <template>
-  <div class="page-heading mb-7 flex items-end justify-between gap-5 phone:mb-5 phone:items-center">
+  <div class="page-heading mb-7 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
     <div>
       <h1>Connections</h1>
       <p class="mt-2 text-[13px] text-muted phone:hidden">

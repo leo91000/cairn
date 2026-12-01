@@ -170,9 +170,9 @@ async function install() {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-260 px-8 pb-16 pt-8 phone:px-4 phone:pb-32 phone:pt-[max(18px,env(safe-area-inset-top))]">
-    <div class="flex items-end justify-between gap-4 phone:flex-wrap">
-      <div>
+  <div class="@container mx-auto w-full max-w-260 px-8 pb-16 pt-8 phone:px-4 phone:pb-32 phone:pt-[max(18px,env(safe-area-inset-top))]">
+    <div class="flex flex-wrap items-end justify-between gap-4">
+      <div class="min-w-0">
         <h1 class="font-heading text-[28px]! font-extrabold leading-none! tracking-[-0.03em]!">
           Plugins
         </h1>
@@ -180,7 +180,7 @@ async function install() {
           Give your agents new abilities and new places to work. Plugins run in an isolated Luau sandbox and only get the access you approve.
         </p>
       </div>
-      <div class="flex shrink-0 items-center gap-1">
+      <div class="flex flex-wrap items-center gap-1">
         <a
           :href="guide"
           target="_blank"

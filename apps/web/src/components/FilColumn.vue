@@ -442,7 +442,7 @@ watch(sections, async () => {
   if (row) {
     const key = row.dataset.filKey
     const control = active.dataset.filControl
-      ?? (active.getAttribute('aria-haspopup') === 'menu' ? 'more' : undefined)
+      ?? (active.getAttribute('aria-haspopup') === 'menu' || active.closest('[role="menu"]') ? 'more' : undefined)
     if (!key || !control)
       return
     const previousIndex = [...list.querySelectorAll<HTMLElement>('[data-fil-key]')].indexOf(row)

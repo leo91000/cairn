@@ -174,6 +174,15 @@ test('project rows keep readable names beside the sidebar at 680 px', async ({ p
       const tracks = await grid.evaluate(el => getComputedStyle(el).gridTemplateColumns.trim().split(/\s+/).length)
       expect(tracks).toBe(1)
     }
+
+    // Plugins and Nodes headers wrap cleanly beside the sidebar at 680 px without horizontal overflow.
+    await page.setViewportSize({ width: 680, height: 900 })
+    for (const [path, heading] of [['/plugins', 'Plugins'], ['/nodes', 'Nodes']] as const) {
+      await page.goto(workspacePath(path))
+      await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeVisible()
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+      await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    }
   }
   finally {
     await workspace.api(`/api/projects/${created.id}`, 'DELETE')

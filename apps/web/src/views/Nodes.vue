@@ -465,15 +465,15 @@ function revoke() {
 </script>
 
 <template>
-  <div class="mx-auto max-w-240 px-8 py-8 phone:px-4">
-    <header class="page-heading mb-6 flex items-end justify-between gap-5 phone:mb-5 phone:items-center">
-      <div>
+  <div class="@container mx-auto max-w-240 px-8 py-8 phone:px-4">
+    <header class="page-heading mb-6 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
+      <div class="min-w-0">
         <h1>Nodes</h1>
         <p class="mt-2 text-[13px] text-muted phone:hidden">
           Machines that run your agents’ conversations.
         </p>
       </div>
-      <div class="flex shrink-0 gap-2 phone:flex-none!">
+      <div class="flex flex-wrap items-center gap-2 phone:flex-none!">
         <UiButton aria-label="Runtime settings" title="Runtime settings" @click="configureRecovery">
           <Icon :name="Settings2" :size="15" /><span class="phone:hidden">Runtime settings</span>
         </UiButton>

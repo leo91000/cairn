@@ -260,6 +260,17 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await workspace.api('/api/snoozes', 'POST', { chatId: notes.id, action: { kind: 'restore' } })
   await expect(notesUnreadMore).toBeFocused()
 
+  // Opening a row's More actions menu and letting another tab regroup that row keeps keyboard focus inside the Fil.
+  await notesUnreadMore.click()
+  await expect(page.getByRole('menuitem', { name: 'Mark as read', exact: true })).toBeFocused()
+  await workspace.api('/api/snoozes', 'POST', {
+    chatId: notes.id,
+    action: { kind: 'snooze', finishedAt: observedNotes.readAt ?? observedNotes.updatedAt, until: Date.now() + 60000 },
+  })
+  await expect(notesWaitingMore).toBeFocused()
+  await workspace.api('/api/snoozes', 'POST', { chatId: notes.id, action: { kind: 'restore' } })
+  await expect(notesUnreadMore).toBeFocused()
+
   // Crossing 640 px in either direction preserves focus and text selection so typing replaces the selection instead of triggering shortcuts.
   await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
   const desktopFilter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })

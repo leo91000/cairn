@@ -51,7 +51,7 @@ ont été retirés. Le journal permet de consulter une exécution et d’ouvrir 
 conversation.
 
 Sur le web et Android, une conversation qui attend une reprise automatique,
-par exemple la fin d’un job en arrière-plan, reste dans **En cours** sans
+par exemple la fin d’un job en arrière-plan, reste dans **En attente** sans
 compter dans **À lire** au seul motif que le tour qui a programmé l’attente a
 réussi. Les questions, échecs, résultats bloqués et rappels restent visibles
 selon leurs règles habituelles. Le serveur applique le même calcul aux listes

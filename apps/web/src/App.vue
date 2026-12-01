@@ -68,13 +68,6 @@ function newConversation(text?: string) {
   void router.push({ path: '/chats', query: text ? { draft: text } : undefined })
 }
 
-function followNewConversation(event: MouseEvent) {
-  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
-    return
-  event.preventDefault()
-  newConversation()
-}
-
 async function openTrash() {
   if (!route.path.startsWith('/chats'))
     await router.push('/chats')
@@ -101,6 +94,19 @@ const workspacePath = ref(restoredWorkspacePath && !settingsPage(new URL(restore
 rememberWorkspacePath(workspacePath.value)
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
+
+function followNewConversation(event: MouseEvent) {
+  if (navigationDisabled.value) {
+    event.preventDefault()
+    return
+  }
+
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+    return
+  event.preventDefault()
+  newConversation()
+}
+
 watch(() => route.fullPath, () => {
   if (!settingsPage(route.path)) {
     workspacePath.value = route.fullPath
@@ -506,7 +512,10 @@ function openShortcuts() {
         <a
           :href="href"
           class="press ml-1 grid size-13 place-items-center rounded-full bg-accent text-surface shadow-[0_8px_20px_-8px_var(--color-accent)]"
+          :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
           aria-label="New conversation"
+          :aria-disabled="navigationDisabled ? 'true' : undefined"
+          :tabindex="navigationDisabled ? -1 : undefined"
           @click="followNewConversation"
         >
           <Icon :name="Plus" :size="22" />
