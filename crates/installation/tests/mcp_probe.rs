@@ -1227,7 +1227,11 @@ async fn slow_catalogues_do_not_hide_verified_oauth_or_delay_starting_sign_in() 
         )
         .route(
             "/.well-known/oauth-authorization-server",
-            get(authorization_metadata),
+            get(|state: State<String>| async move {
+                let Json(mut issuer) = authorization_metadata(state).await;
+                issuer["registration_endpoint"] = json!("https://localhost:9/register");
+                Json(issuer)
+            }),
         )
         .with_state(origin.clone());
     common::serve(listener, app);
@@ -1269,6 +1273,7 @@ async fn slow_catalogues_do_not_hide_verified_oauth_or_delay_starting_sign_in() 
             assert!(answer.reachable, "{path}");
             assert_eq!(answer.auth, AuthKind::OAuth, "{path}");
             assert_eq!(answer.tool_count, None);
+            assert_eq!(answer.registration_private_network, Some(true), "{path}");
             assert_eq!(answer.error, "The server took too long to answer.");
         }
     };

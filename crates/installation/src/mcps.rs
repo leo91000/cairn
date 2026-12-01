@@ -40,6 +40,7 @@ const RESERVED_ENV: [&str; 6] = [
 
 /// Leave the enclosing relay enough time to return the partial result.
 pub(crate) const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+const PROBE_REGISTRATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 const PROBE_CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_millis(400);
 const OAUTH_METADATA_TIMED_OUT: &str = "The advertised OAuth metadata took too long to answer.";
 
@@ -975,9 +976,11 @@ impl Mcps {
             transport: record::Transport::Http,
             ..McpServer::default()
         };
-        // One deadline for every step a probe takes: people wait on it while typing.
+        // A slow tool list must leave time to check the selected OAuth provider's
+        // registration endpoint and close the upstream session.
         let cleanup_deadline = tokio::time::Instant::now() + PROBE_DEADLINE;
-        let deadline = cleanup_deadline - PROBE_CLEANUP_LIMIT;
+        let registration_deadline = cleanup_deadline - PROBE_CLEANUP_LIMIT;
+        let deadline = registration_deadline - PROBE_REGISTRATION_LIMIT;
 
         let resolved =
             tokio::time::timeout_at(deadline, crate::network::private_endpoint(&server.url)).await;
@@ -1224,7 +1227,7 @@ impl Mcps {
                 output.tool_count = catalogue_count;
                 if let Some(discovery) = selected_oauth
                     && let Ok(registration) = tokio::time::timeout_at(
-                        deadline,
+                        registration_deadline,
                         crate::mcp_oauth::probe_registration_network(s, &discovery, &authorize),
                     )
                     .await
