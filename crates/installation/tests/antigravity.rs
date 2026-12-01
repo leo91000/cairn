@@ -1254,6 +1254,7 @@ async fn malformed_acp_frames_after_submission_require_a_new_message() {
         "fixture:malformed-acp-update-params",
         "fixture:malformed-acp-reply-error",
         "fixture:malformed-acp-prompt-result",
+        "fixture:malformed-acp-text-chunk",
     ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -1272,6 +1273,23 @@ async fn malformed_acp_frames_after_submission_require_a_new_message() {
         );
         assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
     }
+}
+
+#[tokio::test]
+async fn nontext_acp_content_disables_automatic_retry() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(&root, "gemini-4-neon-high", "fixture:nontext-acp-chunk");
+
+    let (result, events) = run(&s, input).await;
+
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_model_capacity")
+    );
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    assert_eq!(failure["error"]["automaticRecovery"], false);
 }
 
 #[tokio::test]
@@ -1329,24 +1347,72 @@ async fn corroborated_acp_refusals_keep_structured_retry_veto_and_delay() {
 
 #[tokio::test]
 async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
+    for fault in [
+        "fixture:damaged-acp-diagnostic",
+        "fixture:damaged-acp-after-valid",
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let input = plan(&root, "gemini-4-neon-high", fault);
+
+        let (result, events) = run(&s, input).await;
+
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("antigravity_model_capacity")
+        );
+        let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+        assert_eq!(failure["error"]["automaticRecovery"], false);
+        assert_eq!(failure["error"]["requiresFreshInput"], true);
+    }
+}
+
+#[tokio::test]
+async fn acp_resume_requires_fresh_input_after_unacknowledged_steering() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
     connect(&s, "gemini", KEY).await;
-    let input = plan(
+    let mut input = plan(&root, "gemini-4-neon-high", "fixture:accept-acp-steer");
+    write_inbox(
         &root,
-        "gemini-4-neon-high",
-        "fixture:damaged-acp-diagnostic",
+        &json!([{ "id": "steer", "text": "fixture:hold-acp-steer" }]),
     );
+    let accepted = root.path().join("acp-accepted-steering");
+    let cancel = CancellationToken::new();
+    let stopped = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !accepted.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the ACP process received the steering prompt");
+        cancel.cancel();
+    };
+    let ((result, events), ()) = tokio::join!(
+        run_cancellable(&s, input.clone(), cancel.clone(), 256, |_| {}),
+        stopped
+    );
+    assert!(result.unwrap_err().message.contains("execution stopped"));
+    assert!(delivered(&events, "initial"));
+    assert!(!delivered(&events, "steer"));
 
+    input["sessionId"] = thread(&events).into();
+    input["execution"]["recovery"] = true.into();
+    input["antigravityManualResume"] = true.into();
     let (result, events) = run(&s, input).await;
 
     assert_eq!(
         result.unwrap_err().code.as_deref(),
-        Some("antigravity_model_capacity")
+        Some("antigravity_acp_unconfirmed")
     );
-    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
-    assert_eq!(failure["error"]["automaticRecovery"], false);
-    assert_eq!(failure["error"]["requiresFreshInput"], true);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["error"]["requiresFreshInput"] == true)
+    );
+    assert_eq!(std::fs::read_to_string(accepted).unwrap(), "received\n");
 }
 
 #[tokio::test]

@@ -57,8 +57,10 @@ nouvelle requête au modèle. Si un envoi ACP a été enregistré avant une
 interruption et que son résultat reste inconnu, Cairn demande un nouveau
 message. Reprendre autorise un seul nouvel essai du message après un refus
 terminal confirmé. Après un arrêt, l'action reprend dans la session sauvegardée
-à partir de son historique. Si le reçu confirme que le message n'était pas
-encore parti, Cairn envoie le texte et les pièces jointes d'origine. Cairn
+à partir de son historique. Un message de pilotage déjà envoyé mais sans
+accusé de réception exige un nouveau message. Si le reçu confirme que le
+message n'était pas encore parti, Cairn envoie le texte et les pièces jointes
+d'origine. Cairn
 prépare le message et valide sa taille avant d'enregistrer un envoi possible.
 Le manager conserve cette autorisation pendant la préparation de l'exécution
 et la lie à une seule tentative au démarrage. L'annulation et la fin de

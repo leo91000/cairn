@@ -20,6 +20,7 @@ async function main() {
     const send = frame => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`)
     const warning = 'Error 429, Message: Synthetic refusal, Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo reason:MODEL_CAPACITY_EXHAUSTED]]'
     const record = `E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ${warning}\n`
+    const capacity = { error_code: 429, status: 'RESOURCE_EXHAUSTED', reason: 'MODEL_CAPACITY_EXHAUSTED' }
     const directory = path.join(os.homedir(), '.gemini/antigravity-cli/log')
     const unrelated = path.join(directory, `acp-worker-unrelated-${process.pid}.log`)
     let sessionId
@@ -47,24 +48,32 @@ async function main() {
       }
       else if (request.method === 'session/prompt') {
         const text = request.params.prompt.map(block => block.text).join('\n')
-        if (text.includes('fixture:bad-acp-frame')) {
+        if (text.includes('fixture:hold-acp-steer')) {
+          appendFileSync('acp-accepted-steering', 'received\n')
+        }
+        else if (text.includes('fixture:accept-acp-steer')) {
+          respond({ stopReason: 'end_turn' })
+        }
+        else if (text.includes('fixture:bad-acp-frame')) {
           process.stdout.write('malformed frame\n')
         }
         else if (text.includes('fixture:wrong-acp-id')) {
           send({ id: request.id + 1, result: { stopReason: 'end_turn' } })
         }
-        else if (['fixture:malformed-acp-update', 'fixture:malformed-acp-reply-error', 'fixture:malformed-acp-prompt-result']
-          .some(marker => text.includes(marker))) {
+        else if (['fixture:malformed-acp-update', 'fixture:malformed-acp-reply-error', 'fixture:malformed-acp-prompt-result', 'fixture:malformed-acp-text-chunk', 'fixture:nontext-acp-chunk'].some(marker => text.includes(marker))) {
           if (text.includes('fixture:malformed-acp-update')) {
             const params = text.includes('fixture:malformed-acp-update-params') ? [] : { sessionId, update: {} }
             send({ method: 'session/update', params })
           }
 
-          process.stderr.write(`AGY_ERROR: ${JSON.stringify({
-            error_code: 429,
-            status: 'RESOURCE_EXHAUSTED',
-            reason: 'MODEL_CAPACITY_EXHAUSTED',
-          })}\n`)
+          if (text.includes('fixture:malformed-acp-text-chunk') || text.includes('fixture:nontext-acp-chunk')) {
+            const content = text.includes('fixture:nontext-acp-chunk')
+              ? { type: 'resource_link', name: 'Report', uri: 'file:///example/report.txt' }
+              : { type: 'text', text: [] }
+            send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content } } })
+          }
+
+          process.stderr.write(`AGY_ERROR: ${JSON.stringify(capacity)}\n`)
           if (text.includes('fixture:malformed-acp-reply-error')) {
             send({ id: request.id, error: {} })
           }
@@ -79,17 +88,16 @@ async function main() {
           if (text.includes('fixture:structured-acp-refusal')) {
             process.stderr.write(record)
             process.stderr.write(`AGY_ERROR: ${JSON.stringify({
-              error_code: 429,
-              status: 'RESOURCE_EXHAUSTED',
-              reason: 'MODEL_CAPACITY_EXHAUSTED',
+              ...capacity,
               retryable: false,
               retryDelay: '21s',
               error_id: '13fc9f67-e977-4cf5-b873-ea8da69cc5ec',
             })}\n`)
           }
-          else if (text.includes('fixture:damaged-acp-diagnostic')) {
+          else if (text.includes('fixture:damaged-acp-diagnostic') || text.includes('fixture:damaged-acp-after-valid')) {
             process.stderr.write(record)
-            process.stderr.write('AGY_ERROR: malformed diagnostic\n')
+            const first = text.includes('fixture:damaged-acp-after-valid') ? `AGY_ERROR: ${JSON.stringify(capacity)}\n` : ''
+            process.stderr.write(`${first}AGY_ERROR: malformed diagnostic\n`)
           }
           else if (text.includes('fixture:worker-stderr-acp-capacity')) {
             process.stderr.write(record)

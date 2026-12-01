@@ -908,7 +908,9 @@ impl Turn<'_> {
         let token_expired = self.google
             && text(result, "status") != "SUCCESS"
             && expired_token(stderr_error.filter(|_| correlated), text(result, "error"));
-        let renew = token_expired && !self.paid_retry;
+        let renew = token_expired
+            && !self.paid_retry
+            && (diagnostic_complete || !matches!(self.transport, Transport::Acp(_)));
         // A turn that never reached its user step was still consumed by this result,
         // unless it failed before reaching the model: a renewed launch sends it again.
         if let Some(position) = self.unconfirmed.iter().position(|pending| *pending == id) {
@@ -1068,6 +1070,20 @@ async fn execute(
         return report_uncertain_retry(&events).await;
     }
     let manual_resume = plan["antigravityManualResume"] == true;
+    if let Some(receipt) = saved.as_ref().filter(|receipt| {
+        manual_resume
+            && receipt.acp
+            && receipt.submissions.iter().any(|id| {
+                id != initial
+                    && !receipt.delivered.contains(id)
+                    && !receipt.operational_notices.contains(id)
+            })
+    }) {
+        // Stop can requeue a message that agy accepted before it streamed an
+        // acknowledgement. The saved conversation cannot settle that delivery.
+        receipt.replay_deliveries(&events).await?;
+        return report_unconfirmed_acp(&events).await;
+    }
     let continue_saved_session = manual_resume
         && !saved.as_ref().is_some_and(|receipt| {
             receipt.acp_refusal_confirmed
@@ -1467,6 +1483,24 @@ async fn receive_provider_error(errors: &mut mpsc::Receiver<ProviderDiagnostic>)
     }
 }
 
+async fn receive_acp_diagnostics(
+    errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+) -> DiagnosticRead {
+    let mut result = DiagnosticRead::default();
+    // ACP has one prompt in flight. Inspect the bounded stderr window even
+    // after a valid record so a later damaged or second record vetoes replay.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(diagnostic) = errors.recv().await {
+            match diagnostic {
+                Ok(error) if result.error.is_none() => result.error = Some(error),
+                _ => result.damaged = true,
+            }
+        }
+    })
+    .await;
+    result
+}
+
 async fn drive_acp(
     turn: &mut Turn<'_>,
     errors: &mut mpsc::Receiver<ProviderDiagnostic>,
@@ -1504,7 +1538,7 @@ async fn drive_acp(
                         }
                         acp::Event::Result { result, diagnostic } => {
                             let structured = if result["status"] == "ERROR" {
-                                receive_provider_error(errors).await
+                                receive_acp_diagnostics(errors).await
                             } else {
                                 DiagnosticRead::default()
                             };
@@ -1512,7 +1546,7 @@ async fn drive_acp(
                             // ACP omits a structured frame. A damaged structured
                             // frame still prevents automatic replay.
                             let complete = !structured.damaged
-                                && (!structured.timed_out || diagnostic.is_some());
+                                && (structured.error.is_some() || diagnostic.is_some());
                             let error = structured.error.or(diagnostic);
                             let finished = turn.on_result(&result, error.as_ref(), complete).await?;
                             if turn.renew {

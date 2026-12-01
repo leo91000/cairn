@@ -331,7 +331,23 @@ impl Session {
                 };
                 let step = match text(&update, "sessionUpdate") {
                     "agent_message_chunk" => {
-                        let delta = text(&update["content"], "text");
+                        let content = &update["content"];
+                        let kind = content["type"]
+                            .as_str()
+                            .filter(|kind| !kind.is_empty())
+                            .ok_or_else(|| {
+                                Error::bad_gateway(
+                                    "Antigravity returned an invalid ACP message chunk.",
+                                )
+                            })?;
+                        if kind != "text" {
+                            // Cairn renders text here, but any returned content
+                            // establishes activity before a terminal refusal.
+                            return Ok(vec![Event::Step(json!({ "step_type": "checkpoint" }))]);
+                        }
+                        let delta = content["text"].as_str().ok_or_else(|| {
+                            Error::bad_gateway("Antigravity returned an invalid ACP text chunk.")
+                        })?;
                         if delta.is_empty() {
                             return Ok(Vec::new());
                         }
