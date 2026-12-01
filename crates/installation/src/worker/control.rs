@@ -719,14 +719,17 @@ pub(crate) fn requeue(
         checkpoint.recovery_deadline_ms = None;
         checkpoint.output_interrupted = None;
         checkpoint.provider_failed = None;
-        checkpoint.antigravity_manual_resume_turn = if resumable
+        checkpoint.antigravity_manual_resume = if resumable
             && state.session_id.is_some()
             && crate::provider::Provider::of_run(&run).ok()
                 == Some(crate::provider::Provider::Antigravity)
         {
-            run["chatExecution"]["messageId"]
-                .as_str()
-                .map(str::to_owned)
+            run["chatExecution"]["messageId"].as_str().map(|message| {
+                super::checkpoint::AntigravityManualResume {
+                    message_id: message.to_owned(),
+                    attempt_id: None,
+                }
+            })
         } else {
             None
         };
@@ -1418,7 +1421,7 @@ mod tests {
                 assert_eq!(resumed["status"], "queued");
                 assert_eq!(resumed["chatExecution"]["messageId"], "turn");
                 let checkpoint = RunCheckpoint::load_in(db, "run")?.unwrap();
-                assert_eq!(checkpoint.antigravity_manual_resume_turn.as_deref(), Some("turn"));
+                assert!(checkpoint.manual_antigravity_resume_pending("turn"));
                 Ok(())
             })
             .await

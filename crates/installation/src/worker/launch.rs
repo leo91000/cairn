@@ -1027,6 +1027,7 @@ impl Execution<'_> {
             };
             let chat = self.chat_plan(workspace, resume, &mut launch).await?;
             let paid_retry = chat["antigravityRetryAuthorized"] == true;
+            let manual_antigravity_resume = chat["antigravityManualResume"] == true;
             workspace.authorization.recheck().await?;
             if workspace.isolated() {
                 if self.retained {
@@ -1037,8 +1038,14 @@ impl Execution<'_> {
                         .await?;
                 }
             }
-            let mut exit =
-                Box::pin(self.supervise(workspace, launch, log_total, paid_retry)).await?;
+            let mut exit = Box::pin(self.supervise(
+                workspace,
+                launch,
+                log_total,
+                paid_retry,
+                manual_antigravity_resume,
+            ))
+            .await?;
             let receipt =
                 if workspace.env.contains_key("CAIRN_PROVIDER_TURN") && exit.code == Some(0) {
                     let receipt = super::held::turn_receipt(s, &self.id, &self.turn, false).await?;

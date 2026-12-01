@@ -55,9 +55,11 @@ dans l'ordre, un à la fois, car les fragments de réponse identifient la sessio
 sans identifier la requête. Le reçu durable restitue un tour terminé sans
 nouvelle requête au modèle. Si un envoi ACP a été enregistré avant une
 interruption et que son résultat reste inconnu, Cairn demande un nouveau
-message. Après un refus terminal confirmé, Reprendre autorise un seul nouvel
-essai du message dans la même session. Le manager consomme cette autorisation
-avant de lancer le processus. L'annulation et la fin de l'exécution arrêtent l'arbre de processus
+message. Reprendre autorise un seul nouvel essai du message après un refus
+terminal confirmé. Après un arrêt, l'action reprend dans la session sauvegardée
+à partir de son historique, sans renvoyer le message interrompu. Le manager
+conserve cette autorisation pendant la préparation de l'exécution et la lie à
+une seule tentative au démarrage. L'annulation et la fin de l'exécution arrêtent l'arbre de processus
 d'`agy`, y compris les groupes de ses commandes. Les deux modes rouvrent le
 même identifiant de conversation dans le même répertoire de travail.
 

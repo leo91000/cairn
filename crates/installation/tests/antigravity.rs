@@ -141,6 +141,15 @@ fn write_inbox_at(root: &Path, messages: &Value) {
 async fn run_with(
     s: &Service,
     plan: Value,
+    react: impl FnMut(&Value) + Send,
+) -> (cairn_installation::error::Result<()>, Vec<Value>) {
+    run_cancellable(s, plan, CancellationToken::new(), react).await
+}
+
+async fn run_cancellable(
+    s: &Service,
+    plan: Value,
+    cancel: CancellationToken,
     mut react: impl FnMut(&Value) + Send,
 ) -> (cairn_installation::error::Result<()>, Vec<Value>) {
     let lease = s
@@ -153,10 +162,7 @@ async fn run_with(
     let mut config = s.config.clone();
     config.home = lease.home.parent().unwrap().to_owned();
     let (tx, mut rx) = mpsc::channel(256);
-    let task =
-        tokio::spawn(
-            async move { antigravity::run(&config, plan, tx, CancellationToken::new()).await },
-        );
+    let task = tokio::spawn(async move { antigravity::run(&config, plan, tx, cancel).await });
     let mut events = Vec::new();
     let collected = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(event) = rx.recv().await {
@@ -2051,7 +2057,9 @@ async fn gemini_server(
                 let side = contents.contains("Side question about this conversation")
                     && contents.contains("ACP-SIDE-PROBE");
                 let main_pending = !side && contents.contains("ACP-MAIN-PENDING");
-                if main_pending {
+                let stopping = contents.contains("ACP-STOP-RESUME-ORIGINAL")
+                    && !contents.contains("Continue from the saved Antigravity conversation.");
+                if main_pending || (stopping && responses > 0) {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
                 let workspace_tools: &[&str] = if contents.contains("ACP-WORKSPACE-TOOLS") {
@@ -2064,6 +2072,12 @@ async fn gemini_server(
                 let part = if quota && quota_after_tool {
                     json!({ "functionCall": { "name": "run_command", "args": {
                         "CommandLine": "printf quota-fixture",
+                        "WaitMsBeforeAsync": 3000,
+                        "toolSummary": "Run a fixture command.",
+                    } } })
+                } else if stopping && responses == 0 {
+                    json!({ "functionCall": { "name": "run_command", "args": {
+                        "CommandLine": "printf stop-fixture",
                         "WaitMsBeforeAsync": 3000,
                         "toolSummary": "Run a fixture command.",
                     } } })
@@ -2494,6 +2508,69 @@ async fn native_acp_reports_a_missing_saved_conversation_without_sending_input()
     );
     assert!(requests.lock().unwrap().is_empty());
     assert!(!delivered(&events, "initial"));
+}
+
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_resumes_stopped_work_without_resending_the_original_input() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut input = plan(
+        &root,
+        &slug,
+        "ACP-STOP-RESUME-ORIGINAL Run the fixture command.",
+    );
+    input["model"] = model.into();
+
+    let cancel = CancellationToken::new();
+    let (result, events) = run_cancellable(&s, input.clone(), cancel.clone(), |event| {
+        if event["type"] == "item.completed" && event["item"]["type"] == "command_execution" {
+            cancel.cancel();
+        }
+    })
+    .await;
+    assert!(cancel.is_cancelled());
+    assert!(result.unwrap_err().message.contains("execution stopped"));
+    let conversation = thread(&events);
+    let count = requests.lock().unwrap().len();
+
+    input["sessionId"] = conversation.clone().into();
+    input["execution"]["recovery"] = true.into();
+    let receipt_path = root.path().join("result.antigravity-receipt.json");
+    let saved = std::fs::read(&receipt_path).unwrap();
+    std::fs::remove_file(&receipt_path).unwrap();
+    for contents in [None, Some(b"unreadable receipt".as_slice())] {
+        if let Some(contents) = contents {
+            std::fs::write(&receipt_path, contents).unwrap();
+        }
+        let (result, events) = run(&s, input.clone()).await;
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("antigravity_acp_unconfirmed")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["error"]["requiresFreshInput"] == true)
+        );
+        assert_eq!(requests.lock().unwrap().len(), count);
+    }
+
+    std::fs::write(&receipt_path, saved).unwrap();
+    input["antigravityManualResume"] = true.into();
+    let (result, events) = run(&s, input).await;
+    server.abort();
+    result.unwrap();
+    assert_eq!(thread(&events), conversation);
+    assert!(requests.lock().unwrap()[count..].iter().any(|request| {
+        let contents = request["contents"].to_string();
+        contents.contains("Continue from the saved Antigravity conversation.")
+            && contents.contains("stop-fixture")
+            && contents.matches("ACP-STOP-RESUME-ORIGINAL").count() == 1
+    }));
 }
 
 /// Optional native qualification of plan-turn isolation: the real release resumes a

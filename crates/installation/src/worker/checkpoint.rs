@@ -37,6 +37,14 @@ pub(crate) struct AntigravityProbeRetry {
     pub started: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AntigravityManualResume {
+    pub(crate) message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) attempt_id: Option<String>,
+}
+
 /// Restart state persisted once in `run_checkpoints`, serialized from this type.
 ///
 /// Unconverted chat/node boundaries still serialize these named fields. Nullable
@@ -81,7 +89,7 @@ pub struct RunCheckpoint {
     pub(crate) antigravity_probe_retry: Option<AntigravityProbeRetry>,
     /// One explicit Resume of this Antigravity input, consumed before launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) antigravity_manual_resume_turn: Option<String>,
+    pub(crate) antigravity_manual_resume: Option<AntigravityManualResume>,
     /// Small durable row, loaded separately from the retained workspace.
     #[serde(skip)]
     pub progress: Option<super::progress::Progress>,
@@ -314,6 +322,39 @@ impl Settled {
 }
 
 impl RunCheckpoint {
+    pub(crate) fn manual_antigravity_resume_pending(&self, message_id: &str) -> bool {
+        self.antigravity_manual_resume
+            .as_ref()
+            .is_some_and(|resume| resume.message_id == message_id && resume.attempt_id.is_none())
+    }
+
+    pub(crate) fn bind_manual_antigravity_resume(
+        &mut self,
+        message_id: &str,
+        attempt: &str,
+    ) -> bool {
+        let Some(resume) = self.antigravity_manual_resume.as_mut() else {
+            return false;
+        };
+        if resume.message_id != message_id || resume.attempt_id.is_some() {
+            return false;
+        }
+        resume.attempt_id = Some(attempt.to_owned());
+        true
+    }
+
+    pub(crate) fn restore_rejected_manual_antigravity_resume(&mut self) {
+        if self.start_rejected == Some(true)
+            && let Some(progress) = self.progress.as_ref()
+            && progress.runner_id.as_deref() == self.runner_id()
+            && let Some(resume) = self.antigravity_manual_resume.as_mut()
+            && resume.attempt_id.as_deref() == Some(progress.execution_id.as_str())
+            && progress.turn_id.as_deref() == Some(resume.message_id.as_str())
+        {
+            resume.attempt_id = None;
+        }
+    }
+
     pub fn reserve_observation(&mut self, attempt: &str) -> bool {
         if self.runner_id() != Some(attempt)
             || self.terminal_code.is_some()
@@ -2140,5 +2181,43 @@ mod tests {
         checkpoint.account_pause("attempt", 30_000);
         assert_eq!(checkpoint.deadline(), None);
         assert!(!checkpoint.expired());
+    }
+
+    #[test]
+    fn manual_antigravity_resume_requires_a_matching_no_start_proof_to_rearm() {
+        let progress = |attempt: &str| {
+            super::super::progress::Progress::launched(
+                attempt.into(),
+                Some("runner".into()),
+                None,
+                Some("message".into()),
+                0,
+            )
+        };
+        let mut saved = RunCheckpoint {
+            antigravity_manual_resume: Some(AntigravityManualResume {
+                message_id: "message".into(),
+                attempt_id: None,
+            }),
+            runner_id: Some(Some("runner".into())),
+            ..Default::default()
+        };
+        assert!(saved.manual_antigravity_resume_pending("message"));
+        assert!(!saved.bind_manual_antigravity_resume("another-message", "attempt"));
+        assert!(saved.bind_manual_antigravity_resume("message", "attempt"));
+        assert!(!saved.bind_manual_antigravity_resume("message", "another-attempt"));
+
+        saved.progress = Some(progress("attempt"));
+        saved.restore_rejected_manual_antigravity_resume();
+        assert!(!saved.manual_antigravity_resume_pending("message"));
+
+        saved.start_rejected = Some(true);
+        saved.progress = Some(progress("another-attempt"));
+        saved.restore_rejected_manual_antigravity_resume();
+        assert!(!saved.manual_antigravity_resume_pending("message"));
+
+        saved.progress = Some(progress("attempt"));
+        saved.restore_rejected_manual_antigravity_resume();
+        assert!(saved.manual_antigravity_resume_pending("message"));
     }
 }

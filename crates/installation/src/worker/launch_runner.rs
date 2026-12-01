@@ -217,24 +217,12 @@ impl Execution<'_> {
         if self.provider == Provider::Antigravity
             && resume.is_some()
             && let Some(message) = chat["execution"]["messageId"].as_str()
+            && self
+                .checkpoint
+                .read(|saved| saved.manual_antigravity_resume_pending(message))
+                .await
         {
-            let mut authorized = false;
-            self.checkpoint
-                .update_and_publish_if(
-                    |saved| {
-                        if saved.antigravity_manual_resume_turn.as_deref() != Some(message) {
-                            return false;
-                        }
-                        saved.antigravity_manual_resume_turn = None;
-                        authorized = true;
-                        true
-                    },
-                    |_| Ok(()),
-                )
-                .await?;
-            if authorized {
-                chat["antigravityManualResume"] = true.into();
-            }
+            chat["antigravityManualResume"] = true.into();
         }
         if chat["antigravityRetryAuthorized"] == false
             && chat["antigravityRetryAttempt"].is_number()
@@ -595,6 +583,7 @@ impl Execution<'_> {
         launch: Launch,
         log_total: &mut usize,
         paid_retry: bool,
+        manual_antigravity_resume: bool,
     ) -> Result<Exit> {
         let attempt = output::Attempt {
             previously_launched: self.checkpoint.read(RunCheckpoint::launched).await,
@@ -698,6 +687,22 @@ impl Execution<'_> {
             }
         }));
         let start = async {
+            if manual_antigravity_resume {
+                let message = text(&self.run["chatExecution"], "messageId");
+                let mut bound = false;
+                self.checkpoint
+                    .update_and_publish_if(
+                        |saved| {
+                            bound = saved.bind_manual_antigravity_resume(message, &self.attempt_id);
+                            bound
+                        },
+                        |_| Ok(()),
+                    )
+                    .await?;
+                if !bound {
+                    return Err(Error::conflict("Antigravity Resume authorization changed."));
+                }
+            }
             if paid_retry && !self.retained {
                 self.mark_paid_retry_started().await?;
             }

@@ -1091,7 +1091,7 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
             prompt: String::new(),
         };
         let error = execution
-            .supervise(&workspace, launch, &mut 0, false)
+            .supervise(&workspace, launch, &mut 0, false, false)
             .await
             .err()
             .unwrap();

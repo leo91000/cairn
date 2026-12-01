@@ -34,6 +34,7 @@ pub(crate) const PLAN_HOME: &str = "plan-turn";
 /// renew it without the refresh token the manager keeps.
 const RENEWALS: usize = 48;
 const RENEWED: &str = "Your access was renewed after the previous step failed with an expired token. Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.";
+const RESUME_SAVED_ACP: &str = "Continue from the saved Antigravity conversation. Preserve completed work and verify external effects before repeating an action. If the preceding request is missing, ask the user what to continue.";
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1041,12 +1042,13 @@ async fn execute(
         }
         return report_uncertain_retry(&events).await;
     }
-    let acp_manual_resume = plan["antigravityManualResume"] == true
-        && saved
+    let manual_resume = plan["antigravityManualResume"] == true;
+    let continue_saved_session = manual_resume
+        && !saved
             .as_ref()
             .is_some_and(|receipt| receipt.acp_refusal_confirmed);
     if let Some(receipt) = saved.as_ref().filter(|receipt| {
-        receipt.acp && !retry_authorized && !acp_manual_resume && !receipt.submissions.is_empty()
+        receipt.acp && !retry_authorized && !manual_resume && !receipt.submissions.is_empty()
     }) {
         // The adapter receipt alone cannot authorize another prompt. A terminal
         // refusal may have reached disk before the manager observed its event.
@@ -1061,17 +1063,11 @@ async fn execute(
             )
             .await;
         }
-        return failure::report(
-            &events,
-            json!({
-                "code": "antigravity_acp_unconfirmed",
-                "message": "Cairn could not confirm what happened in the interrupted Antigravity turn. Send a new message to continue.",
-                "requiresFreshInput": true,
-            }),
-        ).await;
+        return report_unconfirmed_acp(&events).await;
     }
     let mut replayable = retry_authorized
         || (!recovering
+            && !manual_resume
             && saved
                 .as_ref()
                 .is_none_or(|receipt| receipt.submissions.is_empty()));
@@ -1092,10 +1088,10 @@ async fn execute(
     let mut conversation = match plan["sessionId"].as_str().filter(|id| !id.is_empty()) {
         Some(id) => match conversation_id(id) {
             Ok(id) => id.to_owned(),
-            Err(_) if retry_authorized || acp_manual_resume => return Err(unavailable_session()),
+            Err(_) if retry_authorized || manual_resume => return Err(unavailable_session()),
             Err(error) => return Err(error),
         },
-        None if retry_authorized || acp_manual_resume => return Err(unavailable_session()),
+        None if retry_authorized || manual_resume => return Err(unavailable_session()),
         None => String::new(),
     };
     let mut message = crate::chats::execution_text(&plan);
@@ -1126,6 +1122,18 @@ async fn execute(
         let (mut child, use_acp) =
             launch(config, &home, &plan, &credentials, mode, &conversation).await?;
         let mut group = Group::of(&child);
+        if use_acp && recovering && !conversation.is_empty() && !retry_authorized && !manual_resume
+        {
+            // An absent or older local receipt does not prove that the manager's
+            // interrupted input never reached this saved conversation.
+            group.stop();
+            let _ = child.wait().await;
+            return report_unconfirmed_acp(&events).await;
+        }
+        if renewal == 0 && (use_acp || receipt.acp) && continue_saved_session {
+            message = RESUME_SAVED_ACP.into();
+            attachments = json!([]);
+        }
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -1297,6 +1305,18 @@ async fn execute(
         }
     }
     unreachable!("the renewal loop returns")
+}
+
+async fn report_unconfirmed_acp<T>(events: &mpsc::Sender<Value>) -> Result<T> {
+    failure::report(
+        events,
+        json!({
+            "code": "antigravity_acp_unconfirmed",
+            "message": "Cairn could not confirm what happened in the interrupted Antigravity turn. Send a new message to continue.",
+            "requiresFreshInput": true,
+        }),
+    )
+    .await
 }
 
 async fn report_uncertain_retry<T>(events: &mpsc::Sender<Value>) -> Result<T> {

@@ -518,6 +518,7 @@ async fn record_failure_for_revision(
                 && run.boundary["environmentState"] == "expired"
                 && !crate::environment_expiration::pending(db, &id)?;
             if (capacity || selection_replaced) && !cancelled && !expired && !shutdown.is_cancelled() {
+                saved.restore_rejected_manual_antigravity_resume();
                 let mut restored_retry = None;
                 if saved.start_rejected == Some(true)
                     && let Some(mut paid) = saved.pending_paid_admission.take()
