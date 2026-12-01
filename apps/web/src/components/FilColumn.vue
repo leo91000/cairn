@@ -12,7 +12,7 @@ import {
 import { useRouter } from 'vue-router'
 import { state } from '../api'
 import { waitLeft } from '../chat-wait'
-import { restoreConversation, snoozeConversation } from '../dismissals'
+import { restoreConversation } from '../dismissals'
 import {
   collapsedFilSections,
   filFilter,
@@ -21,6 +21,7 @@ import {
   filSearchFocused,
   filSearchOpen,
   filSearchSelection,
+  openFilSnooze,
   setFilSectionCollapsed,
   toggleFilSection,
 } from '../fil-view'
@@ -41,7 +42,6 @@ import {
   X,
 } from '../icons'
 import { localReads, markRead } from '../reads'
-import { localDateTime, scheduledTimestamp } from '../schedule-time'
 import { typingTarget } from '../shortcuts'
 import {
   filOf,
@@ -50,7 +50,6 @@ import {
   filViews,
   isUnread,
   shortAge,
-  tomorrowMorning,
 } from '../signal'
 import { warmHistory } from '../use-live-run'
 import AgentAvatar from './AgentAvatar.vue'
@@ -58,8 +57,6 @@ import HarnessMark from './HarnessMark.vue'
 import Icon from './Icon.vue'
 import InstallationHeader from './InstallationHeader.vue'
 import MenuButton from './MenuButton.vue'
-import Modal from './Modal.vue'
-import UiButton from './UiButton.vue'
 
 // `embedded` places the Fil in the workspace sidebar, below the navigation; on phones it is
 // the whole home screen with the installation above it.
@@ -71,6 +68,7 @@ const props = withDefaults(defineProps<{
 }>(), { selected: null, embedded: false, active: true })
 const router = useRouter()
 const filter = filFilter
+const filterToggle = ref<HTMLButtonElement>()
 const filterInput = ref<HTMLInputElement>()
 const listScroller = ref<HTMLElement>()
 const cursor = ref<string | null>(null)
@@ -264,25 +262,6 @@ function readAll(items = views.value.unread) {
   void markRead(items.filter(item => isUnread(item) && item.readAt).map(item => ({ key: item.key, at: item.readAt! })))
 }
 
-const snoozing = ref<FilItem | null>(null)
-const snoozeDate = ref('')
-const snoozeDeadline = computed(() => scheduledTimestamp(snoozeDate.value, Intl.DateTimeFormat().resolvedOptions().timeZone))
-
-function openSnooze(item: FilItem) {
-  snoozeDate.value = localDateTime(tomorrowMorning())
-  snoozing.value = item
-}
-
-function snooze() {
-  const item = snoozing.value
-  const deadline = snoozeDeadline.value
-  if (!item || deadline === null || deadline <= Date.now())
-    return
-
-  snoozing.value = null
-  void snoozeConversation(item.chatId, item.snoozeAt ?? item.at, deadline)
-}
-
 function move(delta: number) {
   const items = flat.value
   if (!items.length)
@@ -469,7 +448,10 @@ watch(sections, async () => {
 
     const remaining = [...list.querySelectorAll<HTMLElement>('[data-fil-key]')]
     const fallbackRow = remaining[Math.min(Math.max(0, previousIndex), remaining.length - 1)]
-    focusFilElement(fallbackRow?.querySelector<HTMLButtonElement>('button[data-fil-control="open"]'))
+    if (focusFilElement(fallbackRow?.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')))
+      return
+    const fallbackToggle = list.querySelector<HTMLButtonElement>('[data-fil-section] button[aria-expanded]:not(:disabled)')
+    focusFilElement(fallbackToggle ?? (searching.value ? filterInput.value : filterToggle.value))
     return
   }
 
@@ -489,8 +471,14 @@ watch(sections, async () => {
   if (focusFilElement(fallbackToggle))
     return
   const fallbackRow = list.querySelector<HTMLButtonElement>('[data-fil-key] button[data-fil-control="open"]')
-  focusFilElement(fallbackRow ?? filterInput.value)
+  focusFilElement(fallbackRow ?? (searching.value ? filterInput.value : filterToggle.value))
 }, { flush: 'pre' })
+
+// Folding or removing the previewed row (including via another tab's storage update) dismisses its preview.
+watch(sections, () => {
+  if ((peekTimer || peeked.value) && !peekTarget?.isConnected)
+    unpeek()
+}, { flush: 'post' })
 
 let unmounting = false
 
@@ -540,7 +528,16 @@ onMounted(async () => {
   if (filSearchFocused.value && searching.value) {
     await nextTick()
     const input = filterInput.value
-    if (input) {
+    const currentFocus = document.activeElement
+    const otherControlFocused = currentFocus instanceof HTMLElement
+      && currentFocus !== document.body
+      && currentFocus !== document.documentElement
+      && currentFocus !== input
+    if (otherControlFocused) {
+      filSearchFocused.value = false
+      filSearchSelection.value = null
+    }
+    else if (input) {
       const selection = filSearchSelection.value
       const length = filter.value.length
       const start = selection ? Math.min(selection.start, length) : length
@@ -592,6 +589,7 @@ onBeforeUnmount(() => {
         </button>
         <div class="ml-auto flex items-center gap-0.5">
           <button
+            ref="filterToggle"
             type="button"
             class="grid size-8 place-items-center rounded-lg transition-colors hover:bg-hover hover:text-ink"
             :class="searching ? 'bg-hover text-ink' : 'text-muted'"
@@ -796,7 +794,7 @@ onBeforeUnmount(() => {
                   role="menuitem"
                   tabindex="-1"
                   class="menu-item"
-                  @click="select(() => openSnooze(item))"
+                  @click="select(() => openFilSnooze(item))"
                 >
                   <Icon :name="Clock" :size="16" />Snooze until…
                 </button>
@@ -806,14 +804,6 @@ onBeforeUnmount(() => {
         </template>
       </section>
     </div>
-    <Modal v-if="snoozing" title="Snooze conversation" @close="snoozing = null">
-      <form class="grid gap-4 p-5" @submit.prevent="snooze">
-        <label>Until<input v-model="snoozeDate" type="datetime-local" required></label>
-        <UiButton type="submit" variant="primary" :disabled="snoozeDeadline === null || snoozeDeadline <= now">
-          Snooze
-        </UiButton>
-      </form>
-    </Modal>
     <Teleport to="body">
       <Transition
         enter-active-class="transition duration-150 ease-out motion-reduce:transition-none"

@@ -145,6 +145,16 @@ test.describe('hover previews', () => {
     await page.waitForTimeout(450)
     await expect(tooltip).toBeHidden()
     await expect(row).toHaveAttribute('data-unread', '')
+
+    // Folding Unread from another tab removes the row and dismisses its floating preview immediately.
+    await trigger.hover()
+    await expect(tooltip).toBeVisible()
+    await page.evaluate(() => {
+      localStorage.setItem('cairn.fil.collapsed.unread', '1')
+      window.dispatchEvent(new StorageEvent('storage', { key: 'cairn.fil.collapsed.unread', newValue: '1' }))
+    })
+    await expect(row).toHaveCount(0)
+    await expect(tooltip).toBeHidden()
   })
 })
 

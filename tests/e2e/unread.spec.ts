@@ -213,6 +213,17 @@ isolatedWorkspaceTest('filtered Mark read acknowledges only visible matching unr
   await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
   await expect(unreadSection).toHaveCount(0)
   await expect(inbox.locator('[data-fil-section] button[aria-expanded]:focus')).toHaveCount(1)
+
+  // Deleting the only remaining expanded row with Recent collapsed moves focus to Recent's toggle instead of document.body.
+  const needsRow = inbox.getByRole('region', { name: 'Needs you', exact: true }).locator('[data-fil-key]').first()
+  const needsKey = await needsRow.getAttribute('data-fil-key')
+  const needsChatId = needsKey!.replace(/^chat:/, '')
+  const needsOpen = needsRow.getByRole('button', { name: /^Open “/ })
+  await needsOpen.focus()
+  await expect(needsOpen).toBeFocused()
+  await workspace.api(`/api/chats/${needsChatId}`, 'DELETE', { confirm: true })
+  await expect(inbox.getByRole('region', { name: 'Needs you', exact: true })).toHaveCount(0)
+  await expect(inbox.getByRole('region', { name: 'Recent', exact: true }).getByRole('button', { name: /^Recent / })).toBeFocused()
 })
 
 isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays disabled while reading on phones', async ({ page, workspace }) => {
@@ -347,6 +358,37 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await page.keyboard.press('/')
   await expect(page.getByRole('textbox', { name: 'Filter conversations', exact: true })).toBeFocused()
   await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
+
+  // Resizing across 640 px keeps an open Snooze conversation dialog and its custom deadline draft intact.
+  await page.locator(`aside[aria-label="Fil"] [data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ }).click()
+  await page.getByRole('menuitem', { name: 'Snooze until…', exact: true }).click()
+  const snoozeDialog = page.getByRole('dialog', { name: 'Snooze conversation', exact: true })
+  const snoozeInput = snoozeDialog.getByLabel('Until', { exact: true })
+  await snoozeInput.fill('2099-05-01T10:30')
+  await page.setViewportSize({ width: 680, height: 800 })
+  await expect(snoozeDialog).toBeVisible()
+  await expect(snoozeInput).toHaveValue('2099-05-01T10:30')
+  await page.keyboard.press('Escape')
+  await expect(snoozeDialog).toHaveCount(0)
+
+  // Widening back to desktop while another input (Search rules) holds focus does not steal focus to an old Fil filter.
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Rules', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
+  await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
+  const sidebarFilter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
+  await sidebarFilter.fill('Weekly')
+  await expect(sidebarFilter).toBeFocused()
+  await page.setViewportSize({ width: 390, height: 800 })
+  const rulesSearch = page.getByRole('textbox', { name: 'Search rules', exact: true })
+  await rulesSearch.focus()
+  await page.keyboard.type('a')
+  await page.setViewportSize({ width: 680, height: 800 })
+  await page.keyboard.type('b')
+  await expect(rulesSearch).toBeFocused()
+  await expect(rulesSearch).toHaveValue('ab')
+  await expect(sidebarFilter).toHaveValue('Weekly')
+  await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
+  await page.getByRole('link', { name: 'Fil', exact: true }).click()
 
   // In short landscape windows (720 x 320), scrolling the unified sidebar restores the Fil position after rotating back to phone.
   await page.setViewportSize({ width: 720, height: 320 })

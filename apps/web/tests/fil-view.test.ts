@@ -108,7 +108,7 @@ describe('fil-view', () => {
     expect(browser.store.get('cairn.fil.collapsed.recent')).toBe('0')
   })
 
-  it('resets shared filter, search toggle, focus/selection and scroll position', async () => {
+  it('resets shared filter, search toggle, focus/selection, scroll position and snooze draft', async () => {
     installBrowserStub()
     const mod = await import('../src/fil-view')
     mod.filFilter.value = 'sensitive query'
@@ -117,6 +117,8 @@ describe('fil-view', () => {
     mod.filSearchSelection.value = { start: 0, end: 4, direction: 'backward' }
     mod.filScrollTop.value = 240
     mod.filScrollAnchor.value = { key: 'chat:1', offset: 12 }
+    mod.filSnoozeDate.value = '2099-05-01T10:30'
+    mod.filSnoozing.value = { key: 'chat:1', chatId: '1' } as never
 
     mod.resetFilView()
     expect(mod.filFilter.value).toBe('')
@@ -125,5 +127,7 @@ describe('fil-view', () => {
     expect(mod.filSearchSelection.value).toBeNull()
     expect(mod.filScrollTop.value).toBe(0)
     expect(mod.filScrollAnchor.value).toBeNull()
+    expect(mod.filSnoozing.value).toBeNull()
+    expect(mod.filSnoozeDate.value).toBe('')
   })
 })

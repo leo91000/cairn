@@ -7,6 +7,7 @@ import {
   nextTick,
   onBeforeUnmount,
   onMounted,
+  onWatcherCleanup,
   provide,
   ref,
   watch,
@@ -27,9 +28,16 @@ import CommandPalette from './components/CommandPalette.vue'
 import FilColumn from './components/FilColumn.vue'
 import Icon from './components/Icon.vue'
 import InstallationHeader from './components/InstallationHeader.vue'
+import Modal from './components/Modal.vue'
 import SettingsNav from './components/SettingsNav.vue'
 import ShortcutSheet from './components/ShortcutSheet.vue'
-import { resetFilView } from './fil-view'
+import UiButton from './components/UiButton.vue'
+import { snoozeConversation } from './dismissals'
+import {
+  filSnoozeDate,
+  filSnoozing,
+  resetFilView,
+} from './fil-view'
 import {
   Activity,
   ArrowLeft,
@@ -44,6 +52,7 @@ import {
 } from './icons'
 import { installationKey } from './installation-context'
 import { localReads } from './reads'
+import { scheduledTimestamp } from './schedule-time'
 import { integrationPage, settingsPage } from './settings-paths'
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filViews } from './signal'
@@ -266,6 +275,28 @@ function key(event: KeyboardEvent) {
 function openShortcuts() {
   paletteOpen.value = false
   shortcutsOpen.value = true
+}
+
+const snoozeNow = ref(Date.now())
+const snoozeDeadline = computed(() => scheduledTimestamp(filSnoozeDate.value, Intl.DateTimeFormat().resolvedOptions().timeZone))
+watch(filSnoozing, (item) => {
+  if (!item)
+    return
+  snoozeNow.value = Date.now()
+  const timer = window.setInterval(() => {
+    snoozeNow.value = Date.now()
+  }, 30_000)
+  onWatcherCleanup(() => window.clearInterval(timer))
+})
+
+function submitSnooze() {
+  const item = filSnoozing.value
+  const deadline = snoozeDeadline.value
+  if (!item || deadline === null || deadline <= Date.now())
+    return
+  filSnoozing.value = null
+  filSnoozeDate.value = ''
+  void snoozeConversation(item.chatId, item.snoozeAt ?? item.at, deadline)
 }
 </script>
 
@@ -541,6 +572,14 @@ function openShortcuts() {
     @trash="openTrash"
   />
   <ShortcutSheet v-if="shortcutsOpen" @close="shortcutsOpen = false" />
+  <Modal v-if="filSnoozing" title="Snooze conversation" @close="filSnoozing = null">
+    <form class="grid gap-4 p-5" @submit.prevent="submitSnooze">
+      <label>Until<input v-model="filSnoozeDate" type="datetime-local" required></label>
+      <UiButton type="submit" variant="primary" :disabled="snoozeDeadline === null || snoozeDeadline <= snoozeNow">
+        Snooze
+      </UiButton>
+    </form>
+  </Modal>
 </template>
 
 <style scoped>

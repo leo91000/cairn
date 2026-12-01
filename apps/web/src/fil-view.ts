@@ -1,6 +1,8 @@
-import type { FilSectionKey } from './signal'
+import type { FilItem, FilSectionKey } from './signal'
 import { ref } from 'vue'
 import { rememberWorkspacePath } from './beacon-location'
+import { localDateTime } from './schedule-time'
+import { tomorrowMorning } from './signal'
 
 const legacyStorageKey = 'cairn.fil.collapsed'
 const sectionKeyPrefix = 'cairn.fil.collapsed.'
@@ -91,13 +93,20 @@ export interface FilScrollAnchor {
   offset: number
 }
 
-/** Shared Fil filter and scroll state so crossing the 640 px layout switch preserves them. */
+/** Shared Fil filter, scroll and snooze draft state so crossing the 640 px layout switch preserves them. */
 export const filFilter = ref('')
 export const filSearchOpen = ref(false)
 export const filSearchFocused = ref(false)
 export const filSearchSelection = ref<FilFilterSelection | null>(null)
 export const filScrollTop = ref(0)
 export const filScrollAnchor = ref<FilScrollAnchor | null>(null)
+export const filSnoozing = ref<FilItem | null>(null)
+export const filSnoozeDate = ref('')
+
+export function openFilSnooze(item: FilItem) {
+  filSnoozeDate.value = localDateTime(tomorrowMorning())
+  filSnoozing.value = item
+}
 
 export function resetFilView() {
   filFilter.value = ''
@@ -106,6 +115,8 @@ export function resetFilView() {
   filSearchSelection.value = null
   filScrollTop.value = 0
   filScrollAnchor.value = null
+  filSnoozing.value = null
+  filSnoozeDate.value = ''
   rememberWorkspacePath('/')
 }
 
