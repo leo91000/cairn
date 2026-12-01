@@ -21,9 +21,13 @@ restent accessibles selon le rôle dans l’installation.
 Le web passe à une barre latérale unique, n’affiche plus de barre supérieure
 permanente (elle reste affichée en secours lorsqu’une mise à jour d’installation
 est requise ou en cas d’erreur de protocole) et affiche les réglages dans un mode
-de la barre latérale. Android conserve son dock sur téléphone et son rail sur
+de la barre latérale. En mode de récupération, le web limite cette navigation
+aux sections de réglages et Android affiche son écran de récupération.
+Android conserve son dock sur téléphone et son rail sur
 grand écran. Ses destinations principales s’affichent sans barre supérieure et
-les réglages s’ouvrent sur leur propre écran. Sur une ligne signalant un compte
+les réglages s’ouvrent sur leur propre écran. Sur les deux plateformes, une
+conversation en cours ou en file qui attend un compte reste dans **Besoin de
+vous** même si sa file de messages est en pause. Sur une ligne signalant un compte
 à reconnecter dans **Besoin de vous**, Android ouvre **Connexions** pour le
 propriétaire et la conversation pour un membre, tandis que le web ouvre la
 conversation dans les deux cas.

@@ -248,7 +248,7 @@ internal fun buildFeed(
                 )
             val wait = chatWaitNotice(chat.run)
             val requiredAccount =
-                if (!chat.paused && chat.status in setOf("running", "queued")) {
+                if (chat.status in setOf("running", "queued")) {
                     wait?.account
                         ?: (chat.accountRequired ?: chat.run?.accountRequired)
                             ?.ifBlank { null }

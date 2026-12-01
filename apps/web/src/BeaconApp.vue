@@ -179,7 +179,7 @@ watch(session, (value) => {
   }
 
   if (installationHost && accountPage) {
-    redirect(accountSettingsUrl(installationHost))
+    redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId))
     return
   }
 
@@ -373,7 +373,7 @@ function openMethods() {
 
 function openIdentityConfirmation(title: string) {
   if (installationHost) {
-    redirect(accountSettingsUrl(installationHost, true))
+    redirect(accountSettingsUrl(installationHost, true, state.accountId, state.installationId))
     return
   }
 

@@ -93,7 +93,7 @@ export function workspaceRouter(base = '/') {
 
     if (installationSubdomains && installationRoute && state.ready && state.authenticated) {
       if (!centralAccount && to.path === '/settings/account') {
-        redirect(accountSettingsUrl(installationRoute))
+        redirect(accountSettingsUrl(installationRoute, false, state.accountId, state.installationId))
         return false
       }
 

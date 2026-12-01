@@ -26,6 +26,7 @@ const props = withDefaults(defineProps<{ variant?: 'sidebar' | 'page', disabled?
 const route = useRoute()
 const installation = inject(installationKey, null)
 const navigationDisabled = computed(() => props.disabled || Boolean(installation?.current.value?.disabled))
+const recoveryOnly = computed(() => Boolean(state.installationUpdateRequired || state.protocolError || installation?.current.value?.updateRequired))
 
 interface Item {
   to: string
@@ -74,7 +75,11 @@ const groups = computed<Array<{ title: string, items: Item[] }>>(() => [
       danger: true,
     }],
   },
-].map(group => ({ ...group, items: group.items.filter(item => state.installationRole === 'owner' || !ownerPage(item.to)) })).filter(group => group.items.length))
+].map(group => ({
+  ...group,
+  items: group.items.filter(item => (state.installationRole === 'owner' || !ownerPage(item.to))
+    && (!recoveryOnly.value || item.to.startsWith('/settings'))),
+})).filter(group => group.items.length))
 
 function active(item: Item) {
   return [item.to, ...item.matches ?? []].some(path => route.path === path || route.path.startsWith(`${path}/`))

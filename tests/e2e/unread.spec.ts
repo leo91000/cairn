@@ -384,9 +384,22 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await expect(snoozeDialog).toHaveCount(0)
   await expect(page.locator(`aside[aria-label="Sidebar"] [data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })).toBeFocused()
 
+  // The bottom conversation must scroll clear of the dock when its focus is restored on a short phone.
+  const desktopBottomRow = page.locator('aside[aria-label="Sidebar"] [data-fil-key]').last()
+  const bottomKey = await desktopBottomRow.getAttribute('data-fil-key')
+  const desktopBottomOpen = desktopBottomRow.getByRole('button', { name: /^Open “/ })
+  await desktopBottomOpen.focus()
+  await expect(desktopBottomOpen).toBeFocused()
   await page.setViewportSize({ width: 320, height: 550 })
   await expect(phoneScroller).toBeVisible()
-  const dockBox = await page.getByRole('navigation', { name: 'Quick navigation', exact: true }).boundingBox()
+  const phoneBottomRow = page.locator(`aside[aria-label="Fil"] [data-fil-key="${bottomKey}"]`)
+  await expect(phoneBottomRow.getByRole('button', { name: /^Open “/ })).toBeFocused()
+  const dock = page.getByRole('navigation', { name: 'Quick navigation', exact: true })
+  const dockBox = await dock.boundingBox()
+  await expect.poll(async () => {
+    const box = await phoneBottomRow.boundingBox()
+    return box ? box.y + box.height : Infinity
+  }).toBeLessThanOrEqual(dockBox!.y)
   const dockFootprint = 550 - dockBox!.y
   const scrollPaddingBottom = await phoneScroller.evaluate(el => Number.parseFloat(getComputedStyle(el).scrollPaddingBottom))
   expect(scrollPaddingBottom).toBeGreaterThanOrEqual(dockFootprint)

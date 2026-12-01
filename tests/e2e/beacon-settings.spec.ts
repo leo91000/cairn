@@ -255,6 +255,20 @@ test('an installation awaiting an update still permits account and installation 
   await expect(page.getByRole('heading', { name: 'Worker environment', exact: true })).toHaveCount(0)
   expect(installationDataRequests).toEqual([])
 
+  const settingsSections = page.getByRole('navigation', { name: 'Settings sections' })
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 800 })
+    if (width === 390)
+      await page.getByRole('button', { name: 'Back to settings', exact: true }).click()
+    await expect(settingsSections.getByRole('link', { name: 'Installation', exact: true })).toBeVisible()
+    await expect(settingsSections.getByRole('link', { name: 'Account', exact: true })).toBeVisible()
+    await expect(settingsSections.getByRole('link', { name: 'Agents', exact: true })).toHaveCount(0)
+    await expect(settingsSections.getByRole('link', { name: 'Runs', exact: true })).toHaveCount(0)
+  }
+
+  await settingsSections.getByRole('link', { name: 'Installation', exact: true }).click()
+  await page.setViewportSize({ width: 1280, height: 800 })
+
   await page.unroute('**/api/installations')
   await page.unroute(unavailable)
   await expect(page.getByRole('heading', { name: 'Worker environment', exact: true })).toBeVisible({ timeout: 20000 })

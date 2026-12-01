@@ -605,17 +605,13 @@ onMounted(async () => {
         : `button[data-fil-control="${savedFocus.control ?? 'open'}"]`
       const target = nextRow?.querySelector<HTMLButtonElement>(selector)
         ?? nextRow?.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')
-      if (target) {
-        target.focus({ preventScroll: true })
+      if (focusFilElement(target))
         return
-      }
     }
     else if (list && savedFocus.section) {
       const toggle = list.querySelector<HTMLButtonElement>(`[data-fil-section="${CSS.escape(savedFocus.section)}"] button[aria-expanded]:not(:disabled)`)
-      if (toggle) {
-        toggle.focus({ preventScroll: true })
+      if (focusFilElement(toggle))
         return
-      }
     }
 
     filFocusedControl.value = null

@@ -171,6 +171,20 @@ test('installation subdomains preserve browser drafts and canonical account acce
     expect(attachment.downloaded).toBe('A private attachment')
     const pendingMailboxes = await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-draft-transfer:')))
     expect(pendingMailboxes).toEqual([])
+
+    // A direct navigation starts a new document and must restore the return path from tab storage.
+    const conversationUrl = `${hostedOrigin}/chats/${chat.slug}`
+    await page.goto(conversationUrl)
+    await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+    await page.goto(`${hostedOrigin}/settings/account`)
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    const accountUrl = new URL(page.url())
+    expect(accountUrl.origin).toBe(origin)
+    expect(accountUrl.searchParams.get('workspace_return')).toBe(conversationUrl)
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+    await expect(page).toHaveURL(conversationUrl)
+    await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+
     if (browserName === 'webkit') {
       await signOutFromMenu(page)
       await expect(page).toHaveURL(`${origin}/`)

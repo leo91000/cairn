@@ -175,7 +175,7 @@ async function copy(value: string) {
         <h2 class="text-xl font-heading">
           Account
         </h2>
-        <UiButton v-if="installationHost" @click="redirect(accountSettingsUrl(installationHost))">
+        <UiButton v-if="installationHost" @click="redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId))">
           Open account settings
         </UiButton>
         <slot v-else name="account" />

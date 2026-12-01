@@ -141,16 +141,25 @@ class SignalPresentationTest {
                         paused = true,
                         accountRequired = "claude",
                     ),
+                    Chat(
+                        id = "paused-running",
+                        status = "running",
+                        paused = true,
+                        accountRequired = "claude",
+                    ),
                 )
             )
-        assertEquals(listOf("chat:claude-missing"), listProjected.forYou.map { it.key })
-        assertEquals(FeedKind.RECONNECT, listProjected.forYou.single().kind)
         assertEquals(
-            "Compte Claude Code requis pour continuer",
-            listProjected.forYou.single().subtitle,
+            setOf("chat:claude-missing", "chat:paused-missing", "chat:paused-running"),
+            listProjected.forYou.map { it.key }.toSet(),
+        )
+        assertTrue(listProjected.forYou.all { it.kind == FeedKind.RECONNECT })
+        assertEquals(
+            setOf("Compte Claude Code requis pour continuer"),
+            listProjected.forYou.map { it.subtitle }.toSet(),
         )
         assertTrue(listProjected.running.isEmpty())
-        assertEquals(listOf("chat:paused-missing"), listProjected.recent.map { it.key })
+        assertTrue(listProjected.recent.isEmpty())
         // An expired snooze on a reconnect-blocked chat returns to Besoin de vous while staying
         // unread.
         val expiredReconnect =

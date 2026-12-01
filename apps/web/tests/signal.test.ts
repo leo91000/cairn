@@ -275,6 +275,14 @@ describe('the Fil', () => {
     })
   })
 
+  it.each(['queued', 'running'] as const)('keeps a paused %s chat that needs an account in Needs you', (status) => {
+    const fil = filOf([chat('paused-missing', { status, paused: true, accountRequired: 'claude' })])
+
+    expect(filSections(fil).map(section => section.key)).toEqual(['needs'])
+    expect(fil.forYou).toMatchObject([{ title: 'paused-missing', kind: 'reconnect' }])
+    expect(fil.recent).toEqual([])
+  })
+
   it('treats work read on this page as read until the server catches up, but not a later turn', () => {
     const chats = [chat('done', { status: 'succeeded', unread: true, finishedAt: 40 })]
     expect(filOf(chats, { 'chat:done': 40 }).recent.map(item => item.title)).toEqual(['done'])

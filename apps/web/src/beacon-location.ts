@@ -127,10 +127,11 @@ export function forwardWorkspaceReturn(destination: URL, slug: string): URL {
   return destination
 }
 
-export function accountSettingsUrl(slug: string, confirm = false) {
+export function accountSettingsUrl(slug: string, confirm = false, accountId?: string, installationId?: string) {
   const url = new URL(`/installations/${encodeURIComponent(slug)}/settings/account`, beaconOrigin)
   url.searchParams.set('return_to', window.location.pathname === '/settings/account' ? installationUrl(slug, '/settings') : window.location.href)
-  url.searchParams.set('workspace_return', installationUrl(slug, lastWorkspacePath))
+  const returnTarget = lastWorkspacePath !== '/' ? lastWorkspacePath : (storedWorkspacePath(accountId, installationId) ?? '/')
+  url.searchParams.set('workspace_return', installationUrl(slug, returnTarget))
   if (confirm)
     url.searchParams.set('confirm_identity', '1')
   return url.href

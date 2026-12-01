@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { accountApi, redirect } from '../api'
+import { accountApi, redirect, state } from '../api'
 import { accountSettingsUrl, installationHost } from '../beacon-location'
 import AccountSecurity from './AccountSecurity.vue'
 import UiAlert from './UiAlert.vue'
@@ -14,7 +14,7 @@ const error = ref('')
 
 async function load() {
   if (installationHost) {
-    redirect(accountSettingsUrl(installationHost, true))
+    redirect(accountSettingsUrl(installationHost, true, state.accountId, state.installationId))
     return
   }
 
