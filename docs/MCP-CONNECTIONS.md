@@ -89,6 +89,10 @@ resource metadata, an API token when it refuses without one, or no sign-in. Choo
 connection's page in the same browser, including on a phone; no terminal callback
 or laptop is needed.
 
+Verified OAuth metadata can identify the sign-in even when the anonymous MCP
+handshake fails. The form still shows the handshake error and leaves the tool
+count unknown.
+
 The callback uses the Beacon and the current installation. Register
 the URL shown under **OAuth client and scopes** when your provider requires a pre-created client:
 

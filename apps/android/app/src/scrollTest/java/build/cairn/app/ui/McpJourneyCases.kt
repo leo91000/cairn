@@ -2812,7 +2812,9 @@ abstract class McpJourneyCases {
                         toolCount = null,
                     )
                 probes["https://oauth-timeout.example.test/mcp"] =
-                    probes.getValue("https://timeout.example.test/mcp").copy(auth = "oauth")
+                    probes
+                        .getValue("https://timeout.example.test/mcp")
+                        .copy(auth = "oauth", reachable = false)
                 probes["https://private-oauth.example.test/mcp"] =
                     ProbeMcpOutput(
                         auth = "none",

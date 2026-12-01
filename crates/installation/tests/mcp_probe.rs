@@ -875,15 +875,27 @@ async fn a_late_catalogue_challenge_does_not_replace_verified_discovery() {
 
 #[tokio::test]
 async fn explicit_sign_in_can_use_well_known_metadata_before_anonymous_mcp_is_available() {
-    well_known_sign_in_before_legacy_init(false).await;
+    well_known_sign_in_without_anonymous_session(AnonymousSession::MissingInitialize).await;
 }
 
 #[tokio::test]
 async fn explicit_sign_in_can_use_well_known_metadata_when_anonymous_init_stalls() {
-    well_known_sign_in_before_legacy_init(true).await;
+    well_known_sign_in_without_anonymous_session(AnonymousSession::StalledInitialize).await;
 }
 
-async fn well_known_sign_in_before_legacy_init(stall: bool) {
+#[tokio::test]
+async fn probe_and_sign_in_use_well_known_metadata_after_anonymous_discovery_404() {
+    well_known_sign_in_without_anonymous_session(AnonymousSession::MissingDiscovery).await;
+}
+
+#[derive(Clone, Copy)]
+enum AnonymousSession {
+    MissingDiscovery,
+    MissingInitialize,
+    StalledInitialize,
+}
+
+async fn well_known_sign_in_without_anonymous_session(session: AnonymousSession) {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     common::relay_fixture::claimed(&s).await.unwrap();
@@ -893,13 +905,15 @@ async fn well_known_sign_in_before_legacy_init(stall: bool) {
         .route(
             "/oauth/mcp",
             post(move |Json(request): Json<Value>| async move {
-                if request["method"] == "server/discover" {
+                if matches!(session, AnonymousSession::MissingDiscovery) {
+                    StatusCode::NOT_FOUND.into_response()
+                } else if request["method"] == "server/discover" {
                     Json(json!({
                         "jsonrpc": "2.0", "id": request["id"],
                         "error": { "code": -32601, "message": "Method not found" },
                     }))
                     .into_response()
-                } else if stall {
+                } else if matches!(session, AnonymousSession::StalledInitialize) {
                     std::future::pending().await
                 } else {
                     StatusCode::NOT_FOUND.into_response()
@@ -923,13 +937,13 @@ async fn well_known_sign_in_before_legacy_init(stall: bool) {
     )
     .await
     .unwrap();
-    if stall {
-        assert!(answer.reachable);
-        assert_eq!(answer.auth, AuthKind::OAuth);
-        assert_eq!(answer.tool_count, None);
-    } else {
-        assert!(!answer.reachable);
-    }
+    assert_eq!(
+        answer.reachable,
+        matches!(session, AnonymousSession::StalledInitialize)
+    );
+    assert_eq!(answer.auth, AuthKind::OAuth);
+    assert_eq!(answer.tool_count, None);
+    assert!(!answer.error.is_empty());
     let item = s
         .mcp_fixture(
             json!({

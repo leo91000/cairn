@@ -566,6 +566,35 @@ test('imports the servers of a pasted client configuration', async ({ page, work
     await expect(page.locator('.mcp-row').filter({ has: page.getByRole('link', { name, exact: true }) })).toBeVisible()
 })
 
+test('importing a command with an empty argument is distinct from a command without arguments', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const saved = await workspace.api('/api/mcps', 'POST', {
+    name: 'No Arguments',
+    transport: 'stdio',
+    command: 'printf',
+  })
+  await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+    mcpServers: {
+      'no-arguments': { command: 'printf' },
+      'empty-argument': { command: 'printf', args: [''] },
+    },
+  }))
+  await expect(dialog.getByLabel('Add No Arguments')).toBeDisabled()
+  await expect(dialog.getByLabel('Add Empty Argument')).toBeChecked()
+  await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  const connections = await workspace.api('/api/mcps')
+  expect(connections).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: saved.id, args: [] }),
+    expect.objectContaining({ name: 'Empty Argument', args: [''] }),
+  ]))
+})
+
 test('replacing a pasted URL clears the previous API token', async ({ page }) => {
   await useRelayForHttpMocks(page)
   await page.route('**/mcps/probe', route => route.fulfill({
@@ -1535,7 +1564,7 @@ test('probe errors keep verified sign-in distinct from an undetected one', async
         error: privateProvider ? 'Private network access is disabled for this connection.' : skipped ? '' : 'The server took too long to answer.',
         name: '',
         privateNetwork: privateProvider,
-        reachable: !skipped,
+        reachable: !skipped && auth !== 'oauth',
         toolCount: privateProvider ? 1 : null,
       },
     })

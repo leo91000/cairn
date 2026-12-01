@@ -1057,16 +1057,26 @@ impl Mcps {
                             tools
                         }
                         Err(error) => {
-                            if !requires_private_network(&error)
+                            if error.status >= 500
+                                && !requires_private_network(&error)
+                                && !crate::mcp_client::upstream_access_denied(&error)
                                 && !client.has_advertised_oauth()
-                                && let Some(known) = early_metadata
                             {
+                                // The resource can conceal its MCP endpoint from an
+                                // anonymous client while publishing valid OAuth metadata.
+                                let verified_while_waiting = early_metadata.is_some();
+                                let known = match early_metadata {
+                                    Some(known) => known,
+                                    None => well_known.await,
+                                };
                                 initial_oauth_ready = known
                                     .as_ref()
                                     .is_ok_and(|(_, probe)| probe.token_error.is_none());
                                 selected_oauth =
                                     record_probe_sign_in(&mut output, known, false, false);
-                                output.reachable |= selected_oauth.is_some();
+                                output.reachable |= error.status == 504
+                                    && verified_while_waiting
+                                    && selected_oauth.is_some();
                             }
                             Err(error)
                         }

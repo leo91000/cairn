@@ -171,9 +171,7 @@ onMounted(() => {
 })
 
 function sameEndpoint(server: McpDraft, item: McpView) {
-  return server.transport === 'http'
-    ? item.transport === 'http' && item.url === server.url
-    : item.transport === 'stdio' && item.command === server.command && item.args.join('\u0000') === server.args.join('\u0000')
+  return endpointKey(server) === endpointKey(item)
 }
 
 function existing(server: McpDraft): McpView | undefined {
@@ -418,8 +416,8 @@ function probeOf(server: McpDraft): ProbeMcpOutput | null {
 }
 
 function detectedAuth(result: ProbeMcpOutput | null) {
-  // Verified OAuth can coexist with an error counting anonymous tools.
-  if (result?.reachable && !result.skipped && (!result.error || result.auth === 'oauth'))
+  // Verified OAuth can coexist with an unsuccessful anonymous MCP handshake.
+  if (result && !result.skipped && (result.auth === 'oauth' || (result.reachable && !result.error)))
     return result.auth
 }
 

@@ -140,7 +140,7 @@ private fun McpDraft.endpoint() =
 private fun ProbeMcpOutput.usable() = !skipped && reachable && error.isBlank()
 
 private fun ProbeMcpOutput.detectedAuth() = auth.takeIf {
-    !skipped && reachable && (error.isBlank() || auth == "oauth")
+    !skipped && (auth == "oauth" || (reachable && error.isBlank()))
 }
 
 private fun ProbeMcpOutput?.needsPrivate(mayUseOAuth: Boolean): Boolean {
