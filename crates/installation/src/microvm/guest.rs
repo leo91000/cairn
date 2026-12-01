@@ -895,9 +895,10 @@ async fn forward_environment(
 
     let forward = async {
         let mut output_open = true;
-        while !child_exited.is_cancelled() {
+        // The helper may have exited with buffered command output or a final
+        // control frame. Continue reading both sources until they close.
+        while output_open || !control_closed.is_cancelled() {
             let frame = tokio::select! {
-                () = child_exited.cancelled() => break,
                 output = output.recv(), if output_open => {
                     let Some(frame) = output else {
                         output_open = false;
@@ -926,11 +927,6 @@ async fn forward_environment(
             if failed {
                 return Err(Error::unavailable("Guest provider termination failed."));
             }
-        }
-
-        // Pipe readers can still have buffered output after the helper exits.
-        while let Some(frame) = output.recv().await {
-            wire::write(write, &frame).await?;
         }
         Ok(())
     };
@@ -1068,8 +1064,9 @@ mod tests {
 
     #[tokio::test]
     async fn environment_forwards_startup_stderr_after_child_exit() {
-        let (guest, _helper) = tokio::net::UnixStream::pair().unwrap();
+        let (guest, helper) = tokio::net::UnixStream::pair().unwrap();
         let (channel, mut events) = crate::background_jobs::channel::Channel::attach(guest);
+        drop(helper);
         let mut child = Command::new("/bin/sh")
             .args(["-c", "exit 1"])
             .spawn()
@@ -1104,6 +1101,50 @@ mod tests {
             event,
             Event::Output { stderr: true, data }
                 if STANDARD.decode(data.as_bytes()).unwrap() == b"synthetic startup error\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn environment_forwards_terminal_control_frames_after_child_exit() {
+        use crate::background_jobs::protocol::Event as EnvironmentEvent;
+
+        let (guest, mut helper) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, mut events) = crate::background_jobs::channel::Channel::attach(guest);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 1"])
+            .spawn()
+            .unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(1));
+
+        wire::write(
+            &mut helper,
+            &EnvironmentEvent::TurnFailed {
+                turn_id: "turn".into(),
+                message: "Synthetic workload termination failure.".into(),
+            },
+        )
+        .await
+        .unwrap();
+        drop(helper);
+        let (sender, mut output) = mpsc::channel(1);
+        drop(sender);
+
+        let mut received = Vec::new();
+        let error = forward_environment(
+            &mut received,
+            &mut child,
+            &mut output,
+            &channel,
+            &mut events,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, "Guest provider termination failed.");
+        assert!(matches!(
+            serde_json::from_slice::<Event>(&received).unwrap(),
+            Event::Environment { event: EnvironmentEvent::TurnFailed { turn_id, .. } }
+                if turn_id == "turn"
         ));
     }
 
