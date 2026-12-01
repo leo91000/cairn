@@ -878,6 +878,12 @@ mod tests {
         drop(disk);
         let original = directory.with_file_name("previous");
         std::fs::rename(&directory, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &directory).unwrap();
+        let aliased = retained_credits(state.path(), &HashSet::new(), true)
+            .unwrap()
+            .unwrap();
+        assert!(!aliased.workspace_attempts.contains_key(&run));
+        std::fs::remove_file(&directory).unwrap();
         std::fs::create_dir(&directory).unwrap();
         std::fs::copy(
             original.join("capacity.json"),

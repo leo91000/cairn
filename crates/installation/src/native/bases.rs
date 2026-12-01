@@ -237,9 +237,9 @@ pub(super) fn require_retained_workspace(
     }
     let journal = directory.join("lazy");
     let retained = if regular_file(&journal.join("journal-v2.sqlite"))? {
-        storage::LazyDisk::retained_geometry(&journal).is_ok_and(|size| size > 0)
+        storage::LazyDisk::retained_geometry(&journal, run).is_ok_and(|size| size > 0)
     } else {
-        storage::bootstrap::retained_resize_source(&directory)?.is_some()
+        storage::bootstrap::retained_resize_source(&directory, run)?.is_some()
     };
     if retained {
         return Ok(());

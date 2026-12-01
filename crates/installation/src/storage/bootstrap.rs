@@ -62,13 +62,18 @@ pub(crate) fn resize_source(directory: &Path) -> Result<Option<std::path::PathBu
     resize_source_with(directory, super::LazyDisk::geometry)
 }
 
-pub(crate) fn retained_resize_source(directory: &Path) -> Result<Option<std::path::PathBuf>> {
-    resize_source_with(directory, super::LazyDisk::retained_geometry)
+pub(crate) fn retained_resize_source(
+    directory: &Path,
+    owner: &str,
+) -> Result<Option<std::path::PathBuf>> {
+    resize_source_with(directory, |source| {
+        super::LazyDisk::retained_geometry(source, owner)
+    })
 }
 
 fn resize_source_with(
     directory: &Path,
-    geometry: fn(&Path) -> std::io::Result<u64>,
+    geometry: impl FnOnce(&Path) -> std::io::Result<u64>,
 ) -> Result<Option<std::path::PathBuf>> {
     if super::runtime::exists(directory) {
         return Ok(None);

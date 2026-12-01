@@ -1,5 +1,6 @@
 //! Durable connection context and accounting independent of the mounted view.
 use super::*;
+use rusqlite::OptionalExtension;
 
 pub(super) fn encode_context(value: &Value) -> io::Result<String> {
     let encoded = value.to_string();
@@ -40,9 +41,32 @@ impl LazyDisk {
 
     /// Observe the manifest and presence of its local backing without repairing
     /// the journal or waiting for an active SQLite writer.
-    pub(crate) fn retained_geometry(directory: &Path) -> io::Result<u64> {
+    pub(crate) fn retained_geometry(directory: &Path, owner: &str) -> io::Result<u64> {
+        if !std::fs::symlink_metadata(directory)?.is_dir()
+            || std::fs::symlink_metadata(directory.join("cache"))
+                .is_ok_and(|metadata| !metadata.is_dir())
+        {
+            return Err(failure("A retained journal directory is an alias"));
+        }
         let db = read_only(directory, std::time::Duration::ZERO)?;
         db.execute_batch("BEGIN").map_err(failure)?;
+        let context: Option<String> = db
+            .query_row(
+                "SELECT value FROM settings WHERE key='context'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(failure)?;
+        if let Some(context) = context {
+            let context: Value = serde_json::from_str(&context).map_err(failure)?;
+            if context["owner"]
+                .as_str()
+                .is_some_and(|stored| stored != owner)
+            {
+                return Err(failure("A retained journal belongs to another workspace"));
+            }
+        }
         let manifest = stored_manifest(&db)?;
         check_base_blocks(directory, &manifest)?;
         let mut statement = db

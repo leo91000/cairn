@@ -331,6 +331,7 @@ impl Controller {
         let started_at = Instant::now();
         let mut deadline = started_at + TURN_START_TIMEOUT;
         let mut phase = TurnStartPhase::Unconfirmed;
+        let mut preparation_query = native;
         let mut delay = Duration::ZERO;
         loop {
             let timed_out = || {
@@ -345,7 +346,8 @@ impl Controller {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                self.observe_turn_start(url, phase, native).await
+                self.observe_turn_start(url, phase, native, preparation_query)
+                    .await
             })
             .await
             .map_err(|_| timed_out())??;
@@ -356,6 +358,7 @@ impl Controller {
                 TurnStart::Started(offset) => return Ok(offset),
                 TurnStart::NativePreparation if !matches!(phase, TurnStartPhase::Provider) => {
                     phase = TurnStartPhase::NativePreparation;
+                    preparation_query = true;
                     deadline = (Instant::now() + TURN_START_TIMEOUT)
                         .min(started_at + NATIVE_PREPARATION_TIMEOUT);
                 }
@@ -364,6 +367,12 @@ impl Controller {
                         deadline = Instant::now() + TURN_START_TIMEOUT;
                     }
                     phase = TurnStartPhase::Provider;
+                }
+                TurnStart::Unavailable
+                    if native && matches!(phase, TurnStartPhase::Unconfirmed) =>
+                {
+                    // Older relays may reject the query before it reaches a controller.
+                    preparation_query = !preparation_query;
                 }
                 TurnStart::NativePreparation | TurnStart::Unavailable => {}
             }
@@ -380,9 +389,10 @@ impl Controller {
         url: &str,
         phase: TurnStartPhase,
         native: bool,
+        preparation_query: bool,
     ) -> Result<TurnStart> {
         let observation_url;
-        let url = if native && !matches!(phase, TurnStartPhase::Provider) {
+        let url = if preparation_query && !matches!(phase, TurnStartPhase::Provider) {
             observation_url = format!("{url}?{NATIVE_PREPARATION_QUERY}");
             &observation_url
         } else {
@@ -1844,26 +1854,32 @@ mod physical_result_tests {
         ];
         if lose_first_observation {
             let legacy = json!({ "code": TURN_RECEIPT_TERMINAL }).to_string();
-            replies.splice(
-                0..0,
-                [
-                    String::new(),
-                    format!(
-                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{legacy}",
-                        legacy.len()
-                    ),
-                ],
-            );
+            replies = vec![
+                String::new(),
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{legacy}",
+                    legacy.len()
+                ),
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{started}",
+                    started.len()
+                ),
+            ];
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for reply in replies {
+            for (index, reply) in replies.into_iter().enumerate() {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
-                let path = format!("/start?{NATIVE_PREPARATION_QUERY}");
+                let path = if lose_first_observation && index % 2 == 1 {
+                    "/start".to_owned()
+                } else {
+                    format!("/start?{NATIVE_PREPARATION_QUERY}")
+                };
                 assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
                 loop {
                     line.clear();
