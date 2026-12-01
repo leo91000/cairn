@@ -48,6 +48,7 @@ pub(super) enum Message {
     Update {
         session_id: String,
         update: Value,
+        metadata: Value,
     },
     Notification {
         method: String,
@@ -415,6 +416,7 @@ fn decode(mut value: Value) -> Result<Message> {
                     .ok_or_else(invalid_message)?
                     .into(),
                 update,
+                metadata: params.remove("_meta").unwrap_or_default(),
             });
         }
         return Ok(Message::Notification {
@@ -485,6 +487,7 @@ mod tests {
                 "params": {
                     "sessionId": "saved-session",
                     "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Earlier answer" } },
+                    "_meta": { "fixture/replayCursor": "earlier" },
                 },
             });
             let extension = json!({
@@ -560,9 +563,10 @@ mod tests {
                 .await;
             assert!(matches!(
                 events.as_slice(),
-                [Message::Update { session_id, update }, Message::Notification { method, params }]
+                [Message::Update { session_id, update, metadata }, Message::Notification { method, params }]
                     if session_id == "saved-session"
                         && update["content"]["text"] == "Earlier answer"
+                        && metadata["fixture/replayCursor"] == "earlier"
                         && method == "_fixture/notice"
                         && params["received"] == true
             ));

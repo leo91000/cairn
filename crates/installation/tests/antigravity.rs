@@ -1372,6 +1372,10 @@ async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
             "fixture:invalid-acp-retry-delay",
             "antigravity_model_capacity",
         ),
+        (
+            "fixture:invalid-acp-quota-detail",
+            "antigravity_model_capacity",
+        ),
     ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -1452,6 +1456,60 @@ async fn unverified_acp_errors_cannot_report_account_failures() {
         );
         assert!(failure["error"]["refusalId"].is_null(), "{fault}");
     }
+}
+
+#[tokio::test]
+async fn setup_failure_keeps_the_unsent_input_available_for_explicit_acp_resume() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let seed = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:accept-acp-steer Open a session.",
+    );
+    let (result, events) = run(&s, seed).await;
+    result.unwrap();
+    let conversation = thread(&events);
+
+    let original = "fixture:accept-acp-steer Handle these new notes.";
+    let mut input = plan(&root, "gemini-4-neon-low", original);
+    input["sessionId"] = conversation.clone().into();
+    input["execution"]["messageId"] = "pending".into();
+    input["execution"]["attachments"] = json!([{
+        "id": uuid::Uuid::new_v4(),
+        "kind": "file",
+        "name": "preflight-notes.md",
+    }]);
+    let (result, events) = run(&s, input.clone()).await;
+    assert!(
+        result
+            .unwrap_err()
+            .message
+            .contains("does not offer the requested model")
+    );
+    assert!(!delivered(&events, "pending"));
+    assert_eq!(records(root.path(), "acp_prompt").len(), 1);
+
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["messageId"], "pending");
+    assert_eq!(receipt["acpPreparedSession"], conversation);
+    assert_eq!(receipt["submissions"], json!([]));
+
+    input["antigravityModel"] = "gemini-4-neon-high".into();
+    input["execution"]["recovery"] = true.into();
+    input["antigravityManualResume"] = true.into();
+    let (result, events) = run(&s, input).await;
+    result.unwrap();
+    assert_eq!(thread(&events), conversation);
+    assert!(delivered(&events, "pending"));
+    let prompts = records(root.path(), "acp_prompt");
+    assert_eq!(prompts.len(), 2);
+    let sent = text(&prompts[1], "text");
+    assert!(sent.contains(original) && sent.contains("preflight-notes.md"));
 }
 
 #[tokio::test]

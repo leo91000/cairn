@@ -164,7 +164,7 @@ enum TextDetail<'a> {
     Inline(&'a str),
     ErrorInfo { reason: &'a str, metadata: &'a str },
     RetryInfo(&'a str),
-    QuotaFailure(&'a str),
+    QuotaFailure(Option<&'a str>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -254,7 +254,7 @@ impl<'a> TextDetail<'a> {
     }
 
     fn gemini_quota(&self) -> Option<GeminiQuota> {
-        let Self::QuotaFailure(mut rest) = *self else {
+        let Self::QuotaFailure(Some(mut rest)) = *self else {
             return None;
         };
         let mut quota = None;
@@ -317,12 +317,10 @@ fn legacy_fields(text: &str) -> Option<Vec<TextDetail<'_>>> {
                     recognized.push(TextDetail::RetryInfo(delay));
                 }
                 "QuotaFailure" => {
-                    if let Some(violations) = fields
+                    let violations = fields
                         .strip_prefix("violations:[")
-                        .and_then(|list| list.strip_suffix(']'))
-                    {
-                        recognized.push(TextDetail::QuotaFailure(violations));
-                    }
+                        .and_then(|list| list.strip_suffix(']'));
+                    recognized.push(TextDetail::QuotaFailure(violations));
                 }
                 _ => {}
             }
@@ -589,6 +587,9 @@ pub(super) fn well_formed_acp_diagnostic(value: &Value) -> bool {
                 TextDetail::Inline(fields) if fields.contains("retryDelay:") => {
                     detail.delay("retryDelay").is_some()
                 }
+                TextDetail::QuotaFailure(violations) => {
+                    violations.is_some_and(well_formed_go_violations)
+                }
                 _ => true,
             })
         })
@@ -650,16 +651,49 @@ fn well_formed_error_fields(value: &Value) -> bool {
                     }
                     Some("type.googleapis.com/google.rpc.ErrorInfo") => {
                         detail["reason"].is_string()
-                            && detail.get("metadata").is_none_or(Value::is_object)
+                            && detail.get("metadata").is_none_or(|metadata| {
+                                metadata
+                                    .as_object()
+                                    .is_some_and(|fields| fields.values().all(Value::is_string))
+                            })
                     }
                     Some("type.googleapis.com/google.rpc.QuotaFailure") => {
-                        detail["violations"].is_array()
+                        detail["violations"].as_array().is_some_and(|violations| {
+                            violations.iter().all(well_formed_quota_violation)
+                        })
                     }
                     Some(_) => true,
                     None => false,
                 })
             })
         })
+}
+
+fn well_formed_quota_violation(violation: &Value) -> bool {
+    violation.is_object()
+        && ["quotaId", "quotaMetric"]
+            .into_iter()
+            .all(|field| violation.get(field).is_none_or(Value::is_string))
+        && violation.get("quotaValue").is_none_or(|value| {
+            value.as_i64().is_some()
+                || value
+                    .as_str()
+                    .is_some_and(|number| number.parse::<i64>().is_ok())
+        })
+}
+
+fn well_formed_go_violations(mut rest: &str) -> bool {
+    while let Some((entry, tail)) = take_go_map(rest) {
+        for field in entry.split_ascii_whitespace() {
+            if let Some(value) = field.strip_prefix("quotaValue:")
+                && value.parse::<i64>().is_err()
+            {
+                return false;
+            }
+        }
+        rest = tail;
+    }
+    rest.is_empty()
 }
 
 pub(super) fn confirms_provider_failure(value: &Value) -> bool {
@@ -867,6 +901,46 @@ mod tests {
         assert!(well_formed_acp_diagnostic(&report(" retryDelay:42s")));
         for retry in ["", " retryDelay:unknown", " retryDelay:[42s]"] {
             assert!(!well_formed_acp_diagnostic(&report(retry)), "{retry}");
+        }
+    }
+
+    #[test]
+    fn acp_diagnostic_validation_rejects_malformed_quota_violations_in_both_formats() {
+        let report = |violation: Value| {
+            json!({
+                "error_code": 429,
+                "reason": "MODEL_CAPACITY_EXHAUSTED",
+                "details": [{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [violation] }],
+            })
+        };
+        assert!(well_formed_acp_diagnostic(&report(
+            json!({ "quotaMetric": "example", "quotaValue": "0" })
+        )));
+        for violation in [
+            json!(false),
+            json!({ "quotaValue": [] }),
+            json!({ "quotaMetric": 10 }),
+        ] {
+            assert!(!well_formed_acp_diagnostic(&report(violation)));
+        }
+
+        let go_report = |details: &str| {
+            json!({
+                "short_error": format!("Error 429, Message: Busy, Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.QuotaFailure {details}]]"),
+            })
+        };
+        assert!(well_formed_acp_diagnostic(&go_report(
+            "violations:[map[quotaId:per-minute quotaValue:0]]"
+        )));
+        for details in [
+            "violations:[false]",
+            "violations:[map[quotaValue:[]]]",
+            "invalid:true",
+        ] {
+            assert!(
+                !well_formed_acp_diagnostic(&go_report(details)),
+                "{details}"
+            );
         }
     }
 

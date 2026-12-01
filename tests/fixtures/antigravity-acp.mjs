@@ -150,6 +150,7 @@ async function main() {
           appendFileSync('acp-accepted-steering', 'received\n')
         }
         else if (text.includes('fixture:accept-acp-steer')) {
+          appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:acp-reject-before-admission')) {
@@ -280,6 +281,13 @@ async function main() {
             process.stderr.write(`AGY_ERROR: ${JSON.stringify({
               ...capacity,
               error: { details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': [] }] },
+            })}\n`)
+          }
+          else if (text.includes('fixture:invalid-acp-quota-detail')) {
+            process.stderr.write(record)
+            process.stderr.write(`AGY_ERROR: ${JSON.stringify({
+              ...capacity,
+              error: { details: [{ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [false] }] },
             })}\n`)
           }
           else if (text.includes('fixture:worker-stderr-acp-capacity')) {

@@ -370,7 +370,9 @@ impl Session {
             Message::Update {
                 session_id,
                 mut update,
+                metadata,
             } if session_id == self.id => {
+                drop(metadata);
                 let Some(prompt) = &mut self.pending else {
                     return Ok(Vec::new());
                 };

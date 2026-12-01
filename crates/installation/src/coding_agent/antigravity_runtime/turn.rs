@@ -1314,6 +1314,13 @@ async fn execute(
             message = RESUME_SAVED_ACP.into();
             attachments = json!([]);
         }
+        if use_acp && receipt.submissions.is_empty() && !conversation.is_empty() {
+            // The manager already knows this session. Keep the current input
+            // available for explicit Resume if authentication or setup fails.
+            receipt.acp = true;
+            receipt.acp_prepared_session = Some(conversation.clone());
+            receipt.save(&receipt_path).await?;
+        }
         let stderr = child.stderr.take().unwrap();
         // AGY_ERROR reports a terminal failure. Read in submission order so a
         // queued message's failure cannot overwrite the preceding result.
@@ -1414,7 +1421,9 @@ async fn execute(
         let submission = async {
             if let Transport::Acp(session) = &turn.transport {
                 let init = json!({ "conversation_id": session.id });
-                if turn.receipt.submissions.is_empty() {
+                if turn.receipt.submissions.is_empty()
+                    && turn.receipt.acp_prepared_session.as_deref() != Some(session.id.as_str())
+                {
                     // The session is visible for Resume only after this receipt
                     // proves the initial prompt has not been dispatched.
                     turn.receipt.acp_prepared_session = Some(session.id.clone());
