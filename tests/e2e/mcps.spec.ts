@@ -595,6 +595,20 @@ test('importing a command with an empty argument is distinct from a command with
   ]))
 })
 
+test('a Basic authorization template cannot be imported as Bearer', async ({ page }) => {
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+    // eslint-disable-next-line no-template-curly-in-string -- A literal placeholder in pasted JSON.
+    mcpServers: { 'basic-template': { url: 'https://remote.example.test/mcp', headers: { Authorization: 'Basic ${AUTH_B64}' } } },
+  }))
+  await expect(dialog.getByLabel('Add Basic Template')).toBeDisabled()
+  await expect(dialog.getByText('Headers not supported', { exact: true })).toBeVisible()
+  await expect(dialog.getByLabel('Token for Basic Template')).toHaveCount(0)
+})
+
 test('replacing a pasted URL clears the previous API token', async ({ page }) => {
   await useRelayForHttpMocks(page)
   await page.route('**/mcps/probe', route => route.fulfill({
@@ -1894,12 +1908,45 @@ test('editing a pasted command keeps edits to unchanged environment assignments'
   await dialog.getByRole('button', { name: 'Remove variable 2' }).click()
   await paste.fill('SERVICE_KEY=<TOKEN> node another-server.js')
   await expect(value).toHaveValue('')
+  await expect(dialog.getByLabel('Variable 1 name')).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: 'Remove variable 1' })).toBeDisabled()
   await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
   await value.fill('typed-for-node-fixture')
-  await paste.fill('SERVICE_KEY=<TOKEN> python different-server.py')
+  await paste.fill('SERVICE_KEY=<TOKEN> python -u different-server.py --mode fast')
   await expect(value).toHaveValue('')
   await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
-  await paste.fill('SERVICE_KEY= python different-server.py')
+  await value.fill('typed-for-python-fixture')
+  await paste.fill('SERVICE_KEY=<TOKEN> python -u different-server.py --mode slow')
+  await expect(value).toHaveValue('typed-for-python-fixture')
+  await paste.fill('SERVICE_KEY=<OTHER_TOKEN> python -u different-server.py --mode slow')
+  await expect(value).toHaveValue('')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+  await paste.fill('SERVICE_KEY= python -u different-server.py --mode slow')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeEnabled()
+
+  await paste.fill('SERVICE_KEY=<TOKEN> npm exec mcp-server --package=alpha')
+  await value.fill('typed-for-alpha-fixture')
+  await paste.fill('SERVICE_KEY=<TOKEN> npm exec mcp-server --package=beta')
+  await expect(value).toHaveValue('')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+
+  await dialog.getByRole('button', { name: 'Add variable' }).click()
+  await dialog.getByLabel('Variable 2 name').fill('EXTRA')
+  await dialog.getByLabel('Variable 2 value').fill('hand-added-fixture')
+  await paste.fill('SERVICE_KEY=<TOKEN> pnpm exec npm run start --prefix alpha')
+  await value.fill('typed-for-project-alpha-fixture')
+  await paste.fill('SERVICE_KEY=<TOKEN> pnpm exec npm run start --prefix beta')
+  await expect(value).toHaveValue('')
+  await expect(dialog.getByLabel('Variable 2 value')).toHaveValue('hand-added-fixture')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+
+  await paste.fill('SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -m vendor_mcp')
+  await value.fill('typed-for-provider-a-fixture')
+  await paste.fill('SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-b python -m vendor_mcp')
+  await expect(value).toHaveValue('')
+  await expect(dialog.getByLabel('Variable 3 value')).toHaveValue('hand-added-fixture')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+  await paste.fill('PYTHONPATH=/opt/provider-b python -m vendor_mcp')
   await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeEnabled()
 })
 

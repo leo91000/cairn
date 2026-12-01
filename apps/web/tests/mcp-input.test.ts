@@ -28,10 +28,73 @@ it('distinguishes command programs while allowing flag edits on the same target'
   expect(program('wrapper --target=first')).not.toBe(program('wrapper --target=second'))
   expect(program('python -m package alpha')).toBe(program('python -m package beta'))
   expect(program('python -m package alpha')).not.toBe(program('python -m other alpha'))
+  expect(program('python3 -m runpy first_server')).not.toBe(program('python3 -m runpy second_server'))
+  expect(program('python3 -mrunpy first_server')).not.toBe(program('python3 -mrunpy second_server'))
+  expect(program('python -c inline-program first')).not.toBe(program('python -c inline-program second'))
+  expect(program('python -u -W ignore ./server.py --mode fast')).toBe(program('python -u -W ignore ./server.py --mode slow'))
+  expect(program('python -Imexample.server alpha')).toBe(program('python -Imexample.server beta'))
+  expect(program('node --no-warnings ./server.js --mode fast')).toBe(program('node --no-warnings ./server.js --mode slow'))
+  expect(program('node --require first ./server.js')).not.toBe(program('node --require second ./server.js'))
+  expect(program('node --print --eval=first')).not.toBe(program('node --print --eval=second'))
+  expect(program('npm exec mcp-server --package=alpha')).not.toBe(program('npm exec mcp-server --package=beta'))
+  expect(program('npm exec --package=alpha -- mcp-server --first')).toBe(program('npm exec --package=alpha -- mcp-server --second'))
+  expect(program('npm exec mcp-server --workspace=alpha -- --first')).not.toBe(program('npm exec mcp-server --workspace=beta -- --first'))
+  expect(program('npm exec npx -- -y first-mcp')).not.toBe(program('npm exec npx -- -y second-mcp'))
+  expect(program('npx node@22 first.js')).not.toBe(program('npx node@22 second.js'))
+  expect(program('npx -y corepack pnpm dlx @sample/first-mcp')).not.toBe(program('npx -y corepack pnpm dlx @sample/second-mcp'))
+  expect(program('npx -y wrapper pnpm dlx @sample/first-mcp')).not.toBe(program('npx -y wrapper pnpm dlx @sample/second-mcp'))
+  expect(program('PYTHONPATH=/opt/provider-a python -m vendor_mcp')).not.toBe(program('PYTHONPATH=/opt/provider-b python -m vendor_mcp'))
+  expect(program('LOG_LEVEL=debug python -m vendor_mcp')).toBe(program('LOG_LEVEL=warn python -m vendor_mcp'))
+  expect(program('PYTHONPATH=/opt/fallback PYTHONSAFEPATH= python -m server')).not.toBe(program('PYTHONPATH=/opt/fallback PYTHONSAFEPATH=1 python -m server'))
+  expect(program('PYTHONUNBUFFERED=0 python -m server')).toBe(program('PYTHONUNBUFFERED=1 python -m server'))
+  expect(program('npx --yes --package ts-node ts-node-esm first.ts')).not.toBe(program('npx --yes --package ts-node ts-node-esm second.ts'))
+  expect(program('npx unknown-runner first.ts --flag')).not.toBe(program('npx unknown-runner second.ts --flag'))
+  expect(program('pnpm exec npm run start --prefix alpha')).not.toBe(program('pnpm exec npm run start --prefix beta'))
+  expect(program('pnpm dlx --package=alpha mcp-server --mode fast')).toBe(program('pnpm dlx --package=alpha mcp-server --mode slow'))
+  expect(program('pnpm dlx mcp-server --package=alpha')).not.toBe(program('pnpm dlx mcp-server --package=beta'))
+  expect(program('tsx watch ./first.ts --mode alpha')).not.toBe(program('tsx watch ./second.ts --mode alpha'))
+  expect(program('tsx watch --include config.json ./first.ts --mode alpha')).toBe(program('tsx watch --include config.json ./first.ts --mode beta'))
   expect(program('sh -c \'first\' --flag')).not.toBe(program('sh -c \'second\' --flag'))
 })
 
 describe('parseMcpInput', () => {
+  it('keeps command placeholder text separate from the replacement value', () => {
+    expect(parseMcpInput('SERVICE_KEY=<PROD_TOKEN> node server.js')).toMatchObject({
+      kind: 'command',
+      draft: {
+        env: [{ key: 'SERVICE_KEY', value: '', missing: true }],
+        environmentPlaceholders: { SERVICE_KEY: '<PROD_TOKEN>' },
+      },
+    })
+  })
+
+  it('distinguishes unsupported authorization schemes from bare token placeholders', () => {
+    function remote(authorization: string) {
+      return { url: 'https://remote.example.test/mcp', headers: { Authorization: authorization } }
+    }
+
+    const parsed = parseMcpInput(JSON.stringify({
+      mcpServers: {
+        // eslint-disable-next-line no-template-curly-in-string -- A literal placeholder in pasted JSON.
+        basic: remote('Basic ${AUTH_B64}'),
+        digest: remote('Digest <AUTH>'),
+        // eslint-disable-next-line no-template-curly-in-string -- A literal placeholder in pasted JSON.
+        standalone: remote('${input:mcpToken}'),
+        // eslint-disable-next-line no-template-curly-in-string -- A literal placeholder in pasted JSON.
+        bearer: remote('Bearer ${TOKEN}'),
+      },
+    }))
+    expect(parsed).toMatchObject({
+      kind: 'config',
+      drafts: [
+        { key: 'basic', unsupportedHeaders: ['Authorization'], tokenMissing: false },
+        { key: 'digest', unsupportedHeaders: ['Authorization'], tokenMissing: false },
+        { key: 'standalone', unsupportedHeaders: [], tokenMissing: true },
+        { key: 'bearer', unsupportedHeaders: [], tokenMissing: true },
+      ],
+    })
+  })
+
   it('requests a missing bearer token when the pasted header contains only its scheme', () => {
     expect(parseMcpInput('{"mcpServers":{"remote":{"url":"https://remote.example.test/mcp","headers":{"Authorization":"Bearer "}}}}')).toMatchObject({
       kind: 'config',

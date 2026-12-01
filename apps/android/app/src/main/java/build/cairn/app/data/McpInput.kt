@@ -68,6 +68,8 @@ data class McpDraft(
     val command: String = "",
     val args: List<String> = emptyList(),
     val env: List<McpVariable> = emptyList(),
+    /** Source text of required command placeholders, used only while editing a paste. */
+    val environmentPlaceholders: Map<String, String> = emptyMap(),
     /** A bearer token read from an `Authorization` header. */
     val token: String = "",
     val tokenMissing: Boolean = false,
@@ -219,8 +221,6 @@ private val PROGRAM_LAUNCHERS =
         "pnpx",
         "bunx",
         "uvx",
-        "node",
-        "nodejs",
         "ruby",
         "perl",
         "php",
@@ -231,12 +231,12 @@ private val PROGRAM_LAUNCHERS =
 private val PROGRAM_SUBCOMMANDS =
     mapOf(
         "pnpm" to setOf("dlx", "exec"),
-        "npm" to setOf("exec"),
         "yarn" to setOf("dlx", "exec"),
         "bun" to setOf("x"),
         "uv" to setOf("run"),
         "pipx" to setOf("run"),
         "deno" to setOf("run"),
+        "tsx" to setOf("watch"),
     )
 private val OPAQUE_LAUNCHERS =
     setOf(
@@ -244,6 +244,7 @@ private val OPAQUE_LAUNCHERS =
         "busybox",
         "cmd",
         "command",
+        "corepack",
         "csh",
         "dash",
         "doas",
@@ -265,26 +266,250 @@ private val OPAQUE_LAUNCHERS =
         "zsh",
     )
 private val PYTHON_EXECUTABLE = Regex("python(?:\\d+(?:\\.\\d+)*)?")
+private val PYTHON_MODULE_LAUNCHERS =
+    setOf(
+        "runpy",
+        "pdb",
+        "trace",
+        "profile",
+        "cprofile",
+        "timeit",
+        "unittest",
+        "pip",
+        "pipx",
+        "poetry",
+        "uv",
+        "debugpy",
+        "pytest",
+        "uvicorn",
+        "gunicorn",
+        "coverage",
+    )
 private val TRAILING_SWITCH = Regex("--[a-z][a-z0-9-]*", RegexOption.IGNORE_CASE)
+private val PYTHON_SWITCHES = Regex("-[bBdEiIOPqRsSuvx]+")
+private val PYTHON_ARGUMENT_OPTION =
+    Regex("-[bBdEiIOPqRsSuvx]*([cmWX])(.*)", RegexOption.DOT_MATCHES_ALL)
 
-/** Preserve pasted credentials only when we can identify the same executable or script. */
-internal fun commandProgram(server: McpDraft): List<String> {
+private enum class InterpreterOption {
+    Program,
+    NextProgram,
+    Value,
+    Switch,
+}
+
+private fun programArgumentIndex(
+    args: List<String>,
+    option: (String) -> InterpreterOption?,
+): Int {
+    var index = 0
+    while (index < args.size) {
+        val arg = args[index]
+        if (arg == "--") return index + 1
+        if (arg == "-" || !arg.startsWith('-')) return index
+        when (option(arg)) {
+            InterpreterOption.Program -> return index
+            InterpreterOption.NextProgram -> return if (index + 1 < args.size) index + 1 else -1
+            InterpreterOption.Value -> {
+                if (index + 1 >= args.size) return -1
+                index++
+            }
+            InterpreterOption.Switch -> Unit
+            null -> return -1
+        }
+        index++
+    }
+    return args.size
+}
+
+private fun pythonOption(arg: String): InterpreterOption? {
+    // https://docs.python.org/3/using/cmdline.html
+    if (arg == "--check-hash-based-pycs") return InterpreterOption.Value
+    if (arg.startsWith("--check-hash-based-pycs=") || PYTHON_SWITCHES.matches(arg))
+        return InterpreterOption.Switch
+    val (option, value) = PYTHON_ARGUMENT_OPTION.matchEntire(arg)?.destructured ?: return null
+    if (option == "c") return null
+    if (option == "m")
+        return if (value.isEmpty()) InterpreterOption.NextProgram else InterpreterOption.Program
+    return if (value.isEmpty()) InterpreterOption.Value else InterpreterOption.Switch
+}
+
+private fun pythonModuleDelegates(args: List<String>, target: Int): Boolean {
+    val attached = PYTHON_ARGUMENT_OPTION.matchEntire(args[target])?.groupValues
+    val preceding =
+        args.getOrNull(target - 1)?.let { PYTHON_ARGUMENT_OPTION.matchEntire(it)?.groupValues }
+    val module =
+        when {
+            attached?.get(1) == "m" && attached[2].isNotEmpty() -> attached[2]
+            preceding?.get(1) == "m" && preceding[2].isEmpty() -> args[target]
+            else -> return false
+        }
+    return module.substringBefore('.').lowercase() in PYTHON_MODULE_LAUNCHERS
+}
+
+private val NODE_VALUE_OPTIONS =
+    setOf(
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--conditions",
+        "--input-type",
+        "--env-file",
+        "--env-file-if-exists",
+    )
+private val NODE_SWITCHES =
+    setOf(
+        "--no-warnings",
+        "--no-deprecation",
+        "--enable-source-maps",
+        "--watch",
+        "--experimental-strip-types",
+        "--no-strip-types",
+    )
+
+private fun nodeOption(arg: String): InterpreterOption? {
+    // https://nodejs.org/api/cli.html
+    if (arg.substringBefore('=') in NODE_VALUE_OPTIONS)
+        return if ('=' in arg) InterpreterOption.Switch else InterpreterOption.Value
+    return if (arg in NODE_SWITCHES) InterpreterOption.Switch else null
+}
+
+private val PACKAGE_VALUE_OPTIONS =
+    setOf(
+        "-p",
+        "--package",
+        "--from",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--python",
+        "--project",
+        "--config",
+        "--registry",
+        "--cwd",
+        "--dir",
+        "-C",
+        "--filter",
+        "--prefix",
+        "-w",
+        "--workspace",
+        "--cache",
+        "--userconfig",
+        "--globalconfig",
+        "--allow-build",
+    )
+private val PACKAGE_SWITCHES =
+    setOf(
+        "-y",
+        "--yes",
+        "--silent",
+        "--ignore-scripts",
+        "--offline",
+        "--prefer-offline",
+        "--no-install",
+        "--no",
+        "--quiet",
+    )
+private val OPAQUE_PACKAGE_OPTIONS =
+    setOf(
+        "-c",
+        "--call",
+        "--shell-mode",
+        "--script-shell",
+        "--shell",
+        "--use-node-version",
+        "--node-options",
+    )
+
+private fun packageOption(arg: String): InterpreterOption? {
+    if (arg.substringBefore('=') in PACKAGE_VALUE_OPTIONS)
+        return if ('=' in arg) InterpreterOption.Switch else InterpreterOption.Value
+    return if (arg in PACKAGE_SWITCHES) InterpreterOption.Switch else null
+}
+
+private val TSX_WATCH_VALUE_OPTIONS = setOf("--include", "--exclude", "--ignore", "--tsconfig")
+
+private fun tsxWatchOption(arg: String): InterpreterOption? {
+    // https://tsx.hirok.io/watch-mode
+    if (arg.substringBefore('=') in TSX_WATCH_VALUE_OPTIONS)
+        return if ('=' in arg) InterpreterOption.Switch else InterpreterOption.Value
+    if (arg == "--no-cache" || arg.startsWith("--clear-screen=")) return InterpreterOption.Switch
+    return packageOption(arg)
+}
+
+private val LAUNCHER_VERSION = Regex("@[^@]+$")
+
+private fun delegatesProgram(specifier: String): Boolean {
+    val executable = specifier.substringAfterLast('/').lowercase().replace(LAUNCHER_VERSION, "")
+    return executable in RUNNERS ||
+        executable in OPAQUE_LAUNCHERS ||
+        executable in PROGRAM_LAUNCHERS ||
+        executable == "nodejs" ||
+        executable.startsWith("ts-node-") ||
+        PYTHON_EXECUTABLE.matches(executable)
+}
+
+private fun npmExecProgramIndex(args: List<String>): Int {
+    // npm exec parses package and workspace options until `--`, even after a command name.
+    // https://docs.npmjs.com/cli/v11/commands/npm-exec/#npx-vs-npm-exec
+    val separator = args.indexOf("--")
+    if (args.firstOrNull() != "exec" || separator < 0) return -1
+    val before = args.subList(1, separator)
+    val index = programArgumentIndex(before, ::packageOption)
+    if (index < 0) return -1
+    if (index < before.size) return if (delegatesProgram(before[index])) -1 else separator
+    val after = args.getOrNull(separator + 1)
+    return if (!after.isNullOrEmpty() && !after.startsWith('-') && !delegatesProgram(after))
+        separator + 1
+    else -1
+}
+
+private fun commandArguments(server: McpDraft): List<String> {
     val tokens = listOf(server.command) + server.args
     val launcher = server.command.substringAfterLast('/').lowercase()
+    if (launcher == "npm") {
+        val target = npmExecProgramIndex(server.args)
+        return if (target >= 0) tokens.take(target + 2) else tokens
+    }
     val python = PYTHON_EXECUTABLE.matches(launcher)
-    val launchesProgram =
-        launcher in PROGRAM_LAUNCHERS ||
-            python ||
-            PROGRAM_SUBCOMMANDS[launcher]?.contains(server.args.firstOrNull().orEmpty()) == true
-    if (launchesProgram) {
-        val target = packageArgumentIndex(listOf("") + server.args)
-        if (python) {
-            val separator = server.args.indexOf("--").takeIf { it >= 0 } ?: server.args.size
-            val limit = minOf(if (target > 0) target - 1 else server.args.size, separator)
-            val flag = server.args.take(limit).indexOfFirst { it == "-m" || it == "-c" }
-            if (flag >= 0 && server.args.getOrNull(flag + 1) != null) return tokens.take(flag + 3)
+    val interpreter =
+        when {
+            python -> ::pythonOption
+            launcher == "node" || launcher == "nodejs" -> ::nodeOption
+            else -> null
         }
-        return if (target > 0) tokens.take(target + 1) else tokens
+    if (interpreter != null) {
+        val target = programArgumentIndex(server.args, interpreter)
+        val known =
+            target in server.args.indices &&
+                server.args[target] != "-" &&
+                (!python || !pythonModuleDelegates(server.args, target))
+        return if (known) tokens.take(target + 2) else tokens
+    }
+    val subcommand =
+        PROGRAM_SUBCOMMANDS[launcher]?.contains(server.args.firstOrNull().orEmpty()) == true
+    if (subcommand || launcher in PROGRAM_LAUNCHERS) {
+        val start = if (subcommand) 1 else 0
+        val tsxWatch = launcher == "tsx" && subcommand
+        val option = if (tsxWatch) ::tsxWatchOption else ::packageOption
+        val offset = programArgumentIndex(server.args.drop(start), option)
+        val target = start + offset
+        if (offset >= 0 && target < server.args.size && !delegatesProgram(server.args[target])) {
+            val tail = server.args.drop(target + 1)
+            if (!tsxWatch && tail.firstOrNull()?.let(::delegatesProgram) == true) return tokens
+            val lateOptions = if (tsxWatch) emptyList() else tail.takeWhile { it != "--" }
+            if (
+                lateOptions.none { arg ->
+                    val name = arg.substringBefore('=')
+                    name in PACKAGE_VALUE_OPTIONS || name in OPAQUE_PACKAGE_OPTIONS
+                }
+            )
+                return tokens.take(
+                    target + 2 + if (tsxWatch) 0 else tail.takeWhile { !it.startsWith('-') }.size
+                )
+        }
+        return tokens
     }
 
     if (launcher in RUNNERS || launcher in OPAQUE_LAUNCHERS) return tokens
@@ -293,6 +518,45 @@ internal fun commandProgram(server: McpDraft): List<String> {
     val lastOperand = server.args.indexOfLast { !TRAILING_SWITCH.matches(it) }
     return tokens.take(lastOperand + 2)
 }
+
+private val PROGRAM_ENVIRONMENT =
+    setOf(
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSAFEPATH",
+        "PYTHONNOUSERSITE",
+        "PYTHONPLATLIBDIR",
+        "PYTHONSTARTUP",
+        "PYTHONPYCACHEPREFIX",
+        "PYTHONCASEOK",
+        "PYTHONUSERBASE",
+        "NODE_PATH",
+        "NODE_PRESERVE_SYMLINKS",
+        "RUBYLIB",
+        "PERL5LIB",
+        "LUA_PATH",
+        "LUA_CPATH",
+        "CLASSPATH",
+        "BASH_ENV",
+        "ENV",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "DENO_DIR",
+        "PNPM_HOME",
+    )
+private val PACKAGE_ENVIRONMENT_PREFIXES =
+    listOf("NPM_CONFIG_", "PNPM_", "COREPACK_", "PIP_", "PIPX_", "UV_", "MISE_", "TS_NODE_")
+
+/** Preserve pasted replacements when the program and its lookup environment are unchanged. */
+internal fun commandProgram(server: McpDraft) =
+    commandArguments(server) to
+        server.env
+            .filter {
+                val name = it.key.uppercase()
+                name in PROGRAM_ENVIRONMENT ||
+                    PACKAGE_ENVIRONMENT_PREFIXES.any { name.startsWith(it) }
+            }
+            .associate { it.key to (it.value to server.environmentPlaceholders[it.key]) }
 
 private fun packageName(command: String, args: List<String>): String {
     val tokens = listOf(command) + args
@@ -396,10 +660,15 @@ private fun variable(key: String, text: String, missingFromConfig: Boolean = fal
 private fun commandDraft(arguments: List<String>): McpDraft {
     val parts = arguments.toMutableList()
     val env = mutableMapOf<String, McpVariable>()
+    val environmentPlaceholders = mutableMapOf<String, String>()
     while (parts.isNotEmpty() && ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(parts[0])) {
         val assignment = parts.removeAt(0)
         val key = assignment.substringBefore('=')
-        env[key] = variable(key, assignment.substringAfter('='))
+        val text = assignment.substringAfter('=')
+        val parsed = variable(key, text)
+        env[key] = parsed
+        if (parsed.missing) environmentPlaceholders[key] = text
+        else environmentPlaceholders.remove(key)
     }
 
     val server =
@@ -408,6 +677,7 @@ private fun commandDraft(arguments: List<String>): McpDraft {
             command = parts.firstOrNull().orEmpty(),
             args = parts.drop(1),
             env = env.values.toList(),
+            environmentPlaceholders = environmentPlaceholders,
         )
     return server.copy(name = suggestedName(server))
 }
@@ -416,6 +686,13 @@ private val JsonElement?.string: String?
     get() = (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 
 private val BEARER = Regex("^bearer(?:\\s+|$)", RegexOption.IGNORE_CASE)
+private val HEADER_PLACEHOLDER = Regex("""<[^<>]*>|\$\{[^}]*\}""")
+private val HEADER_TOKEN = Regex("[a-z0-9_-]+", RegexOption.IGNORE_CASE)
+
+private fun bareHeaderPlaceholder(text: String): Boolean =
+    text.isEmpty() ||
+        HEADER_PLACEHOLDER.matches(text) ||
+        (HEADER_TOKEN.matches(text) && isPlaceholder(text))
 
 /** The bearer token of an `Authorization` header, and the headers Cairn cannot send. */
 private fun headerCredentials(headers: JsonElement?): Pair<String?, List<String>> {
@@ -423,10 +700,11 @@ private fun headerCredentials(headers: JsonElement?): Pair<String?, List<String>
     var token: String? = null
     if (headers !is JsonObject) return token to unsupported
     for ((name, value) in headers) {
-        val text = value.string?.trim().orEmpty()
+        val text = value.string?.trim()
         if (
             name.lowercase() == "authorization" &&
-                (BEARER.containsMatchIn(text) || isPlaceholder(text))
+                text != null &&
+                (BEARER.containsMatchIn(text) || bareHeaderPlaceholder(text))
         )
             token = text.replaceFirst(BEARER, "")
         else unsupported += name

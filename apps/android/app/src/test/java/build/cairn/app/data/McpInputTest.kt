@@ -34,6 +34,118 @@ class McpInputTest {
         assertFalse(program("wrapper --target=first") == program("wrapper --target=second"))
         assertEquals(program("python -m package alpha"), program("python -m package beta"))
         assertFalse(program("python -m package alpha") == program("python -m other alpha"))
+        assertFalse(
+            program("python3 -m runpy first_server") == program("python3 -m runpy second_server")
+        )
+        assertFalse(
+            program("python3 -mrunpy first_server") == program("python3 -mrunpy second_server")
+        )
+        assertFalse(
+            program("python -c inline-program first") == program("python -c inline-program second")
+        )
+        assertEquals(
+            program("python -u -W ignore ./server.py --mode fast"),
+            program("python -u -W ignore ./server.py --mode slow"),
+        )
+        assertEquals(
+            program("python -Imexample.server alpha"),
+            program("python -Imexample.server beta"),
+        )
+        assertEquals(
+            program("node --no-warnings ./server.js --mode fast"),
+            program("node --no-warnings ./server.js --mode slow"),
+        )
+        assertFalse(
+            program("node --require first ./server.js") ==
+                program("node --require second ./server.js")
+        )
+        assertFalse(program("node --print --eval=first") == program("node --print --eval=second"))
+        assertFalse(
+            program("npm exec mcp-server --package=alpha") ==
+                program("npm exec mcp-server --package=beta")
+        )
+        assertEquals(
+            program("npm exec --package=alpha -- mcp-server --first"),
+            program("npm exec --package=alpha -- mcp-server --second"),
+        )
+        assertFalse(
+            program("npm exec mcp-server --workspace=alpha -- --first") ==
+                program("npm exec mcp-server --workspace=beta -- --first")
+        )
+        assertFalse(
+            program("npm exec npx -- -y first-mcp") == program("npm exec npx -- -y second-mcp")
+        )
+        assertFalse(program("npx node@22 first.js") == program("npx node@22 second.js"))
+        assertFalse(
+            program("npx -y corepack pnpm dlx @sample/first-mcp") ==
+                program("npx -y corepack pnpm dlx @sample/second-mcp")
+        )
+        assertFalse(
+            program("npx -y wrapper pnpm dlx @sample/first-mcp") ==
+                program("npx -y wrapper pnpm dlx @sample/second-mcp")
+        )
+        assertFalse(
+            program("PYTHONPATH=/opt/provider-a python -m vendor_mcp") ==
+                program("PYTHONPATH=/opt/provider-b python -m vendor_mcp")
+        )
+        assertEquals(
+            program("LOG_LEVEL=debug python -m vendor_mcp"),
+            program("LOG_LEVEL=warn python -m vendor_mcp"),
+        )
+        assertFalse(
+            program("PYTHONPATH=/opt/fallback PYTHONSAFEPATH= python -m server") ==
+                program("PYTHONPATH=/opt/fallback PYTHONSAFEPATH=1 python -m server")
+        )
+        assertEquals(
+            program("PYTHONUNBUFFERED=0 python -m server"),
+            program("PYTHONUNBUFFERED=1 python -m server"),
+        )
+        assertFalse(
+            program("npx --yes --package ts-node ts-node-esm first.ts") ==
+                program("npx --yes --package ts-node ts-node-esm second.ts")
+        )
+        assertFalse(
+            program("npx unknown-runner first.ts --flag") ==
+                program("npx unknown-runner second.ts --flag")
+        )
+        assertFalse(
+            program("pnpm exec npm run start --prefix alpha") ==
+                program("pnpm exec npm run start --prefix beta")
+        )
+        assertEquals(
+            program("pnpm dlx --package=alpha mcp-server --mode fast"),
+            program("pnpm dlx --package=alpha mcp-server --mode slow"),
+        )
+        assertFalse(
+            program("pnpm dlx mcp-server --package=alpha") ==
+                program("pnpm dlx mcp-server --package=beta")
+        )
+        assertFalse(
+            program("tsx watch ./first.ts --mode alpha") ==
+                program("tsx watch ./second.ts --mode alpha")
+        )
+        assertEquals(
+            program("tsx watch --include config.json ./first.ts --mode alpha"),
+            program("tsx watch --include config.json ./first.ts --mode beta"),
+        )
+    }
+
+    @Test
+    fun unsupportedAuthorizationSchemesAreNotBareTokenPlaceholders() {
+        val parsed =
+            config(
+                """{"mcpServers":{
+                "basic":{"url":"https://remote.example.test/mcp","headers":{"Authorization":"Basic ${'$'}{AUTH_B64}"}},
+                "digest":{"url":"https://remote.example.test/mcp","headers":{"Authorization":"Digest <AUTH>"}},
+                "standalone":{"url":"https://remote.example.test/mcp","headers":{"Authorization":"${'$'}{input:mcpToken}"}},
+                "bearer":{"url":"https://remote.example.test/mcp","headers":{"Authorization":"Bearer ${'$'}{TOKEN}"}}
+            }}"""
+            )
+        assertEquals(
+            listOf(listOf("Authorization"), listOf("Authorization"), emptyList(), emptyList()),
+            parsed.drafts.map { it.unsupportedHeaders },
+        )
+        assertEquals(listOf(false, false, true, true), parsed.drafts.map { it.tokenMissing })
     }
 
     @Test
@@ -102,6 +214,7 @@ class McpInputTest {
             github.args,
         )
         assertEquals(listOf(McpVariable("GITHUB_TOKEN", "", true)), github.env)
+        assertEquals(mapOf("GITHUB_TOKEN" to "<token>"), github.environmentPlaceholders)
         assertEquals("Github", github.name)
 
         val files = command("npx -y @modelcontextprotocol/server-filesystem \"/home/me/My Notes\"")

@@ -314,7 +314,10 @@ watch([() => JSON.stringify(single.value), () => parsed.value.kind], ([, kind], 
     const typed = new Map(env.value.filter(variable => variable.pasted).map(variable => [variable.key.trim(), variable]))
     const lastValid = previousCommand
     const sameProgram = lastValid && commandProgram(lastValid) === commandProgram(server)
-    const pastedValues = new Map(sameProgram ? lastValid.env.map(variable => [variable.key, variable]) : [])
+    const previousVariables = sameProgram
+      ? lastValid.env.filter(({ key }) => lastValid.environmentPlaceholders?.[key] === server.environmentPlaceholders?.[key])
+      : []
+    const pastedValues = new Map(previousVariables.map(variable => [variable.key, variable]))
     const borrowed = new Set<McpVariable>()
     env.value = [
       ...server.env.map((variable) => {
@@ -622,12 +625,19 @@ const choices = computed(() => [
   },
 ])
 
+const requiredVariableKeys = computed(() => new Set(Object.keys(single.value?.environmentPlaceholders ?? {})))
+const requiredRows = computed(() => {
+  const keys = new Set(requiredVariableKeys.value)
+  return new Set(env.value.flatMap((row, index) => keys.delete(row.key.trim()) ? [index] : []))
+})
 const missingSingle = computed(() => {
-  const required = new Set(single.value?.env.filter(variable => variable.missing).map(variable => variable.key))
-  return env.value.filter((variable) => {
+  const entered = new Set(env.value.filter(variable => variable.value).map(variable => variable.key.trim()))
+  const required = [...requiredVariableKeys.value].filter(key => !entered.has(key)).length
+  const rest = env.value.filter((variable) => {
     const key = variable.key.trim()
-    return key && !variable.value && (variable.missing || required.has(key))
+    return key && variable.missing && !variable.value && !requiredVariableKeys.value.has(key)
   }).length
+  return required + rest
 })
 const duplicateSingle = computed(() => hasDuplicateEnvironment(env.value))
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && canImport(server)))
@@ -1285,9 +1295,13 @@ function endpoint(server: McpDraft) {
             <legend class="px-1 text-xs font-medium text-muted">
               Environment variables
             </legend>
+            <p v-if="requiredVariableKeys.size" class="text-xs text-muted">
+              Edit the pasted command to remove a required variable.
+            </p>
             <div v-for="(row, index) in env" :key="index" class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_36px] gap-1.75 phone:grid-cols-[minmax(0,1fr)_36px]">
               <input
                 v-model="row.key"
+                :disabled="requiredRows.has(index)"
                 class="font-mono text-2xs!"
                 :aria-label="`Variable ${index + 1} name`"
                 placeholder="NAME"
@@ -1297,12 +1311,13 @@ function endpoint(server: McpDraft) {
                 type="password"
                 autocomplete="new-password"
                 class="phone:col-start-1"
-                :class="row.missing && !row.value ? 'border-warning!' : ''"
+                :class="(row.missing || requiredRows.has(index)) && !row.value ? 'border-warning!' : ''"
                 :aria-label="`Variable ${index + 1} value`"
-                :placeholder="row.missing ? 'Paste the value · stored encrypted' : 'Value'"
+                :placeholder="row.missing || requiredRows.has(index) ? 'Paste the value · stored encrypted' : 'Value'"
               >
               <button
                 type="button"
+                :disabled="requiredRows.has(index)"
                 :class="twMerge(iconButton, 'icon-button phone:row-span-2 phone:col-start-2 phone:row-start-1')"
                 :aria-label="`Remove variable ${index + 1}`"
                 @click="env.splice(index, 1)"

@@ -107,8 +107,9 @@ second connection. Commands get their environment rows. Editing the same executa
 typed replacements for matching pasted variables. A different program uses the values or
 placeholders in its own paste. A temporary syntax error keeps the previous command available
 for comparison until the command is valid again. Hand-added rows and values stay in the form.
-A pasted literal with the same name leaves both rows visible so the user can resolve the duplicate. A
-URL never carries variables. Configurations become a checklist that disables servers
+A pasted literal with the same name leaves both rows visible so the user can resolve the duplicate.
+A required pasted variable needs a value until its assignment is removed from the command.
+A URL never carries variables. Configurations become a checklist that disables servers
 already added (as the list shows them), carrying headers other than `Authorization: Bearer`
 (« En-têtes non pris en charge ») or configured for the legacy SSE transport (« SSE non pris en
 charge », not probed). Fill in environment values and bearer tokens in the form

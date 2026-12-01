@@ -17,6 +17,8 @@ export interface McpDraft {
   command: string
   args: string[]
   env: McpVariable[]
+  /** Source text of required command placeholders, used only while editing a paste. */
+  environmentPlaceholders?: Record<string, string>
   /** A bearer token read from an `Authorization` header. */
   token: string
   tokenMissing: boolean
@@ -119,45 +121,214 @@ function packageArgumentIndex(tokens: string[]) {
   })
 }
 
-const PROGRAM_LAUNCHERS = new Set(['npx', 'pnpx', 'bunx', 'uvx', 'node', 'nodejs', 'ruby', 'perl', 'php', 'lua', 'tsx', 'ts-node'])
+const PROGRAM_LAUNCHERS = new Set(['npx', 'pnpx', 'bunx', 'uvx', 'ruby', 'perl', 'php', 'lua', 'tsx', 'ts-node'])
 const PROGRAM_SUBCOMMANDS = new Map([
   ['pnpm', ['dlx', 'exec']],
-  ['npm', ['exec']],
   ['yarn', ['dlx', 'exec']],
   ['bun', ['x']],
   ['uv', ['run']],
   ['pipx', ['run']],
   ['deno', ['run']],
+  ['tsx', ['watch']],
 ])
-const OPAQUE_LAUNCHERS = new Set(['bash', 'busybox', 'cmd', 'command', 'csh', 'dash', 'doas', 'dotnet', 'env', 'fish', 'go', 'java', 'ksh', 'mise', 'pwsh', 'sh', 'ssh', 'stdbuf', 'sudo', 'time', 'timeout', 'xargs', 'zsh'])
+const OPAQUE_LAUNCHERS = new Set(['bash', 'busybox', 'cmd', 'command', 'corepack', 'csh', 'dash', 'doas', 'dotnet', 'env', 'fish', 'go', 'java', 'ksh', 'mise', 'pwsh', 'sh', 'ssh', 'stdbuf', 'sudo', 'time', 'timeout', 'xargs', 'zsh'])
 
-/** Preserve pasted credentials only when we can identify the same executable or script. */
-export function commandProgram({ command, args }: Pick<McpDraft, 'command' | 'args'>) {
+type InterpreterOption = 'program' | 'next-program' | 'value' | 'switch'
+
+function programArgumentIndex(args: string[], option: (arg: string) => InterpreterOption | undefined) {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!
+    if (arg === '--')
+      return index + 1
+    if (arg === '-' || !arg.startsWith('-'))
+      return index
+
+    switch (option(arg)) {
+      case 'program': return index
+      case 'next-program': return index + 1 < args.length ? index + 1 : -1
+      case 'value':
+        if (index + 1 >= args.length)
+          return -1
+        index++
+        break
+      case 'switch': break
+      default: return -1
+    }
+  }
+
+  return args.length
+}
+
+const PYTHON_ARGUMENT_OPTION = /^-[bBdEiIOPqRsSuvx]*([cmWX])(.*)$/s
+const PYTHON_MODULE_LAUNCHERS = new Set(['runpy', 'pdb', 'trace', 'profile', 'cprofile', 'timeit', 'unittest', 'pip', 'pipx', 'poetry', 'uv', 'debugpy', 'pytest', 'uvicorn', 'gunicorn', 'coverage'])
+
+function pythonOption(arg: string): InterpreterOption | undefined {
+  // https://docs.python.org/3/using/cmdline.html
+  if (arg === '--check-hash-based-pycs')
+    return 'value'
+  if (arg.startsWith('--check-hash-based-pycs=') || /^-[bBdEiIOPqRsSuvx]+$/.test(arg))
+    return 'switch'
+  const option = PYTHON_ARGUMENT_OPTION.exec(arg)
+  if (!option || option[1] === 'c')
+    return
+  if (option[1] === 'm')
+    return option[2] ? 'program' : 'next-program'
+  return option[2] ? 'switch' : 'value'
+}
+
+function pythonModuleDelegates(args: string[], target: number) {
+  const attached = PYTHON_ARGUMENT_OPTION.exec(args[target]!)
+  const preceding = PYTHON_ARGUMENT_OPTION.exec(args[target - 1] ?? '')
+  const module = attached?.[1] === 'm' && attached[2] ? attached[2] : preceding?.[1] === 'm' && !preceding[2] ? args[target] : undefined
+  return module !== undefined && PYTHON_MODULE_LAUNCHERS.has(module.split('.')[0]!.toLowerCase())
+}
+
+const NODE_VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '--conditions', '--input-type', '--env-file', '--env-file-if-exists'])
+const NODE_SWITCHES = new Set(['--no-warnings', '--no-deprecation', '--enable-source-maps', '--watch', '--experimental-strip-types', '--no-strip-types'])
+
+function nodeOption(arg: string): InterpreterOption | undefined {
+  // https://nodejs.org/api/cli.html
+  if (NODE_VALUE_OPTIONS.has(arg.split('=', 1)[0]!))
+    return arg.includes('=') ? 'switch' : 'value'
+  if (NODE_SWITCHES.has(arg))
+    return 'switch'
+}
+
+const PACKAGE_VALUE_OPTIONS = new Set(['-p', '--package', '--from', '--with', '--with-editable', '--with-requirements', '--python', '--project', '--config', '--registry', '--cwd', '--dir', '-C', '--filter', '--prefix', '-w', '--workspace', '--cache', '--userconfig', '--globalconfig', '--allow-build'])
+const PACKAGE_SWITCHES = new Set(['-y', '--yes', '--silent', '--ignore-scripts', '--offline', '--prefer-offline', '--no-install', '--no', '--quiet'])
+const OPAQUE_PACKAGE_OPTIONS = new Set(['-c', '--call', '--shell-mode', '--script-shell', '--shell', '--use-node-version', '--node-options'])
+
+function packageOption(arg: string): InterpreterOption | undefined {
+  if (PACKAGE_VALUE_OPTIONS.has(arg.split('=', 1)[0]!))
+    return arg.includes('=') ? 'switch' : 'value'
+  if (PACKAGE_SWITCHES.has(arg))
+    return 'switch'
+}
+
+const TSX_WATCH_VALUE_OPTIONS = new Set(['--include', '--exclude', '--ignore', '--tsconfig'])
+
+function tsxWatchOption(arg: string): InterpreterOption | undefined {
+  // https://tsx.hirok.io/watch-mode
+  if (TSX_WATCH_VALUE_OPTIONS.has(arg.split('=', 1)[0]!))
+    return arg.includes('=') ? 'switch' : 'value'
+  if (arg === '--no-cache' || arg.startsWith('--clear-screen='))
+    return 'switch'
+  return packageOption(arg)
+}
+
+function delegatesProgram(specifier: string) {
+  const executable = (specifier.split('/').at(-1) ?? '').toLowerCase().replace(/@[^@]+$/, '')
+  return RUNNERS.has(executable) || OPAQUE_LAUNCHERS.has(executable)
+    || PROGRAM_LAUNCHERS.has(executable) || executable === 'nodejs'
+    || executable.startsWith('ts-node-')
+    || /^python(?:\d+(?:\.\d+)*)?$/.test(executable)
+}
+
+function npmExecProgramIndex(args: string[]) {
+  // npm exec parses package and workspace options until `--`, even after a command name.
+  // https://docs.npmjs.com/cli/v11/commands/npm-exec/#npx-vs-npm-exec
+  const separator = args.indexOf('--')
+  if (args[0] !== 'exec' || separator < 0)
+    return -1
+  const before = args.slice(1, separator)
+  const index = programArgumentIndex(before, packageOption)
+  if (index < 0)
+    return -1
+  if (index < before.length)
+    return delegatesProgram(before[index]!) ? -1 : separator
+  const after = args[separator + 1]
+  return after && !after.startsWith('-') && !delegatesProgram(after) ? separator + 1 : -1
+}
+
+function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>) {
   const tokens = [command, ...args]
   const launcher = command.split('/').at(-1)?.toLowerCase() ?? ''
+  if (launcher === 'npm') {
+    const target = npmExecProgramIndex(args)
+    return target >= 0 ? tokens.slice(0, target + 2) : tokens
+  }
+
   const python = /^python(?:\d+(?:\.\d+)*)?$/.test(launcher)
-  const launchesProgram = PROGRAM_LAUNCHERS.has(launcher)
-    || python
-    || PROGRAM_SUBCOMMANDS.get(launcher)?.includes(args[0] ?? '')
-  if (launchesProgram) {
-    const target = packageArgumentIndex(['', ...args])
-    if (python) {
-      const separator = args.indexOf('--')
-      const limit = Math.min(target > 0 ? target - 1 : args.length, separator < 0 ? args.length : separator)
-      const flag = args.slice(0, limit).findIndex(arg => arg === '-m' || arg === '-c')
-      if (flag >= 0 && args[flag + 1] !== undefined)
-        return JSON.stringify(tokens.slice(0, flag + 3))
+  const interpreter = python
+    ? pythonOption
+    : launcher === 'node' || launcher === 'nodejs' ? nodeOption : undefined
+  if (interpreter) {
+    const target = programArgumentIndex(args, interpreter)
+    const known = target >= 0 && target < args.length && args[target] !== '-' && (!python || !pythonModuleDelegates(args, target))
+    return known ? tokens.slice(0, target + 2) : tokens
+  }
+
+  const subcommand = PROGRAM_SUBCOMMANDS.get(launcher)?.includes(args[0] ?? '')
+  if (subcommand || PROGRAM_LAUNCHERS.has(launcher)) {
+    const start = subcommand ? 1 : 0
+    const tsxWatch = launcher === 'tsx' && subcommand
+    const offset = programArgumentIndex(args.slice(start), tsxWatch ? tsxWatchOption : packageOption)
+    const target = start + offset
+    if (offset >= 0 && target < args.length && !delegatesProgram(args[target]!)) {
+      const tail = args.slice(target + 1)
+      if (!tsxWatch && tail[0] && delegatesProgram(tail[0]))
+        return tokens
+      for (const arg of tsxWatch ? [] : tail) {
+        if (arg === '--')
+          break
+        const name = arg.split('=', 1)[0]!
+        if (PACKAGE_VALUE_OPTIONS.has(name) || OPAQUE_PACKAGE_OPTIONS.has(name))
+          return tokens
+      }
+
+      // Other launchers can read a nested target from their first operands.
+      const firstOption = tail.findIndex(arg => arg.startsWith('-'))
+      const operands = tsxWatch ? 0 : firstOption < 0 ? tail.length : firstOption
+      return tokens.slice(0, target + 2 + operands)
     }
 
-    return JSON.stringify(target > 0 ? tokens.slice(0, target + 1) : tokens)
+    return tokens
   }
 
   if (RUNNERS.has(launcher) || OPAQUE_LAUNCHERS.has(launcher))
-    return JSON.stringify(tokens)
+    return tokens
 
   // Keep operands and valued options in the identity of an unknown command.
   const lastOperand = args.findLastIndex(arg => !/^--[a-z][a-z0-9-]*$/i.test(arg))
-  return JSON.stringify(tokens.slice(0, lastOperand + 2))
+  return tokens.slice(0, lastOperand + 2)
+}
+
+const PROGRAM_ENVIRONMENT = new Set([
+  'PYTHONPATH',
+  'PYTHONHOME',
+  'PYTHONSAFEPATH',
+  'PYTHONNOUSERSITE',
+  'PYTHONPLATLIBDIR',
+  'PYTHONSTARTUP',
+  'PYTHONPYCACHEPREFIX',
+  'PYTHONCASEOK',
+  'PYTHONUSERBASE',
+  'NODE_PATH',
+  'NODE_PRESERVE_SYMLINKS',
+  'RUBYLIB',
+  'PERL5LIB',
+  'LUA_PATH',
+  'LUA_CPATH',
+  'CLASSPATH',
+  'BASH_ENV',
+  'ENV',
+  'VIRTUAL_ENV',
+  'CONDA_PREFIX',
+  'DENO_DIR',
+  'PNPM_HOME',
+])
+const PACKAGE_ENVIRONMENT_PREFIXES = ['NPM_CONFIG_', 'PNPM_', 'COREPACK_', 'PIP_', 'PIPX_', 'UV_', 'MISE_', 'TS_NODE_']
+
+/** Preserve pasted replacements when the program and its lookup environment are unchanged. */
+export function commandProgram(server: McpDraft) {
+  const environment = server.env
+    .filter(({ key }) => {
+      const name = key.toUpperCase()
+      return PROGRAM_ENVIRONMENT.has(name) || PACKAGE_ENVIRONMENT_PREFIXES.some(prefix => name.startsWith(prefix))
+    })
+    .map(({ key, value }) => [key, value, server.environmentPlaceholders?.[key]] as const)
+    .sort(([left], [right]) => left.localeCompare(right))
+  return JSON.stringify([commandArguments(server), environment])
 }
 
 function packageName(command: string, args: string[]) {
@@ -275,11 +446,16 @@ export function formatMcpCommand(command: string, args: string[]) {
 
 function commandDraft(parts: string[]) {
   const env = new Map<string, McpVariable>()
+  const environmentPlaceholders = Object.create(null) as Record<string, string>
   while (parts.length && /^[A-Z_]\w*=/i.test(parts[0]!)) {
     const [key, ...value] = parts.shift()!.split('=')
     const text = value.join('=')
     const missing = !!text.trim() && isPlaceholder(text)
     env.set(key!, { key: key!, value: missing ? '' : text, missing })
+    if (missing)
+      environmentPlaceholders[key!] = text
+    else
+      delete environmentPlaceholders[key!]
   }
 
   const [command = '', ...args] = parts
@@ -288,12 +464,18 @@ function commandDraft(parts: string[]) {
     command,
     args,
     env: [...env.values()],
+    environmentPlaceholders,
   })
   server.name = suggestedName(server)
   return server
 }
 
 const BEARER_SCHEME = /^bearer(?:\s+|$)/i
+
+function bareHeaderPlaceholder(text: string) {
+  return !text || /^<[^<>]*>$/.test(text) || /^\$\{[^}]*\}$/.test(text)
+    || (/^[\w-]+$/.test(text) && isPlaceholder(text))
+}
 
 /** The bearer token of an `Authorization` header, and the headers Cairn cannot send. */
 function headerCredentials(headers: unknown) {
@@ -303,10 +485,13 @@ function headerCredentials(headers: unknown) {
     return { token, unsupported }
   for (const [name, value] of Object.entries(headers)) {
     const text = typeof value === 'string' ? value.trim() : ''
-    if (name.toLowerCase() === 'authorization' && (BEARER_SCHEME.test(text) || isPlaceholder(text)))
+    if (name.toLowerCase() === 'authorization' && typeof value === 'string'
+      && (BEARER_SCHEME.test(text) || bareHeaderPlaceholder(text))) {
       token = text.replace(BEARER_SCHEME, '')
-    else
+    }
+    else {
       unsupported.push(name)
+    }
   }
 
   return { token, unsupported }

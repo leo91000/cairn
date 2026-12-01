@@ -3453,15 +3453,41 @@ abstract class McpJourneyCases {
             compose.onNodeWithText(tokenLabel).performScrollTo().performTextInput("old-fixture")
             compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
 
-            paste.performTextReplacement("SERVICE_KEY=<TOKEN> python second.py")
-            waitForText("Second")
-            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            paste.performTextReplacement("SERVICE_KEY=<TOKEN> python -u second.py --mode fast")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et tester") and !isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
             compose.onNodeWithText(tokenLabel).performScrollTo().performTextInput("new-fixture")
+            paste.performTextReplacement("SERVICE_KEY=<TOKEN> python -u second.py --mode slow")
+            compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
+            paste.performTextReplacement(
+                "SERVICE_KEY=<OTHER_TOKEN> python -u second.py --mode slow"
+            )
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et tester") and !isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose
+                .onNodeWithText(tokenLabel)
+                .performScrollTo()
+                .performTextInput("requested-fixture")
             compose.onNodeWithText("Ajouter et tester").performClick()
             waitForWrite(fixture, "POST /mcps")
             val created = fixture.bodies("POST /mcps").single()
             assertEquals(JsonPrimitive("python"), created["command"])
-            assertEquals(buildJsonObject { put("SERVICE_KEY", "new-fixture") }, created["env"])
+            assertEquals(
+                listOf("-u", "second.py", "--mode", "slow"),
+                created["args"]?.jsonArray?.map { it.jsonPrimitive.content },
+            )
+            assertEquals(
+                buildJsonObject { put("SERVICE_KEY", "requested-fixture") },
+                created["env"],
+            )
         }
 
     @Test
@@ -3475,10 +3501,14 @@ abstract class McpJourneyCases {
             paste.performTextInput("SERVICE_KEY= node script.js")
             waitForText("Valeur de SERVICE_KEY")
             add.assertIsEnabled()
+            compose.onNodeWithText("Nom de la variable 1").assertIsEnabled()
+            compose.onNodeWithText("Retirer SERVICE_KEY").assertIsEnabled()
 
             paste.performTextReplacement("SERVICE_KEY=<TOKEN> node script.js")
             waitForText("Valeur de SERVICE_KEY · stockée chiffrée")
             add.assertIsNotEnabled()
+            compose.onNodeWithText("Nom de la variable 1").assertIsNotEnabled()
+            compose.onNodeWithText("Retirer SERVICE_KEY").assertIsNotEnabled()
             paste.performTextReplacement("SERVICE_KEY= node script.js")
             waitForText("Valeur de SERVICE_KEY")
             add.assertIsEnabled()

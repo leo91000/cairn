@@ -283,8 +283,7 @@ internal fun McpAddSheet(
             mutableStateOf(emptyList<McpVariable>())
         }
     var env by rememberInMemory("${SHEET_STATE}env", savedEnv)
-    var pastedEnv by rememberInMemory("${SHEET_STATE}pastedEnv") { emptyList<McpVariable>() }
-    var pastedProgram by rememberInMemory<List<String>?>("${SHEET_STATE}pastedProgram") { null }
+    var previousCommand by rememberInMemory<McpDraft?>("${SHEET_STATE}previousCommand") { null }
     var envInitialized by rememberInMemory("${SHEET_STATE}envInit") { false }
 
     var probe by remember { mutableStateOf<ProbeMcpOutput?>(null) }
@@ -480,10 +479,7 @@ internal fun McpAddSheet(
         previousSingleKey = key
         if (server == null) {
             resetSignIn()
-            if (!invalidPaste) {
-                pastedEnv = emptyList()
-                pastedProgram = null
-            }
+            if (!invalidPaste) previousCommand = null
             appliedSingle = null
             privateUrlHash = ""
             lastNetworkProbe = null
@@ -497,8 +493,7 @@ internal fun McpAddSheet(
             // only repopulating command variables if process death cleared memory.
             if (server.transport == "stdio" && !envInitialized) {
                 if (env.isEmpty()) env = mergeCommandVariables(emptyList(), server.env)
-                pastedEnv = server.env
-                pastedProgram = commandProgram(server)
+                previousCommand = server
                 envInitialized = true
             }
             return@LaunchedEffect
@@ -509,15 +504,19 @@ internal fun McpAddSheet(
         if (!nameEdited) name = limitMcpName(server.name)
         if (server.transport == "stdio") {
             // Keep typed replacements for the same program and keep hand-added rows.
-            val program = commandProgram(server)
-            val previous = pastedEnv.takeIf { pastedProgram == program }.orEmpty()
+            val lastValid = previousCommand
+            val previous =
+                if (lastValid != null && commandProgram(lastValid) == commandProgram(server)) {
+                    lastValid.env.filter { row ->
+                        lastValid.environmentPlaceholders[row.key] ==
+                            server.environmentPlaceholders[row.key]
+                    }
+                } else emptyList()
             env = mergeCommandVariables(env, server.env, previous)
-            pastedEnv = server.env
-            pastedProgram = program
+            previousCommand = server
             envInitialized = true
         } else {
-            pastedEnv = emptyList()
-            pastedProgram = null
+            previousCommand = null
         }
         if (!allowPrivate) privateUrlHash = ""
         lastNetworkProbe = null
@@ -737,11 +736,14 @@ internal fun McpAddSheet(
 
     val testsCommands = single?.transport == "stdio" || selected.any { it.transport == "stdio" }
     val duplicateSingle = hasDuplicateEnvironment(env)
-    val requiredVariables = single?.env.orEmpty().filter { it.missing }.map { it.key }.toSet()
-    val missingSingle = env.count {
-        val key = it.key.trim()
-        key.isNotEmpty() && it.value.isEmpty() && (it.missing || key in requiredVariables)
-    }
+    val requiredVariables = single?.environmentPlaceholders?.keys.orEmpty()
+    val enteredVariables = env.filter { it.value.isNotEmpty() }.map { it.key.trim() }.toSet()
+    val missingSingle =
+        requiredVariables.count { it !in enteredVariables } +
+            env.count {
+                val key = it.key.trim()
+                key.isNotEmpty() && it.missing && it.value.isEmpty() && key !in requiredVariables
+            }
     val missingConfig = selected.sumOf { it.missing(configProbeFor(it)) }
     // The detected sign-in decides what is saved for each server: wait for it.
     val probingConfig = selected.any(::configProbingFor)
@@ -1507,7 +1509,13 @@ internal fun McpAddSheet(
                             "Variables d’environnement",
                             style = MaterialTheme.typography.labelLarge,
                         )
+                        if (requiredVariables.isNotEmpty())
+                            Note("Modifiez la commande collée pour retirer une variable requise.")
                         env.forEachIndexed { index, row ->
+                            val key = row.key.trim()
+                            val required =
+                                key in requiredVariables &&
+                                    env.indexOfFirst { it.key.trim() == key } == index
                             Field(
                                 "Nom de la variable ${index + 1}",
                                 row.key,
@@ -1517,11 +1525,11 @@ internal fun McpAddSheet(
                                             it[index] = row.copy(key = value)
                                         }
                                 },
-                                enabled = editable,
+                                enabled = editable && !required,
                                 keyboardOptions = InputKeyboards.Literal,
                             )
                             SecretField(
-                                if (row.missing)
+                                if (row.missing || required)
                                     "Valeur de ${row.key.ifBlank { "la variable" }} · stockée chiffrée"
                                 else "Valeur de ${row.key.ifBlank { "la variable" }}",
                                 row.value,
@@ -1531,7 +1539,7 @@ internal fun McpAddSheet(
                                     env.toMutableList().also { it[index] = row.copy(value = value) }
                             }
                             TextButton(
-                                enabled = editable,
+                                enabled = editable && !required,
                                 onClick = { env = env.filterIndexed { i, _ -> i != index } },
                             ) {
                                 Text("Retirer ${row.key.ifBlank { "la variable ${index + 1}" }}")
