@@ -18,6 +18,7 @@ pub(crate) use client::{
 pub use client::{TerminalReason, client};
 
 pub(crate) const NATIVE_CLEANUP_STATUS_PROTOCOL: u64 = 1;
+pub(crate) const NATIVE_PREPARATION_PENDING: &str = "nativePreparation";
 pub(crate) const CODEX_RECEIPT_QUERY: &str = "observe=codex-receipt";
 
 pub(crate) const CODEX_RECEIPT_REQUEST_TIMEOUT: std::time::Duration =

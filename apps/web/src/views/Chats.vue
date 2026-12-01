@@ -2122,7 +2122,7 @@ function key(event: KeyboardEvent) {
               </RouterLink>
             </UiNotice>
             <div v-if="detail?.canRequestNewSession && !readOnly" class="mb-3 rounded-lg border border-line p-3 text-sm">
-              <p>If the restored native session is incompatible, start a fresh session using the preserved history and files.</p>
+              <p>Start a fresh session using the preserved history and files.</p>
               <UiButton :disabled="busy" @click="newSession = true">
                 Start a fresh agent session
               </UiButton>

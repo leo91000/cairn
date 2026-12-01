@@ -879,6 +879,55 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
 }
 
 #[tokio::test]
+async fn turn_start_reports_active_native_preparation_until_cancelled() {
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let turn = crate::config::id();
+    let request = |suffix: &str| {
+        Request::builder()
+            .uri(format!("/runs/{attempt}/turn/{turn}{suffix}"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let stop = CancellationToken::new();
+    controller.active.lock().await.insert(
+        attempt.clone(),
+        Attempt {
+            run: crate::config::id(),
+            expires: None,
+            stop: stop.clone(),
+            started: false,
+            protection: None,
+            suspension: Arc::new(super::super::suspension::Suspension::new(
+                &controller.state,
+                &attempt,
+            )),
+            live_access: Arc::default(),
+        },
+    );
+    let response = handler(State(controller.clone()), request("/start"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(state[crate::runner::NATIVE_PREPARATION_PENDING], true);
+
+    let completion = handler(State(controller.clone()), request(""))
+        .await
+        .unwrap_err();
+    assert_eq!(completion.status, 503);
+    stop.cancel();
+    let stopped = handler(State(controller), request("/start"))
+        .await
+        .unwrap_err();
+    assert_eq!(stopped.status, 503);
+}
+
+#[tokio::test]
 async fn bootstrap_phase_is_visible_while_real_admission_waits() {
     let (_root, controller) = fixture().await;
     let id = crate::config::id();

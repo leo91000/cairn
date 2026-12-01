@@ -158,7 +158,7 @@ impl ExecutionAdapter for Codex {
             if crate::run_retry::startup_failure(&error).is_some() {
                 return error;
             }
-            Error::conflict("The saved Codex conversation is unavailable. Working files were preserved; review them before starting a new run.")
+            Error::conflict(super::SAVED_CODEX_SESSION_UNAVAILABLE)
         })
     }
 

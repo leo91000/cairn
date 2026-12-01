@@ -452,18 +452,33 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         }
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
             crate::validation::uuid(turn)?;
-            let control = controller
-                .environments
-                .lock()
-                .await
-                .get(*id)
-                .cloned()
-                .ok_or_else(|| {
+            let start = parts.last() == Some(&"start");
+            let control = controller.environments.lock().await.get(*id).cloned();
+            let Some(control) = control else {
+                if start
+                    && controller
+                        .active
+                        .lock()
+                        .await
+                        .get(*id)
+                        .is_some_and(|attempt| !attempt.started && !attempt.stop.is_cancelled())
+                {
+                    return Ok((
+                        axum::http::StatusCode::ACCEPTED,
+                        Json(json!({
+                            "pending": true,
+                            (crate::runner::NATIVE_PREPARATION_PENDING): true,
+                        })),
+                    )
+                        .into_response());
+                }
+                return Err(
                     crate::background_jobs::controller::turn_receipt_unavailable(
                         "Execution environment is not active.",
-                    )
-                })?;
-            if parts.last() == Some(&"start") {
+                    ),
+                );
+            };
+            if start {
                 match tokio::time::timeout(Duration::from_secs(20), control.start_offset(turn))
                     .await
                 {

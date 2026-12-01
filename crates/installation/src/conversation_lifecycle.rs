@@ -662,9 +662,9 @@ impl Service {
     }
 }
 
-/// A restoration keeps the historical offer lifetime: any later failed or
-/// interrupted turn can offer a fresh session, even after an intervening success.
-/// Both clients consume this availability rather than duplicating the rule.
+/// A restoration keeps the historical offer lifetime, even after an intervening
+/// success. A retained native workspace can also outlive a Codex session lookup
+/// failure that left no session identifier to resume.
 pub(crate) fn can_request_new_session(
     chat: &crate::chats::Conversation,
     run: Option<&Value>,
@@ -672,12 +672,24 @@ pub(crate) fn can_request_new_session(
     chat.lifecycle == Lifecycle::Active
         && !chat.session_restart_requested
         && run.is_some_and(|run| {
-            !run["restoredAt"].is_null()
+            (!run["restoredAt"].is_null()
                 && matches!(
                     RunStatus::of(run),
                     Some(RunStatus::Failed | RunStatus::Interrupted)
-                )
+                ))
+                || retained_workspace_without_codex_session(run)
         })
+}
+
+pub(crate) fn retained_workspace_without_codex_session(run: &Value) -> bool {
+    run["status"] == RunStatus::Failed
+        && run["error"] == crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+        && run["sessionId"].is_null()
+        && run["executionBackend"] == "native"
+        && run["environmentState"].is_null()
+        && run["environmentExpiredAt"].is_null()
+        && run["workspaceCleanedAt"].is_null()
+        && run["storage"]["availability"] == "available"
 }
 
 pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
@@ -696,7 +708,7 @@ pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
 
     if !can_request_new_session(&chat, Some(&run)) {
         return Err(Error::conflict(
-            "A fresh session is available after a restored session fails.",
+            "This conversation cannot start a fresh session with its retained files.",
         ));
     }
     db.change_run(

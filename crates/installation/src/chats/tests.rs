@@ -1291,6 +1291,77 @@ async fn compaction_explains_why_it_is_unavailable() {
 }
 
 #[tokio::test]
+async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(
+                &json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "createdAt": 0,
+                    "status": "failed",
+                    "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                    "executionBackend": "native",
+                    "storage": { "mode": "native", "availability": "available" },
+                    "snapshot": { "agent": { "provider": "codex" } },
+                }),
+                None,
+            )?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+            }))?;
+            let prepared =
+                json!({ "isolated": true, "backend": "native", "workspace": "retained" });
+            db.save_checkpoint_boundary(
+                "run",
+                &json!({
+                    "launched": true, "prepared": prepared,
+                }),
+            )?;
+
+            let chat = conversation(db, "chat")?;
+            assert!(crate::conversation_lifecycle::can_request_new_session(
+                &chat,
+                Some(&run)
+            ));
+            let mut unavailable = run.clone();
+            unavailable["storage"]["availability"] = "unavailable".into();
+            assert!(!crate::conversation_lifecycle::can_request_new_session(
+                &chat,
+                Some(&unavailable)
+            ));
+            let restart = crate::conversation_lifecycle::request_new_session(db, "chat")?;
+            assert_eq!(restart["paused"], true);
+            assert_eq!(restart["sessionRestartRequested"], true);
+            let message = db.put_message(&json!({
+                "id": "next",
+                "chatId": "chat",
+                "text": "Continue from the retained files",
+                "status": "queued",
+                "createdAt": 1,
+            }))?;
+            pause_in(db, "chat", false)?;
+            let previous = db.run("run")?.unwrap();
+            launch_turn(db, "chat", Some(previous.clone()), message, previous)?;
+
+            let next = db.run("run")?.unwrap();
+            assert_eq!(next["status"], "queued");
+            assert_eq!(next["chatExecution"]["messageId"], "next");
+            assert!(next["sessionId"].is_null());
+            let checkpoint = db.checkpoint_boundary("run")?.unwrap();
+            assert_eq!(checkpoint["prepared"], prepared);
+            assert_eq!(checkpoint["workspaceInitialized"], true);
+            assert_eq!(checkpoint["launched"], false);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn continuation_consumes_chat_and_checkpoint_fresh_session_requests_once() {
     use crate::store::Store;
 
