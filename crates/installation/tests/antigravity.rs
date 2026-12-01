@@ -1980,6 +1980,82 @@ async fn interrupted_headless_turns_keep_their_input_after_an_acp_upgrade() {
 }
 
 #[tokio::test]
+async fn managed_antigravity_stop_relays_a_controller_bootstrap_refusal() {
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let observing_start = CancellationToken::new();
+    let stopped = CancellationToken::new();
+    let app = Router::new()
+        .route(
+            "/runs/{attempt}",
+            post(|| async { StatusCode::OK }).delete({
+                let stopped = stopped.clone();
+                move || async move {
+                    stopped.cancel();
+                    StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/runs/{attempt}/turn/{turn}/start",
+            get({
+                let observing_start = observing_start.clone();
+                move || async move {
+                    observing_start.cancel();
+                    stopped.cancelled().await;
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "code": "antigravity_turn_not_admitted" })),
+                    )
+                }
+            }),
+        );
+    let (url, server) = common::serve_locally(app).await;
+    let attempt = uuid::Uuid::new_v4().to_string();
+    let turn = uuid::Uuid::new_v4().to_string();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .args(["runner-client", &attempt])
+        .env("RUNNER_URL", url)
+        .env("RUNNER_TOKEN", "synthetic-stop-relay-token")
+        .env("CAIRN_PROVIDER_TURN", &turn)
+        .env("CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN", "1")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), observing_start.cancelled())
+        .await
+        .unwrap();
+    let pid = i32::try_from(child.id().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({
+            "type": "antigravity.controller_unstarted", "runnerId": attempt, "turnId": turn,
+        })
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.code(), Some(143));
+    server.abort();
+}
+
+#[tokio::test]
 async fn managed_antigravity_stop_relays_late_activity_from_the_same_turn() {
     use axum::{
         Json, Router,

@@ -1,7 +1,7 @@
 //! Guest-side `runner` client: starts an attempt and relays its output and exit.
 use super::CONTROLLER_INTERRUPTED;
 use crate::{
-    background_jobs::controller::TURN_RECEIPT_TERMINAL,
+    background_jobs::controller::{ANTIGRAVITY_TURN_NOT_ADMITTED, TURN_RECEIPT_TERMINAL},
     background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME},
     error::{Error, Result},
     microvm::{protocol::Event, wire},
@@ -249,9 +249,24 @@ impl Controller {
                             serde_json::from_slice(&body).map_err(Error::internal)?;
                         return started["offset"]
                             .as_u64()
+                            .map(Some)
                             .ok_or_else(|| Error::bad("Invalid turn start cursor."));
                     }
                     status => {
+                        if status == StatusCode::CONFLICT {
+                            let stream = response
+                                .bytes_stream()
+                                .map(|result| result.map_err(std::io::Error::other));
+                            let body = crate::process::read_bounded(
+                                tokio_util::io::StreamReader::new(stream),
+                                ERROR_BODY_LIMIT,
+                            )
+                            .await?;
+                            let error: Value = serde_json::from_slice(&body).unwrap_or_default();
+                            if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
+                                return Ok(None);
+                            }
+                        }
                         return Err(Error::unavailable(format!(
                             "Provider turn did not start (HTTP {status})."
                         )));
@@ -263,6 +278,17 @@ impl Controller {
         .map_err(|_| {
             Error::unavailable("Provider turn did not start before the preparation deadline.")
         })??;
+        let Some(offset) = offset else {
+            let event = json!({
+                "type": "antigravity.controller_unstarted",
+                "runnerId": self.url.rsplit('/').next(),
+                "turnId": turn,
+            });
+            let mut stdout = tokio::io::stdout();
+            stdout.write_all(format!("{event}\n").as_bytes()).await?;
+            stdout.flush().await?;
+            return Ok(STOPPED);
+        };
         // Keep collecting output while completion is pending. A provider can
         // remain active arbitrarily long; waiting for its receipt first would
         // hide tool activity and progress from the conversation.

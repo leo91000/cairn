@@ -761,6 +761,10 @@ impl Controller {
                 live_access: live_access.clone(),
             },
         );
+        if plan["environmentProtocol"] == 1 {
+            let control = crate::background_jobs::controller::Control::for_plan(plan.clone());
+            self.environments.lock().await.insert(id.into(), control);
+        }
         self.capacity.lock().await.register(
             id,
             text(&plan, "runId"),
@@ -1821,14 +1825,16 @@ impl Controller {
             };
             std::os::unix::fs::chown(&socket, Some(uid), None)?;
             tokio::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).await?;
-            let control = crate::background_jobs::controller::Control::default();
+            let control = self
+                .environments
+                .lock()
+                .await
+                .get(id)
+                .cloned()
+                .ok_or_else(|| Error::conflict("Environment stopped before admission."))?;
             let bindings: Vec<super::home::Binding> =
                 serde_json::from_value(plan["nativeHomeBindings"].clone())?;
             control.bind_native_files(&bindings).await?;
-            self.environments
-                .lock()
-                .await
-                .insert(id.into(), control.clone());
             Some((listener, control, uid))
         } else {
             None

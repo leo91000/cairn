@@ -337,6 +337,39 @@ pub(super) async fn record(
         mark_output_interrupted(checkpoint).await?;
         return Ok(false);
     }
+    if event["type"] == "antigravity.controller_unstarted" {
+        if attempt.antigravity_adapter
+            && let Some(runner) = event["runnerId"].as_str().filter(|id| !id.is_empty())
+            && let Some(turn) = event["turnId"].as_str().filter(|id| !id.is_empty())
+        {
+            let (runner, turn) = (runner.to_owned(), turn.to_owned());
+            checkpoint
+                .update_and_publish_if(
+                    |saved| {
+                        if saved.antigravity_controller_turn.as_deref() != Some(&turn)
+                            || saved.runner_id() != Some(&runner)
+                            || saved.completed()
+                        {
+                            return false;
+                        }
+                        let Some(progress) = saved.progress.as_ref().filter(|progress| {
+                            progress.runner_id.as_deref() == Some(&runner)
+                                && progress.turn_id == saved.launched_turn
+                        }) else {
+                            return false;
+                        };
+                        let execution = progress.execution_id.clone();
+                        saved.reject_unstarted_antigravity_launch(
+                            &execution,
+                            attempt.previously_launched,
+                        )
+                    },
+                    |_| Ok(()),
+                )
+                .await?;
+        }
+        return Ok(false);
+    }
     if event["type"] == "antigravity.stop_disposition" {
         if attempt.antigravity_adapter
             && let Some(execution) = event["attemptId"].as_str().filter(|id| !id.is_empty())

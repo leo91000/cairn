@@ -241,7 +241,8 @@ impl Broker {
         // Keep the active attempt locked until this run is registered.
         let socket = Arc::new(OnceCell::new());
         let control = Arc::new(Mutex::new(()));
-        let environment = crate::background_jobs::controller::Control::default();
+        let environment =
+            crate::background_jobs::controller::Control::for_plan(plan.as_value().clone());
         let plan = plan.with_environment(environment.clone());
         let stop = self.stop.child_token();
         let (done, receiver) = watch::channel(false);

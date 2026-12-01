@@ -101,6 +101,58 @@ async fn an_unconfirmed_antigravity_stop_disables_resume_for_the_current_attempt
 }
 
 #[tokio::test]
+async fn controller_unstarted_proof_only_restores_the_matching_turn() {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    f.checkpoint
+        .update(|saved| {
+            saved.record_launch(Some("previous-turn".into()));
+            saved.record_launch(Some("progress-turn".into()));
+            saved.antigravity_controller_turn = Some("controller-turn".into());
+        })
+        .await
+        .unwrap();
+
+    for (runner, turn, restored) in [
+        ("previous-attempt", "controller-turn", false),
+        ("progress-attempt", "old-controller-turn", false),
+        ("progress-attempt", "controller-turn", true),
+    ] {
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": "antigravity.controller_unstarted", "runnerId": runner, "turnId": turn,
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt {
+                antigravity_adapter: true,
+                previously_launched: true,
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+
+        let saved = f.checkpoint.snapshot().await;
+        assert_eq!(saved.start_rejected == Some(true), restored);
+        assert_eq!(
+            saved.launched_turn.as_deref(),
+            Some(if restored {
+                "previous-turn"
+            } else {
+                "progress-turn"
+            })
+        );
+    }
+}
+
+#[tokio::test]
 async fn antigravity_stop_before_dispatch_restores_the_prior_launch_state() {
     for previous in [None, Some("previous-turn"), Some("progress-turn")] {
         let mut f = Fixture::new().await;

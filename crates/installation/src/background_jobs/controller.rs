@@ -9,6 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{Mutex, Notify};
 
 pub(crate) const TURN_RECEIPT_TERMINAL: &str = "environment_turn_receipt_terminal";
+pub(crate) const ANTIGRAVITY_TURN_NOT_ADMITTED: &str = "antigravity_turn_not_admitted";
 
 pub(crate) fn turn_receipt_unavailable(message: impl Into<String>) -> Error {
     Error::coded(503, TURN_RECEIPT_TERMINAL, message)
@@ -42,6 +43,8 @@ struct State {
     starts: HashMap<String, u64>,
     failure: Option<Error>,
     stopping: bool,
+    resume_requested: bool,
+    stopped_before_admission: Option<String>,
     canonical_plan: Option<serde_json::Value>,
     native_bindings: Vec<NativeBinding>,
 }
@@ -91,6 +94,16 @@ impl NativeBinding {
 }
 
 impl Control {
+    pub(crate) fn for_plan(plan: serde_json::Value) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State {
+                canonical_plan: Some(plan),
+                ..Default::default()
+            })),
+            ..Self::default()
+        }
+    }
+
     pub async fn attach(&self, channel: Channel, generation: String) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.channel.is_some() || state.guest_socket.is_some() || state.failure.is_some() {
@@ -179,6 +192,14 @@ impl Control {
                 return;
             }
             state.stopping = true;
+            if !state.resume_requested && state.starts.is_empty() {
+                state.stopped_before_admission = state
+                    .canonical_plan
+                    .as_ref()
+                    .and_then(|plan| plan["turnId"].as_str())
+                    .map(str::to_owned);
+                self.changed.notify_waiters();
+            }
             state
                 .starts
                 .keys()
@@ -208,7 +229,7 @@ impl Control {
             None
         };
         let (channel, guest_socket, native_bindings, first_turn) = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
             if let Some(error) = &state.failure {
                 return Err(error.clone());
             }
@@ -250,6 +271,11 @@ impl Control {
                         updated["mcpEnv"][crate::plugins::cli::ORIGIN_ENV] = origin.into();
                     }
                     *plan = updated;
+                }
+                // Once a dispatch can leave this lock, a lost reply cannot
+                // prove that the provider never received the turn.
+                if state.channel.is_some() || state.guest_socket.is_some() {
+                    state.resume_requested = true;
                 }
             }
             (
@@ -426,6 +452,13 @@ impl Control {
             changed.as_mut().enable();
             {
                 let state = self.state.lock().await;
+                if state.stopped_before_admission.as_deref() == Some(turn) {
+                    return Err(Error::coded(
+                        409,
+                        ANTIGRAVITY_TURN_NOT_ADMITTED,
+                        "Antigravity was stopped before the controller admitted its turn.",
+                    ));
+                }
                 if let Some(error) = &state.failure {
                     return Err(error.clone());
                 }
@@ -479,6 +512,61 @@ fn replace_origin(value: &mut serde_json::Value, origin: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_bootstrap_stop_confirms_only_an_antigravity_turn_that_was_never_dispatched() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        for dispatch_started in [false, true] {
+            let plan = serde_json::json!({
+                "id": "attempt", "runId": "run", "turnId": "turn",
+                "chat": { "provider": "antigravity" },
+            });
+            let control = Control::for_plan(plan.clone());
+            let mut in_flight = None;
+            if dispatch_started {
+                let (manager, peer) = UnixStream::pair().unwrap();
+                let (channel, events) = Channel::attach(manager);
+                control.attach(channel, "generation".into()).await.unwrap();
+                let launching = control.clone();
+                let request = tokio::spawn(async move {
+                    launching
+                        .request(Request::ResumeTurn {
+                            request_id: "start-turn".into(),
+                            turn_id: "turn".into(),
+                            plan,
+                        })
+                        .await
+                });
+                let mut peer = BufReader::new(peer);
+                let sent = wire::read(&mut peer).await.unwrap().unwrap();
+                assert_eq!(sent["operation"], "resume_turn");
+                in_flight = Some((peer, events, request));
+            }
+
+            control.drain_antigravity_stop().await;
+            control.fail("Stopped".into()).await;
+
+            let error = control.start_offset("turn").await.unwrap_err();
+            assert_eq!(
+                error.code.as_deref(),
+                (!dispatch_started).then_some(ANTIGRAVITY_TURN_NOT_ADMITTED)
+            );
+            assert!(
+                control
+                    .start_offset("different-turn")
+                    .await
+                    .unwrap_err()
+                    .code
+                    .is_none()
+            );
+            if let Some((peer, _, request)) = in_flight {
+                drop(peer);
+                assert!(request.await.unwrap().is_err());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn antigravity_stop_waits_for_the_controller_to_seal_the_turn_log() {
