@@ -37,6 +37,11 @@ async function main() {
       const request = JSON.parse(line)
       const respond = result => send({ id: request.id, result })
       if (request.method === 'initialize') {
+        if (existsSync('hold-acp-initialize')) {
+          writeFileSync('acp-initialization-received', '')
+          continue
+        }
+
         process.stderr.write(record)
         respond({ protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } })
       }

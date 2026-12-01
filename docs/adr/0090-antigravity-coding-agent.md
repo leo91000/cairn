@@ -77,6 +77,8 @@ partiel déjà reçu dans la conversation et affiche l'échec du tour.
 Le manager retire l'action Reprendre lorsque l'admission de la tentative
 courante reste incertaine, y compris si l'arrêt interrompt l'observation du relais.
 Un message initial ou de pilotage envoyé sans accusé exige un nouveau message.
+Un arrêt avant le premier envoi conserve la preuve que le message est encore
+disponible, même lorsque `agy` ouvrait la première session.
 Après l'action Reprendre, un reçu de préparation permet de conserver le texte et
 les pièces jointes d'origine.
 Cairn prépare le message et valide sa taille avant d'enregistrer un envoi possible.

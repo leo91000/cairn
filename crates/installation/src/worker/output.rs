@@ -343,6 +343,7 @@ pub(super) async fn record(
             && let Some(message) = event["messageId"].as_str().filter(|id| !id.is_empty())
             && let Some(requires_input) = event["requiresFreshInput"].as_bool()
         {
+            let input_never_started = event["inputNeverStarted"] == true;
             let (id, execution, message) =
                 (id.to_owned(), execution.to_owned(), message.to_owned());
             checkpoint
@@ -357,7 +358,6 @@ pub(super) async fn record(
                             .run(&id)?
                             .is_some_and(|run| run["chatExecution"]["messageId"] == message)
                     {
-                        saved.antigravity_stop_observed_for = Some(execution);
                         if requires_input {
                             saved.antigravity_fresh_input_for = Some(message);
                             db.change_run(
@@ -367,7 +367,13 @@ pub(super) async fn record(
                                     ..Default::default()
                                 },
                             )?;
+                        } else if input_never_started && !saved.completed() {
+                            saved.reject_unstarted_antigravity_launch(
+                                &execution,
+                                attempt.previously_launched,
+                            );
                         }
+                        saved.antigravity_stop_observed_for = Some(execution);
                     }
                     Ok(())
                 })

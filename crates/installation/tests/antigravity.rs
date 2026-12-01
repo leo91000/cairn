@@ -2170,6 +2170,45 @@ async fn stderr_only_acp_quota_refusal_overrides_an_empty_end_turn() {
 }
 
 #[tokio::test]
+async fn stopping_first_acp_setup_proves_the_message_was_never_sent() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    std::fs::write(root.path().join("hold-acp-initialize"), "").unwrap();
+    let mut input = plan(&root, "gemini-4-neon-high", "The first message");
+    input["attemptId"] = "fixture-attempt".into();
+    let cancel = CancellationToken::new();
+    let stop = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let initializing = root.path().join("acp-initialization-received");
+            while !initializing.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the ACP worker received initialize");
+        cancel.cancel();
+    };
+
+    let ((result, events), ()) = tokio::join!(
+        run_cancellable(&s, input, cancel.clone(), 256, |_| {}),
+        stop
+    );
+
+    assert!(result.unwrap_err().message.contains("execution stopped"));
+    assert!(!events.iter().any(|e| e["type"] == "thread.started"));
+    assert!(!delivered(&events, "initial"));
+    let notice = events
+        .iter()
+        .find(|e| e["type"] == "antigravity.stop_disposition")
+        .unwrap();
+    assert_eq!(notice["attemptId"], "fixture-attempt");
+    assert_eq!(notice["messageId"], "initial");
+    assert_eq!(notice["inputNeverStarted"], true);
+    assert_eq!(notice["requiresFreshInput"], false);
+}
+
+#[tokio::test]
 async fn acp_stop_drains_the_prompt_after_the_worker_closes_stdin() {
     for (marker, with_tool) in [
         ("fixture:acp-close-input-on-stop", false),
@@ -2291,6 +2330,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             .find(|e| e["type"] == "antigravity.stop_disposition")
             .unwrap();
         assert_eq!(notice["requiresFreshInput"], !admitted);
+        assert_eq!(notice["inputNeverStarted"], false);
         assert_eq!(notice["messageId"], "initial");
         assert_eq!(notice["attemptId"], "fixture-attempt");
         assert_eq!(delivered(&events, "initial"), steering || admitted);

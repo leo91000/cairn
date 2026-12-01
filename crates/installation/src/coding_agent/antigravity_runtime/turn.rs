@@ -662,7 +662,7 @@ struct Turn<'a> {
     replayable: bool,
     paid_retry: bool,
     submission_started: bool,
-    stop_unconfirmed: &'a mut bool,
+    stop: &'a mut StopEvidence,
     acp_snapshot_at: Option<Instant>,
     acp_snapshot_bytes: usize,
     items: HashMap<i64, (String, String)>,
@@ -678,6 +678,12 @@ struct Turn<'a> {
     /// Messages a failed launch never recorded, sent again after renewal.
     resend: Vec<String>,
     group: Group,
+}
+
+#[derive(Default)]
+struct StopEvidence {
+    submitted: bool,
+    unconfirmed: bool,
 }
 
 enum Transport {
@@ -747,7 +753,7 @@ impl Turn<'_> {
             self.receipt.save(&self.receipt_path).await?;
         }
         if acp_admitted {
-            *self.stop_unconfirmed = false;
+            self.stop.unconfirmed = false;
         }
         if chat_delivered {
             emit(
@@ -808,7 +814,10 @@ impl Turn<'_> {
             return Err(Error::bad_gateway(STOPPED));
         }
         self.submission_started = true;
-        *self.stop_unconfirmed =
+        // A dropped dispatch future can still have sent bytes. Record the
+        // possibility before starting the write, across every renewal.
+        self.stop.submitted = true;
+        self.stop.unconfirmed =
             acp_prompt.is_some() && !self.receipt.operational_notices.contains(id);
         match &mut self.transport {
             Transport::Headless(stdin) => {
@@ -1191,8 +1200,7 @@ pub async fn run(
 ) -> Result<()> {
     let retry_authorized = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default() > 0
         && plan["antigravityRetryAuthorized"] == true;
-    let mut submitted = false;
-    let mut stop_unconfirmed = false;
+    let mut stop = StopEvidence::default();
     let attempt = plan["attemptId"].clone();
     let message = plan["execution"]["messageId"].clone();
     let result = {
@@ -1202,8 +1210,7 @@ pub async fn run(
             events.clone(),
             cancel.clone(),
             retry_authorized,
-            &mut submitted,
-            &mut stop_unconfirmed,
+            &mut stop,
         );
         tokio::pin!(execution);
         tokio::select! {
@@ -1220,13 +1227,14 @@ pub async fn run(
             "type": "antigravity.stop_disposition",
             "attemptId": attempt,
             "messageId": message,
-            "requiresFreshInput": stop_unconfirmed,
+            "requiresFreshInput": stop.unconfirmed,
+            "inputNeverStarted": !stop.submitted,
         });
         let _ = tokio::time::timeout(Duration::from_millis(100), emit(&events, event)).await;
     }
     result.map_err(|mut error| {
         if retry_authorized
-            && !submitted
+            && !stop.submitted
             && !matches!(
                 error.code.as_deref(),
                 Some(super::CLI_UNAVAILABLE_CODE | super::SESSION_UNAVAILABLE_CODE)
@@ -1265,8 +1273,7 @@ async fn execute(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
     retry_authorized: bool,
-    submitted: &mut bool,
-    stop_unconfirmed: &mut bool,
+    stop: &mut StopEvidence,
 ) -> Result<()> {
     if plan["sandbox"] != "yolo" && plan["planning"] != true {
         return Err(Error::bad(
@@ -1549,7 +1556,7 @@ async fn execute(
             replayable,
             paid_retry: retry_authorized,
             submission_started: false,
-            stop_unconfirmed,
+            stop,
             acp_snapshot_at: None,
             acp_snapshot_bytes: 0,
             receipt: std::mem::take(&mut receipt),
@@ -1591,7 +1598,6 @@ async fn execute(
                 .await
         }
         .await;
-        *submitted |= turn.submission_started;
         let outcome = match submission {
             Ok(()) if use_acp => drive_acp(&mut turn, &mut error_rx, &cancel).await,
             Ok(()) => drive(&mut turn, &mut child, &mut lines, &mut error_rx, &cancel).await,
@@ -1605,7 +1611,7 @@ async fn execute(
         let outcome = match outcome {
             Err(error)
                 if retry_authorized
-                    && *submitted
+                    && turn.stop.submitted
                     && !cancel.is_cancelled()
                     && error.code.is_none() =>
             {

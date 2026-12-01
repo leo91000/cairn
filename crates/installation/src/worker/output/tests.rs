@@ -101,6 +101,60 @@ async fn an_unconfirmed_antigravity_stop_disables_resume_for_the_current_attempt
 }
 
 #[tokio::test]
+async fn antigravity_stop_before_dispatch_restores_the_prior_launch_state() {
+    for previous in [None, Some("previous-turn"), Some("progress-turn")] {
+        let mut f = Fixture::new().await;
+        f.bind_progress().await;
+        f.checkpoint
+            .update(|saved| {
+                if let Some(previous) = previous {
+                    saved.record_launch(Some(previous.into()));
+                }
+                saved.record_launch(Some("progress-turn".into()));
+            })
+            .await
+            .unwrap();
+
+        for execution in ["stale-execution", "progress-execution"] {
+            record(
+                &f.service,
+                &Output::new(
+                    false,
+                    json!({
+                        "type": "antigravity.stop_disposition",
+                        "attemptId": execution,
+                        "messageId": "progress-turn",
+                        "requiresFreshInput": false,
+                        "inputNeverStarted": true,
+                    })
+                    .to_string(),
+                ),
+                &f.checkpoint,
+                Attempt {
+                    previously_launched: previous.is_some(),
+                    antigravity_adapter: true,
+                },
+                &[],
+                &mut f.log_total,
+                &mut f.activity,
+            )
+            .await
+            .unwrap();
+
+            let saved = f.checkpoint.snapshot().await;
+            if execution == "stale-execution" {
+                assert_eq!(saved.launched_turn.as_deref(), Some("progress-turn"));
+                assert_ne!(saved.start_rejected, Some(true));
+            } else {
+                assert_eq!(saved.launched_turn.as_deref(), previous);
+                assert_eq!(saved.launched(), previous.is_some());
+                assert_eq!(saved.start_rejected, Some(true));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn managed_antigravity_stop_requires_disposition_before_resume() {
     for (observed, never_launched) in [(false, false), (true, false), (false, true)] {
         let mut f = Fixture::new().await;
