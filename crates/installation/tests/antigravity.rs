@@ -1943,6 +1943,35 @@ async fn managed_antigravity_stop_relays_late_activity_from_the_same_turn() {
 }
 
 #[tokio::test]
+async fn many_acp_chunks_keep_the_full_answer_with_bounded_streaming_output() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:many-acp-answer-chunks",
+    );
+
+    let (result, events) = run(&s, input).await;
+
+    result.unwrap();
+    assert!(delivered(&events, "initial"));
+    let answers = completed(&events, "agent_message");
+    assert_eq!(text(answers.last().unwrap(), "text").len(), 125_000);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "item.started" && e["item"]["type"] == "agent_message")
+    );
+    let forwarded = events
+        .iter()
+        .map(|event| serde_json::to_vec(event).unwrap().len())
+        .sum::<usize>();
+    assert!(forwarded < 17_000_000, "forwarded {forwarded} bytes");
+}
+
+#[tokio::test]
 async fn a_large_completed_acp_answer_replays_from_its_receipt() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -2045,12 +2074,11 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         assert!(result.unwrap_err().message.contains("execution stopped"));
         let notice = events
             .iter()
-            .find(|e| e["type"] == "antigravity.stop_unconfirmed");
-        assert_eq!(notice.is_some(), !admitted);
-        if let Some(notice) = notice {
-            assert_eq!(notice["messageId"], "initial");
-            assert_eq!(notice["attemptId"], "fixture-attempt");
-        }
+            .find(|e| e["type"] == "antigravity.stop_disposition")
+            .unwrap();
+        assert_eq!(notice["requiresFreshInput"], !admitted);
+        assert_eq!(notice["messageId"], "initial");
+        assert_eq!(notice["attemptId"], "fixture-attempt");
         assert_eq!(delivered(&events, "initial"), steering || admitted);
         if marker == "fixture:acp-permission-on-stop" {
             let outcome =

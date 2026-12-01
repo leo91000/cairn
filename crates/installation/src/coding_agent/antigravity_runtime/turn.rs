@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -31,6 +31,8 @@ const LINE_LIMIT: usize = 16_000_000;
 pub(super) const ANSWER_LIMIT: usize = 8_000_000;
 // Every answer byte can expand to six JSON bytes. Allow room for the turn's metadata.
 const RECEIPT_LIMIT: usize = 6 * ANSWER_LIMIT + 8_000_000;
+const ACP_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+const ACP_SNAPSHOT_BUDGET: usize = 16_000_000;
 const STOPPED: &str = "Antigravity execution stopped.";
 /// The fresh native HOME of a plan turn, inside the run's native state.
 pub(crate) const PLAN_HOME: &str = "plan-turn";
@@ -660,6 +662,9 @@ struct Turn<'a> {
     replayable: bool,
     paid_retry: bool,
     submission_started: bool,
+    stop_unconfirmed: &'a mut bool,
+    acp_snapshot_at: Option<Instant>,
+    acp_snapshot_bytes: usize,
     items: HashMap<i64, (String, String)>,
     started: HashSet<i64>,
     finished: HashSet<i64>,
@@ -741,6 +746,9 @@ impl Turn<'_> {
         if acp_admitted || chat_delivered {
             self.receipt.save(&self.receipt_path).await?;
         }
+        if acp_admitted {
+            *self.stop_unconfirmed = false;
+        }
         if chat_delivered {
             emit(
                 &self.events,
@@ -800,6 +808,8 @@ impl Turn<'_> {
             return Err(Error::bad_gateway(STOPPED));
         }
         self.submission_started = true;
+        *self.stop_unconfirmed =
+            acp_prompt.is_some() && !self.receipt.operational_notices.contains(id);
         match &mut self.transport {
             Transport::Headless(stdin) => {
                 let mut line = serde_json::to_vec(&json!({
@@ -918,14 +928,35 @@ impl Turn<'_> {
                 "Antigravity response exceeded the supported limit.",
             ));
         }
-        let content = entry.1.clone();
-        let Some(item) = step_item(&id, step, &content) else {
-            return Ok(());
-        };
         let done = matches!(
             text(step, "state"),
             "DONE" | "ERROR" | "CANCELED" | "CANCELLED"
         );
+        let acp_preview = matches!(self.transport, Transport::Acp(_))
+            && step["step_type"] == "agent_response"
+            && !done;
+        if acp_preview
+            && self.started.contains(&index)
+            && self
+                .acp_snapshot_at
+                .is_some_and(|last| last.elapsed() < ACP_SNAPSHOT_INTERVAL)
+        {
+            return Ok(());
+        }
+        let content = entry.1.clone();
+        let Some(item) = step_item(&id, step, &content) else {
+            return Ok(());
+        };
+        if acp_preview {
+            // These are cumulative snapshots. Reserve the complete answer for
+            // terminal publication without forwarding every intermediate copy.
+            let bytes = serde_json::to_vec(&item)?.len() + 64;
+            if self.acp_snapshot_bytes + bytes > ACP_SNAPSHOT_BUDGET {
+                return Ok(());
+            }
+            self.acp_snapshot_bytes += bytes;
+            self.acp_snapshot_at = Some(Instant::now());
+        }
         if step["step_type"] == "agent_response" && content.is_empty() && done {
             // A response step that only carried tool calls has nothing to show.
             self.finished.insert(index);
@@ -1132,14 +1163,18 @@ pub async fn run(
     let retry_authorized = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default() > 0
         && plan["antigravityRetryAuthorized"] == true;
     let mut submitted = false;
+    let mut stop_unconfirmed = false;
+    let attempt = plan["attemptId"].clone();
+    let message = plan["execution"]["messageId"].clone();
     let result = {
         let execution = execute(
             config,
             plan,
-            events,
+            events.clone(),
             cancel.clone(),
             retry_authorized,
             &mut submitted,
+            &mut stop_unconfirmed,
         );
         tokio::pin!(execution);
         tokio::select! {
@@ -1151,6 +1186,15 @@ pub async fn run(
             }
         }
     };
+    if cancel.is_cancelled() {
+        let event = json!({
+            "type": "antigravity.stop_disposition",
+            "attemptId": attempt,
+            "messageId": message,
+            "requiresFreshInput": stop_unconfirmed,
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(100), emit(&events, event)).await;
+    }
     result.map_err(|mut error| {
         if retry_authorized
             && !submitted
@@ -1193,6 +1237,7 @@ async fn execute(
     cancel: CancellationToken,
     retry_authorized: bool,
     submitted: &mut bool,
+    stop_unconfirmed: &mut bool,
 ) -> Result<()> {
     if plan["sandbox"] != "yolo" && plan["planning"] != true {
         return Err(Error::bad(
@@ -1496,6 +1541,9 @@ async fn execute(
             replayable,
             paid_retry: retry_authorized,
             submission_started: false,
+            stop_unconfirmed,
+            acp_snapshot_at: None,
+            acp_snapshot_bytes: 0,
             receipt: std::mem::take(&mut receipt),
             receipt_path: receipt_path.clone(),
             unconfirmed: VecDeque::new(),
@@ -1778,15 +1826,6 @@ async fn drive_acp(
                     && let Some(id) = turn.unconfirmed.pop_front()
                 {
                     turn.deliver(&id).await?;
-                }
-                if turn.receipt.pending_acp_admission.as_ref().is_some_and(|id| {
-                    !turn.receipt.operational_notices.contains(id)
-                }) {
-                    emit(&turn.events, json!({
-                        "type": "antigravity.stop_unconfirmed",
-                        "attemptId": turn.plan["attemptId"],
-                        "messageId": turn.receipt.message_id,
-                    })).await?;
                 }
                 for step in drain.steps {
                     turn.on_step(&step).await?;

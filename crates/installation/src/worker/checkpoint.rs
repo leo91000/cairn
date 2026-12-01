@@ -148,6 +148,9 @@ pub struct RunCheckpoint {
     /// A terminated Antigravity turn with steering can only continue with a new input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_fresh_input_for: Option<String>,
+    /// Attempt whose adapter reported its input disposition on Stop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_stop_observed_for: Option<String>,
     /// This automatic retry was admitted and may have submitted its turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_paid_turn: Option<String>,
@@ -601,6 +604,26 @@ impl RunCheckpoint {
 
     pub(crate) fn antigravity_replay_refused_for(&self, run: &Value) -> bool {
         self.antigravity_replay_refused(antigravity_execution_id(run))
+    }
+
+    pub(super) fn fence_unobserved_antigravity_stop(&mut self, turn: Option<&str>) -> bool {
+        let Some(turn) = turn else {
+            return false;
+        };
+        if self.antigravity_controller_turn.is_none()
+            || self.launched_turn.as_deref() != Some(turn)
+            || self.start_rejected == Some(true)
+            || self.completed()
+            || self.antigravity_fresh_input_for.as_deref() == Some(turn)
+            || self.progress.as_ref().is_some_and(|progress| {
+                self.antigravity_stop_observed_for.as_deref()
+                    == Some(progress.execution_id.as_str())
+            })
+        {
+            return false;
+        }
+        self.antigravity_fresh_input_for = Some(turn.into());
+        true
     }
 
     pub(crate) fn antigravity_replay_refused_in(db: &Db<'_>, run: &Value) -> Result<bool> {

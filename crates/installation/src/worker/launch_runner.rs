@@ -1254,6 +1254,19 @@ impl Execution<'_> {
                     status
                 };
                 patch.status = Some(status);
+                if status == RunStatus::Cancelled
+                    && let Some(mut saved) = RunCheckpoint::load_in(db, &id)?
+                    && saved.fence_unobserved_antigravity_stop(
+                        super::super::checkpoint::antigravity_execution_id(&current),
+                    )
+                {
+                    saved.store_in(db, &id)?;
+                    let message =
+                        format!("Run stopped. {}", crate::antigravity::FRESH_INPUT_MESSAGE);
+                    patch.resume_available = Some(false);
+                    patch.summary = Some(message.clone());
+                    patch.error = Some(Some(message));
+                }
                 if status == RunStatus::Succeeded {
                     crate::chats::keep_reply_after_compaction(&current, &mut patch)?;
                 }

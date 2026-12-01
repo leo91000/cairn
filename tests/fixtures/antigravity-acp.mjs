@@ -62,6 +62,15 @@ async function main() {
           continue
         }
 
+        if (text.includes('fixture:many-acp-answer-chunks')) {
+          for (let i = 0; i < 2500; i++) {
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a'.repeat(50) } })
+          }
+
+          respond({ stopReason: 'end_turn' })
+          continue
+        }
+
         if (text.includes('fixture:acp-stderr-quota-end-turn')) {
           process.stderr.write(`AGY_ERROR: ${JSON.stringify({ ...capacity, reason: 'QUOTA_EXHAUSTED' })}\n`)
           respond({ stopReason: 'end_turn' })

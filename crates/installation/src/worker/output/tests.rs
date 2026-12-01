@@ -51,9 +51,10 @@ async fn an_unconfirmed_antigravity_stop_disables_resume_for_the_current_attempt
             &Output::new(
                 false,
                 json!({
-                    "type": "antigravity.stop_unconfirmed",
+                    "type": "antigravity.stop_disposition",
                     "attemptId": execution,
                     "messageId": message,
+                    "requiresFreshInput": true,
                 })
                 .to_string(),
             ),
@@ -97,6 +98,78 @@ async fn an_unconfirmed_antigravity_stop_disables_resume_for_the_current_attempt
         .await
         .unwrap_err();
     assert_eq!(error.message, crate::antigravity::FRESH_INPUT_MESSAGE);
+}
+
+#[tokio::test]
+async fn managed_antigravity_stop_requires_disposition_before_resume() {
+    for observed in [false, true] {
+        let mut f = Fixture::new().await;
+        f.bind_progress().await;
+        f.checkpoint
+            .update(|saved| {
+                saved.record_launch(Some("progress-turn".into()));
+                saved.antigravity_controller_turn = Some("controller-turn".into());
+            })
+            .await
+            .unwrap();
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Running),
+                    session_id: Some(Some("saved-session".into())),
+                    resume_available: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        if observed {
+            record(
+                &f.service,
+                &Output::new(
+                    false,
+                    json!({
+                        "type": "antigravity.stop_disposition", "attemptId": "progress-execution",
+                        "messageId": "progress-turn", "requiresFreshInput": false,
+                    })
+                    .to_string(),
+                ),
+                &f.checkpoint,
+                Attempt {
+                    antigravity_adapter: true,
+                    ..Attempt::default()
+                },
+                &[],
+                &mut f.log_total,
+                &mut f.activity,
+            )
+            .await
+            .unwrap();
+        }
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        crate::worker::execution::record_failure_fixture(
+            &f.service,
+            &f.checkpoint,
+            &cancel,
+            &crate::error::Error::unavailable("Execution stopped."),
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let run = f.service.store.run(&f.id).await.unwrap();
+        assert_eq!(run["status"], "cancelled");
+        assert_eq!(run["resumeAvailable"], observed);
+        let saved = f.checkpoint.snapshot().await;
+        assert_eq!(
+            saved.antigravity_replay_refused(Some("progress-turn")),
+            !observed
+        );
+    }
 }
 
 #[tokio::test]

@@ -581,6 +581,9 @@ async fn record_failure_for_revision(
                 RunStatus::Failed
             };
             let turn = super::checkpoint::antigravity_execution_id(&run.boundary).or(Some(&id));
+            if cancelled {
+                saved.fence_unobserved_antigravity_stop(turn);
+            }
             let replay_refused = saved.antigravity_replay_refused(turn);
             let message = if cancelled && replay_refused {
                 "Run stopped. Send a new message to continue."
