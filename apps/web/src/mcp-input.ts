@@ -205,6 +205,12 @@ function packageOption(arg: string): InterpreterOption | undefined {
     return 'switch'
 }
 
+function pnpmOption(arg: string): InterpreterOption | undefined {
+  if (arg === '-r' || arg === '--recursive')
+    return 'switch'
+  return packageOption(arg)
+}
+
 const TSX_WATCH_VALUE_OPTIONS = new Set(['--include', '--exclude', '--ignore', '--tsconfig'])
 
 function tsxWatchOption(arg: string): InterpreterOption | undefined {
@@ -258,18 +264,22 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
     return known ? tokens.slice(0, target + 2) : tokens
   }
 
-  const subcommand = PROGRAM_SUBCOMMANDS.get(launcher)?.includes(args[0] ?? '')
-  if (subcommand || PROGRAM_LAUNCHERS.has(launcher)) {
-    const start = subcommand ? 1 : 0
-    const tsxWatch = launcher === 'tsx' && subcommand
-    const offset = programArgumentIndex(args.slice(start), tsxWatch ? tsxWatchOption : packageOption)
+  const subcommandIndex = launcher === 'pnpm' ? programArgumentIndex(args, pnpmOption) : 0
+  const subcommand = args[subcommandIndex] ?? ''
+  const hasSubcommand = PROGRAM_SUBCOMMANDS.get(launcher)?.includes(subcommand)
+  if (hasSubcommand || PROGRAM_LAUNCHERS.has(launcher)) {
+    const start = hasSubcommand ? subcommandIndex + 1 : 0
+    const tsxWatch = launcher === 'tsx' && hasSubcommand
+    const option = tsxWatch ? tsxWatchOption : launcher === 'pnpm' ? pnpmOption : packageOption
+    const offset = programArgumentIndex(args.slice(start), option)
     const target = start + offset
     if (offset >= 0 && target < args.length && !delegatesProgram(args[target]!)) {
       const tail = args.slice(target + 1)
       if (!tsxWatch && tail[0] && delegatesProgram(tail[0]))
         return tokens
-      // npx forwards the arguments after its first positional to the selected program.
-      for (const arg of tsxWatch || launcher === 'npx' ? [] : tail) {
+      // These launchers forward the arguments after the program to that program.
+      const forwardsArguments = tsxWatch || launcher === 'npx' || (launcher === 'pnpm' && subcommand === 'exec')
+      for (const arg of forwardsArguments ? [] : tail) {
         if (arg === '--')
           break
         const name = arg.split('=', 1)[0]!
@@ -302,6 +312,7 @@ const PROGRAM_ENVIRONMENT = new Set([
   'VIRTUAL_ENV',
   'CONDA_PREFIX',
   'CLASSPATH',
+  'TSX_TSCONFIG_PATH',
   'JAVA_TOOL_OPTIONS',
   'JDK_JAVA_OPTIONS',
   'HTTP_PROXY',

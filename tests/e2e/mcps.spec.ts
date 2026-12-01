@@ -1966,6 +1966,19 @@ test('editing a pasted command keeps edits to unchanged environment assignments'
   await expect(value).toHaveValue('')
   await expect(dialog.getByLabel('Variable 3 value')).toHaveValue('hand-added-fixture')
   await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+
+  await paste.fill('SERVICE_KEY=<TOKEN> pnpm --filter=alpha exec service-mcp --config=local.json')
+  await value.fill('typed-for-workspace-fixture')
+  await paste.fill('SERVICE_KEY=<TOKEN> pnpm --filter=alpha exec service-mcp --config=other.json')
+  await expect(value).toHaveValue('typed-for-workspace-fixture')
+  await paste.fill('SERVICE_KEY=<TOKEN> pnpm --filter=beta exec service-mcp --config=other.json')
+  await expect(value).toHaveValue('')
+
+  await paste.fill('SERVICE_KEY=<TOKEN> TSX_TSCONFIG_PATH=/opt/a/tsconfig.json tsx watch ./server.ts')
+  await value.fill('typed-for-tsx-fixture')
+  await paste.fill('SERVICE_KEY=<TOKEN> TSX_TSCONFIG_PATH=/opt/b/tsconfig.json tsx watch ./server.ts')
+  await expect(value).toHaveValue('')
+  await expect(dialog.getByLabel('Variable 3 value')).toHaveValue('hand-added-fixture')
 })
 
 for (const kind of ['command', 'configuration'] as const) {

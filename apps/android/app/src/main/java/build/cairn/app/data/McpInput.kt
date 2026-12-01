@@ -428,6 +428,11 @@ private fun packageOption(arg: String): InterpreterOption? {
     return if (arg in PACKAGE_SWITCHES) InterpreterOption.Switch else null
 }
 
+private fun pnpmOption(arg: String): InterpreterOption? {
+    if (arg == "-r" || arg == "--recursive") return InterpreterOption.Switch
+    return packageOption(arg)
+}
+
 private val TSX_WATCH_VALUE_OPTIONS = setOf("--include", "--exclude", "--ignore", "--tsconfig")
 
 private fun tsxWatchOption(arg: String): InterpreterOption? {
@@ -487,20 +492,28 @@ private fun commandArguments(server: McpDraft): List<String> {
                 (!python || !pythonModuleDelegates(server.args, target))
         return if (known) tokens.take(target + 2) else tokens
     }
-    val subcommand =
-        PROGRAM_SUBCOMMANDS[launcher]?.contains(server.args.firstOrNull().orEmpty()) == true
-    if (subcommand || launcher in PROGRAM_LAUNCHERS) {
-        val start = if (subcommand) 1 else 0
-        val tsxWatch = launcher == "tsx" && subcommand
-        val option = if (tsxWatch) ::tsxWatchOption else ::packageOption
+    val subcommandIndex =
+        if (launcher == "pnpm") programArgumentIndex(server.args, ::pnpmOption) else 0
+    val subcommand = server.args.getOrNull(subcommandIndex).orEmpty()
+    val hasSubcommand = PROGRAM_SUBCOMMANDS[launcher]?.contains(subcommand) == true
+    if (hasSubcommand || launcher in PROGRAM_LAUNCHERS) {
+        val start = if (hasSubcommand) subcommandIndex + 1 else 0
+        val tsxWatch = launcher == "tsx" && hasSubcommand
+        val option =
+            when {
+                tsxWatch -> ::tsxWatchOption
+                launcher == "pnpm" -> ::pnpmOption
+                else -> ::packageOption
+            }
         val offset = programArgumentIndex(server.args.drop(start), option)
         val target = start + offset
         if (offset >= 0 && target < server.args.size && !delegatesProgram(server.args[target])) {
             val tail = server.args.drop(target + 1)
             if (!tsxWatch && tail.firstOrNull()?.let(::delegatesProgram) == true) return tokens
-            // npx forwards the arguments after its first positional to the selected program.
-            val lateOptions =
-                if (tsxWatch || launcher == "npx") emptyList() else tail.takeWhile { it != "--" }
+            // These launchers forward the arguments after the program to that program.
+            val forwardsArguments =
+                tsxWatch || launcher == "npx" || (launcher == "pnpm" && subcommand == "exec")
+            val lateOptions = if (forwardsArguments) emptyList() else tail.takeWhile { it != "--" }
             if (
                 lateOptions.none { arg ->
                     val name = arg.substringBefore('=')
@@ -530,6 +543,7 @@ private val PROGRAM_ENVIRONMENT =
         "VIRTUAL_ENV",
         "CONDA_PREFIX",
         "CLASSPATH",
+        "TSX_TSCONFIG_PATH",
         "JAVA_TOOL_OPTIONS",
         "JDK_JAVA_OPTIONS",
         "HTTP_PROXY",

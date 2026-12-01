@@ -77,6 +77,18 @@ class McpInputTest {
                 program("npx -y --package=beta mcp-server")
         )
         assertEquals(
+            program("pnpm exec service-mcp --config=alpha"),
+            program("pnpm exec service-mcp --config=beta"),
+        )
+        assertEquals(
+            program("pnpm -r --filter=alpha exec service-mcp --config=alpha"),
+            program("pnpm -r --filter=alpha exec service-mcp --config=beta"),
+        )
+        assertFalse(
+            program("pnpm --filter=alpha exec service-mcp") ==
+                program("pnpm --filter=beta exec service-mcp")
+        )
+        assertEquals(
             program("npm exec --package=alpha -- mcp-server --first"),
             program("npm exec --package=alpha -- mcp-server --second"),
         )
@@ -147,6 +159,10 @@ class McpInputTest {
         assertFalse(
             program("tsx watch ./first.ts --mode alpha") ==
                 program("tsx watch ./second.ts --mode alpha")
+        )
+        assertFalse(
+            program("TSX_TSCONFIG_PATH=/opt/a/tsconfig.json tsx watch ./server.ts") ==
+                program("TSX_TSCONFIG_PATH=/opt/b/tsconfig.json tsx watch ./server.ts")
         )
         assertEquals(
             program("tsx watch --include config.json ./first.ts --mode alpha"),
