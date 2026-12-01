@@ -38,11 +38,11 @@ fun mergeCommandVariables(
     return parsed.map { variable ->
         val previousValue = pastedValues[variable.key]
         val draft = typed[variable.key]
+        if (variable.missing && draft?.pasted == false) return@map draft.copy(key = variable.key)
         val keep =
-            (previousValue != null &&
+            previousValue != null &&
                 previousValue.value == variable.value &&
-                previousValue.missing == variable.missing) ||
-                (previousValue == null && variable.missing && draft?.pasted == false)
+                previousValue.missing == variable.missing
         val value = if (keep) draft?.value ?: variable.value else variable.value
         variable.copy(
             value = value,
@@ -208,15 +208,72 @@ private fun packageArgumentIndex(tokens: List<String>): Int =
     } ?: -1
 
 private val PROGRAM_LAUNCHERS =
-    setOf("npx", "pnpx", "bunx", "uvx", "node", "nodejs", "python", "python3")
+    setOf(
+        "npx",
+        "pnpx",
+        "bunx",
+        "uvx",
+        "node",
+        "nodejs",
+        "ruby",
+        "perl",
+        "php",
+        "lua",
+        "tsx",
+        "ts-node",
+    )
+private val PROGRAM_SUBCOMMANDS =
+    mapOf(
+        "pnpm" to setOf("dlx", "exec"),
+        "npm" to setOf("exec"),
+        "yarn" to setOf("dlx", "exec"),
+        "bun" to setOf("x"),
+        "uv" to setOf("run"),
+        "pipx" to setOf("run"),
+        "deno" to setOf("run"),
+    )
+private val OPAQUE_LAUNCHERS =
+    setOf(
+        "bash",
+        "busybox",
+        "cmd",
+        "command",
+        "csh",
+        "dash",
+        "doas",
+        "dotnet",
+        "env",
+        "fish",
+        "java",
+        "ksh",
+        "pwsh",
+        "sh",
+        "ssh",
+        "stdbuf",
+        "sudo",
+        "time",
+        "timeout",
+        "xargs",
+        "zsh",
+    )
+private val PYTHON_EXECUTABLE = Regex("python(?:\\d+(?:\\.\\d+)*)?")
 
 /** Preserve pasted credentials only when we can identify the same executable or script. */
 internal fun commandProgram(server: McpDraft): List<String> {
     val tokens = listOf(server.command) + server.args
     val launcher = server.command.substringAfterLast('/').lowercase()
-    val target =
-        if (launcher in PROGRAM_LAUNCHERS) packageArgumentIndex(listOf("") + server.args) else -1
-    return if (target > 0) tokens.take(target + 1) else tokens
+    val launchesProgram =
+        launcher in PROGRAM_LAUNCHERS ||
+            PYTHON_EXECUTABLE.matches(launcher) ||
+            PROGRAM_SUBCOMMANDS[launcher]?.contains(server.args.firstOrNull().orEmpty()) == true
+    if (launchesProgram) {
+        val target = packageArgumentIndex(listOf("") + server.args)
+        return if (target > 0) tokens.take(target + 1) else tokens
+    }
+
+    // An opaque launcher can select a target anywhere in its arguments.
+    return if (launcher in RUNNERS || launcher in OPAQUE_LAUNCHERS) tokens
+    else listOf(server.command)
 }
 
 private fun packageName(command: String, args: List<String>): String {

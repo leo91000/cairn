@@ -486,17 +486,7 @@ internal fun McpAddSheet(
             lastNetworkProbe = null
             return@LaunchedEffect
         }
-        val raw = buildString {
-            append(server.transport)
-            append('\u0000')
-            append(server.url)
-            append('\u0000')
-            append(server.command)
-            append('\u0000')
-            append(server.args.joinToString("\u0000"))
-            append('\u0000')
-            append(server.env.joinToString("\u0000") { "${it.key}=${it.value}" })
-        }
+        val raw = wireJson.encodeToString(McpDraft.serializer(), server)
         // A process-local key also protects low-entropy credentials from guessing.
         val signature = pasteIdentity(raw, confidentialPaste)
         if (appliedSingle == signature) {
@@ -744,7 +734,11 @@ internal fun McpAddSheet(
 
     val testsCommands = single?.transport == "stdio" || selected.any { it.transport == "stdio" }
     val duplicateSingle = hasDuplicateEnvironment(env)
-    val missingSingle = env.count { it.key.isNotBlank() && it.missing && it.value.isEmpty() }
+    val requiredVariables = single?.env.orEmpty().filter { it.missing }.map { it.key }.toSet()
+    val missingSingle = env.count {
+        val key = it.key.trim()
+        key.isNotEmpty() && it.value.isEmpty() && (it.missing || key in requiredVariables)
+    }
     val missingConfig = selected.sumOf { it.missing(configProbeFor(it)) }
     // The detected sign-in decides what is saved for each server: wait for it.
     val probingConfig = selected.any(::configProbingFor)

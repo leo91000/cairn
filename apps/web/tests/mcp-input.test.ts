@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  commandProgram,
   formatMcpCommand,
   isPlaceholder,
   limitMcpName,
@@ -8,6 +9,21 @@ import {
   scopeWords,
   splitCommand,
 } from '../src/mcp-input'
+
+it('distinguishes command programs while allowing flag edits on the same target', () => {
+  function program(line: string) {
+    const parsed = parseMcpInput(line)
+    if (parsed.kind !== 'command')
+      throw new Error('Expected a command')
+    return commandProgram(parsed.draft)
+  }
+
+  expect(program('pnpm dlx @example/mcp --first')).toBe(program('pnpm dlx @example/mcp --second'))
+  expect(program('pnpm dlx @example/other --first')).not.toBe(program('pnpm dlx @example/mcp --first'))
+  expect(program('my-mcp-server --first')).toBe(program('my-mcp-server --second'))
+  expect(program('node first.js --flag')).not.toBe(program('node second.js --flag'))
+  expect(program('sh -c \'first\' --flag')).not.toBe(program('sh -c \'second\' --flag'))
+})
 
 describe('parseMcpInput', () => {
   it('requests a missing bearer token when the pasted header contains only its scheme', () => {

@@ -314,8 +314,9 @@ watch(() => JSON.stringify(single.value), (_, previous) => {
       ...server.env.map((variable) => {
         const previousValue = pastedValues.get(variable.key)
         const draft = typed.get(variable.key)
+        if (variable.missing && draft && !draft.pasted)
+          return { ...draft, key: variable.key }
         const keep = (previousValue?.value === variable.value && previousValue.missing === variable.missing)
-          || (previousValue === undefined && variable.missing && draft && !draft.pasted)
         const value = keep ? draft?.value ?? variable.value : variable.value
         return { ...variable, value, pasted: true }
       }),
@@ -608,7 +609,13 @@ const choices = computed(() => [
   },
 ])
 
-const missingSingle = computed(() => env.value.filter(variable => variable.key.trim() && variable.missing && !variable.value).length)
+const missingSingle = computed(() => {
+  const required = new Set(single.value?.env.filter(variable => variable.missing).map(variable => variable.key))
+  return env.value.filter((variable) => {
+    const key = variable.key.trim()
+    return key && !variable.value && (variable.missing || required.has(key))
+  }).length
+})
 const duplicateSingle = computed(() => hasDuplicateEnvironment(env.value))
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && canImport(server)))
 const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))

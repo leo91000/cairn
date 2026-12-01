@@ -15,6 +15,22 @@ import org.junit.Test
 /** Mirrors apps/web/tests/mcp-input.test.ts case for case. */
 class McpInputTest {
     @Test
+    fun commandProgramIgnoresFlagsOfTheSameTarget() {
+        fun program(line: String) = commandProgram((parseMcpInput(line) as McpPaste.Command).draft)
+
+        assertEquals(
+            program("pnpm dlx @example/mcp --first"),
+            program("pnpm dlx @example/mcp --second"),
+        )
+        assertFalse(
+            program("pnpm dlx @example/other --first") == program("pnpm dlx @example/mcp --first")
+        )
+        assertEquals(program("my-mcp-server --first"), program("my-mcp-server --second"))
+        assertFalse(program("node first.js --flag") == program("node second.js --flag"))
+        assertFalse(program("sh -c 'first' --flag") == program("sh -c 'second' --flag"))
+    }
+
+    @Test
     fun largeNonsecretImportsStayOutOfSavedState() {
         val args = List(100) { "\"" + "a".repeat(4000) + "\"" }.joinToString(",")
         val text = """{"mcpServers":{"large":{"command":"node","args":[$args]}}}"""

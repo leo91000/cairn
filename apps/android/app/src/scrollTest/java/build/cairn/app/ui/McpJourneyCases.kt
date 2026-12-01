@@ -2478,6 +2478,11 @@ abstract class McpJourneyCases {
                 .performTextInput("EXTRA")
             compose.onNodeWithText("Valeur de EXTRA").performScrollTo().performTextInput("y")
 
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextReplacement("EXTRA=<TOKEN> npx other-package")
+            waitForText("Other Package")
+            compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
             compose.onNodeWithTag("mcp-paste").performTextClearance()
             compose.onNodeWithTag("mcp-paste").performTextInput("npx @playwright/mcp")
             waitForText("Playwright")
@@ -3445,6 +3450,26 @@ abstract class McpJourneyCases {
             val created = fixture.bodies("POST /mcps").single()
             assertEquals(JsonPrimitive("python"), created["command"])
             assertEquals(buildJsonObject { put("SERVICE_KEY", "new-fixture") }, created["env"])
+        }
+
+    @Test
+    fun anEmptyAssignmentAndARequiredPlaceholderHaveDifferentValidation() =
+        journey("mcps", mcps = listOf(files)) { _, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            val paste = compose.onNodeWithTag("mcp-paste")
+            val add = compose.onNodeWithText("Ajouter et tester")
+            paste.performTextInput("SERVICE_KEY= node script.js")
+            waitForText("Valeur de SERVICE_KEY")
+            add.assertIsEnabled()
+
+            paste.performTextReplacement("SERVICE_KEY=<TOKEN> node script.js")
+            waitForText("Valeur de SERVICE_KEY · stockée chiffrée")
+            add.assertIsNotEnabled()
+            paste.performTextReplacement("SERVICE_KEY= node script.js")
+            waitForText("Valeur de SERVICE_KEY")
+            add.assertIsEnabled()
         }
 
     @Test

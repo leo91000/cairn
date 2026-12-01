@@ -1899,6 +1899,29 @@ test('editing a pasted command keeps edits to unchanged environment assignments'
   await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeEnabled()
 })
 
+test('a pasted placeholder can borrow a manual value without owning its row', async ({ page }) => {
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  await paste.fill('node first.js')
+  await dialog.getByRole('button', { name: 'Add variable' }).click()
+  await dialog.getByLabel('Variable 1 name').fill('SERVICE_KEY')
+  const value = dialog.getByLabel('Variable 1 value')
+  await value.fill('hand-added-fixture')
+
+  await paste.fill('SERVICE_KEY=<TOKEN> node second.js')
+  await expect(value).toHaveValue('hand-added-fixture')
+  await value.clear()
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+  await value.fill('hand-added-fixture')
+  await paste.fill('node third.js')
+  await expect(dialog.getByLabel('Variable 1 name')).toHaveValue('SERVICE_KEY')
+  await expect(value).toHaveValue('hand-added-fixture')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeEnabled()
+})
+
 test('pasted endpoints and commands mark unresolved values before probing or adding', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const probes: string[] = []

@@ -119,16 +119,32 @@ function packageArgumentIndex(tokens: string[]) {
   })
 }
 
-const PROGRAM_LAUNCHERS = new Set(['npx', 'pnpx', 'bunx', 'uvx', 'node', 'nodejs', 'python', 'python3'])
+const PROGRAM_LAUNCHERS = new Set(['npx', 'pnpx', 'bunx', 'uvx', 'node', 'nodejs', 'ruby', 'perl', 'php', 'lua', 'tsx', 'ts-node'])
+const PROGRAM_SUBCOMMANDS = new Map([
+  ['pnpm', ['dlx', 'exec']],
+  ['npm', ['exec']],
+  ['yarn', ['dlx', 'exec']],
+  ['bun', ['x']],
+  ['uv', ['run']],
+  ['pipx', ['run']],
+  ['deno', ['run']],
+])
+const OPAQUE_LAUNCHERS = new Set(['bash', 'busybox', 'cmd', 'command', 'csh', 'dash', 'doas', 'dotnet', 'env', 'fish', 'java', 'ksh', 'pwsh', 'sh', 'ssh', 'stdbuf', 'sudo', 'time', 'timeout', 'xargs', 'zsh'])
 
 /** Preserve pasted credentials only when we can identify the same executable or script. */
 export function commandProgram({ command, args }: Pick<McpDraft, 'command' | 'args'>) {
   const tokens = [command, ...args]
   const launcher = command.split('/').at(-1)?.toLowerCase() ?? ''
-  const target = PROGRAM_LAUNCHERS.has(launcher) ? packageArgumentIndex(['', ...args]) : -1
-  // These launchers pass options after the program to that program. For other
-  // commands or ambiguous forms, compare the complete argument list.
-  return JSON.stringify(target > 0 ? tokens.slice(0, target + 1) : tokens)
+  const launchesProgram = PROGRAM_LAUNCHERS.has(launcher)
+    || /^python(?:\d+(?:\.\d+)*)?$/.test(launcher)
+    || PROGRAM_SUBCOMMANDS.get(launcher)?.includes(args[0] ?? '')
+  if (launchesProgram) {
+    const target = packageArgumentIndex(['', ...args])
+    return JSON.stringify(target > 0 ? tokens.slice(0, target + 1) : tokens)
+  }
+
+  // An opaque launcher can select a target anywhere in its arguments.
+  return JSON.stringify(RUNNERS.has(launcher) || OPAQUE_LAUNCHERS.has(launcher) ? tokens : [command])
 }
 
 function packageName(command: string, args: string[]) {
