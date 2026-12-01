@@ -862,7 +862,7 @@ internal fun McpAddSheet(
                     else -> true
                 })
     val signsIn = parsed is McpPaste.Url && (pendingSingle?.input?.auth ?: auth) == "oauth"
-    val otherSignInPending = rememberMcpSignInId(vm) != null
+    val otherSignInPending = rememberMcpSignIn(vm)?.id != null
     val submitLabel =
         when {
             parsed is McpPaste.Config ->

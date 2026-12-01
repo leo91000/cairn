@@ -351,12 +351,12 @@ internal suspend fun CairnViewModel.cancelMcpSignIn(id: String) {
     refresh()
 }
 
-/** Checks a browser sign-in in progress. Both MCP destinations share one pending attempt. */
-internal suspend fun CairnViewModel.signInOutcome(id: String): Pair<String, NoticeTone>? {
-    val attempt = mcpSignIn.value?.takeIf { it.id == id } ?: return null
-    if (!mcpSignInLock.tryLock()) return null
+/** Checks a browser sign-in in progress. Both MCP destinations share its attempt and outcome. */
+private suspend fun CairnViewModel.checkMcpSignIn(attempt: McpSignIn) {
+    val id = attempt.id ?: return
+    if (!mcpSignInLock.tryLock()) return
     try {
-        if (mcpSignIn.value !== attempt) return null
+        if (mcpSignIn.value !== attempt) return
         val target = api
         val result =
             try {
@@ -365,19 +365,30 @@ internal suspend fun CairnViewModel.signInOutcome(id: String): Pair<String, Noti
                 if (e.status != 404) throw e
                 null
             }
-        if (result?.pending == true || !isCurrentMcpTarget(target)) return null
-        if (!mcpSignIn.compareAndSet(attempt, attempt.settled())) return null
-        fenceMcpRefresh()
-        if (result == null) return "Cette connexion n’est plus disponible." to NoticeTone.WARNING
-        return when (result.result) {
-            "connected" -> "MCP connecté." to NoticeTone.SUCCESS
-            "denied" -> "Autorisation annulée." to NoticeTone.WARNING
-            else -> "Autorisation expirée ou échouée. Réessayez la connexion." to NoticeTone.ERROR
-        }
+        if (result?.pending == true || !isCurrentMcpTarget(target)) return
+
+        val outcome =
+            when {
+                result == null -> McpSignIn.Result.MISSING
+                result.result == "connected" -> McpSignIn.Result.CONNECTED
+                result.result == "denied" -> McpSignIn.Result.DENIED
+                else -> McpSignIn.Result.FAILED
+            }
+        val settled = McpSignIn(null, attempt.pollKey, McpSignIn.Outcome(id, outcome))
+        if (mcpSignIn.compareAndSet(attempt, settled)) fenceMcpRefresh()
     } finally {
         mcpSignInLock.unlock()
     }
 }
+
+private fun McpSignIn.Result.notice() =
+    when (this) {
+        McpSignIn.Result.MISSING -> "Cette connexion n’est plus disponible." to NoticeTone.WARNING
+        McpSignIn.Result.CONNECTED -> "MCP connecté." to NoticeTone.SUCCESS
+        McpSignIn.Result.DENIED -> "Autorisation annulée." to NoticeTone.WARNING
+        McpSignIn.Result.FAILED ->
+            "Autorisation expirée ou échouée. Réessayez la connexion." to NoticeTone.ERROR
+    }
 
 @Composable
 internal fun PollMcpConnections(
@@ -389,16 +400,22 @@ internal fun PollMcpConnections(
 ) {
     // Start promptly for a new attempt. Settlement keeps this poll alive for its list read.
     Poll(destination to attempt?.pollKey) {
-        val id = attempt?.id
-        var outcome: Pair<String, NoticeTone>? = null
+        var settled: McpSignIn? = null
         try {
-            outcome = id?.let { vm.signInOutcome(it) }
+            attempt?.let { vm.checkMcpSignIn(it) }
+            // Only acknowledge outcomes observed before this read, even if another poll settles
+            // while it is in flight. Keeping the outcome in the ViewModel lets a resumed poll try.
+            settled = vm.mcpSignIn.value?.takeIf { it.pollKey === attempt?.pollKey }
             vm.refreshMcps()
             onLoaded()
         } catch (error: Exception) {
             vm.report(error)
         }
-        if (id != null && outcome != null) onSignInOutcome(id, outcome)
+
+        val outcome = settled?.outcome ?: return@Poll
+        if (vm.mcpSignIn.compareAndSet(settled, McpSignIn(null, settled.pollKey))) {
+            onSignInOutcome(outcome.connectionId, outcome.result.notice())
+        }
     }
 }
 

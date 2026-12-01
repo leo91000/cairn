@@ -18,6 +18,10 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
@@ -172,6 +176,10 @@ abstract class McpJourneyCases {
         val release = java.util.concurrent.CountDownLatch(1)
     }
 
+    private class McpLifecycleOwner : LifecycleOwner {
+        override val lifecycle = LifecycleRegistry(this)
+    }
+
     private class Fixture(initial: List<Mcp>) {
         @Volatile var focusedContent = false
         val mcps = CopyOnWriteArrayList(initial)
@@ -206,6 +214,7 @@ abstract class McpJourneyCases {
         @Volatile var frozenList: List<Mcp>? = null
         val holdNextList = java.util.concurrent.atomic.AtomicReference<HeldMcpList?>()
         var holdListAfterMissingCallback: HeldMcpList? = null
+        var lifecycleOwner: LifecycleOwner? = null
         /** Probes that wait for their latch before answering, by URL. */
         val heldProbes =
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
@@ -616,6 +625,8 @@ abstract class McpJourneyCases {
                     }
                     // Like a navigation entry: kept across configuration changes.
                     CompositionLocalProvider(
+                        LocalLifecycleOwner provides
+                            (fixture.lifecycleOwner ?: LocalLifecycleOwner.current),
                         androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner provides
                             owner,
                         LocalFocusMode provides { fixture.focusedContent = it },
@@ -992,12 +1003,15 @@ abstract class McpJourneyCases {
     @Test
     fun aDeletedConnectionDoesNotLeaveTheListWaitingForSignIn() {
         val held = HeldMcpList()
+        val owner = McpLifecycleOwner()
+        compose.runOnIdle { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
         journey(
             "mcps",
             mcps = listOf(linear, notes),
             prepare = {
                 holdCallback = true
                 holdListAfterMissingCallback = held
+                lifecycleOwner = owner
             },
         ) { fixture, _ ->
             try {
@@ -1011,7 +1025,9 @@ abstract class McpJourneyCases {
                     .onNodeWithText("Cette connexion n’est plus disponible.")
                     .assertDoesNotExist()
 
+                compose.runOnIdle { owner.lifecycle.currentState = Lifecycle.State.CREATED }
                 held.release.countDown()
+                compose.runOnIdle { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
                 waitForText("Cette connexion n’est plus disponible.")
                 compose.onNodeWithTag("mcp-${linear.id}").assertDoesNotExist()
                 compose.onNodeWithText("Tester").performClick()
