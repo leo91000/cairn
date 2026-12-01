@@ -177,7 +177,7 @@ test('claims an installation and sends after relay restarts and beacon session r
         automaticPresenceSimulation: true,
       },
     })
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Sign-in methods', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Add passkey', exact: true }).click()

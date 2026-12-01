@@ -38,7 +38,7 @@ export async function openSettings(page: Page, section?: string) {
 
 /** The account menu at the foot of the sidebar, or beside the installation on phones. */
 export async function openAccountMenu(page: Page) {
-  const account = page.getByRole('button', { name: 'Account', exact: true })
+  const account = page.getByRole('button', { name: /^Account(?::|$)/ })
   if (!await account.isVisible()) {
     const fil = page.getByRole('navigation', { name: 'Quick navigation' }).getByRole('link', { name: 'Fil', exact: true })
     if (await fil.isVisible())

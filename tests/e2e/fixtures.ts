@@ -278,7 +278,7 @@ async function withWorkspace(
     // cannot race the reload below.
     const initialAccountView = page.getByLabel('Email address')
       .or(page.getByRole('button', { name: 'Sign out', exact: true, includeHidden: true }))
-      .or(page.getByRole('button', { name: 'Account', exact: true, includeHidden: true }))
+      .or(page.getByRole('button', { name: /^Account(?::|$)/, includeHidden: true }))
     await expect(initialAccountView.first()).toBeAttached()
 
     // An authenticated root briefly renders Sign out before choosing its

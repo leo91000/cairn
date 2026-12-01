@@ -265,7 +265,7 @@ restarting each process. Build those binaries and the web bundle first.
 ## Current installation in the web application
 
 The beacon web entry point reuses the existing workspace views (Fil,
-conversations, Agents, Atelier and Settings). Browser routes are rooted at
+conversations, Rules, Runs, Agents and Settings). Browser routes are rooted at
 `/installations/{installation}/`; API requests, attachment/portrait/file reads
 and SSE connections use `/api/installations/{installation}/api/...`.
 The beacon account session provides authentication and CSRF; the web does

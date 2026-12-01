@@ -19,6 +19,7 @@ import {
   filScrollTop,
   filSearchFocused,
   filSearchOpen,
+  filSearchSelection,
   setFilSectionCollapsed,
   toggleFilSection,
 } from '../fil-view'
@@ -352,14 +353,30 @@ watch(() => props.active, async (active) => {
 
 let unmounting = false
 
+function captureFilterSelection() {
+  const input = filterInput.value
+  if (!input || input.selectionStart == null || input.selectionEnd == null)
+    return
+  filSearchSelection.value = {
+    start: input.selectionStart,
+    end: input.selectionEnd,
+    direction: input.selectionDirection ?? 'none',
+  }
+}
+
 function onFilterFocus() {
   filSearchFocused.value = true
+  captureFilterSelection()
 }
 
 function onFilterBlur() {
-  if (unmounting || !filterInput.value?.getClientRects().length)
+  if (unmounting || !filterInput.value?.getClientRects().length) {
+    captureFilterSelection()
     return
+  }
+
   filSearchFocused.value = false
+  filSearchSelection.value = null
   searchOpen.value = !!filter.value
 }
 
@@ -368,18 +385,27 @@ onMounted(async () => {
   document.addEventListener('keydown', key)
   if (!props.active) {
     filSearchFocused.value = false
+    filSearchSelection.value = null
     return
   }
 
   if (filSearchFocused.value && searching.value) {
     await nextTick()
-    filterInput.value?.focus()
-    const end = filter.value.length
-    filterInput.value?.setSelectionRange(end, end)
+    const input = filterInput.value
+    if (input) {
+      input.focus()
+      const selection = filSearchSelection.value
+      const length = filter.value.length
+      const start = selection ? Math.min(selection.start, length) : length
+      const end = selection ? Math.min(selection.end, length) : length
+      input.setSelectionRange(start, end, selection?.direction ?? 'none')
+    }
   }
 })
 onBeforeUnmount(() => {
   unmounting = true
+  if (filterInput.value && document.activeElement === filterInput.value)
+    captureFilterSelection()
   document.removeEventListener('keydown', key)
 })
 </script>
@@ -390,7 +416,7 @@ onBeforeUnmount(() => {
       <InstallationHeader v-if="!embedded" class="mb-4" />
       <div class="flex items-center gap-2" :class="embedded ? 'h-8 pl-2' : 'h-9'">
         <h2 v-if="embedded" class="text-[11px]! font-bold! uppercase tracking-[0.06em]">
-          <RouterLink to="/" class="text-subtle hover:text-ink" :aria-current="$route.path === '/' ? 'page' : undefined">
+          <RouterLink to="/" class="text-muted hover:text-ink" :aria-current="$route.path === '/' ? 'page' : undefined">
             Fil
           </RouterLink>
         </h2>
@@ -458,6 +484,10 @@ onBeforeUnmount(() => {
               @keydown.esc.stop="closeSearch"
               @focus="onFilterFocus"
               @blur="onFilterBlur"
+              @input="captureFilterSelection"
+              @select="captureFilterSelection"
+              @keyup="captureFilterSelection"
+              @mouseup="captureFilterSelection"
             >
             <button
               type="button"
@@ -473,6 +503,7 @@ onBeforeUnmount(() => {
     <div
       ref="listScroller"
       class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-10 [scrollbar-width:thin] phone:pb-32"
+      :class="{ 'short:flex-none short:overflow-visible': embedded }"
       role="region"
       aria-label="Conversations"
       @scroll.passive="onScroll"
@@ -504,7 +535,7 @@ onBeforeUnmount(() => {
           <button
             v-if="section.key === 'unread' && !section.collapsed"
             type="button"
-            class="ml-auto rounded-md px-1 text-[11px] font-medium text-subtle hover:text-ink"
+            class="ml-auto rounded-md px-1 text-[11px] font-medium text-muted hover:text-ink"
             @click="readAll(section.items)"
           >
             Mark read

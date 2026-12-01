@@ -209,7 +209,7 @@ isolatedWorkspaceTest('filtered Mark read acknowledges only visible matching unr
 isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays disabled while reading on phones', async ({ page, workspace }) => {
   test.setTimeout(120000)
   const { chat, failedChat, notes } = await seed(workspace)
-  for (let index = 0; index < 4; index++) {
+  for (let index = 0; index < 10; index++) {
     const extra = await workspace.api('/api/chats', 'POST', {})
     await workspace.api(`/api/chats/${extra.id}`, 'PUT', { title: `Extra recent ${index + 1}`, revision: extra.revision })
   }
@@ -235,26 +235,33 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
   expect(await unreadOf(workspace, notes.id)).toBe(true)
 
-  // Crossing 640 px in either direction while typing in the Fil filter keeps focus so 'c' types into the filter.
+  // Crossing 640 px in either direction preserves focus and text selection so typing replaces the selection instead of triggering shortcuts.
   await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
   const desktopFilter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
   await desktopFilter.fill('Weekly')
+  await desktopFilter.evaluate((el: HTMLInputElement) => el.setSelectionRange(0, 4, 'backward'))
   await expect(desktopFilter).toBeFocused()
   await page.setViewportSize({ width: 390, height: 844 })
   const phoneFilter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
   await expect(phoneFilter).toBeFocused()
+  expect(await phoneFilter.evaluate((el: HTMLInputElement) => ({
+    start: el.selectionStart,
+    end: el.selectionEnd,
+    direction: el.selectionDirection,
+  }))).toEqual({ start: 0, end: 4, direction: 'backward' })
   await page.keyboard.press('c')
-  await expect(phoneFilter).toHaveValue('Weeklyc')
+  await expect(phoneFilter).toHaveValue('cly')
   await expect(page).toHaveURL(workspacePath('/'))
+  await phoneFilter.evaluate((el: HTMLInputElement) => el.setSelectionRange(1, 3, 'forward'))
   await page.setViewportSize({ width: 1280, height: 800 })
   await expect(desktopFilter).toBeFocused()
-  await page.keyboard.press('c')
-  await expect(desktopFilter).toHaveValue('Weeklycc')
+  await page.keyboard.press('x')
+  await expect(desktopFilter).toHaveValue('cx')
   await expect(page).toHaveURL(workspacePath('/'))
   await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
 
   // Resizing from desktop to phone while reading a conversation restores the desktop Fil scroll position once returning to the Fil.
-  await page.setViewportSize({ width: 1280, height: 360 })
+  await page.setViewportSize({ width: 1280, height: 680 })
   await showWholeFil(page)
   const desktopScroller = page.locator('aside[aria-label="Sidebar"] .fil > div.overflow-y-auto')
   await expect.poll(() => desktopScroller.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true)
@@ -268,7 +275,7 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   // Open a conversation in-app on desktop, then cross the 640 px breakpoint while reading so the phone Fil mounts hidden.
   await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: /^New conversation/ }).click()
   await expect(page.getByRole('heading', { name: 'What are we building?' })).toBeVisible()
-  await page.setViewportSize({ width: 390, height: 360 })
+  await page.setViewportSize({ width: 390, height: 680 })
 
   // On phones, opening /chats hides the Fil and disables its keyboard shortcuts across every seeded unread row.
   await expect(page.locator(`aside[aria-label="Fil"] [data-fil-key="chat:${failedChat.id}"]`)).toHaveCount(1)
@@ -287,4 +294,12 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   const phoneScroller = page.locator('aside[aria-label="Fil"] .fil > div.overflow-y-auto')
   await expect(phoneScroller).toBeVisible()
   await expect.poll(() => phoneScroller.evaluate(el => el.scrollTop)).toBeGreaterThanOrEqual(40)
+
+  // In short landscape windows (720 x 320), filtered Fil results remain reachable and clickable.
+  await page.setViewportSize({ width: 720, height: 320 })
+  await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Filter conversations', exact: true }).fill('Weekly')
+  const filteredResult = page.locator(`aside[aria-label="Sidebar"] [data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^Open “/ })
+  await filteredResult.click()
+  await expect(page.getByRole('heading', { name: 'Weekly release notes' })).toBeVisible()
 })

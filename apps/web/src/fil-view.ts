@@ -29,16 +29,24 @@ if (typeof window !== 'undefined') {
   })
 }
 
+export interface FilFilterSelection {
+  start: number
+  end: number
+  direction: 'forward' | 'backward' | 'none'
+}
+
 /** Shared Fil filter and scroll state so crossing the 640 px layout switch preserves them. */
 export const filFilter = ref('')
 export const filSearchOpen = ref(false)
 export const filSearchFocused = ref(false)
+export const filSearchSelection = ref<FilFilterSelection | null>(null)
 export const filScrollTop = ref(0)
 
 export function resetFilView() {
   filFilter.value = ''
   filSearchOpen.value = false
   filSearchFocused.value = false
+  filSearchSelection.value = null
   filScrollTop.value = 0
   rememberWorkspacePath('/')
 }

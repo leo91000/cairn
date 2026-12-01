@@ -219,7 +219,9 @@ test('selects installations, remembers the last one and honours deep workspace U
           await expect(page.getByRole('dialog', { name: 'Connection', exact: true })).toBeVisible()
         }
         else {
-          await expect(sidebar(page).getByRole('group', { name: 'Installation', exact: true })).toBeVisible()
+          const header = sidebar(page).getByRole('group', { name: 'Installation', exact: true })
+          await expect(header).toBeVisible()
+          await expect(header.getByRole('button', { name: /^Connection: Online · (Direct|Relais)$/ })).toBeVisible()
         }
 
         await expect(selector).toHaveAttribute('title', homeName)
@@ -461,13 +463,13 @@ test('selects installations, remembers the last one and honours deep workspace U
         automaticPresenceSimulation: true,
       },
     })
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Sign-in methods', exact: true })).toBeVisible()
     await page.getByLabel('Passkey name').fill('Delete confirmation')
     await page.getByRole('button', { name: 'Add passkey', exact: true }).click()
     await expect(page.getByText('Delete confirmation', { exact: true })).toBeVisible()
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Account security', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Delete account', exact: true }).click()

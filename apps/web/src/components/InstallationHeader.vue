@@ -68,8 +68,7 @@ function select(next: string) {
         class="flex min-w-0 items-center gap-1.5 rounded-md text-left text-xs text-muted hover:text-ink"
         aria-haspopup="dialog"
         :aria-expanded="connectionOpen"
-        aria-label="Connection"
-        :aria-describedby="`${id}-status`"
+        :aria-label="`Connection: ${current.status} · ${routeLabel(state.transportRoute)}`"
         @click="connectionOpen = true"
       >
         <span class="size-1.5 shrink-0 rounded-full" :class="connectionTone(current, state.transportRoute)" />

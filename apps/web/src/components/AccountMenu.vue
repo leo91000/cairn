@@ -108,7 +108,7 @@ onBeforeUnmount(() => {
     <button
       ref="trigger"
       type="button"
-      aria-label="Account"
+      :aria-label="labelled && email ? `Account: ${email}` : 'Account'"
       :title="email"
       aria-haspopup="menu"
       :aria-expanded="open"

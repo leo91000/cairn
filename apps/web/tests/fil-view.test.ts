@@ -86,18 +86,20 @@ describe('fil-view', () => {
     expect(browser.store.size).toBe(0)
   })
 
-  it('resets shared filter, search toggle, focus flag and scroll position', async () => {
+  it('resets shared filter, search toggle, focus/selection and scroll position', async () => {
     installBrowserStub()
     const mod = await import('../src/fil-view')
     mod.filFilter.value = 'sensitive query'
     mod.filSearchOpen.value = true
     mod.filSearchFocused.value = true
+    mod.filSearchSelection.value = { start: 0, end: 4, direction: 'backward' }
     mod.filScrollTop.value = 240
 
     mod.resetFilView()
     expect(mod.filFilter.value).toBe('')
     expect(mod.filSearchOpen.value).toBe(false)
     expect(mod.filSearchFocused.value).toBe(false)
+    expect(mod.filSearchSelection.value).toBeNull()
     expect(mod.filScrollTop.value).toBe(0)
   })
 })

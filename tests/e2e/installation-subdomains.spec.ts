@@ -215,7 +215,7 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
     // Account settings also open directly from the account menu on the canonical origin and return to the conversation.
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account: subdomain-owner@example\.test$/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     expect(new URL(page.url()).origin).toBe(origin)

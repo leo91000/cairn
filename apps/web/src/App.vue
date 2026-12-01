@@ -277,65 +277,67 @@ function openShortcuts() {
     </p>
     <aside class="sidebar z-30 flex w-68 shrink-0 flex-col border-r border-line bg-sidebar phone:hidden" aria-label="Sidebar">
       <template v-if="!settingsMode">
-        <div class="px-3.5 pb-2 pt-3.5">
-          <InstallationHeader v-if="installation?.current.value" sidebar />
-          <RouterLink
-            v-else
-            to="/"
-            class="press grid size-8 place-items-center rounded-[9px]"
-            aria-label="Cairn home"
-          >
-            <img
-              src="/brand/cairn-app-dark.svg"
-              alt=""
-              width="32"
-              height="32"
+        <div class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin]">
+          <div class="shrink-0 px-3.5 pb-2 pt-3.5">
+            <InstallationHeader v-if="installation?.current.value" sidebar />
+            <RouterLink
+              v-else
+              to="/"
+              class="press grid size-8 place-items-center rounded-[9px]"
+              aria-label="Cairn home"
             >
-          </RouterLink>
+              <img
+                src="/brand/cairn-app-dark.svg"
+                alt=""
+                width="32"
+                height="32"
+              >
+            </RouterLink>
+          </div>
+          <nav class="flex shrink-0 flex-col gap-px px-2.5" aria-label="Workspace navigation">
+            <RouterLink v-slot="{ href }" to="/chats" custom>
+              <a
+                :href="href"
+                class="press mb-2 flex h-9.5 items-center gap-2 rounded-[10px] bg-accent px-3 text-[13.5px] font-semibold text-surface shadow-[0_8px_18px_-10px_var(--color-accent)]"
+                @click="followNewConversation"
+              >
+                <Icon :name="Plus" :size="17" />New conversation<kbd aria-hidden="true" class="keycap ml-auto border-surface/30! bg-transparent! text-surface/80!">C</kbd>
+              </a>
+            </RouterLink>
+            <button
+              type="button"
+              class="sidebar-item"
+              aria-label="Search workspace"
+              @click="paletteOpen = true"
+            >
+              <Icon :name="Search" :size="16" />Search<kbd class="keycap ml-auto">{{ modifier }} K</kbd>
+            </button>
+            <RouterLink
+              to="/rules"
+              class="sidebar-item"
+              :class="{ 'sidebar-item-current': route.path.startsWith('/rules') }"
+              :aria-current="route.path.startsWith('/rules') ? 'page' : undefined"
+            >
+              <Icon :name="Zap" :size="16" />Rules
+            </RouterLink>
+            <RouterLink
+              to="/runs"
+              class="sidebar-item"
+              :class="{ 'sidebar-item-current': route.path.startsWith('/runs') }"
+              :aria-current="route.path.startsWith('/runs') ? 'page' : undefined"
+            >
+              <Icon :name="Activity" :size="16" />Runs
+            </RouterLink>
+          </nav>
+          <div class="mx-3.5 mt-2.5 shrink-0 border-t border-line" />
+          <FilColumn
+            v-if="!phone"
+            class="min-h-0 flex-1 short:h-auto short:flex-none"
+            embedded
+            :chats="chats"
+            :selected="selectedChatId"
+          />
         </div>
-        <nav class="flex flex-col gap-px px-2.5" aria-label="Workspace navigation">
-          <RouterLink v-slot="{ href }" to="/chats" custom>
-            <a
-              :href="href"
-              class="press mb-2 flex h-9.5 items-center gap-2 rounded-[10px] bg-accent px-3 text-[13.5px] font-semibold text-surface shadow-[0_8px_18px_-10px_var(--color-accent)]"
-              @click="followNewConversation"
-            >
-              <Icon :name="Plus" :size="17" />New conversation<kbd aria-hidden="true" class="keycap ml-auto border-surface/30! bg-transparent! text-surface/80!">C</kbd>
-            </a>
-          </RouterLink>
-          <button
-            type="button"
-            class="sidebar-item"
-            aria-label="Search workspace"
-            @click="paletteOpen = true"
-          >
-            <Icon :name="Search" :size="16" />Search<kbd class="keycap ml-auto">{{ modifier }} K</kbd>
-          </button>
-          <RouterLink
-            to="/rules"
-            class="sidebar-item"
-            :class="{ 'sidebar-item-current': route.path.startsWith('/rules') }"
-            :aria-current="route.path.startsWith('/rules') ? 'page' : undefined"
-          >
-            <Icon :name="Zap" :size="16" />Rules
-          </RouterLink>
-          <RouterLink
-            to="/runs"
-            class="sidebar-item"
-            :class="{ 'sidebar-item-current': route.path.startsWith('/runs') }"
-            :aria-current="route.path.startsWith('/runs') ? 'page' : undefined"
-          >
-            <Icon :name="Activity" :size="16" />Runs
-          </RouterLink>
-        </nav>
-        <div class="mx-3.5 mt-2.5 border-t border-line" />
-        <FilColumn
-          v-if="!phone"
-          class="min-h-0 flex-1"
-          embedded
-          :chats="chats"
-          :selected="selectedChatId"
-        />
       </template>
       <template v-else>
         <a
