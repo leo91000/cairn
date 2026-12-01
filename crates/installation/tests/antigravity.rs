@@ -1350,6 +1350,10 @@ async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
     for fault in [
         "fixture:damaged-acp-diagnostic",
         "fixture:damaged-acp-after-valid",
+        "fixture:invalid-acp-diagnostic-fields",
+        "fixture:empty-acp-diagnostic",
+        "fixture:invalid-acp-retry-veto",
+        "fixture:invalid-acp-retry-delay",
     ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -1365,6 +1369,49 @@ async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
         let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
         assert_eq!(failure["error"]["automaticRecovery"], false);
         assert_eq!(failure["error"]["requiresFreshInput"], true);
+    }
+}
+
+#[tokio::test]
+async fn restricted_headless_recovery_preserves_a_new_turns_input() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let mut previous = plan(
+        &root,
+        "gemini-4-neon-high",
+        "Create a headless conversation.",
+    );
+    let restriction = json!({ "permissions": { "deny": ["command(*)"] } });
+    previous["antigravitySettings"] = restriction.clone();
+    let (result, events) = run(&s, previous).await;
+    result.unwrap();
+    let conversation = thread(&events);
+    let receipt_path = root.path().join("result.antigravity-receipt.json");
+    let previous_receipt = std::fs::read(&receipt_path).unwrap();
+
+    for manual in [false, true] {
+        std::fs::write(&receipt_path, &previous_receipt).unwrap();
+        let body = format!("Preserve this new headless request. Manual: {manual}.");
+        let mut input = plan(&root, "gemini-4-neon-high", &body);
+        input["antigravitySettings"] = restriction.clone();
+        input["sessionId"] = conversation.clone().into();
+        input["execution"]["messageId"] = format!("next-{manual}").into();
+        input["execution"]["attachments"] = json!([{
+            "id": uuid::Uuid::new_v4(),
+            "kind": "file",
+            "name": "recover-notes.md",
+        }]);
+        input["execution"]["recovery"] = true.into();
+        input["antigravityManualResume"] = manual.into();
+
+        let (result, events) = run(&s, input).await;
+
+        result.unwrap();
+        assert_eq!(thread(&events), conversation);
+        let messages = records(&native_home(&s), "message");
+        let sent = text(messages.last().unwrap(), "content");
+        assert!(sent.contains(&body) && sent.contains("recover-notes.md"));
     }
 }
 

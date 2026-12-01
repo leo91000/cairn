@@ -571,6 +571,59 @@ pub(super) fn normalize(
     error
 }
 
+pub(super) fn well_formed_acp_diagnostic(value: &Value) -> bool {
+    well_formed_error_fields(value)
+        && value
+            .get("error")
+            .is_none_or(|error| error.is_object() && well_formed_error_fields(error))
+}
+
+fn well_formed_error_fields(value: &Value) -> bool {
+    let optional = |key, valid: fn(&Value) -> bool| value.get(key).is_none_or(valid);
+    [
+        "short_error",
+        "status",
+        "reason",
+        "quotaResetDelay",
+        "quotaResetTimeStamp",
+        "error_id",
+    ]
+    .into_iter()
+    .all(|key| optional(key, Value::is_string))
+        && ["error_code", "code"].into_iter().all(|key| {
+            optional(key, |code| {
+                code.as_u64()
+                    .is_some_and(|code| (100..=599).contains(&code))
+            })
+        })
+        && optional("retryable", Value::is_boolean)
+        && optional("retryDelay", |delay| {
+            delay.as_str().and_then(delay_ms).is_some()
+        })
+        && optional("details", |details| {
+            details.as_array().is_some_and(|details| {
+                details.iter().all(|detail| match detail["@type"].as_str() {
+                    Some("type.googleapis.com/google.rpc.RetryInfo") => {
+                        detail["retryDelay"].as_str().and_then(delay_ms).is_some()
+                    }
+                    Some("type.googleapis.com/google.rpc.ErrorInfo") => {
+                        detail["reason"].is_string()
+                            && detail.get("metadata").is_none_or(Value::is_object)
+                    }
+                    Some("type.googleapis.com/google.rpc.QuotaFailure") => {
+                        detail["violations"].is_array()
+                    }
+                    Some(_) => true,
+                    None => false,
+                })
+            })
+        })
+}
+
+pub(super) fn confirms_provider_failure(value: &Value) -> bool {
+    diagnostic(value, "", now())["code"] != "antigravity_error"
+}
+
 pub(super) fn require_fresh_input(error: &mut Value) {
     if error["requiresFreshInput"] == true {
         return;

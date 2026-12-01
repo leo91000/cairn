@@ -60,6 +60,11 @@ async function main() {
         else if (text.includes('fixture:wrong-acp-id')) {
           send({ id: request.id + 1, result: { stopReason: 'end_turn' } })
         }
+        else if (text.includes('fixture:invalid-acp-diagnostic-fields') || text.includes('fixture:empty-acp-diagnostic')) {
+          const diagnostic = text.includes('fixture:empty-acp-diagnostic') ? {} : { error_code: '429', status: [] }
+          process.stderr.write(`AGY_ERROR: ${JSON.stringify(diagnostic)}\n`)
+          send({ id: request.id, error: { code: -32603, message: warning } })
+        }
         else if (['fixture:malformed-acp-update', 'fixture:malformed-acp-reply-error', 'fixture:malformed-acp-prompt-result', 'fixture:malformed-acp-text-chunk', 'fixture:nontext-acp-chunk'].some(marker => text.includes(marker))) {
           if (text.includes('fixture:malformed-acp-update')) {
             const params = text.includes('fixture:malformed-acp-update-params') ? [] : { sessionId, update: {} }
@@ -98,6 +103,17 @@ async function main() {
             process.stderr.write(record)
             const first = text.includes('fixture:damaged-acp-after-valid') ? `AGY_ERROR: ${JSON.stringify(capacity)}\n` : ''
             process.stderr.write(`${first}AGY_ERROR: malformed diagnostic\n`)
+          }
+          else if (text.includes('fixture:invalid-acp-retry-veto')) {
+            process.stderr.write(record)
+            process.stderr.write(`AGY_ERROR: ${JSON.stringify({ ...capacity, retryable: 'false' })}\n`)
+          }
+          else if (text.includes('fixture:invalid-acp-retry-delay')) {
+            process.stderr.write(record)
+            process.stderr.write(`AGY_ERROR: ${JSON.stringify({
+              ...capacity,
+              error: { details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': [] }] },
+            })}\n`)
           }
           else if (text.includes('fixture:worker-stderr-acp-capacity')) {
             process.stderr.write(record)

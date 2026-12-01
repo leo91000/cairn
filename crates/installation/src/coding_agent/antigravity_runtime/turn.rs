@@ -55,6 +55,8 @@ struct Receipt {
     acp_prepared_session: Option<String>,
     #[serde(default)]
     acp_refusal_confirmed: bool,
+    #[serde(skip)]
+    previous_turn_headless: bool,
     answer: String,
     items: Vec<Value>,
 }
@@ -83,6 +85,7 @@ impl Receipt {
         Some(Self {
             message_id: id.into(),
             previously_delivered,
+            previous_turn_headless: !value.acp && !value.submissions.is_empty(),
             ..Self::default()
         })
     }
@@ -336,14 +339,17 @@ pub(super) async fn launch(
 }
 
 fn use_acp(version: [u64; 3], plan: &Value) -> bool {
+    version >= super::ACP_MINIMUM && !requires_headless(plan)
+}
+
+fn requires_headless(plan: &Value) -> bool {
     let settings = &plan["antigravitySettings"];
     // The ACP worker did not enforce every CLI deny rule during qualification.
     // Keep using per-launch CLI overrides for agents with operator restrictions.
-    version >= super::ACP_MINIMUM
-        && settings["enableTerminalSandbox"].as_bool().is_none()
-        && settings["permissions"]["deny"]
+    settings["enableTerminalSandbox"].as_bool().is_some()
+        || settings["permissions"]["deny"]
             .as_array()
-            .is_none_or(Vec::is_empty)
+            .is_some_and(|deny| !deny.is_empty())
 }
 
 /// Resets a private native HOME for a turn that must have no effect. Removing it
@@ -1043,9 +1049,12 @@ async fn execute(
     let paid_retry_attempt = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default();
     let recovering = plan["execution"]["recovery"] == true || paid_retry_attempt > 0;
     let saved = Receipt::read(&receipt_path, initial).await;
-    let ambiguous_receipt = saved
-        .as_ref()
-        .is_none_or(|receipt| receipt.submissions.is_empty());
+    // A prior headless receipt and the run's explicit native restrictions
+    // distinguish a legacy recovery from a possible ACP send without a receipt.
+    let ambiguous_receipt = saved.as_ref().is_none_or(|receipt| {
+        receipt.submissions.is_empty()
+            && !(receipt.previous_turn_headless && requires_headless(&plan))
+    });
     if !retry_authorized
         && let Some(receipt) = saved.as_ref().filter(|receipt| {
             receipt.complete
@@ -1492,7 +1501,11 @@ async fn receive_acp_diagnostics(
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
         while let Some(diagnostic) = errors.recv().await {
             match diagnostic {
-                Ok(error) if result.error.is_none() => result.error = Some(error),
+                Ok(error)
+                    if result.error.is_none() && failure::well_formed_acp_diagnostic(&error) =>
+                {
+                    result.error = Some(error);
+                }
                 _ => result.damaged = true,
             }
         }
@@ -1536,17 +1549,22 @@ async fn drive_acp(
                             }
                             turn.on_step(&step).await?;
                         }
-                        acp::Event::Result { result, diagnostic } => {
+                        acp::Event::Result { mut result, diagnostic } => {
                             let structured = if result["status"] == "ERROR" {
                                 receive_acp_diagnostics(errors).await
                             } else {
                                 DiagnosticRead::default()
                             };
-                            // Verified worker stderr can carry the refusal when
-                            // ACP omits a structured frame. A damaged structured
-                            // frame still prevents automatic replay.
-                            let complete = !structured.damaged
-                                && (structured.error.is_some() || diagnostic.is_some());
+                            // A structured diagnostic must substantiate the refusal
+                            // on its own unless stderr also verified the ACP warning.
+                            let verified_warning = diagnostic.is_some();
+                            let verified_structured = structured.error.as_ref().is_some_and(|error| {
+                                failure::confirms_provider_failure(error) || expired_token(Some(error), "")
+                            });
+                            let complete = !structured.damaged && (verified_structured || verified_warning);
+                            if verified_structured && !verified_warning {
+                                result["error"] = Value::Null;
+                            }
                             let error = structured.error.or(diagnostic);
                             let finished = turn.on_result(&result, error.as_ref(), complete).await?;
                             if turn.renew {
