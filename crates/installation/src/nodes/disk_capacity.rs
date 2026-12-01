@@ -198,6 +198,10 @@ pub(crate) struct Observation {
     pub can_measure_reclaimable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reflink_pool: bool,
+    /// Admission uses reflink accounting if the probe fails. Only a positive
+    /// probe can support expiration based on the reflink reservation model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reflink_pool_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusive_pool_usage: Option<ExclusivePoolUsage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -238,6 +242,7 @@ const NATIVE_REPORT_FIELDS: &[&str] = &[
     "measuringReclaimable",
     "canMeasureReclaimable",
     "reflinkPool",
+    "reflinkPoolVerified",
     "exclusivePoolUsage",
     "retainedInventoryBusy",
     "preparationBytes",
@@ -310,6 +315,8 @@ pub(super) struct PressureSample {
     pub measuring_reclaimable: bool,
     pub can_measure_reclaimable: bool,
     pub reflink_pool: bool,
+    #[serde(default)]
+    pub reflink_pool_verified: bool,
     #[serde(default)]
     pub exclusive_pool_usage: Option<ExclusivePoolUsage>,
     pub retained_busy_since: Option<i64>,
@@ -464,6 +471,7 @@ pub(super) enum Model {
     Reflink {
         preparations: PreparationCharges,
         reusable_bytes: u64,
+        observed_free_bytes: Option<u64>,
     },
 }
 
@@ -527,9 +535,11 @@ impl Model {
             Self::Reflink {
                 preparations,
                 reusable_bytes,
+                observed_free_bytes,
             } => Self::Reflink {
                 preparations: charge(preparations),
                 reusable_bytes,
+                observed_free_bytes,
             },
         }
     }
@@ -541,6 +551,20 @@ impl Model {
             preparations: PreparationCharges::default(),
             free_bytes,
         }
+    }
+
+    /// Honor durable reservations on a reflink pool, where a rewrite within
+    /// quota may allocate new blocks. Use observed free space and let the
+    /// caller add just the incoming run's mandatory staging.
+    pub(super) fn reflink_pressure_floor(self, free_bytes: u64) -> Option<Self> {
+        let Self::Reflink { reusable_bytes, .. } = self else {
+            return None;
+        };
+        Some(Self::Reflink {
+            preparations: PreparationCharges::default(),
+            reusable_bytes,
+            observed_free_bytes: Some(free_bytes),
+        })
     }
 
     fn with_distinct_usage(
@@ -572,9 +596,14 @@ impl Model {
 
     fn with_reusable_bytes(self, reusable_bytes: u64) -> Self {
         match self {
-            Self::Reflink { preparations, .. } => Self::Reflink {
+            Self::Reflink {
+                preparations,
+                observed_free_bytes,
+                ..
+            } => Self::Reflink {
                 preparations,
                 reusable_bytes,
+                observed_free_bytes,
             },
             _ => self,
         }
@@ -773,6 +802,7 @@ fn model(
         Model::Reflink {
             preparations: charges,
             reusable_bytes: 0,
+            observed_free_bytes: None,
         }
     } else {
         Model::Exclusive(charges)
@@ -992,6 +1022,7 @@ pub(super) fn save_observation(
                 "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
                 "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
                 "reflinkPool": std::mem::take(&mut sample.reflink_pool),
+                "reflinkPoolVerified": std::mem::take(&mut sample.reflink_pool_verified),
                 "exclusivePoolUsage": sample.exclusive_pool_usage.take(),
                 "retainedBusySince": retained_busy_since,
                 "waitForReportUntil": wait_for_report_until,
@@ -1020,6 +1051,7 @@ pub(super) fn save_observation(
     sample.measuring_reclaimable = false;
     sample.can_measure_reclaimable = false;
     sample.reflink_pool = false;
+    sample.reflink_pool_verified = false;
     sample.exclusive_pool_usage = None;
     sample.retained_inventory_busy = false;
     sample.preparation_bytes.clear();
@@ -1390,7 +1422,11 @@ fn shortfall(
         Model::Partitioned { .. } => unreachable!(),
     };
     let free_bytes = match model {
-        Model::VerifiedPressure { free_bytes, .. } => free_bytes,
+        Model::VerifiedPressure { free_bytes, .. }
+        | Model::Reflink {
+            observed_free_bytes: Some(free_bytes),
+            ..
+        } => free_bytes,
         _ => sample.free_bytes,
     };
     let preparations = model.preparations();
@@ -2034,6 +2070,8 @@ mod tests {
             free_bytes: 1000,
             observed_free_bytes: Some(1500),
             stamp: Some(stamp.clone()),
+            reflink_pool: true,
+            reflink_pool_verified: true,
             ..Default::default()
         };
         let (growth, details) = split_report(report).unwrap();
@@ -2063,12 +2101,14 @@ mod tests {
         };
         let legacy = heartbeat_report(&json!({ "diskGrowth": growth, "allowanceReleaseAck": ack }));
         assert!(legacy.get("allowanceReleaseAck").is_none());
+        assert!(legacy.get("reflinkPoolVerified").is_none());
         let merged = heartbeat_report(&json!({
             "diskGrowth": growth, "nativeDiskCapacity": details, "allowanceReleaseAck": ack,
         }));
         let current: Observation = serde_json::from_value(merged).unwrap();
         assert_eq!(current.stamp, Some(stamp));
         assert_eq!(current.allowance_release_ack.unwrap().epoch, epoch);
+        assert!(current.reflink_pool_verified);
     }
 
     fn node() -> Value {
@@ -2357,7 +2397,8 @@ mod tests {
             true,
             Model::Reflink {
                 preparations: PreparationCharges::default(),
-                reusable_bytes: 0
+                reusable_bytes: 0,
+                observed_free_bytes: None,
             }
         ));
         let sample = observation(&node).unwrap();
@@ -2411,6 +2452,7 @@ mod tests {
         let reflink = Model::Reflink {
             preparations: PreparationCharges::default(),
             reusable_bytes: credit,
+            observed_free_bytes: None,
         };
         assert!(admission_fits(
             &node,
