@@ -4220,6 +4220,64 @@ async fn conversation_wait_releases_attempt_on_restart_even_when_cancelled() {
 }
 
 #[tokio::test]
+async fn recovered_antigravity_stop_requires_matching_admission_evidence() {
+    for (observed, never_launched) in [
+        (None, false),
+        (Some("previous"), false),
+        (Some("execution"), false),
+        (None, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(move |db| {
+                db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "queued",
+                        "recoveryPending": true, "sessionId": "saved", "resumeAvailable": true,
+                        "cancelRequestedAt": 10,
+                        "chatExecution": { "messageId": "message" },
+                    }),
+                    None,
+                )?;
+                let mut saved = RunCheckpoint::from_value(json!({
+                    "runnerId": "runner", "launched": true, "launchedTurn": "message",
+                    "antigravityControllerTurn": "controller-turn",
+                    "antigravityStopObservedFor": observed,
+                    "startRejected": never_launched,
+                }))?;
+                saved.progress = Some(super::super::progress::Progress::launched(
+                    "execution".into(),
+                    Some("runner".into()),
+                    None,
+                    Some("message".into()),
+                    0,
+                ));
+                saved.store_in(db, "run")?;
+
+                assert!(!finish_recovery(db, "run", Some(&saved))?);
+
+                let requires_fresh_input = observed != Some("execution") && !never_launched;
+                let run = db.run_state("run")?.unwrap();
+                assert_eq!(run.status, RunStatus::Cancelled);
+                assert_eq!(run.resume_available, !requires_fresh_input);
+                assert_eq!(
+                    run.summary.contains("Send a new message"),
+                    requires_fresh_input
+                );
+                let saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+                assert_eq!(
+                    saved.antigravity_replay_refused(Some("message")),
+                    requires_fresh_input
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn completed_conversation_recovery_preserves_outcome_and_respects_cancellation() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
