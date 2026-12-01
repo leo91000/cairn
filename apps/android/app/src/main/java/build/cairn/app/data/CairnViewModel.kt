@@ -56,7 +56,20 @@ fun segment(value: String): String = java.net.URLEncoder.encode(value, "UTF-8").
 private fun ModelCatalog.withCachedInventory(cached: ModelCatalog): ModelCatalog =
     if (connected == true && stale && models.isEmpty()) copy(models = cached.models) else this
 
-internal class McpSignIn(val id: String?)
+internal class McpSignIn(
+    val id: String?,
+    val pollKey: Any = Any(),
+    val outcome: Outcome? = null,
+) {
+    enum class Result {
+        CONNECTED,
+        DENIED,
+        FAILED,
+        MISSING,
+    }
+
+    data class Outcome(val connectionId: String, val result: Result)
+}
 
 data class Workspace(
     val ready: Boolean = false,
@@ -877,7 +890,12 @@ internal constructor(
         }
     }
 
-    private fun applyMcpList(target: CairnApi, owner: Boolean, request: Long, items: List<Mcp>) {
+    private fun applyMcpList(
+        target: CairnApi,
+        owner: Boolean,
+        request: Long,
+        items: List<Mcp>,
+    ): Boolean =
         synchronized(mcpReadLock) {
             val current = state.value
             if (
@@ -886,7 +904,7 @@ internal constructor(
                     current.isOwner != owner ||
                     request <= lastMcpRead
             )
-                return
+                return@synchronized false
             lastMcpRead = request
             if (owner) {
                 // A create response does not itself make its ID part of a listed snapshot.
@@ -895,20 +913,21 @@ internal constructor(
                 (history.listed - currentIds).forEach(history::remove)
                 history.listed = currentIds
             }
-            mutable.update {
+            val updated = mutable.updateAndGet {
                 if (connection === target && it.session.authenticated && it.isOwner == owner)
                     it.copy(mcps = items)
                 else it
             }
+            connection === target && updated.session.authenticated && updated.isOwner == owner
         }
-    }
 
-    internal suspend fun refreshMcps() {
+    /** Returns whether the list read was still current enough to apply. */
+    internal suspend fun refreshMcps(): Boolean {
         val target = api
         val owner = state.value.isOwner
         val request = mcpReadSequence.incrementAndGet()
         val items = if (owner) target.listMcps(ListMcpsInput()).mcps else emptyList()
-        applyMcpList(target, owner, request, items)
+        return applyMcpList(target, owner, request, items)
     }
 
     private fun applyAgentList(target: CairnApi, request: Long, agents: List<Agent>) {
