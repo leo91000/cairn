@@ -67,33 +67,36 @@ fun McpScreen(
             back()
         }
     }
-    val pending = rememberMcpSignInId(vm, if (signingIn) id else null)
+    val attempt = rememberMcpSignIn(vm, if (signingIn) id else null)
+    val pending = attempt?.id
     val oauth = pending?.takeIf { it == id }
-    var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
-    // A sign-in that starts or ends is checked at once, then every few seconds.
-    Poll("mcp-$id-${pending.orEmpty()}", 3000) {
-        try {
-            pending?.let { connectionId ->
-                vm.signInOutcome(connectionId)?.let {
-                    if (connectionId == id) oauthNotice = it else vm.notify(it.first)
-                }
-            }
-            vm.refreshMcps()
-            loaded = true
-        } catch (e: Exception) {
-            vm.report(e)
-        }
+    var oauthNotice by remember { mutableStateOf<McpSignInNotice?>(null) }
+    PollMcpConnections(
+        vm,
+        resourceKey,
+        attempt,
+        onLoaded = { loaded = true },
+        pageConnectionId = id,
+    ) {
+        oauthNotice = it
     }
 
     val connection = items.find { it.id == id }
     if (connection == null) {
+        val missingNotice = oauthNotice?.takeIf {
+            it.outcome.connectionId == id && it.outcome.result == McpSignIn.Result.MISSING
+        }
         Column(Modifier.fillMaxSize()) {
             DetailHeader("MCP", "", back) {}
             if (!loaded) LinearProgressIndicator(Modifier.fillMaxWidth())
-            else
-                Column(Modifier.padding(16.dp)) {
-                    Empty("Ce MCP n’existe plus", "Revenez à la liste des MCP.")
+            if (loaded || missingNotice != null) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    missingNotice?.let { notice ->
+                        DismissibleNotice(notice.message, notice.tone) { oauthNotice = null }
+                    }
+                    if (loaded) Empty("Ce MCP n’existe plus", "Revenez à la liste des MCP.")
                 }
+            }
         }
         return
     }
@@ -120,7 +123,7 @@ private fun McpPage(
     initialSection: String,
     oauth: String?,
     signInPending: Boolean,
-    oauthNotice: Pair<String, NoticeTone>?,
+    oauthNotice: McpSignInNotice?,
     dismissNotice: () -> Unit,
     deleted: () -> Unit,
     back: () -> Unit,
@@ -312,7 +315,9 @@ private fun McpPage(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            oauthNotice?.let { (message, tone) -> DismissibleNotice(message, tone, dismissNotice) }
+            oauthNotice?.let { notice ->
+                DismissibleNotice(notice.message, notice.tone, dismissNotice)
+            }
             if (oauth != null)
                 SignInProgress(state.busy, showClientIdHint = connection.clientId.isBlank()) {
                     vm.perform { cancelMcpSignIn(connection.id) }
@@ -469,6 +474,7 @@ private fun McpPage(
                 } else {
                     val removed = target.disconnectMcp(McpIdInput(connection.id))
                     if (!isCurrentMcpTarget(target)) return@perform
+                    clearMcpSignIn(connection.id)
                     removing = null
                     if (this.state.value.mcps.none { it.id == connection.id }) return@perform
                     fenceMcpRefresh()
