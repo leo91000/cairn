@@ -357,7 +357,7 @@ function onFilterFocus() {
 }
 
 function onFilterBlur() {
-  if (unmounting)
+  if (unmounting || !filterInput.value?.getClientRects().length)
     return
   filSearchFocused.value = false
   searchOpen.value = !!filter.value
@@ -371,7 +371,7 @@ onMounted(async () => {
     return
   }
 
-  if (filSearchFocused.value && searchOpen.value) {
+  if (filSearchFocused.value && searching.value) {
     await nextTick()
     filterInput.value?.focus()
     const end = filter.value.length
