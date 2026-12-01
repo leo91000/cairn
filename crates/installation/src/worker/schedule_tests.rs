@@ -4226,15 +4226,33 @@ async fn recovered_antigravity_stop_requires_matching_admission_evidence() {
         (Some("previous"), false, None, true),
         (Some("execution"), false, None, false),
         (None, true, None, false),
-        (None, false, Some(("message", None, true)), false),
-        (None, false, Some(("other-message", None, true)), true),
+        (None, false, Some(("message", None, true, None)), false),
+        (None, false, Some(("other-message", None, true, None)), true),
         (
             None,
             false,
-            Some(("message", Some("execution"), true)),
+            Some(("message", Some("execution"), true, None)),
             true,
         ),
-        (None, false, Some(("message", None, false)), true),
+        (None, false, Some(("message", None, false, None)), true),
+        (
+            None,
+            false,
+            Some(("message", None, false, Some("new-runner"))),
+            false,
+        ),
+        (
+            None,
+            false,
+            Some(("other-message", None, false, Some("new-runner"))),
+            true,
+        ),
+        (
+            None,
+            false,
+            Some(("message", Some("execution"), false, Some("new-runner"))),
+            true,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
@@ -4255,8 +4273,11 @@ async fn recovered_antigravity_stop_requires_matching_admission_evidence() {
                     "antigravityStopObservedFor": observed,
                     "startRejected": never_launched,
                 }))?;
-                if let Some((message, attempt, pending)) = manual_resume {
+                if let Some((message, attempt, pending, runner)) = manual_resume {
                     saved.turn_pending = Some(pending);
+                    if let Some(runner) = runner {
+                        saved.runner_id = Some(Some(runner.into()));
+                    }
                     saved.antigravity_manual_resume =
                         Some(super::super::checkpoint::AntigravityManualResume {
                             message_id: message.into(),
