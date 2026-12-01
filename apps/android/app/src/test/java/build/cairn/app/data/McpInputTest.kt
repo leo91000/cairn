@@ -237,6 +237,10 @@ class McpInputTest {
                 program("tsx watch ./second.ts --mode alpha")
         )
         assertEquals(
+            program("tsx watch --clear-screen=false ./server.ts"),
+            program("tsx watch ./server.ts"),
+        )
+        assertEquals(
             program("tsx --no-cache ./server.ts --mode fast"),
             program("tsx --no-cache ./server.ts --mode slow"),
         )
@@ -462,6 +466,7 @@ class McpInputTest {
                 "npx -y mcp-remote https://x.example.com/sse",
                 "npx -y mcp-remote https://x.example.com/sse --transport http-only",
                 "npx -y @modelcontextprotocol/server-postgres postgresql://db.example.test/app",
+                "java -jar server.jar jdbc:postgresql://db.example.test/warehouse",
             )) assertNotNull(text, savedMcpPaste(text))
         for (text in
             listOf(
@@ -508,6 +513,9 @@ class McpInputTest {
                 "node db-mcp.js --dsn=redis://cache.example.test/1?password=fixture",
                 """{"mcpServers":{"db":{"command":"node","args":["db-mcp.js","mongodb+srv://alice:fixture@db.example.test/app"]}}}""",
                 "node db-mcp.js mongodb://alice:fixture@db.example.test,replica.example.test/app",
+                "java -jar server.jar 'jdbc:postgresql://db.example.test/warehouse?user=readonly&password=fixture'",
+                "java -jar server.jar 'jdbc:sqlserver://db.example.test;user=readonly;password=fixture'",
+                """{"mcpServers":{"db":{"command":"java","args":["-jar","server.jar","jdbc:postgresql://db.example.test/warehouse?password=fixture"]}}}""",
                 "npx mcp-remote https://x.example.com/mcp -H X-Team:abc",
                 "curl -H'X-Service-Key: fixture-local' https://example.test/mcp",
                 "curl -fsSH'X-Service-Key: fixture-local' https://example.test/mcp",
@@ -539,6 +547,10 @@ class McpInputTest {
         assertNull(savedMcpPaste("node -- V3dvZGZkbmdwMDM4/x3cN4=="))
         assertEquals("Node", command("node -- AQIDBP///wgJCgsMDQ4PEA").name)
         assertNull(savedMcpPaste("node -- AQIDBP///wgJCgsMDQ4PEA"))
+        assertEquals(
+            "Node",
+            command("node -- jdbc:postgresql://db.example.test/warehouse?password=fixture").name,
+        )
     }
 
     @Test

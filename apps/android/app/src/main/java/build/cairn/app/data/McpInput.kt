@@ -130,6 +130,7 @@ private val HERE_PLACEHOLDER = Regex("[-_ ]here$", RegexOption.IGNORE_CASE)
 private val X_PLACEHOLDER = Regex("^x{4,}$", RegexOption.IGNORE_CASE)
 private val ENV_ASSIGNMENT_ANY_CASE = Regex("^[A-Z_]\\w*=", RegexOption.IGNORE_CASE)
 private val URL_WITH_AUTHORITY = Regex("^[a-z][\\w+.-]*://", RegexOption.IGNORE_CASE)
+private val JDBC_URL = Regex("^jdbc:[\\w+.-]+:", RegexOption.IGNORE_CASE)
 private val OPTIONS_WITHOUT_VALUES =
     setOf(
         "--",
@@ -195,6 +196,7 @@ private fun hostName(url: String): String {
 
 private fun confidentialNamePart(value: String) =
     URL_WITH_AUTHORITY.containsMatchIn(value) ||
+        JDBC_URL.containsMatchIn(value) ||
         AUTHORIZATION.containsMatchIn(value) ||
         ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(value) ||
         looksLikeKey(value)
@@ -490,7 +492,7 @@ private fun tsxWatchOption(arg: String): InterpreterOption? {
     if (arg.substringBefore('=') in TSX_WATCH_VALUE_OPTIONS)
         return if ('=' in arg) InterpreterOption.Switch else InterpreterOption.Value
     if (arg == "--clear-screen" || arg.startsWith("--clear-screen="))
-        return InterpreterOption.Switch
+        return InterpreterOption.Diagnostic
     return tsxOption(arg) ?: packageOption(arg)
 }
 
@@ -1164,8 +1166,12 @@ private fun urlHoldsSecret(value: String): Boolean {
 
     // Command arguments can carry connection strings outside HTTP, including multi-host DSNs.
     val argument = value.trim()
-    val prefix = URL_WITH_AUTHORITY.find(argument) ?: return false
-    val address = argument.drop(prefix.value.length)
+    val jdbc = JDBC_URL.containsMatchIn(argument)
+    if (jdbc && argument.any { it in "?#;@" }) return true
+
+    val endpoint = if (jdbc) argument.substringAfter(':') else argument
+    val prefix = URL_WITH_AUTHORITY.find(endpoint) ?: return false
+    val address = endpoint.drop(prefix.value.length)
     if ('?' in address || '#' in address || '@' in address.substringBefore('/')) return true
 
     return address.substringAfter('/', "").split('/').any(::looksLikeKey)

@@ -94,6 +94,7 @@ it('distinguishes command programs while allowing flag edits on the same target'
   expect(program('pnpm dlx --package=alpha mcp-server --mode fast')).toBe(program('pnpm dlx --package=alpha mcp-server --mode slow'))
   expect(program('pnpm dlx mcp-server --package=alpha')).not.toBe(program('pnpm dlx mcp-server --package=beta'))
   expect(program('tsx watch ./first.ts --mode alpha')).not.toBe(program('tsx watch ./second.ts --mode alpha'))
+  expect(program('tsx watch --clear-screen=false ./server.ts')).toBe(program('tsx watch ./server.ts'))
   expect(program('tsx --no-cache ./server.ts --mode fast')).toBe(program('tsx --no-cache ./server.ts --mode slow'))
   expect(program('tsx --tsconfig first.json ./server.ts')).not.toBe(program('tsx --tsconfig second.json ./server.ts'))
   expect(program('TSX_TSCONFIG_PATH=/opt/a/tsconfig.json tsx watch ./server.ts')).not.toBe(program('TSX_TSCONFIG_PATH=/opt/b/tsconfig.json tsx watch ./server.ts'))
@@ -199,6 +200,9 @@ describe('parseMcpInput', () => {
       draft: { name: 'Node' },
     })
     expect(parseMcpInput('node -- AQIDBP///wgJCgsMDQ4PEA')).toMatchObject({
+      draft: { name: 'Node' },
+    })
+    expect(parseMcpInput('node -- jdbc:postgresql://db.example.test/warehouse?user=readonly&password=fixture')).toMatchObject({
       draft: { name: 'Node' },
     })
     expect(parseMcpInput('/tmp/abc123def456ghi789jkl012')).toMatchObject({

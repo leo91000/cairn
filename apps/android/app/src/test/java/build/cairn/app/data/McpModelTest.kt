@@ -469,6 +469,16 @@ class McpModelTest {
                 args = listOf("db-mcp.js", "postgresql://alice:fixture@db.example.test/app")
             )
         assertNull(savedMcpPageEdit(McpPageEdit(baseline, databaseCommand)))
+        val jdbcCommand =
+            command.copy(
+                args =
+                    listOf(
+                        "-jar",
+                        "server.jar",
+                        "jdbc:sqlserver://db.example.test;password=fixture",
+                    )
+            )
+        assertNull(savedMcpPageEdit(McpPageEdit(baseline, jdbcCommand)))
     }
 
     @Test

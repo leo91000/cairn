@@ -110,7 +110,7 @@ function confidentialNamePart(value: string) {
   const base64Length = remainder === 0 || (!value.endsWith('=') && remainder !== 1)
   const keyCharacters = /^[\w.~+%=-]+$/.test(value) || (base64Length && /^[a-z0-9+/]+={0,2}$/i.test(value))
   const generatedKey = value.length >= 20 && keyCharacters && /[a-z]/i.test(value) && /\d/.test(value)
-  return /^[a-z][\w+.-]*:\/\//i.test(value) || /authorization:|^bearer\s/i.test(value)
+  return /^[a-z][\w+.-]*:\/\//i.test(value) || /^jdbc:[\w+.-]+:/i.test(value) || /authorization:|^bearer\s/i.test(value)
     || /^[A-Z_]\w*=/i.test(value) || generatedKey
 }
 
@@ -277,7 +277,7 @@ function tsxWatchOption(arg: string): InterpreterOption | undefined {
   if (TSX_WATCH_VALUE_OPTIONS.has(arg.split('=', 1)[0]!))
     return arg.includes('=') ? 'switch' : 'value'
   if (arg === '--clear-screen' || arg.startsWith('--clear-screen='))
-    return 'switch'
+    return 'diagnostic'
   return tsxOption(arg) ?? packageOption(arg)
 }
 
