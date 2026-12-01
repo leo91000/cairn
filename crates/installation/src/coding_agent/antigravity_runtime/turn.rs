@@ -1471,6 +1471,12 @@ struct DiagnosticRead {
     timed_out: bool,
 }
 
+impl DiagnosticRead {
+    fn verified_error(&self) -> Option<&Value> {
+        self.error.as_ref().filter(|_| !self.damaged)
+    }
+}
+
 async fn receive_provider_error(errors: &mut mpsc::Receiver<ProviderDiagnostic>) -> DiagnosticRead {
     // A result may precede its separate stderr frame. A terminal frame is
     // optional and inherited pipes can stay open, so bound the wait.
@@ -1536,8 +1542,8 @@ async fn drive_acp(
             }
             message = session.receive() => {
                 let Some(message) = message? else {
-                    let diagnostic = receive_provider_error(errors).await;
-                    return turn.report_failure(diagnostic.error.as_ref(), "", true, Refusal::Unknown).await;
+                    let diagnostic = receive_acp_diagnostics(errors).await;
+                    return turn.report_failure(diagnostic.verified_error(), "", true, Refusal::Unknown).await;
                 };
                 for event in session.events(message).await? {
                     match event {
@@ -1549,7 +1555,7 @@ async fn drive_acp(
                             }
                             turn.on_step(&step).await?;
                         }
-                        acp::Event::Result { mut result, diagnostic } => {
+                        acp::Event::Result { result, diagnostic } => {
                             let structured = if result["status"] == "ERROR" {
                                 receive_acp_diagnostics(errors).await
                             } else {
@@ -1557,16 +1563,13 @@ async fn drive_acp(
                             };
                             // A structured diagnostic must substantiate the refusal
                             // on its own unless stderr also verified the ACP warning.
-                            let verified_warning = diagnostic.is_some();
-                            let verified_structured = structured.error.as_ref().is_some_and(|error| {
+                            let native_error = structured.verified_error();
+                            let verified_structured = native_error.is_some_and(|error| {
                                 failure::confirms_provider_failure(error) || expired_token(Some(error), "")
                             });
-                            let complete = !structured.damaged && (verified_structured || verified_warning);
-                            if verified_structured && !verified_warning {
-                                result["error"] = Value::Null;
-                            }
-                            let error = structured.error.or(diagnostic);
-                            let finished = turn.on_result(&result, error.as_ref(), complete).await?;
+                            let complete = !structured.damaged && (verified_structured || diagnostic.is_some());
+                            let error = native_error.or(diagnostic.as_ref());
+                            let finished = turn.on_result(&result, error, complete).await?;
                             if turn.renew {
                                 return Ok(Outcome::Renew);
                             }

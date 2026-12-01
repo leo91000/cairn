@@ -433,7 +433,8 @@ impl Session {
                             ));
                         }
                     },
-                    Err(error) => ("ERROR", text(error, "message")),
+                    // JSON-RPC error messages are not native provider diagnostics.
+                    Err(_) => ("ERROR", ""),
                 };
                 let mut events = Vec::new();
                 let mut refusal = None;

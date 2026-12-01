@@ -60,6 +60,24 @@ async function main() {
         else if (text.includes('fixture:wrong-acp-id')) {
           send({ id: request.id + 1, result: { stopReason: 'end_turn' } })
         }
+        else if (text.includes('fixture:unverified-acp-auth')) {
+          send({ id: request.id, error: { code: -32603, message: 'Authentication failed' } })
+        }
+        else if (text.includes('fixture:unverified-acp-quota')) {
+          const damaged = { error_code: '429', status: 'RESOURCE_EXHAUSTED', reason: 'QUOTA_EXHAUSTED' }
+          if (text.includes('fixture:unverified-acp-quota-empty'))
+            process.stderr.write('AGY_ERROR: {}\n')
+          if (text.includes('fixture:unverified-acp-quota-damaged') || text.includes('fixture:unverified-acp-quota-eof'))
+            process.stderr.write(`AGY_ERROR: ${JSON.stringify(damaged)}\n`)
+
+          if (text.includes('fixture:unverified-acp-quota-eof')) {
+            process.stdout.end()
+            return
+          }
+
+          const message = 'Error 429, Message: Individual quota reached, Status: RESOURCE_EXHAUSTED'
+          send({ id: request.id, error: { code: -32603, message } })
+        }
         else if (text.includes('fixture:invalid-acp-diagnostic-fields') || text.includes('fixture:empty-acp-diagnostic')) {
           const diagnostic = text.includes('fixture:empty-acp-diagnostic') ? {} : { error_code: '429', status: [] }
           process.stderr.write(`AGY_ERROR: ${JSON.stringify(diagnostic)}\n`)

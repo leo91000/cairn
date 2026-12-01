@@ -1347,13 +1347,25 @@ async fn corroborated_acp_refusals_keep_structured_retry_veto_and_delay() {
 
 #[tokio::test]
 async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
-    for fault in [
-        "fixture:damaged-acp-diagnostic",
-        "fixture:damaged-acp-after-valid",
-        "fixture:invalid-acp-diagnostic-fields",
-        "fixture:empty-acp-diagnostic",
-        "fixture:invalid-acp-retry-veto",
-        "fixture:invalid-acp-retry-delay",
+    for (fault, code) in [
+        (
+            "fixture:damaged-acp-diagnostic",
+            "antigravity_model_capacity",
+        ),
+        (
+            "fixture:damaged-acp-after-valid",
+            "antigravity_model_capacity",
+        ),
+        ("fixture:invalid-acp-diagnostic-fields", "antigravity_error"),
+        ("fixture:empty-acp-diagnostic", "antigravity_error"),
+        (
+            "fixture:invalid-acp-retry-veto",
+            "antigravity_model_capacity",
+        ),
+        (
+            "fixture:invalid-acp-retry-delay",
+            "antigravity_model_capacity",
+        ),
     ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -1362,13 +1374,44 @@ async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
 
         let (result, events) = run(&s, input).await;
 
-        assert_eq!(
-            result.unwrap_err().code.as_deref(),
-            Some("antigravity_model_capacity")
-        );
+        assert_eq!(result.unwrap_err().code.as_deref(), Some(code), "{fault}");
         let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
         assert_eq!(failure["error"]["automaticRecovery"], false);
         assert_eq!(failure["error"]["requiresFreshInput"], true);
+    }
+}
+
+#[tokio::test]
+async fn unverified_acp_errors_cannot_report_account_failures() {
+    for fault in [
+        "fixture:unverified-acp-quota",
+        "fixture:unverified-acp-quota-empty",
+        "fixture:unverified-acp-quota-damaged",
+        "fixture:unverified-acp-quota-eof",
+        "fixture:unverified-acp-auth",
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", fault)).await;
+
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("antigravity_error"),
+            "{fault}"
+        );
+        let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+        assert_eq!(failure["error"]["requiresFreshInput"], true, "{fault}");
+        assert!(
+            !cairn_installation::run_output::exhausted(failure),
+            "{fault}"
+        );
+        assert!(
+            failure["error"]["accountQuotaExhausted"].is_null(),
+            "{fault}"
+        );
+        assert!(failure["error"]["refusalId"].is_null(), "{fault}");
     }
 }
 

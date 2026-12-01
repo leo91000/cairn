@@ -169,9 +169,9 @@ Pour un refus temporaire de capacité ou une limite de débit, Cairn conserve le
 champs de diagnostic validés d'`AGY_ERROR`. Si ACP remonte l'erreur dans un
 fragment de réponse, Cairn vérifie que le même diagnostic est arrivé sur le
 canal d'erreur du processus `agy` pendant le prompt. Il redirige les
-diagnostics natifs vers ce canal avec `--log-file /dev/stderr`. Les fichiers
-du run ne servent pas à confirmer un refus. Un diagnostic structuré endommagé
-empêche une relance automatique. Cairn suit la reprise bornée d'un tour
+diagnostics natifs vers ce canal avec `--log-file /dev/stderr`. La confirmation
+d'un refus ou de l'épuisement du compte exige ce diagnostic natif. Un diagnostic
+structuré endommagé empêche une relance automatique. Cairn suit la reprise bornée d'un tour
 confirmé en échec. Une relance automatique attend au moins le délai fournisseur
 et la fin de l'exécution précédente. Seul un refus confirmé avant une réponse
 ou un appel d'outil permet une reprise automatique. Un tour où un message de
