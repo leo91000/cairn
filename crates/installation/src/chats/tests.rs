@@ -1394,7 +1394,13 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 assert_eq!(restart["sessionRestartRequested"], true);
                 assert!(next_queued(db, "chat")?.is_none());
                 let confirmed = db.run("run")?.unwrap();
-                launch_turn(db, "chat", Some(&confirmed), answer, confirmed.clone())?;
+                launch_turn(
+                    db,
+                    "chat",
+                    Some(&confirmed),
+                    answer.clone(),
+                    confirmed.clone(),
+                )?;
                 assert_eq!(db.run("run")?.unwrap()["status"], "failed");
                 assert_eq!(
                     find_message(db, "chat", "answer")?.unwrap().status,
@@ -1425,8 +1431,16 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                             .unwrap_err()
                             .is_conflict()
                     );
+                    assert!(next_queued(db, "chat")?.is_none());
+                    let expired = db.run("run")?.unwrap();
+                    launch_turn(db, "chat", Some(&expired), answer, expired.clone())?;
+                    assert_eq!(db.run("run")?.unwrap()["status"], "failed");
+                    assert_eq!(
+                        find_message(db, "chat", "answer")?.unwrap().status,
+                        MessageStatus::Queued
+                    );
                     if live {
-                        assert!(db.run("run")?.unwrap()["freshSessionWorkspaceNode"].is_null());
+                        assert!(expired["freshSessionWorkspaceNode"].is_null());
                         return Ok(());
                     }
                 }

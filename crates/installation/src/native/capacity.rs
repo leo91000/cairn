@@ -871,6 +871,11 @@ mod tests {
             .unwrap();
         assert!(!legacy.credits.contains_key(&run));
         assert!(!legacy.workspace_attempts.contains_key(&run));
+        std::fs::write(directory.join("journal-v2.sqlite"), b"truncated journal").unwrap();
+        let corrupt = retained_credits(state.path(), &HashSet::new(), true)
+            .unwrap()
+            .unwrap();
+        assert!(!corrupt.workspace_attempts.contains_key(&run));
     }
 
     #[test]

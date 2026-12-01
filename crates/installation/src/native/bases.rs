@@ -229,9 +229,13 @@ pub(super) fn require_retained_workspace(state: &Path, run: &str) -> Result<()> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    if regular_file(&directory.join("lazy/journal-v2.sqlite"))?
-        || storage::bootstrap::resize_source(&directory)?.is_some()
-    {
+    let journal = directory.join("lazy");
+    let retained = if regular_file(&journal.join("journal-v2.sqlite"))? {
+        storage::LazyDisk::retained_geometry(&journal).is_ok_and(|size| size > 0)
+    } else {
+        storage::bootstrap::retained_resize_source(&directory)?.is_some()
+    };
+    if retained {
         return Ok(());
     }
     Err(missing())
