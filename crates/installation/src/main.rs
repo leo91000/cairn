@@ -342,7 +342,7 @@ async fn chat_command(binary: Option<&String>, stop: CancellationToken) -> Resul
 
 async fn runner_entry(stop: CancellationToken) -> Result<i32> {
     let plan: Value = serde_json::from_slice(&tokio::fs::read("/run/cairn-plan.json").await?)?;
-    let launch = provider_launch(&plan).await?;
+    let launch = provider_launch(&plan, false).await?;
     let command = cairn_installation::process::command(
         &launch.program,
         &launch.args,
@@ -376,7 +376,7 @@ async fn environment_entry(stop: CancellationToken) -> Result<i32> {
     } else {
         None
     };
-    let launch = provider_launch(&plan).await?;
+    let launch = provider_launch(&plan, false).await?;
     let remaining = plan["expires"].as_i64().map_or(86_400_000, |expiry| {
         expiry
             .saturating_sub(cairn_installation::config::now())
@@ -402,7 +402,7 @@ async fn environment_entry(stop: CancellationToken) -> Result<i32> {
     );
     cairn_installation::background_jobs::environment::serve(stream, plan, jobs, stop, |plan| {
         let plan = plan.clone();
-        Box::pin(async move { provider_launch(&plan).await })
+        Box::pin(async move { provider_launch(&plan, true).await })
     })
     .await?;
     Ok(0)
@@ -410,15 +410,22 @@ async fn environment_entry(stop: CancellationToken) -> Result<i32> {
 
 async fn provider_launch(
     plan: &Value,
+    environment_ready: bool,
 ) -> Result<cairn_installation::background_jobs::environment::Launch> {
     let prepared = std::time::Instant::now();
     let run_id = cairn_installation::performance::identity(text(plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(plan, "id"));
-    let mut env = cairn_installation::toolkit::environment(
-        Path::new("/home/node"),
-        std::env::vars().collect(),
-    )
-    .await?;
+    let home = Path::new("/home/node");
+    let inherited = std::env::vars().collect();
+    let resumes_firecracker_session = plan["backend"] == "firecracker"
+        && plan["environmentProtocol"] == 1
+        && !text(&plan["chat"], "sessionId").is_empty();
+    let mut env = if resumes_firecracker_session {
+        cairn_installation::toolkit::environment_for_resume(home, inherited, environment_ready)
+            .await?
+    } else {
+        cairn_installation::toolkit::environment(home, inherited).await?
+    };
     tracing::info!(target: "cairn_performance", operation = "runner_entry", run_id, attempt_id,
         phase = "toolkit", elapsed_ms = prepared.elapsed().as_millis() as u64);
     for key in ["CAIRN_MCP_RUN_TOKEN", "CAIRN_MCP_ORIGIN"] {
@@ -710,10 +717,13 @@ mod tests {
 
     #[tokio::test]
     async fn isolated_antigravity_launch_uses_the_runner_executable_configuration() {
-        let launch = provider_launch(&json!({
-            "cwd": "/workspace",
-            "chat": { "provider": "antigravity" },
-        }))
+        let launch = provider_launch(
+            &json!({
+                "cwd": "/workspace",
+                "chat": { "provider": "antigravity" },
+            }),
+            false,
+        )
         .await
         .unwrap();
 

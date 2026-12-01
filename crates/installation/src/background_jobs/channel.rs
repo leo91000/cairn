@@ -12,7 +12,7 @@ use tokio::{
     net::UnixStream,
     sync::{mpsc, oneshot},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::protocol::{Event, Request};
 use crate::{
@@ -52,6 +52,22 @@ pub struct Channel {
 
 impl Channel {
     pub fn attach(stream: UnixStream) -> (Self, mpsc::Receiver<Event>) {
+        Self::attach_with_event_stop(stream, None)
+    }
+
+    /// The Firecracker bridge owns the event reader through finalization. A
+    /// request failure still shuts down writes and fences new requests, but
+    /// events already sent by the helper may still describe workload failure.
+    pub(crate) fn attach_guest(stream: UnixStream) -> (Self, mpsc::Receiver<Event>, DropGuard) {
+        let event_stop = CancellationToken::new();
+        let (channel, events) = Self::attach_with_event_stop(stream, Some(event_stop.clone()));
+        (channel, events, event_stop.drop_guard())
+    }
+
+    fn attach_with_event_stop(
+        stream: UnixStream,
+        event_stop: Option<CancellationToken>,
+    ) -> (Self, mpsc::Receiver<Event>) {
         let (read, mut write) = stream.into_split();
         let (output, mut requests) = mpsc::channel(32);
         let (events, received) = mpsc::channel(32);
@@ -61,6 +77,7 @@ impl Channel {
         });
         let stop = CancellationToken::new();
         let writing_stop = stop.clone();
+        let writing_pending = event_stop.as_ref().map(|_| pending.clone());
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -75,9 +92,16 @@ impl Channel {
                     }
                 }
             }
+            drop(requests);
             writing_stop.cancel();
+            if let Some(pending) = writing_pending {
+                // Report request disconnection immediately even if the guest
+                // still has a backlog of control events to forward.
+                pending.replies.lock().unwrap().clear();
+            }
         });
-        let reading_stop = stop.clone();
+        let reading_stop = event_stop.unwrap_or_else(|| stop.clone());
+        let request_stop = stop.clone();
         let reading_pending = pending.clone();
         tokio::spawn(async move {
             let mut read = BufReader::new(read);
@@ -125,7 +149,7 @@ impl Channel {
                     break;
                 }
             }
-            reading_stop.cancel();
+            request_stop.cancel();
             reading_pending.replies.lock().unwrap().clear();
         });
         (
@@ -205,6 +229,57 @@ impl Channel {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn guest_drains_terminal_events_after_request_stream_disconnects() {
+        let (guest, mut helper) = UnixStream::pair().unwrap();
+        let (channel, mut incoming, _event_reader) = Channel::attach_guest(guest);
+
+        // Fill the guest's event queue, leaving the last frames in the socket.
+        for index in 0..40 {
+            wire::write(
+                &mut helper,
+                &Event::Output {
+                    turn_id: "turn".into(),
+                    stderr: false,
+                    data: index.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        wire::write(
+            &mut helper,
+            &Event::TurnFailed {
+                turn_id: "turn".into(),
+                message: "Synthetic workload termination failure.".into(),
+            },
+        )
+        .await
+        .unwrap();
+        drop(helper);
+
+        let error = channel
+            .request(Request::Activity {
+                request_id: "activity".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "Execution environment disconnected.");
+
+        let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for index in 0..40 {
+                assert!(matches!(
+                    incoming.recv().await,
+                    Some(Event::Output { data, .. }) if data == index.to_string()
+                ));
+            }
+            incoming.recv().await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(terminal, Some(Event::TurnFailed { .. })));
+    }
 
     #[tokio::test]
     async fn pending_request_distinguishes_invalid_frames_from_transport_loss() {
