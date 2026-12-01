@@ -695,13 +695,14 @@ fn retained_workspace_without_codex_session(db: &Db<'_>, run: &Value) -> Result<
     {
         return Ok(false);
     }
-    match run["storage"]["availability"].as_str() {
-        Some("available") => return Ok(true),
-        Some("unavailable") => return Ok(false),
-        _ => {}
-    }
-    // A stopped attempt may never have received a storage sample. The
-    // authenticated controller's retained inventory can confirm its disk.
+    let storage = &run["storage"];
+    // A cached directory observation can precede workspace initialization.
+    // Only a newer matching quota can supersede an earlier missing journal.
+    let unavailable_at = (storage["availability"] == "unavailable").then(|| {
+        storage["availabilityObservedAt"]
+            .as_i64()
+            .unwrap_or(i64::MAX)
+    });
     let run_id = text(run, "id");
     let node_id = crate::nodes::owner_node(run);
     let Some(node) = db.node_boundary(node_id)? else {
@@ -712,11 +713,13 @@ fn retained_workspace_without_codex_session(db: &Db<'_>, run: &Value) -> Result<
     let current_attempts = attempts
         .iter()
         .filter(|attempt| attempt.created_at >= environment_since);
-    Ok(crate::nodes::disk_capacity::reports_retained_workspace(
+    crate::nodes::disk_capacity::reports_retained_workspace(
+        db,
         &node,
         run_id,
         current_attempts,
-    ))
+        unavailable_at,
+    )
 }
 
 pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
@@ -739,9 +742,12 @@ pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
         ));
     }
     let run_id = text(&run, "id");
-    if retained_workspace_without_codex_session(db, &run)?
-        && let Some(mut checkpoint) = crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?
-    {
+    if retained_workspace_without_codex_session(db, &run)? {
+        let mut checkpoint = required(
+            crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?,
+            "Retained workspace checkpoint not found.",
+        )?;
+        checkpoint.node_id = Some(Some(crate::nodes::owner_node(&run).to_owned()));
         checkpoint.workspace_initialized = Some(true);
         checkpoint.store_in(db, run_id)?;
     }

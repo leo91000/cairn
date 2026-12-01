@@ -1072,36 +1072,27 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
     value.is_current().then_some(value)
 }
 
-/// Confirm retained storage without treating an admission reservation as a disk.
+/// Confirm initialization and ownership from the same retained-quota report.
 pub(crate) fn reports_retained_workspace<'a>(
+    db: &Db<'_>,
     node: &Value,
     run: &str,
     attempts: impl Iterator<Item = &'a super::attempts::Attempt> + Clone,
-) -> bool {
+    unavailable_at: Option<i64>,
+) -> Result<bool> {
     let Some(sample) = observation(node) else {
-        return false;
+        return Ok(false);
     };
-    let node_id = text(node, "id");
-    if let Some(quota) = sample.retained_quota.get(run) {
-        return quota.initialized
-            && matches_retained_generation(attempts, node_id, &quota.attempt_id);
+    if unavailable_at.is_some_and(|at| sample.captured_at <= at) {
+        return Ok(false);
     }
-    // Older reports verify the retained journal when building the credit
-    // inventory but do not include an attempt ID alongside each credit.
-    sample.retained_bytes.contains_key(run)
-        && attempts
-            .filter(|attempt| {
-                attempt.node_id == node_id
-                    && attempt.disk_materialized
-                    && attempt.role == super::attempts::AttemptRole::Execution
-            })
-            .max_by_key(|attempt| attempt.created_at)
-            .is_some_and(|attempt| {
-                attempt.released
-                    && attempt
-                        .released_at
-                        .is_some_and(|released| released < sample.captured_at)
-            })
+    let Some(pressure) = pressure_sample(db, node, &sample)? else {
+        return Ok(false);
+    };
+    Ok(pressure.retained_quota.get(run).is_some_and(|quota| {
+        quota.initialized
+            && matches_retained_generation(attempts, text(node, "id"), &quota.attempt_id)
+    }))
 }
 
 fn retirement_baseline_key(node: &str) -> String {

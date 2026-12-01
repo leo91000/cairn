@@ -1299,12 +1299,13 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
     store
         .transaction(|db| {
             let node_id = crate::config::id();
+            let run_id = crate::config::id();
             db.put_node_fixture(&json!({
                 "id": node_id, "capabilities": { "backend": "native" },
             }))?;
             let run = db.add_run_fixture(
                 &json!({
-                    "id": "run",
+                    "id": run_id,
                     "taskId": "chat",
                     "createdAt": 0,
                     "status": "failed",
@@ -1319,12 +1320,12 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
             )?;
             db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
             db.save_conversation_boundary(&json!({
-                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "id": "chat", "runId": run_id, "agentId": crate::config::MAIN_AGENT_ID,
             }))?;
             let prepared =
                 json!({ "isolated": true, "backend": "native", "workspace": "retained" });
             db.save_checkpoint_boundary(
-                "run",
+                &run_id,
                 &json!({
                     "launched": true, "prepared": prepared,
                 }),
@@ -1337,31 +1338,51 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
             };
             assert!(!eligible(&run)?);
             assert_eq!(run["nodeId"], node_id);
-            for created_at in [99, 101] {
+            let old_attempt = crate::config::id();
+            let current_attempt = crate::config::id();
+            for (attempt_id, created_at) in [(&old_attempt, 99), (&current_attempt, 101)] {
                 db.put_attempt_fixture(&json!({
-                    "id": crate::config::id(), "runId": "run", "nodeId": node_id,
+                    "id": attempt_id, "runId": run_id, "nodeId": node_id,
                     "released": true, "diskMaterialized": true, "createdAt": created_at,
                     "releasedAt": created_at + 1,
                 }))?;
                 assert!(!eligible(&run)?);
             }
-            db.put_node_fixture(&json!({
-                "id": node_id, "capabilities": { "backend": "native" },
-                "diskCapacity": {
-                    "protocol": 1, "capturedAt": crate::config::now(),
-                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {},
-                    "retainedBytes": { "run": 4096 }, "requests": [],
-                },
-            }))?;
-            assert!(eligible(&run)?);
+            let mut available = run.clone();
+            available["storage"]["availability"] = "available".into();
+            assert!(!eligible(&available)?);
+            let captured_at = crate::config::now();
+            let mut node = db.node_boundary(&node_id)?.unwrap();
+            for (boot_ms, attempt_id, initialized, recoverable) in [
+                (1, &old_attempt, true, false),
+                (2, &current_attempt, false, false),
+                (3, &current_attempt, true, true),
+            ] {
+                crate::nodes::disk_capacity::report(db, &mut node, &json!({
+                    "protocol": 1, "capturedAt": captured_at,
+                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                    "stamp": { "bootId": "node", "bootMs": boot_ms },
+                    "retainedBytes": { (&run_id): 4096 },
+                    "retainedQuota": {
+                        (&run_id): { "attemptId": attempt_id, "bytes": 4096, "inodes": 8, "initialized": initialized },
+                    },
+                }))?;
+                assert!(node["diskCapacity"]["retainedQuota"].is_null());
+                db.put_node_fixture(&node)?;
+                assert_eq!(eligible(&available)?, recoverable);
+            }
             let mut unavailable = run.clone();
             unavailable["storage"]["availability"] = "unavailable".into();
+            unavailable["storage"]["availabilityObservedAt"] = (captured_at + 1).into();
             assert!(!eligible(&unavailable)?);
+            unavailable["storage"]["availabilityObservedAt"] = (captured_at - 1).into();
+            assert!(eligible(&unavailable)?);
+            db.update_run_boundary(&run_id, &json!({ "storage": unavailable["storage"] }))?;
             let restart = crate::conversation_lifecycle::request_new_session(db, "chat")?;
             assert_eq!(restart["paused"], true);
             assert_eq!(restart["sessionRestartRequested"], true);
             assert_eq!(
-                db.checkpoint_boundary("run")?.unwrap()["workspaceInitialized"],
+                db.checkpoint_boundary(&run_id)?.unwrap()["workspaceInitialized"],
                 true
             );
             let message = db.put_message(&json!({
@@ -1372,15 +1393,16 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 "createdAt": 1,
             }))?;
             pause_in(db, "chat", false)?;
-            let previous = db.run("run")?.unwrap();
+            let previous = db.run(&run_id)?.unwrap();
             launch_turn(db, "chat", Some(previous.clone()), message, previous)?;
 
-            let next = db.run("run")?.unwrap();
+            let next = db.run(&run_id)?.unwrap();
             assert_eq!(next["status"], "queued");
             assert_eq!(next["chatExecution"]["messageId"], "next");
             assert!(next["sessionId"].is_null());
-            let checkpoint = db.checkpoint_boundary("run")?.unwrap();
+            let checkpoint = db.checkpoint_boundary(&run_id)?.unwrap();
             assert_eq!(checkpoint["prepared"], prepared);
+            assert_eq!(checkpoint["nodeId"], node_id);
             assert_eq!(checkpoint["workspaceInitialized"], true);
             assert_eq!(checkpoint["launched"], false);
             Ok(())
