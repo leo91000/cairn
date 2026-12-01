@@ -352,6 +352,15 @@ async function main() {
         else if (text.includes('fixture:wrong-acp-id')) {
           send({ id: request.id + 1, result: { stopReason: 'end_turn' } })
         }
+        else if (text.includes('fixture:multiple-acp-native-warnings')) {
+          const quota = warning.replace('MODEL_CAPACITY_EXHAUSTED', 'QUOTA_EXHAUSTED')
+          for (const diagnostic of [quota, warning]) {
+            process.stderr.write(record.replace(warning, diagnostic))
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${diagnostic}\n` } })
+          }
+
+          respond({ stopReason: 'end_turn' })
+        }
         else if (text.includes('fixture:invalid-acp-legacy-errorinfo')) {
           const invalid = warning.replace(' reason:MODEL_CAPACITY_EXHAUSTED', ' metadata:false reason:MODEL_CAPACITY_EXHAUSTED')
           process.stderr.write(record.replace(warning, invalid))

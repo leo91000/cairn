@@ -510,9 +510,10 @@ impl Session {
                 && let Some(warning) = executor_warning(delta)
                 && let Some(matched) = take_worker_warning(&mut errors, warning)
             {
-                if refusal.is_none() || matches!(matched, NativeWarning::Incomplete) {
-                    refusal = Some(matched);
-                }
+                refusal = Some(match refusal {
+                    None => matched,
+                    Some(_) => NativeWarning::Incomplete,
+                });
                 delta.clear();
             }
         }

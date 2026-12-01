@@ -1424,6 +1424,7 @@ async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
         ("fixture:invalid-acp-diagnostic-fields", "antigravity_error"),
         ("fixture:empty-acp-diagnostic", "antigravity_error"),
         ("fixture:invalid-acp-legacy-errorinfo", "antigravity_error"),
+        ("fixture:multiple-acp-native-warnings", "antigravity_error"),
         (
             "fixture:empty-acp-with-warning",
             "antigravity_model_capacity",
@@ -1452,6 +1453,10 @@ async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
         let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
         assert_eq!(failure["error"]["automaticRecovery"], false);
         assert_eq!(failure["error"]["requiresFreshInput"], true);
+        assert!(
+            !cairn_installation::run_output::exhausted(failure),
+            "{fault}"
+        );
     }
 }
 
