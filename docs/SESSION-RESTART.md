@@ -5,9 +5,9 @@ The installation uses `run.restoredAt` for this offer on an active chat without 
 pending restart. A successful turn hides the action, and a later failure can
 offer it again while the restoration marker remains.
 
-A failed Codex session lookup with no saved session on an enrolled native node
-can also offer a fresh session. The controller verifies the workspace and reports the
-attempt that owns it. The installation checks this evidence for the current
+A failed Codex session lookup with no saved session can also offer a fresh session
+when an enrolled native node has retained the workspace in directory storage.
+The controller verifies the workspace and reports the attempt that owns it. The installation checks this evidence for the current
 environment before offering the action. Web, Android, public MCP and the
 installation tool share the same eligibility and confirmation.
 

@@ -572,7 +572,8 @@ fn retained_credits(
         let environment = crate::storage::environment::directory(state, &run)?;
         let direct = environment.join("directory.json").exists();
         let attempt = std::fs::read_to_string(root.join("attempt")).unwrap_or_default();
-        if inventory.workspace_attempts.len() < 4096
+        if direct
+            && inventory.workspace_attempts.len() < 4096
             && crate::validation::uuid(&attempt).is_ok()
             && let Some(points) = mount_points.as_deref()
             && super::bases::require_retained_workspace(state, &run, points).is_ok()
@@ -800,8 +801,6 @@ mod tests {
 
     #[tokio::test]
     async fn retained_credit_survives_controller_restart_but_not_a_journal_replacement() {
-        use cairn_block_storage::Disk;
-
         let state = tempfile::tempdir().unwrap();
         let (run, attempt) = (crate::config::id(), crate::config::id());
         let directory = crate::storage::environment::directory(state.path(), &run)
@@ -810,14 +809,12 @@ mod tests {
         let root = super::super::workspace::directory(state.path(), &run).unwrap();
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("attempt"), &attempt).unwrap();
-        std::fs::write(root.join("block-initialized"), b"1").unwrap();
         let payload = vec![7; 4 * MIB as usize];
         let hash = crate::storage::digest::block(&payload);
         std::fs::create_dir_all(directory.join("cache")).unwrap();
         std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
         let disk = crate::storage::LazyDisk::create(&directory, &local_manifest(&hash)).unwrap();
         std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
-        disk.write_at(0, b"saved journal data").unwrap();
         record_retained(&directory, &attempt, 20 * MIB)
             .await
             .unwrap();
@@ -826,7 +823,7 @@ mod tests {
             .await
             .unwrap();
         assert!(sample.retained_bytes[&run] > 0);
-        assert_eq!(sample.retained_workspace_attempts.get(&run), Some(&attempt));
+        assert!(!sample.retained_workspace_attempts.contains_key(&run));
         let storage = crate::file_lock::exclusive(
             &state.path().join("storage.lock"),
             "Background preparation owns storage.",
@@ -840,7 +837,6 @@ mod tests {
         .expect("busy storage must not delay fresh telemetry")
         .unwrap();
         assert!(busy_sample.retained_bytes.is_empty());
-        assert!(busy_sample.retained_workspace_attempts.is_empty());
         assert!(busy_sample.retained_inventory_busy);
         assert_eq!(busy_sample.protocol, 1);
         drop(storage);
@@ -852,40 +848,9 @@ mod tests {
             .await
             .unwrap();
         assert!(!negotiated.retained_bytes.contains_key(&run));
-        assert_eq!(
-            negotiated.retained_workspace_attempts.get(&run),
-            Some(&attempt)
-        );
-        let base_block = directory.join("cache").join(&hash);
-        std::fs::write(&base_block, b"truncated block").unwrap();
-        let incomplete = retained_credits(state.path(), &HashSet::new(), true)
-            .unwrap()
-            .unwrap();
-        assert!(!incomplete.workspace_attempts.contains_key(&run));
-        std::fs::write(&base_block, &payload).unwrap();
-
-        let segment = std::fs::read_dir(&directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "segment"))
-            .unwrap();
-        let hidden = directory.join("hidden-segment");
-        std::fs::rename(&segment, &hidden).unwrap();
-        let incomplete = retained_credits(state.path(), &HashSet::new(), true)
-            .unwrap()
-            .unwrap();
-        assert!(!incomplete.workspace_attempts.contains_key(&run));
-        std::fs::rename(hidden, segment).unwrap();
-
         drop(disk);
         let original = directory.with_file_name("previous");
         std::fs::rename(&directory, &original).unwrap();
-        std::os::unix::fs::symlink(&original, &directory).unwrap();
-        let aliased = retained_credits(state.path(), &HashSet::new(), true)
-            .unwrap()
-            .unwrap();
-        assert!(!aliased.workspace_attempts.contains_key(&run));
-        std::fs::remove_file(&directory).unwrap();
         std::fs::create_dir(&directory).unwrap();
         std::fs::copy(
             original.join("capacity.json"),
@@ -896,12 +861,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!legacy.credits.contains_key(&run));
-        assert!(!legacy.workspace_attempts.contains_key(&run));
-        std::fs::write(directory.join("journal-v2.sqlite"), b"truncated journal").unwrap();
-        let corrupt = retained_credits(state.path(), &HashSet::new(), true)
-            .unwrap()
-            .unwrap();
-        assert!(!corrupt.workspace_attempts.contains_key(&run));
     }
 
     #[test]

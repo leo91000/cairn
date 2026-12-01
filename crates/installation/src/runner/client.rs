@@ -1846,6 +1846,7 @@ mod physical_result_tests {
             ),
             String::new(),
             "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{".into(),
             "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{".into(),
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{started}",

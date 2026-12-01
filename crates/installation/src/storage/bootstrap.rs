@@ -59,22 +59,6 @@ pub async fn prepare_unassigned(
 /// Recognize the previous format's authoritative source after interrupted
 /// materialization. This is discovery only; unknown/mixed sources are preserved.
 pub(crate) fn resize_source(directory: &Path) -> Result<Option<std::path::PathBuf>> {
-    resize_source_with(directory, super::LazyDisk::geometry)
-}
-
-pub(crate) fn retained_resize_source(
-    directory: &Path,
-    owner: &str,
-) -> Result<Option<std::path::PathBuf>> {
-    resize_source_with(directory, |source| {
-        super::LazyDisk::retained_geometry(source, owner)
-    })
-}
-
-fn resize_source_with(
-    directory: &Path,
-    geometry: impl FnOnce(&Path) -> std::io::Result<u64>,
-) -> Result<Option<std::path::PathBuf>> {
     if super::runtime::exists(directory) {
         return Ok(None);
     }
@@ -110,7 +94,7 @@ fn resize_source_with(
     if intent != b"resizing"
         || !database.is_file()
         || database.file_type().is_symlink()
-        || geometry(&source)? == 0
+        || super::LazyDisk::geometry(&source)? == 0
     {
         return Err(Error::conflict(
             "Unrecognized legacy resize source; retained work was preserved.",
