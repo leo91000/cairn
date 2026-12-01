@@ -289,7 +289,7 @@ private val TRAILING_SWITCH = Regex("--[a-z][a-z0-9-]*", RegexOption.IGNORE_CASE
 private val PYTHON_SWITCHES = Regex("-[bBdEiIOPqRsSuvx]+")
 private val PYTHON_DIAGNOSTICS = Regex("-[quv]+")
 private val PYTHON_ARGUMENT_OPTION =
-    Regex("-[bBdEiIOPqRsSuvx]*([cmWX])(.*)", RegexOption.DOT_MATCHES_ALL)
+    Regex("-([bBdEiIOPqRsSuvx]*)([cmWX])(.*)", RegexOption.DOT_MATCHES_ALL)
 
 private enum class InterpreterOption {
     Program,
@@ -302,24 +302,24 @@ private enum class InterpreterOption {
 private fun programArgumentIndex(
     args: List<String>,
     option: (String) -> InterpreterOption?,
-    diagnostics: MutableSet<Int>? = null,
-    onSwitch: ((String, Int) -> Unit)? = null,
+    onOption: ((String, Int, InterpreterOption) -> Unit)? = null,
 ): Int {
     var index = 0
     while (index < args.size) {
         val arg = args[index]
         if (arg == "--") return index + 1
         if (arg == "-" || !arg.startsWith('-')) return index
-        when (option(arg)) {
+        val kind = option(arg) ?: return -1
+        onOption?.invoke(arg, index, kind)
+        when (kind) {
             InterpreterOption.Program -> return index
             InterpreterOption.NextProgram -> return if (index + 1 < args.size) index + 1 else -1
             InterpreterOption.Value -> {
                 if (index + 1 >= args.size) return -1
                 index++
             }
-            InterpreterOption.Switch -> onSwitch?.invoke(arg, index)
-            InterpreterOption.Diagnostic -> diagnostics?.add(index)
-            null -> return -1
+            InterpreterOption.Switch,
+            InterpreterOption.Diagnostic -> Unit
         }
         index++
     }
@@ -332,11 +332,18 @@ private fun pythonOption(arg: String): InterpreterOption? {
     if (arg == "--check-hash-based-pycs") return InterpreterOption.Value
     if (arg.startsWith("--check-hash-based-pycs=") || PYTHON_SWITCHES.matches(arg))
         return InterpreterOption.Switch
-    val (option, value) = PYTHON_ARGUMENT_OPTION.matchEntire(arg)?.destructured ?: return null
+    val (_, option, value) = PYTHON_ARGUMENT_OPTION.matchEntire(arg)?.destructured ?: return null
     if (option == "c") return null
     if (option == "m")
         return if (value.isEmpty()) InterpreterOption.NextProgram else InterpreterOption.Program
     return if (value.isEmpty()) InterpreterOption.Value else InterpreterOption.Switch
+}
+
+private fun pythonLookupOption(arg: String): String {
+    if (PYTHON_SWITCHES.matches(arg)) return arg.filterNot { it in "quv" }
+    val (flags, operation, value) =
+        PYTHON_ARGUMENT_OPTION.matchEntire(arg)?.destructured ?: return arg
+    return "-${flags.filterNot { it in "quv" }}$operation$value"
 }
 
 private fun pythonModuleDelegates(args: List<String>, target: Int): Boolean {
@@ -345,8 +352,8 @@ private fun pythonModuleDelegates(args: List<String>, target: Int): Boolean {
         args.getOrNull(target - 1)?.let { PYTHON_ARGUMENT_OPTION.matchEntire(it)?.groupValues }
     val module =
         when {
-            attached?.get(1) == "m" && attached[2].isNotEmpty() -> attached[2]
-            preceding?.get(1) == "m" && preceding[2].isEmpty() -> args[target]
+            attached?.get(2) == "m" && attached[3].isNotEmpty() -> attached[3]
+            preceding?.get(2) == "m" && preceding[3].isEmpty() -> args[target]
             else -> return false
         }
     return module.substringBefore('.').lowercase() in PYTHON_MODULE_LAUNCHERS
@@ -376,10 +383,29 @@ private val NODE_DIAGNOSTICS =
 
 private fun nodeOption(arg: String): InterpreterOption? {
     // https://nodejs.org/api/cli.html
-    if (arg.substringBefore('=') in NODE_VALUE_OPTIONS)
-        return if ('=' in arg) InterpreterOption.Switch else InterpreterOption.Value
+    val name = arg.substringBefore('=')
+    if (name in NODE_VALUE_OPTIONS) {
+        if ('=' !in arg) return InterpreterOption.Value
+        return if (name.startsWith("--")) InterpreterOption.Switch else null
+    }
     if (arg in NODE_DIAGNOSTICS) return InterpreterOption.Diagnostic
     return if (arg in NODE_SWITCHES) InterpreterOption.Switch else null
+}
+
+private fun canonicalNodeValue(
+    arg: String,
+    index: Int,
+    args: List<String>,
+    rewrites: MutableMap<Int, String?>,
+) {
+    val equal = arg.indexOf('=')
+    val name = arg.substringBefore('=')
+    if (name !in NODE_VALUE_OPTIONS) return
+    val value = if (equal < 0) args.getOrNull(index + 1) ?: return else arg.substring(equal + 1)
+
+    val canonical = if (name == "-r") "--require" else name
+    rewrites[index] = "$canonical=$value"
+    if (equal < 0) rewrites[index + 1] = null
 }
 
 private val PACKAGE_VALUE_OPTIONS =
@@ -507,8 +533,15 @@ private fun commandArguments(server: McpDraft): List<String> {
     if (interpreter != null) {
         val leading = if (tsxWatch) server.args.take(1) else emptyList()
         val remaining = server.args.drop(leading.size)
-        val diagnostics = mutableSetOf<Int>()
-        val target = programArgumentIndex(remaining, interpreter, diagnostics)
+        val rewrites = mutableMapOf<Int, String?>()
+        val target =
+            programArgumentIndex(remaining, interpreter) { arg, index, kind ->
+                when {
+                    kind == InterpreterOption.Diagnostic -> rewrites[index] = null
+                    python -> rewrites[index] = pythonLookupOption(arg)
+                    else -> canonicalNodeValue(arg, index, remaining, rewrites)
+                }
+            }
         val known =
             target in remaining.indices &&
                 remaining[target] != "-" &&
@@ -516,7 +549,9 @@ private fun commandArguments(server: McpDraft): List<String> {
         return if (known)
             listOf(server.command) +
                 leading +
-                remaining.take(target + 1).filterIndexed { index, _ -> index !in diagnostics }
+                remaining.take(target + 1).mapIndexedNotNull { index, arg ->
+                    rewrites.getOrDefault(index, arg)
+                }
         else tokens
     }
     val subcommandIndex =
@@ -528,8 +563,9 @@ private fun commandArguments(server: McpDraft): List<String> {
         val option = if (launcher == "pnpm") ::pnpmOption else ::packageOption
         val shortYes = mutableSetOf<Int>()
         val offset =
-            programArgumentIndex(server.args.drop(start), option) { arg, index ->
-                if (launcher == "npx" && arg == "-y") shortYes.add(start + index + 1)
+            programArgumentIndex(server.args.drop(start), option) { arg, index, kind ->
+                if (launcher == "npx" && kind == InterpreterOption.Switch && arg == "-y")
+                    shortYes.add(start + index + 1)
             }
         val target = start + offset
         if (offset >= 0 && target < server.args.size && !delegatesProgram(server.args[target])) {

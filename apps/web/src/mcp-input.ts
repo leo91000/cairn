@@ -140,8 +140,7 @@ type InterpreterOption = 'program' | 'next-program' | 'value' | 'switch' | 'diag
 function programArgumentIndex(
   args: string[],
   option: (arg: string) => InterpreterOption | undefined,
-  diagnostics?: Set<number>,
-  onSwitch?: (arg: string, index: number) => void,
+  onOption?: (arg: string, index: number, kind: InterpreterOption) => void,
 ) {
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!
@@ -150,7 +149,10 @@ function programArgumentIndex(
     if (arg === '-' || !arg.startsWith('-'))
       return index
 
-    switch (option(arg)) {
+    const kind = option(arg)
+    if (kind)
+      onOption?.(arg, index, kind)
+    switch (kind) {
       case 'program': return index
       case 'next-program': return index + 1 < args.length ? index + 1 : -1
       case 'value':
@@ -159,11 +161,7 @@ function programArgumentIndex(
         index++
         break
       case 'diagnostic':
-        diagnostics?.add(index)
-        break
-      case 'switch':
-        onSwitch?.(arg, index)
-        break
+      case 'switch': break
       default: return -1
     }
   }
@@ -171,7 +169,8 @@ function programArgumentIndex(
   return args.length
 }
 
-const PYTHON_ARGUMENT_OPTION = /^-[bBdEiIOPqRsSuvx]*([cmWX])(.*)$/s
+const PYTHON_SWITCHES = /^-[bBdEiIOPqRsSuvx]+$/
+const PYTHON_ARGUMENT_OPTION = /^-([bBdEiIOPqRsSuvx]*)([cmWX])(.*)$/s
 const PYTHON_MODULE_LAUNCHERS = new Set(['runpy', 'pdb', 'trace', 'profile', 'cprofile', 'timeit', 'unittest', 'pip', 'pipx', 'poetry', 'uv', 'debugpy', 'pytest', 'uvicorn', 'gunicorn', 'coverage'])
 
 function pythonOption(arg: string): InterpreterOption | undefined {
@@ -180,20 +179,27 @@ function pythonOption(arg: string): InterpreterOption | undefined {
     return 'diagnostic'
   if (arg === '--check-hash-based-pycs')
     return 'value'
-  if (arg.startsWith('--check-hash-based-pycs=') || /^-[bBdEiIOPqRsSuvx]+$/.test(arg))
+  if (arg.startsWith('--check-hash-based-pycs=') || PYTHON_SWITCHES.test(arg))
     return 'switch'
   const option = PYTHON_ARGUMENT_OPTION.exec(arg)
-  if (!option || option[1] === 'c')
+  if (!option || option[2] === 'c')
     return
-  if (option[1] === 'm')
-    return option[2] ? 'program' : 'next-program'
-  return option[2] ? 'switch' : 'value'
+  if (option[2] === 'm')
+    return option[3] ? 'program' : 'next-program'
+  return option[3] ? 'switch' : 'value'
+}
+
+function pythonLookupOption(arg: string) {
+  if (PYTHON_SWITCHES.test(arg))
+    return arg.replace(/[quv]/g, '')
+  const parsed = PYTHON_ARGUMENT_OPTION.exec(arg)
+  return parsed ? `-${parsed[1]!.replace(/[quv]/g, '')}${parsed[2]}${parsed[3]}` : arg
 }
 
 function pythonModuleDelegates(args: string[], target: number) {
   const attached = PYTHON_ARGUMENT_OPTION.exec(args[target]!)
   const preceding = PYTHON_ARGUMENT_OPTION.exec(args[target - 1] ?? '')
-  const module = attached?.[1] === 'm' && attached[2] ? attached[2] : preceding?.[1] === 'm' && !preceding[2] ? args[target] : undefined
+  const module = attached?.[2] === 'm' && attached[3] ? attached[3] : preceding?.[2] === 'm' && !preceding[3] ? args[target] : undefined
   return module !== undefined && PYTHON_MODULE_LAUNCHERS.has(module.split('.')[0]!.toLowerCase())
 }
 
@@ -203,12 +209,31 @@ const NODE_SWITCHES = new Set(['--enable-source-maps', '--watch', '--experimenta
 
 function nodeOption(arg: string): InterpreterOption | undefined {
   // https://nodejs.org/api/cli.html
-  if (NODE_VALUE_OPTIONS.has(arg.split('=', 1)[0]!))
-    return arg.includes('=') ? 'switch' : 'value'
+  const name = arg.split('=', 1)[0]!
+  if (NODE_VALUE_OPTIONS.has(name)) {
+    if (!arg.includes('='))
+      return 'value'
+    return name.startsWith('--') ? 'switch' : undefined
+  }
+
   if (NODE_DIAGNOSTICS.has(arg))
     return 'diagnostic'
   if (NODE_SWITCHES.has(arg))
     return 'switch'
+}
+
+function canonicalNodeValue(arg: string, index: number, args: string[], rewrites: Map<number, string | null>) {
+  const equal = arg.indexOf('=')
+  const name = equal < 0 ? arg : arg.slice(0, equal)
+  if (!NODE_VALUE_OPTIONS.has(name))
+    return
+  const value = equal < 0 ? args[index + 1] : arg.slice(equal + 1)
+  if (value === undefined)
+    return
+
+  rewrites.set(index, `${name === '-r' ? '--require' : name}=${value}`)
+  if (equal < 0)
+    rewrites.set(index + 1, null)
 }
 
 const PACKAGE_VALUE_OPTIONS = new Set(['-p', '--package', '--from', '--with', '--with-editable', '--with-requirements', '--python', '--project', '--config', '--registry', '--cwd', '--dir', '-C', '--filter', '--prefix', '-w', '--workspace', '--cache', '--userconfig', '--globalconfig', '--allow-build'])
@@ -297,10 +322,21 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
   if (interpreter) {
     const leading = tsxWatch ? args.slice(0, 1) : []
     const remaining = args.slice(leading.length)
-    const diagnostics = new Set<number>()
-    const target = programArgumentIndex(remaining, interpreter, diagnostics)
+    const rewrites = new Map<number, string | null>()
+    const target = programArgumentIndex(remaining, interpreter, (arg, index, kind) => {
+      if (kind === 'diagnostic')
+        rewrites.set(index, null)
+      else if (python)
+        rewrites.set(index, pythonLookupOption(arg))
+      else
+        canonicalNodeValue(arg, index, remaining, rewrites)
+    })
     const known = target >= 0 && target < remaining.length && remaining[target] !== '-' && (!python || !pythonModuleDelegates(remaining, target))
-    return known ? [command, ...leading, ...remaining.slice(0, target + 1).filter((_, index) => !diagnostics.has(index))] : tokens
+    const optionsAndTarget = remaining.slice(0, target + 1).flatMap((arg, index) => {
+      const option = rewrites.get(index)
+      return option === null ? [] : [option ?? arg]
+    })
+    return known ? [command, ...leading, ...optionsAndTarget] : tokens
   }
 
   const subcommandIndex = launcher === 'pnpm' ? programArgumentIndex(args, pnpmOption) : 0
@@ -310,8 +346,8 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
     const start = hasSubcommand ? subcommandIndex + 1 : 0
     const option = launcher === 'pnpm' ? pnpmOption : packageOption
     const shortYes = new Set<number>()
-    const offset = programArgumentIndex(args.slice(start), option, undefined, (arg, index) => {
-      if (launcher === 'npx' && arg === '-y')
+    const offset = programArgumentIndex(args.slice(start), option, (arg, index, kind) => {
+      if (launcher === 'npx' && kind === 'switch' && arg === '-y')
         shortYes.add(start + index + 1)
     })
     const target = start + offset

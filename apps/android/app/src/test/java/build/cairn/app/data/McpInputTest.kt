@@ -54,6 +54,12 @@ class McpInputTest {
         assertEquals(program("python3 -u ./server.py"), program("python3 ./server.py"))
         assertEquals(program("python3 -uv -I ./server.py"), program("python3 -I ./server.py"))
         assertFalse(program("python3 -uv -I ./server.py") == program("python3 ./server.py"))
+        assertEquals(program("python3 -Buq ./server.py"), program("python3 -B ./server.py"))
+        assertEquals(program("python3 -Bum vendor_mcp"), program("python3 -Bm vendor_mcp"))
+        assertFalse(program("python3 -Bum vendor_mcp") == program("python3 -m vendor_mcp"))
+        assertFalse(
+            program("python3 -W ignore ./server.py") == program("python3 -W error ./server.py")
+        )
         assertEquals(
             program("python -Imexample.server alpha"),
             program("python -Imexample.server beta"),
@@ -73,6 +79,17 @@ class McpInputTest {
         assertFalse(
             program("node --require first ./server.js") ==
                 program("node --require second ./server.js")
+        )
+        assertEquals(
+            program("node -r ./setup.cjs ./server.js"),
+            program("node --require ./setup.cjs ./server.js"),
+        )
+        assertEquals(
+            program("node -r ./setup.cjs ./server.js"),
+            program("node --require=./setup.cjs ./server.js"),
+        )
+        assertFalse(
+            program("node -r ./setup.cjs ./server.js") == program("node -r=./setup.cjs ./server.js")
         )
         assertFalse(program("node --print --eval=first") == program("node --print --eval=second"))
         assertFalse(
