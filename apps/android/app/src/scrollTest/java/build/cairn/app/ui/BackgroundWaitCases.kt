@@ -795,7 +795,7 @@ abstract class BackgroundWaitCases {
     fun savedCodexResumePreservesBlankModelForSpeedOnlyChange() =
         conversation("failed", quota = true, resumeBlankModelSpeedOnly = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(hasText("Modèle de la conversation") and isSelectable())
                 .assertIsSelected()
@@ -825,7 +825,7 @@ abstract class BackgroundWaitCases {
     fun savedCodexResumePreservesBlankModelForReasoningOnlyChange() =
         conversation("failed", quota = true, resumeBlankModelReasoning = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(hasText("Modèle de la conversation") and isSelectable())
                 .assertIsSelected()
@@ -853,6 +853,13 @@ abstract class BackgroundWaitCases {
             org.junit.Assert.assertEquals("high", selection["reasoning"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals("standard", selection["speed"]!!.jsonPrimitive.content)
         }
+
+    private fun openResumeModelPicker() {
+        // The quota card can render while installation startup still disables the picker.
+        val picker = compose.onNode(hasTestTag("model-picker") and isEnabled())
+        compose.waitUntil(10000) { picker.isDisplayed() }
+        picker.performClick()
+    }
 
     @Test
     fun relayedBackgroundWaitReplacesWorking() =
