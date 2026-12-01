@@ -1960,6 +1960,98 @@ test('discarding a draft continues the original browser Back navigation', async 
   await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
 })
 
+test('a late deletion does not change the destination chosen with Back', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const name = 'Delayed deletion'
+  const created = await workspace.api('/api/mcps', 'POST', { name, transport: 'stdio', command: 'printf' })
+  await page.goto(workspacePath('/agents'))
+  await authenticateWorkspace(page)
+  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('link', { name, exact: true }).click()
+
+  const received = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route(`**/mcps/${created.id}`, async (route) => {
+    received.resolve()
+    await release.promise
+    await route.continue()
+  }, { times: 1 })
+  try {
+    await page.getByRole('button', { name: `Actions for ${name}` }).click()
+    await page.getByRole('menuitem', { name: 'Delete MCP', exact: true }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete MCP', exact: true }).click()
+    await received.promise
+    await page.evaluate(() => history.back())
+    await expect(page).toHaveURL(url => url.pathname.endsWith('/mcps'))
+    await page.evaluate(() => history.back())
+    await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+    const refreshed = page.waitForResponse(async (response) => {
+      if (!response.url().endsWith('/api/mcps') || response.request().method() !== 'GET' || !response.ok())
+        return false
+      const { mcps } = await response.json()
+      return !mcps.some((item: { id: string }) => item.id === created.id)
+    })
+    release.resolve()
+    await refreshed
+  }
+  finally {
+    release.resolve()
+  }
+
+  await expect(page.getByText('MCP deleted', { exact: true })).toBeVisible()
+  await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+  expect(await workspace.api('/api/mcps')).not.toContainEqual(expect.objectContaining({ id: created.id }))
+})
+
+test('a saved OAuth addition does not start sign-in after the user goes Back', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const received = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let signIns = 0
+  await page.route('**/mcps/probe', route => route.fulfill({
+    json: {
+      auth: 'oauth',
+      reachable: true,
+      name: 'Detached OAuth',
+      error: '',
+      privateNetwork: false,
+    },
+  }))
+  await page.route(/\/api\/mcps$/, async (route) => {
+    if (route.request().method() === 'POST') {
+      received.resolve()
+      await release.promise
+    }
+
+    await route.continue()
+  })
+  await page.route(/\/api\/mcps\/[^/]+\/connect$/, (route) => {
+    signIns++
+    return route.fulfill({ status: 400, json: { error: 'Unexpected sign-in' } })
+  })
+
+  await page.goto(workspacePath('/agents'))
+  await authenticateWorkspace(page)
+  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Server URL, command or JSON config').fill('https://detached.example.test/mcp')
+  try {
+    await dialog.getByRole('button', { name: 'Add and sign in', exact: true }).click()
+    await received.promise
+    await page.evaluate(() => history.back())
+    await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+  }
+  finally {
+    release.resolve()
+  }
+
+  await expect(page.getByText('Connection saved.', { exact: true })).toBeVisible()
+  await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+  expect(signIns).toBe(0)
+  expect(await workspace.api('/api/mcps')).toContainEqual(expect.objectContaining({ name: 'Detached OAuth', auth: 'oauth' }))
+})
+
 test('a created connection page can render before the list recovers', async ({ page }) => {
   await useRelayForHttpMocks(page)
   let listUnavailable = false

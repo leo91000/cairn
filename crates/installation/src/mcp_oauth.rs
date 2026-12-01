@@ -19,7 +19,7 @@ use reqwest::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::LazyLock, time::Duration};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::LazyLock, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
 /// Prefer a protected catalogue's newer challenge when it answers during this session window.
@@ -392,6 +392,49 @@ async fn ready_oauth_candidate(
     .and_then(reachable_oauth_candidate)
 }
 
+/// A legacy endpoint can publish OAuth metadata while anonymous initialization
+/// stalls. Give its explicit advertisement the selection window and keep the
+/// well-known result for the caller if the anonymous session stays pending.
+pub(crate) async fn negotiate_anonymous<T>(
+    client: &mut Client,
+    deadline: Instant,
+    preferred_until: Instant,
+    mut well_known: Pin<&mut impl Future<Output = Result<T>>>,
+) -> (Result<()>, Option<Result<T>>) {
+    let modern = timeout_at(deadline, client.probe_modern())
+        .await
+        .unwrap_or_else(|_| Err(Error::gateway_timeout("MCP discovery timed out.")));
+    if !matches!(modern, Ok(false)) {
+        return (modern.map(|_| ()), None);
+    }
+
+    let advertised = client.has_advertised_oauth();
+    let legacy = timeout_at(deadline, client.negotiate_legacy_http());
+    tokio::pin!(legacy);
+    let (negotiated, fallback) = if advertised {
+        (legacy.await, None)
+    } else {
+        tokio::select! {
+            biased;
+            result = &mut legacy => (result, None),
+            fallback = &mut well_known => {
+                let result = if fallback.is_ok() {
+                    timeout_at(preferred_until, &mut legacy).await.unwrap_or_else(Err)
+                } else {
+                    legacy.await
+                };
+                (result, Some(fallback))
+            }
+        }
+    };
+    let result = negotiated.unwrap_or_else(|_| {
+        Err(Error::gateway_timeout(
+            "MCP legacy initialization timed out.",
+        ))
+    });
+    (result, fallback)
+}
+
 async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<OAuthDiscovery> {
     let (endpoint, resource) = resource_endpoint(server)?;
     let mut client = Client::anonymous(server, authorize.clone())?;
@@ -400,42 +443,12 @@ async fn discover_oauth(server: &McpServer, authorize: Authorization) -> Result<
     // Leave room inside the enclosing relay deadline to publish the authorization.
     let deadline = started + Duration::from_secs(22);
     let result = async {
-        let modern = timeout_at(deadline, client.probe_modern()).await
-            .map_err(|_| Error::gateway_timeout("MCP discovery timed out."))?;
         let well_known = ready_oauth_candidate(
             deadline, server, &endpoint, &resource, None, authorize.clone(),
         );
         tokio::pin!(well_known);
-        let mut verified_well_known = None;
-        let negotiated = match modern {
-            Ok(false) => {
-                let advertised = client.has_advertised_oauth();
-                let legacy = timeout_at(deadline, client.negotiate_legacy_http());
-                tokio::pin!(legacy);
-                let result = if advertised {
-                    legacy.await
-                } else {
-                    // A legacy endpoint can publish OAuth metadata while its anonymous
-                    // initialize or notification remains pending. Keep looking for an
-                    // advertisement during the selection window if the fallback is ready.
-                    tokio::select! {
-                        biased;
-                        result = &mut legacy => result,
-                        fallback = &mut well_known => {
-                            let verified = fallback.is_ok();
-                            verified_well_known = Some(fallback);
-                            if verified {
-                                timeout_at(preferred_until, &mut legacy).await.unwrap_or_else(Err)
-                            } else {
-                                legacy.await
-                            }
-                        }
-                    }
-                };
-                result.unwrap_or_else(|_| Err(Error::gateway_timeout("MCP legacy initialization timed out.")))
-            }
-            other => other.map(|_| ()),
-        };
+        let (negotiated, verified_well_known) =
+            negotiate_anonymous(&mut client, deadline, preferred_until, well_known.as_mut()).await;
         let initial_metadata = client.auth_challenge().map(advertised_metadata).transpose()?.flatten();
         let verify_initial = async {
             if initial_metadata.is_some() {

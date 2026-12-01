@@ -882,8 +882,17 @@ async fn well_known_sign_in_before_legacy_init(stall: bool) {
         .with_state(origin.clone());
     common::serve(listener, app);
     let endpoint = format!("{origin}/oauth/mcp");
-    if !stall {
-        let answer = probe(&s, endpoint.clone(), true).await;
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        probe(&s, endpoint.clone(), true),
+    )
+    .await
+    .unwrap();
+    if stall {
+        assert!(answer.reachable);
+        assert_eq!(answer.auth, AuthKind::OAuth);
+        assert_eq!(answer.tool_count, None);
+    } else {
         assert!(!answer.reachable);
     }
     let item = s

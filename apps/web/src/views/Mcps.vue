@@ -128,9 +128,10 @@ onMounted(() => {
 async function run(item: McpView, kind: 'test' | 'connect') {
   busy.value[item.id] = kind
   error.value = ''
+  const actionPath = route.path
   try {
     if (kind === 'connect')
-      await signIn(item.id, mcpActionRevision(item))
+      await signIn(item.id, mcpActionRevision(item), () => router.currentRoute.value.path === actionPath)
     else
       await testConnection(item.id, mcpActionRevision(item))
   }

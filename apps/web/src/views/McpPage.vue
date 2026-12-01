@@ -502,12 +502,13 @@ async function act(kind: 'test' | 'connect' | 'cancel') {
     return
   busy.value = kind
   error.value = ''
+  const actionPath = route.path
   try {
     if (kind === 'test') {
       await testConnection(saved.id, mcpActionRevision(saved))
     }
     else if (kind === 'connect') {
-      await signIn(saved.id, mcpActionRevision(saved))
+      await signIn(saved.id, mcpActionRevision(saved), () => router.currentRoute.value.path === actionPath)
     }
     else {
       await cancelMcpConnection(api, { id: saved.id })
@@ -535,19 +536,28 @@ async function confirmRemoval() {
     return
   busy.value = 'remove'
   removalError.value = ''
+  const removalPath = route.path
+  const sameScope = captureMcpScope()
   try {
     if (removing.value === 'delete') {
       await deleteMcp(api, { id: saved.id })
+      if (!sameScope())
+        return
       fenceMcpRefresh()
-      leaving.value = true
       removing.value = null
       state.mcps = state.mcps.filter(item => item.id !== saved.id)
       notify('MCP deleted')
-      await router.replace('/mcps')
+      if (router.currentRoute.value.path === removalPath) {
+        leaving.value = true
+        await router.replace('/mcps')
+      }
+
       await refresh().catch(() => {})
     }
     else {
       const removed = await disconnectMcp(api, { id: saved.id })
+      if (!sameScope())
+        return
       fenceMcpRefresh()
       removing.value = null
       // Only advance the draft past our own removal. An intervening edit must still conflict.

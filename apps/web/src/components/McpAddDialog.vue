@@ -69,6 +69,13 @@ type Auth = McpInput['auth']
 
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
+const dialogPath = router.currentRoute.value.path
+let dialogActive = true
+
+function stillOnAddPage() {
+  return dialogActive && router.currentRoute.value.path === dialogPath
+}
+
 const callbackUrl = computed(() => mcpCallbackUrl())
 
 const text = ref('')
@@ -488,6 +495,7 @@ function allowPrivateFor(server: McpDraft, allowed: boolean) {
 }
 
 onBeforeUnmount(() => {
+  dialogActive = false
   clearTimeout(probeTimer)
   clearTimeout(slowTimer)
   clearTimeout(slowConfigTimer)
@@ -865,8 +873,7 @@ async function retryPending(entry: PendingMcpCreate) {
     if (!sameCreateScope())
       return
     notify('Connection saved.')
-    emit('close')
-    await router.push(`/mcps/${created.id}`)
+    await openCreatedConnection(created.id)
   }
   catch (e) {
     if (sameCreateScope())
@@ -875,6 +882,13 @@ async function retryPending(entry: PendingMcpCreate) {
   finally {
     busy.value = ''
   }
+}
+
+async function openCreatedConnection(id: string) {
+  if (!stillOnAddPage() || !sameCreateScope())
+    return
+  emit('close')
+  await router.push(`/mcps/${id}`)
 }
 
 async function addSingle() {
@@ -897,8 +911,7 @@ async function addSingle() {
     return
   if (created.replayedCreation) {
     notify('Connection already saved.')
-    emit('close')
-    await router.push(`/mcps/${created.id}`)
+    await openCreatedConnection(created.id)
     return
   }
 
@@ -906,23 +919,26 @@ async function addSingle() {
     notify(created.auth === 'oauth'
       ? 'Connection saved. Select Sign in from the connection page.'
       : 'Connection saved. Select Test to check it on this installation.')
-    emit('close')
-    await router.push(`/mcps/${created.id}`)
+    await openCreatedConnection(created.id)
     return
   }
 
   if (created.auth === 'oauth') {
+    if (!stillOnAddPage()) {
+      notify('Connection saved.')
+      return
+    }
+
     busy.value = 'Opening sign-in…'
     try {
-      await signIn(created.id, created.revision)
+      await signIn(created.id, created.revision, stillOnAddPage)
     }
     catch (e) {
       // The connection exists: continue on its page rather than offering to create it again.
       if (!sameCreateScope())
         return
       notify((e as Error).message)
-      emit('close')
-      await router.push(`/mcps/${created.id}`)
+      await openCreatedConnection(created.id)
     }
 
     return
@@ -937,10 +953,7 @@ async function addSingle() {
       notify((e as Error).message)
   }
   finally {
-    if (sameCreateScope()) {
-      emit('close')
-      await router.push(`/mcps/${created.id}`)
-    }
+    await openCreatedConnection(created.id)
   }
 }
 

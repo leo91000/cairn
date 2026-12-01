@@ -965,7 +965,28 @@ impl Mcps {
                     let mut catalogue_in_window = false;
                     let catalogue_deadline = tokio::time::Instant::now()
                         + crate::mcp_oauth::VERIFIED_OAUTH_CATALOGUE_WINDOW;
-                    let tools = match client.negotiate_http().await {
+                    let no_advertisement = reqwest::header::HeaderMap::new();
+                    let well_known = async {
+                        let verify = crate::mcp_oauth::verify_oauth_metadata(
+                            &server,
+                            &no_advertisement,
+                            authorize.clone(),
+                        );
+                        tokio::time::timeout(OPTIONAL_OAUTH_PROBE_LIMIT, verify)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(Error::gateway_timeout(OAUTH_METADATA_TIMED_OUT))
+                            })
+                    };
+                    tokio::pin!(well_known);
+                    let (negotiated, early_metadata) = crate::mcp_oauth::negotiate_anonymous(
+                        &mut client,
+                        deadline,
+                        catalogue_deadline,
+                        well_known.as_mut(),
+                    )
+                    .await;
+                    let tools = match negotiated {
                         Ok(()) => {
                             output.reachable = true;
                             let challenge = client.auth_challenge().cloned();
@@ -977,19 +998,24 @@ impl Mcps {
                                     crate::mcp_oauth::advertised_metadata(&challenge)
                                         .ok()
                                         .flatten();
-                                let verify = crate::mcp_oauth::verify_oauth_metadata(
-                                    &server,
-                                    &challenge,
-                                    authorize.clone(),
-                                );
                                 // Public discovery can list tools without waiting for OAuth.
-                                let limit = if initial_advertisement.is_some() {
-                                    ADVERTISED_OAUTH_PROBE_LIMIT
+                                let advertised = initial_advertisement.is_some();
+                                let verified = if advertised {
+                                    let verify = crate::mcp_oauth::verify_oauth_metadata(
+                                        &server,
+                                        &challenge,
+                                        authorize.clone(),
+                                    );
+                                    tokio::time::timeout(ADVERTISED_OAUTH_PROBE_LIMIT, verify)
+                                        .await
+                                        .ok()
+                                } else if let Some(known) = early_metadata {
+                                    Some(known)
                                 } else {
-                                    OPTIONAL_OAUTH_PROBE_LIMIT
+                                    Some(well_known.await)
                                 };
-                                match tokio::time::timeout(limit, verify).await {
-                                    Ok(verified) => {
+                                match verified {
+                                    Some(verified) => {
                                         initial_oauth_ready = verified
                                             .as_ref()
                                             .is_ok_and(|(_, probe)| probe.token_error.is_none());
@@ -997,13 +1023,12 @@ impl Mcps {
                                             &mut output,
                                             verified,
                                             false,
-                                            initial_advertisement.is_some(),
+                                            advertised,
                                         );
                                     }
-                                    Err(_) if initial_advertisement.is_some() => {
+                                    None => {
                                         output.error = OAUTH_METADATA_TIMED_OUT.to_owned();
                                     }
-                                    Err(_) => {}
                                 }
                             };
                             let catalogue = async {
@@ -1019,7 +1044,20 @@ impl Mcps {
                             let ((), tools) = tokio::join!(verification, catalogue);
                             tools
                         }
-                        Err(error) => Err(error),
+                        Err(error) => {
+                            if !requires_private_network(&error)
+                                && !client.has_advertised_oauth()
+                                && let Some(known) = early_metadata
+                            {
+                                initial_oauth_ready = known
+                                    .as_ref()
+                                    .is_ok_and(|(_, probe)| probe.token_error.is_none());
+                                selected_oauth =
+                                    record_probe_sign_in(&mut output, known, false, false);
+                                output.reachable |= selected_oauth.is_some();
+                            }
+                            Err(error)
+                        }
                     };
                     let challenge = client.take_auth_challenge();
                     let final_advertisement = crate::mcp_oauth::advertised_metadata(&challenge)

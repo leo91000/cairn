@@ -137,7 +137,7 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
 }
 
 /** Leaves for the provider's sign-in page; the callback returns to this connection. */
-export async function signIn(id: string, revision?: number) {
+export async function signIn(id: string, revision: number | undefined, stillOnPage: () => boolean) {
   const sameScope = captureMcpScope()
   let result
   try {
@@ -157,7 +157,8 @@ export async function signIn(id: string, revision?: number) {
   const item = state.mcps.find(entry => entry.id === id)
   if (item)
     item.state = 'needs-auth'
-  redirect(result.url)
+  if (stillOnPage())
+    redirect(result.url)
 }
 
 export const oauthMessages: Record<string, string> = {
