@@ -353,9 +353,10 @@ pub fn exhausted(event: &Value) -> bool {
     } else {
         event
     };
-    error["code"] == "usage_limit_reached"
-        || error["codexErrorInfo"] == "usageLimitExceeded"
-        || EXHAUSTED.is_match(text(error, "message"))
+    error["providerDiagnosticAdvisory"] != true
+        && (error["code"] == "usage_limit_reached"
+            || error["codexErrorInfo"] == "usageLimitExceeded"
+            || EXHAUSTED.is_match(text(error, "message")))
 }
 
 /// The rule that sets chat turns apart from scheduled work.

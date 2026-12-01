@@ -1247,7 +1247,11 @@ async fn a_manager_authorized_retry_uses_the_same_native_session() {
 
 #[tokio::test]
 async fn malformed_acp_frames_after_submission_require_a_new_message() {
-    for fault in ["fixture:bad-acp-frame", "fixture:wrong-acp-id"] {
+    for fault in [
+        "fixture:bad-acp-frame",
+        "fixture:wrong-acp-id",
+        "fixture:malformed-acp-update",
+    ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
@@ -1265,6 +1269,29 @@ async fn malformed_acp_frames_after_submission_require_a_new_message() {
         );
         assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
     }
+}
+
+#[tokio::test]
+async fn an_acp_log_without_structured_evidence_cannot_authorize_automatic_retry() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(&root, "gemini-4-neon-high", "fixture:log-only-acp-capacity");
+
+    let (result, events) = run(&s, input).await;
+
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_model_capacity")
+    );
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    assert_eq!(failure["error"]["providerDiagnosticAdvisory"], true);
+    assert_eq!(failure["error"]["automaticRecovery"], false);
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(receipt["acpRefusalConfirmed"], true);
 }
 
 #[tokio::test]
@@ -1328,12 +1355,54 @@ async fn stale_or_unrelated_acp_records_do_not_turn_answer_text_into_a_refusal()
         result.unwrap();
         assert!(events.iter().any(|e| e["type"] == "turn.completed"));
         assert!(!events.iter().any(|e| e["type"] == "turn.failed"));
-        assert!(
-            std::fs::read_to_string(root.path().join("result.md"))
-                .unwrap()
-                .contains("Synthetic refusal")
-        );
+        let answer = std::fs::read_to_string(root.path().join("result.md")).unwrap();
+        let before = answer.find("Before the diagnostic example.").unwrap();
+        let diagnostic = answer.find("Synthetic refusal").unwrap();
+        let after = answer.find("After the diagnostic example.").unwrap();
+        assert!(before < diagnostic && diagnostic < after, "{answer}");
     }
+}
+
+#[tokio::test]
+async fn a_literal_acp_warning_does_not_hide_the_later_provider_refusal() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:literal-before-acp-refusal",
+    );
+    let (result, events) = run(&s, input).await;
+
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_model_capacity")
+    );
+    let items = completed(&events, "agent_message");
+    let answer = text(items.last().unwrap(), "text");
+    assert_eq!(answer.matches("Synthetic refusal").count(), 1);
+    let before = answer.find("Before the diagnostic example.").unwrap();
+    let diagnostic = answer.find("Synthetic refusal").unwrap();
+    let after = answer.find("After the diagnostic example.").unwrap();
+    assert!(before < diagnostic && diagnostic < after, "{answer}");
+}
+
+#[tokio::test]
+async fn an_oversized_acp_prompt_keeps_the_receipt_prepared() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(&root, "gemini-4-neon-high", &"a".repeat(16_000_000));
+    let (result, events) = run(&s, input).await;
+
+    assert!(result.unwrap_err().message.contains("ACP input exceeded"));
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["acpPreparedSession"], thread(&events));
+    assert_eq!(receipt["submissions"], json!([]));
 }
 
 #[tokio::test]
@@ -2125,7 +2194,8 @@ async fn gemini_server(
                 recorded.lock().unwrap().push(request);
                 let responses = contents.matches("functionResponse").count();
                 let quota = contents.contains("NATIVE-QUOTA")
-                    && !contents.contains("Continue the interrupted request.");
+                    && !contents.contains("Continue the interrupted request.")
+                    && !contents.contains("Continue from the saved Antigravity conversation.");
                 let quota_after_tool = contents.contains("NATIVE-QUOTA-AFTER-TOOL");
                 if quota && (!quota_after_tool || responses > 0) {
                     let message = if quota_after_tool {
@@ -2547,6 +2617,7 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
     );
     let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
     assert_eq!(failure["error"]["providerReason"], "QUOTA_EXHAUSTED");
+    assert_eq!(failure["error"]["providerDiagnosticAdvisory"], true);
     assert_eq!(failure["error"]["automaticRecovery"], false);
     assert_ne!(failure["error"]["requiresFreshInput"], true);
     let reset = chrono::DateTime::parse_from_rfc3339("2030-11-28T08:35:49Z").unwrap();
@@ -2560,12 +2631,12 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
     let (result, events) = run(&s, input.clone()).await;
     assert_eq!(
         result.unwrap_err().code.as_deref(),
-        Some("antigravity_acp_refusal_confirmed")
+        Some("antigravity_acp_unconfirmed")
     );
     assert!(
         events
             .iter()
-            .any(|e| e["type"] == "turn.failed" && e["error"]["requiresFreshInput"] != true)
+            .any(|e| e["type"] == "turn.failed" && e["error"]["requiresFreshInput"] == true)
     );
     assert_eq!(requests.lock().unwrap().len(), count);
 
@@ -2576,7 +2647,8 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
     assert_eq!(thread(&events), conversation);
     assert!(requests.lock().unwrap()[count..].iter().any(|request| {
         let contents = request["contents"].to_string();
-        contents.contains("Continue the interrupted request.") && contents.contains("quota-fixture")
+        contents.contains("Continue from the saved Antigravity conversation.")
+            && contents.contains("quota-fixture")
     }));
 }
 

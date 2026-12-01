@@ -259,7 +259,10 @@ impl Task {
             &self.conversation,
         )
         .await?;
-        session.prompt(prompt, &Value::Null, Path::new("")).await?;
+        let prepared = session
+            .prepare_prompt(prompt, &Value::Null, Path::new(""))
+            .await?;
+        session.dispatch(prepared).await?;
         while let Some(message) = session.receive().await? {
             for event in session.events(message).await? {
                 if let super::acp::Event::Result { result, .. } = event {

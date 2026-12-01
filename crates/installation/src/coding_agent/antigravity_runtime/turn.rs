@@ -633,8 +633,16 @@ enum Outcome {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Refusal {
     Unknown,
+    Advisory { damaged: bool },
     Terminal,
     BeforeResponse,
+}
+
+#[derive(Clone, Copy)]
+enum Evidence {
+    Incomplete,
+    Advisory { damaged: bool },
+    Complete,
 }
 
 fn expired_token(error: Option<&Value>, message: &str) -> bool {
@@ -677,6 +685,11 @@ impl Turn<'_> {
 
     async fn submit(&mut self, id: &str, body: &str, attachments: &Value) -> Result<()> {
         let inbox = Path::new(text(self.plan, "inputDirectory"));
+        let acp_prompt = if let Transport::Acp(session) = &mut self.transport {
+            Some(session.prepare_prompt(body, attachments, inbox).await?)
+        } else {
+            None
+        };
         self.receipt.acp_refusal_confirmed = false;
         self.receipt.acp_prepared_session = None;
         self.receipt.submissions.push(id.into());
@@ -696,7 +709,9 @@ impl Turn<'_> {
                 stdin.flush().await?;
             }
             Transport::Acp(session) => {
-                session.prompt(body, attachments, inbox).await?;
+                session
+                    .dispatch(acp_prompt.expect("prepared ACP prompt"))
+                    .await?;
                 self.last_answer = None;
             }
         }
@@ -855,7 +870,11 @@ impl Turn<'_> {
         refusal: Refusal,
     ) -> Result<T> {
         let confirmed = refusal == Refusal::BeforeResponse;
+        let advisory = matches!(refusal, Refusal::Advisory { .. });
         let mut error = failure::normalize(native, message, correlated, self.recovery(confirmed));
+        if advisory {
+            error["providerDiagnosticAdvisory"] = true.into();
+        }
         if self.paid_retry {
             if confirmed && text(&error, "code") != "antigravity_error" {
                 error["providerOutcomeConfirmed"] = true.into();
@@ -863,18 +882,20 @@ impl Turn<'_> {
                 failure::require_fresh_input(&mut error);
             }
         }
-        if error["code"] == "usage_limit_reached" || error["accountQuotaExhausted"] == true {
+        if !advisory
+            && (error["code"] == "usage_limit_reached" || error["accountQuotaExhausted"] == true)
+        {
             error["refusalId"] = crate::config::id().into();
         }
         if matches!(self.transport, Transport::Acp(_)) {
             if correlated
-                && refusal != Refusal::Unknown
+                && matches!(refusal, Refusal::Terminal | Refusal::BeforeResponse)
                 && text(&error, "code") != "antigravity_error"
                 && error["requiresFreshInput"] != true
             {
                 self.receipt.acp_refusal_confirmed = true;
                 self.receipt.save(&self.receipt_path).await?;
-            } else {
+            } else if refusal != (Refusal::Advisory { damaged: false }) {
                 failure::require_fresh_input(&mut error);
             }
         }
@@ -886,7 +907,7 @@ impl Turn<'_> {
         &mut self,
         result: &Value,
         stderr_error: Option<&Value>,
-        diagnostic_complete: bool,
+        evidence: Evidence,
     ) -> Result<bool> {
         let correlated = self.unanswered.len() == 1;
         let Some(id) = self.unanswered.pop_front() else {
@@ -895,6 +916,7 @@ impl Turn<'_> {
             ));
         };
         let token_expired = self.google
+            && !matches!(evidence, Evidence::Advisory { .. })
             && text(result, "status") != "SUCCESS"
             && expired_token(stderr_error.filter(|_| correlated), text(result, "error"));
         let renew = token_expired && !self.paid_retry;
@@ -920,16 +942,17 @@ impl Turn<'_> {
                 return Ok(false);
             }
             _ => {
-                let refusal =
-                    if result["status"] == "ERROR" && diagnostic_complete && !token_expired {
+                let refusal = match evidence {
+                    Evidence::Advisory { damaged } => Refusal::Advisory { damaged },
+                    Evidence::Complete if result["status"] == "ERROR" && !token_expired => {
                         if text(result, "response").trim().is_empty() {
                             Refusal::BeforeResponse
                         } else {
                             Refusal::Terminal
                         }
-                    } else {
-                        Refusal::Unknown
-                    };
+                    }
+                    _ => Refusal::Unknown,
+                };
                 return self
                     .report_failure(stderr_error, text(result, "error"), correlated, refusal)
                     .await;
@@ -1480,10 +1503,17 @@ async fn drive_acp(
                             };
                             // The result text still carries any corroborated warning.
                             // Prefer the provider's structured veto and retry delay.
-                            let complete = !structured.damaged
-                                && (!structured.timed_out || diagnostic.is_some());
+                            // Worker files are writable by the run. They explain
+                            // an ACP error without authorizing account or replay state.
+                            let evidence = if structured.error.is_none() && diagnostic.is_some() {
+                                Evidence::Advisory { damaged: structured.damaged }
+                            } else if !structured.damaged && !structured.timed_out {
+                                Evidence::Complete
+                            } else {
+                                Evidence::Incomplete
+                            };
                             let error = structured.error.or(diagnostic);
-                            let finished = turn.on_result(&result, error.as_ref(), complete).await?;
+                            let finished = turn.on_result(&result, error.as_ref(), evidence).await?;
                             if turn.renew {
                                 return Ok(Outcome::Renew);
                             }
@@ -1563,8 +1593,12 @@ async fn drive(
                             DiagnosticRead::default()
                         };
                         // A delayed diagnostic may prohibit replay or require a longer wait.
-                        let complete = stdout_complete && !diagnostic.damaged && !diagnostic.timed_out;
-                        if turn.on_result(&event["result"], diagnostic.error.as_ref(), complete).await? {
+                        let evidence = if stdout_complete && !diagnostic.damaged && !diagnostic.timed_out {
+                            Evidence::Complete
+                        } else {
+                            Evidence::Incomplete
+                        };
+                        if turn.on_result(&event["result"], diagnostic.error.as_ref(), evidence).await? {
                             turn.poll_inbox().await?;
                             if turn.unanswered.is_empty() {
                                 turn.complete().await?;

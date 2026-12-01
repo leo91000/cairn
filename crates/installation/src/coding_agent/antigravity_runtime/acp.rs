@@ -1,7 +1,7 @@
 use super::{GEMINI, GOOGLE_CLOUD, hook::Mode, turn};
 use crate::{
     attachments,
-    coding_agent::acp::{Client, Message, RequestResult},
+    coding_agent::acp::{Client, Message, PreparedRequest, RequestResult},
     error::{Error, Result},
     rpc::jsonrpc::{self, ErrorObject},
     validation::text,
@@ -70,7 +70,13 @@ struct Prompt {
     answer: String,
     answer_step: i64,
     tools: HashMap<String, (i64, Value)>,
-    warning: Option<String>,
+    deferred_text: Vec<DeferredText>,
+    deferred_bytes: usize,
+}
+
+enum DeferredText {
+    Literal(String),
+    Warning(String),
 }
 
 impl Session {
@@ -175,7 +181,12 @@ impl Session {
         })
     }
 
-    pub async fn prompt(&mut self, body: &str, attachments: &Value, inbox: &Path) -> Result<()> {
+    pub async fn prepare_prompt(
+        &mut self,
+        body: &str,
+        attachments: &Value,
+        inbox: &Path,
+    ) -> Result<PreparedRequest> {
         if self.pending.is_some() {
             return Err(Error::conflict(
                 "Antigravity already has an active ACP prompt.",
@@ -216,14 +227,19 @@ impl Session {
                 .ok()
                 .map(|metadata| metadata.len());
         }
-        let id = self.client.prompt(&self.id, prompt).await?;
+        self.client.prepare_prompt(&self.id, prompt)
+    }
+
+    pub async fn dispatch(&mut self, prompt: PreparedRequest) -> Result<()> {
+        let id = self.client.dispatch(prompt).await?;
         self.next_step += 1;
         self.pending = Some(Prompt {
             id,
             answer: String::new(),
             answer_step: self.next_step,
             tools: HashMap::new(),
-            warning: None,
+            deferred_text: Vec::new(),
+            deferred_bytes: 0,
         });
         Ok(())
     }
@@ -248,19 +264,39 @@ impl Session {
                 let step = match text(&update, "sessionUpdate") {
                     "agent_message_chunk" => {
                         let delta = text(&update["content"], "text");
-                        if let Some(message) = delta.strip_prefix(EXECUTOR_WARNING)
-                            && let Some(message) = message.strip_suffix('\n')
-                            && prompt.warning.is_none()
-                        {
-                            // agy can render a provider error as a warning followed
-                            // by end_turn. Verify its origin before classifying it.
-                            prompt.warning = Some(message.into());
+                        if delta.is_empty() {
                             return Ok(Vec::new());
                         }
-                        if prompt.answer.len().saturating_add(delta.len()) > 8_000_000 {
+                        if prompt
+                            .answer
+                            .len()
+                            .saturating_add(prompt.deferred_bytes)
+                            .saturating_add(delta.len())
+                            > 8_000_000
+                        {
                             return Err(Error::bad_gateway(
                                 "Antigravity response exceeded the supported limit.",
                             ));
+                        }
+                        let warning = executor_warning(delta).is_some();
+                        if !prompt.deferred_text.is_empty() || warning {
+                            // Keep succeeding text in order until the worker
+                            // log can distinguish answer text from a refusal.
+                            prompt.deferred_bytes += delta.len();
+                            if warning {
+                                prompt
+                                    .deferred_text
+                                    .push(DeferredText::Warning(delta.into()));
+                            } else if let Some(DeferredText::Literal(previous)) =
+                                prompt.deferred_text.last_mut()
+                            {
+                                previous.push_str(delta);
+                            } else {
+                                prompt
+                                    .deferred_text
+                                    .push(DeferredText::Literal(delta.into()));
+                            }
+                            return Ok(Vec::new());
                         }
                         prompt.answer.push_str(delta);
                         answer_step(prompt.answer_step, "ACTIVE", delta)
@@ -300,20 +336,30 @@ impl Session {
                         Error::bad_gateway("Antigravity returned an unexpected ACP response.")
                     })?;
                 let mut events = Vec::new();
-                let mut diagnostic = None;
-                let warning = prompt.warning.take();
-                if let Some(warning) = warning.as_deref() {
-                    // ACP may report usage from an earlier model call in
-                    // the same prompt, before a tool or the final refusal.
-                    if self.confirm_executor_error(warning).await {
-                        diagnostic = Some(json!({ "short_error": warning }));
-                    } else {
-                        let delta = format!("{EXECUTOR_WARNING}{warning}\n");
-                        if prompt.answer.len().saturating_add(delta.len()) > 8_000_000 {
-                            return Err(Error::bad_gateway(
-                                "Antigravity response exceeded the supported limit.",
-                            ));
+                let mut refusal = None;
+                if !prompt.deferred_text.is_empty() {
+                    let mut errors = self.executor_errors().await;
+                    // A terminal warning follows model text. One observed log
+                    // record corroborates one chunk, even for identical text.
+                    for chunk in prompt.deferred_text.iter_mut().rev() {
+                        if let DeferredText::Warning(delta) = chunk
+                            && let Some(warning) = executor_warning(delta)
+                            && let Some(count) = errors.get_mut(warning)
+                            && *count > 0
+                        {
+                            *count -= 1;
+                            refusal.get_or_insert_with(|| warning.to_owned());
+                            delta.clear();
                         }
+                    }
+                    let delta: String = prompt
+                        .deferred_text
+                        .into_iter()
+                        .map(|chunk| match chunk {
+                            DeferredText::Literal(delta) | DeferredText::Warning(delta) => delta,
+                        })
+                        .collect();
+                    if !delta.is_empty() {
                         prompt.answer.push_str(&delta);
                         events.push(Event::Step(answer_step(
                             prompt.answer_step,
@@ -322,8 +368,11 @@ impl Session {
                         )));
                     }
                 }
+                let diagnostic = refusal
+                    .as_deref()
+                    .map(|warning| json!({ "short_error": warning }));
                 let (status, error) = match &result {
-                    _ if diagnostic.is_some() => ("ERROR", warning.as_deref().unwrap_or_default()),
+                    _ if refusal.is_some() => ("ERROR", refusal.as_deref().unwrap_or_default()),
                     Ok(result) if result["stopReason"] == "end_turn" => ("SUCCESS", ""),
                     Ok(result) if result["stopReason"] == "max_tokens" => {
                         ("ERROR", "Antigravity reached its output limit.")
@@ -351,16 +400,21 @@ impl Session {
         Ok(Vec::new())
     }
 
-    async fn confirm_executor_error(&mut self, warning: &str) -> bool {
+    async fn executor_errors(&mut self) -> HashMap<String, usize> {
+        let mut errors = HashMap::new();
         for log in &mut self.logs {
             if let Some(offset) = log.offset
-                && log_contains_error(&mut log.file, offset, warning).await
+                && let Ok(content) = read_log_since(&mut log.file, offset).await
             {
-                return true;
+                collect_worker_errors(&content, &mut errors);
             }
         }
-        false
+        errors
     }
+}
+
+fn executor_warning(delta: &str) -> Option<&str> {
+    delta.strip_prefix(EXECUTOR_WARNING)?.strip_suffix('\n')
 }
 
 fn reject_request(method: &str, params: &Value) -> RequestResult {
@@ -460,33 +514,28 @@ async fn open_owned_log(path: &Path, pid: i32) -> Option<tokio::fs::File> {
     None
 }
 
-async fn log_contains_error(file: &mut tokio::fs::File, offset: u64, warning: &str) -> bool {
-    async fn read(file: &mut tokio::fs::File, offset: u64) -> std::io::Result<String> {
-        const LIMIT: u64 = 128 * 1024;
-        let end = file.metadata().await?.len();
-        if end <= offset {
-            return Ok(String::new());
-        }
-        let start = offset.max(end.saturating_sub(LIMIT));
-        file.seek(std::io::SeekFrom::Start(start)).await?;
-        let mut content = Vec::new();
-        file.take(end - start).read_to_end(&mut content).await?;
-        let content = if start > offset {
-            content
-                .splitn(2, |&byte| byte == b'\n')
-                .nth(1)
-                .unwrap_or_default()
-        } else {
-            &content
-        };
-        Ok(String::from_utf8_lossy(content).into_owned())
+async fn read_log_since(file: &mut tokio::fs::File, offset: u64) -> std::io::Result<String> {
+    const LIMIT: u64 = 128 * 1024;
+    let end = file.metadata().await?.len();
+    if end <= offset {
+        return Ok(String::new());
     }
-    read(file, offset)
-        .await
-        .is_ok_and(|content| worker_log_matches(&content, warning))
+    let start = offset.max(end.saturating_sub(LIMIT));
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    let mut content = Vec::new();
+    file.take(end - start).read_to_end(&mut content).await?;
+    let content = if start > offset {
+        content
+            .splitn(2, |&byte| byte == b'\n')
+            .nth(1)
+            .unwrap_or_default()
+    } else {
+        &content
+    };
+    Ok(String::from_utf8_lossy(content).into_owned())
 }
 
-fn worker_log_matches(log: &str, warning: &str) -> bool {
+fn collect_worker_errors(log: &str, errors: &mut HashMap<String, usize>) {
     let mut headers = WORKER_LOG_HEADER.captures_iter(log).peekable();
     while let Some(header) = headers.next() {
         let frame = header.get(0).expect("log header capture");
@@ -496,15 +545,13 @@ fn worker_log_matches(log: &str, warning: &str) -> bool {
             .map_or(log.len(), |next| next.start());
         if frame.as_str().starts_with('E')
             && &header[1] == "errorreport.go"
-            && log[frame.end()..next]
+            && let Some(warning) = log[frame.end()..next]
                 .strip_suffix('\n')
                 .and_then(|record| record.strip_prefix("agent executor error: "))
-                == Some(warning)
         {
-            return true;
+            *errors.entry(warning.to_owned()).or_default() += 1;
         }
     }
-    false
 }
 
 /// Keep the existing file reference for images that cannot fit inline. Only

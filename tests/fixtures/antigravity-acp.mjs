@@ -64,6 +64,15 @@ async function main() {
         else if (text.includes('fixture:wrong-acp-id')) {
           send({ id: request.id + 1, result: { stopReason: 'end_turn' } })
         }
+        else if (text.includes('fixture:malformed-acp-update')) {
+          send({ method: 'session/update', params: { sessionId, update: {} } })
+          process.stderr.write(`AGY_ERROR: ${JSON.stringify({
+            error_code: 429,
+            status: 'RESOURCE_EXHAUSTED',
+            reason: 'MODEL_CAPACITY_EXHAUSTED',
+          })}\n`)
+          send({ id: request.id, error: { code: -32603, message: 'Synthetic capacity refusal' } })
+        }
         else {
           if (text.includes('fixture:structured-acp-refusal')) {
             writeSync(log, record)
@@ -80,20 +89,41 @@ async function main() {
             writeSync(log, record)
             process.stderr.write('AGY_ERROR: malformed diagnostic\n')
           }
+          else if (text.includes('fixture:log-only-acp-capacity')) {
+            writeSync(log, record)
+          }
           else if (text.includes('fixture:unrelated-acp-warning')) {
             appendFileSync(unrelated, record)
           }
 
-          send({
+          const chunk = text => send({
             method: 'session/update',
             params: {
               sessionId,
               update: {
                 sessionUpdate: 'agent_message_chunk',
-                content: { type: 'text', text: `\n⚠ agent executor error: ${warning}\n` },
+                content: { type: 'text', text },
               },
             },
           })
+          const warningChunk = `\n⚠ agent executor error: ${warning}\n`
+          const literal = text.includes('fixture:literal-before-acp-refusal')
+          const surround = literal || ['fixture:stale-acp-warning', 'fixture:unrelated-acp-warning']
+            .some(marker => text.includes(marker))
+          if (surround) {
+            chunk('Before the diagnostic example.')
+          }
+
+          chunk(warningChunk)
+          if (surround) {
+            chunk('After the diagnostic example.')
+          }
+
+          if (literal) {
+            writeSync(log, record)
+            chunk(warningChunk)
+          }
+
           respond({ stopReason: 'end_turn', usage: { inputTokens: 10 } })
         }
       }

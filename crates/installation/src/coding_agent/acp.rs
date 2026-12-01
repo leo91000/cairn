@@ -21,6 +21,11 @@ type RequestFuture = Pin<Box<dyn Future<Output = RequestResult> + Send>>;
 
 type RequestHandler = Box<dyn FnMut(String, Value) -> RequestFuture + Send>;
 
+pub(super) struct PreparedRequest {
+    id: u64,
+    frame: Vec<u8>,
+}
+
 pub(super) enum Message {
     Reply {
         id: u64,
@@ -170,20 +175,25 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         self.capabilities["promptCapabilities"]["image"] == true
     }
 
-    pub async fn prompt(&mut self, session_id: &str, content: Vec<Value>) -> Result<u64> {
-        self.request(
-            "session/prompt",
-            json!({
-                "sessionId": session_id,
-                "prompt": content,
-            }),
-        )
-        .await
+    pub fn prepare_prompt(
+        &mut self,
+        session_id: &str,
+        content: Vec<Value>,
+    ) -> Result<PreparedRequest> {
+        let mut params = json!({ "sessionId": session_id });
+        params["prompt"] = Value::Array(content);
+        self.prepare_request("session/prompt", params)
+    }
+
+    pub async fn dispatch(&mut self, request: PreparedRequest) -> Result<u64> {
+        self.write(&request.frame).await?;
+        Ok(request.id)
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         tokio::time::timeout(SETUP_TIMEOUT, async {
-            let expected = self.request(method, params).await?;
+            let request = self.prepare_request(method, params)?;
+            let expected = self.dispatch(request).await?;
             while let Some(message) = self.receive().await? {
                 match message {
                     Message::Reply { id, result } if id == expected => {
@@ -211,16 +221,15 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         .map_err(|_| Error::unavailable(format!("ACP {method} timed out.")))?
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<u64> {
+    fn prepare_request(&mut self, method: &str, params: Value) -> Result<PreparedRequest> {
         self.next_id += 1;
         let id = self.next_id;
-        self.send(Frame::strict(Wire::Request {
+        let frame = encode(&Frame::strict(Wire::Request {
             id,
             method: method.into(),
             params,
-        }))
-        .await?;
-        Ok(id)
+        }))?;
+        Ok(PreparedRequest { id, frame })
     }
 
     pub async fn cancel(&mut self, session_id: &str) -> Result<()> {
@@ -244,15 +253,23 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     async fn send(&mut self, value: Frame) -> Result<()> {
-        let mut data = serde_json::to_vec(&value)?;
-        if data.len() as u64 >= MAX_LINE {
-            return Err(Error::bad("ACP input exceeded the supported limit."));
-        }
-        data.push(b'\n');
-        self.output.write_all(&data).await?;
+        self.write(&encode(&value)?).await
+    }
+
+    async fn write(&mut self, frame: &[u8]) -> Result<()> {
+        self.output.write_all(frame).await?;
         self.output.flush().await?;
         Ok(())
     }
+}
+
+fn encode(value: &Frame) -> Result<Vec<u8>> {
+    let mut data = serde_json::to_vec(value)?;
+    if data.len() as u64 >= MAX_LINE {
+        return Err(Error::bad("ACP input exceeded the supported limit."));
+    }
+    data.push(b'\n');
+    Ok(data)
 }
 
 impl<W> Drop for Client<W> {
@@ -282,12 +299,19 @@ fn decode(mut value: Value) -> Result<Message> {
         }
         if method == "session/update" {
             let params = &mut value["params"];
+            let update = params["update"].take();
+            if !update["sessionUpdate"]
+                .as_str()
+                .is_some_and(|kind| !kind.is_empty())
+            {
+                return Err(invalid_message());
+            }
             return Ok(Message::Update {
                 session_id: params["sessionId"]
                     .as_str()
                     .ok_or_else(invalid_message)?
                     .into(),
-                update: params["update"].take(),
+                update,
             });
         }
         return Ok(Message::Notification);

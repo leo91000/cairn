@@ -58,11 +58,12 @@ interruption et que son résultat reste inconnu, Cairn demande un nouveau
 message. Reprendre autorise un seul nouvel essai du message après un refus
 terminal confirmé. Après un arrêt, l'action reprend dans la session sauvegardée
 à partir de son historique. Si le reçu confirme que le message n'était pas
-encore parti, Cairn envoie le texte et les pièces jointes d'origine. Le manager
-conserve cette autorisation pendant la préparation de l'exécution et la lie à
-une seule tentative au démarrage. L'annulation et la fin de l'exécution arrêtent
-l'arbre de processus
-d'`agy`, y compris les groupes de ses commandes. Les deux modes rouvrent le
+encore parti, Cairn envoie le texte et les pièces jointes d'origine. Cairn
+prépare le message et valide sa taille avant d'enregistrer un envoi possible.
+Le manager conserve cette autorisation pendant la préparation de l'exécution
+et la lie à une seule tentative au démarrage. L'annulation et la fin de
+l'exécution arrêtent l'arbre de processus d'`agy`, y compris les groupes de ses
+commandes. Les deux modes rouvrent le
 même identifiant de conversation dans le même répertoire de travail.
 
 L'état natif vit dans le HOME privé du run (`home/.antigravity`), passé comme
@@ -166,8 +167,9 @@ Pour un refus temporaire de capacité ou une limite de débit, Cairn conserve le
 champs de diagnostic validés d'`AGY_ERROR`. Si ACP remonte l'erreur dans un
 fragment de réponse, Cairn vérifie l'entrée dans un journal ouvert par un
 processus d'Antigravity de cette session et lit les octets écrits pendant le
-prompt. Un diagnostic structuré endommagé conserve son effet sur la décision de
-relance. Cairn suit la reprise bornée d'un tour
+prompt. Un diagnostic issu du seul journal informe sur l'échec du tour.
+Un diagnostic structuré est nécessaire pour bloquer le compte partagé ou
+autoriser une relance automatique en ACP. Cairn suit la reprise bornée d'un tour
 confirmé en échec. Une relance automatique attend au moins le délai fournisseur
 et la fin de l'exécution précédente. Seul un refus confirmé avant une réponse
 ou un appel d'outil permet une reprise automatique. Un tour où un message de
