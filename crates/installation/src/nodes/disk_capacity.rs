@@ -191,6 +191,8 @@ pub(crate) struct Observation {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub retained_quota: HashMap<String, RetainedQuota>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub retained_workspace_attempts: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub measuring_reclaimable: bool,
@@ -238,6 +240,7 @@ const NATIVE_REPORT_FIELDS: &[&str] = &[
     "allowanceReleaseAck",
     "observedFreeBytes",
     "retainedQuota",
+    "retainedWorkspaceAttempts",
     "reclaimable",
     "measuringReclaimable",
     "canMeasureReclaimable",
@@ -311,6 +314,8 @@ pub(super) struct PressureSample {
     pub observed_free_bytes: Option<u64>,
     #[serde(default)]
     pub retained_quota: HashMap<String, RetainedQuota>,
+    #[serde(default)]
+    retained_workspace_attempts: HashMap<String, String>,
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     pub measuring_reclaimable: bool,
     pub can_measure_reclaimable: bool,
@@ -1018,6 +1023,7 @@ pub(super) fn save_observation(
                 "independentStorageGeneration": sample.independent_storage_generation.take(),
                 "observedFreeBytes": sample.observed_free_bytes.take(),
                 "retainedQuota": std::mem::take(&mut sample.retained_quota),
+                "retainedWorkspaceAttempts": std::mem::take(&mut sample.retained_workspace_attempts),
                 "reclaimable": std::mem::take(&mut sample.reclaimable),
                 "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
                 "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
@@ -1048,6 +1054,7 @@ pub(super) fn save_observation(
     sample.reclaimable.clear();
     sample.observed_free_bytes = None;
     sample.retained_quota.clear();
+    sample.retained_workspace_attempts.clear();
     sample.measuring_reclaimable = false;
     sample.can_measure_reclaimable = false;
     sample.reflink_pool = false;
@@ -1072,38 +1079,35 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
     value.is_current().then_some(value)
 }
 
-pub(crate) fn reports_initialized_workspace(
+/// Match a retained workspace observation to the released execution that owns it.
+pub(crate) fn reports_retained_workspace(
     db: &Db<'_>,
     node: &Value,
     run: &str,
     environment_since: i64,
-    missing_at: Option<i64>,
+    unavailable_at: Option<i64>,
 ) -> Result<bool> {
+    if node["revoked"] == true {
+        return Ok(false);
+    }
     let Some(sample) = observation(node).filter(|sample| {
-        node["revoked"] != true
-            && sample.captured_at >= environment_since
-            && missing_at.is_none_or(|at| sample.captured_at > at)
+        sample.captured_at >= environment_since
+            && unavailable_at.is_none_or(|at| sample.captured_at > at)
     }) else {
         return Ok(false);
     };
-    // Both initialized and incomplete directories can appear in the older
-    // retained byte inventory. Initialization and identity come from the quota.
-    let Some(quota) = pressure_sample(db, node, &sample)?
-        .filter(|pressure| pressure.retained_busy_since.is_none())
-        .and_then(|mut pressure| pressure.retained_quota.remove(run))
-        .filter(|quota| quota.initialized)
-    else {
+    let Some(pressure) = pressure_sample(db, node, &sample)? else {
+        return Ok(false);
+    };
+    let Some(attempt) = pressure.retained_workspace_attempts.get(run) else {
         return Ok(false);
     };
     let attempts = db.run_attempts(run)?;
     let current_attempts = attempts
         .iter()
         .filter(|attempt| attempt.created_at >= environment_since);
-    Ok(matches_retained_generation(
-        current_attempts,
-        text(node, "id"),
-        &quota.attempt_id,
-    ))
+    Ok(!attempts.iter().any(super::is_active_attempt)
+        && matches_retained_generation(current_attempts, text(node, "id"), attempt))
 }
 
 fn retirement_baseline_key(node: &str) -> String {
@@ -1577,6 +1581,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             .is_some_and(|basis| basis.matched_attempts.len() > 4096)
         || sample.retained_bytes.len() > 4096
         || sample.retained_quota.len() > 4096
+        || sample.retained_workspace_attempts.len() > 4096
         || sample.reclaimable.len() > 4096
         || sample.preparation_bytes.len() > 4096
         || sample.staging_attempts.len() > 4096
@@ -2106,9 +2111,12 @@ mod tests {
             stamp: Some(stamp.clone()),
             reflink_pool: true,
             reflink_pool_verified: true,
+            retained_workspace_attempts: HashMap::from([("run".into(), "attempt".into())]),
             ..Default::default()
         };
         let (growth, details) = split_report(report).unwrap();
+        assert!(growth["retainedWorkspaceAttempts"].is_null());
+        assert_eq!(details["retainedWorkspaceAttempts"]["run"], "attempt");
         let mut fields = growth
             .as_object()
             .unwrap()

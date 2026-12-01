@@ -201,6 +201,33 @@ fn probe_reflink(pool: &Path) -> std::io::Result<bool> {
     result
 }
 
+/// Verify the existing initialized data while the caller owns the workspace.
+pub(super) fn require_retained_workspace(state: &Path, run: &str) -> Result<()> {
+    let directory = environment::directory(state, run)?;
+    let root = workspace::directory(state, run)?;
+    let missing = || Error::conflict("The original native workspace is unavailable.");
+    if !regular_file(&root.join("block-initialized"))? {
+        return Err(missing());
+    }
+    if directory.join("directory.json").try_exists()? {
+        return super::directory::require_retained_tree(&workspace::workload(state, run)?);
+    }
+    if regular_file(&directory.join("lazy/journal-v2.sqlite"))?
+        || storage::bootstrap::resize_source(&directory)?.is_some()
+    {
+        return Ok(());
+    }
+    Err(missing())
+}
+
+fn regular_file(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl Bases {
     pub fn eligible(archives: &[Archive], disk_mib: u64) -> bool {
         !archives.is_empty() && archives.len() <= 64 && (128..=1_048_576).contains(&disk_mib)
@@ -742,25 +769,17 @@ impl Bases {
         if plan["requireRetainedWorkspace"] != true {
             return Ok(());
         }
-        let run = text(plan, "runId");
-        let directory = environment::directory(&self.state, run)?;
-        let root = workspace::directory(&self.state, run)?;
-        let directory_storage = directory.join("directory.json").try_exists()?;
-        if !root.join("block-initialized").try_exists()?
-            || (!directory_storage
-                && !storage::runtime::exists(&directory)
-                && storage::bootstrap::resize_source(&directory)?.is_none())
-            || (directory_storage
-                && super::directory::require_retained_tree(&workspace::workload(&self.state, run)?)
-                    .is_err())
-        {
-            return Err(Error::coded(
-                409,
-                "retained_native_workspace_unavailable",
-                "The original native workspace is unavailable.",
-            ));
-        }
-        Ok(())
+        require_retained_workspace(&self.state, text(plan, "runId")).map_err(|error| {
+            if error.is_conflict() {
+                Error::coded(
+                    409,
+                    "retained_native_workspace_unavailable",
+                    "The original native workspace is unavailable.",
+                )
+            } else {
+                error
+            }
+        })
     }
 
     pub async fn initialize_reserved(

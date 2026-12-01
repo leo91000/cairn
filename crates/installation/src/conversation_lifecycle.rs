@@ -675,7 +675,9 @@ pub(crate) fn can_request_new_session(
     else {
         return Ok(false);
     };
-    if !run["restoredAt"].is_null()
+    let missing_session = missing_native_codex_session(run);
+    if !missing_session
+        && !run["restoredAt"].is_null()
         && matches!(
             RunStatus::of(run),
             Some(RunStatus::Failed | RunStatus::Interrupted)
@@ -683,7 +685,8 @@ pub(crate) fn can_request_new_session(
     {
         return Ok(true);
     }
-    if !missing_native_codex_session(run)
+    if !missing_session
+        || run["recoveryPending"] == true
         || (db.has_pending_messages(&chat.id)? && !crate::chats::settled(db, run)?)
     {
         return Ok(false);
@@ -693,19 +696,23 @@ pub(crate) fn can_request_new_session(
     if storage["waitingFor"] == "integrity" {
         return Ok(false);
     }
-    // Both directory and journal metrics can be recorded before seeding
-    // completes. Use the owning node's initialized quota for this generation.
-    let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
+    // A cached directory observation can precede workspace initialization.
+    // Only a newer workspace observation can supersede an earlier missing journal.
+    let unavailable_at = (storage["availability"] == "unavailable").then(|| {
+        storage["availabilityObservedAt"]
+            .as_i64()
+            .unwrap_or(i64::MAX)
+    });
     let node_id = crate::nodes::owner_node(run);
     let Some(node) = db.node_boundary(node_id)? else {
         return Ok(false);
     };
-    crate::nodes::disk_capacity::reports_initialized_workspace(
+    crate::nodes::disk_capacity::reports_retained_workspace(
         db,
         &node,
         text(run, "id"),
-        environment_since,
-        storage["availabilityObservedAt"].as_i64(),
+        run["environmentExpiredAt"].as_i64().unwrap_or(0),
+        unavailable_at,
     )
 }
 

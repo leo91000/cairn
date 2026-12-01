@@ -1,15 +1,22 @@
-# Fresh sessions after a conversation restoration
+# Fresh sessions with retained conversation files
 
 A failed or interrupted restored run can offer a fresh native agent session.
-The installation derives `canRequestNewSession` from `run.restoredAt` and an active
-chat without an already pending request. Web and Android consume that availability.
-A successful turn hides it, but a later failure can offer it again while the
-restoration marker remains. The offer has no expiry.
+The installation uses `run.restoredAt` for this offer on an active chat without a
+pending restart. A successful turn hides the action, and a later failure can
+offer it again while the restoration marker remains.
+
+A failed Codex session lookup with no saved session can also offer a fresh
+session. The native controller verifies the retained workspace and reports the
+attempt that owns it. The installation checks this evidence for the current
+environment before offering the action. Web, Android, public MCP and the
+installation tool share the same eligibility and confirmation.
 
 Confirmation clears the run's native session and resume availability, pauses the
 queue, clears its durable wakeup and records `chat.sessionRestartRequested`.
 A repeated confirmation returns the pending intention, so a lost HTTP response
-can be retried. The handler never reads or rewrites the worker's checkpoint.
+can be retried. For the failed Codex lookup, confirmation also records the original
+node. The next turn binds its checkpoint to that node, and the controller
+checks the retained files before starting the turn.
 The next queued message, after the user resumes, consumes that intention in
 `continue_run` before `launch_turn` clears it in the same transaction. Continuation also reads the
 checkpoint `freshSession` flag. These same-node restarts transfer the visible transcript,

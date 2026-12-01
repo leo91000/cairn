@@ -333,6 +333,7 @@ impl Capacity {
             let RetainedInventory {
                 credits: retained_bytes,
                 quotas: retained_quota,
+                workspace_attempts: retained_workspace_attempts,
                 mut targets,
                 unavailable,
             } = retained.unwrap_or_default();
@@ -437,6 +438,7 @@ impl Capacity {
                 owned_bytes,
                 retained_bytes,
                 retained_quota,
+                retained_workspace_attempts,
                 reclaimable,
                 measuring_reclaimable,
                 can_measure_reclaimable,
@@ -511,6 +513,7 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
 struct RetainedInventory {
     credits: HashMap<String, u64>,
     quotas: HashMap<String, RetainedQuota>,
+    workspace_attempts: HashMap<String, String>,
     targets: Targets,
     unavailable: HashMap<String, ReclaimableFootprint>,
 }
@@ -548,7 +551,12 @@ fn retained_credits(
     for entry in entries {
         let entry = entry?;
         let run = entry.file_name().to_string_lossy().into_owned();
-        if inventory.credits.len() >= 4096 {
+        if inventory
+            .credits
+            .len()
+            .max(inventory.workspace_attempts.len())
+            >= 4096
+        {
             // Directory order is arbitrary. A partial inventory can provide
             // ordinary reuse credits but must not justify a retirement.
             inventory.targets.clear();
@@ -569,6 +577,14 @@ fn retained_credits(
         };
         let environment = crate::storage::environment::directory(state, &run)?;
         let direct = environment.join("directory.json").exists();
+        let attempt = std::fs::read_to_string(root.join("attempt")).unwrap_or_default();
+        if crate::validation::uuid(&attempt).is_ok()
+            && super::bases::require_retained_workspace(state, &run).is_ok()
+        {
+            inventory
+                .workspace_attempts
+                .insert(run.clone(), attempt.clone());
+        }
         if active_only && !direct {
             continue;
         }
@@ -591,7 +607,6 @@ fn retained_credits(
         let Ok(usage) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        let attempt = std::fs::read_to_string(root.join("attempt")).unwrap_or_default();
         let metadata = std::fs::metadata(&directory)?;
         let Some(workspace) = usage["workspaceBytes"]
             .as_u64()
@@ -797,6 +812,7 @@ mod tests {
         let root = super::super::workspace::directory(state.path(), &run).unwrap();
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("attempt"), &attempt).unwrap();
+        std::fs::write(root.join("block-initialized"), b"1").unwrap();
         let payload = vec![7; 4 * MIB as usize];
         let hash = crate::storage::digest::block(&payload);
         std::fs::create_dir_all(directory.join("cache")).unwrap();
@@ -811,6 +827,7 @@ mod tests {
             .await
             .unwrap();
         assert!(sample.retained_bytes[&run] > 0);
+        assert_eq!(sample.retained_workspace_attempts.get(&run), Some(&attempt));
         let storage = crate::file_lock::exclusive(
             &state.path().join("storage.lock"),
             "Background preparation owns storage.",
@@ -824,6 +841,7 @@ mod tests {
         .expect("busy storage must not delay fresh telemetry")
         .unwrap();
         assert!(busy_sample.retained_bytes.is_empty());
+        assert!(busy_sample.retained_workspace_attempts.is_empty());
         assert!(busy_sample.retained_inventory_busy);
         assert_eq!(busy_sample.protocol, 1);
         drop(storage);
@@ -835,6 +853,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!negotiated.retained_bytes.contains_key(&run));
+        assert_eq!(
+            negotiated.retained_workspace_attempts.get(&run),
+            Some(&attempt)
+        );
         drop(disk);
         let original = directory.with_file_name("previous");
         std::fs::rename(&directory, &original).unwrap();
@@ -848,6 +870,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!legacy.credits.contains_key(&run));
+        assert!(!legacy.workspace_attempts.contains_key(&run));
+    }
+
+    #[test]
+    fn retained_workspace_proof_checks_the_directory_tree_without_quota_metadata() {
+        let state = tempfile::tempdir().unwrap();
+        let (run, attempt) = (crate::config::id(), crate::config::id());
+        let environment = crate::storage::environment::directory(state.path(), &run).unwrap();
+        let root = super::super::workspace::directory(state.path(), &run).unwrap();
+        let workload = super::super::workspace::workload(state.path(), &run).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("attempt"), &attempt).unwrap();
+        std::fs::write(root.join("block-initialized"), b"1").unwrap();
+        std::fs::create_dir_all(&environment).unwrap();
+        std::fs::write(environment.join("directory.json"), b"{}").unwrap();
+        for path in ["data/home", "data/workspaces", "data/output"] {
+            std::fs::create_dir_all(workload.join(path)).unwrap();
+        }
+
+        let sample = || {
+            retained_credits(state.path(), &HashSet::new(), true)
+                .unwrap()
+                .unwrap()
+        };
+        let intact = sample();
+        assert_eq!(intact.workspace_attempts.get(&run), Some(&attempt));
+        assert!(intact.quotas.is_empty());
+
+        let workspaces = workload.join("data/workspaces");
+        let alias = workload.join("data/old-workspaces");
+        std::fs::rename(&workspaces, &alias).unwrap();
+        assert!(!sample().workspace_attempts.contains_key(&run));
+
+        std::os::unix::fs::symlink(alias, workspaces).unwrap();
+        assert!(!sample().workspace_attempts.contains_key(&run));
     }
 
     #[tokio::test]

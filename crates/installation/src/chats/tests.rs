@@ -1309,6 +1309,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                         "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
                         "executionBackend": "native",
                         "environmentExpiredAt": 7,
+                        "retiredSharedCheckout": true,
                         "storage": { "mode": "native", "storage": "local-directory-v1" },
                         "snapshot": { "agent": { "provider": "codex" } },
                     }),
@@ -1335,14 +1336,16 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     "id": attempt, "runId": "run", "nodeId": node_id, "createdAt": 8,
                     "released": true, "diskMaterialized": true, "releasedAt": 9,
                 }))?;
-                crate::nodes::disk_capacity::report(db, &mut node, &json!({
-                    "protocol": 1, "capturedAt": crate::config::now(),
-                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
-                    "stamp": { "bootId": "node", "bootMs": 1 },
-                    "retainedQuota": {
-                        "run": { "attemptId": attempt, "bytes": 4096, "inodes": 8, "initialized": true },
-                    },
-                }))?;
+                crate::nodes::disk_capacity::report(
+                    db,
+                    &mut node,
+                    &json!({
+                        "protocol": 1, "capturedAt": crate::config::now(),
+                        "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                        "stamp": { "bootId": "node", "bootMs": 1 },
+                        "retainedWorkspaceAttempts": { "run": attempt },
+                    }),
+                )?;
                 db.put_node_fixture(&node)?;
                 let chat = conversation(db, "chat")?;
                 assert!(crate::conversation_lifecycle::can_request_new_session(
@@ -1439,7 +1442,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
 }
 
 #[tokio::test]
-async fn fresh_codex_session_uses_current_native_retained_quota_for_directory_storage() {
+async fn fresh_codex_session_requires_current_directory_workspace_evidence() {
     use crate::{common::attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 
     let root = tempfile::tempdir().unwrap();
@@ -1485,6 +1488,9 @@ async fn fresh_codex_session_uses_current_native_retained_quota_for_directory_st
                 crate::conversation_lifecycle::can_request_new_session(db, &chat, Some(run))
             };
             assert!(!eligible(&run)?);
+            let mut restored = run.clone();
+            restored["restoredAt"] = 110.into();
+            assert!(!eligible(&restored)?);
             assert_eq!(run["nodeId"], node_id);
             let old_attempt = crate::config::id();
             let current_attempt = crate::config::id();
@@ -1512,7 +1518,7 @@ async fn fresh_codex_session_uses_current_native_retained_quota_for_directory_st
             db.put_node_fixture(&node)?;
             assert!(!eligible(&run)?);
             assert!(!eligible(&available)?);
-            for (boot_ms, attempt_id, initialized, recoverable) in [
+            for (boot_ms, attempt_id, intact, recoverable) in [
                 (1, &old_attempt, true, false),
                 (2, &current_attempt, false, false),
                 (3, &current_attempt, true, true),
@@ -1523,10 +1529,11 @@ async fn fresh_codex_session_uses_current_native_retained_quota_for_directory_st
                     "stamp": { "bootId": "node", "bootMs": boot_ms },
                     "retainedBytes": { (&run_id): 4096 },
                     "retainedQuota": {
-                        (&run_id): { "attemptId": attempt_id, "bytes": 4096, "inodes": 8, "initialized": initialized },
+                        (&run_id): { "attemptId": attempt_id, "bytes": 4096, "inodes": 8, "initialized": true },
                     },
+                    "retainedWorkspaceAttempts": if intact { json!({ (&run_id): attempt_id }) } else { json!({}) },
                 }))?;
-                assert!(node["diskCapacity"]["retainedQuota"].is_null());
+                assert!(node["diskCapacity"]["retainedWorkspaceAttempts"].is_null());
                 db.put_node_fixture(&node)?;
                 assert_eq!(eligible(&available)?, recoverable);
             }

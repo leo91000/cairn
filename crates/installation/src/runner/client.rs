@@ -381,19 +381,34 @@ impl Controller {
         } else {
             url
         };
-        let response = self
+        let response = match self
             .http
             .get(url)
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(30))
             .send()
             .await
-            .map_err(|_| Error::unavailable("Provider turn start response was unavailable."))?;
+        {
+            Ok(response) => response,
+            Err(_) if native_confirmed => return Ok(TurnStart::Unavailable),
+            Err(_) => {
+                return Err(Error::unavailable(
+                    "Provider turn start response was unavailable.",
+                ));
+            }
+        };
         let status = response.status();
-        if status == StatusCode::SERVICE_UNAVAILABLE && !native_confirmed {
+        if status == StatusCode::SERVICE_UNAVAILABLE && !native_confirmed
+            || native_confirmed
+                && matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+                )
+        {
             return Ok(TurnStart::Unavailable);
         }
-        if !status.is_success() && status != StatusCode::SERVICE_UNAVAILABLE {
+        let reconnecting = native_confirmed && status == StatusCode::BAD_GATEWAY;
+        if !status.is_success() && status != StatusCode::SERVICE_UNAVAILABLE && !reconnecting {
             return Err(Error::unavailable(format!(
                 "Provider turn did not start (HTTP {status})."
             )));
@@ -406,18 +421,27 @@ impl Controller {
             ERROR_BODY_LIMIT,
         )
         .await;
-        if status == StatusCode::SERVICE_UNAVAILABLE {
-            if body
+        if status == StatusCode::SERVICE_UNAVAILABLE || reconnecting {
+            let code = body
                 .as_deref()
                 .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
-                .is_some_and(|failure| failure["code"] == TURN_RECEIPT_TERMINAL)
-            {
-                return Err(Error::unavailable(
-                    "Native environment stopped before the provider turn started.",
-                ));
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+            match (
+                status,
+                code.as_ref().and_then(|failure| failure["code"].as_str()),
+            ) {
+                (StatusCode::SERVICE_UNAVAILABLE, Some(TURN_RECEIPT_TERMINAL)) => {
+                    return Err(Error::unavailable(
+                        "Native environment stopped before the provider turn started.",
+                    ));
+                }
+                (StatusCode::BAD_GATEWAY, Some(CONTROL_INTERRUPTED | INVALID_CONTROL_FRAME)) => {
+                    return Err(Error::unavailable(
+                        "Native environment control failed before the provider turn started.",
+                    ));
+                }
+                _ => return Ok(TurnStart::Unavailable),
             }
-            return Ok(TurnStart::Unavailable);
         }
         if status == StatusCode::ACCEPTED {
             // A relay can deliver the head and lose the body. The backend
@@ -435,9 +459,15 @@ impl Controller {
                 },
             );
         }
-        let body = body.map_err(|_| {
-            Error::unavailable("Provider turn start response body was interrupted.")
-        })?;
+        let body = match body {
+            Ok(body) => body,
+            Err(_) if native_confirmed => return Ok(TurnStart::Unavailable),
+            Err(_) => {
+                return Err(Error::unavailable(
+                    "Provider turn start response body was interrupted.",
+                ));
+            }
+        };
         let started: Value = serde_json::from_slice(&body).map_err(Error::internal)?;
         started["offset"]
             .as_u64()
@@ -1721,6 +1751,66 @@ mod physical_result_tests {
             .unwrap()
             .unwrap();
         result
+    }
+
+    #[tokio::test]
+    async fn confirmed_native_preparation_survives_lost_start_observations() {
+        use tokio::io::AsyncBufReadExt;
+
+        let pending = r#"{"pending":true,"nativePreparation":true}"#;
+        let started = r#"{"offset":17}"#;
+        let replies = [
+            format!(
+                "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pending}",
+                pending.len()
+            ),
+            String::new(),
+            "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{".into(),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{started}",
+                started.len()
+            ),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for (index, reply) in replies.into_iter().enumerate() {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let path = if index == 0 {
+                    "/start".to_owned()
+                } else {
+                    format!("/start?{NATIVE_PREPARATION_QUERY}")
+                };
+                assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let offset = tokio::time::timeout(
+            Duration::from_secs(12),
+            controller.wait_for_turn_start(&format!("http://{address}/start")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(offset, 17);
+        server.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

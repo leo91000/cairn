@@ -461,7 +461,16 @@ pub(super) fn continue_run(
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_state == Some(EnvironmentState::Expired)
         || run["environmentState"] == "expired";
+    let confirmed_node = run["freshSessionWorkspaceNode"]
+        .as_str()
+        .filter(|_| chat.session_restart_requested);
+    let prior_required_node = checkpoint
+        .required_native_workspace_node
+        .as_deref()
+        .filter(|_| !expired && run["sessionId"].is_null());
+    let required_node = confirmed_node.or(prior_required_node).map(str::to_owned);
     let retired_shared_checkout = !expired
+        && required_node.is_none()
         && run["retiredSharedCheckout"] == true
         && (checkpoint.prepared().is_none() || run["sessionId"].is_null());
     let fresh_environment_without_session =
@@ -486,16 +495,8 @@ pub(super) fn continue_run(
         || new_input_without_antigravity_session
         || chat.session_restart_requested
         || checkpoint.fresh_session == Some(true);
-    let confirmed_node = run["freshSessionWorkspaceNode"]
-        .as_str()
-        .filter(|_| chat.session_restart_requested);
-    let prior_required_node = checkpoint
-        .required_native_workspace_node
-        .as_deref()
-        .filter(|_| !expired && !retired_shared_checkout && run["sessionId"].is_null());
-    let required_node = confirmed_node.or(prior_required_node).map(str::to_owned);
     if let Some(node) = &required_node
-        && (expired || retired_shared_checkout || crate::nodes::owner_node(run) != node)
+        && (expired || crate::nodes::owner_node(run) != node)
     {
         return Err(Error::conflict(
             "The original native workspace is unavailable.",

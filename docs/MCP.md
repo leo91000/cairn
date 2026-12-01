@@ -219,9 +219,11 @@ while that turn still holds a message: one from before it ended, or steering or 
 answer it claimed after Stop. `resume_chat` resumes a
 stopped/failed execution under the existing recovery rules, and is refused once the
 turn's message was returned (`turnReturned`)
-([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)). A failed
-restored session can use `restart_chat_session` with `confirm: true` to keep its
-history and files but start a fresh native session. Chat summaries report
+([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)).
+When `canRequestNewSession` is true, `restart_chat_session` with `confirm: true`
+prepares a fresh native session with the retained history and files. The offer
+covers failed restored sessions and failed Codex lookups where the native
+workspace is verified and no provider session was saved. Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when
 unknown) and `compaction` (`supported`, `running`, `available`, `reason`).
 `compact_chat` compacts the Codex or Claude Code context of an idle conversation as
