@@ -406,8 +406,9 @@ internal fun PollMcpConnections(
             // Only acknowledge outcomes observed before this read, even if another poll settles
             // while it is in flight. Keeping the outcome in the ViewModel lets a resumed poll try.
             settled = vm.mcpSignIn.value?.takeIf { it.pollKey === attempt?.pollKey }
-            vm.refreshMcps()
+            val applied = vm.refreshMcps()
             onLoaded()
+            if (!applied) return@Poll
         } catch (error: Exception) {
             vm.report(error)
         }

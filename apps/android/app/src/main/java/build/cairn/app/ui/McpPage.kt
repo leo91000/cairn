@@ -83,7 +83,10 @@ fun McpScreen(
             DetailHeader("MCP", "", back) {}
             if (!loaded) LinearProgressIndicator(Modifier.fillMaxWidth())
             else
-                Column(Modifier.padding(16.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    oauthNotice?.let { (message, tone) ->
+                        DismissibleNotice(message, tone) { oauthNotice = null }
+                    }
                     Empty("Ce MCP n’existe plus", "Revenez à la liste des MCP.")
                 }
         }

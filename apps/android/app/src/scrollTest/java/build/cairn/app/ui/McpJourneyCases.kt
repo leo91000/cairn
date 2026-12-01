@@ -1058,6 +1058,61 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun aDiscardedListReadDoesNotPublishTheMissingSignInOutcome() {
+        val discarded = HeldMcpList()
+        val current = HeldMcpList()
+        journey(
+            "mcps",
+            mcps = listOf(linear),
+            prepare = {
+                holdCallback = true
+                holdListAfterMissingCallback = discarded
+            },
+        ) { fixture, _ ->
+            try {
+                waitForTag("mcp-${linear.id}")
+                compose.onNodeWithText("Se connecter").performClick()
+                waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+                fixture.mcps.remove(linear)
+                compose.waitUntil(15000) { discarded.started.get() }
+
+                compose.runOnIdle {
+                    model.fenceMcpRefresh()
+                    fixture.holdNextList.set(current)
+                }
+                discarded.release.countDown()
+                compose.waitUntil(15000) { current.started.get() }
+                compose.onNodeWithTag("mcp-${linear.id}").assertExists()
+                compose
+                    .onNodeWithText("Cette connexion n’est plus disponible.")
+                    .assertDoesNotExist()
+
+                current.release.countDown()
+                waitForText("Cette connexion n’est plus disponible.")
+                compose.onNodeWithTag("mcp-${linear.id}").assertDoesNotExist()
+            } finally {
+                discarded.release.countDown()
+                current.release.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun aDeletedConnectionPageShowsTheSignInOutcome() =
+        journey("mcps", mcps = listOf(linear), prepare = { holdCallback = true }) { fixture, _ ->
+            waitForTag("mcp-${linear.id}")
+            compose.onNodeWithText("Se connecter").performClick()
+            waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+            compose.onNodeWithTag("mcp-${linear.id}").performClick()
+            waitForTag("mcp-page")
+
+            fixture.mcps.remove(linear)
+            waitForText("Ce MCP n’existe plus")
+            waitForText("Cette connexion n’est plus disponible.")
+            compose.onNodeWithTag("mcp-page").assertDoesNotExist()
+        }
+
+    @Test
     fun aSuccessfulInFlightCreateOpensTheConnectionAfterRotation() {
         val release = java.util.concurrent.CountDownLatch(1)
         journey("mcps", mcps = listOf(files), prepare = { heldCreates[""] = release }) {
