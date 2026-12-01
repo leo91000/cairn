@@ -157,6 +157,7 @@ impl Controller {
             observation.measuring_reclaimable = false;
             observation.can_measure_reclaimable = false;
             observation.reflink_pool = false;
+            observation.reflink_pool_verified = false;
             observation.exclusive_pool_usage = None;
             observation.retained_inventory_busy = false;
             observation.preparation_bytes.clear();

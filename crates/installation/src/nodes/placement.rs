@@ -1502,12 +1502,24 @@ impl Snapshot {
             let Some(free_bytes) = pressure.observed_free_bytes else {
                 continue;
             };
-            let floor = DiskModel::pressure_floor(free_bytes);
-            let proven_shortfall = shortfall(
-                floor.with_initial_staging(staging.required_bytes, staging.storage.shares_pool),
-            )
-            .max(staging.proven_staging_shortfall(free_bytes));
-            if proven_shortfall == 0 && !inspect_source {
+            let with_mandatory_staging = |model: DiskModel| {
+                shortfall(
+                    model.with_initial_staging(staging.required_bytes, staging.storage.shares_pool),
+                )
+            };
+            // A ready fallback avoids deleting a workspace just to satisfy
+            // conservative CoW reservations on its preferred node.
+            let reservation_shortfall = if ready.is_none() && pressure.reflink_pool_verified {
+                model
+                    .reflink_pressure_floor(free_bytes)
+                    .map_or(0, with_mandatory_staging)
+            } else {
+                0
+            };
+            let reclaim_shortfall = with_mandatory_staging(DiskModel::pressure_floor(free_bytes))
+                .max(staging.proven_staging_shortfall(free_bytes))
+                .max(reservation_shortfall);
+            if reclaim_shortfall == 0 && !inspect_source {
                 continue;
             }
             let waiting = || Pressure::Waiting(text(node, "name").to_owned());
@@ -1526,7 +1538,7 @@ impl Snapshot {
                 }
                 _ => {}
             }
-            let required_prefix = peak_needed.max(proven_shortfall);
+            let required_prefix = peak_needed.max(reclaim_shortfall);
 
             let mut victims = Vec::new();
             let mut measured = 0u64;
@@ -1731,7 +1743,10 @@ fn check_in(
     if !request.moving && run["moveReservation"].is_string() {
         return Ok((Ok(()), None));
     }
-    let selection = snapshot.select(db, &request, configured);
+    let selection = match snapshot.select(db, &request, configured) {
+        Err(error) if !is_no_capacity(&error) => return Err(error),
+        result => result,
+    };
     let pressure = if persisted.is_some_and(|current| {
         matches!(
             RunStatus::of(current),
@@ -3731,9 +3746,9 @@ mod tests {
                 observation.reclaimable = pressure_sample.reclaimable.clone();
                 publish(&mut reporting, &mut observation)?;
 
-                // CoW uncertainty can keep the controller from reserving a
-                // second allowance, but it cannot justify deleting idle work
-                // if that allowance fits when the active bytes are exclusive.
+                // Rewriting shared blocks can exhaust a live allowance without
+                // raising its quota charge. Prefer a ready fallback over early
+                // expiration to satisfy these reservations.
                 let live = id();
                 db.put_attempt_fixture(&json!({
                     "id": live, "runId": id(), "nodeId": primary, "createdAt": stamp - 100,
@@ -3745,12 +3760,13 @@ mod tests {
                 cow.free_bytes = 40 * 1024 * MIB;
                 cow.owned_bytes.insert(live, 30 * 1024 * MIB);
                 cow.reflink_pool = true;
+                cow.reflink_pool_verified = true;
                 cow.reclaimable = pressure_sample.reclaimable.clone();
                 cow.stamp = Some(pressure_sample.stamp.clone());
                 cow.staging = Some(staging);
                 let prior = snapshot.nodes[0].clone();
                 snapshot.nodes[0]["limits"]["diskMiB"] = generous_budget.clone();
-                publish(&mut snapshot.nodes[0], &mut cow)?;
+                publish(&mut snapshot.nodes[0], &mut cow.clone())?;
                 let mut cow_run = peak_run.clone();
                 cow_run["resources"]["diskMiB"] = (32 * 1024).into();
                 let mut cow_request = Request::new(&cow_run, &snapshot.access, &snapshot.checkpoint);
@@ -3758,6 +3774,75 @@ mod tests {
                 let cow_ready = snapshot.select(db, &cow_request, true)?;
                 assert_eq!(cow_ready.node["id"], fallback);
                 assert!(snapshot.pressure(db, &cow_request, true, Some(&cow_ready), &HashSet::new())?.is_none());
+
+                snapshot.nodes[1]["accepting"] = false.into();
+                let mut unverified = cow.clone();
+                unverified.reflink_pool_verified = false;
+                publish(&mut snapshot.nodes[0], &mut unverified)?;
+                assert!(snapshot.select(db, &cow_request, true).is_err());
+                assert!(
+                    snapshot.pressure(db, &cow_request, true, None, &HashSet::new())?.is_none(),
+                    "conservative admission geometry alone cannot authorize early expiration",
+                );
+
+                for (description, free_gib, limit, seed_staging) in [
+                    ("filesystem pressure", 40, generous_budget.clone(), staging),
+                    ("configured budget pressure", 80, json!(144 * 1024), staging),
+                    ("mandatory shared staging", 68, generous_budget.clone(), super::super::disk_capacity::StagingCapacity {
+                        headroom_bytes: 32 * 1024 * MIB, ..shared
+                    }),
+                ] {
+                    let mut sample = cow.clone();
+                    sample.free_bytes = free_gib * 1024 * MIB;
+                    sample.staging = Some(seed_staging);
+                    snapshot.nodes[0]["limits"]["diskMiB"] = limit;
+                    publish(&mut snapshot.nodes[0], &mut sample)?;
+                    assert!(snapshot.select(db, &cow_request, true).is_err(), "{description}");
+                    assert_eq!(
+                        snapshot.pressure(db, &cow_request, true, None, &HashSet::new())?,
+                        Some(Pressure::Reclaim {
+                            node: primary.clone(),
+                            name: primary.clone(),
+                            victim: oldest.clone(),
+                        }),
+                        "{description}: the measured prefix covers the reservation shortfall",
+                    );
+                }
+
+                let mut pending = cow.clone();
+                pending.free_bytes = 60 * 1024 * MIB;
+                pending.observed_free_bytes = Some(80 * 1024 * MIB);
+                pending.pool_staging_bytes = 20 * 1024 * MIB;
+                publish(&mut snapshot.nodes[0], &mut pending)?;
+                assert!(snapshot.select(db, &cow_request, true).is_err());
+                assert!(
+                    snapshot.pressure(db, &cow_request, true, None, &HashSet::new())?.is_none(),
+                    "an in-flight staging promise alone must not justify deletion",
+                );
+
+                for (victim, gib) in [(&oldest, 12), (&newer, 20)] {
+                    let bytes = gib * 1024 * MIB;
+                    cow.free_bytes += bytes;
+                    cow.used_bytes -= bytes;
+                    cow.retained_bytes.remove(victim);
+                    cow.reclaimable.remove(victim);
+                    let mut fresh = cow.clone();
+                    publish(&mut snapshot.nodes[0], &mut fresh)?;
+                    if victim == &oldest {
+                        assert!(snapshot.select(db, &cow_request, true).is_err());
+                        assert_eq!(
+                            snapshot.pressure(db, &cow_request, true, None, &HashSet::new())?,
+                            Some(Pressure::Reclaim {
+                                node: primary.clone(),
+                                name: primary.clone(),
+                                victim: newer.clone(),
+                            }),
+                        );
+                    }
+                }
+                let ready_after_reclaim = snapshot.select(db, &cow_request, true)?;
+                assert_eq!(ready_after_reclaim.node["id"], primary);
+                snapshot.nodes[1]["accepting"] = true.into();
                 snapshot.attempts = attempts;
                 snapshot.nodes[0] = prior;
                 observation = measured.clone();
