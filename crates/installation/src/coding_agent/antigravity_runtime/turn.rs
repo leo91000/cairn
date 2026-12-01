@@ -173,7 +173,6 @@ fn input(body: &str, attachments: &Value, inbox: &Path) -> String {
 pub(super) fn step_item(id: &str, step: &Value, text_so_far: &str) -> Option<Value> {
     let status = match text(step, "state") {
         "DONE" => "completed",
-        "CANCELLED" if step["tool_info"]["status"] == "cancelled" => "cancelled",
         "ERROR" | "CANCELED" | "CANCELLED" => "failed",
         _ => "in_progress",
     };
@@ -890,6 +889,19 @@ impl Turn<'_> {
         format!("agy-{}-{index}", self.nonce)
     }
 
+    async fn settle_pending_acp_tools(&mut self) -> Result<()> {
+        let Transport::Acp(session) = &mut self.transport else {
+            return Ok(());
+        };
+        for step in session.settle_pending_tools() {
+            let index = step["step_index"].as_i64().unwrap_or(-1);
+            if self.started.contains(&index) {
+                self.on_step(&step).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn on_step(&mut self, step: &Value) -> Result<()> {
         let index = step["step_index"].as_i64().unwrap_or(-1);
         match text(step, "step_type") {
@@ -1569,6 +1581,11 @@ async fn execute(
             Ok(()) => drive(&mut turn, &mut child, &mut lines, &mut error_rx, &cancel).await,
             Err(error) => Err(error),
         };
+        if outcome.is_err() {
+            // Invalid frames and output errors can interrupt a pending prompt.
+            // Keep the original error if forwarding the final activity also fails.
+            let _ = turn.settle_pending_acp_tools().await;
+        }
         let outcome = match outcome {
             Err(error)
                 if retry_authorized
@@ -1886,6 +1903,7 @@ async fn drive_acp(
             }
             message = session.receive() => {
                 let Some(message) = message? else {
+                    turn.settle_pending_acp_tools().await?;
                     let diagnostic = receive_acp_diagnostics(errors, Duration::from_secs(1)).await;
                     return turn
                         .report_failure(diagnostic.verified_error(), "", true, Refusal::Unknown)

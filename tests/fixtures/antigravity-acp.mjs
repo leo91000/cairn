@@ -352,6 +352,38 @@ async function main() {
         else if (text.includes('fixture:wrong-acp-id')) {
           send({ id: request.id + 1, result: { stopReason: 'end_turn' } })
         }
+        else if (text.includes('fixture:unfinished-acp-tool')) {
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'finished-tool',
+            kind: 'execute',
+            status: 'completed',
+            rawInput: { CommandLine: 'printf finished' },
+            rawOutput: { output: 'finished' },
+          })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'unfinished-tool',
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: { CommandLine: 'printf unfinished' },
+            rawOutput: { output: 'partial output' },
+          })
+
+          if (text.includes('fixture:unfinished-acp-tool-eof')) {
+            await new Promise(resolve => process.stdout.end(resolve))
+            process.exit(3)
+          }
+          else if (text.includes('fixture:unfinished-acp-tool-internal')) {
+            send({ id: request.id, error: { code: -32603, message: 'ACP process error' } })
+          }
+          else if (text.includes('fixture:unfinished-acp-tool-invalid')) {
+            respond({ stopReason: 'unrecognized' })
+          }
+          else {
+            respond({ stopReason: 'max_tokens' })
+          }
+        }
         else if (text.includes('fixture:multiple-acp-native-warnings')) {
           const quota = warning.replace('MODEL_CAPACITY_EXHAUSTED', 'QUOTA_EXHAUSTED')
           for (const diagnostic of [quota, warning]) {

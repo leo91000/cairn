@@ -259,6 +259,24 @@ struct Prompt {
     deferred_bytes: usize,
 }
 
+impl Prompt {
+    fn settle_tools(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.tools)
+            .into_values()
+            .filter_map(|mut tool| {
+                if matches!(
+                    text(&tool.fields, "status"),
+                    "completed" | "failed" | "cancelled"
+                ) {
+                    return None;
+                }
+                tool.fields["status"] = "cancelled".into();
+                Some(tool_step(tool.index, &tool.fields))
+            })
+            .collect()
+    }
+}
+
 struct ToolCall {
     index: i64,
     fields: Value,
@@ -474,20 +492,16 @@ impl Session {
             .flush_deferred_text(&mut prompt, Duration::from_millis(100))
             .await;
         prompt.answer.push_str(&delta);
+        drain.cancelled_tools = prompt.settle_tools();
         if !prompt.answer.is_empty() {
             drain.answer = Some((prompt.answer_step, prompt.answer));
         }
-        for mut tool in prompt.tools.into_values() {
-            if !matches!(
-                text(&tool.fields, "status"),
-                "completed" | "failed" | "cancelled"
-            ) {
-                tool.fields["status"] = "cancelled".into();
-                drain
-                    .cancelled_tools
-                    .push(tool_step(tool.index, &tool.fields));
-            }
-        }
+    }
+
+    pub fn settle_pending_tools(&mut self) -> Vec<Value> {
+        self.pending
+            .as_mut()
+            .map_or_else(Vec::new, Prompt::settle_tools)
     }
 
     async fn flush_deferred_text(
@@ -718,13 +732,11 @@ impl Session {
                 return Ok(vec![Event::Step(step)]);
             }
             Message::Reply { id, result } => {
-                let mut prompt = self
-                    .pending
-                    .take()
-                    .filter(|prompt| prompt.id == id)
-                    .ok_or_else(|| {
-                        Error::bad_gateway("Antigravity returned an unexpected ACP response.")
-                    })?;
+                if self.pending.as_ref().is_none_or(|prompt| prompt.id != id) {
+                    return Err(Error::bad_gateway(
+                        "Antigravity returned an unexpected ACP response.",
+                    ));
+                }
                 if let Err(error) = &result {
                     match error.code {
                         -32002
@@ -750,6 +762,8 @@ impl Session {
                     Err(_) => ("ERROR", "", false),
                 };
                 let explicit_stop = result.as_ref().is_ok_and(explicit_terminal_stop);
+                // Keep the pending tool state available if validating the reply fails.
+                let mut prompt = self.pending.take().unwrap();
                 let (delta, refusal) = self
                     .flush_deferred_text(&mut prompt, Duration::from_secs(1))
                     .await;
@@ -777,6 +791,7 @@ impl Session {
                 if !prompt.answer.is_empty() {
                     events.push(Event::Step(finished));
                 }
+                events.extend(prompt.settle_tools().into_iter().map(Event::Step));
                 events.push(Event::Result {
                     result,
                     diagnostic: refusal,
@@ -1063,7 +1078,7 @@ fn tool_step(index: i64, call: &Value) -> Value {
     if name == "run_command" && parameters.get("CommandLine").is_none() {
         parameters["CommandLine"] = text(call, "title").into();
     }
-    let output = if file_tool {
+    let mut output = if file_tool {
         Some(Value::Null)
     } else if name == "run_command" {
         call["rawOutput"]
@@ -1089,7 +1104,16 @@ fn tool_step(index: i64, call: &Value) -> Value {
         "cancelled" => "CANCELLED",
         _ => "ACTIVE",
     };
-    let error = if state != "ERROR" {
+    let error = if state == "CANCELLED" {
+        let message = "Antigravity ended this tool before confirming its result.";
+        if name == "run_command" {
+            output = match output.as_str().filter(|output| !output.is_empty()) {
+                Some(output) => format!("{output}\n\n{message}").into(),
+                None => message.into(),
+            };
+        }
+        json!({ "message": message })
+    } else if state != "ERROR" {
         Value::Null
     } else if file_tool {
         // The native failure string explains rejected parameters and I/O errors.
@@ -1113,7 +1137,6 @@ fn tool_step(index: i64, call: &Value) -> Value {
             "parameters": parameters,
             "output": output,
             "error": error,
-            "status": call["status"],
         },
     })
 }

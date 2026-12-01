@@ -1284,6 +1284,45 @@ async fn malformed_acp_frames_after_submission_require_a_new_message() {
 }
 
 #[tokio::test]
+async fn terminal_acp_failures_settle_only_unfinished_tool_activity() {
+    for (marker, code) in [
+        ("fixture:unfinished-acp-tool", "antigravity_error"),
+        ("fixture:unfinished-acp-tool-internal", "antigravity_error"),
+        ("fixture:unfinished-acp-tool-eof", "antigravity_error"),
+        (
+            "fixture:unfinished-acp-tool-invalid",
+            "antigravity_acp_unconfirmed",
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", marker)).await;
+
+        assert_eq!(result.unwrap_err().code.as_deref(), Some(code), "{marker}");
+        let started = events
+            .iter()
+            .find(|event| {
+                event["type"] == "item.started" && event["item"]["command"] == "printf unfinished"
+            })
+            .unwrap();
+        assert_eq!(started["item"]["status"], "in_progress", "{marker}");
+        let tools = completed(&events, "command_execution");
+        assert_eq!(tools.len(), 2, "{marker}");
+        assert_eq!(tools[0]["status"], "completed", "{marker}");
+        assert_eq!(tools[0]["aggregated_output"], "finished", "{marker}");
+        assert_eq!(tools[1]["id"], started["item"]["id"], "{marker}");
+        assert_eq!(tools[1]["status"], "failed", "{marker}");
+        assert_eq!(
+            tools[1]["aggregated_output"],
+            "partial output\n\nAntigravity ended this tool before confirming its result.",
+            "{marker}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn nontext_acp_content_disables_automatic_retry() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -2228,7 +2267,11 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
                     "finished before cancellation"
                 );
             } else {
-                assert_eq!(tools[0]["status"], "cancelled");
+                assert_eq!(tools[0]["status"], "failed");
+                assert_eq!(
+                    tools[0]["aggregated_output"],
+                    "Antigravity ended this tool before confirming its result."
+                );
             }
         }
         if marker.contains("fixture:late-acp-file-effects") {
