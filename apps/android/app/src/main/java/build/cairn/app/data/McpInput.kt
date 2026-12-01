@@ -1066,7 +1066,12 @@ private fun argumentsHoldSecret(args: List<String>): Boolean =
         val name = flag?.groupValues?.get(1).orEmpty()
         val inline = flag?.groups?.get(2)?.value
         val next = args.getOrNull(index + 1)
-        val header = name.equals("header", ignoreCase = true) || name == "H"
+        val headerValue =
+            when {
+                name.equals("header", ignoreCase = true) || name == "H" -> inline ?: next
+                argument.startsWith("-H") -> argument.drop(2)
+                else -> null
+            }
         val environment = name == "e" || name.equals("env", ignoreCase = true)
         val assignment = if (environment) inline ?: next else argument
         when {
@@ -1077,8 +1082,7 @@ private fun argumentsHoldSecret(args: List<String>): Boolean =
             assignment != null &&
                 ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(assignment) &&
                 !isSavedPlaceholder(assignment.substringAfter('=')) -> true
-            header && inline != null -> !isSavedPlaceholder(inline)
-            header -> next != null && !isSavedPlaceholder(next)
+            headerValue != null -> !isSavedPlaceholder(headerValue)
             flag == null || !SECRET_FLAG.containsMatchIn(name) -> false
             inline != null -> !isSavedPlaceholder(inline)
             else -> next != null && !isSavedPlaceholder(next)

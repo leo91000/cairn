@@ -415,6 +415,8 @@ class McpInputTest {
                 "npx -y mcp-remote https://x.example.com/sse --header \"Authorization: Bearer sk_live_x\"",
                 "npx mcp-remote \"https://x.example.com/mcp?api_key=abc\"",
                 "npx mcp-remote https://x.example.com/mcp -H X-Team:abc",
+                "curl -H'X-Service-Key: fixture-local' https://example.test/mcp",
+                """{"mcpServers":{"a":{"command":"curl","args":["-HX-Service-Key: fixture-local","https://example.test/mcp"]}}}""",
                 "npx mcp-remote https://x.example.com/mcp --header=X-Team:abc",
                 "npx srv \"Bearer abc\"",
             )) assertNull(text, savedMcpPaste(text))

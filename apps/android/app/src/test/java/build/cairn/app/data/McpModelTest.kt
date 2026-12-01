@@ -450,6 +450,13 @@ class McpModelTest {
         val command =
             draft.copy(transport = "stdio", command = "node", args = listOf("--api-key", "fixture"))
         assertNull(savedMcpPageEdit(McpPageEdit(baseline, command)))
+        val attachedHeader = listOf("-HX-Service-Key: fixture-local", "https://example.test/mcp")
+        val commandWithHeader =
+            draft.copy(transport = "stdio", command = "curl", args = attachedHeader)
+        assertNull(savedMcpPageEdit(McpPageEdit(baseline, commandWithHeader)))
+        val baselineWithHeader =
+            baseline.copy(transport = "stdio", command = "curl", args = attachedHeader)
+        assertNull(savedMcpPageEdit(McpPageEdit(baselineWithHeader, draft)))
     }
 
     @Test
