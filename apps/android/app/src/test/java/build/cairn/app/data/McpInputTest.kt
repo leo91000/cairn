@@ -116,6 +116,14 @@ class McpInputTest {
             program("npm exec --package=alpha -- mcp-server --first"),
             program("npm exec --package=alpha -- mcp-server --second"),
         )
+        assertEquals(
+            program("npm --prefix /project exec -- service-mcp --mode fast"),
+            program("npm --prefix /project exec -- service-mcp --mode slow"),
+        )
+        assertFalse(
+            program("npm --prefix /project exec -- service-mcp") ==
+                program("npm --prefix /other exec -- service-mcp")
+        )
         assertFalse(
             program("npm exec mcp-server --workspace=alpha -- --first") ==
                 program("npm exec mcp-server --workspace=beta -- --first")

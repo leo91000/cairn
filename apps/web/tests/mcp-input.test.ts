@@ -54,6 +54,8 @@ it('distinguishes command programs while allowing flag edits on the same target'
   expect(program('pnpm -r --filter=alpha exec service-mcp --config=alpha')).toBe(program('pnpm -r --filter=alpha exec service-mcp --config=beta'))
   expect(program('pnpm --filter=alpha exec service-mcp')).not.toBe(program('pnpm --filter=beta exec service-mcp'))
   expect(program('npm exec --package=alpha -- mcp-server --first')).toBe(program('npm exec --package=alpha -- mcp-server --second'))
+  expect(program('npm --prefix /project exec -- service-mcp --mode fast')).toBe(program('npm --prefix /project exec -- service-mcp --mode slow'))
+  expect(program('npm --prefix /project exec -- service-mcp')).not.toBe(program('npm --prefix /other exec -- service-mcp'))
   expect(program('npm exec mcp-server --workspace=alpha -- --first')).not.toBe(program('npm exec mcp-server --workspace=beta -- --first'))
   expect(program('npm exec npx -- -y first-mcp')).not.toBe(program('npm exec npx -- -y second-mcp'))
   expect(program('npx node@22 first.js')).not.toBe(program('npx node@22 second.js'))

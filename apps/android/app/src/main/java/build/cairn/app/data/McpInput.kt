@@ -472,9 +472,10 @@ private fun delegatesProgram(specifier: String): Boolean {
 private fun npmExecProgramIndex(args: List<String>): Int {
     // npm exec parses package and workspace options until `--`, even after a command name.
     // https://docs.npmjs.com/cli/v11/commands/npm-exec/#npx-vs-npm-exec
-    val separator = args.indexOf("--")
-    if (args.firstOrNull() != "exec" || separator < 0) return -1
-    val before = args.subList(1, separator)
+    val subcommand = programArgumentIndex(args, ::packageOption)
+    if (args.getOrNull(subcommand) != "exec") return -1
+    val separator = (subcommand + 1..args.lastIndex).firstOrNull { args[it] == "--" } ?: return -1
+    val before = args.subList(subcommand + 1, separator)
     val index = programArgumentIndex(before, ::packageOption)
     if (index < 0) return -1
     if (index < before.size) return if (delegatesProgram(before[index])) -1 else separator

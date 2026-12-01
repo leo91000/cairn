@@ -258,10 +258,13 @@ function delegatesProgram(specifier: string) {
 function npmExecProgramIndex(args: string[]) {
   // npm exec parses package and workspace options until `--`, even after a command name.
   // https://docs.npmjs.com/cli/v11/commands/npm-exec/#npx-vs-npm-exec
-  const separator = args.indexOf('--')
-  if (args[0] !== 'exec' || separator < 0)
+  const subcommand = programArgumentIndex(args, packageOption)
+  if (args[subcommand] !== 'exec')
     return -1
-  const before = args.slice(1, separator)
+  const separator = args.indexOf('--', subcommand + 1)
+  if (separator < 0)
+    return -1
+  const before = args.slice(subcommand + 1, separator)
   const index = programArgumentIndex(before, packageOption)
   if (index < 0)
     return -1
