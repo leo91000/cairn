@@ -1957,62 +1957,6 @@ async fn managed_quota_frame_can_publish_while_account_refresh_holds_its_lock() 
 }
 
 #[tokio::test]
-async fn advisory_antigravity_quota_never_exhausts_the_leased_account() {
-    let mut f = Fixture::new().await;
-    let s = &f.service;
-    let account_id =
-        crate::accounts::broker::tests::add_account(s, Provider::Antigravity, "Quota").await;
-    let lease = crate::accounts::Lease {
-        account_id: account_id.clone(),
-        provider: Provider::Antigravity,
-        run_id: f.id.clone(),
-        model: "fixture-model".into(),
-        home: s.config.home.join("advisory-quota-fixture"),
-    };
-    s.store
-        .transaction(move |db| db.reserve_account_lease(&lease))
-        .await
-        .unwrap();
-    let frame = json!({
-        "type": "turn.failed",
-        "error": {
-            "code": "usage_limit_reached",
-            "message": "Usage limit reached for Antigravity. Check this account's quota or connect another account.",
-            "accountQuotaExhausted": true,
-            "providerDiagnosticAdvisory": true,
-        },
-    });
-    assert!(!crate::run_output::exhausted(&frame));
-
-    record(
-        s,
-        &Output::new(false, frame.to_string()),
-        &f.checkpoint,
-        Attempt {
-            antigravity_adapter: true,
-            ..Attempt::default()
-        },
-        &[],
-        &mut f.log_total,
-        &mut f.activity,
-    )
-    .await
-    .unwrap();
-
-    let saved = f.checkpoint.snapshot().await;
-    assert!(saved.provider_failed());
-    assert!(saved.retry_cause.flatten().is_none());
-    assert!(
-        s.accounts
-            .account(s, &account_id)
-            .await
-            .unwrap()
-            .exhausted
-            .is_none()
-    );
-}
-
-#[tokio::test]
 async fn a_paid_antigravity_outcome_requires_evidence_from_the_active_turn() {
     for (event, still_unresolved, can_resume) in [
         (

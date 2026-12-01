@@ -604,9 +604,6 @@ async fn store_event(
 
     let provider_failure = event["type"] == "turn.failed";
     let controller_failure = event["type"] == "runner.failed";
-    let advisory = antigravity_adapter
-        && provider_failure
-        && event["error"]["providerDiagnosticAdvisory"] == true;
     let antigravity_probe_failed =
         provider_failure && event["error"]["code"] == crate::antigravity::CLI_UNAVAILABLE_CODE;
     let failure = text(&event["error"], "message");
@@ -619,14 +616,14 @@ async fn store_event(
         let message = truncate(&run_output::redact(failure, secrets), ERROR_LIMIT);
         let mut error = run_output::payload(&event["error"], secrets);
         error["message"] = message.clone().into();
-        let antigravity = (antigravity_adapter && provider_failure && !advisory)
+        let antigravity = (antigravity_adapter && provider_failure)
             .then(|| crate::antigravity::retry_cause(&error))
             .flatten();
         let antigravity_retry = antigravity
             .is_some()
             .then(|| error["retryAfterMs"].as_i64());
         let cause = antigravity.or_else(|| {
-            (provider_failure && !advisory)
+            provider_failure
                 .then(|| crate::run_retry::Cause::classify(&error))
                 .flatten()
         });
@@ -676,7 +673,6 @@ async fn store_event(
     let antigravity_retry = failure.as_ref().and_then(|(_, _, retry)| *retry);
     let antigravity_quota_refusal = antigravity_adapter
         && provider_failure
-        && !advisory
         && (event["error"]["accountQuotaExhausted"] == true || run_output::exhausted(event));
     checkpoint
         .record_event(

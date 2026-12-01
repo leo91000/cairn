@@ -298,8 +298,11 @@ fn decode(mut value: Value) -> Result<Message> {
             });
         }
         if method == "session/update" {
-            let params = &mut value["params"];
-            let update = params["update"].take();
+            let params = value
+                .get_mut("params")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid_message)?;
+            let update = params.remove("update").ok_or_else(invalid_message)?;
             if !update["sessionUpdate"]
                 .as_str()
                 .is_some_and(|kind| !kind.is_empty())
@@ -307,8 +310,9 @@ fn decode(mut value: Value) -> Result<Message> {
                 return Err(invalid_message());
             }
             return Ok(Message::Update {
-                session_id: params["sessionId"]
-                    .as_str()
+                session_id: params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
                     .ok_or_else(invalid_message)?
                     .into(),
                 update,

@@ -1251,6 +1251,7 @@ async fn malformed_acp_frames_after_submission_require_a_new_message() {
         "fixture:bad-acp-frame",
         "fixture:wrong-acp-id",
         "fixture:malformed-acp-update",
+        "fixture:malformed-acp-update-params",
     ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -1272,11 +1273,15 @@ async fn malformed_acp_frames_after_submission_require_a_new_message() {
 }
 
 #[tokio::test]
-async fn an_acp_log_without_structured_evidence_cannot_authorize_automatic_retry() {
+async fn trusted_worker_stderr_authorizes_retry_before_any_native_work() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
     connect(&s, "gemini", KEY).await;
-    let input = plan(&root, "gemini-4-neon-high", "fixture:log-only-acp-capacity");
+    let input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:worker-stderr-acp-capacity",
+    );
 
     let (result, events) = run(&s, input).await;
 
@@ -1285,13 +1290,12 @@ async fn an_acp_log_without_structured_evidence_cannot_authorize_automatic_retry
         Some("antigravity_model_capacity")
     );
     let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
-    assert_eq!(failure["error"]["providerDiagnosticAdvisory"], true);
-    assert_eq!(failure["error"]["automaticRecovery"], false);
+    assert_eq!(failure["error"]["automaticRecovery"], true);
     let receipt: Value = serde_json::from_slice(
         &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
     )
     .unwrap();
-    assert_ne!(receipt["acpRefusalConfirmed"], true);
+    assert_eq!(receipt["acpRefusalConfirmed"], true);
 }
 
 #[tokio::test]
@@ -2617,7 +2621,7 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
     );
     let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
     assert_eq!(failure["error"]["providerReason"], "QUOTA_EXHAUSTED");
-    assert_eq!(failure["error"]["providerDiagnosticAdvisory"], true);
+    assert!(cairn_installation::run_output::exhausted(failure));
     assert_eq!(failure["error"]["automaticRecovery"], false);
     assert_ne!(failure["error"]["requiresFreshInput"], true);
     let reset = chrono::DateTime::parse_from_rfc3339("2030-11-28T08:35:49Z").unwrap();
@@ -2631,12 +2635,12 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
     let (result, events) = run(&s, input.clone()).await;
     assert_eq!(
         result.unwrap_err().code.as_deref(),
-        Some("antigravity_acp_unconfirmed")
+        Some("antigravity_acp_refusal_confirmed")
     );
     assert!(
         events
             .iter()
-            .any(|e| e["type"] == "turn.failed" && e["error"]["requiresFreshInput"] == true)
+            .any(|e| e["type"] == "turn.failed" && e["error"]["requiresFreshInput"] != true)
     );
     assert_eq!(requests.lock().unwrap().len(), count);
 
@@ -2647,8 +2651,7 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
     assert_eq!(thread(&events), conversation);
     assert!(requests.lock().unwrap()[count..].iter().any(|request| {
         let contents = request["contents"].to_string();
-        contents.contains("Continue from the saved Antigravity conversation.")
-            && contents.contains("quota-fixture")
+        contents.contains("Continue the interrupted request.") && contents.contains("quota-fixture")
     }));
 }
 
@@ -2705,22 +2708,28 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
     input["execution"]["recovery"] = true.into();
     let receipt_path = root.path().join("result.antigravity-receipt.json");
     let saved = std::fs::read(&receipt_path).unwrap();
-    std::fs::remove_file(&receipt_path).unwrap();
-    for contents in [None, Some(b"unreadable receipt".as_slice())] {
-        if let Some(contents) = contents {
-            std::fs::write(&receipt_path, contents).unwrap();
+    for fallback in [false, true] {
+        let mut recovery = input.clone();
+        if fallback {
+            recovery["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
         }
-        let (result, events) = run(&s, input.clone()).await;
-        assert_eq!(
-            result.unwrap_err().code.as_deref(),
-            Some("antigravity_acp_unconfirmed")
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| e["error"]["requiresFreshInput"] == true)
-        );
-        assert_eq!(requests.lock().unwrap().len(), count);
+        std::fs::remove_file(&receipt_path).unwrap();
+        for contents in [None, Some(b"unreadable receipt".as_slice())] {
+            if let Some(contents) = contents {
+                std::fs::write(&receipt_path, contents).unwrap();
+            }
+            let (result, events) = run(&s, recovery.clone()).await;
+            assert_eq!(
+                result.unwrap_err().code.as_deref(),
+                Some("antigravity_acp_unconfirmed")
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["error"]["requiresFreshInput"] == true)
+            );
+            assert_eq!(requests.lock().unwrap().len(), count);
+        }
     }
 
     std::fs::write(&receipt_path, saved).unwrap();

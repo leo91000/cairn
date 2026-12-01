@@ -11,14 +11,14 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-    sync::LazyLock,
+    collections::{HashMap, VecDeque},
+    path::Path,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt},
     process::{Child, ChildStdin},
+    sync::Notify,
 };
 
 const EXECUTOR_WARNING: &str = "\n⚠ agent executor error: ";
@@ -31,9 +31,15 @@ static WORKER_LOG_HEADER: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn args(mode: Mode) -> Vec<String> {
-    let mut args: Vec<_> = ["acp", "--process-per-session", "--disable-telemetry"]
-        .map(str::to_owned)
-        .into();
+    let mut args: Vec<_> = [
+        "acp",
+        "--process-per-session",
+        "--disable-telemetry",
+        "--log-file",
+        "/dev/stderr",
+    ]
+    .map(str::to_owned)
+    .into();
     if mode != Mode::Side {
         // The native hook enforces the Plan allowlist even when agy skips its
         // own consent prompts. Cairn's MCP endpoint also enforces turn scope.
@@ -57,12 +63,87 @@ pub(super) struct Session {
     pub id: String,
     pending: Option<Prompt>,
     next_step: i64,
-    logs: Vec<WorkerLog>,
+    stderr: Arc<WorkerStderr>,
 }
 
-struct WorkerLog {
-    file: tokio::fs::File,
-    offset: Option<u64>,
+/// The subprocess stderr pipe corroborates native warnings rendered into ACP
+/// text. Workload files and uncorroborated model output carry no authority.
+#[derive(Default)]
+pub(super) struct WorkerStderr {
+    capture: Mutex<StderrLines>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct StderrLines {
+    lines: VecDeque<String>,
+    bytes: usize,
+}
+
+impl WorkerStderr {
+    pub fn record(&self, line: &str) {
+        const LIMIT: usize = 128 * 1024;
+        if line.trim_start().starts_with("AGY_ERROR:") {
+            return;
+        }
+        let size = line.len() + 1;
+        let mut capture = self.capture.lock().unwrap();
+        while capture.bytes.saturating_add(size) > LIMIT {
+            let Some(discarded) = capture.lines.pop_front() else {
+                return;
+            };
+            capture.bytes -= discarded.len();
+        }
+        capture.lines.push_back(format!("{line}\n"));
+        capture.bytes += size;
+        self.changed.notify_one();
+    }
+
+    fn reset(&self) {
+        *self.capture.lock().unwrap() = StderrLines::default();
+    }
+
+    fn errors(&self) -> HashMap<String, usize> {
+        let log: String = self
+            .capture
+            .lock()
+            .unwrap()
+            .lines
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut errors = HashMap::new();
+        collect_worker_errors(&log, &mut errors);
+        errors
+    }
+
+    async fn executor_errors(&self, text: &[DeferredText]) -> HashMap<String, usize> {
+        let mut expected = HashMap::<&str, usize>::new();
+        for chunk in text {
+            if let DeferredText::Warning(delta) = chunk
+                && let Some(warning) = executor_warning(delta)
+            {
+                *expected.entry(warning).or_default() += 1;
+            }
+        }
+        // The two subprocess pipes are drained independently. A reply can
+        // arrive just before the corresponding stderr records are read.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let changed = self.changed.notified();
+                let errors = self.errors();
+                if expected
+                    .iter()
+                    .all(|(warning, count)| errors.get(*warning).is_some_and(|seen| seen >= count))
+                {
+                    return errors;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| self.errors())
+    }
 }
 
 struct Prompt {
@@ -82,13 +163,12 @@ enum DeferredText {
 impl Session {
     pub async fn open(
         child: &mut Child,
-        home: &Path,
         plan: &Value,
         credentials: &Value,
         mode: Mode,
         previous: &str,
+        stderr: Arc<WorkerStderr>,
     ) -> Result<Self> {
-        let log_directory = home.join(".gemini/antigravity-cli/log");
         let stdin = child
             .stdin
             .take()
@@ -113,7 +193,6 @@ impl Session {
                 .call("authenticate", json!({ "methodId": method }))
                 .await?;
         }
-        let previous_logs = worker_paths(&log_directory).await;
         let cwd = Path::new(text(plan, "cwd"));
         let session = client
             // The private native MCP configuration preserves enabledTools as well
@@ -168,16 +247,12 @@ impl Session {
                 )
                 .await?;
         }
-        let logs = match child.id().and_then(|id| i32::try_from(id).ok()) {
-            Some(root) => open_worker_logs(&log_directory, root, &previous_logs).await,
-            None => Vec::new(),
-        };
         Ok(Self {
             client,
             id,
             pending: None,
             next_step: 0,
-            logs,
+            stderr,
         })
     }
 
@@ -219,18 +294,11 @@ impl Session {
         if prompt.is_empty() {
             return Err(Error::bad("Give Antigravity a message or attachment."));
         }
-        for log in &mut self.logs {
-            log.offset = log
-                .file
-                .metadata()
-                .await
-                .ok()
-                .map(|metadata| metadata.len());
-        }
         self.client.prepare_prompt(&self.id, prompt)
     }
 
     pub async fn dispatch(&mut self, prompt: PreparedRequest) -> Result<()> {
+        self.stderr.reset();
         let id = self.client.dispatch(prompt).await?;
         self.next_step += 1;
         self.pending = Some(Prompt {
@@ -338,7 +406,7 @@ impl Session {
                 let mut events = Vec::new();
                 let mut refusal = None;
                 if !prompt.deferred_text.is_empty() {
-                    let mut errors = self.executor_errors().await;
+                    let mut errors = self.stderr.executor_errors(&prompt.deferred_text).await;
                     // A terminal warning follows model text. One observed log
                     // record corroborates one chunk, even for identical text.
                     for chunk in prompt.deferred_text.iter_mut().rev() {
@@ -399,18 +467,6 @@ impl Session {
         }
         Ok(Vec::new())
     }
-
-    async fn executor_errors(&mut self) -> HashMap<String, usize> {
-        let mut errors = HashMap::new();
-        for log in &mut self.logs {
-            if let Some(offset) = log.offset
-                && let Ok(content) = read_log_since(&mut log.file, offset).await
-            {
-                collect_worker_errors(&content, &mut errors);
-            }
-        }
-        errors
-    }
 }
 
 fn executor_warning(delta: &str) -> Option<&str> {
@@ -444,95 +500,6 @@ fn reject_request(method: &str, params: &Value) -> RequestResult {
         message: "The permission request has no reject option.".into(),
         data: None,
     })
-}
-
-async fn worker_paths(directory: &Path) -> HashSet<PathBuf> {
-    let mut paths = HashSet::new();
-    if let Ok(mut entries) = tokio::fs::read_dir(directory).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("acp-worker-") && name.ends_with(".log") {
-                paths.insert(entry.path());
-            }
-        }
-    }
-    paths
-}
-
-/// Pin only logs open by our native processes before any prompt can run tools.
-async fn open_worker_logs(
-    directory: &Path,
-    root: i32,
-    previous: &HashSet<PathBuf>,
-) -> Vec<WorkerLog> {
-    let processes = tokio::task::spawn_blocking(move || turn::process_tree(root))
-        .await
-        .unwrap_or_default();
-    let paths = worker_paths(directory).await;
-    let mut logs = Vec::new();
-    for path in paths.difference(previous) {
-        let Some(pid) = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.rsplit_once('-'))
-            .and_then(|(_, pid)| pid.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        if !processes.contains(&pid) {
-            continue;
-        }
-        if let Some(file) = open_owned_log(path, pid).await {
-            logs.push(WorkerLog { file, offset: None });
-        }
-    }
-    logs
-}
-
-async fn open_owned_log(path: &Path, pid: i32) -> Option<tokio::fs::File> {
-    let file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .await
-        .ok()?;
-    let metadata = file
-        .metadata()
-        .await
-        .ok()
-        .filter(std::fs::Metadata::is_file)?;
-    let mut fds = tokio::fs::read_dir(format!("/proc/{pid}/fd")).await.ok()?;
-    while let Ok(Some(fd)) = fds.next_entry().await {
-        if tokio::fs::metadata(fd.path())
-            .await
-            .is_ok_and(|opened| opened.dev() == metadata.dev() && opened.ino() == metadata.ino())
-        {
-            return Some(file);
-        }
-    }
-    None
-}
-
-async fn read_log_since(file: &mut tokio::fs::File, offset: u64) -> std::io::Result<String> {
-    const LIMIT: u64 = 128 * 1024;
-    let end = file.metadata().await?.len();
-    if end <= offset {
-        return Ok(String::new());
-    }
-    let start = offset.max(end.saturating_sub(LIMIT));
-    file.seek(std::io::SeekFrom::Start(start)).await?;
-    let mut content = Vec::new();
-    file.take(end - start).read_to_end(&mut content).await?;
-    let content = if start > offset {
-        content
-            .splitn(2, |&byte| byte == b'\n')
-            .nth(1)
-            .unwrap_or_default()
-    } else {
-        &content
-    };
-    Ok(String::from_utf8_lossy(content).into_owned())
 }
 
 fn collect_worker_errors(log: &str, errors: &mut HashMap<String, usize>) {

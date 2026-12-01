@@ -16,6 +16,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -525,11 +526,8 @@ fn processes() -> Vec<(i32, i32, i32)> {
         .collect()
 }
 
-pub(super) fn process_tree(root: i32) -> Vec<i32> {
-    tree_members(root, &processes())
-}
-
-fn tree_members(root: i32, processes: &[(i32, i32, i32)]) -> Vec<i32> {
+/// The process groups of `root` and every live descendant, root first.
+fn tree_groups(root: i32, processes: &[(i32, i32, i32)]) -> Vec<i32> {
     let mut members = vec![root];
     let mut index = 0;
     while index < members.len() {
@@ -542,14 +540,9 @@ fn tree_members(root: i32, processes: &[(i32, i32, i32)]) -> Vec<i32> {
         members.extend(children);
         index += 1;
     }
-    members
-}
-
-/// The process groups of `root` and every live descendant, root first.
-fn tree_groups(root: i32, processes: &[(i32, i32, i32)]) -> Vec<i32> {
     let mut groups = vec![root];
-    for member in tree_members(root, processes) {
-        if let Some((_, _, group)) = processes.iter().find(|(pid, _, _)| *pid == member)
+    for member in &members {
+        if let Some((_, _, group)) = processes.iter().find(|(pid, _, _)| pid == member)
             && *group > 1
             && !groups.contains(group)
         {
@@ -586,7 +579,11 @@ pub(super) async fn read_line(
             "Antigravity output exceeded the supported limit.",
         ));
     }
-    Ok(Some(String::from_utf8_lossy(&line).trim_end().to_owned()))
+    Ok(Some(
+        String::from_utf8_lossy(&line)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned(),
+    ))
 }
 
 struct Turn<'a> {
@@ -633,16 +630,8 @@ enum Outcome {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Refusal {
     Unknown,
-    Advisory { damaged: bool },
     Terminal,
     BeforeResponse,
-}
-
-#[derive(Clone, Copy)]
-enum Evidence {
-    Incomplete,
-    Advisory { damaged: bool },
-    Complete,
 }
 
 fn expired_token(error: Option<&Value>, message: &str) -> bool {
@@ -683,7 +672,13 @@ impl Turn<'_> {
         Ok(())
     }
 
-    async fn submit(&mut self, id: &str, body: &str, attachments: &Value) -> Result<()> {
+    async fn submit(
+        &mut self,
+        id: &str,
+        body: &str,
+        attachments: &Value,
+        errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+    ) -> Result<()> {
         let inbox = Path::new(text(self.plan, "inputDirectory"));
         let acp_prompt = if let Transport::Acp(session) = &mut self.transport {
             Some(session.prepare_prompt(body, attachments, inbox).await?)
@@ -709,6 +704,7 @@ impl Turn<'_> {
                 stdin.flush().await?;
             }
             Transport::Acp(session) => {
+                while errors.try_recv().is_ok() {}
                 session
                     .dispatch(acp_prompt.expect("prepared ACP prompt"))
                     .await?;
@@ -721,7 +717,7 @@ impl Turn<'_> {
         Ok(())
     }
 
-    async fn poll_inbox(&mut self) -> Result<()> {
+    async fn poll_inbox(&mut self, errors: &mut mpsc::Receiver<ProviderDiagnostic>) -> Result<()> {
         let directory = Path::new(text(self.plan, "inputDirectory"));
         let Some(bytes) = crate::chat_inbox::read(directory, LIMIT).await? else {
             return Ok(());
@@ -761,7 +757,7 @@ impl Turn<'_> {
             if matches!(self.transport, Transport::Acp(_)) && !self.unanswered.is_empty() {
                 continue;
             }
-            self.submit(id, text(&message, "text"), &message["attachments"])
+            self.submit(id, text(&message, "text"), &message["attachments"], errors)
                 .await?;
         }
         Ok(())
@@ -870,11 +866,7 @@ impl Turn<'_> {
         refusal: Refusal,
     ) -> Result<T> {
         let confirmed = refusal == Refusal::BeforeResponse;
-        let advisory = matches!(refusal, Refusal::Advisory { .. });
         let mut error = failure::normalize(native, message, correlated, self.recovery(confirmed));
-        if advisory {
-            error["providerDiagnosticAdvisory"] = true.into();
-        }
         if self.paid_retry {
             if confirmed && text(&error, "code") != "antigravity_error" {
                 error["providerOutcomeConfirmed"] = true.into();
@@ -882,9 +874,7 @@ impl Turn<'_> {
                 failure::require_fresh_input(&mut error);
             }
         }
-        if !advisory
-            && (error["code"] == "usage_limit_reached" || error["accountQuotaExhausted"] == true)
-        {
+        if error["code"] == "usage_limit_reached" || error["accountQuotaExhausted"] == true {
             error["refusalId"] = crate::config::id().into();
         }
         if matches!(self.transport, Transport::Acp(_)) {
@@ -895,7 +885,7 @@ impl Turn<'_> {
             {
                 self.receipt.acp_refusal_confirmed = true;
                 self.receipt.save(&self.receipt_path).await?;
-            } else if refusal != (Refusal::Advisory { damaged: false }) {
+            } else {
                 failure::require_fresh_input(&mut error);
             }
         }
@@ -907,7 +897,7 @@ impl Turn<'_> {
         &mut self,
         result: &Value,
         stderr_error: Option<&Value>,
-        evidence: Evidence,
+        diagnostic_complete: bool,
     ) -> Result<bool> {
         let correlated = self.unanswered.len() == 1;
         let Some(id) = self.unanswered.pop_front() else {
@@ -916,7 +906,6 @@ impl Turn<'_> {
             ));
         };
         let token_expired = self.google
-            && !matches!(evidence, Evidence::Advisory { .. })
             && text(result, "status") != "SUCCESS"
             && expired_token(stderr_error.filter(|_| correlated), text(result, "error"));
         let renew = token_expired && !self.paid_retry;
@@ -942,17 +931,16 @@ impl Turn<'_> {
                 return Ok(false);
             }
             _ => {
-                let refusal = match evidence {
-                    Evidence::Advisory { damaged } => Refusal::Advisory { damaged },
-                    Evidence::Complete if result["status"] == "ERROR" && !token_expired => {
+                let refusal =
+                    if result["status"] == "ERROR" && diagnostic_complete && !token_expired {
                         if text(result, "response").trim().is_empty() {
                             Refusal::BeforeResponse
                         } else {
                             Refusal::Terminal
                         }
-                    }
-                    _ => Refusal::Unknown,
-                };
+                    } else {
+                        Refusal::Unknown
+                    };
                 return self
                     .report_failure(stderr_error, text(result, "error"), correlated, refusal)
                     .await;
@@ -1053,6 +1041,9 @@ async fn execute(
     let paid_retry_attempt = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default();
     let recovering = plan["execution"]["recovery"] == true || paid_retry_attempt > 0;
     let saved = Receipt::read(&receipt_path, initial).await;
+    let ambiguous_receipt = saved
+        .as_ref()
+        .is_none_or(|receipt| receipt.submissions.is_empty());
     if !retry_authorized
         && let Some(receipt) = saved.as_ref().filter(|receipt| {
             receipt.complete
@@ -1161,7 +1152,11 @@ async fn execute(
         let (mut child, use_acp) =
             launch(config, &home, &plan, &credentials, mode, &conversation).await?;
         let mut group = Group::of(&child);
-        if use_acp && recovering && !conversation.is_empty() && !retry_authorized && !manual_resume
+        if (use_acp || ambiguous_receipt)
+            && recovering
+            && !conversation.is_empty()
+            && !retry_authorized
+            && !manual_resume
         {
             // An absent or older local receipt does not prove that the manager's
             // interrupted input never reached this saved conversation.
@@ -1169,7 +1164,7 @@ async fn execute(
             let _ = child.wait().await;
             return report_unconfirmed_acp(&events).await;
         }
-        if renewal == 0 && (use_acp || receipt.acp) && continue_saved_session {
+        if renewal == 0 && (use_acp || receipt.acp || ambiguous_receipt) && continue_saved_session {
             message = RESUME_SAVED_ACP.into();
             attachments = json!([]);
         }
@@ -1177,6 +1172,8 @@ async fn execute(
         // AGY_ERROR reports a terminal failure. Read in submission order so a
         // queued message's failure cannot overwrite the preceding result.
         let (error_tx, mut error_rx) = mpsc::channel::<ProviderDiagnostic>(8);
+        let worker_stderr = Arc::new(acp::WorkerStderr::default());
+        let capture = worker_stderr.clone();
         let drain = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             loop {
@@ -1188,6 +1185,9 @@ async fn execute(
                         break;
                     }
                 };
+                if use_acp {
+                    capture.record(&line);
+                }
                 let line = line.trim_start();
                 if line.starts_with("AGY_ERROR:")
                     && error_tx
@@ -1202,9 +1202,15 @@ async fn execute(
         // Keep partial lines even as the execution polls its inbox and timers.
         let (line_tx, mut lines) = mpsc::channel::<Result<String>>(64);
         let (transport, reader) = if use_acp {
-            let opened =
-                acp::Session::open(&mut child, &home, &plan, &credentials, mode, &conversation)
-                    .await;
+            let opened = acp::Session::open(
+                &mut child,
+                &plan,
+                &credentials,
+                mode,
+                &conversation,
+                worker_stderr,
+            )
+            .await;
             let session = match opened {
                 Ok(session) => session,
                 Err(error) => {
@@ -1274,7 +1280,8 @@ async fn execute(
             if cancel.is_cancelled() {
                 return Err(Error::bad_gateway(STOPPED));
             }
-            turn.submit(initial, &message, &attachments).await
+            turn.submit(initial, &message, &attachments, &mut error_rx)
+                .await
         }
         .await;
         *submitted |= turn.submission_started;
@@ -1477,7 +1484,7 @@ async fn drive_acp(
             }
             _ = timer.tick() => {
                 turn.group.refresh();
-                turn.poll_inbox().await?;
+                turn.poll_inbox(errors).await?;
                 turn.sides.settle().await?;
             }
             message = session.receive() => {
@@ -1501,24 +1508,18 @@ async fn drive_acp(
                             } else {
                                 DiagnosticRead::default()
                             };
-                            // The result text still carries any corroborated warning.
-                            // Prefer the provider's structured veto and retry delay.
-                            // Worker files are writable by the run. They explain
-                            // an ACP error without authorizing account or replay state.
-                            let evidence = if structured.error.is_none() && diagnostic.is_some() {
-                                Evidence::Advisory { damaged: structured.damaged }
-                            } else if !structured.damaged && !structured.timed_out {
-                                Evidence::Complete
-                            } else {
-                                Evidence::Incomplete
-                            };
+                            // Verified worker stderr can carry the refusal when
+                            // ACP omits a structured frame. A damaged structured
+                            // frame still prevents automatic replay.
+                            let complete = !structured.damaged
+                                && (!structured.timed_out || diagnostic.is_some());
                             let error = structured.error.or(diagnostic);
-                            let finished = turn.on_result(&result, error.as_ref(), evidence).await?;
+                            let finished = turn.on_result(&result, error.as_ref(), complete).await?;
                             if turn.renew {
                                 return Ok(Outcome::Renew);
                             }
                             if finished {
-                                turn.poll_inbox().await?;
+                                turn.poll_inbox(errors).await?;
                                 if turn.unanswered.is_empty() {
                                     turn.complete().await?;
                                     return Ok(Outcome::Complete);
@@ -1546,7 +1547,7 @@ async fn drive(
             () = cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
             _ = timer.tick() => {
                 turn.group.refresh();
-                turn.poll_inbox().await?;
+                turn.poll_inbox(errors).await?;
                 turn.sides.settle().await?;
             }
             line = lines.recv() => {
@@ -1593,13 +1594,9 @@ async fn drive(
                             DiagnosticRead::default()
                         };
                         // A delayed diagnostic may prohibit replay or require a longer wait.
-                        let evidence = if stdout_complete && !diagnostic.damaged && !diagnostic.timed_out {
-                            Evidence::Complete
-                        } else {
-                            Evidence::Incomplete
-                        };
-                        if turn.on_result(&event["result"], diagnostic.error.as_ref(), evidence).await? {
-                            turn.poll_inbox().await?;
+                        let complete = stdout_complete && !diagnostic.damaged && !diagnostic.timed_out;
+                        if turn.on_result(&event["result"], diagnostic.error.as_ref(), complete).await? {
+                            turn.poll_inbox(errors).await?;
                             if turn.unanswered.is_empty() {
                                 turn.complete().await?;
                                 return Ok(Outcome::Complete);

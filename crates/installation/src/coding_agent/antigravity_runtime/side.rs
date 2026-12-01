@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, io::BufReader, sync::mpsc, task::JoinHandle};
@@ -223,14 +224,23 @@ impl Task {
         let mut group = Group::of(&child);
         // An undrained stderr pipe would block `agy` once it fills.
         let mut stderr = child.stderr.take().unwrap();
+        let worker_stderr = Arc::new(super::acp::WorkerStderr::default());
+        let capture = worker_stderr.clone();
         let drain = tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            if use_acp {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some(line)) = read_line(&mut reader).await {
+                    capture.record(&line);
+                }
+            } else {
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            }
         });
         let prompt = format!(
             "Side question about this conversation. Answer briefly from the conversation so far. Tools are unavailable, and neither the question nor the answer is added to the conversation.\n\n{question}"
         );
         let outcome = if use_acp {
-            self.acp_answer(&mut child, &home, &credentials, &prompt)
+            self.acp_answer(&mut child, &credentials, &prompt, worker_stderr)
                 .await
         } else {
             let stdin = child.stdin.take().unwrap();
@@ -246,17 +256,17 @@ impl Task {
     async fn acp_answer(
         &self,
         child: &mut tokio::process::Child,
-        home: &Path,
         credentials: &Value,
         prompt: &str,
+        stderr: Arc<super::acp::WorkerStderr>,
     ) -> Result<String> {
         let mut session = super::acp::Session::open(
             child,
-            home,
             &self.plan,
             credentials,
             Mode::Side,
             &self.conversation,
+            stderr,
         )
         .await?;
         let prepared = session
