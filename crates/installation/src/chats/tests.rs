@@ -1337,7 +1337,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 }))?;
                 crate::nodes::disk_capacity::report(db, &mut node, &json!({
                     "protocol": 1, "capturedAt": crate::config::now(),
-                    "usedBytes": 4096, "freeBytes": 8192, "requests": [],
+                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
                     "stamp": { "bootId": "node", "bootMs": 1 },
                     "retainedQuota": {
                         "run": { "attemptId": attempt, "bytes": 4096, "inodes": 8, "initialized": true },
@@ -1505,9 +1505,10 @@ async fn fresh_codex_session_uses_current_native_retained_quota_for_directory_st
             let mut node = db.node_boundary(&node_id)?.unwrap();
             crate::nodes::disk_capacity::report(db, &mut node, &json!({
                 "protocol": 1, "capturedAt": captured_at,
-                "usedBytes": 4096, "freeBytes": 8192, "requests": [],
+                "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
                 "retainedBytes": { (&run_id): 4096 },
             }))?;
+            assert_eq!(node["diskCapacity"]["retainedBytes"][&run_id], 4096);
             db.put_node_fixture(&node)?;
             assert!(!eligible(&run)?);
             assert!(!eligible(&available)?);
