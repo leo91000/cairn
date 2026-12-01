@@ -486,10 +486,16 @@ async fn record_failure_for_revision(
         checkpoint
             .decide(move |current, db| {
                 let may_resume = super::schedule::finish_recovery(db, &id, Some(current))?;
-                if may_resume && let Some(paid) = RunCheckpoint::load_in(db, &id)? {
-                    current.controller_recoveries = paid.controller_recoveries;
-                    current.controller_recovery_reservation = paid.controller_recovery_reservation;
-                    current.provider_retry_reservation = paid.provider_retry_reservation;
+                if let Some(published) = RunCheckpoint::load_in(db, &id)? {
+                    // This decision will write `current` again. Keep the Stop
+                    // fence written by recovery even when it refused another launch.
+                    current.antigravity_fresh_input_for = published.antigravity_fresh_input_for;
+                    if may_resume {
+                        current.controller_recoveries = published.controller_recoveries;
+                        current.controller_recovery_reservation =
+                            published.controller_recovery_reservation;
+                        current.provider_retry_reservation = published.provider_retry_reservation;
+                    }
                 }
                 Ok(())
             })
