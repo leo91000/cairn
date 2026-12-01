@@ -1747,6 +1747,7 @@ test('a stale list after credential removal does not rebase a draft to an interv
 })
 
 test('removing credentials preserves pending values and still detects concurrent edits', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
   const settings = {
     name: 'Revision fixture',
     transport: 'stdio',
@@ -1776,13 +1777,16 @@ test('removing credentials preserves pending values and still detects concurrent
   const name = page.getByLabel('Name', { exact: true })
   const available = page.getByRole('switch', { name: 'Available to agents' })
   await available.uncheck()
+  const receivedSave = Promise.withResolvers<void>()
   const releaseSave = Promise.withResolvers<void>()
   await page.route(`**/mcps/${created.id}`, async (route) => {
+    receivedSave.resolve()
     await releaseSave.promise
     await route.continue()
   }, { times: 1 })
   try {
     await save.click()
+    await receivedSave.promise
     await expect(name).toBeDisabled()
     await expect(available).toBeDisabled()
   }

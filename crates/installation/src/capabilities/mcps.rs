@@ -1,3 +1,5 @@
+use std::{future::Future, pin::Pin};
+
 use super::{ResumeContext, decode};
 use crate::{
     error::{Error, Result},
@@ -116,7 +118,18 @@ impl McpOperation {
     }
 
     /// `binding` is supplied only by the authenticated HTTP adapter, never command JSON.
-    pub(crate) async fn invoke(
+    pub(crate) fn invoke<'a>(
+        &'a self,
+        s: &'a Service,
+        input: Value,
+        context: ResumeContext,
+        binding: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+        // Keep OAuth and catalogue discovery off the shared MCP dispatch stack.
+        Box::pin(self.invoke_inner(s, input, context, binding))
+    }
+
+    async fn invoke_inner(
         &self,
         s: &Service,
         input: Value,

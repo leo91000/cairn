@@ -151,7 +151,7 @@ fun isPlaceholder(value: String): Boolean {
 
 private val SAVED_PLACEHOLDER =
     Regex(
-        """(?:<[A-Za-z_][\w-]*>|\$\{[A-Za-z_][\w-]*}|your[-_ ][\w-]+|[\w-]+[-_ ]here|x{4,})""",
+        """(?:<[A-Za-z_][\w-]*>|\$\{[A-Za-z_][\w-]*\}|your[-_ ][\w-]+|[\w-]+[-_ ]here|x{4,})""",
         RegexOption.IGNORE_CASE,
     )
 
