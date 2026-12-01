@@ -20,6 +20,7 @@ use record::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
     sync::Arc,
 };
 use tokio::sync::Mutex;
@@ -895,7 +896,18 @@ impl Mcps {
 
     /// Inspects an unsaved HTTP endpoint without credentials: whether it answers,
     /// the sign-in it asks for and the name it gives itself. Nothing is stored.
-    pub(crate) async fn probe_live(
+    pub(crate) fn probe_live<'a>(
+        &'a self,
+        s: &'a Service,
+        input: ProbeMcpInput,
+        authorize: crate::authorization::Authorization,
+    ) -> impl Future<Output = Result<ProbeMcpOutput>> + Send + 'a {
+        // The probe can poll independent network and metadata futures together.
+        // Other operations share its dispatch and should keep their small frames.
+        Box::pin(self.probe_endpoint(s, input, authorize))
+    }
+
+    async fn probe_endpoint(
         &self,
         s: &Service,
         input: ProbeMcpInput,

@@ -33,6 +33,7 @@ import {
   oauthMessages,
   signIn,
   testConnection,
+  useCurrentMcpPage,
 } from '../mcp-actions'
 import {
   agentsWithAccess,
@@ -51,6 +52,7 @@ type Filter = 'all' | 'attention' | 'connected' | 'off'
 
 const route = useRoute()
 const router = useRouter()
+const stillOnPage = useCurrentMcpPage()
 const query = ref('')
 const filter = ref<Filter>('all')
 const error = ref('')
@@ -128,10 +130,9 @@ onMounted(() => {
 async function run(item: McpView, kind: 'test' | 'connect') {
   busy.value[item.id] = kind
   error.value = ''
-  const actionPath = route.path
   try {
     if (kind === 'connect')
-      await signIn(item.id, mcpActionRevision(item), () => router.currentRoute.value.path === actionPath)
+      await signIn(item.id, mcpActionRevision(item), stillOnPage)
     else
       await testConnection(item.id, mcpActionRevision(item))
   }

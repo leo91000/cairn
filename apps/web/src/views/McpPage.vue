@@ -64,6 +64,7 @@ import {
   oauthMessages,
   signIn,
   testConnection,
+  useCurrentMcpPage,
 } from '../mcp-actions'
 import { editedMcpName, formatMcpCommand, scopeWords } from '../mcp-input'
 import {
@@ -109,6 +110,7 @@ interface Draft {
 
 const route = useRoute()
 const router = useRouter()
+const stillOnPage = useCurrentMcpPage()
 const id = computed(() => String(route.params.id))
 const connection = ref<McpView>()
 
@@ -502,13 +504,12 @@ async function act(kind: 'test' | 'connect' | 'cancel') {
     return
   busy.value = kind
   error.value = ''
-  const actionPath = route.path
   try {
     if (kind === 'test') {
       await testConnection(saved.id, mcpActionRevision(saved))
     }
     else if (kind === 'connect') {
-      await signIn(saved.id, mcpActionRevision(saved), () => router.currentRoute.value.path === actionPath)
+      await signIn(saved.id, mcpActionRevision(saved), stillOnPage)
     }
     else {
       await cancelMcpConnection(api, { id: saved.id })
@@ -536,7 +537,6 @@ async function confirmRemoval() {
     return
   busy.value = 'remove'
   removalError.value = ''
-  const removalPath = route.path
   const sameScope = captureMcpScope()
   try {
     if (removing.value === 'delete') {
@@ -547,7 +547,7 @@ async function confirmRemoval() {
       removing.value = null
       state.mcps = state.mcps.filter(item => item.id !== saved.id)
       notify('MCP deleted')
-      if (router.currentRoute.value.path === removalPath) {
+      if (stillOnPage()) {
         leaving.value = true
         await router.replace('/mcps')
       }

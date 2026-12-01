@@ -4,6 +4,7 @@ mod common;
 
 use axum::{
     Json, Router,
+    body::{Body, Bytes},
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -11,7 +12,12 @@ use axum::{
 };
 use cairn_contracts::{AuthKind, ProbeMcpInput, ProbeMcpOutput};
 use cairn_installation::{config::Config, service::Service};
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use tempfile::TempDir;
 
 const PRIVATE_NETWORK: &str = "Private network access is disabled for this connection.";
@@ -589,6 +595,7 @@ async fn advertised_oauth_survives_stalled_legacy_negotiation() {
     common::relay_fixture::claimed(&s).await.unwrap();
     let (listener, address) = common::bind().await;
     let origin = format!("http://{address}");
+    let closed = Arc::new(AtomicUsize::new(0));
     let app =
         Router::new()
             .route(
@@ -606,7 +613,19 @@ async fn advertised_oauth_survives_stalled_legacy_negotiation() {
                         }
                         let advertised = (during_discovery && method == "server/discover")
                             || (!during_discovery && method == "initialize");
-                        let mut response = if during_discovery && method == "server/discover" {
+                        let stalled_body = phase == "initialize-body" && method == "initialize";
+                        let mut response = if stalled_body {
+                            let body = stream::once(async {
+                                Ok::<_, std::io::Error>(Bytes::from_static(b"{"))
+                            })
+                            .chain(stream::pending());
+                            let mut response = Body::from_stream(body).into_response();
+                            response.headers_mut().insert(
+                                "mcp-session-id",
+                                "stalled-legacy-session".parse().unwrap(),
+                            );
+                            response
+                        } else if during_discovery && method == "server/discover" {
                             Json(json!({
                                 "jsonrpc": "2.0", "id": request["id"],
                                 "error": { "code": -32601, "message": "Method not found" },
@@ -625,7 +644,22 @@ async fn advertised_oauth_survives_stalled_legacy_negotiation() {
                         }
                         response
                     },
-                ),
+                )
+                .delete({
+                    let closed = closed.clone();
+                    move |headers: HeaderMap| {
+                        let closed = closed.clone();
+                        async move {
+                            if headers
+                                .get("mcp-session-id")
+                                .is_some_and(|id| id == "stalled-legacy-session")
+                            {
+                                closed.fetch_add(1, Ordering::SeqCst);
+                            }
+                            StatusCode::NO_CONTENT
+                        }
+                    }
+                }),
             )
             .route(
                 "/legacy/{phase}/metadata",
@@ -644,7 +678,7 @@ async fn advertised_oauth_survives_stalled_legacy_negotiation() {
             )
             .with_state(origin.clone());
     common::serve(listener, app);
-    for phase in ["discovery", "initialize"] {
+    for phase in ["discovery", "initialize", "initialize-body"] {
         let endpoint = format!("{origin}/legacy/{phase}/mcp");
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -678,6 +712,7 @@ async fn advertised_oauth_survives_stalled_legacy_negotiation() {
                 .starts_with(&format!("{origin}/authorize"))
         );
     }
+    assert_eq!(closed.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

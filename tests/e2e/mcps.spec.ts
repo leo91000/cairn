@@ -2052,6 +2052,50 @@ test('a saved OAuth addition does not start sign-in after the user goes Back', a
   expect(await workspace.api('/api/mcps')).toContainEqual(expect.objectContaining({ name: 'Detached OAuth', auth: 'oauth' }))
 })
 
+test('a late sign-in does not redirect a new instance of the MCP list', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const name = 'Delayed sign-in'
+  const created = await workspace.api('/api/mcps', 'POST', {
+    name,
+    url: 'https://oauth-delayed.example.test/mcp',
+    auth: 'oauth',
+  })
+  const received = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const provider = `${workspace.url}/would-open-oauth-provider`
+  await page.route(`**/mcps/${created.id}/connect`, async (route) => {
+    received.resolve()
+    await release.promise
+    await route.fulfill({ json: { url: provider } })
+  }, { times: 1 })
+  await page.route(provider, route => route.fulfill({ body: 'OAuth provider' }))
+
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  try {
+    await page.getByRole('button', { name: `Sign in to ${name}`, exact: true }).click()
+    await received.promise
+    await page.getByRole('link', { name, exact: true }).click()
+    await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
+    await page.evaluate(() => history.back())
+    await expect(page.getByRole('button', { name: `Sign in to ${name}`, exact: true })).toBeEnabled()
+    const response = page.waitForResponse(item => item.url().endsWith(`/mcps/${created.id}/connect`))
+    const redirected = page.waitForRequest(request => request.url() === provider, { timeout: 1500 })
+      .then(() => true, (error) => {
+        if (error.name !== 'TimeoutError')
+          throw error
+        return false
+      })
+    release.resolve()
+    await response
+    expect(await redirected).toBe(false)
+    await expect(page).toHaveURL(url => url.pathname.endsWith('/mcps'))
+  }
+  finally {
+    release.resolve()
+  }
+})
+
 test('a created connection page can render before the list recovers', async ({ page }) => {
   await useRelayForHttpMocks(page)
   let listUnavailable = false

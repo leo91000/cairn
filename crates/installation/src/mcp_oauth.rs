@@ -538,7 +538,7 @@ async fn discover(
     server: &McpServer,
     authorize: Authorization,
 ) -> Result<OAuthDiscovery> {
-    let discovery = discover_oauth(server, authorize.clone()).await?;
+    let discovery = Box::pin(discover_oauth(server, authorize.clone())).await?;
     let stored = discovery.clone();
     authorize.recheck().await?;
     s.mcps
@@ -845,7 +845,7 @@ async fn has_cimd_document(_s: &Service, id: &str, callback: &str) -> bool {
             None,
             false,
             Some(16 * 1024),
-            |_, _| {},
+            |_, _| None,
         ),
     )
     .await;

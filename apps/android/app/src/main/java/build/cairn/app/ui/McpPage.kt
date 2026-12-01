@@ -19,7 +19,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -127,7 +126,7 @@ private fun McpPage(
     back: () -> Unit,
     navigate: (String) -> Unit,
 ) {
-    val context = LocalContext.current
+    val captureBrowser = LocalMcpBrowserTarget.current
     val resourceKey = "${state.origin}${state.installation?.id.orEmpty()}/${incoming.id}"
     val savedEdit =
         rememberSaveable(saver = editSaver) {
@@ -221,9 +220,11 @@ private fun McpPage(
         if (canTest) vm.perform { testConnection(connection.id, connection.actionRevision()) }
     }
 
-    fun signIn() = vm.perform {
-        beginSignIn(context, connection.id, connection.actionRevision())
-        dismissNotice()
+    fun signIn() {
+        val browser = captureBrowser()
+        vm.perform {
+            if (beginSignIn(browser, connection.id, connection.actionRevision())) dismissNotice()
+        }
     }
 
     fun edit(next: McpPageDraft) {

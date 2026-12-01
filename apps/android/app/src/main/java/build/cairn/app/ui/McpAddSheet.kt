@@ -17,7 +17,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -212,7 +211,7 @@ internal fun McpAddSheet(
     close: () -> Unit,
     opened: (String) -> Unit,
 ) {
-    val context = LocalContext.current
+    val captureBrowser = LocalMcpBrowserTarget.current
     val sheetTarget = remember { vm.api }
     val editable = !state.busy
     var currentConnections by rememberInMemory("${SHEET_STATE}connections") { connections }
@@ -977,7 +976,7 @@ internal fun McpAddSheet(
         }
     }
 
-    suspend fun CairnViewModel.addSingle(target: CairnApi) {
+    suspend fun CairnViewModel.addSingle(target: CairnApi, browser: McpBrowserTarget) {
         // Only a command takes environment variables: a URL pasted after one never carries them.
         val server =
             single!!.copy(name = name, env = if (single.transport == "stdio") env else emptyList())
@@ -1008,7 +1007,7 @@ internal fun McpAddSheet(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
         }
-        if (!isCurrentMcpTarget(target)) return
+        if (!isCurrentMcpTarget(target) || !browser.isCurrent()) return
         if (created.replayedCreation == true) {
             notify("Connexion déjà enregistrée.")
             completion = McpAddCompletion.Open(mcpRoute(created.id))
@@ -1025,19 +1024,20 @@ internal fun McpAddSheet(
         }
         if (created.auth == "oauth") {
             progress = "Ouverture de la connexion…"
-            try {
-                beginSignIn(context, created.id, created.revision)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (!isCurrentMcpTarget(target)) return
-                // The connection exists: continue on its page rather than offering to create it
-                // again.
-                report(e)
-                completion = McpAddCompletion.Open(mcpRoute(created.id))
-                return
-            }
-            if (isCurrentMcpTarget(target))
-                completion = McpAddCompletion.Open(mcpRoute(created.id, signingIn = true))
+            val opened =
+                try {
+                    beginSignIn(browser, created.id, created.revision)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    if (!isCurrentMcpTarget(target) || !browser.isCurrent()) return
+                    // The connection exists: continue on its page rather than offering to create it
+                    // again.
+                    report(e)
+                    completion = McpAddCompletion.Open(mcpRoute(created.id))
+                    return
+                }
+            if (isCurrentMcpTarget(target) && browser.isCurrent())
+                completion = McpAddCompletion.Open(mcpRoute(created.id, signingIn = opened))
             return
         }
 
@@ -1048,7 +1048,8 @@ internal fun McpAddSheet(
             if (e is CancellationException) throw e
             if (isCurrentMcpTarget(target)) report(e)
         }
-        if (isCurrentMcpTarget(target)) completion = McpAddCompletion.Open(mcpRoute(created.id))
+        if (isCurrentMcpTarget(target) && browser.isCurrent())
+            completion = McpAddCompletion.Open(mcpRoute(created.id))
     }
 
     suspend fun CairnViewModel.addConfig(target: CairnApi) {
@@ -1154,11 +1155,12 @@ internal fun McpAddSheet(
     fun submit() {
         if (blocked || state.busy || (signsIn && otherSignInPending)) return
         val target = sheetTarget
+        val browser = captureBrowser()
         vm.clearMessage()
         vm.perform {
             if (!isCurrentMcpTarget(target)) return@perform
             try {
-                if (parsed is McpPaste.Config) addConfig(target) else addSingle(target)
+                if (parsed is McpPaste.Config) addConfig(target) else addSingle(target, browser)
             } finally {
                 progress = ""
             }

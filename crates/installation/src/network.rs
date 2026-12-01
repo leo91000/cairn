@@ -119,7 +119,7 @@ pub async fn fetch(
     body: Option<Vec<u8>>,
     allow_private: bool,
 ) -> Result<Response> {
-    fetch_with_response_limit(url, method, headers, body, allow_private, None, |_, _| {}).await
+    fetch_with_response_limit(url, method, headers, body, allow_private, None, |_, _| None).await
 }
 
 struct Endpoint {
@@ -194,7 +194,7 @@ pub(crate) async fn fetch_with_response_limit(
     body: Option<Vec<u8>>,
     allow_private: bool,
     response_limit: Option<usize>,
-    on_headers: impl FnOnce(u16, &reqwest::header::HeaderMap) + Send,
+    on_headers: impl FnOnce(u16, &reqwest::header::HeaderMap) -> Option<Duration> + Send,
 ) -> Result<Response> {
     const MAX_RESPONSE: usize = 8 * 1024 * 1024;
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -235,7 +235,7 @@ pub(crate) async fn fetch_with_response_limit(
         }
         let status = response.status().as_u16();
         let headers = response.headers().clone();
-        on_headers(status, &headers);
+        let body_limit = on_headers(status, &headers);
         if response_limit.is_some() && matches!(status, 401 | 403) {
             // Discovery uses the status and does not need an error document.
             return Ok(Response {
@@ -246,33 +246,43 @@ pub(crate) async fn fetch_with_response_limit(
             });
         }
         let event_stream = is_event_stream(&headers);
-        let mut bytes = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|_| Error::bad_gateway("MCP response ended unexpectedly."))?;
-            if chunk.len()
-                > response_limit
-                    .unwrap_or(MAX_RESPONSE)
-                    .min(MAX_RESPONSE)
-                    .saturating_sub(bytes.len())
-            {
-                if response_limit.is_some() {
-                    return Err(Error::too_large(
-                        "MCP response exceeds the background byte limit.",
-                    ));
+        let read_body = async {
+            let mut bytes = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk =
+                    chunk.map_err(|_| Error::bad_gateway("MCP response ended unexpectedly."))?;
+                if chunk.len()
+                    > response_limit
+                        .unwrap_or(MAX_RESPONSE)
+                        .min(MAX_RESPONSE)
+                        .saturating_sub(bytes.len())
+                {
+                    if response_limit.is_some() {
+                        return Err(Error::too_large(
+                            "MCP response exceeds the background byte limit.",
+                        ));
+                    }
+                    return Err(Error::bad_gateway("MCP response exceeds 8 MB."));
                 }
-                return Err(Error::bad_gateway("MCP response exceeds 8 MB."));
+                bytes.extend_from_slice(&chunk);
+                if event_stream
+                    && request_id
+                        .as_ref()
+                        .is_some_and(|id| crate::mcp_client::sse_result(&bytes, id).is_ok())
+                {
+                    break;
+                }
             }
-            bytes.extend_from_slice(&chunk);
-            if event_stream
-                && request_id
-                    .as_ref()
-                    .is_some_and(|id| crate::mcp_client::sse_result(&bytes, id).is_ok())
-            {
-                break;
-            }
-        }
+            Ok(bytes)
+        };
+        let bytes = if let Some(limit) = body_limit {
+            tokio::time::timeout(limit, read_body)
+                .await
+                .map_err(|_| Error::gateway_timeout("MCP response body timed out."))??
+        } else {
+            read_body.await?
+        };
         Ok(Response {
             status,
             headers,

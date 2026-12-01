@@ -47,6 +47,7 @@ import {
   setMcpCreateNeedsCheck,
   signIn,
   testConnection,
+  useCurrentMcpPage,
 } from '../mcp-actions'
 import {
   editedMcpName,
@@ -69,12 +70,7 @@ type Auth = McpInput['auth']
 
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
-const dialogPath = router.currentRoute.value.path
-let dialogActive = true
-
-function stillOnAddPage() {
-  return dialogActive && router.currentRoute.value.path === dialogPath
-}
+const stillOnAddPage = useCurrentMcpPage()
 
 const callbackUrl = computed(() => mcpCallbackUrl())
 
@@ -495,7 +491,6 @@ function allowPrivateFor(server: McpDraft, allowed: boolean) {
 }
 
 onBeforeUnmount(() => {
-  dialogActive = false
   clearTimeout(probeTimer)
   clearTimeout(slowTimer)
   clearTimeout(slowConfigTimer)

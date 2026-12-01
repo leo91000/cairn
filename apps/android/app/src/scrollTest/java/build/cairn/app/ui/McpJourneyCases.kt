@@ -45,6 +45,7 @@ import org.junit.Test
 abstract class McpJourneyCases {
     @get:Rule val compose = createComposeRule()
     private lateinit var fixtureUi: FixtureUi
+    private lateinit var captureBrowser: () -> McpBrowserTarget
 
     private val writer = "00000000-0000-4000-8000-0000000000a1"
     private val researcher = "00000000-0000-4000-8000-0000000000a2"
@@ -180,6 +181,7 @@ abstract class McpJourneyCases {
         val consentUrl = "https://provider.example/authorize"
         /** Starting a browser sign-in fails, after the connection was created. */
         @Volatile var failConnect = false
+        var holdConnect: java.util.concurrent.CountDownLatch? = null
         @Volatile var holdCallback = false
         @Volatile var failReplyAfterCreate = false
         @Volatile var secondInstallationAvailable = false
@@ -408,8 +410,13 @@ abstract class McpJourneyCases {
                                     return MockResponse()
                                         .setResponseCode(502)
                                         .setBody("""{"error":"Fournisseur OAuth injoignable."}""")
-                                action == "connect" ->
+                                action == "connect" -> {
+                                    fixture.holdConnect?.await(
+                                        30,
+                                        java.util.concurrent.TimeUnit.SECONDS,
+                                    )
                                     wireJson.encodeToString(BeginMcpOutput(fixture.consentUrl))
+                                }
                                 action == "callback" && fixture.holdCallback ->
                                     wireJson.encodeToString(McpConnectionStatus(true, null))
                                 action == "callback" -> {
@@ -511,22 +518,34 @@ abstract class McpJourneyCases {
         opened: MutableList<String>,
     ) {
         var route by rememberSaveable { mutableStateOf(start) }
+        val destination = route
+        val host = rememberInMemory("mcp-browser-host") { McpBrowserHost() }.value
+        val context = LocalContext.current
+        SideEffect {
+            captureBrowser = { host.capture(destination) }
+            host.show(destination, context)
+        }
+        DisposableEffect(host, context) {
+            onDispose { host.detach(context) }
+        }
         val go: (String) -> Unit = {
             opened += it
             if (it.startsWith("mcps")) route = it
         }
-        if (route == "mcps") McpsScreen(vm, state, go)
-        else {
-            val uri = "cairn://app/$route".toUri()
-            McpScreen(
-                vm,
-                state,
-                uri.pathSegments[1],
-                initialSection = uri.getQueryParameter("section").orEmpty(),
-                signingIn = uri.getQueryParameter("oauth").orEmpty().isNotEmpty(),
-                back = { route = "mcps" },
-                navigate = go,
-            )
+        CompositionLocalProvider(LocalMcpBrowserTarget provides { host.capture(destination) }) {
+            if (route == "mcps") McpsScreen(vm, state, go)
+            else {
+                val uri = "cairn://app/$route".toUri()
+                McpScreen(
+                    vm,
+                    state,
+                    uri.pathSegments[1],
+                    initialSection = uri.getQueryParameter("section").orEmpty(),
+                    signingIn = uri.getQueryParameter("oauth").orEmpty().isNotEmpty(),
+                    back = { route = "mcps" },
+                    navigate = go,
+                )
+            }
         }
     }
 
@@ -745,8 +764,10 @@ abstract class McpJourneyCases {
             waitForTag("mcp-page")
             assertEquals(mcpRoute(linear.id, signingIn = true), opened.last())
             val other = "00000000-0000-4000-8000-00000000b009"
-            val context = ApplicationProvider.getApplicationContext<Application>()
-            compose.runOnUiThread { model.perform { beginSignIn(context, other) } }
+            compose.runOnUiThread {
+                val browser = captureBrowser()
+                model.perform { beginSignIn(browser, other) }
+            }
             compose.waitUntil(15000) {
                 model.state.value.error == "Terminez la connexion OAuth en cours."
             }
@@ -756,6 +777,45 @@ abstract class McpJourneyCases {
             fixture.holdCallback = false
             waitForText("MCP connecté.")
         }
+
+    @Test
+    fun aLateSignInDoesNotOpenTheBrowserAfterLeavingAndReturning() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey("mcps", mcps = listOf(linear), prepare = { holdConnect = release }) { fixture, _ ->
+            try {
+                waitForTag("mcp-${linear.id}")
+                compose.onNodeWithText("Se connecter").performClick()
+                waitForWrite(fixture, "POST /mcps/${linear.id}/connect")
+                compose.onNodeWithTag("mcp-${linear.id}").performClick()
+                waitForTag("mcp-page")
+                compose.onNodeWithContentDescription("Retour").performClick()
+                waitForTag("mcp-${linear.id}")
+            } finally {
+                release.countDown()
+            }
+            compose.waitUntil(15000) { !model.state.value.busy }
+            assertTrue(fixture.browserUrls.isEmpty())
+            assertTrue(fixture.bodies("POST /mcps/${linear.id}/callback").isEmpty())
+        }
+    }
+
+    @Test
+    fun aLateSignInOpensTheBrowserAfterRotationOnTheSamePage() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        journey("mcps", mcps = listOf(linear), prepare = { holdConnect = release }) { fixture, _ ->
+            try {
+                waitForTag("mcp-${linear.id}")
+                compose.onNodeWithText("Se connecter").performClick()
+                waitForWrite(fixture, "POST /mcps/${linear.id}/connect")
+                rotate()
+                waitForTag("mcp-${linear.id}")
+            } finally {
+                release.countDown()
+            }
+            waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+            assertEquals(listOf(fixture.consentUrl), fixture.browserUrls)
+        }
+    }
 
     @Test
     fun aListReadStartedBeforeTestingCannotRestoreTheUntestedResult() =

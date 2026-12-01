@@ -996,14 +996,18 @@ changes, select tools, test, disconnect, delete and cancel pending OAuth at the
 server. Web redirects in its authenticated browser session; Android opens a Custom
 Tab, then polls the session-bound native callback. Android cancellation now calls
 the same server cancellation operation instead of only stopping its local poll.
+If the user has left the initiating view, a late sign-in response leaves the
+current view in place. Android can finish the handoff after rotation on the same
+navigation entry.
 Public MCP and `cairn_installation` share the registry and policy. Begin returns a
 human management URL for agents; status never consumes another session's callback.
 PKCE, refresh and private-network/metadata protection remain in the existing
 protocol implementations. The shared corpus qualifies Rust/TS/Kotlin; browser MCP
 journeys and `McpJourneyCases` (JVM/device) cover the clients.
 Both apps can start explicit OAuth when MCP discovery is public and only some
-tools require authorization. Test connection can still read the anonymous catalog
-for a connection configured with no authentication.
+tools require authorization. Both forms can use verified OAuth metadata while
+anonymous legacy initialization is pending. Test connection can still read the
+anonymous catalog for a connection configured with no authentication.
 
 
 A15 account contracts: Connections on web and Android use generated Rust account,

@@ -19,7 +19,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontFamily
@@ -40,6 +39,9 @@ import build.cairn.contracts.cancelMcpConnection
 import build.cairn.contracts.mcpConnectionStatus
 import build.cairn.contracts.testMcp
 import build.cairn.contracts.testMcpAtRevision
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.serializer
 
 internal fun browse(context: Context, url: String) {
@@ -47,6 +49,51 @@ internal fun browse(context: Context, url: String) {
     require(uri.scheme in listOf("https", "http")) { "Lien non pris en charge." }
     CustomTabsIntent.Builder().build().launchUrl(context, uri)
 }
+
+internal class McpBrowserTarget(val isCurrent: () -> Boolean, val context: suspend () -> Context?)
+
+/**
+ * Navigation invalidates pending browser launches. A recreated host can reattach the same entry.
+ */
+internal class McpBrowserHost {
+    private data class Destination(val id: String, val token: Any, val context: Context?)
+
+    private val active = MutableStateFlow<Destination?>(null)
+
+    fun show(id: String, context: Context) {
+        val previous = active.value
+        active.value =
+            if (previous?.id == id) previous.copy(context = context)
+            else Destination(id, Any(), context)
+    }
+
+    fun detach(context: Context) {
+        val previous = active.value
+        if (previous?.context === context) active.value = previous.copy(context = null)
+    }
+
+    fun capture(id: String): McpBrowserTarget {
+        val token = active.value?.takeIf { it.id == id }?.token
+        return McpBrowserTarget(
+            isCurrent = { token != null && active.value?.token === token },
+            context = {
+                if (token == null) null
+                else
+                    withTimeoutOrNull(5000) {
+                        active
+                            .first { it?.token !== token || it.context != null }
+                            ?.takeIf { it.token === token }
+                            ?.context
+                    }
+            },
+        )
+    }
+}
+
+internal val LocalMcpBrowserTarget =
+    staticCompositionLocalOf<() -> McpBrowserTarget> {
+        error("MCP browser destination is unavailable")
+    }
 
 @Composable
 internal fun SecretField(
@@ -222,10 +269,11 @@ internal fun CairnViewModel.isCurrentMcpTarget(target: CairnApi): Boolean =
 
 /** Opens the provider's sign-in page; the screen then watches for its completion. */
 internal suspend fun CairnViewModel.beginSignIn(
-    context: Context,
+    browser: McpBrowserTarget,
     id: String,
     revision: Long? = null,
-) {
+): Boolean {
+    if (!browser.isCurrent()) return false
     check(mcpSignIn.value?.id == null) { "Terminez la connexion OAuth en cours." }
     val connection = api
     val result =
@@ -234,6 +282,7 @@ internal suspend fun CairnViewModel.beginSignIn(
                 BeginMcpInput(id = id, native = true, revision = revision)
             )
         } catch (e: ApiException) {
+            if (!browser.isCurrent()) return false
             if (
                 revision != null &&
                     e.status == 400 &&
@@ -242,10 +291,13 @@ internal suspend fun CairnViewModel.beginSignIn(
                 error("MCP enregistré. Connectez-vous depuis la page du serveur.")
             throw e
         }
-    if (!isCurrentMcpTarget(connection)) return
+    if (!isCurrentMcpTarget(connection)) return false
     fenceMcpRefresh()
+    val context = browser.context() ?: return false
+    if (!browser.isCurrent() || !isCurrentMcpTarget(connection)) return false
     browse(context, result.url)
-    if (runCatching { api === connection }.getOrDefault(false)) mcpSignIn.value = McpSignIn(id)
+    mcpSignIn.value = McpSignIn(id)
+    return true
 }
 
 @Composable
@@ -418,7 +470,7 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
         }
     val oauth = rememberMcpSignInId(vm)
     var oauthNotice by remember { mutableStateOf<Pair<String, NoticeTone>?>(null) }
-    val context = LocalContext.current
+    val captureBrowser = LocalMcpBrowserTarget.current
     LaunchedEffect(state.origin, state.installation?.id) {
         try {
             vm.refreshAgentList()
@@ -444,9 +496,11 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
 
     fun test(item: Mcp) = vm.perform { testConnection(item.id, item.actionRevision()) }
 
-    fun signIn(item: Mcp) = vm.perform {
-        beginSignIn(context, item.id, item.actionRevision())
-        oauthNotice = null
+    fun signIn(item: Mcp) {
+        val browser = captureBrowser()
+        vm.perform {
+            if (beginSignIn(browser, item.id, item.actionRevision())) oauthNotice = null
+        }
     }
 
     fun openItem(item: Mcp, section: McpSection? = null) {

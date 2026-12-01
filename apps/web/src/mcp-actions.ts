@@ -1,5 +1,6 @@
 import type { McpInput, McpView } from '../../../packages/contracts/mcp'
-import { watch } from 'vue'
+import { onBeforeUnmount, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { beginMcpConnection } from '../../../packages/contracts/generated/beginMcpConnection'
 import { testMcp } from '../../../packages/contracts/generated/testMcp'
 import { testMcpAtRevision } from '../../../packages/contracts/generated/testMcpAtRevision'
@@ -51,6 +52,14 @@ export function captureMcpScope() {
   const csrf = state.csrf
   return () => mcpCreateCheckKey() === key && state.csrf === csrf
     && state.authenticated && state.installationRole === 'owner' && !state.signingOut
+}
+
+export function useCurrentMcpPage() {
+  const router = useRouter()
+  const path = router.currentRoute.value.path
+  let mounted = true
+  onBeforeUnmount(() => mounted = false)
+  return () => mounted && router.currentRoute.value.path === path
 }
 
 export function mcpCreateNeedsCheck(key: string) {

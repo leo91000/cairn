@@ -28,6 +28,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavController
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
 import build.cairn.app.data.*
@@ -350,6 +351,18 @@ private fun WorkspaceApp(
     pushReenrollmentRequired: Boolean,
 ) {
     val nav = rememberNavController()
+    val browserHost = rememberInMemory("mcp-browser-host") { McpBrowserHost() }.value
+    val browserContext = LocalContext.current
+    DisposableEffect(nav, browserHost, browserContext) {
+        val listener = NavController.OnDestinationChangedListener { controller, _, _ ->
+            controller.currentBackStackEntry?.let { browserHost.show(it.id, browserContext) }
+        }
+        nav.addOnDestinationChangedListener(listener)
+        onDispose {
+            nav.removeOnDestinationChangedListener(listener)
+            browserHost.detach(browserContext)
+        }
+    }
     fun openConnections() {
         if (state.isOwner) nav.navigate("connections")
         else vm.notify("Demandez au propriétaire de reconnecter le compte.")
@@ -663,7 +676,16 @@ private fun WorkspaceApp(
                                 }
                             }
                             if (state.isOwner)
-                                composable("mcps") { McpsScreen(vm, state) { nav.navigate(it) } }
+                                composable("mcps") { entry ->
+                                    CompositionLocalProvider(
+                                        LocalMcpBrowserTarget provides
+                                            {
+                                                browserHost.capture(entry.id)
+                                            }
+                                    ) {
+                                        McpsScreen(vm, state) { nav.navigate(it) }
+                                    }
+                                }
                             if (state.isOwner)
                                 composable(
                                     "mcps/{id}?section={section}&oauth={oauth}",
@@ -673,20 +695,27 @@ private fun WorkspaceApp(
                                             navArgument("oauth") { defaultValue = "" },
                                         ),
                                 ) { entry ->
-                                    McpScreen(
-                                        vm,
-                                        state,
-                                        entry.arguments?.getString("id").orEmpty(),
-                                        initialSection =
-                                            entry.arguments?.getString("section").orEmpty(),
-                                        signingIn =
-                                            entry.arguments
-                                                ?.getString("oauth")
-                                                .orEmpty()
-                                                .isNotEmpty(),
-                                        back = { nav.popBackStack() },
-                                        navigate = { nav.navigate(it) },
-                                    )
+                                    CompositionLocalProvider(
+                                        LocalMcpBrowserTarget provides
+                                            {
+                                                browserHost.capture(entry.id)
+                                            }
+                                    ) {
+                                        McpScreen(
+                                            vm,
+                                            state,
+                                            entry.arguments?.getString("id").orEmpty(),
+                                            initialSection =
+                                                entry.arguments?.getString("section").orEmpty(),
+                                            signingIn =
+                                                entry.arguments
+                                                    ?.getString("oauth")
+                                                    .orEmpty()
+                                                    .isNotEmpty(),
+                                            back = { nav.popBackStack() },
+                                            navigate = { nav.navigate(it) },
+                                        )
+                                    }
                                 }
                             composable("skills") { SkillsScreen(vm, state) }
                             if (state.isOwner)

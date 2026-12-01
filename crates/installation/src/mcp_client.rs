@@ -706,6 +706,13 @@ impl HttpTransport {
                     // even if the initialize body times out or is too large.
                     *session = Some(value.to_owned());
                 }
+                // Once anonymous negotiation has a usable OAuth advertisement,
+                // reserve time to verify it and close any allocated session.
+                (discovering
+                    && auth_challenge
+                        .as_ref()
+                        .is_some_and(crate::mcp_oauth::has_oauth_advertisement))
+                .then_some(ADVERTISED_LEGACY_NEGOTIATION_LIMIT)
             },
         )
         .await?;
@@ -787,7 +794,10 @@ impl HttpTransport {
                 None,
                 self.allow_private,
                 self.response_budget.map(|_| 4096),
-                |status, _| report_access_denied(&self.on_access_denied, status),
+                |status, _| {
+                    report_access_denied(&self.on_access_denied, status);
+                    None
+                },
             ),
         )
         .await;
