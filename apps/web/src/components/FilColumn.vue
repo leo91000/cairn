@@ -393,12 +393,13 @@ onMounted(async () => {
     await nextTick()
     const input = filterInput.value
     if (input) {
-      input.focus()
       const selection = filSearchSelection.value
       const length = filter.value.length
       const start = selection ? Math.min(selection.start, length) : length
       const end = selection ? Math.min(selection.end, length) : length
+      input.focus()
       input.setSelectionRange(start, end, selection?.direction ?? 'none')
+      captureFilterSelection()
     }
   }
 })
