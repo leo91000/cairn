@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
   writeFileSync,
@@ -10,6 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 
 async function main() {
   const command = process.argv[2]
@@ -308,6 +310,37 @@ async function main() {
             process.stderr.write(`AGY_ERROR: ${JSON.stringify(capacity)}\n`)
             send({ id: request.id, error: { code: -32603, message: 'Synthetic capacity' } })
           }
+        }
+        else if (text.includes('fixture:acp-close-input-on-stop')) {
+          const withTool = text.includes('fixture:acp-close-input-on-stop-with-tool')
+          if (withTool) {
+            update({
+              sessionUpdate: 'tool_call',
+              toolCallId: 'tool-after-close',
+              kind: 'execute',
+              status: 'in_progress',
+              rawInput: { CommandLine: 'printf finished' },
+            })
+          }
+
+          lines.close()
+          closeSync(0)
+          writeFileSync('acp-closed-input', '')
+          const deadline = Date.now() + 2000
+          while (!existsSync('acp-send-after-close') && Date.now() < deadline) {
+            await delay(10)
+          }
+
+          if (withTool) {
+            update({
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'tool-after-close',
+              status: 'completed',
+              rawOutput: { output: 'finished after stdin closed' },
+            })
+          }
+
+          respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:hold-acp-steer')) {
           if (text.includes('fixture:initially-finished-file')) {

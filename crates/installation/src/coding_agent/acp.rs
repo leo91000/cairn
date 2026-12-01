@@ -60,6 +60,7 @@ pub(super) enum Message {
 
 pub(super) struct Client<W> {
     output: W,
+    output_closed: bool,
     input: mpsc::Receiver<Result<Message>>,
     reader: JoinHandle<()>,
     next_id: u64,
@@ -132,6 +133,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         });
         Self {
             output,
+            output_closed: false,
             input: receiver,
             reader,
             next_id: 0,
@@ -270,7 +272,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         timeout: Duration,
         mut on_event: impl FnMut(Message) + Send,
     ) -> Result<RequestResult> {
-        self.require_connection()?;
+        self.require_output()?;
         let request = self.prepare_request(method, params)?;
         let mut exchange = self.exchange();
         let result = tokio::time::timeout(timeout, async {
@@ -341,11 +343,13 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     async fn write(&mut self, frame: &[u8]) -> Result<()> {
-        self.require_connection()?;
-        let mut exchange = self.exchange();
+        self.require_output()?;
+        // A failed or interrupted write can leave a partial frame. Keep the
+        // receive half available for requests already dispatched.
+        self.output_closed = true;
         self.output.write_all(frame).await?;
         self.output.flush().await?;
-        exchange.finished = true;
+        self.output_closed = false;
         Ok(())
     }
 
@@ -361,6 +365,16 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         if self.invalidated.load(Ordering::Acquire) {
             return Err(Error::unavailable(
                 "The ACP connection closed after an incomplete exchange.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_output(&self) -> Result<()> {
+        self.require_connection()?;
+        if self.output_closed {
+            return Err(Error::unavailable(
+                "The ACP connection closed for writes after an incomplete frame.",
             ));
         }
         Ok(())
@@ -743,6 +757,39 @@ mod tests {
         ] {
             assert!(decode(frame).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_broken_write_keeps_replies_for_previously_dispatched_requests() {
+        let (output, agent_input) = tokio::io::duplex(8192);
+        let (input, mut agent_output) = tokio::io::duplex(8192);
+        let mut client = Client::new(output, input, |_, _| async { Ok(Value::Null) });
+        let prompt = client
+            .prepare_prompt(
+                "saved-session",
+                vec![json!({ "type": "text", "text": "Work" })],
+            )
+            .unwrap();
+        let id = client.dispatch(prompt).await.unwrap();
+        drop(agent_input);
+
+        assert!(client.cancel("saved-session").await.is_err());
+        let error = client
+            .call("_fixture/detail", Value::Null)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("closed for writes"));
+
+        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } });
+        agent_output
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.receive().await.unwrap(),
+            Some(Message::Reply { id: reply_id, result: Ok(result) })
+                if reply_id == id && result["stopReason"] == "end_turn"
+        ));
     }
 
     #[tokio::test]

@@ -447,11 +447,9 @@ impl Session {
             return;
         };
         let prompt_id = pending.id;
-        if self.client.cancel(&self.id).await.is_err() {
-            return;
-        }
+        let mut writable = self.client.cancel(&self.id).await.is_ok();
         // Let agy commit its interrupted session before the owner stops it.
-        // The caller bounds this drain when the agent does not respond.
+        // Its stdout can still contain replies after it closes stdin.
         while let Ok(Some(message)) = self.client.receive().await {
             match message {
                 Message::Reply { id, result } if id == prompt_id => {
@@ -464,12 +462,16 @@ impl Session {
                     }
                     return;
                 }
-                Message::Request { id, method, .. } if method == "session/request_permission" => {
-                    let result = Ok(json!({ "outcome": { "outcome": "cancelled" } }));
-                    if self.client.reply(id, result).await.is_err() {
-                        return;
-                    }
+                Message::Request { id, method, params } if writable => {
+                    let reply = if method == "session/request_permission" {
+                        let result = Ok(json!({ "outcome": { "outcome": "cancelled" } }));
+                        self.client.reply(id, result).await
+                    } else {
+                        self.client.respond(id, method, params).await
+                    };
+                    writable = reply.is_ok();
                 }
+                Message::Request { .. } => {}
                 message => {
                     let Ok(events) = self.events(message).await else {
                         return;

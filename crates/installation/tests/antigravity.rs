@@ -2142,6 +2142,53 @@ async fn stderr_only_acp_quota_refusal_overrides_an_empty_end_turn() {
 }
 
 #[tokio::test]
+async fn acp_stop_drains_the_prompt_after_the_worker_closes_stdin() {
+    for (marker, with_tool) in [
+        ("fixture:acp-close-input-on-stop", false),
+        ("fixture:acp-close-input-on-stop-with-tool", true),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let input = plan(&root, "gemini-4-neon-high", marker);
+        let closed = root.path().join("acp-closed-input");
+        let release = root.path().join("acp-send-after-close");
+        let cancel = CancellationToken::new();
+        let stop = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !closed.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the ACP worker closed its input");
+
+            cancel.cancel();
+            std::fs::write(&release, "").unwrap();
+        };
+
+        let ((result, events), ()) = tokio::join!(
+            run_cancellable(&s, input, cancel.clone(), 256, |_| {}),
+            stop
+        );
+
+        assert!(result.unwrap_err().message.contains("execution stopped"));
+        assert!(delivered(&events, "initial"), "{marker}");
+        let notice = events
+            .iter()
+            .find(|e| e["type"] == "antigravity.stop_disposition")
+            .unwrap();
+        assert_eq!(notice["requiresFreshInput"], false, "{marker}");
+        let tools = completed(&events, "command_execution");
+        assert_eq!(tools.len(), usize::from(with_tool), "{marker}");
+        if with_tool {
+            assert_eq!(tools[0]["status"], "completed");
+            assert_eq!(tools[0]["aggregated_output"], "finished after stdin closed");
+        }
+    }
+}
+
+#[tokio::test]
 async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
     for (steering, marker, admitted) in [
         (false, "", false),
