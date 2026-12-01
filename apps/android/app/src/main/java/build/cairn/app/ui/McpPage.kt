@@ -86,13 +86,14 @@ fun McpScreen(
         Column(Modifier.fillMaxSize()) {
             DetailHeader("MCP", "", back) {}
             if (!loaded) LinearProgressIndicator(Modifier.fillMaxWidth())
-            else
+            if (loaded || oauthNotice != null) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     oauthNotice?.let { (message, tone) ->
                         DismissibleNotice(message, tone) { oauthNotice = null }
                     }
-                    Empty("Ce MCP n’existe plus", "Revenez à la liste des MCP.")
+                    if (loaded) Empty("Ce MCP n’existe plus", "Revenez à la liste des MCP.")
                 }
+            }
         }
         return
     }
@@ -468,6 +469,7 @@ private fun McpPage(
                 } else {
                     val removed = target.disconnectMcp(McpIdInput(connection.id))
                     if (!isCurrentMcpTarget(target)) return@perform
+                    clearMcpSignIn(connection.id)
                     removing = null
                     if (this.state.value.mcps.none { it.id == connection.id }) return@perform
                     fenceMcpRefresh()

@@ -1186,6 +1186,55 @@ abstract class McpJourneyCases {
     }
 
     @Test
+    fun aCompletedSignInIsNotShownAfterAnotherClientDeletesTheConnection() {
+        val held = HeldMcpList()
+        journey(
+            mcpRoute(linear.id, signingIn = true),
+            mcps = listOf(linear),
+            prepare = { holdListAfterCallback = held },
+        ) { fixture, _ ->
+            try {
+                waitForTag("mcp-page")
+                compose.waitUntil(15000) { held.started.get() }
+                fixture.mcps.removeIf { it.id == linear.id }
+                compose.runOnIdle { model.fenceMcpRefresh() }
+
+                held.release.countDown()
+                waitForText("Ce MCP n’existe plus")
+                compose.onNodeWithText("MCP connecté.").assertDoesNotExist()
+            } finally {
+                held.release.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun removingCredentialsClearsTheUndeliveredSignInOutcome() {
+        val held = HeldMcpList()
+        journey(
+            mcpRoute(linear.id, signingIn = true),
+            mcps = listOf(linear),
+            prepare = { holdListAfterCallback = held },
+        ) { fixture, _ ->
+            try {
+                waitForTag("mcp-page")
+                compose.waitUntil(15000) { held.started.get() }
+                compose.onNodeWithContentDescription("Plus d’actions").performClick()
+                compose.onNodeWithText("Retirer les identifiants").performClick()
+                compose.onNodeWithText("Confirmer").performClick()
+                waitForWrite(fixture, "POST /mcps/${linear.id}/disconnect")
+                compose.waitUntil(15000) { model.state.value.notice == "Identifiants retirés" }
+
+                held.release.countDown()
+                assertNull(model.mcpSignIn.value?.outcome)
+                compose.onNodeWithText("MCP connecté.").assertDoesNotExist()
+            } finally {
+                held.release.countDown()
+            }
+        }
+    }
+
+    @Test
     fun aSuccessfulInFlightCreateOpensTheConnectionAfterRotation() {
         val release = java.util.concurrent.CountDownLatch(1)
         journey("mcps", mcps = listOf(files), prepare = { heldCreates[""] = release }) {
