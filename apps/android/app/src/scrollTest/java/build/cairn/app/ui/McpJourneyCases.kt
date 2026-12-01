@@ -834,6 +834,12 @@ abstract class McpJourneyCases {
                     compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                     model.state.value.mcps.singleOrNull()?.auth == "none"
                 }
+                fixture.frozenList = listOf(linear)
+                compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
+                compose.waitUntil(15000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    model.state.value.mcps.singleOrNull()?.revision == linear.revision
+                }
             } finally {
                 release.countDown()
             }

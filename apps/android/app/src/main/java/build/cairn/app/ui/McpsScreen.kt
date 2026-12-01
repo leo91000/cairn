@@ -39,6 +39,9 @@ import build.cairn.contracts.cancelMcpConnection
 import build.cairn.contracts.mcpConnectionStatus
 import build.cairn.contracts.testMcp
 import build.cairn.contracts.testMcpAtRevision
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -272,37 +275,50 @@ internal suspend fun CairnViewModel.beginSignIn(
     browser: McpBrowserTarget,
     id: String,
     revision: Long? = null,
-): Boolean {
-    if (!browser.isCurrent()) return false
+): Boolean = coroutineScope {
+    if (!browser.isCurrent()) return@coroutineScope false
     check(mcpSignIn.value?.id == null) { "Terminez la connexion OAuth en cours." }
     val connection = api
     val original = state.value.mcps.find { it.id == id }
     val expectedRevision = revision ?: original?.revision
-    val result =
-        try {
-            connection.beginMcpConnection(
-                BeginMcpInput(id = id, native = true, revision = revision)
-            )
-        } catch (e: ApiException) {
-            if (!browser.isCurrent()) return false
-            if (
-                revision != null &&
-                    e.status == 400 &&
-                    e.message?.startsWith("unknown field `revision`") == true
-            )
-                error("MCP enregistré. Connectez-vous depuis la page du serveur.")
-            throw e
+    var observed = original != null
+    fun obsolete(item: Mcp?): Boolean {
+        if (item == null) return observed
+        observed = true
+        return expectedRevision != null && item.revision > expectedRevision
+    }
+    val invalidation =
+        async(start = CoroutineStart.UNDISPATCHED) {
+            state.first { workspace -> obsolete(workspace.mcps.find { it.id == id }) }
         }
-    if (!isCurrentMcpTarget(connection)) return false
-    val context = browser.context() ?: return false
-    if (!browser.isCurrent() || !isCurrentMcpTarget(connection)) return false
-    val item = state.value.mcps.find { it.id == id }
-    if (item == null && original != null) return false
-    if (item != null && expectedRevision != null && item.revision > expectedRevision) return false
-    if (item != null && item.revision == expectedRevision) fenceMcpRefresh()
-    browse(context, result.url)
-    mcpSignIn.value = McpSignIn(id)
-    return true
+    try {
+        val result =
+            try {
+                connection.beginMcpConnection(
+                    BeginMcpInput(id = id, native = true, revision = revision)
+                )
+            } catch (e: ApiException) {
+                if (!browser.isCurrent()) return@coroutineScope false
+                if (
+                    revision != null &&
+                        e.status == 400 &&
+                        e.message?.startsWith("unknown field `revision`") == true
+                )
+                    error("MCP enregistré. Connectez-vous depuis la page du serveur.")
+                throw e
+            }
+        if (!isCurrentMcpTarget(connection)) return@coroutineScope false
+        val context = browser.context() ?: return@coroutineScope false
+        if (!browser.isCurrent() || !isCurrentMcpTarget(connection)) return@coroutineScope false
+        val item = state.value.mcps.find { it.id == id }
+        if (invalidation.isCompleted || obsolete(item)) return@coroutineScope false
+        if (item != null && item.revision == expectedRevision) fenceMcpRefresh()
+        browse(context, result.url)
+        mcpSignIn.value = McpSignIn(id)
+        true
+    } finally {
+        invalidation.cancel()
+    }
 }
 
 @Composable

@@ -148,8 +148,15 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
 /** Leaves for the provider's sign-in page; the callback returns to this connection. */
 export async function signIn(id: string, revision: number | undefined, stillOnPage: () => boolean) {
   const sameScope = captureMcpScope()
-  const original = state.mcps.find(item => item.id === id)
+  const current = () => state.mcps.find(item => item.id === id)
+  const original = current()
   const expectedRevision = revision ?? original?.revision
+  let observed = !!original
+  let invalidated = false
+  const stop = watch([current, () => current()?.revision], ([item]) => {
+    invalidated ||= item ? expectedRevision !== undefined && item.revision > expectedRevision : observed
+    observed ||= !!item
+  }, { immediate: true, flush: 'sync' })
   let result
   try {
     result = await beginMcpConnection(api, { id, native: false, ...(revision === undefined ? {} : { revision }) })
@@ -161,17 +168,18 @@ export async function signIn(id: string, revision: number | undefined, stillOnPa
       throw new Error('Connection saved. Select Sign in from the connection page.')
     throw error
   }
+  finally {
+    stop()
+  }
 
   if (!sameScope())
     return false
-  const item = state.mcps.find(entry => entry.id === id)
-  const removed = !item && !!original
-  const newer = item && expectedRevision !== undefined && item.revision > expectedRevision
-  if (!stillOnPage() || removed || newer) {
+  if (!stillOnPage() || invalidated) {
     void refreshMcps().catch(() => {})
     return false
   }
 
+  const item = current()
   if (item && item === original && item.revision === expectedRevision) {
     fenceMcpRefresh()
     item.state = 'needs-auth'
