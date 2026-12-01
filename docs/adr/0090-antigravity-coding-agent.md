@@ -62,14 +62,17 @@ un refus confirmé avant le début du travail. Après une réponse partielle,
 une action d'outil ou le refus d'une notification interne, Reprendre repart
 de la session sauvegardée. Après un arrêt, l'action reprend dans cette session
 à partir de son historique lorsque Cairn a reçu l'accusé du message initial.
-L'arrêt attend brièvement la réponse d'annulation d'ACP avant de fermer `agy`.
+L'arrêt attend brièvement la réponse d'annulation d'ACP et enregistre les mises
+à jour reçues pendant cette attente avant de fermer `agy`.
 Un message initial ou de pilotage envoyé sans accusé exige un nouveau message.
-Après l'action Reprendre, un
-reçu de préparation permet de conserver le texte et les pièces jointes d'origine.
+Après l'action Reprendre, un reçu de préparation permet de conserver le texte et
+les pièces jointes d'origine.
 Cairn prépare le message et valide sa taille avant d'enregistrer un envoi possible.
 Le manager conserve l'autorisation donnée par Reprendre pendant la préparation
 de l'exécution et la lie à une seule tentative au démarrage. La reprise automatique
-d'un tour envoyé exige une autorisation du manager. Elle conserve le chemin
+d'un tour envoyé exige une autorisation du manager. Sans session enregistrée,
+le manager peut autoriser le premier envoi avec un checkpoint attestant que
+ce message n'a jamais démarré. La reprise conserve le chemin
 `stream-json` quand les restrictions natives figées du tour l'imposent.
 L'annulation et la fin de
 l'exécution arrêtent l'arbre de processus d'`agy`, y compris les groupes de ses

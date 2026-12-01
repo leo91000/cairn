@@ -66,6 +66,8 @@ const REASONS: &[&str] = &[
     "RATE_LIMIT_EXCEEDED",
 ];
 
+const DIAGNOSTIC_TEXT_LIMIT: usize = 16_384;
+
 static TEXT_REASON: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?-u:\b)reason(?:"\s*:\s*"|:\s*)(QUOTA_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|PREFILL_QUEUE_OVERLOADED|RATE_LIMIT_EXCEEDED)(?-u:\b)"#).unwrap()
 });
@@ -125,8 +127,8 @@ fn provider_error_id(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
-fn split_diagnostic(source: &str) -> (&str, serde_json::Result<Option<Value>>) {
-    let mut end = source.len().min(16_384);
+fn split_diagnostic(source: &str, strict: bool) -> (&str, serde_json::Result<Option<Value>>) {
+    let mut end = source.len().min(DIAGNOSTIC_TEXT_LIMIT);
     while !source.is_char_boundary(end) {
         end -= 1;
     }
@@ -139,10 +141,14 @@ fn split_diagnostic(source: &str) -> (&str, serde_json::Result<Option<Value>>) {
     };
     let (prefix, json) = source.split_at(start);
     // agy can prefix the Google JSON object with its transport status.
-    let body = serde_json::Deserializer::from_str(json)
-        .into_iter::<Value>()
-        .next()
-        .transpose();
+    let body = if strict {
+        serde_json::from_str(json).map(Some)
+    } else {
+        serde_json::Deserializer::from_str(json)
+            .into_iter::<Value>()
+            .next()
+            .transpose()
+    };
     (prefix, body)
 }
 
@@ -329,7 +335,7 @@ fn legacy_fields(text: &str) -> Option<Vec<TextDetail<'_>>> {
 
 fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
     let [(short, short_body), (result, result_body)] =
-        [text(value, "short_error"), message].map(split_diagnostic);
+        [text(value, "short_error"), message].map(|report| split_diagnostic(report, false));
     let texts = [short, result];
     let legacy: Vec<_> = texts
         .into_iter()
@@ -576,7 +582,11 @@ pub(super) fn normalize(
 }
 
 pub(super) fn well_formed_acp_diagnostic(value: &Value) -> bool {
-    let (text, embedded) = split_diagnostic(text(value, "short_error"));
+    let report = text(value, "short_error");
+    if report.len() > DIAGNOSTIC_TEXT_LIMIT {
+        return false;
+    }
+    let (text, embedded) = split_diagnostic(report, true);
     well_formed_error_payload(value)
         && embedded.is_ok_and(|embedded| embedded.as_ref().is_none_or(well_formed_error_payload))
         && legacy_fields(text).is_some_and(|details| {

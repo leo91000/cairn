@@ -539,6 +539,13 @@ impl RunCheckpoint {
         self.launched == Some(true)
     }
 
+    pub(super) fn antigravity_turn_never_started(&self, message: &str) -> bool {
+        // An absent checkpoint is not affirmative evidence of a rejected launch.
+        self.launched_turn
+            .as_deref()
+            .map_or(self.launched == Some(false), |turn| turn != message)
+    }
+
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
         self.antigravity_probe_failed = None;
         let probe_retry = self
@@ -1698,6 +1705,21 @@ mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
     use serde_json::json;
+
+    #[test]
+    fn antigravity_no_start_requires_manager_evidence_for_the_current_input() {
+        let mut checkpoint = RunCheckpoint::default();
+        assert!(!checkpoint.antigravity_turn_never_started("input"));
+        checkpoint.record_launch(Some("prior".into()));
+        assert!(checkpoint.antigravity_turn_never_started("input"));
+        assert!(!checkpoint.antigravity_turn_never_started("prior"));
+        checkpoint.record_launch(Some("input".into()));
+        assert!(!checkpoint.antigravity_turn_never_started("input"));
+
+        checkpoint.launched = Some(false);
+        checkpoint.launched_turn = checkpoint.launched_turn_before.take();
+        assert!(checkpoint.antigravity_turn_never_started("input"));
+    }
 
     #[test]
     fn round_trips_named_checkpoint_fields_and_preserves_null_versus_absent() {

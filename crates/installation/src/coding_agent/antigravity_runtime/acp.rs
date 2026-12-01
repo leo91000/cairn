@@ -65,6 +65,24 @@ pub(super) enum NativeWarning {
     Incomplete,
 }
 
+#[derive(Default)]
+pub(super) struct CancellationDrain {
+    pub admitted: bool,
+    pub steps: Vec<Value>,
+    bytes: usize,
+}
+
+impl CancellationDrain {
+    fn record_step(&mut self, step: Value) {
+        self.admitted = true;
+        let bytes = step.to_string().len();
+        if self.steps.len() < 256 && self.bytes + bytes <= 8 * 1024 * 1024 {
+            self.steps.push(step);
+            self.bytes += bytes;
+        }
+    }
+}
+
 /// Translates Antigravity's ACP events into native steps for the same Cairn
 /// receipt, delivery and provider-diagnostic handling as the headless adapter.
 pub(super) struct Session {
@@ -341,7 +359,7 @@ impl Session {
         Ok(())
     }
 
-    pub async fn cancel(&mut self, admitted: &mut bool) {
+    pub async fn cancel(&mut self, drain: &mut CancellationDrain) {
         let Some(pending) = &self.pending else {
             return;
         };
@@ -359,7 +377,7 @@ impl Session {
                     if let Ok(result) = result
                         && let Ok((_, _, acknowledged)) = prompt_stop(&result)
                     {
-                        *admitted |= acknowledged;
+                        drain.admitted |= acknowledged;
                     }
                     return;
                 }
@@ -373,12 +391,33 @@ impl Session {
                     let Ok(events) = self.events(message).await else {
                         return;
                     };
-                    *admitted |= events.iter().any(|event| match event {
-                        Event::Step(_) => true,
-                        Event::Result { acknowledged, .. } => *acknowledged,
-                    });
+                    for event in events {
+                        if let Event::Step(step) = event {
+                            drain.record_step(step);
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    pub fn finish_cancelled_answer(&mut self, drain: &mut CancellationDrain) {
+        let Some(prompt) = self.pending.take() else {
+            return;
+        };
+        let literal: String = prompt
+            .deferred_text
+            .into_iter()
+            .filter_map(|chunk| match chunk {
+                DeferredText::Literal(text) => Some(text),
+                DeferredText::Warning(_) => None,
+            })
+            .collect();
+        if !literal.is_empty() {
+            drain.record_step(answer_step(prompt.answer_step, "ACTIVE", &literal));
+        }
+        if !prompt.answer.is_empty() || !literal.is_empty() {
+            drain.record_step(answer_step(prompt.answer_step, "DONE", ""));
         }
     }
 

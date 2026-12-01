@@ -64,6 +64,7 @@ async function main() {
             wait: text.includes('fixture:late-acp-step-without-reply'),
             permission: text.includes('fixture:acp-permission-on-stop'),
             literal: text.includes('fixture:late-acp-literal'),
+            file: text.includes('fixture:late-acp-file-effects'),
             warning: text.includes('fixture:late-acp-warning') || text.includes('fixture:late-acp-literal'),
           }
           appendFileSync('acp-accepted-steering', 'received\n')
@@ -316,8 +317,9 @@ async function main() {
           send({ id: request.id, error: { code: -32603, message: warning } })
         }
         else if (text.includes('fixture:embedded-acp-diagnostic')) {
-          const delay = text.includes('fixture:embedded-acp-diagnostic-valid') ? '19s' : []
-          const embedded = `Error 429: ${JSON.stringify({
+          const validDelay = ['valid', 'trailing', 'overflow'].some(caseName => text.includes(`fixture:embedded-acp-diagnostic-${caseName}`))
+          const delay = validDelay ? '19s' : []
+          let embedded = `Error 429: ${JSON.stringify({
             error: {
               code: 429,
               status: 'RESOURCE_EXHAUSTED',
@@ -327,6 +329,10 @@ async function main() {
               ],
             },
           })}`
+          if (text.includes('fixture:embedded-acp-diagnostic-trailing'))
+            embedded += '\n{"error":'
+          if (text.includes('fixture:embedded-acp-diagnostic-overflow'))
+            embedded += ' '.repeat(16_384)
           if (text.includes('fixture:embedded-acp-diagnostic-warning')) {
             process.stderr.write(`E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ${embedded}\n`)
             send({
@@ -492,6 +498,31 @@ async function main() {
             params: {
               sessionId,
               update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ordinary partial answer' } },
+            },
+          })
+        }
+
+        if (interruptedPrompt.file) {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'late-file-write',
+                kind: 'edit',
+                name: 'write_file',
+                status: 'completed',
+                rawInput: { Path: 'late-write.txt' },
+                content: [{ type: 'diff', path: 'late-write.txt', newText: 'synthetic write' }],
+              },
+            },
+          })
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Late partial output' } },
             },
           })
         }

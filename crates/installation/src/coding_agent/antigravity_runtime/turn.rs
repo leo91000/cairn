@@ -1224,22 +1224,21 @@ async fn execute(
         return report_uncertain_retry(&events).await;
     }
     let manual_resume = plan["antigravityManualResume"] == true;
+    let input_never_started = plan["antigravityInputNeverStarted"] == true;
+    let unproven_recovery =
+        recovering && !manual_resume && !retry_authorized && !input_never_started;
     let headless_receipt = saved.as_ref().is_some_and(|receipt| {
         !receipt.last_submission_acp.unwrap_or(receipt.acp) && !receipt.submissions.is_empty()
     });
     let restricted_headless = requires_headless(&plan)
         && headless_receipt
         && saved.as_ref().is_some_and(|receipt| !receipt.acp);
-    if recovering
-        && !manual_resume
-        && !retry_authorized
-        && plan["sessionId"]
-            .as_str()
-            .is_some_and(|session| !session.is_empty())
-        && (prepared_input || (headless_receipt && !restricted_headless))
-    {
+    if unproven_recovery && (prepared_input || (headless_receipt && !restricted_headless)) {
         // Local hints can choose the payload and transport of an authorized
         // Resume. They cannot establish that an automatic resend is safe.
+        if text(&plan, "sessionId").is_empty() {
+            return report_unconfirmed_acp(&events).await;
+        }
         return failure::report(
             &events,
             json!({
@@ -1251,7 +1250,8 @@ async fn execute(
     }
     // Finish an interrupted headless turn with its original transport even
     // when the new node now has an ACP-capable agy.
-    let continue_headless = (recovering || manual_resume) && headless_receipt;
+    let continue_headless =
+        !input_never_started && (recovering || manual_resume) && headless_receipt;
     if let Some(receipt) = saved.as_ref().filter(|receipt| {
         manual_resume
             && receipt.acp
@@ -1277,7 +1277,11 @@ async fn execute(
             .and_then(|receipt| receipt.acp_refusal.as_ref())
             .is_some_and(|refusal| refusal.before_work && refusal.submission_id == initial);
     if let Some(receipt) = saved.as_ref().filter(|receipt| {
-        receipt.acp && !retry_authorized && !manual_resume && !receipt.submissions.is_empty()
+        receipt.acp
+            && !retry_authorized
+            && !manual_resume
+            && !input_never_started
+            && !receipt.submissions.is_empty()
     }) {
         // The adapter receipt alone cannot authorize another prompt. A terminal
         // refusal may have reached disk before the manager observed its event.
@@ -1295,6 +1299,7 @@ async fn execute(
         return report_unconfirmed_acp(&events).await;
     }
     let mut replayable = retry_authorized
+        || input_never_started
         || (!recovering
             && !manual_resume
             && saved
@@ -1318,7 +1323,11 @@ async fn execute(
         None if retry_authorized || manual_resume => return Err(unavailable_session()),
         None => String::new(),
     };
-    if !recovering && !manual_resume && !conversation.is_empty() && receipt.submissions.is_empty() {
+    if (!recovering || input_never_started)
+        && !manual_resume
+        && !conversation.is_empty()
+        && receipt.submissions.is_empty()
+    {
         // The saved session is already visible to the manager. Record that
         // this new input is unsent before resolving credentials or any CLI setup.
         receipt.prepared_session = Some(conversation.clone());
@@ -1335,7 +1344,7 @@ async fn execute(
             "Shell commands, file changes and subagents are unavailable during this plan turn; read and search files instead.\n\n{message}"
         );
     }
-    if plan["execution"]["recovery"] == true && !prepared_input {
+    if plan["execution"]["recovery"] == true && !prepared_input && !input_never_started {
         message = format!(
             "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
         );
@@ -1368,14 +1377,9 @@ async fn execute(
         )
         .await?;
         let mut group = Group::of(&child);
-        if (use_acp || ambiguous_receipt)
-            && recovering
-            && !conversation.is_empty()
-            && !retry_authorized
-            && !manual_resume
-        {
+        if unproven_recovery && (use_acp || ambiguous_receipt) {
             // An absent or older local receipt does not prove that the manager's
-            // interrupted input never reached this saved conversation.
+            // interrupted input never reached Antigravity.
             group.stop();
             let _ = child.wait().await;
             return report_unconfirmed_acp(&events).await;
@@ -1744,17 +1748,21 @@ async fn drive_acp(
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                let mut admitted = false;
+                let mut drain = acp::CancellationDrain::default();
                 let _ = tokio::time::timeout(
                     Duration::from_millis(800),
-                    session.cancel(&mut admitted),
+                    session.cancel(&mut drain),
                 )
                 .await;
+                session.finish_cancelled_answer(&mut drain);
 
-                if admitted
+                if drain.admitted
                     && let Some(id) = turn.unconfirmed.pop_front()
                 {
                     turn.deliver(&id).await?;
+                }
+                for step in drain.steps {
+                    turn.on_step(&step).await?;
                 }
                 return Err(Error::bad_gateway(STOPPED));
             }

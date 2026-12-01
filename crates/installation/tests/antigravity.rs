@@ -1452,6 +1452,8 @@ async fn embedded_acp_refusals_require_valid_native_retry_metadata() {
     for (prompt, valid) in [
         ("fixture:embedded-acp-diagnostic", false),
         ("fixture:embedded-acp-diagnostic-warning", false),
+        ("fixture:embedded-acp-diagnostic-trailing", false),
+        ("fixture:embedded-acp-diagnostic-overflow", false),
         ("fixture:embedded-acp-diagnostic-valid", true),
         (
             "fixture:embedded-acp-diagnostic-warning fixture:embedded-acp-diagnostic-valid",
@@ -1837,6 +1839,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             true,
         ),
         (false, "fixture:late-acp-literal", true),
+        (false, "fixture:late-acp-file-effects", true),
         (false, "fixture:late-acp-step-without-reply", true),
         (false, "fixture:acp-permission-on-stop", false),
     ] {
@@ -1879,6 +1882,22 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             assert!(root.path().join("acp-cancellation-reply").exists());
         }
         assert!(!delivered(&events, "steer"));
+        if marker == "fixture:late-acp-file-effects" {
+            assert_eq!(
+                completed(&events, "file_change")[0]["changes"],
+                json!([
+                    { "path": "late-write.txt", "kind": "add" },
+                ])
+            );
+            assert_eq!(
+                completed(&events, "agent_message")[0]["text"],
+                "Late partial output"
+            );
+            assert_eq!(
+                completed(&events, "mcp_tool_call")[0]["status"],
+                "completed"
+            );
+        }
 
         input["sessionId"] = thread(&events).into();
         input["execution"]["recovery"] = true.into();
@@ -2162,7 +2181,9 @@ async fn a_disk_notice_keeps_explicit_resume_available_after_quota_refusal() {
     );
 
     let mut resumed = input;
+    resumed["sessionId"] = thread(&events).into();
     resumed["execution"]["recovery"] = true.into();
+    resumed["antigravityManualResume"] = true.into();
     let (_, events) = run(&s, resumed).await;
     assert!(events.iter().any(|event| event["type"] == "turn.started"));
 }
@@ -2234,14 +2255,17 @@ async fn an_attempt_without_a_confirmed_safe_refusal_stays_ineligible_for_retry(
     let s = service(&root).await;
     connect(&s, "gemini", KEY).await;
     let input = plan(&root, "gemini-4-neon-high", "fixture:agy-stderr-model");
-    assert!(run(&s, input.clone()).await.0.is_err());
+    let (result, events) = run(&s, input.clone()).await;
+    assert!(result.is_err());
     let receipt: Value = serde_json::from_slice(
         &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(receipt["submissions"], json!(["initial"]));
     let mut recovered = input;
+    recovered["sessionId"] = thread(&events).into();
     recovered["execution"]["recovery"] = true.into();
+    recovered["antigravityManualResume"] = true.into();
     recovered["execution"]["text"] = "fixture:agy-capacity-429".into();
     let (_, events) = run(&s, recovered).await;
     let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
@@ -2261,8 +2285,52 @@ async fn a_recovery_without_a_receipt_cannot_authorize_automatic_retry() {
         .iter()
         .find(|event| event["type"] == "turn.failed")
         .unwrap();
-    assert_eq!(failure["error"]["code"], "antigravity_model_capacity");
-    assert_eq!(failure["error"]["automaticRecovery"], false);
+    assert_eq!(failure["error"]["code"], "antigravity_acp_unconfirmed");
+    assert_eq!(failure["error"]["requiresFreshInput"], true);
+    assert!(records(&native_home(&s), "message").is_empty());
+}
+
+#[tokio::test]
+async fn recovery_without_a_session_requires_manager_proof_before_sending_acp() {
+    for (proof, corrupted_receipt) in [(false, false), (false, true), (true, false)] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let original = "fixture:accept-acp-steer Send the original once.";
+        let mut input = plan(&root, "gemini-4-neon-high", original);
+        input["execution"]["recovery"] = true.into();
+        if corrupted_receipt {
+            std::fs::write(
+                root.path().join("result.antigravity-receipt.json"),
+                "damaged",
+            )
+            .unwrap();
+        }
+        if proof {
+            input["antigravityInputNeverStarted"] = true.into();
+        }
+
+        let (result, events) = run(&s, input).await;
+
+        let prompts = records(root.path(), "acp_prompt");
+        if proof {
+            result.unwrap();
+            assert!(delivered(&events, "initial"));
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(text(&prompts[0], "text"), original);
+        } else {
+            assert_eq!(
+                result.unwrap_err().code.as_deref(),
+                Some("antigravity_acp_unconfirmed")
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["error"]["requiresFreshInput"] == true)
+            );
+            assert!(prompts.is_empty());
+        }
+    }
 }
 
 #[tokio::test]
@@ -2379,12 +2447,15 @@ async fn a_refusal_after_a_native_write_does_not_authorize_automatic_replay() {
             .find(|event| event["type"] == "turn.failed")
             .unwrap()
     };
+    let conversation = thread(&events);
     assert_eq!(refusal(events)["error"]["automaticRecovery"], false);
 
     // A recovered process retains evidence of past work even if it now fails
     // before doing any further work on the same input.
     let mut recovered = input;
+    recovered["sessionId"] = conversation.into();
     recovered["execution"]["recovery"] = true.into();
+    recovered["antigravityManualResume"] = true.into();
     recovered["execution"]["text"] = "fixture:agy-capacity-429".into();
     let (_, events) = run(&s, recovered).await;
     assert_eq!(refusal(events)["error"]["automaticRecovery"], false);
