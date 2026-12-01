@@ -204,6 +204,15 @@ isolatedWorkspaceTest('filtered Mark read acknowledges only visible matching unr
   expect(await unreadOf(workspace, chat.id)).toBe(true)
   await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
   await expect(unreadSection.locator(`[data-fil-key="chat:${chat.id}"]`)).toBeVisible()
+
+  // Activating Mark read from the keyboard when Unread empties moves focus to a surviving section toggle.
+  const markRead = unreadSection.getByRole('button', { name: 'Mark read', exact: true })
+  await markRead.focus()
+  await expect(markRead).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
+  await expect(unreadSection).toHaveCount(0)
+  await expect(inbox.locator('[data-fil-section] button[aria-expanded]:focus')).toHaveCount(1)
 })
 
 isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays disabled while reading on phones', async ({ page, workspace }) => {
@@ -317,6 +326,16 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   const phoneScroller = page.locator('aside[aria-label="Fil"] .fil > div.overflow-y-auto')
   await expect(phoneScroller).toBeVisible()
   await expect.poll(() => phoneScroller.evaluate(el => el.scrollTop)).toBeGreaterThanOrEqual(40)
+
+  // Resizing from desktop to phone closes an open desktop account menu so phone Fil shortcuts stay active.
+  await page.setViewportSize({ width: 920, height: 800 })
+  await page.getByRole('button', { name: /^Account: / }).click()
+  await expect(page.getByRole('menu', { name: 'Account', exact: true })).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 680 })
+  await expect(page.getByRole('menu', { name: 'Account', exact: true })).toBeHidden()
+  await page.keyboard.press('/')
+  await expect(page.getByRole('textbox', { name: 'Filter conversations', exact: true })).toBeFocused()
+  await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
 
   // In short landscape windows (720 x 320), scrolling the unified sidebar restores the Fil position after rotating back to phone.
   await page.setViewportSize({ width: 720, height: 320 })

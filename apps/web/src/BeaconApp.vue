@@ -21,6 +21,7 @@ import {
   accountSettingsUrl,
   beaconOrigin,
   centralAccount,
+  forwardWorkspaceReturn,
   installationHost,
   installationSubdomains,
   installationUrl,
@@ -572,8 +573,11 @@ function identityConfirmed() {
   showIdentityConfirmation.value = false
   error.value = ''
   const destination = workspaceReturn(accountReturn, session.value?.installations || [])
-  if (installationSubdomains && centralAccount && destination)
-    redirect(destination)
+  if (installationSubdomains && centralAccount && destination) {
+    const target = new URL(destination)
+    const slug = installation.value?.slug || installationRoute
+    redirect(slug ? forwardWorkspaceReturn(target, slug).href : target.href)
+  }
 }
 
 function openInstallation(value: { id: string, slug?: string, name: string }) {

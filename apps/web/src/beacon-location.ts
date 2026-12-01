@@ -1,3 +1,5 @@
+import { settingsPage } from './settings-paths'
+
 // Server-injected configuration avoids assuming a production hostname in the browser.
 const root = typeof document !== 'undefined' ? document.getElementById('app') : null
 export const beaconOrigin = root?.getAttribute?.('data-beacon-origin') || (typeof window !== 'undefined' ? window.location?.origin || '' : '')
@@ -68,6 +70,16 @@ export function installationReturnPath(slug: string, candidate: string | null): 
   catch {
     return undefined
   }
+}
+
+export function forwardWorkspaceReturn(destination: URL, slug: string): URL {
+  if (!settingsPage(destination.pathname))
+    return destination
+  const params = new URL(window.location.href).searchParams
+  const returnPath = installationReturnPath(slug, params.get('workspace_return') ?? params.get('return_to'))
+  if (returnPath && !settingsPage(new URL(returnPath, destination.origin).pathname))
+    destination.searchParams.set(workspaceReturnParam, returnPath)
+  return destination
 }
 
 export function accountSettingsUrl(slug: string, confirm = false) {

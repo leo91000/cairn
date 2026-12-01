@@ -9,12 +9,10 @@ import {
   accountSettingsUrl,
   beaconOrigin,
   centralAccount,
-  installationReturnPath,
+  forwardWorkspaceReturn,
   installationSubdomains,
   installationUrl,
-  workspaceReturnParam,
 } from './beacon-location'
-import { settingsPage } from './settings-paths'
 
 export function workspaceRouter(base = '/') {
   const router = createRouter({
@@ -100,14 +98,7 @@ export function workspaceRouter(base = '/') {
       }
 
       if (centralAccount && to.path !== '/settings/account') {
-        const destination = new URL(installationUrl(installationRoute, to.fullPath))
-        if (settingsPage(to.path)) {
-          const params = new URL(window.location.href).searchParams
-          const returnPath = installationReturnPath(installationRoute, params.get('workspace_return') ?? params.get('return_to'))
-          if (returnPath && !settingsPage(new URL(returnPath, destination.origin).pathname))
-            destination.searchParams.set(workspaceReturnParam, returnPath)
-        }
-
+        const destination = forwardWorkspaceReturn(new URL(installationUrl(installationRoute, to.fullPath)), installationRoute)
         redirect(destination.href)
         return false
       }

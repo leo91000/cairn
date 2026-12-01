@@ -30,6 +30,11 @@ function place() {
   if (!open.value || !trigger.value)
     return
   const anchor = trigger.value.getBoundingClientRect()
+  if (anchor.width === 0 && anchor.height === 0) {
+    close(false)
+    return
+  }
+
   if (props.labelled) {
     const height = menu.value?.offsetHeight ?? 0
     position.value = {

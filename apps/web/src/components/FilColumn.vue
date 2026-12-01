@@ -424,47 +424,72 @@ watch(() => props.active, async (active) => {
   restoreScroll()
 })
 
-// Live updates can move a focused conversation between sections; preserve focus on its corresponding control.
+function focusFilElement(target: HTMLElement | null | undefined) {
+  if (!target)
+    return false
+  target.focus({ preventScroll: true })
+  target.scrollIntoView({ block: 'nearest' })
+  return true
+}
+
+// Live updates can move a focused conversation or section action; preserve visible keyboard focus inside the Fil.
 watch(sections, async () => {
   const list = listScroller.value
   const active = document.activeElement
   if (!list || !(active instanceof HTMLElement) || !list.contains(active))
     return
   const row = active.closest<HTMLElement>('[data-fil-key]')
-  const key = row?.dataset.filKey
-  if (!row || !key)
+  if (row) {
+    const key = row.dataset.filKey
+    const control = active.dataset.filControl
+      ?? (active.getAttribute('aria-haspopup') === 'menu' ? 'more' : undefined)
+    if (!key || !control)
+      return
+    const previousIndex = [...list.querySelectorAll<HTMLElement>('[data-fil-key]')].indexOf(row)
+    await nextTick()
+    if (document.activeElement && list.contains(document.activeElement))
+      return
+    const nextRow = list.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(key)}"]`)
+    if (nextRow) {
+      const selector = control === 'more'
+        ? 'button[aria-haspopup="menu"]'
+        : `button[data-fil-control="${control}"]`
+      const target = nextRow.querySelector<HTMLButtonElement>(selector)
+        ?? nextRow.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')
+      focusFilElement(target)
+      return
+    }
+
+    const destination = sections.value.find(section => section.items.some(entry => entry.key === key))
+    if (destination) {
+      const toggle = list.querySelector<HTMLButtonElement>(`[data-fil-section="${destination.key}"] button[aria-expanded]:not(:disabled)`)
+      if (focusFilElement(toggle))
+        return
+    }
+
+    const remaining = [...list.querySelectorAll<HTMLElement>('[data-fil-key]')]
+    const fallbackRow = remaining[Math.min(Math.max(0, previousIndex), remaining.length - 1)]
+    focusFilElement(fallbackRow?.querySelector<HTMLButtonElement>('button[data-fil-control="open"]'))
     return
-  const control = active.dataset.filControl
-    ?? (active.getAttribute('aria-haspopup') === 'menu' ? 'more' : undefined)
-  if (!control)
+  }
+
+  const sectionEl = active.closest<HTMLElement>('[data-fil-section]')
+  const sectionKey = sectionEl?.dataset.filSection
+  if (!sectionEl || !sectionKey)
     return
-  const previousIndex = [...list.querySelectorAll<HTMLElement>('[data-fil-key]')].indexOf(row)
+  const previousSectionIndex = [...list.querySelectorAll<HTMLElement>('[data-fil-section]')].indexOf(sectionEl)
   await nextTick()
   if (document.activeElement && list.contains(document.activeElement))
     return
-  const nextRow = list.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(key)}"]`)
-  if (nextRow) {
-    const selector = control === 'more'
-      ? 'button[aria-haspopup="menu"]'
-      : `button[data-fil-control="${control}"]`
-    const target = nextRow.querySelector<HTMLButtonElement>(selector)
-      ?? nextRow.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')
-    target?.focus({ preventScroll: true })
+  const sameToggle = list.querySelector<HTMLButtonElement>(`[data-fil-section="${CSS.escape(sectionKey)}"] button[aria-expanded]:not(:disabled)`)
+  if (focusFilElement(sameToggle))
     return
-  }
-
-  const destination = sections.value.find(section => section.items.some(entry => entry.key === key))
-  if (destination) {
-    const toggle = list.querySelector<HTMLButtonElement>(`[data-fil-section="${destination.key}"] button[aria-expanded]:not(:disabled)`)
-    if (toggle) {
-      toggle.focus({ preventScroll: true })
-      return
-    }
-  }
-
-  const remaining = [...list.querySelectorAll<HTMLElement>('[data-fil-key]')]
-  const fallbackRow = remaining[Math.min(Math.max(0, previousIndex), remaining.length - 1)]
-  fallbackRow?.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')?.focus({ preventScroll: true })
+  const toggles = [...list.querySelectorAll<HTMLButtonElement>('[data-fil-section] button[aria-expanded]:not(:disabled)')]
+  const fallbackToggle = toggles[Math.min(Math.max(0, previousSectionIndex), toggles.length - 1)]
+  if (focusFilElement(fallbackToggle))
+    return
+  const fallbackRow = list.querySelector<HTMLButtonElement>('[data-fil-key] button[data-fil-control="open"]')
+  focusFilElement(fallbackRow ?? filterInput.value)
 }, { flush: 'pre' })
 
 let unmounting = false

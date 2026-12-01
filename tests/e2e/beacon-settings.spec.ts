@@ -428,3 +428,20 @@ test('task storage limit is installation-wide, revision-guarded and preserves in
   await expectSingleScroll(page)
   await test.info().attach('task-storage-limit-mobile', { body: await section.screenshot(), contentType: 'image/png' })
 })
+
+test('resizing bare settings across 640 px keeps the account panel mounted', async ({ page }) => {
+  await page.setViewportSize({ width: 920, height: 800 })
+  await page.goto(workspacePath('/settings'))
+  await signIn(page)
+  const diagnostics = page.getByRole('region', { name: 'Performance diagnostics', exact: true })
+  await diagnostics.getByText('Inspect local report', { exact: true }).click()
+  const report = diagnostics.getByLabel('Local performance report')
+  await expect(report).toBeVisible()
+
+  await page.setViewportSize({ width: 390, height: 800 })
+  await expect(page.getByRole('navigation', { name: 'Settings sections', exact: true })).toBeVisible()
+  await expect(report).toBeHidden()
+
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(report).toBeVisible()
+})

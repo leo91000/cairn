@@ -52,6 +52,12 @@ const phone = ref(phoneQuery.matches)
 const onPhone = () => phone.value = phoneQuery.matches
 onMounted(() => phoneQuery.addEventListener('change', onPhone))
 onBeforeUnmount(() => phoneQuery.removeEventListener('change', onPhone))
+// Once a panel has mounted (e.g., an active email sign-in challenge), keep it mounted across width resizes.
+const panelInitialized = ref(Boolean(section.value || !phone.value))
+watch([section, phone], ([currentSection, isPhone]) => {
+  if (currentSection || !isPhone)
+    panelInitialized.value = true
+})
 
 // An installation awaiting an update cannot answer: its settings wait until it can.
 const installationSettingsAvailable = computed(() => section.value === 'installation' && state.installationRole === 'owner' && !state.installationUpdateRequired)
@@ -143,7 +149,7 @@ async function copy(value: string) {
   <!-- Wide screens list the sections in the settings sidebar; on phones bare /settings is that list. -->
   <div class="grid min-w-0 grid-cols-1">
     <SettingsNav v-if="!section && phone" variant="page" class="grid" />
-    <div v-if="section || !phone" class="min-w-0">
+    <div v-if="panelInitialized" v-show="section || !phone" class="min-w-0">
       <UiButton
         v-if="section"
         size="small"
