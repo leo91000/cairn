@@ -394,7 +394,13 @@ private val NODE_SWITCHES =
         "--no-strip-types",
     )
 private val NODE_DIAGNOSTICS =
-    setOf("--no-warnings", "--no-deprecation", "--trace-warnings", "--trace-deprecation")
+    setOf(
+        "--no-warnings",
+        "--no-deprecation",
+        "--trace-warnings",
+        "--trace-deprecation",
+        "--watch-preserve-output",
+    )
 
 private fun nodeOption(arg: String): InterpreterOption? {
     // https://nodejs.org/api/cli.html

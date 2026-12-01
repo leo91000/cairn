@@ -76,6 +76,14 @@ class McpInputTest {
         )
         assertEquals(program("node --no-warnings ./server.js"), program("node ./server.js"))
         assertEquals(
+            program("node --watch --watch-preserve-output server.mjs --port 3000"),
+            program("node --watch --watch-preserve-output server.mjs --port 3001"),
+        )
+        assertEquals(
+            program("node --watch --watch-preserve-output server.mjs"),
+            program("node --watch server.mjs"),
+        )
+        assertEquals(
             program("node --trace-warnings --require first ./server.js"),
             program("node --require first ./server.js"),
         )

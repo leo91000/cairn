@@ -216,7 +216,7 @@ function pythonModuleDelegates(args: string[], target: number) {
 }
 
 const NODE_VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '--conditions', '--input-type', '--env-file', '--env-file-if-exists'])
-const NODE_DIAGNOSTICS = new Set(['--no-warnings', '--no-deprecation', '--trace-warnings', '--trace-deprecation'])
+const NODE_DIAGNOSTICS = new Set(['--no-warnings', '--no-deprecation', '--trace-warnings', '--trace-deprecation', '--watch-preserve-output'])
 const NODE_SWITCHES = new Set(['--enable-source-maps', '--watch', '--experimental-strip-types', '--no-strip-types'])
 
 function nodeOption(arg: string): InterpreterOption | undefined {

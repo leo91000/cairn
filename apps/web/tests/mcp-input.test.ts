@@ -45,6 +45,8 @@ it('distinguishes command programs while allowing flag edits on the same target'
   expect(program('python -Imexample.server alpha')).toBe(program('python -Imexample.server beta'))
   expect(program('node --no-warnings ./server.js --mode fast')).toBe(program('node --no-warnings ./server.js --mode slow'))
   expect(program('node --no-warnings ./server.js')).toBe(program('node ./server.js'))
+  expect(program('node --watch --watch-preserve-output server.mjs --port 3000')).toBe(program('node --watch --watch-preserve-output server.mjs --port 3001'))
+  expect(program('node --watch --watch-preserve-output server.mjs')).toBe(program('node --watch server.mjs'))
   expect(program('node --trace-warnings --require first ./server.js')).toBe(program('node --require first ./server.js'))
   expect(program('node --require=--no-warnings ./server.js')).not.toBe(program('node ./server.js'))
   expect(program('node --require first ./server.js')).not.toBe(program('node --require second ./server.js'))
