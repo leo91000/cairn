@@ -837,9 +837,22 @@ async fn stream_environment(
         forward_environment(write, &mut child, &mut output, &channel, &mut events, stop).await;
     *environment.lock().await = None;
     if channel.invalid_frame() {
-        let _ = wire::write(write, &Event::EnvironmentProtocolFailed).await;
+        let error = channel.disconnect_error();
+        // Another failure could have interrupted a write mid-frame. Only send
+        // the protocol receipt when forwarding ended at a frame boundary.
+        if result
+            .as_ref()
+            .err()
+            .is_none_or(|failure| failure.code == error.code)
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                wire::write(write, &Event::EnvironmentProtocolFailed),
+            )
+            .await;
+        }
         let _ = child.kill().await;
-        return Err(channel.disconnect_error());
+        return Err(error);
     }
     let code = match result {
         Ok(code) => code,
@@ -863,50 +876,82 @@ async fn forward_environment(
 ) -> Result<i32> {
     use crate::background_jobs::protocol::Event as EnvironmentEvent;
 
-    let mut output_open = true;
-    let code = loop {
-        let event = tokio::select! {
-            () = stop.cancelled() => return Err(Error::unavailable("Guest environment was stopped before finalization.")),
-            status = child.wait() => break status?.code().unwrap_or(1),
-            event = output.recv(), if output_open => {
-                if let Some(event) = event { wire::write(write, &event).await?; }
-                else { output_open = false; }
-                continue;
+    let child_exited = CancellationToken::new();
+    let control_closed = CancellationToken::new();
+    let wait = async {
+        let status = tokio::select! {
+            status = child.wait() => status?,
+            () = control_closed.cancelled() => {
+                // A clean helper can close the private channel before it exits.
+                // Still wait for the process before permitting disk finalization.
+                tokio::time::timeout(Duration::from_secs(5), child.wait())
+                    .await
+                    .map_err(|_| Error::unavailable("Guest environment did not stop."))??
             }
-            event = events.recv() => match event {
-                Some(event) => event,
-                None if channel.invalid_frame() => return Err(channel.disconnect_error()),
-                None => {
-                    // The private channel closes before the clean helper's
-                    // process exit can become observable. Await that same
-                    // child, never confuse EOF with disk finalization.
-                    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-                        .await.map_err(|_| Error::unavailable("Guest environment did not stop."))??;
-                    break status.code().unwrap_or(1);
-                }
-            },
         };
-        let failed = matches!(event, EnvironmentEvent::TurnFailed { .. });
-        wire::write(write, &Event::Environment { event }).await?;
-        if failed {
-            return Err(Error::unavailable("Guest provider termination failed."));
+        child_exited.cancel();
+        Ok::<i32, Error>(status.code().unwrap_or(1))
+    };
+
+    let forward = async {
+        let mut output_open = true;
+        while !child_exited.is_cancelled() {
+            let frame = tokio::select! {
+                () = child_exited.cancelled() => break,
+                output = output.recv(), if output_open => {
+                    let Some(frame) = output else {
+                        output_open = false;
+                        continue;
+                    };
+                    frame
+                }
+                event = events.recv(), if !control_closed.is_cancelled() => {
+                    match event {
+                        Some(event) => Event::Environment { event },
+                        None if channel.invalid_frame() => return Err(channel.disconnect_error()),
+                        None => {
+                            control_closed.cancel();
+                            continue;
+                        }
+                    }
+                }
+            };
+            let failed = matches!(
+                &frame,
+                Event::Environment {
+                    event: EnvironmentEvent::TurnFailed { .. }
+                }
+            );
+            wire::write(write, &frame).await?;
+            if failed {
+                return Err(Error::unavailable("Guest provider termination failed."));
+            }
+        }
+
+        // Pipe readers can still have buffered output after the helper exits.
+        while let Some(frame) = output.recv().await {
+            wire::write(write, &frame).await?;
+        }
+        Ok(())
+    };
+
+    let drain = async {
+        tokio::pin!(forward);
+        tokio::select! {
+            result = &mut forward => result,
+            () = child_exited.cancelled() => {
+                // Include an in-progress write in the drain deadline. Restarting
+                // the write after a partial frame would corrupt the stream.
+                tokio::time::timeout(Duration::from_secs(5), forward)
+                    .await
+                    .map_err(|_| Error::unavailable("Guest environment output did not close."))?
+            }
         }
     };
 
-    // The helper can exit before the pipe readers have delivered their buffered output.
-    // Forward it before the exit frame so startup failures remain in the attempt log.
-    let drain = async {
-        while let Some(event) = output.recv().await {
-            wire::write(write, &event).await?;
-        }
-        Ok::<(), Error>(())
-    };
     tokio::select! {
         () = stop.cancelled() => Err(Error::unavailable("Guest environment was stopped before finalization.")),
-        result = tokio::time::timeout(Duration::from_secs(5), drain) => {
-            result.map_err(|_| Error::unavailable("Guest environment output did not close."))??;
-            Ok(code)
-        }
+        result = async { tokio::try_join!(wait, drain) } => result.map(|(code, ())| code),
     }
 }
 
@@ -1060,6 +1105,45 @@ mod tests {
             Event::Output { stderr: true, data }
                 if STANDARD.decode(data.as_bytes()).unwrap() == b"synthetic startup error\n"
         ));
+    }
+
+    #[tokio::test]
+    async fn environment_output_deadline_includes_an_in_progress_write() {
+        let (guest, _helper) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, mut events) = crate::background_jobs::channel::Channel::attach(guest);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read -r line; exit 1"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let child_input = child.stdin.take().unwrap();
+        let (sender, mut output) = mpsc::channel(1);
+        sender
+            .send(forward_event(true, b"blocked output"))
+            .await
+            .unwrap();
+        drop(sender);
+
+        let (mut write, mut host) = tokio::io::duplex(1);
+        let forwarding = forward_environment(
+            &mut write,
+            &mut child,
+            &mut output,
+            &channel,
+            &mut events,
+            CancellationToken::new(),
+        );
+        let mut forwarding = std::pin::pin!(forwarding);
+        assert!(futures_util::poll!(&mut forwarding).is_pending());
+        assert_eq!(host.read_u8().await.unwrap(), b'{');
+        drop(child_input);
+
+        let error = tokio::time::timeout(Duration::from_secs(8), forwarding)
+            .await
+            .expect("forwarding must stop after the helper exits even if the host stops reading")
+            .unwrap_err();
+        assert_eq!(error.message, "Guest environment output did not close.");
     }
 
     #[tokio::test]
