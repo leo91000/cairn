@@ -674,10 +674,12 @@ impl Execution<'_> {
             .await?;
         if self.stopping() {
             child.stop().await;
+            self.record_unstarted_relay(attempt).await?;
             return Err(Error::conflict("Execution stopped before launch."));
         }
         if let Err(error) = workspace.authorization.recheck().await {
             child.stop().await;
+            self.record_unstarted_relay(attempt).await?;
             return Err(error);
         }
         let stdout = child.child.stdout.take().unwrap();
@@ -742,6 +744,25 @@ impl Execution<'_> {
         }
         close_output_readers(out, err, result.is_err()).await;
         result
+    }
+
+    async fn record_unstarted_relay(&self, attempt: output::Attempt) -> Result<()> {
+        // A retained turn can already be running remotely before the local
+        // supervisor receives its start signal for the relay.
+        if attempt.antigravity_adapter && !self.retained {
+            self.checkpoint
+                .update_and_publish_if(
+                    |saved| {
+                        saved.reject_unstarted_antigravity_launch(
+                            &self.attempt_id,
+                            attempt.previously_launched,
+                        )
+                    },
+                    |_| Ok(()),
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn mark_paid_retry_started(&self) -> Result<()> {

@@ -86,6 +86,7 @@ async function main() {
             wait: text.includes('fixture:late-acp-step-without-reply'),
             permission: text.includes('fixture:acp-permission-on-stop'),
             literal: text.includes('fixture:late-acp-literal'),
+            burst: text.includes('fixture:late-acp-answer-burst'),
             file: text.includes('fixture:late-acp-file-effects'),
             warning: text.includes('fixture:late-acp-warning') || text.includes('fixture:late-acp-literal'),
           }
@@ -522,6 +523,18 @@ async function main() {
               update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ordinary partial answer' } },
             },
           })
+        }
+
+        if (interruptedPrompt.burst) {
+          for (let i = 0; i < 300; i++) {
+            send({
+              method: 'session/update',
+              params: {
+                sessionId,
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a'.repeat(50) } },
+              },
+            })
+          }
         }
 
         if (interruptedPrompt.file) {

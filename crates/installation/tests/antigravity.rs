@@ -2037,6 +2037,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             true,
         ),
         (false, "fixture:late-acp-literal", true),
+        (false, "fixture:late-acp-answer-burst", true),
         (false, "fixture:late-acp-file-effects", true),
         (false, "fixture:late-acp-step-without-reply", true),
         (false, "fixture:acp-permission-on-stop", false),
@@ -2088,6 +2089,10 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             assert!(root.path().join("acp-cancellation-reply").exists());
         }
         assert!(!delivered(&events, "steer"));
+        if marker == "fixture:late-acp-answer-burst" {
+            let answers = completed(&events, "agent_message");
+            assert_eq!(text(answers[0], "text"), "a".repeat(15_000));
+        }
         if marker == "fixture:late-acp-file-effects" {
             assert_eq!(
                 completed(&events, "file_change")[0]["changes"],

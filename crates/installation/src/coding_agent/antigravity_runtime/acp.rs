@@ -69,12 +69,17 @@ pub(super) enum NativeWarning {
 pub(super) struct CancellationDrain {
     pub admitted: bool,
     pub steps: Vec<Value>,
+    pub answer: Option<(i64, String)>,
     bytes: usize,
 }
 
 impl CancellationDrain {
     fn record_step(&mut self, step: Value) {
         self.admitted = true;
+        if step["step_type"] == "agent_response" {
+            // Prompt.answer already contains these chunks in order.
+            return;
+        }
         let bytes = step.to_string().len();
         if self.steps.len() < 256 && self.bytes + bytes <= 8 * 1024 * 1024 {
             self.steps.push(step);
@@ -402,7 +407,7 @@ impl Session {
     }
 
     pub fn finish_cancelled_answer(&mut self, drain: &mut CancellationDrain) {
-        let Some(prompt) = self.pending.take() else {
+        let Some(mut prompt) = self.pending.take() else {
             return;
         };
         let literal: String = prompt
@@ -413,11 +418,9 @@ impl Session {
                 DeferredText::Warning(_) => None,
             })
             .collect();
-        if !literal.is_empty() {
-            drain.record_step(answer_step(prompt.answer_step, "ACTIVE", &literal));
-        }
-        if !prompt.answer.is_empty() || !literal.is_empty() {
-            drain.record_step(answer_step(prompt.answer_step, "DONE", ""));
+        prompt.answer.push_str(&literal);
+        if !prompt.answer.is_empty() {
+            drain.answer = Some((prompt.answer_step, prompt.answer));
         }
     }
 

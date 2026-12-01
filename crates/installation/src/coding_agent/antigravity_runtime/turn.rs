@@ -1830,6 +1830,17 @@ async fn drive_acp(
                 for step in drain.steps {
                     turn.on_step(&step).await?;
                 }
+                if let Some((index, answer)) = drain.answer {
+                    if let Some((_, text)) = turn.items.get_mut(&index) {
+                        text.clear();
+                    }
+                    turn.on_step(&json!({
+                        "step_type": "agent_response",
+                        "step_index": index,
+                        "state": "DONE",
+                        "text_delta": answer,
+                    })).await?;
+                }
                 return Err(Error::bad_gateway(STOPPED));
             }
             _ = timer.tick() => {

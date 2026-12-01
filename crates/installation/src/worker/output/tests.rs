@@ -102,13 +102,17 @@ async fn an_unconfirmed_antigravity_stop_disables_resume_for_the_current_attempt
 
 #[tokio::test]
 async fn managed_antigravity_stop_requires_disposition_before_resume() {
-    for observed in [false, true] {
+    for (observed, never_launched) in [(false, false), (true, false), (false, true)] {
         let mut f = Fixture::new().await;
         f.bind_progress().await;
         f.checkpoint
             .update(|saved| {
                 saved.record_launch(Some("progress-turn".into()));
                 saved.antigravity_controller_turn = Some("controller-turn".into());
+                if never_launched {
+                    assert!(!saved.reject_unstarted_antigravity_launch("old-execution", false));
+                    assert!(saved.reject_unstarted_antigravity_launch("progress-execution", false));
+                }
             })
             .await
             .unwrap();
@@ -163,11 +167,12 @@ async fn managed_antigravity_stop_requires_disposition_before_resume() {
 
         let run = f.service.store.run(&f.id).await.unwrap();
         assert_eq!(run["status"], "cancelled");
-        assert_eq!(run["resumeAvailable"], observed);
+        let can_resume = observed || never_launched;
+        assert_eq!(run["resumeAvailable"], can_resume);
         let saved = f.checkpoint.snapshot().await;
         assert_eq!(
             saved.antigravity_replay_refused(Some("progress-turn")),
-            !observed
+            !can_resume
         );
     }
 }

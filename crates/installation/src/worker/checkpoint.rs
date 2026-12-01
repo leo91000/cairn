@@ -626,6 +626,24 @@ impl RunCheckpoint {
         true
     }
 
+    pub(super) fn reject_unstarted_antigravity_launch(
+        &mut self,
+        execution: &str,
+        previously_launched: bool,
+    ) -> bool {
+        if self
+            .progress
+            .as_ref()
+            .is_none_or(|progress| progress.execution_id != execution)
+        {
+            return false;
+        }
+        self.start_rejected = Some(true);
+        self.launched = Some(previously_launched);
+        self.launched_turn = self.launched_turn_before.take();
+        true
+    }
+
     pub(crate) fn antigravity_replay_refused_in(db: &Db<'_>, run: &Value) -> Result<bool> {
         let Some(turn) = run["chatExecution"]["messageId"].as_str() else {
             return Ok(false);
