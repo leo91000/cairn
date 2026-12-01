@@ -1315,7 +1315,10 @@ async fn trusted_worker_stderr_authorizes_retry_before_any_native_work() {
         &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(receipt["acpRefusalConfirmed"], true);
+    assert_eq!(
+        receipt["acpRefusal"],
+        json!({ "submissionId": "initial", "beforeWork": true })
+    );
 }
 
 #[tokio::test]
@@ -1345,6 +1348,58 @@ async fn corroborated_acp_refusals_keep_structured_retry_veto_and_delay() {
         );
         assert_eq!(failure["error"]["automaticRecovery"], false, "{prompt}");
     }
+}
+
+#[tokio::test]
+async fn a_refused_acp_notice_resumes_history_without_resubmitting_the_original_input() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let original = "fixture:accept-acp-steer Complete the work once.";
+    let mut input = plan(&root, "gemini-4-neon-high", original);
+    input["execution"]["attachments"] = json!([{
+        "id": uuid::Uuid::new_v4(),
+        "kind": "file",
+        "name": "single-use-notes.md",
+    }]);
+    write_inbox(
+        &root,
+        &json!([{ "id": "disk-notice", "text": "fixture:operational-acp-refusal", "operationalNotice": true }]),
+    );
+
+    let (result, events) = run(&s, input.clone()).await;
+
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_model_capacity")
+    );
+    assert!(delivered(&events, "initial"));
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    assert_eq!(failure["error"]["automaticRecovery"], false);
+    assert_ne!(failure["error"]["requiresFreshInput"], true);
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        receipt["acpRefusal"],
+        json!({ "submissionId": "disk-notice", "beforeWork": false })
+    );
+
+    input["sessionId"] = thread(&events).into();
+    input["execution"]["recovery"] = true.into();
+    input["antigravityManualResume"] = true.into();
+    let (result, events) = run(&s, input).await;
+
+    result.unwrap();
+    assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+    let prompts = records(root.path(), "acp_prompt");
+    assert_eq!(prompts.len(), 3);
+    assert!(text(&prompts[0], "text").contains("single-use-notes.md"));
+    assert_eq!(text(&prompts[1], "text"), "fixture:operational-acp-refusal");
+    let continuation = text(&prompts[2], "text");
+    assert!(continuation.contains("Continue from the saved Antigravity conversation."));
+    assert!(!continuation.contains(original) && !continuation.contains("single-use-notes.md"));
 }
 
 #[tokio::test]
@@ -3172,7 +3227,9 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
     assert_eq!(thread(&events), conversation);
     assert!(requests.lock().unwrap()[count..].iter().any(|request| {
         let contents = request["contents"].to_string();
-        contents.contains("Continue the interrupted request.") && contents.contains("quota-fixture")
+        contents.contains("Continue from the saved Antigravity conversation.")
+            && contents.contains("quota-fixture")
+            && contents.matches("NATIVE-QUOTA-AFTER-TOOL").count() == 1
     }));
 }
 

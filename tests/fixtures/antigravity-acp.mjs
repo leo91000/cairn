@@ -256,6 +256,10 @@ async function main() {
           }
         }
         else {
+          if (text.includes('fixture:operational-acp-refusal') || text.startsWith('Continue from the saved Antigravity conversation.')) {
+            appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
+          }
+
           if (text.includes('fixture:structured-acp-refusal')) {
             process.stderr.write(record)
             const metadata = {
@@ -304,7 +308,7 @@ async function main() {
               error: { details: [{ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [false] }] },
             })}\n`)
           }
-          else if (text.includes('fixture:worker-stderr-acp-capacity')) {
+          else if (text.includes('fixture:worker-stderr-acp-capacity') || text.includes('fixture:operational-acp-refusal')) {
             process.stderr.write(record)
           }
           else if (text.includes('fixture:unrelated-acp-warning')) {

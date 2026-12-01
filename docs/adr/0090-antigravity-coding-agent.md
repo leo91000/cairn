@@ -57,8 +57,10 @@ dans l'ordre, un à la fois, car les fragments de réponse identifient la sessio
 sans identifier la requête. Le reçu durable restitue un tour terminé sans
 nouvelle requête au modèle. Si un envoi ACP a été enregistré avant une
 interruption et que son résultat reste inconnu, Cairn demande un nouveau
-message. Reprendre autorise un seul nouvel essai du message après un refus
-terminal confirmé. Après un arrêt, l'action reprend dans la session sauvegardée
+message. Reprendre autorise un seul nouvel essai du message initial après
+un refus confirmé avant le début du travail. Après une réponse partielle,
+une action d'outil ou le refus d'une notification interne, Reprendre repart
+de la session sauvegardée. Après un arrêt, l'action reprend dans cette session
 à partir de son historique lorsque Cairn a reçu l'accusé du message initial.
 L'arrêt attend brièvement la réponse d'annulation d'ACP avant de fermer `agy`.
 Un message initial ou de pilotage envoyé sans accusé exige un nouveau message.

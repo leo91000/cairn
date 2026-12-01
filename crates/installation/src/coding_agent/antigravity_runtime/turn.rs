@@ -55,12 +55,19 @@ struct Receipt {
     last_submission_acp: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acp_prepared_session: Option<String>,
-    #[serde(default)]
-    acp_refusal_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acp_refusal: Option<AcpRefusal>,
     #[serde(skip)]
     previous_turn_headless: bool,
     answer: String,
     items: Vec<Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpRefusal {
+    submission_id: String,
+    before_work: bool,
 }
 
 pub(super) async fn emit(events: &mpsc::Sender<Value>, value: Value) -> Result<()> {
@@ -656,11 +663,11 @@ async fn prepare_before_stop<T>(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Refusal {
+#[derive(Clone, Copy)]
+enum Refusal<'a> {
     Unknown,
-    Terminal,
-    BeforeResponse,
+    Terminal(&'a str),
+    BeforeResponse(&'a str),
 }
 
 fn expired_token(error: Option<&Value>, message: &str) -> bool {
@@ -722,10 +729,9 @@ impl Turn<'_> {
             return Err(Error::bad_gateway(STOPPED));
         }
         let previous_preparation = self.receipt.acp_prepared_session.take();
-        let previous_refusal = self.receipt.acp_refusal_confirmed;
+        let previous_refusal = self.receipt.acp_refusal.take();
         let previous_acp = self.receipt.acp;
         let previous_transport = self.receipt.last_submission_acp;
-        self.receipt.acp_refusal_confirmed = false;
         if self.receipt.submissions.is_empty() || acp_prompt.is_some() {
             self.receipt.acp = acp_prompt.is_some();
         }
@@ -739,7 +745,7 @@ impl Turn<'_> {
             // The durable marker was armed, but no bytes reached the transport.
             self.receipt.submissions.pop();
             self.receipt.acp_prepared_session = previous_preparation;
-            self.receipt.acp_refusal_confirmed = previous_refusal;
+            self.receipt.acp_refusal = previous_refusal;
             self.receipt.acp = previous_acp;
             self.receipt.last_submission_acp = previous_transport;
             self.receipt.save(&self.receipt_path).await?;
@@ -931,9 +937,9 @@ impl Turn<'_> {
         native: Option<&Value>,
         message: &str,
         correlated: bool,
-        refusal: Refusal,
+        refusal: Refusal<'_>,
     ) -> Result<T> {
-        let confirmed = refusal == Refusal::BeforeResponse;
+        let confirmed = matches!(refusal, Refusal::BeforeResponse(_));
         let mut error = failure::normalize(native, message, correlated, self.recovery(confirmed));
         if self.paid_retry {
             if confirmed && text(&error, "code") != "antigravity_error" {
@@ -946,12 +952,19 @@ impl Turn<'_> {
             error["refusalId"] = crate::config::id().into();
         }
         if matches!(self.transport, Transport::Acp(_)) {
+            let submission_id = match refusal {
+                Refusal::Terminal(id) | Refusal::BeforeResponse(id) => Some(id),
+                Refusal::Unknown => None,
+            };
             if correlated
-                && matches!(refusal, Refusal::Terminal | Refusal::BeforeResponse)
+                && let Some(submission_id) = submission_id
                 && text(&error, "code") != "antigravity_error"
                 && error["requiresFreshInput"] != true
             {
-                self.receipt.acp_refusal_confirmed = true;
+                self.receipt.acp_refusal = Some(AcpRefusal {
+                    submission_id: submission_id.into(),
+                    before_work: confirmed && self.replayable,
+                });
                 self.receipt.save(&self.receipt_path).await?;
             } else {
                 failure::require_fresh_input(&mut error);
@@ -1005,7 +1018,7 @@ impl Turn<'_> {
             }
         }
         match text(result, "status") {
-            "SUCCESS" => {}
+            "SUCCESS" => self.replayable = false,
             "WAITING" => {
                 return Err(Error::bad_gateway(
                     "Antigravity stopped to wait for an approval Cairn cannot give. Working files were preserved.",
@@ -1019,9 +1032,9 @@ impl Turn<'_> {
                 let refusal =
                     if result["status"] == "ERROR" && diagnostic_complete && !token_expired {
                         if text(result, "response").trim().is_empty() {
-                            Refusal::BeforeResponse
+                            Refusal::BeforeResponse(&id)
                         } else {
-                            Refusal::Terminal
+                            Refusal::Terminal(&id)
                         }
                     } else {
                         Refusal::Unknown
@@ -1224,14 +1237,15 @@ async fn execute(
         && !prepared_acp
         && !saved
             .as_ref()
-            .is_some_and(|receipt| receipt.acp_refusal_confirmed);
+            .and_then(|receipt| receipt.acp_refusal.as_ref())
+            .is_some_and(|refusal| refusal.before_work && refusal.submission_id == initial);
     if let Some(receipt) = saved.as_ref().filter(|receipt| {
         receipt.acp && !retry_authorized && !manual_resume && !receipt.submissions.is_empty()
     }) {
         // The adapter receipt alone cannot authorize another prompt. A terminal
         // refusal may have reached disk before the manager observed its event.
         receipt.replay_deliveries(&events).await?;
-        if receipt.acp_refusal_confirmed {
+        if receipt.acp_refusal.is_some() {
             return failure::report(
                 &events,
                 json!({
@@ -1416,7 +1430,17 @@ async fn execute(
             cancel: &cancel,
             events: events.clone(),
             transport,
-            submitted: receipt.delivered.iter().cloned().collect(),
+            submitted: receipt
+                .delivered
+                .iter()
+                .chain(
+                    receipt
+                        .submissions
+                        .iter()
+                        .filter(|id| receipt.operational_notices.contains(*id)),
+                )
+                .cloned()
+                .collect(),
             replayable,
             paid_retry: retry_authorized,
             submission_started: false,

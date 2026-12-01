@@ -4,6 +4,7 @@ use crate::{
     error::{Error, Result},
     rpc::jsonrpc::{self, Frame, Message as Wire},
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -71,6 +72,16 @@ struct Exchange {
     invalidated: Arc<AtomicBool>,
     reader: AbortHandle,
     finished: bool,
+}
+
+#[derive(Serialize)]
+struct MethodFrame<'a> {
+    jsonrpc: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    method: &'a str,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    params: Value,
 }
 
 impl Drop for Exchange {
@@ -166,10 +177,17 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             "mcpServers": mcp_servers,
         });
         let Some(id) = id else {
-            return self
+            let opened = self
                 .call_with_events("session/new", params, SETUP_TIMEOUT, on_event)
                 .await?
-                .map_err(|error| method_failure("session/new", error.code));
+                .map_err(|error| method_failure("session/new", error.code))?;
+            if !opened["sessionId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+            {
+                return Err(invalid_message());
+            }
+            return Ok(opened);
         };
         params["sessionId"] = id.into();
         let method = if self.capabilities["sessionCapabilities"]["resume"].is_object() {
@@ -287,11 +305,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     pub fn prepare_request(&mut self, method: &str, params: Value) -> Result<PreparedRequest> {
         self.next_id += 1;
         let id = self.next_id;
-        let frame = encode(&Frame::strict(Wire::Request {
-            id,
-            method: method.into(),
-            params,
-        }))?;
+        let frame = encode_method(method, Some(id), params)?;
         Ok(PreparedRequest { id, frame })
     }
 
@@ -301,11 +315,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     pub async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        self.send(Frame::strict(Wire::Notification {
-            method: method.into(),
-            params,
-        }))
-        .await
+        self.write(&encode_method(method, None, params)?).await
     }
 
     pub async fn respond(&mut self, id: Value, method: String, params: Value) -> Result<()> {
@@ -357,7 +367,21 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 }
 
-fn encode(value: &Frame) -> Result<Vec<u8>> {
+fn encode_method(method: &str, id: Option<u64>, params: Value) -> Result<Vec<u8>> {
+    if !(params.is_null() || params.is_object() || params.is_array()) {
+        return Err(Error::bad(
+            "ACP method parameters must be an object or array.",
+        ));
+    }
+    encode(&MethodFrame {
+        jsonrpc: jsonrpc::VERSION,
+        id,
+        method,
+        params,
+    })
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut data = serde_json::to_vec(value)?;
     if data.len() as u64 >= MAX_LINE {
         return Err(Error::bad("ACP input exceeded the supported limit."));
@@ -641,12 +665,19 @@ mod tests {
                 let request: Value =
                     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
                 assert_eq!(request["method"], method);
+                if method == "_fixture/detail" {
+                    assert!(request.get("params").is_none());
+                }
                 let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
                 agent_output
                     .write_all(format!("{reply}\n").as_bytes())
                     .await
                     .unwrap();
             }
+            let notice: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(notice["method"], "_fixture/notice");
+            assert!(notice.get("params").is_none() && notice.get("id").is_none());
         };
         let streaming = async {
             let mut client = Client::new(output, input, |_, _| async { Ok(Value::Null) });
@@ -658,7 +689,7 @@ mod tests {
                 .unwrap();
             let prompt = client.dispatch(prompt).await.unwrap();
             let extension = client
-                .prepare_request("_fixture/detail", json!({ "sessionId": "saved-session" }))
+                .prepare_request("_fixture/detail", Value::Null)
                 .unwrap();
             let extension = client.dispatch(extension).await.unwrap();
             assert_ne!(prompt, extension);
@@ -667,8 +698,40 @@ mod tests {
                     matches!(client.receive().await.unwrap(), Some(Message::Reply { id, result: Ok(_) }) if id == expected)
                 );
             }
+            client.notify("_fixture/notice", Value::Null).await.unwrap();
         };
         tokio::join!(agent, streaming);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_reply_must_supply_a_nonempty_string_identity() {
+        for result in [
+            Value::Null,
+            json!({}),
+            json!({ "sessionId": 7 }),
+            json!({ "sessionId": "" }),
+        ] {
+            let (client_io, agent_io) = tokio::io::duplex(8192);
+            let (input, output) = tokio::io::split(client_io);
+            let (agent_input, mut agent_output) = tokio::io::split(agent_io);
+            let mut lines = BufReader::new(agent_input).lines();
+            let agent = async {
+                let request: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["method"], "session/new");
+                let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
+                agent_output
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let mut client = Client::new(output, input, |_, _| async { Ok(Value::Null) });
+            let ((), opened) = tokio::join!(
+                agent,
+                client.open(Path::new("/project"), None, json!([]), |_| {})
+            );
+            assert_eq!(opened.unwrap_err().message, invalid_message().message);
+        }
     }
 
     #[test]
