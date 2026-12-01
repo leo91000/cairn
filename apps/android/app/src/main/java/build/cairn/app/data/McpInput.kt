@@ -589,6 +589,7 @@ private val OUTPUT_ENVIRONMENT =
         "NODE_DEBUG",
         "NODE_DEBUG_NATIVE",
         "NODE_DISABLE_COLORS",
+        "NODE_NO_WARNINGS",
         "NPM_CONFIG_LOGLEVEL",
         "DOCKER_CLI_HINTS",
     )
@@ -1026,6 +1027,7 @@ private val SECRET_FLAG =
 private val AUTHORIZATION = Regex("authorization:|^bearer\\s", RegexOption.IGNORE_CASE)
 private val FLAG = Regex("^--?([A-Za-z0-9_.-]+)(?:=(.*))?$", RegexOption.DOT_MATCHES_ALL)
 private val KEY_CHARACTERS = Regex("[A-Za-z0-9_.~+%=-]+")
+private val BASE64_KEY_CHARACTERS = Regex("[A-Za-z0-9+/]+={0,2}")
 
 /**
  * A value shaped like a generated key, including JWT and Base64 characters. The manager's anonymous
@@ -1033,7 +1035,8 @@ private val KEY_CHARACTERS = Regex("[A-Za-z0-9_.~+%=-]+")
  */
 private fun looksLikeKey(value: String) =
     value.length >= 20 &&
-        KEY_CHARACTERS.matches(value) &&
+        (KEY_CHARACTERS.matches(value) ||
+            (value.length % 4 == 0 && BASE64_KEY_CHARACTERS.matches(value))) &&
         value.any { it.isDigit() } &&
         value.any { it.isLetter() }
 
@@ -1052,6 +1055,7 @@ fun endpointHoldsSecret(url: String, command: String, args: List<String>): Boole
         urlHoldsSecret(command) ||
         AUTHORIZATION.containsMatchIn(command) ||
         ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(command) ||
+        looksLikeKey(command) ||
         looksLikeKey(command.substringAfterLast('/')) ||
         argumentsHoldSecret(args)
 

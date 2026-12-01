@@ -106,9 +106,10 @@ function hostName(url: string) {
 }
 
 function confidentialNamePart(value: string) {
+  const keyCharacters = /^[\w.~+%=-]+$/.test(value) || (value.length % 4 === 0 && /^[a-z0-9+/]+={0,2}$/i.test(value))
+  const generatedKey = value.length >= 20 && keyCharacters && /[a-z]/i.test(value) && /\d/.test(value)
   return /^[a-z][\w+.-]*:\/\//i.test(value) || /authorization:|^bearer\s/i.test(value)
-    || /^[A-Z_]\w*=/i.test(value)
-    || (/^[\w.~+%=-]{20,}$/.test(value) && /[a-z]/i.test(value) && /\d/.test(value))
+    || /^[A-Z_]\w*=/i.test(value) || generatedKey
 }
 
 function packageArgumentIndex(tokens: string[]) {
@@ -327,7 +328,7 @@ const PROGRAM_ENVIRONMENT = new Set([
   'XDG_RUNTIME_DIR',
 ])
 const PROGRAM_ENVIRONMENT_PREFIXES = ['PYTHON', 'RUBY', 'PERL', 'NODE_', 'LD_', 'LUA_', 'DENO_', 'BUN_', 'NPM_CONFIG_', 'PNPM_', 'YARN_', 'COREPACK_', 'PIP_', 'PIPX_', 'UV_', 'MISE_', 'TS_NODE_', 'GEM_', 'BUNDLE_', 'DOCKER_', 'PODMAN_', 'CONTAINER_', 'CONTAINERS_']
-const OUTPUT_ENVIRONMENT = new Set(['PYTHONUNBUFFERED', 'NODE_DEBUG', 'NODE_DEBUG_NATIVE', 'NODE_DISABLE_COLORS', 'NPM_CONFIG_LOGLEVEL', 'DOCKER_CLI_HINTS'])
+const OUTPUT_ENVIRONMENT = new Set(['PYTHONUNBUFFERED', 'NODE_DEBUG', 'NODE_DEBUG_NATIVE', 'NODE_DISABLE_COLORS', 'NODE_NO_WARNINGS', 'NPM_CONFIG_LOGLEVEL', 'DOCKER_CLI_HINTS'])
 
 export function commandLookupVariable(key: string) {
   const name = key.trim().toUpperCase()

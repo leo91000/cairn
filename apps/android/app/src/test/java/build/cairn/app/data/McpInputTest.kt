@@ -124,6 +124,10 @@ class McpInputTest {
             program("PYTHONUNBUFFERED=0 python -m server"),
             program("PYTHONUNBUFFERED=1 python -m server"),
         )
+        assertEquals(
+            program("NODE_NO_WARNINGS=0 node server.js"),
+            program("NODE_NO_WARNINGS=1 node server.js"),
+        )
         assertFalse(
             program("RUBYPATH=/opt/provider-a ruby -S service-mcp") ==
                 program("RUBYPATH=/opt/provider-b ruby -S service-mcp")
@@ -439,6 +443,8 @@ class McpInputTest {
         assertEquals("Example", command("node --api-key fixture-value example.js").name)
         assertEquals("Node", command("node -- DEMO12345678901234567890").name)
         assertNull(savedMcpPaste("node -- DEMO12345678901234567890"))
+        assertEquals("Node", command("node -- V3dvZGZkbmdwMDM4/x3cN4==").name)
+        assertNull(savedMcpPaste("node -- V3dvZGZkbmdwMDM4/x3cN4=="))
     }
 
     @Test

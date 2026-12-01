@@ -52,6 +52,7 @@ it('distinguishes command programs while allowing flag edits on the same target'
   expect(program('LOG_LEVEL=debug python -m vendor_mcp')).toBe(program('LOG_LEVEL=warn python -m vendor_mcp'))
   expect(program('PYTHONPATH=/opt/fallback PYTHONSAFEPATH= python -m server')).not.toBe(program('PYTHONPATH=/opt/fallback PYTHONSAFEPATH=1 python -m server'))
   expect(program('PYTHONUNBUFFERED=0 python -m server')).toBe(program('PYTHONUNBUFFERED=1 python -m server'))
+  expect(program('NODE_NO_WARNINGS=0 node server.js')).toBe(program('NODE_NO_WARNINGS=1 node server.js'))
   expect(program('RUBYPATH=/opt/provider-a ruby -S service-mcp')).not.toBe(program('RUBYPATH=/opt/provider-b ruby -S service-mcp'))
   expect(program('DOCKER_CONTEXT=alpha docker run -i image/mcp')).not.toBe(program('DOCKER_CONTEXT=beta docker run -i image/mcp'))
   expect(program('DOCKER_HOST=unix:///alpha docker run -i image/mcp')).not.toBe(program('DOCKER_HOST=unix:///beta docker run -i image/mcp'))
@@ -159,6 +160,9 @@ describe('parseMcpInput', () => {
       draft: { name: 'Example' },
     })
     expect(parseMcpInput('node -- DEMO12345678901234567890')).toMatchObject({
+      draft: { name: 'Node' },
+    })
+    expect(parseMcpInput('node -- V3dvZGZkbmdwMDM4/x3cN4==')).toMatchObject({
       draft: { name: 'Node' },
     })
     expect(parseMcpInput('/tmp/abc123def456ghi789jkl012')).toMatchObject({

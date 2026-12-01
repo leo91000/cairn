@@ -457,6 +457,8 @@ class McpModelTest {
         val baselineWithHeader =
             baseline.copy(transport = "stdio", command = "curl", args = attachedHeader)
         assertNull(savedMcpPageEdit(McpPageEdit(baselineWithHeader, draft)))
+        val commandWithKey = command.copy(args = listOf("server.js", "V3dvZGZkbmdwMDM4/x3cN4=="))
+        assertNull(savedMcpPageEdit(McpPageEdit(baseline, commandWithKey)))
     }
 
     @Test
