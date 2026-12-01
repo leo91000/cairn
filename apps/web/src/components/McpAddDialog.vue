@@ -487,10 +487,12 @@ function configNetworkProbe(server: McpDraft) {
 
 function offersAnonymousImport(server: McpDraft) {
   const result = configNetworkProbe(server)
-  return !!result && !server.token && !needsToken(server)
-    && (result.endpointPrivateNetwork === false || (result.endpointPrivateNetwork == null && !result.privateNetwork))
-    && (detectedAuth(result) === 'oauth' || result.privateNetwork || result.registrationPrivateNetwork === true)
-    && result.toolCount != null
+  if (!result || result.toolCount == null || server.token || server.tokenMissing)
+    return false
+
+  const auth = detectedAuth(result)
+  const privateOAuth = result.privateNetwork && result.endpointPrivateNetwork === false
+  return auth !== 'bearer' && (auth === 'oauth' || privateOAuth || result.registrationPrivateNetwork === true)
 }
 
 function usesAnonymousImport(server: McpDraft) {

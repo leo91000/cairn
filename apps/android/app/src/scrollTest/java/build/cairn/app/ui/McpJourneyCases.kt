@@ -1506,6 +1506,68 @@ abstract class McpJourneyCases {
     }
 
     @Test
+    fun anAnonymousImportStillNeedsConsentForAPrivateMcpAddress() {
+        val url = "https://private-catalogue.example.test/mcp"
+        val blocked =
+            ProbeMcpOutput(
+                auth = "none",
+                error = "Private network access is disabled for this connection.",
+                name = "",
+                privateNetwork = true,
+                reachable = false,
+                toolCount = null,
+                endpointPrivateNetwork = true,
+            )
+        val verified = blocked.copy(auth = "oauth", error = "", reachable = true, toolCount = 0)
+        journey("mcps", mcps = listOf(files), prepare = { probes[url] = blocked }) { fixture, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput("""{"mcpServers":{"imported":{"url":"$url"}}}""")
+
+            val networkLabel = "Autoriser le réseau privé pour Imported"
+            val anonymousLabel = "Utiliser Imported sans se connecter"
+            val network = compose.onNodeWithContentDescription(networkLabel)
+            val anonymous = compose.onNodeWithContentDescription(anonymousLabel)
+            val add = compose.onNodeWithText("Ajouter le MCP")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodesWithContentDescription(networkLabel)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            add.assertIsNotEnabled()
+            fixture.probes[url] = verified
+            network.performScrollTo().performClick()
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodesWithContentDescription(anonymousLabel)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            anonymous.performScrollTo().performClick()
+            fixture.probes[url] = blocked
+            network.performScrollTo().performClick()
+            add.assertIsNotEnabled()
+            fixture.probes[url] = verified
+            network.performScrollTo().performClick()
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter le MCP") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            add.performClick()
+            waitForWrite(fixture, "POST /mcps")
+            val created = fixture.bodies("POST /mcps").single()
+            assertEquals(JsonPrimitive("none"), created["auth"])
+            assertEquals(JsonPrimitive(true), created["allowPrivateNetwork"])
+        }
+    }
+
+    @Test
     fun aPublicTokenDoesNotNeedPrivateAccessForAnOAuthProvider() {
         val url = "https://mixed-auth.example.test/direct"
         val imported = "https://mixed-auth.example.test/imported"

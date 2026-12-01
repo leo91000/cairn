@@ -184,8 +184,9 @@ and the form asks the owner to inspect the list before continuing. The web keeps
 across a reload. Imported command arguments must be an array of strings on both clients.
 Both clients distinguish a private MCP address from a private OAuth provider, so choosing
 a bearer token for a public MCP does not require access to unused OAuth endpoints.
-An imported server with an anonymously verified public catalogue also offers a per-row
-choice to add it without OAuth sign-in.
+An imported server whose catalogue responds without credentials offers a per-row choice
+to add it without OAuth sign-in when the probe also identifies OAuth. A private MCP address
+still requires the user to allow private network access for that row.
 Both clients inspect at most four pasted servers at a time and identify rows whose
 sign-in check was unavailable.
 Each row uses the current probe result when its create starts. Retries reuse their

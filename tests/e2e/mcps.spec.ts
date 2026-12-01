@@ -719,6 +719,47 @@ test('an import can stay anonymous after verifying an empty public tools catalog
   expect(saved.find(item => item.url === url)).toMatchObject({ auth: 'none', allowPrivateNetwork: false })
 })
 
+test('an anonymous import still needs consent for a private MCP address', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.route('**/mcps/probe', (route) => {
+    const allowed = route.request().postDataJSON().allowPrivateNetwork
+    return route.fulfill({
+      json: {
+        auth: allowed ? 'oauth' : 'none',
+        error: allowed ? '' : 'Private network access is disabled for this connection.',
+        name: '',
+        privateNetwork: true,
+        endpointPrivateNetwork: true,
+        reachable: allowed,
+        toolCount: allowed ? 0 : null,
+      },
+    })
+  })
+  await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const url = 'https://private-catalogue.example.test/mcp'
+  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({ mcpServers: { imported: { url } } }))
+
+  const network = dialog.getByRole('switch', { name: 'Allow private network for Imported' })
+  const anonymous = dialog.getByRole('switch', { name: 'Use Imported without signing in' })
+  const add = dialog.getByRole('button', { name: 'Add MCP', exact: true })
+  await expect(add).toBeDisabled()
+  await network.check()
+  await anonymous.check()
+  await network.uncheck()
+  await expect(add).toBeDisabled()
+  await network.check()
+  await expect(anonymous).toBeChecked()
+  await add.click()
+  await expect(dialog).toBeHidden()
+
+  const saved = await workspace.api('/api/mcps') as { url: string }[]
+  expect(saved.find(item => item.url === url)).toMatchObject({ auth: 'none', allowPrivateNetwork: true })
+})
+
 test('batch probes leave relay capacity available and report unavailable checks', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const release = Promise.withResolvers<void>()
