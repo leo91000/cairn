@@ -525,8 +525,11 @@ fn processes() -> Vec<(i32, i32, i32)> {
         .collect()
 }
 
-/// The process groups of `root` and every live descendant, root first.
-fn tree_groups(root: i32, processes: &[(i32, i32, i32)]) -> Vec<i32> {
+pub(super) fn process_tree(root: i32) -> Vec<i32> {
+    tree_members(root, &processes())
+}
+
+fn tree_members(root: i32, processes: &[(i32, i32, i32)]) -> Vec<i32> {
     let mut members = vec![root];
     let mut index = 0;
     while index < members.len() {
@@ -539,9 +542,14 @@ fn tree_groups(root: i32, processes: &[(i32, i32, i32)]) -> Vec<i32> {
         members.extend(children);
         index += 1;
     }
+    members
+}
+
+/// The process groups of `root` and every live descendant, root first.
+fn tree_groups(root: i32, processes: &[(i32, i32, i32)]) -> Vec<i32> {
     let mut groups = vec![root];
-    for member in &members {
-        if let Some((_, _, group)) = processes.iter().find(|(pid, _, _)| pid == member)
+    for member in tree_members(root, processes) {
+        if let Some((_, _, group)) = processes.iter().find(|(pid, _, _)| *pid == member)
             && *group > 1
             && !groups.contains(group)
         {
@@ -1142,8 +1150,6 @@ async fn execute(
             message = RESUME_SAVED_ACP.into();
             attachments = json!([]);
         }
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         // AGY_ERROR reports a terminal failure. Read in submission order so a
         // queued message's failure cannot overwrite the preceding result.
@@ -1173,16 +1179,9 @@ async fn execute(
         // Keep partial lines even as the execution polls its inbox and timers.
         let (line_tx, mut lines) = mpsc::channel::<Result<String>>(64);
         let (transport, reader) = if use_acp {
-            let opened = acp::Session::open(
-                stdin,
-                stdout,
-                &home,
-                &plan,
-                &credentials,
-                mode,
-                &conversation,
-            )
-            .await;
+            let opened =
+                acp::Session::open(&mut child, &home, &plan, &credentials, mode, &conversation)
+                    .await;
             let session = match opened {
                 Ok(session) => session,
                 Err(error) => {
@@ -1198,6 +1197,8 @@ async fn execute(
             receipt.acp = true;
             (Transport::Acp(Box::new(session)), None)
         } else {
+            let stdin = child.stdin.take().unwrap();
+            let stdout = child.stdout.take().unwrap();
             let reader = tokio::spawn(async move {
                 let mut stdout = BufReader::new(stdout);
                 while let Some(line) = read_line(&mut stdout).await.transpose() {
@@ -1390,8 +1391,7 @@ async fn await_paid_init(
             }
             return turn.initialize(&event).await;
         }
-        let (error, _) = receive_provider_error(errors).await;
-        if let Some(error) = error {
+        if let Some(error) = receive_provider_error(errors).await.error {
             if session_not_found(&error, &turn.conversation) {
                 return Err(unavailable_session());
             }
@@ -1409,25 +1409,31 @@ async fn await_paid_init(
 
 type ProviderDiagnostic = std::result::Result<Value, ()>;
 
-async fn receive_provider_error(
-    errors: &mut mpsc::Receiver<ProviderDiagnostic>,
-) -> (Option<Value>, bool) {
+#[derive(Default)]
+struct DiagnosticRead {
+    error: Option<Value>,
+    damaged: bool,
+    timed_out: bool,
+}
+
+async fn receive_provider_error(errors: &mut mpsc::Receiver<ProviderDiagnostic>) -> DiagnosticRead {
     // A result may precede its separate stderr frame. A terminal frame is
     // optional and inherited pipes can stay open, so bound the wait.
-    let mut complete = true;
+    let mut damaged = false;
     let diagnostic = tokio::time::timeout(Duration::from_secs(1), async {
         while let Some(diagnostic) = errors.recv().await {
             match diagnostic {
                 Ok(error) => return Some(error),
-                Err(()) => complete = false,
+                Err(()) => damaged = true,
             }
         }
         None
     })
     .await;
-    match diagnostic {
-        Ok(error) => (error, complete),
-        Err(_) => (None, false),
+    DiagnosticRead {
+        timed_out: diagnostic.is_err(),
+        error: diagnostic.ok().flatten(),
+        damaged,
     }
 }
 
@@ -1453,8 +1459,8 @@ async fn drive_acp(
             }
             message = session.receive() => {
                 let Some(message) = message? else {
-                    let (diagnostic, _) = receive_provider_error(errors).await;
-                    return turn.report_failure(diagnostic.as_ref(), "", true, Refusal::Unknown).await;
+                    let diagnostic = receive_provider_error(errors).await;
+                    return turn.report_failure(diagnostic.error.as_ref(), "", true, Refusal::Unknown).await;
                 };
                 for event in session.events(message).await? {
                     match event {
@@ -1467,15 +1473,16 @@ async fn drive_acp(
                             turn.on_step(&step).await?;
                         }
                         acp::Event::Result { result, diagnostic } => {
-                            let (structured, complete) = if result["status"] == "ERROR" {
+                            let structured = if result["status"] == "ERROR" {
                                 receive_provider_error(errors).await
                             } else {
-                                (None, true)
+                                DiagnosticRead::default()
                             };
                             // The result text still carries any corroborated warning.
                             // Prefer the provider's structured veto and retry delay.
-                            let complete = complete || diagnostic.is_some();
-                            let error = structured.or(diagnostic);
+                            let complete = !structured.damaged
+                                && (!structured.timed_out || diagnostic.is_some());
+                            let error = structured.error.or(diagnostic);
                             let finished = turn.on_result(&result, error.as_ref(), complete).await?;
                             if turn.renew {
                                 return Ok(Outcome::Renew);
@@ -1528,7 +1535,7 @@ async fn drive(
                     };
                     turn.group.exited();
                     if first_error.is_none() {
-                        first_error = receive_provider_error(errors).await.0;
+                        first_error = receive_provider_error(errors).await.error;
                     }
                     return match &first_error {
                         Some(error) if session_not_found(error, &turn.conversation) => Err(unavailable_session()),
@@ -1550,13 +1557,14 @@ async fn drive(
                     "init" => turn.initialize(&event).await?,
                     "step_update" => turn.on_step(&event["step_update"]).await?,
                     "result" => {
-                        let (error, diagnostic_complete) = if event["result"]["status"] == "ERROR" {
+                        let diagnostic = if event["result"]["status"] == "ERROR" {
                             receive_provider_error(errors).await
                         } else {
-                            (None, true)
+                            DiagnosticRead::default()
                         };
                         // A delayed diagnostic may prohibit replay or require a longer wait.
-                        if turn.on_result(&event["result"], error.as_ref(), stdout_complete && diagnostic_complete).await? {
+                        let complete = stdout_complete && !diagnostic.damaged && !diagnostic.timed_out;
+                        if turn.on_result(&event["result"], diagnostic.error.as_ref(), complete).await? {
                             turn.poll_inbox().await?;
                             if turn.unanswered.is_empty() {
                                 turn.complete().await?;

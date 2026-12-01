@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -18,7 +25,12 @@ async function main() {
   else {
     const lines = createInterface({ input: process.stdin })
     const send = frame => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`)
+    const warning = 'Error 429, Message: Synthetic refusal, Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo reason:MODEL_CAPACITY_EXHAUSTED]]'
+    const record = `E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ${warning}\n`
+    const directory = path.join(os.homedir(), '.gemini/antigravity-cli/log')
+    const unrelated = path.join(directory, `acp-worker-unrelated-${process.pid}.log`)
     let sessionId
+    let log
 
     for await (const line of lines) {
       const request = JSON.parse(line)
@@ -28,6 +40,13 @@ async function main() {
       }
       else if (['session/new', 'session/resume', 'session/load'].includes(request.method)) {
         sessionId = request.params.sessionId ?? randomUUID()
+        mkdirSync(directory, { recursive: true })
+        if (log === undefined) {
+          log = openSync(path.join(directory, `acp-worker-fixture-${process.pid}.log`), 'a')
+          writeSync(log, record)
+          writeFileSync(unrelated, '')
+        }
+
         respond({
           sessionId,
           models: {
@@ -45,19 +64,26 @@ async function main() {
         else if (text.includes('fixture:wrong-acp-id')) {
           send({ id: request.id + 1, result: { stopReason: 'end_turn' } })
         }
-        else if (text.includes('fixture:structured-acp-refusal')) {
-          const warning = 'Error 429, Message: Synthetic refusal, Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo reason:MODEL_CAPACITY_EXHAUSTED]]'
-          const directory = path.join(os.homedir(), '.gemini/antigravity-cli/log')
-          mkdirSync(directory, { recursive: true })
-          writeFileSync(path.join(directory, `acp-worker-fixture-${process.pid}.log`), `E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ${warning}\n`)
-          process.stderr.write(`AGY_ERROR: ${JSON.stringify({
-            error_code: 429,
-            status: 'RESOURCE_EXHAUSTED',
-            reason: 'MODEL_CAPACITY_EXHAUSTED',
-            retryable: false,
-            retryDelay: '21s',
-            error_id: '13fc9f67-e977-4cf5-b873-ea8da69cc5ec',
-          })}\n`)
+        else {
+          if (text.includes('fixture:structured-acp-refusal')) {
+            writeSync(log, record)
+            process.stderr.write(`AGY_ERROR: ${JSON.stringify({
+              error_code: 429,
+              status: 'RESOURCE_EXHAUSTED',
+              reason: 'MODEL_CAPACITY_EXHAUSTED',
+              retryable: false,
+              retryDelay: '21s',
+              error_id: '13fc9f67-e977-4cf5-b873-ea8da69cc5ec',
+            })}\n`)
+          }
+          else if (text.includes('fixture:damaged-acp-diagnostic')) {
+            writeSync(log, record)
+            process.stderr.write('AGY_ERROR: malformed diagnostic\n')
+          }
+          else if (text.includes('fixture:unrelated-acp-warning')) {
+            appendFileSync(unrelated, record)
+          }
+
           send({
             method: 'session/update',
             params: {
@@ -74,6 +100,10 @@ async function main() {
       else if (typeof request.id === 'number') {
         respond({})
       }
+    }
+
+    if (log !== undefined) {
+      closeSync(log)
     }
   }
 }

@@ -221,7 +221,6 @@ impl Task {
         )
         .await?;
         let mut group = Group::of(&child);
-        let stdin = child.stdin.take().unwrap();
         // An undrained stderr pipe would block `agy` once it fills.
         let mut stderr = child.stderr.take().unwrap();
         let drain = tokio::spawn(async move {
@@ -230,11 +229,12 @@ impl Task {
         let prompt = format!(
             "Side question about this conversation. Answer briefly from the conversation so far. Tools are unavailable, and neither the question nor the answer is added to the conversation.\n\n{question}"
         );
-        let stdout = child.stdout.take().unwrap();
         let outcome = if use_acp {
-            self.acp_answer(stdin, stdout, &home, &credentials, &prompt)
+            self.acp_answer(&mut child, &home, &credentials, &prompt)
                 .await
         } else {
+            let stdin = child.stdin.take().unwrap();
+            let stdout = child.stdout.take().unwrap();
             headless_answer(stdin, stdout, &prompt).await
         };
         group.stop();
@@ -245,15 +245,13 @@ impl Task {
 
     async fn acp_answer(
         &self,
-        stdin: tokio::process::ChildStdin,
-        stdout: tokio::process::ChildStdout,
+        child: &mut tokio::process::Child,
         home: &Path,
         credentials: &Value,
         prompt: &str,
     ) -> Result<String> {
         let mut session = super::acp::Session::open(
-            stdin,
-            stdout,
+            child,
             home,
             &self.plan,
             credentials,

@@ -5,7 +5,7 @@ use crate::{
     rpc::jsonrpc::{self, Frame, Message as Wire},
 };
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{future::Future, path::Path, pin::Pin, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::mpsc,
@@ -15,6 +15,12 @@ use tokio::{
 const MAX_LINE: u64 = 16_000_000;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(super) type RequestResult = std::result::Result<Value, jsonrpc::ErrorObject>;
+
+type RequestFuture = Pin<Box<dyn Future<Output = RequestResult> + Send>>;
+
+type RequestHandler = Box<dyn FnMut(String, Value) -> RequestFuture + Send>;
+
 pub(super) enum Message {
     Reply {
         id: u64,
@@ -23,6 +29,7 @@ pub(super) enum Message {
     Request {
         id: Value,
         method: String,
+        params: Value,
     },
     Update {
         session_id: String,
@@ -37,10 +44,18 @@ pub(super) struct Client<W> {
     reader: JoinHandle<()>,
     next_id: u64,
     capabilities: Value,
+    handle_request: RequestHandler,
 }
 
 impl<W: AsyncWrite + Unpin> Client<W> {
-    pub fn new(output: W, input: impl AsyncRead + Unpin + Send + 'static) -> Self {
+    pub fn new<F>(
+        output: W,
+        input: impl AsyncRead + Unpin + Send + 'static,
+        mut handle_request: impl FnMut(String, Value) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: Future<Output = RequestResult> + Send + 'static,
+    {
         let (sender, receiver) = mpsc::channel(64);
         // Keep partial lines even when the caller alternates between its own inbox
         // and protocol traffic. Bound each frame and the queue independently.
@@ -75,17 +90,20 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             reader,
             next_id: 0,
             capabilities: Value::Null,
+            handle_request: Box::new(move |method, params| {
+                Box::pin(handle_request(method, params))
+            }),
         }
     }
 
-    pub async fn initialize(&mut self) -> Result<()> {
+    pub async fn initialize(&mut self, client_capabilities: &Value) -> Result<()> {
         let result = self
             .call(
                 "initialize",
                 json!({
                     "protocolVersion": 1,
                     "clientInfo": { "name": "cairn", "title": "Cairn" },
-                    "clientCapabilities": {},
+                    "clientCapabilities": client_capabilities,
                 }),
             )
             .await?;
@@ -179,7 +197,9 @@ impl<W: AsyncWrite + Unpin> Client<W> {
                         });
                     }
                     Message::Reply { .. } => return Err(invalid_message()),
-                    Message::Request { id, method } => self.deny(id, &method).await?,
+                    Message::Request { id, method, params } => {
+                        self.respond(id, method, params).await?;
+                    }
                     Message::Update { .. } | Message::Notification => {}
                 }
             }
@@ -211,22 +231,12 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         .await
     }
 
-    pub async fn deny(&mut self, id: Value, method: &str) -> Result<()> {
-        if method == "session/request_permission" {
-            self.send(Frame::strict(Wire::Result {
-                id,
-                result: json!({ "outcome": { "outcome": "cancelled" } }),
-            }))
-            .await
-        } else {
-            self.send(Frame::error(
-                id,
-                jsonrpc::METHOD_NOT_FOUND,
-                "Method not supported by this client.",
-                None,
-            ))
-            .await
-        }
+    pub async fn respond(&mut self, id: Value, method: String, params: Value) -> Result<()> {
+        let response = match (self.handle_request)(method, params).await {
+            Ok(result) => Wire::Result { id, result },
+            Err(error) => Wire::Error { id, error },
+        };
+        self.send(Frame::strict(response)).await
     }
 
     pub async fn receive(&mut self) -> Result<Option<Message>> {
@@ -267,6 +277,7 @@ fn decode(mut value: Value) -> Result<Message> {
             return Ok(Message::Request {
                 id: id.clone(),
                 method: method.into(),
+                params: value["params"].take(),
             });
         }
         if method == "session/update" {
@@ -305,11 +316,16 @@ mod tests {
             "args": [],
             "env": [],
         }]);
-        let mut client = Client::new(output, input);
+        let mut client = Client::new(output, input, |method, params| async move {
+            assert_eq!(method, "session/request_permission");
+            assert_eq!(params["options"][0]["optionId"], "reject");
+            Ok(json!({ "outcome": { "outcome": "selected", "optionId": "reject" } }))
+        });
         let test_agent = async {
             let request: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(request["method"], "initialize");
+            assert_eq!(request["params"]["clientCapabilities"]["terminal"], true);
             let reply = json!({
                 "jsonrpc": "2.0",
                 "id": request["id"],
@@ -325,6 +341,24 @@ mod tests {
             assert_eq!(request["method"], "session/load");
             assert_eq!(request["params"]["sessionId"], "saved-session");
             assert_eq!(request["params"]["mcpServers"], servers);
+            let permission = json!({
+                "jsonrpc": "2.0",
+                "id": "permission",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "saved-session",
+                    "toolCall": { "toolCallId": "probe" },
+                    "options": [{ "optionId": "reject", "kind": "reject_once" }],
+                },
+            });
+            agent_output
+                .write_all(format!("{permission}\n").as_bytes())
+                .await
+                .unwrap();
+            let decision: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(decision["id"], "permission");
+            assert_eq!(decision["result"]["outcome"]["optionId"], "reject");
             let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
             agent_output
                 .write_all(format!("{reply}\n").as_bytes())
@@ -332,7 +366,10 @@ mod tests {
                 .unwrap();
         };
         let attached = async {
-            client.initialize().await.unwrap();
+            client
+                .initialize(&json!({ "terminal": true }))
+                .await
+                .unwrap();
             client
                 .open(
                     Path::new("/project"),

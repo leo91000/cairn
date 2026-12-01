@@ -1295,6 +1295,48 @@ async fn corroborated_acp_refusals_keep_structured_retry_veto_and_delay() {
 }
 
 #[tokio::test]
+async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:damaged-acp-diagnostic",
+    );
+
+    let (result, events) = run(&s, input).await;
+
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_model_capacity")
+    );
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    assert_eq!(failure["error"]["automaticRecovery"], false);
+    assert_eq!(failure["error"]["requiresFreshInput"], true);
+}
+
+#[tokio::test]
+async fn stale_or_unrelated_acp_records_do_not_turn_answer_text_into_a_refusal() {
+    for prompt in ["fixture:stale-acp-warning", "fixture:unrelated-acp-warning"] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", prompt)).await;
+
+        result.unwrap();
+        assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+        assert!(!events.iter().any(|e| e["type"] == "turn.failed"));
+        assert!(
+            std::fs::read_to_string(root.path().join("result.md"))
+                .unwrap()
+                .contains("Synthetic refusal")
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_disk_notice_keeps_explicit_resume_available_after_quota_refusal() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;

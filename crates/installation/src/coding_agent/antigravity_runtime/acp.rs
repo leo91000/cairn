@@ -1,8 +1,9 @@
 use super::{GEMINI, GOOGLE_CLOUD, hook::Mode, turn};
 use crate::{
     attachments,
-    coding_agent::acp::{Client, Message},
+    coding_agent::acp::{Client, Message, RequestResult},
     error::{Error, Result},
+    rpc::jsonrpc::{self, ErrorObject},
     validation::text,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -11,12 +12,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
-    process::{ChildStdin, ChildStdout},
+    process::{Child, ChildStdin},
 };
 
 const EXECUTOR_WARNING: &str = "\n⚠ agent executor error: ";
@@ -55,8 +57,12 @@ pub(super) struct Session {
     pub id: String,
     pending: Option<Prompt>,
     next_step: i64,
-    log_directory: PathBuf,
-    previous_logs: HashSet<PathBuf>,
+    logs: Vec<WorkerLog>,
+}
+
+struct WorkerLog {
+    file: tokio::fs::File,
+    offset: Option<u64>,
 }
 
 struct Prompt {
@@ -69,8 +75,7 @@ struct Prompt {
 
 impl Session {
     pub async fn open(
-        stdin: ChildStdin,
-        stdout: ChildStdout,
+        child: &mut Child,
         home: &Path,
         plan: &Value,
         credentials: &Value,
@@ -78,9 +83,18 @@ impl Session {
         previous: &str,
     ) -> Result<Self> {
         let log_directory = home.join(".gemini/antigravity-cli/log");
-        let previous_logs = worker_logs(&log_directory).await;
-        let mut client = Client::new(stdin, stdout);
-        client.initialize().await?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::bad_gateway("Missing Antigravity input pipe."))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::bad_gateway("Missing Antigravity output pipe."))?;
+        let mut client = Client::new(stdin, stdout, |method, params| async move {
+            reject_request(&method, &params)
+        });
+        client.initialize(&json!({})).await?;
         // A consumer lease is already written to the private native HOME.
         // Calling authenticate for it would start a fresh browser sign-in.
         let auth_method = match text(credentials, "kind") {
@@ -93,6 +107,7 @@ impl Session {
                 .call("authenticate", json!({ "methodId": method }))
                 .await?;
         }
+        let previous_logs = worker_paths(&log_directory).await;
         let cwd = Path::new(text(plan, "cwd"));
         let session = client
             // The private native MCP configuration preserves enabledTools as well
@@ -147,13 +162,16 @@ impl Session {
                 )
                 .await?;
         }
+        let logs = match child.id().and_then(|id| i32::try_from(id).ok()) {
+            Some(root) => open_worker_logs(&log_directory, root, &previous_logs).await,
+            None => Vec::new(),
+        };
         Ok(Self {
             client,
             id,
             pending: None,
             next_step: 0,
-            log_directory,
-            previous_logs,
+            logs,
         })
     }
 
@@ -190,6 +208,14 @@ impl Session {
         if prompt.is_empty() {
             return Err(Error::bad("Give Antigravity a message or attachment."));
         }
+        for log in &mut self.logs {
+            log.offset = log
+                .file
+                .metadata()
+                .await
+                .ok()
+                .map(|metadata| metadata.len());
+        }
         let id = self.client.prompt(&self.id, prompt).await?;
         self.next_step += 1;
         self.pending = Some(Prompt {
@@ -212,7 +238,9 @@ impl Session {
 
     pub async fn events(&mut self, message: Message) -> Result<Vec<Event>> {
         match message {
-            Message::Request { id, method } => self.client.deny(id, &method).await?,
+            Message::Request { id, method, params } => {
+                self.client.respond(id, method, params).await?;
+            }
             Message::Update { session_id, update } if session_id == self.id => {
                 let Some(prompt) = &mut self.pending else {
                     return Ok(Vec::new());
@@ -323,12 +351,11 @@ impl Session {
         Ok(Vec::new())
     }
 
-    async fn confirm_executor_error(&self, warning: &str) -> bool {
-        // Inspect only this launch's ACP worker logs, never previous runs or
-        // model text alone. In particular, text cannot authorize a paid retry.
-        let logs = worker_logs(&self.log_directory).await;
-        for path in logs.difference(&self.previous_logs) {
-            if log_contains_error(path, warning).await {
+    async fn confirm_executor_error(&mut self, warning: &str) -> bool {
+        for log in &mut self.logs {
+            if let Some(offset) = log.offset
+                && log_contains_error(&mut log.file, offset, warning).await
+            {
                 return true;
             }
         }
@@ -336,7 +363,36 @@ impl Session {
     }
 }
 
-async fn worker_logs(directory: &Path) -> HashSet<PathBuf> {
+fn reject_request(method: &str, params: &Value) -> RequestResult {
+    if method != "session/request_permission" {
+        return Err(ErrorObject {
+            code: jsonrpc::METHOD_NOT_FOUND,
+            message: "Method not supported by this client.".into(),
+            data: None,
+        });
+    }
+
+    let options = params["options"].as_array();
+    let rejected = ["reject_once", "reject_always"]
+        .into_iter()
+        .find_map(|kind| {
+            options.into_iter().flatten().find_map(|option| {
+                (option["kind"] == kind)
+                    .then(|| option["optionId"].as_str())
+                    .flatten()
+            })
+        });
+    if let Some(option) = rejected {
+        return Ok(json!({ "outcome": { "outcome": "selected", "optionId": option } }));
+    }
+    Err(ErrorObject {
+        code: -32602,
+        message: "The permission request has no reject option.".into(),
+        data: None,
+    })
+}
+
+async fn worker_paths(directory: &Path) -> HashSet<PathBuf> {
     let mut paths = HashSet::new();
     if let Ok(mut entries) = tokio::fs::read_dir(directory).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
@@ -350,27 +406,82 @@ async fn worker_logs(directory: &Path) -> HashSet<PathBuf> {
     paths
 }
 
-async fn log_contains_error(path: &Path, warning: &str) -> bool {
-    async fn read(path: &Path) -> std::io::Result<String> {
+/// Pin only logs open by our native processes before any prompt can run tools.
+async fn open_worker_logs(
+    directory: &Path,
+    root: i32,
+    previous: &HashSet<PathBuf>,
+) -> Vec<WorkerLog> {
+    let processes = tokio::task::spawn_blocking(move || turn::process_tree(root))
+        .await
+        .unwrap_or_default();
+    let paths = worker_paths(directory).await;
+    let mut logs = Vec::new();
+    for path in paths.difference(previous) {
+        let Some(pid) = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once('-'))
+            .and_then(|(_, pid)| pid.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if !processes.contains(&pid) {
+            continue;
+        }
+        if let Some(file) = open_owned_log(path, pid).await {
+            logs.push(WorkerLog { file, offset: None });
+        }
+    }
+    logs
+}
+
+async fn open_owned_log(path: &Path, pid: i32) -> Option<tokio::fs::File> {
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+        .ok()?;
+    let metadata = file
+        .metadata()
+        .await
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    let mut fds = tokio::fs::read_dir(format!("/proc/{pid}/fd")).await.ok()?;
+    while let Ok(Some(fd)) = fds.next_entry().await {
+        if tokio::fs::metadata(fd.path())
+            .await
+            .is_ok_and(|opened| opened.dev() == metadata.dev() && opened.ino() == metadata.ino())
+        {
+            return Some(file);
+        }
+    }
+    None
+}
+
+async fn log_contains_error(file: &mut tokio::fs::File, offset: u64, warning: &str) -> bool {
+    async fn read(file: &mut tokio::fs::File, offset: u64) -> std::io::Result<String> {
         const LIMIT: u64 = 128 * 1024;
-        let mut file = tokio::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .await?;
-        let metadata = file.metadata().await?;
-        if !metadata.is_file() {
+        let end = file.metadata().await?.len();
+        if end <= offset {
             return Ok(String::new());
         }
-        file.seek(std::io::SeekFrom::Start(
-            metadata.len().saturating_sub(LIMIT),
-        ))
-        .await?;
+        let start = offset.max(end.saturating_sub(LIMIT));
+        file.seek(std::io::SeekFrom::Start(start)).await?;
         let mut content = Vec::new();
-        file.take(LIMIT).read_to_end(&mut content).await?;
-        Ok(String::from_utf8_lossy(&content).into_owned())
+        file.take(end - start).read_to_end(&mut content).await?;
+        let content = if start > offset {
+            content
+                .splitn(2, |&byte| byte == b'\n')
+                .nth(1)
+                .unwrap_or_default()
+        } else {
+            &content
+        };
+        Ok(String::from_utf8_lossy(content).into_owned())
     }
-    read(path)
+    read(file, offset)
         .await
         .is_ok_and(|content| worker_log_matches(&content, warning))
 }

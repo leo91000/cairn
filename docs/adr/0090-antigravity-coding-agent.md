@@ -164,8 +164,10 @@ Gemini API constitue aussi un refus de quota confirmé.
 
 Pour un refus temporaire de capacité ou une limite de débit, Cairn conserve les
 champs de diagnostic validés d'`AGY_ERROR`. Si ACP remonte l'erreur dans un
-fragment de réponse, Cairn demande une confirmation exacte dans le journal du
-worker lancé pour cette exécution avant de classifier le refus. Cairn suit la reprise bornée d'un tour
+fragment de réponse, Cairn vérifie l'entrée dans un journal ouvert par un
+processus d'Antigravity de cette session et lit les octets écrits pendant le
+prompt. Un diagnostic structuré endommagé conserve son effet sur la décision de
+relance. Cairn suit la reprise bornée d'un tour
 confirmé en échec. Une relance automatique attend au moins le délai fournisseur
 et la fin de l'exécution précédente. Seul un refus confirmé avant une réponse
 ou un appel d'outil permet une reprise automatique. Un tour où un message de
