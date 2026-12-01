@@ -417,20 +417,16 @@ internal fun PollMcpConnections(
             settled = vm.mcpSignIn.value?.takeIf { it.pollKey === attempt?.pollKey }
             val outcome = settled?.outcome
             if (
-                outcome != null &&
+                outcome?.result == McpSignIn.Result.MISSING &&
                     pageConnectionId != null &&
                     outcome.connectionId != pageConnectionId
             ) {
-                vm.takeMcpSignInOutcome(settled)?.let {
-                    // A missing connection's warning must stay on this page. The MCP list
-                    // may still display that connection if the user returns during the read.
-                    if (it.result == McpSignIn.Result.MISSING)
-                        onSignInOutcome(
-                            "L’autorisation OAuth de l’autre MCP n’est plus disponible." to
-                                NoticeTone.WARNING
-                        )
-                    else vm.notify(it.result.notice().first)
-                }
+                // This warning stays on the current page while the list may still be stale.
+                if (vm.takeMcpSignInOutcome(settled) != null)
+                    onSignInOutcome(
+                        "L’autorisation OAuth de l’autre MCP n’est plus disponible." to
+                            NoticeTone.WARNING
+                    )
                 settled = null
             }
             listApplied = vm.refreshMcps()
@@ -447,13 +443,16 @@ internal fun PollMcpConnections(
         }
 
         val outcome = vm.takeMcpSignInOutcome(settled) ?: return@Poll
-        if (
-            listApplied &&
-                outcome.result != McpSignIn.Result.MISSING &&
-                vm.state.value.mcps.none { it.id == outcome.connectionId }
-        )
-            return@Poll
-        onSignInOutcome(outcome.result.notice())
+        if (listApplied && outcome.result != McpSignIn.Result.MISSING) {
+            val current = vm.state.value.mcps.find { it.id == outcome.connectionId } ?: return@Poll
+            val signedIn = current.signedIn ?: (current.state == "connected")
+            if (outcome.result == McpSignIn.Result.CONNECTED && !signedIn) return@Poll
+        }
+
+        val notice = outcome.result.notice()
+        if (pageConnectionId == null || pageConnectionId == outcome.connectionId)
+            onSignInOutcome(notice)
+        else vm.notify(notice.first)
     }
 }
 

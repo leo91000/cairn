@@ -445,7 +445,11 @@ abstract class McpJourneyCases {
                                 action == "callback" && fixture.holdCallback ->
                                     wireJson.encodeToString(McpConnectionStatus(true, null))
                                 action == "callback" -> {
-                                    fixture.mcps[index] = current.copy(state = "connected")
+                                    fixture.mcps[index] =
+                                        current.copy(
+                                            state = "connected",
+                                            signedIn = current.signedIn?.let { true },
+                                        )
                                     fixture.holdNextListAfterCallback()
                                     wireJson.encodeToString(McpConnectionStatus(false, "connected"))
                                 }
@@ -456,6 +460,8 @@ abstract class McpJourneyCases {
                                             envKeys = emptyList(),
                                             hasToken = false,
                                             hasClientSecret = false,
+                                            signedIn = current.signedIn?.let { false },
+                                            state = "untested",
                                             revision = current.revision + 1,
                                         )
                                     wireJson.encodeToString(
@@ -1228,6 +1234,46 @@ abstract class McpJourneyCases {
                 held.release.countDown()
                 assertNull(model.mcpSignIn.value?.outcome)
                 compose.onNodeWithText("MCP connecté.").assertDoesNotExist()
+            } finally {
+                held.release.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun anotherConnectionPageReconcilesACompletedSignInBeforePostingTheNotice() {
+        val held = HeldMcpList()
+        journey(
+            "mcps",
+            mcps = listOf(linear, notes),
+            prepare = {
+                holdCallback = true
+                holdListAfterCallback = held
+            },
+        ) { fixture, _ ->
+            try {
+                waitForTag("mcp-${linear.id}")
+                compose.onNodeWithText("Se connecter").performClick()
+                waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+                compose.onNodeWithTag("mcp-${notes.id}").performClick()
+                waitForTag("mcp-page")
+
+                fixture.holdCallback = false
+                compose.waitUntil(15000) { held.started.get() }
+                assertNull(model.state.value.notice)
+
+                val revision = linear.revision + 1
+                fixture.mcps.replaceAll { mcp ->
+                    if (mcp.id == linear.id)
+                        mcp.copy(signedIn = false, state = "untested", revision = revision)
+                    else mcp
+                }
+                compose.runOnIdle { model.fenceMcpRefresh() }
+                held.release.countDown()
+                compose.waitUntil(15000) {
+                    model.state.value.mcps.any { it.id == linear.id && it.revision == revision }
+                }
+                assertNull(model.state.value.notice)
             } finally {
                 held.release.countDown()
             }
