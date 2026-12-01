@@ -800,6 +800,8 @@ mod tests {
 
     #[tokio::test]
     async fn retained_credit_survives_controller_restart_but_not_a_journal_replacement() {
+        use cairn_block_storage::Disk;
+
         let state = tempfile::tempdir().unwrap();
         let (run, attempt) = (crate::config::id(), crate::config::id());
         let directory = crate::storage::environment::directory(state.path(), &run)
