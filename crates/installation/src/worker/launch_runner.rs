@@ -214,15 +214,10 @@ impl Execution<'_> {
         )?;
         chat["runId"] = self.id.clone().into();
         chat["attemptId"] = self.attempt_id.clone().into();
-        if self.provider == Provider::Antigravity && chat["execution"]["recovery"] == true {
-            let message = text(&chat["execution"], "messageId");
-            let never_started = self
-                .checkpoint
-                .read(|saved| saved.antigravity_turn_never_started(message))
+        if self.provider == Provider::Antigravity {
+            self.checkpoint
+                .read(|saved| saved.authorize_unstarted_antigravity_input(&mut chat))
                 .await;
-            if never_started {
-                chat["antigravityInputNeverStarted"] = true.into();
-            }
         }
         if self.provider == Provider::Antigravity
             && resume.is_some()

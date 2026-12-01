@@ -546,6 +546,15 @@ impl RunCheckpoint {
             .map_or(self.launched == Some(false), |turn| turn != message)
     }
 
+    pub(super) fn authorize_unstarted_antigravity_input(&self, plan: &mut Value) {
+        let execution = &plan["execution"];
+        if execution["recovery"] == true
+            && self.antigravity_turn_never_started(crate::validation::text(execution, "messageId"))
+        {
+            plan["antigravityInputNeverStarted"] = true.into();
+        }
+    }
+
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
         self.antigravity_probe_failed = None;
         let probe_retry = self

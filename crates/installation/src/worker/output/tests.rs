@@ -18,6 +18,103 @@ async fn antigravity_probe_retry_only_survives_a_proven_capacity_rejection() {
     }
 }
 
+#[tokio::test]
+async fn only_canonical_antigravity_start_rejection_can_restore_unsent_input() {
+    let message = "current-input";
+    for (prior, canonical) in [
+        (None, false),
+        (None, true),
+        (Some("earlier-input"), true),
+        (Some(message), true),
+    ] {
+        let mut f = Fixture::new().await;
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Running),
+                    session_id: Some(prior.map(|_| "saved-session".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        f.service.store.update_run_boundary(&f.id, json!({
+            "chatExecution": { "messageId": message, "text": "Keep this input.", "recovery": true },
+        })).await.unwrap();
+        f.checkpoint
+            .update(|saved| {
+                saved.runner_id = Some(Some("candidate-attempt".into()));
+                saved.prepared = Some(Some(json!({ "backend": "firecracker", "isolated": true })));
+                if let Some(prior) = prior {
+                    saved.record_launch(Some(prior.into()));
+                }
+                saved.record_launch(Some(message.into()));
+            })
+            .await
+            .unwrap();
+
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": "runner.start_rejected",
+                    "message": "The controller could not return a startup response.",
+                    "capacityRejection": canonical,
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt {
+                previously_launched: prior.is_some(),
+                antigravity_adapter: true,
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+
+        if canonical {
+            let error = crate::error::Error::unavailable(format!(
+                "{} has no capacity",
+                crate::nodes::placement::NO_CAPACITY
+            ));
+            crate::worker::execution::record_failure_fixture(
+                &f.service,
+                &f.checkpoint,
+                &tokio_util::sync::CancellationToken::new(),
+                &error,
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+        let durable = RunCheckpoint::load(&f.service.store, &f.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = f.service.store.run(&f.id).await.unwrap();
+        assert_eq!(durable.start_rejected, Some(canonical));
+        assert_eq!(
+            durable.launched_turn.as_deref(),
+            if canonical { prior } else { Some(message) }
+        );
+        if canonical {
+            assert_eq!(run["status"], "queued");
+        }
+        let mut next_plan = json!({ "execution": run["chatExecution"] });
+        durable.authorize_unstarted_antigravity_input(&mut next_plan);
+        let can_send = next_plan["execution"]["recovery"] == false
+            || next_plan["antigravityInputNeverStarted"] == true;
+        assert_eq!(can_send, canonical && prior != Some(message));
+        assert_eq!(next_plan["execution"]["text"], "Keep this input.");
+    }
+}
+
 async fn check_antigravity_probe_rejection(capacity_rejection: bool) {
     let mut f = Fixture::new().await;
     let message = "probe-turn";
