@@ -44,6 +44,7 @@ it('distinguishes command programs while allowing flag edits on the same target'
   expect(program('npx -y @modelcontextprotocol/server-filesystem "/home/me/My Notes"')).toBe(program('npx -y @modelcontextprotocol/server-filesystem "/home/me/Other Notes"'))
   expect(program('npx -y --package=alpha mcp-server')).not.toBe(program('npx -y --package=beta mcp-server'))
   expect(program('pnpm exec service-mcp --config=alpha')).toBe(program('pnpm exec service-mcp --config=beta'))
+  expect(program('pnpm exec mcp-server-filesystem "/home/me/Notes A"')).toBe(program('pnpm exec mcp-server-filesystem "/home/me/Notes B"'))
   expect(program('pnpm -r --filter=alpha exec service-mcp --config=alpha')).toBe(program('pnpm -r --filter=alpha exec service-mcp --config=beta'))
   expect(program('pnpm --filter=alpha exec service-mcp')).not.toBe(program('pnpm --filter=beta exec service-mcp'))
   expect(program('npm exec --package=alpha -- mcp-server --first')).toBe(program('npm exec --package=alpha -- mcp-server --second'))

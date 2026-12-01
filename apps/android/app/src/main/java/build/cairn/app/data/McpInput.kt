@@ -521,13 +521,13 @@ private fun commandArguments(server: McpDraft): List<String> {
         if (offset >= 0 && target < server.args.size && !delegatesProgram(server.args[target])) {
             val tail = server.args.drop(target + 1)
             if (!tsxWatch && tail.firstOrNull()?.let(::delegatesProgram) == true) return tokens
-            if (tsxWatch || (launcher == "npx" && NAMED_NPM_PACKAGE.matches(server.args[target])))
-                return tokens.take(target + 2)
+            val pnpmExec = launcher == "pnpm" && subcommand == "exec"
+            val namedNpxPackage =
+                launcher == "npx" && NAMED_NPM_PACKAGE.matches(server.args[target])
+            if (tsxWatch || pnpmExec || namedNpxPackage) return tokens.take(target + 2)
 
-            // These launchers forward the arguments after the program to that program.
-            val forwardsArguments =
-                launcher == "npx" || (launcher == "pnpm" && subcommand == "exec")
-            val lateOptions = if (forwardsArguments) emptyList() else tail.takeWhile { it != "--" }
+            // npx passes later flags to the program. Other package runners may still use them.
+            val lateOptions = if (launcher == "npx") emptyList() else tail.takeWhile { it != "--" }
             if (
                 lateOptions.none { arg ->
                     val name = arg.substringBefore('=')
@@ -1040,6 +1040,9 @@ private val SECRET_FLAG =
     Regex("token|key|secret|passw|auth|api|credential|bearer", RegexOption.IGNORE_CASE)
 private val AUTHORIZATION = Regex("authorization:|^bearer\\s", RegexOption.IGNORE_CASE)
 private val FLAG = Regex("^--?([A-Za-z0-9_.-]+)(?:=(.*))?$", RegexOption.DOT_MATCHES_ALL)
+private val ATTACHED_ENVIRONMENT =
+    Regex("""^-[diPqt]*e=?([A-Za-z_]\w*=.*)$""", RegexOption.DOT_MATCHES_ALL)
+private val GROUPED_HEADER = Regex("""^-[46fgGIikLNnOqsSv]+H=?(.*)$""", RegexOption.DOT_MATCHES_ALL)
 private val KEY_CHARACTERS = Regex("[A-Za-z0-9_.~+%=-]+")
 private val BASE64_KEY_CHARACTERS = Regex("[A-Za-z0-9+/]+={0,2}")
 
@@ -1084,14 +1087,18 @@ private fun argumentsHoldSecret(args: List<String>): Boolean =
         val name = flag?.groupValues?.get(1).orEmpty()
         val inline = flag?.groups?.get(2)?.value
         val next = args.getOrNull(index + 1)
+        val groupedHeader = GROUPED_HEADER.matchEntire(argument)
         val headerValue =
             when {
                 name.equals("header", ignoreCase = true) || name == "H" -> inline ?: next
                 argument.startsWith("-H") -> argument.drop(2)
+                groupedHeader != null -> groupedHeader.groupValues[1].ifEmpty { next }
                 else -> null
             }
         val environment = name == "e" || name.equals("env", ignoreCase = true)
-        val assignment = if (environment) inline ?: next else argument
+        val assignment =
+            if (environment) inline ?: next
+            else ATTACHED_ENVIRONMENT.matchEntire(argument)?.groupValues?.get(1) ?: argument
         when {
             looksLikeKey(argument) -> true
             // An `Authorization: Bearer …` header in any form.

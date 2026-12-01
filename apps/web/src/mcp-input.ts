@@ -287,12 +287,12 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
       const tail = args.slice(target + 1)
       if (!tsxWatch && tail[0] && delegatesProgram(tail[0]))
         return tokens
-      if (tsxWatch || (launcher === 'npx' && NAMED_NPM_PACKAGE.test(args[target]!)))
+      const pnpmExec = launcher === 'pnpm' && subcommand === 'exec'
+      if (tsxWatch || pnpmExec || (launcher === 'npx' && NAMED_NPM_PACKAGE.test(args[target]!)))
         return tokens.slice(0, target + 2)
 
-      // These launchers forward the arguments after the program to that program.
-      const forwardsArguments = launcher === 'npx' || (launcher === 'pnpm' && subcommand === 'exec')
-      for (const arg of forwardsArguments ? [] : tail) {
+      // npx passes later flags to the program. Other package runners may still use them.
+      for (const arg of launcher === 'npx' ? [] : tail) {
         if (arg === '--')
           break
         const name = arg.split('=', 1)[0]!

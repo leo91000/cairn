@@ -93,6 +93,10 @@ class McpInputTest {
             program("pnpm exec service-mcp --config=beta"),
         )
         assertEquals(
+            program("pnpm exec mcp-server-filesystem \"/home/me/Notes A\""),
+            program("pnpm exec mcp-server-filesystem \"/home/me/Notes B\""),
+        )
+        assertEquals(
             program("pnpm -r --filter=alpha exec service-mcp --config=alpha"),
             program("pnpm -r --filter=alpha exec service-mcp --config=beta"),
         )
@@ -383,6 +387,7 @@ class McpInputTest {
                 "https://mcp.linear.app/mcp",
                 "npx -y @playwright/mcp@latest",
                 "GITHUB_TOKEN=<token> docker run -i ghcr.io/github/github-mcp-server",
+                "docker run -ieCLOUD_SESSION=<TOKEN> example/mcp",
                 """{"mcpServers":{"a":{"command":"npx","env":{"TOKEN":"<YOUR_TOKEN>"}}}}""",
                 """{"mcpServers":{"s":{"url":"https://s.example.com/mcp","headers":{"Authorization":"Bearer ${'$'}{TOKEN}"}}}}""",
                 "npx -y @modelcontextprotocol/server-filesystem /home/me/notes",
@@ -400,6 +405,9 @@ class McpInputTest {
                 "docker run --env npm_token=fixture-value ghcr.io/vendor/mcp-server",
                 "docker run --env=npm_token=fixture-value ghcr.io/vendor/mcp-server",
                 "docker run -e npm_token=fixture-value ghcr.io/vendor/mcp-server",
+                "docker run --rm -eCLOUD_SESSION=abc123 example/mcp",
+                "docker run --rm -iteCLOUD_SESSION=abc123 example/mcp",
+                """{"mcpServers":{"a":{"command":"docker","args":["run","-eCLOUD_SESSION=abc123","example/mcp"]}}}""",
                 "https://mcp.example.com/mcp?api_key=abc",
                 "https://mcp.example.com/mcp#access_token=fixture",
                 "npx mcp-remote --url=https://mcp.example.com/mcp#access_token=fixture",
@@ -432,6 +440,8 @@ class McpInputTest {
                 "npx mcp-remote \"https://x.example.com/mcp?api_key=abc\"",
                 "npx mcp-remote https://x.example.com/mcp -H X-Team:abc",
                 "curl -H'X-Service-Key: fixture-local' https://example.test/mcp",
+                "curl -fsSH'X-Service-Key: fixture-local' https://example.test/mcp",
+                "curl -sH 'X-Service-Key: fixture-local' https://example.test/mcp",
                 """{"mcpServers":{"a":{"command":"curl","args":["-HX-Service-Key: fixture-local","https://example.test/mcp"]}}}""",
                 "npx mcp-remote https://x.example.com/mcp --header=X-Team:abc",
                 "npx srv \"Bearer abc\"",
