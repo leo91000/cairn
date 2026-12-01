@@ -63,7 +63,7 @@ async function upload(event: Event) {
 </script>
 
 <template>
-  <section aria-label="Agent portrait" class="col-span-2 phone:col-span-1 flex items-start gap-4 rounded-xl border border-line bg-hover/50 p-4">
+  <section aria-label="Agent portrait" class="flex items-start gap-4 rounded-xl border border-line bg-hover/50 p-4">
     <AgentAvatar :name="name || '?'" :identity="agentId || ''" :size="64" />
     <div class="min-w-0 flex-1">
       <h3 class="text-sm font-semibold">
