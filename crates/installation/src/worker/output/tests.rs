@@ -104,11 +104,24 @@ async fn an_unconfirmed_antigravity_stop_disables_resume_for_the_current_attempt
 async fn controller_unstarted_proof_only_restores_the_matching_turn() {
     let mut f = Fixture::new().await;
     f.bind_progress().await;
+    f.service
+        .store
+        .change_run(
+            &f.id,
+            crate::runs::RunChanges {
+                session_id: Some(Some("saved-session".into())),
+                resume_available: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     f.checkpoint
         .update(|saved| {
             saved.record_launch(Some("previous-turn".into()));
             saved.record_launch(Some("progress-turn".into()));
             saved.antigravity_controller_turn = Some("controller-turn".into());
+            saved.antigravity_paid_turn = Some("progress-turn".into());
         })
         .await
         .unwrap();
@@ -141,6 +154,10 @@ async fn controller_unstarted_proof_only_restores_the_matching_turn() {
 
         let saved = f.checkpoint.snapshot().await;
         assert_eq!(saved.start_rejected == Some(true), restored);
+        assert_eq!(saved.antigravity_paid_turn.is_none(), restored);
+        let run = f.service.store.run_state(&f.id).await.unwrap();
+        assert_eq!(run.resume_available, restored);
+        assert!(run.retry.is_none());
         assert_eq!(
             saved.launched_turn.as_deref(),
             Some(if restored {

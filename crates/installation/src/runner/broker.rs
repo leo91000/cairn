@@ -57,7 +57,6 @@ pub(super) struct Broker {
     pub pool: Arc<Pool>,
     pub storage_policy: crate::storage::policy::Control,
     pub active: Arc<Mutex<HashMap<String, Attempt>>>,
-    preparing: Arc<Mutex<Option<(String, crate::background_jobs::controller::Control)>>>,
     pub stop: CancellationToken,
     /// Node lease deadline of each attempt, in controller boot milliseconds.
     pub leases: Arc<Mutex<HashMap<String, u64>>>,
@@ -149,7 +148,6 @@ impl Broker {
             state,
             pool,
             active: Arc::default(),
-            preparing: Arc::default(),
             stop,
             leases: Arc::default(),
             admission: Arc::default(),
@@ -197,7 +195,7 @@ impl Broker {
     }
 
     pub async fn start(&self, id: &str) -> Result<()> {
-        let admission = self.admission.clone().lock_owned().await;
+        let _admission = self.admission.lock().await;
         if self.active.lock().await.contains_key(id) {
             return Ok(());
         }
@@ -213,49 +211,6 @@ impl Broker {
                 "Node execution lease is missing or expired.",
             ));
         }
-        let environment =
-            crate::background_jobs::controller::Control::for_plan(plan.as_value().clone());
-        if plan.as_value()["chat"]["provider"] != "antigravity" {
-            return self.start_prepared(id, plan, environment).await;
-        }
-
-        // The stopping relay can drop its pending POST. Keep the known
-        // Antigravity admission and its guard owned until it settles.
-        let broker = self.clone();
-        let id = id.to_owned();
-        tokio::spawn(async move {
-            let _admission = admission;
-            broker.start_antigravity(&id, plan, environment).await
-        })
-        .await
-        .map_err(Error::internal)?
-    }
-
-    async fn start_antigravity(
-        &self,
-        id: &str,
-        plan: Plan,
-        environment: crate::background_jobs::controller::Control,
-    ) -> Result<()> {
-        *self.preparing.lock().await = Some((id.into(), environment.clone()));
-        let result = self.start_prepared(id, plan, environment.clone()).await;
-        if result.is_err() && self.has_stopped(id) {
-            environment
-                .drain_antigravity_stop_to(
-                    &self.state_file(id, crate::background_jobs::controller::UNSTARTED_TURN_FILE),
-                )
-                .await;
-        }
-        *self.preparing.lock().await = None;
-        result
-    }
-
-    async fn start_prepared(
-        &self,
-        id: &str,
-        plan: Plan,
-        environment: crate::background_jobs::controller::Control,
-    ) -> Result<()> {
         // Imports must resolve to regular directories in this run; a symlink is not a scope grant.
         for import in plan.imports() {
             if tokio::fs::canonicalize(import.source).await? != import.source {
@@ -286,6 +241,8 @@ impl Broker {
         // Keep the active attempt locked until this run is registered.
         let socket = Arc::new(OnceCell::new());
         let control = Arc::new(Mutex::new(()));
+        let environment =
+            crate::background_jobs::controller::Control::for_plan(plan.as_value().clone());
         let plan = plan.with_environment(environment.clone());
         let stop = self.stop.child_token();
         let (done, receiver) = watch::channel(false);
@@ -376,7 +333,7 @@ impl Broker {
     }
 
     pub async fn stop(&self, id: &str) -> Result<()> {
-        use crate::background_jobs::controller::UNSTARTED_TURN_FILE;
+        use crate::background_jobs::controller::{UNSTARTED_TURN_FILE, record_unregistered_turn};
 
         let written = tokio::time::timeout(
             Duration::from_secs(1),
@@ -389,28 +346,29 @@ impl Broker {
             }
             return Err(Error::unavailable("Could not persist the VM stop marker."));
         }
-        let draining = self.active.lock().await.get(id).map(|attempt| {
-            (
-                attempt.stop.clone().drop_guard(),
-                attempt.environment.clone(),
-            )
-        });
+        let (draining, unregistered) = {
+            let active = self.active.lock().await;
+            let draining = active.get(id).map(|attempt| {
+                (
+                    attempt.stop.clone().drop_guard(),
+                    attempt.environment.clone(),
+                )
+            });
+            // Startup publishes its durable ownership under this same lock
+            // and cannot pass the Stop marker after we release it.
+            let unregistered = draining.is_none()
+                && ["run", "active", "exit", "log", "vm.json"]
+                    .into_iter()
+                    .all(|kind| matches!(self.state_file(id, kind).try_exists(), Ok(false)));
+            (draining, unregistered)
+        };
         // A disconnected DELETE must still cancel the owned attempt.
         if !self.stop.is_cancelled() {
             let path = self.state_file(id, UNSTARTED_TURN_FILE);
             if let Some((_stop_on_drop, environment)) = draining {
                 environment.drain_antigravity_stop_to(&path).await;
-            } else {
-                let preparing = self
-                    .preparing
-                    .lock()
-                    .await
-                    .as_ref()
-                    .filter(|(attempt, _)| attempt == id)
-                    .map(|(_, environment)| environment.clone());
-                if let Some(environment) = preparing {
-                    environment.drain_antigravity_stop_to(&path).await;
-                }
+            } else if unregistered && let Ok(plan) = self.load_plan(id).await {
+                record_unregistered_turn(&path, plan.as_value()).await;
             }
         }
         let attempt = {
@@ -834,23 +792,31 @@ mod ownership_tests {
 
     #[tokio::test]
     async fn stop_during_pending_vm_admission_keeps_an_exact_unstarted_receipt() {
-        use crate::background_jobs::controller::{ANTIGRAVITY_TURN_NOT_ADMITTED, Control};
+        use crate::background_jobs::controller::ANTIGRAVITY_TURN_NOT_ADMITTED;
 
         let root = tempfile::tempdir().unwrap();
         let (broker, run) = pending_claim(root.path()).await;
         let id = startup_plan(&broker, &run).await;
         let turn = crate::config::id();
-        let environment = Control::for_plan(json!({
-            "id": id, "runId": run, "turnId": turn,
-            "chat": { "provider": "antigravity" },
-        }));
-        *broker.preparing.lock().await = Some((id.clone(), environment));
+        let mut plan = broker.load_plan(&id).await.unwrap().as_value().clone();
+        plan["turnId"] = turn.clone().into();
+        plan["environmentProtocol"] = 1.into();
+        plan["chat"]["provider"] = "antigravity".into();
+        let plan_path = broker.data.join("runner-plans").join(format!("{id}.json"));
+        atomic_write(&plan_path, &serde_json::to_vec(&plan).unwrap())
+            .await
+            .unwrap();
+        let admission = broker.admission.lock().await;
+        let launching = broker.clone();
+        let attempt = id.clone();
+        let started = tokio::spawn(async move { launching.start(&attempt).await });
+        tokio::task::yield_now().await;
+        assert!(!started.is_finished());
 
         broker.stop(&id).await.unwrap();
-        *broker.preparing.lock().await = None;
-
+        drop(admission);
         assert!(broker.active.lock().await.is_empty());
-        assert!(broker.start(&id).await.is_err());
+        assert!(started.await.unwrap().is_err());
         let request = axum::extract::Request::builder()
             .uri(format!("/runs/{id}/turn/{turn}/start"))
             .header("authorization", "Bearer fixture")

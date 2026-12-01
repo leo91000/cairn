@@ -1093,12 +1093,8 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
 impl Controller {
     async fn run_antigravity(&self, turn: Option<&str>, stop: &CancellationToken) -> Result<i32> {
         let started = AtomicBool::new(false);
-        let mut requested = false;
         let result = {
-            let relay = async {
-                requested = true;
-                self.run(turn, Some(&started)).await
-            };
+            let relay = self.run(turn, Some(&started));
             tokio::pin!(relay);
 
             tokio::select! {
@@ -1121,7 +1117,7 @@ impl Controller {
         }
 
         let _ = tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN, async {
-            if requested && let Some(turn) = turn {
+            if let Some(turn) = turn {
                 // The controller may have registered the attempt before the
                 // POST reply. Observe that turn without continuing the POST.
                 let _ = tokio::join!(self.observe_turn(turn), self.stop());

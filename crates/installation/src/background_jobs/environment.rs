@@ -421,10 +421,17 @@ fn spawn_turn(
         use tokio::io::AsyncWriteExt;
         let mut control = control;
         let body = tokio::select! {
-            () = stop.cancel.cancelled() => Err(std::io::Error::other("Provider launch cancelled")),
-            result = control.write_all(&encoded) => result,
+            () = stop.cancel.cancelled() => None,
+            result = control.write_all(&encoded) => Some(result),
         };
-        if stop.cancel.is_cancelled()
+        let delivered = match body {
+            Some(Ok(())) => tokio::select! {
+                () = stop.cancel.cancelled() => None,
+                result = control.write_all(b"\n") => Some(result),
+            },
+            other => other,
+        };
+        if delivered.is_none()
             && let Some(data) = stop.unstarted_output.as_ref()
         {
             // The helper cannot launch without the terminating newline.
@@ -445,14 +452,7 @@ fn spawn_turn(
                 .map_err(Error::internal)?;
             return Ok(());
         }
-        let delivered = match body {
-            Ok(()) => tokio::select! {
-                () = stop.cancel.cancelled() => Err(std::io::Error::other("Provider launch cancelled")),
-                result = control.write_all(b"\n") => result,
-            },
-            Err(error) => Err(error),
-        };
-        if delivered.is_err() {
+        if !matches!(delivered, Some(Ok(()))) {
             poisoned.cancel();
             let _ = control.shutdown().await;
             let _ = events

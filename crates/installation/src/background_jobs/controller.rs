@@ -24,6 +24,25 @@ fn turn_not_admitted() -> Error {
     )
 }
 
+pub(crate) async fn record_unregistered_turn(path: &Path, plan: &serde_json::Value) {
+    if plan["environmentProtocol"] == 1
+        && plan["chat"]["provider"] == "antigravity"
+        && let Some(turn) = plan["turnId"]
+            .as_str()
+            .filter(|turn| crate::validation::uuid(turn).is_ok())
+    {
+        record_unstarted_turn(path, turn).await;
+    }
+}
+
+async fn record_unstarted_turn(path: &Path, turn: &str) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        crate::skills::atomic_write(path, turn.as_bytes()),
+    )
+    .await;
+}
+
 pub(crate) async fn check_unstarted_turn(path: &Path, turn: &str) -> Result<()> {
     let file = tokio::fs::OpenOptions::new()
         .read(true)
@@ -208,11 +227,7 @@ impl Control {
 
     pub(crate) async fn drain_antigravity_stop_to(&self, path: &Path) {
         if let Some(turn) = self.drain_antigravity_stop().await {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(1),
-                crate::skills::atomic_write(path, turn.as_bytes()),
-            )
-            .await;
+            record_unstarted_turn(path, &turn).await;
         }
     }
 

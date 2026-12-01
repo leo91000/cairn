@@ -342,30 +342,29 @@ pub(super) async fn record(
             && let Some(runner) = event["runnerId"].as_str().filter(|id| !id.is_empty())
             && let Some(turn) = event["turnId"].as_str().filter(|id| !id.is_empty())
         {
-            let (runner, turn) = (runner.to_owned(), turn.to_owned());
+            let (id, runner, turn) = (id.to_owned(), runner.to_owned(), turn.to_owned());
             checkpoint
-                .update_and_publish_if(
-                    |saved| {
-                        if saved.antigravity_controller_turn.as_deref() != Some(&turn)
-                            || saved.runner_id() != Some(&runner)
-                            || saved.completed()
-                        {
-                            return false;
-                        }
-                        let Some(progress) = saved.progress.as_ref().filter(|progress| {
-                            progress.runner_id.as_deref() == Some(&runner)
-                                && progress.turn_id == saved.launched_turn
-                        }) else {
-                            return false;
-                        };
-                        let execution = progress.execution_id.clone();
-                        saved.reject_unstarted_antigravity_launch(
-                            &execution,
-                            attempt.previously_launched,
-                        )
-                    },
-                    |_| Ok(()),
-                )
+                .decide(move |saved, db| {
+                    if saved.antigravity_controller_turn.as_deref() != Some(&turn)
+                        || saved.runner_id() != Some(&runner)
+                        || saved.completed()
+                    {
+                        return Ok(());
+                    }
+                    let Some(progress) = saved.progress.as_ref().filter(|progress| {
+                        progress.runner_id.as_deref() == Some(&runner)
+                            && progress.turn_id == saved.launched_turn
+                    }) else {
+                        return Ok(());
+                    };
+                    let execution = progress.execution_id.clone();
+                    saved.restore_unstarted_antigravity_stop(
+                        db,
+                        &id,
+                        &execution,
+                        attempt.previously_launched,
+                    )
+                })
                 .await?;
         }
         return Ok(false);
@@ -401,10 +400,12 @@ pub(super) async fn record(
                                 },
                             )?;
                         } else if input_never_started && !saved.completed() {
-                            saved.reject_unstarted_antigravity_launch(
+                            saved.restore_unstarted_antigravity_stop(
+                                db,
+                                &id,
                                 &execution,
                                 attempt.previously_launched,
-                            );
+                            )?;
                         }
                         saved.antigravity_stop_observed_for = Some(execution);
                     }

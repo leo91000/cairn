@@ -644,6 +644,38 @@ impl RunCheckpoint {
         true
     }
 
+    pub(super) fn restore_unstarted_antigravity_stop(
+        &mut self,
+        db: &Db<'_>,
+        run_id: &str,
+        execution: &str,
+        previously_launched: bool,
+    ) -> Result<()> {
+        let turn = self.launched_turn.clone();
+        if self.reject_unstarted_antigravity_launch(execution, previously_launched)
+            && turn.is_some()
+            && self.antigravity_paid_turn == turn
+        {
+            // The automatic attempt remains spent. Its exact no-send proof
+            // restores only the owner's ability to Resume a saved session.
+            self.antigravity_paid_turn = None;
+            if !self.antigravity_replay_refused(turn.as_deref())
+                && db
+                    .run_state(run_id)?
+                    .is_some_and(|run| run.session_id.is_some())
+            {
+                db.change_run(
+                    run_id,
+                    crate::runs::RunChanges {
+                        resume_available: Some(true),
+                        ..Default::default()
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn antigravity_replay_refused_in(db: &Db<'_>, run: &Value) -> Result<bool> {
         let Some(turn) = run["chatExecution"]["messageId"].as_str() else {
             return Ok(false);
