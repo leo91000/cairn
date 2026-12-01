@@ -103,8 +103,8 @@ late answer can update the draft until that server's creation is submitted. A UR
 probed. URLs with a query or token-shaped path are tested after adding. A probe error is shown even when the server answered, and the private-network switch stays
 visible while a new probe runs. A URL or command already used by a connection the list shows gets
 a warning that adding it creates a
-second connection. Commands get their environment rows. Editing the same executable or package keeps
-typed replacements for matching pasted variables. A different program uses the values or
+second connection. Commands get their environment rows. Editing the same program and lookup settings
+keeps typed replacements for matching pasted variables. A different program uses the values or
 placeholders in its own paste. A temporary syntax error keeps the previous command available
 for comparison until the command is valid again. Hand-added rows and values stay in the form.
 A pasted literal with the same name leaves both rows visible so the user can resolve the duplicate.

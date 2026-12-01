@@ -521,42 +521,80 @@ private fun commandArguments(server: McpDraft): List<String> {
 
 private val PROGRAM_ENVIRONMENT =
     setOf(
-        "PYTHONPATH",
-        "PYTHONHOME",
-        "PYTHONSAFEPATH",
-        "PYTHONNOUSERSITE",
-        "PYTHONPLATLIBDIR",
-        "PYTHONSTARTUP",
-        "PYTHONPYCACHEPREFIX",
-        "PYTHONCASEOK",
-        "PYTHONUSERBASE",
-        "NODE_PATH",
-        "NODE_PRESERVE_SYMLINKS",
-        "RUBYLIB",
-        "PERL5LIB",
-        "LUA_PATH",
-        "LUA_CPATH",
-        "CLASSPATH",
         "BASH_ENV",
         "ENV",
+        "SHELL",
+        "COMSPEC",
         "VIRTUAL_ENV",
         "CONDA_PREFIX",
-        "DENO_DIR",
-        "PNPM_HOME",
+        "CLASSPATH",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_DIRS",
+        "XDG_DATA_HOME",
+        "XDG_DATA_DIRS",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
     )
-private val PACKAGE_ENVIRONMENT_PREFIXES =
-    listOf("NPM_CONFIG_", "PNPM_", "COREPACK_", "PIP_", "PIPX_", "UV_", "MISE_", "TS_NODE_")
+private val PROGRAM_ENVIRONMENT_PREFIXES =
+    listOf(
+        "PYTHON",
+        "RUBY",
+        "PERL",
+        "NODE_",
+        "LD_",
+        "LUA_",
+        "DENO_",
+        "BUN_",
+        "NPM_CONFIG_",
+        "PNPM_",
+        "YARN_",
+        "COREPACK_",
+        "PIP_",
+        "PIPX_",
+        "UV_",
+        "MISE_",
+        "TS_NODE_",
+        "GEM_",
+        "BUNDLE_",
+        "DOCKER_",
+        "PODMAN_",
+        "CONTAINER_",
+        "CONTAINERS_",
+    )
+private val OUTPUT_ENVIRONMENT =
+    setOf(
+        "PYTHONUNBUFFERED",
+        "NODE_DEBUG",
+        "NODE_DEBUG_NATIVE",
+        "NODE_DISABLE_COLORS",
+        "NPM_CONFIG_LOGLEVEL",
+        "DOCKER_CLI_HINTS",
+    )
+
+internal fun commandLookupVariable(key: String): Boolean {
+    val name = key.trim().uppercase()
+    return name !in OUTPUT_ENVIRONMENT &&
+        !name.startsWith("RUBY_GC_") &&
+        (name in PROGRAM_ENVIRONMENT || PROGRAM_ENVIRONMENT_PREFIXES.any { name.startsWith(it) })
+}
 
 /** Preserve pasted replacements when the program and its lookup environment are unchanged. */
 internal fun commandProgram(server: McpDraft) =
-    commandArguments(server) to
-        server.env
-            .filter {
-                val name = it.key.uppercase()
-                name in PROGRAM_ENVIRONMENT ||
-                    PACKAGE_ENVIRONMENT_PREFIXES.any { name.startsWith(it) }
-            }
-            .associate { it.key to (it.value to server.environmentPlaceholders[it.key]) }
+    commandArguments(server) to commandLookupEnvironment(server.env, server.environmentPlaceholders)
+
+internal fun commandLookupEnvironment(
+    rows: List<McpVariable>,
+    placeholders: Map<String, String> = emptyMap(),
+) =
+    rows
+        .filter { commandLookupVariable(it.key) }
+        .associate { it.key.trim() to (it.value to placeholders[it.key]) }
 
 private fun packageName(command: String, args: List<String>): String {
     val tokens = listOf(command) + args

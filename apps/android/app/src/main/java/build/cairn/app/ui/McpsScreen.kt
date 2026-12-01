@@ -103,12 +103,13 @@ internal fun SecretField(
     label: String,
     value: String,
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
     change: (String) -> Unit,
 ) {
     OutlinedTextField(
         value,
         change,
-        Modifier.fillMaxWidth(),
+        modifier.fillMaxWidth(),
         label = { Text(label) },
         enabled = enabled,
         visualTransformation = PasswordVisualTransformation(),

@@ -18,6 +18,10 @@ class McpInputTest {
     fun commandProgramIgnoresFlagsOfTheSameTarget() {
         fun program(line: String) = commandProgram((parseMcpInput(line) as McpPaste.Command).draft)
 
+        assertFalse(
+            program("XDG_CONFIG_HOME=/opt/provider-a bunx vendor-mcp") ==
+                program("XDG_CONFIG_HOME=/opt/provider-b bunx vendor-mcp")
+        )
         assertEquals(
             program("pnpm dlx @example/mcp --first"),
             program("pnpm dlx @example/mcp --second"),
@@ -99,6 +103,18 @@ class McpInputTest {
         assertEquals(
             program("PYTHONUNBUFFERED=0 python -m server"),
             program("PYTHONUNBUFFERED=1 python -m server"),
+        )
+        assertFalse(
+            program("RUBYPATH=/opt/provider-a ruby -S service-mcp") ==
+                program("RUBYPATH=/opt/provider-b ruby -S service-mcp")
+        )
+        assertFalse(
+            program("DOCKER_CONTEXT=alpha docker run -i image/mcp") ==
+                program("DOCKER_CONTEXT=beta docker run -i image/mcp")
+        )
+        assertFalse(
+            program("DOCKER_HOST=unix:///alpha docker run -i image/mcp") ==
+                program("DOCKER_HOST=unix:///beta docker run -i image/mcp")
         )
         assertFalse(
             program("npx --yes --package ts-node ts-node-esm first.ts") ==

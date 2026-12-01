@@ -51,6 +51,8 @@ import {
   useCurrentMcpPage,
 } from '../mcp-actions'
 import {
+  commandLookupEnvironment,
+  commandLookupVariable,
   commandProgram,
   editedMcpName,
   hasDuplicateEnvironment,
@@ -94,8 +96,11 @@ const allowPrivate = computed({
   get: () => single.value?.transport === 'http' && single.value.url === privateUrl.value,
   set: allowed => privateUrl.value = allowed && single.value?.transport === 'http' ? single.value.url : '',
 })
+
 // Variables of a command: `pasted` rows come from the command line, the others were added here.
-const env = ref<(McpVariable & { pasted: boolean })[]>([])
+type EditableEnvironmentVariable = McpVariable & { pasted: boolean }
+
+const env = ref<EditableEnvironmentVariable[]>([])
 
 const probe = ref<ProbeMcpOutput | null>(null)
 // Detection waits at most this long before the person may add with the sign-in they chose.
@@ -319,7 +324,7 @@ watch([() => JSON.stringify(single.value), () => parsed.value.kind], ([, kind], 
       : []
     const pastedValues = new Map(previousVariables.map(variable => [variable.key, variable]))
     const borrowed = new Set<McpVariable>()
-    env.value = [
+    const merged = [
       ...server.env.map((variable) => {
         const previousValue = pastedValues.get(variable.key)
         const manualValue = manualByKey.get(variable.key)
@@ -334,6 +339,10 @@ watch([() => JSON.stringify(single.value), () => parsed.value.kind], ([, kind], 
       }),
       ...manual.filter(variable => !borrowed.has(variable)),
     ]
+    // Reconciliation can restore a removed lookup row even when the pasted assignment is unchanged.
+    env.value = sameProgram && commandLookupEnvironment(env.value) !== commandLookupEnvironment(merged)
+      ? resetPastedEnvironment(merged, server.env)
+      : merged
     previousCommand = server
   }
   else {
@@ -640,6 +649,59 @@ const missingSingle = computed(() => {
   return required + rest
 })
 const duplicateSingle = computed(() => hasDuplicateEnvironment(env.value))
+
+function resetPastedEnvironment(rows: EditableEnvironmentVariable[], sourceRows: McpVariable[], keep?: EditableEnvironmentVariable) {
+  const raw = new Map(sourceRows.map(row => [row.key, row]))
+  return rows.map((row) => {
+    if (row === keep || !row.pasted)
+      return row
+    const source = raw.get(row.key.trim())
+    return { ...row, value: source?.value ?? '', missing: source?.missing ?? (row.missing || !!row.value) }
+  })
+}
+
+// Required values can be entered in either order. The first entry lasts until the field loses focus.
+const initialEnvironmentEdits = new WeakSet<EventTarget>()
+
+function beginEnvironmentEdit(event: FocusEvent, initial: boolean) {
+  if (event.target && initial)
+    initialEnvironmentEdits.add(event.target)
+}
+
+function endEnvironmentEdit(event: FocusEvent) {
+  if (event.target)
+    initialEnvironmentEdits.delete(event.target)
+}
+
+function editCommandEnvironment(index: number, patch?: Partial<McpVariable>, initial = false) {
+  const previous = env.value[index]
+  if (!previous)
+    return
+  const replacement = patch ? { ...previous, ...patch } : undefined
+  const rows = [...env.value]
+  rows.splice(index, 1, ...(replacement ? [replacement] : []))
+
+  const changed = !replacement || replacement.key.trim() !== previous.key.trim() || replacement.value !== previous.value
+  const lookup = commandLookupVariable(previous.key) || commandLookupVariable(replacement?.key ?? '')
+  if (!changed || !lookup || initial) {
+    env.value = rows
+    return
+  }
+
+  env.value = resetPastedEnvironment(rows, single.value?.env ?? [], replacement)
+}
+
+function editImportedEnvironment(server: McpDraft, variable: McpVariable, input: HTMLInputElement) {
+  if (server.transport === 'stdio' && !initialEnvironmentEdits.has(input) && variable.value !== input.value && commandLookupVariable(variable.key)) {
+    for (const row of server.env) {
+      if (row !== variable && row.missing)
+        row.value = ''
+    }
+  }
+
+  variable.value = input.value
+}
+
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && canImport(server)))
 const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
 
@@ -1300,27 +1362,31 @@ function endpoint(server: McpDraft) {
             </p>
             <div v-for="(row, index) in env" :key="index" class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_36px] gap-1.75 phone:grid-cols-[minmax(0,1fr)_36px]">
               <input
-                v-model="row.key"
+                :value="row.key"
                 :disabled="requiredRows.has(index)"
                 class="font-mono text-2xs!"
                 :aria-label="`Variable ${index + 1} name`"
                 placeholder="NAME"
+                @input="editCommandEnvironment(index, { key: ($event.target as HTMLInputElement).value })"
               >
               <input
-                v-model="row.value"
+                :value="row.value"
                 type="password"
                 autocomplete="new-password"
                 class="phone:col-start-1"
                 :class="(row.missing || requiredRows.has(index)) && !row.value ? 'border-warning!' : ''"
                 :aria-label="`Variable ${index + 1} value`"
                 :placeholder="row.missing || requiredRows.has(index) ? 'Paste the value · stored encrypted' : 'Value'"
+                @focus="beginEnvironmentEdit($event, !row.value && (row.missing || requiredRows.has(index)))"
+                @blur="endEnvironmentEdit"
+                @input="editCommandEnvironment(index, { value: ($event.target as HTMLInputElement).value }, initialEnvironmentEdits.has($event.target!))"
               >
               <button
                 type="button"
                 :disabled="requiredRows.has(index)"
                 :class="twMerge(iconButton, 'icon-button phone:row-span-2 phone:col-start-2 phone:row-start-1')"
                 :aria-label="`Remove variable ${index + 1}`"
-                @click="env.splice(index, 1)"
+                @click="editCommandEnvironment(index)"
               >
                 <Icon :name="X" :size="15" />
               </button>
@@ -1398,12 +1464,15 @@ function endpoint(server: McpDraft) {
               <div v-for="variable in server.env.filter(item => item.missing)" :key="variable.key" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">
                 <span class="shrink-0 font-mono text-2xs">{{ variable.key }}</span>
                 <input
-                  v-model="variable.value"
+                  :value="variable.value"
                   type="password"
                   autocomplete="new-password"
                   class="py-2!"
                   :aria-label="`${variable.key} for ${server.name}`"
                   placeholder="Paste the value · stored encrypted"
+                  @focus="beginEnvironmentEdit($event, !variable.value)"
+                  @blur="endEnvironmentEdit"
+                  @input="editImportedEnvironment(server, variable, ($event.target as HTMLInputElement))"
                 >
               </div>
               <div v-if="needsToken(server)" class="col-span-2 col-start-3 flex min-w-0 items-center gap-2 phone:col-span-3 phone:col-start-2 phone:flex-col phone:items-stretch">

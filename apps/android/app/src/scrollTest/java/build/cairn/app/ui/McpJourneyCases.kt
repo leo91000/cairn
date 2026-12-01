@@ -3453,7 +3453,9 @@ abstract class McpJourneyCases {
             compose.onNodeWithText(tokenLabel).performScrollTo().performTextInput("old-fixture")
             compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
 
-            paste.performTextReplacement("SERVICE_KEY=<TOKEN> python -u second.py --mode fast")
+            paste.performTextReplacement(
+                "SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -u second.py --mode fast"
+            )
             compose.waitUntil(15000) {
                 compose
                     .onAllNodes(hasText("Ajouter et tester") and !isEnabled())
@@ -3461,10 +3463,12 @@ abstract class McpJourneyCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText(tokenLabel).performScrollTo().performTextInput("new-fixture")
-            paste.performTextReplacement("SERVICE_KEY=<TOKEN> python -u second.py --mode slow")
+            paste.performTextReplacement(
+                "SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -u second.py --mode slow"
+            )
             compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
             paste.performTextReplacement(
-                "SERVICE_KEY=<OTHER_TOKEN> python -u second.py --mode slow"
+                "SERVICE_KEY=<OTHER_TOKEN> PYTHONPATH=/opt/provider-a python -u second.py --mode slow"
             )
             compose.waitUntil(15000) {
                 compose
@@ -3476,16 +3480,38 @@ abstract class McpJourneyCases {
                 .onNodeWithText(tokenLabel)
                 .performScrollTo()
                 .performTextInput("requested-fixture")
+            compose
+                .onNodeWithText("Valeur de PYTHONPATH")
+                .performScrollTo()
+                .performTextReplacement("/opt/provider-b")
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            compose.onNodeWithText("Retirer PYTHONPATH").performScrollTo().performClick()
+            compose
+                .onNodeWithText(tokenLabel)
+                .performScrollTo()
+                .performTextInput("default-lookup-fixture")
+            paste.performTextReplacement(
+                "SERVICE_KEY=<OTHER_TOKEN> PYTHONPATH=/opt/provider-a python -u second.py --mode final"
+            )
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            compose
+                .onNodeWithText("Valeur de PYTHONPATH")
+                .performScrollTo()
+                .performTextReplacement("/opt/provider-b")
+            compose.onNodeWithText(tokenLabel).performScrollTo().performTextInput("final-fixture")
             compose.onNodeWithText("Ajouter et tester").performClick()
             waitForWrite(fixture, "POST /mcps")
             val created = fixture.bodies("POST /mcps").single()
             assertEquals(JsonPrimitive("python"), created["command"])
             assertEquals(
-                listOf("-u", "second.py", "--mode", "slow"),
+                listOf("-u", "second.py", "--mode", "final"),
                 created["args"]?.jsonArray?.map { it.jsonPrimitive.content },
             )
             assertEquals(
-                buildJsonObject { put("SERVICE_KEY", "requested-fixture") },
+                buildJsonObject {
+                    put("SERVICE_KEY", "final-fixture")
+                    put("PYTHONPATH", "/opt/provider-b")
+                },
                 created["env"],
             )
         }
@@ -3511,6 +3537,33 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Retirer SERVICE_KEY").assertIsNotEnabled()
             paste.performTextReplacement("SERVICE_KEY= node script.js")
             waitForText("Valeur de SERVICE_KEY")
+            add.assertIsEnabled()
+        }
+
+    @Test
+    fun changingAnImportedPrivateIndexRequiresItsPasswordAgain() =
+        journey("mcps", mcps = listOf(files)) { _, _ ->
+            waitForTag("mcp-${files.id}")
+            compose.onNodeWithText("Ajouter").performClick()
+            waitForTag("mcp-paste")
+            compose
+                .onNodeWithTag("mcp-paste")
+                .performTextInput(
+                    """{"mcpServers":{"registry-client":{"command":"uvx","args":["vendor-mcp"],"env":{"UV_INDEX":"<INDEX>","UV_INDEX_PRIVATE_PASSWORD":"<PASSWORD>"}}}}"""
+                )
+            val index = compose.onNodeWithText("UV_INDEX pour Registry Client")
+            val password = compose.onNodeWithText("UV_INDEX_PRIVATE_PASSWORD pour Registry Client")
+            val add = compose.onNodeWithText("Ajouter le MCP")
+            password.performScrollTo().performTextInput("initial-")
+            password.performTextInput("password-fixture")
+            index.performScrollTo().performTextInput("private=https://")
+            index.performTextInput("a.example.test/simple")
+            add.assertIsEnabled()
+            password.performScrollTo().performClick()
+            index.performScrollTo().performTextReplacement("private=https://b.example.test/simple")
+            add.assertIsNotEnabled()
+            password.performScrollTo().performTextInput("new-")
+            password.performTextInput("password-fixture")
             add.assertIsEnabled()
         }
 

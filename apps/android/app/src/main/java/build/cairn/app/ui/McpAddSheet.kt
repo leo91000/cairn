@@ -17,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -60,6 +61,45 @@ internal const val SLOW_PROBE_MS = 8_000L
 
 private const val EXAMPLE_URL = "https://mcp.linear.app/mcp"
 private const val EXAMPLE_COMMAND = "npx -y @playwright/mcp@latest"
+
+private fun resetPastedEnvironment(
+    rows: List<McpVariable>,
+    sourceRows: List<McpVariable>,
+    keep: McpVariable? = null,
+): List<McpVariable> {
+    val raw = sourceRows.associateBy { it.key }
+    return rows.map { row ->
+        if (row === keep || !row.pasted) return@map row
+        val source = raw[row.key.trim()]
+        row.copy(
+            value = source?.value.orEmpty(),
+            missing = source?.missing ?: (row.missing || row.value.isNotEmpty()),
+        )
+    }
+}
+
+@Composable
+private fun McpEnvironmentValueField(
+    label: String,
+    variable: McpVariable,
+    required: Boolean,
+    enabled: Boolean,
+    edit: (String, Boolean) -> Unit,
+) {
+    var initialEntry by remember(variable.key) { mutableStateOf(false) }
+    SecretField(
+        label,
+        variable.value,
+        enabled = enabled,
+        // Required values can be entered in either order, including incremental typing.
+        modifier =
+            Modifier.onFocusChanged {
+                initialEntry = it.isFocused && required && variable.value.isEmpty()
+            },
+    ) { value ->
+        edit(value, initialEntry)
+    }
+}
 
 @Serializable private data class ImportAcknowledgment(val id: String, val endpoint: String)
 
@@ -505,14 +545,23 @@ internal fun McpAddSheet(
         if (server.transport == "stdio") {
             // Keep typed replacements for the same program and keep hand-added rows.
             val lastValid = previousCommand
+            val sameProgram =
+                lastValid != null && commandProgram(lastValid) == commandProgram(server)
             val previous =
-                if (lastValid != null && commandProgram(lastValid) == commandProgram(server)) {
+                if (sameProgram) {
                     lastValid.env.filter { row ->
                         lastValid.environmentPlaceholders[row.key] ==
                             server.environmentPlaceholders[row.key]
                     }
                 } else emptyList()
-            env = mergeCommandVariables(env, server.env, previous)
+            val merged = mergeCommandVariables(env, server.env, previous)
+            // A later paste can restore a removed lookup row and change which program will run.
+            env =
+                if (
+                    sameProgram && commandLookupEnvironment(env) != commandLookupEnvironment(merged)
+                )
+                    resetPastedEnvironment(merged, server.env)
+                else merged
             previousCommand = server
             envInitialized = true
         } else {
@@ -749,6 +798,25 @@ internal fun McpAddSheet(
     val probingConfig = selected.any(::configProbingFor)
     val privateConfig = selected.count(::requiresPrivateForImport)
     val missingClientSecret = auth == "oauth" && clientSecretWasEntered && clientSecret.isEmpty()
+
+    fun editCommandEnvironment(index: Int, replacement: McpVariable?, initial: Boolean = false) {
+        val previous = env.getOrNull(index) ?: return
+        val rows =
+            env.toMutableList().apply {
+                if (replacement == null) removeAt(index) else set(index, replacement)
+            }
+        val changed =
+            replacement == null ||
+                replacement.key.trim() != previous.key.trim() ||
+                replacement.value != previous.value
+        val lookup =
+            commandLookupVariable(previous.key) || commandLookupVariable(replacement?.key.orEmpty())
+        if (!changed || !lookup || initial) {
+            env = rows
+            return
+        }
+        env = resetPastedEnvironment(rows, single?.env.orEmpty(), replacement)
+    }
     val lostCreationPayload =
         submission.inspectAfterRestore ||
             submission.unconfirmedCreations.keys.any { it !in pendingCreates.value }
@@ -1519,28 +1587,23 @@ internal fun McpAddSheet(
                             Field(
                                 "Nom de la variable ${index + 1}",
                                 row.key,
-                                { value ->
-                                    env =
-                                        env.toMutableList().also {
-                                            it[index] = row.copy(key = value)
-                                        }
-                                },
+                                { value -> editCommandEnvironment(index, row.copy(key = value)) },
                                 enabled = editable && !required,
                                 keyboardOptions = InputKeyboards.Literal,
                             )
-                            SecretField(
+                            McpEnvironmentValueField(
                                 if (row.missing || required)
                                     "Valeur de ${row.key.ifBlank { "la variable" }} · stockée chiffrée"
                                 else "Valeur de ${row.key.ifBlank { "la variable" }}",
-                                row.value,
+                                row,
+                                required = row.missing || required,
                                 enabled = editable,
-                            ) { value ->
-                                env =
-                                    env.toMutableList().also { it[index] = row.copy(value = value) }
+                            ) { value, initial ->
+                                editCommandEnvironment(index, row.copy(value = value), initial)
                             }
                             TextButton(
                                 enabled = editable && !required,
-                                onClick = { env = env.filterIndexed { i, _ -> i != index } },
+                                onClick = { editCommandEnvironment(index, null) },
                             ) {
                                 Text("Retirer ${row.key.ifBlank { "la variable ${index + 1}" }}")
                             }
@@ -1927,16 +1990,29 @@ private fun ImportRow(
             )
             server.env.forEachIndexed { index, variable ->
                 if (variable.missing)
-                    SecretField(
+                    McpEnvironmentValueField(
                         "${variable.key} pour ${server.name}",
-                        variable.value,
+                        variable,
+                        required = true,
                         enabled = enabled,
-                    ) { value ->
+                    ) { value, initial ->
                         edit { draft ->
+                            val current =
+                                draft.env.getOrNull(index)?.takeIf { it.key == variable.key }
+                                    ?: return@edit draft
+                            val changed =
+                                draft.transport == "stdio" &&
+                                    !initial &&
+                                    value != current.value &&
+                                    commandLookupVariable(variable.key)
                             draft.copy(
                                 env =
-                                    draft.env.toMutableList().also {
-                                        it[index] = variable.copy(value = value)
+                                    draft.env.mapIndexed { position, row ->
+                                        when {
+                                            position == index -> row.copy(value = value)
+                                            changed && row.missing -> row.copy(value = "")
+                                            else -> row
+                                        }
                                     }
                             )
                         }

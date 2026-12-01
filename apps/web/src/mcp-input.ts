@@ -294,41 +294,46 @@ function commandArguments({ command, args }: Pick<McpDraft, 'command' | 'args'>)
 }
 
 const PROGRAM_ENVIRONMENT = new Set([
-  'PYTHONPATH',
-  'PYTHONHOME',
-  'PYTHONSAFEPATH',
-  'PYTHONNOUSERSITE',
-  'PYTHONPLATLIBDIR',
-  'PYTHONSTARTUP',
-  'PYTHONPYCACHEPREFIX',
-  'PYTHONCASEOK',
-  'PYTHONUSERBASE',
-  'NODE_PATH',
-  'NODE_PRESERVE_SYMLINKS',
-  'RUBYLIB',
-  'PERL5LIB',
-  'LUA_PATH',
-  'LUA_CPATH',
-  'CLASSPATH',
   'BASH_ENV',
   'ENV',
+  'SHELL',
+  'COMSPEC',
   'VIRTUAL_ENV',
   'CONDA_PREFIX',
-  'DENO_DIR',
-  'PNPM_HOME',
+  'CLASSPATH',
+  'JAVA_TOOL_OPTIONS',
+  'JDK_JAVA_OPTIONS',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'XDG_CONFIG_HOME',
+  'XDG_CONFIG_DIRS',
+  'XDG_DATA_HOME',
+  'XDG_DATA_DIRS',
+  'XDG_CACHE_HOME',
+  'XDG_RUNTIME_DIR',
 ])
-const PACKAGE_ENVIRONMENT_PREFIXES = ['NPM_CONFIG_', 'PNPM_', 'COREPACK_', 'PIP_', 'PIPX_', 'UV_', 'MISE_', 'TS_NODE_']
+const PROGRAM_ENVIRONMENT_PREFIXES = ['PYTHON', 'RUBY', 'PERL', 'NODE_', 'LD_', 'LUA_', 'DENO_', 'BUN_', 'NPM_CONFIG_', 'PNPM_', 'YARN_', 'COREPACK_', 'PIP_', 'PIPX_', 'UV_', 'MISE_', 'TS_NODE_', 'GEM_', 'BUNDLE_', 'DOCKER_', 'PODMAN_', 'CONTAINER_', 'CONTAINERS_']
+const OUTPUT_ENVIRONMENT = new Set(['PYTHONUNBUFFERED', 'NODE_DEBUG', 'NODE_DEBUG_NATIVE', 'NODE_DISABLE_COLORS', 'NPM_CONFIG_LOGLEVEL', 'DOCKER_CLI_HINTS'])
+
+export function commandLookupVariable(key: string) {
+  const name = key.trim().toUpperCase()
+  return !OUTPUT_ENVIRONMENT.has(name) && !name.startsWith('RUBY_GC_')
+    && (PROGRAM_ENVIRONMENT.has(name) || PROGRAM_ENVIRONMENT_PREFIXES.some(prefix => name.startsWith(prefix)))
+}
+
+export function commandLookupEnvironment(rows: McpVariable[], placeholders?: McpDraft['environmentPlaceholders']) {
+  const environment = rows
+    .filter(({ key }) => commandLookupVariable(key))
+    .map(({ key, value }) => [key.trim(), value, placeholders?.[key]] as const)
+    .sort(([left], [right]) => left.localeCompare(right))
+  return JSON.stringify(environment)
+}
 
 /** Preserve pasted replacements when the program and its lookup environment are unchanged. */
 export function commandProgram(server: McpDraft) {
-  const environment = server.env
-    .filter(({ key }) => {
-      const name = key.toUpperCase()
-      return PROGRAM_ENVIRONMENT.has(name) || PACKAGE_ENVIRONMENT_PREFIXES.some(prefix => name.startsWith(prefix))
-    })
-    .map(({ key, value }) => [key, value, server.environmentPlaceholders?.[key]] as const)
-    .sort(([left], [right]) => left.localeCompare(right))
-  return JSON.stringify([commandArguments(server), environment])
+  return JSON.stringify([commandArguments(server), commandLookupEnvironment(server.env, server.environmentPlaceholders)])
 }
 
 function packageName(command: string, args: string[]) {

@@ -1948,7 +1948,59 @@ test('editing a pasted command keeps edits to unchanged environment assignments'
   await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
   await paste.fill('PYTHONPATH=/opt/provider-b python -m vendor_mcp')
   await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeEnabled()
+
+  await paste.fill('SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -m vendor_mcp')
+  await value.fill('typed-before-lookup-edit-fixture')
+  await dialog.getByLabel('Variable 2 value').fill('/opt/provider-b')
+  await expect(value).toHaveValue('')
+  await expect(dialog.getByLabel('Variable 2 value')).toHaveValue('/opt/provider-b')
+  await expect(dialog.getByLabel('Variable 3 value')).toHaveValue('hand-added-fixture')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+
+  await dialog.getByRole('button', { name: 'Remove variable 2' }).click()
+  await value.fill('typed-for-default-lookup-fixture')
+  await paste.fill('SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -m vendor_mcp --mode second')
+  await expect(dialog.getByLabel('Variable 2 value')).toHaveValue('/opt/provider-a')
+  await expect(value).toHaveValue('')
+  await expect(dialog.getByLabel('Variable 3 value')).toHaveValue('hand-added-fixture')
+  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
 })
+
+for (const kind of ['command', 'configuration'] as const) {
+  test(`changing a private lookup asks for its password again in a ${kind}`, async ({ page }) => {
+    await page.goto(workspacePath('/mcps'))
+    await authenticateWorkspace(page)
+    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    const source = kind === 'command'
+      ? 'UV_INDEX=<INDEX> UV_INDEX_PRIVATE_PASSWORD=<PASSWORD> uvx vendor-mcp'
+      : JSON.stringify({
+          mcpServers: {
+            'registry-client': {
+              command: 'uvx',
+              args: ['vendor-mcp'],
+              env: { UV_INDEX: '<INDEX>', UV_INDEX_PRIVATE_PASSWORD: '<PASSWORD>' },
+            },
+          },
+        })
+    await dialog.getByLabel('Server URL, command or JSON config').fill(source)
+    const index = dialog.getByLabel(kind === 'command' ? 'Variable 1 value' : 'UV_INDEX for Registry Client')
+    const password = dialog.getByLabel(kind === 'command' ? 'Variable 2 value' : 'UV_INDEX_PRIVATE_PASSWORD for Registry Client')
+    const add = dialog.getByRole('button', { name: kind === 'command' ? 'Add and test' : 'Add MCP', exact: true })
+    await password.pressSequentially('initial-password-fixture')
+    await index.pressSequentially('private=https://a.example.test/simple')
+    await expect(password).toHaveValue('initial-password-fixture')
+    await expect(add).toBeEnabled()
+
+    await index.press('Tab')
+    await index.fill('private=https://b.example.test/simple')
+    await expect(password).toHaveValue('')
+    await expect(add).toBeDisabled()
+    await password.pressSequentially('new-password-fixture')
+    await expect(index).toHaveValue('private=https://b.example.test/simple')
+    await expect(add).toBeEnabled()
+  })
+}
 
 test('a pasted placeholder can borrow a manual value without owning its row', async ({ page }) => {
   await page.goto(workspacePath('/mcps'))
