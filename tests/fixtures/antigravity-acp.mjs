@@ -140,7 +140,13 @@ async function main() {
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:hold-acp-steer')) {
-          interruptedPrompt = request.id
+          interruptedPrompt = {
+            id: request.id,
+            step: text.includes('fixture:late-acp-step'),
+            completed: text.includes('fixture:late-acp-completion'),
+            wait: text.includes('fixture:late-acp-step-without-reply'),
+            permission: text.includes('fixture:acp-permission-on-stop'),
+          }
           appendFileSync('acp-accepted-steering', 'received\n')
         }
         else if (text.includes('fixture:accept-acp-steer')) {
@@ -315,9 +321,40 @@ async function main() {
         }
       }
       else if (request.method === 'session/cancel' && interruptedPrompt !== undefined) {
+        if (interruptedPrompt.permission) {
+          send({
+            method: 'session/request_permission',
+            id: 'stop-permission',
+            params: {
+              sessionId,
+              options: [{ optionId: 'remember', kind: 'reject_always', name: 'Always reject' }],
+              toolCall: { toolCallId: 'stopping' },
+            },
+          })
+          continue
+        }
+
         await new Promise(resolve => setTimeout(resolve, 50))
         writeFileSync('acp-cancellation-reply', '')
-        send({ id: interruptedPrompt, result: { stopReason: 'cancelled' } })
+        if (interruptedPrompt.step) {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Started work' } },
+            },
+          })
+        }
+
+        if (!interruptedPrompt.wait) {
+          send({ id: interruptedPrompt.id, result: { stopReason: interruptedPrompt.completed ? 'end_turn' : 'cancelled' } })
+        }
+
+        interruptedPrompt = undefined
+      }
+      else if (request.id === 'stop-permission' && interruptedPrompt !== undefined) {
+        writeFileSync('acp-cancelled-permission', request.result?.outcome?.outcome ?? 'error')
+        send({ id: interruptedPrompt.id, result: { stopReason: 'cancelled' } })
         interruptedPrompt = undefined
       }
       else if (typeof request.id === 'number') {

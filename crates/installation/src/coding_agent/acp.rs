@@ -5,11 +5,20 @@ use crate::{
     rpc::jsonrpc::{self, Frame, Message as Wire},
 };
 use serde_json::{Value, json};
-use std::{future::Future, path::Path, pin::Pin, time::Duration};
+use std::{
+    future::Future,
+    path::Path,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::mpsc,
-    task::JoinHandle,
+    task::{AbortHandle, JoinHandle},
 };
 
 const MAX_LINE: u64 = 16_000_000;
@@ -51,9 +60,24 @@ pub(super) struct Client<W> {
     input: mpsc::Receiver<Result<Message>>,
     reader: JoinHandle<()>,
     next_id: u64,
-    invalidated: bool,
+    invalidated: Arc<AtomicBool>,
     capabilities: Value,
     handle_request: RequestHandler,
+}
+
+struct Exchange {
+    invalidated: Arc<AtomicBool>,
+    reader: AbortHandle,
+    finished: bool,
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.invalidated.store(true, Ordering::Release);
+            self.reader.abort();
+        }
+    }
 }
 
 impl<W: AsyncWrite + Unpin> Client<W> {
@@ -98,7 +122,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             input: receiver,
             reader,
             next_id: 0,
-            invalidated: false,
+            invalidated: Arc::new(AtomicBool::new(false)),
             capabilities: Value::Null,
             handle_request: Box::new(move |method, params| {
                 Box::pin(handle_request(method, params))
@@ -106,7 +130,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         }
     }
 
-    pub async fn initialize(&mut self, client_capabilities: &Value) -> Result<&Value> {
+    pub async fn initialize(&mut self, client_capabilities: &Value) -> Result<Value> {
         let result = self
             .call(
                 "initialize",
@@ -123,7 +147,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             ));
         }
         self.capabilities = result["agentCapabilities"].clone();
-        Ok(&self.capabilities)
+        Ok(result)
     }
 
     /// Opens a new session or explicitly reopens the requested native session.
@@ -209,8 +233,8 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             .map_err(|error| method_failure(method, error.code))
     }
 
-    /// Deliver updates and notifications while a request is pending. A timed
-    /// out exchange retires the stream because a request may be partly written.
+    /// Deliver updates and notifications while a request is pending. Dropping
+    /// an incomplete exchange retires the stream and prevents later writes.
     pub async fn call_with_events(
         &mut self,
         method: &str,
@@ -218,8 +242,10 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         timeout: Duration,
         mut on_event: impl FnMut(Message) + Send,
     ) -> Result<RequestResult> {
+        self.require_connection()?;
+        let request = self.prepare_request(method, params)?;
+        let mut exchange = self.exchange();
         let result = tokio::time::timeout(timeout, async {
-            let request = self.prepare_request(method, params)?;
             let expected = self.dispatch(request).await?;
             while let Some(message) = self.receive().await? {
                 match message {
@@ -239,13 +265,12 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         })
         .await;
         match result {
-            Ok(result) => result,
-            Err(_) => {
-                self.invalidated = true;
-                self.input.close();
-                self.reader.abort();
-                Err(Error::unavailable(format!("ACP {method} timed out.")))
+            Ok(Ok(reply)) => {
+                exchange.finished = true;
+                Ok(reply)
             }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(Error::unavailable(format!("ACP {method} timed out."))),
         }
     }
 
@@ -274,7 +299,12 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     pub async fn respond(&mut self, id: Value, method: String, params: Value) -> Result<()> {
-        let response = match (self.handle_request)(method, params).await {
+        let result = (self.handle_request)(method, params).await;
+        self.reply(id, result).await
+    }
+
+    pub async fn reply(&mut self, id: Value, result: RequestResult) -> Result<()> {
+        let response = match result {
             Ok(result) => Wire::Result { id, result },
             Err(error) => Wire::Error { id, error },
         };
@@ -292,15 +322,25 @@ impl<W: AsyncWrite + Unpin> Client<W> {
 
     async fn write(&mut self, frame: &[u8]) -> Result<()> {
         self.require_connection()?;
+        let mut exchange = self.exchange();
         self.output.write_all(frame).await?;
         self.output.flush().await?;
+        exchange.finished = true;
         Ok(())
     }
 
+    fn exchange(&self) -> Exchange {
+        Exchange {
+            invalidated: self.invalidated.clone(),
+            reader: self.reader.abort_handle(),
+            finished: false,
+        }
+    }
+
     fn require_connection(&self) -> Result<()> {
-        if self.invalidated {
+        if self.invalidated.load(Ordering::Acquire) {
             return Err(Error::unavailable(
-                "The ACP connection closed after a request timed out.",
+                "The ACP connection closed after an incomplete exchange.",
             ));
         }
         Ok(())
@@ -424,6 +464,9 @@ mod tests {
                 "result": {
                     "protocolVersion": 1,
                     "agentCapabilities": { "loadSession": true, "_meta": { "fixture/example": true } },
+                    "authMethods": [{ "id": "fixture", "name": "Fixture" }],
+                    "agentInfo": { "name": "fixture-agent" },
+                    "_meta": { "fixture/edition": "local" },
                 },
             });
             agent_output
@@ -495,11 +538,17 @@ mod tests {
                 .unwrap();
         };
         let attached = async {
-            let capabilities = client
+            let initialized = client
                 .initialize(&json!({ "terminal": true }))
                 .await
                 .unwrap();
-            assert_eq!(capabilities["_meta"]["fixture/example"], true);
+            assert_eq!(
+                initialized["agentCapabilities"]["_meta"]["fixture/example"],
+                true
+            );
+            assert_eq!(initialized["authMethods"][0]["id"], "fixture");
+            assert_eq!(initialized["agentInfo"]["name"], "fixture-agent");
+            assert_eq!(initialized["_meta"]["fixture/edition"], "local");
             let mut events = Vec::new();
             let result = client
                 .open(
@@ -569,47 +618,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_timed_out_exchange_retires_the_stream_before_the_late_reply() {
-        let (client_io, agent_io) = tokio::io::duplex(8192);
-        let (input, output) = tokio::io::split(client_io);
-        let (agent_input, mut agent_output) = tokio::io::split(agent_io);
-        let mut lines = BufReader::new(agent_input).lines();
-        let (timed_out, request_timed_out) = tokio::sync::oneshot::channel();
-        let (late, peer_sent_late) = tokio::sync::oneshot::channel();
-        let agent = async {
-            let first: Value =
-                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(first["method"], "_fixture/slow");
-            request_timed_out.await.unwrap();
-            let reply = json!({ "jsonrpc": "2.0", "id": first["id"], "result": {} });
-            agent_output
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
-            late.send(()).unwrap();
-            assert!(lines.next_line().await.unwrap().is_none());
-        };
-        let exchange = async {
-            let mut client = Client::new(output, input, |_, _| async { Ok(Value::Null) });
-            let error = client
-                .call_with_events(
-                    "_fixture/slow",
-                    json!({}),
-                    Duration::from_millis(10),
-                    |_| {},
-                )
-                .await
-                .unwrap_err();
-            assert!(error.message.contains("timed out"));
-            timed_out.send(()).unwrap();
-            peer_sent_late.await.unwrap();
-            let error = client.call("_fixture/next", json!({})).await.unwrap_err();
-            assert!(
-                error
-                    .message
-                    .contains("connection closed after a request timed out")
-            );
-        };
-        tokio::join!(agent, exchange);
+    async fn an_incomplete_exchange_retires_the_stream_before_the_late_reply() {
+        for external in [false, true] {
+            let (client_io, agent_io) = tokio::io::duplex(8192);
+            let (input, output) = tokio::io::split(client_io);
+            let (agent_input, mut agent_output) = tokio::io::split(agent_io);
+            let mut lines = BufReader::new(agent_input).lines();
+            let (seen, first_request_seen) = tokio::sync::oneshot::channel();
+            let (timed_out, request_timed_out) = tokio::sync::oneshot::channel();
+            let (late, peer_sent_late) = tokio::sync::oneshot::channel();
+            let agent = async {
+                let first: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(first["method"], "_fixture/slow");
+                seen.send(()).unwrap();
+                request_timed_out.await.unwrap();
+                let reply = json!({ "jsonrpc": "2.0", "id": first["id"], "result": {} });
+                agent_output
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                late.send(()).unwrap();
+                assert!(lines.next_line().await.unwrap().is_none());
+            };
+            let exchange = async {
+                let mut client = Client::new(output, input, |_, _| async { Ok(Value::Null) });
+                if external {
+                    let request =
+                        client.call_with_events("_fixture/slow", json!({}), SETUP_TIMEOUT, |_| {});
+                    tokio::pin!(request);
+                    tokio::select! {
+                        result = &mut request => panic!("the exchange completed before cancellation: {result:?}"),
+                        started = first_request_seen => started.unwrap(),
+                    }
+                } else {
+                    let error = client
+                        .call_with_events(
+                            "_fixture/slow",
+                            json!({}),
+                            Duration::from_millis(10),
+                            |_| {},
+                        )
+                        .await
+                        .unwrap_err();
+                    assert!(error.message.contains("timed out"));
+                }
+                timed_out.send(()).unwrap();
+                peer_sent_late.await.unwrap();
+                let error = client.call("_fixture/next", json!({})).await.unwrap_err();
+                assert!(
+                    error
+                        .message
+                        .contains("connection closed after an incomplete exchange")
+                );
+            };
+            tokio::join!(agent, exchange);
+        }
     }
 }

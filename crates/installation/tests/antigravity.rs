@@ -1629,22 +1629,27 @@ async fn interrupted_headless_turns_keep_their_input_after_an_acp_upgrade() {
 }
 
 #[tokio::test]
-async fn acp_resume_requires_fresh_input_after_an_unacknowledged_prompt() {
-    for steering in [false, true] {
+async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
+    for (steering, marker, admitted) in [
+        (false, "", false),
+        (true, "", false),
+        (false, "fixture:late-acp-step", true),
+        (false, "fixture:late-acp-completion", true),
+        (false, "fixture:late-acp-step-without-reply", true),
+        (false, "fixture:acp-permission-on-stop", false),
+    ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
+        let held = format!("fixture:hold-acp-steer {marker}");
         let body = if steering {
             "fixture:accept-acp-steer"
         } else {
-            "fixture:hold-acp-steer"
+            &held
         };
         let mut input = plan(&root, "gemini-4-neon-high", body);
         if steering {
-            write_inbox(
-                &root,
-                &json!([{ "id": "steer", "text": "fixture:hold-acp-steer" }]),
-            );
+            write_inbox(&root, &json!([{ "id": "steer", "text": held }]));
         }
         let accepted = root.path().join("acp-accepted-steering");
         let cancel = CancellationToken::new();
@@ -1663,8 +1668,14 @@ async fn acp_resume_requires_fresh_input_after_an_unacknowledged_prompt() {
             stopped
         );
         assert!(result.unwrap_err().message.contains("execution stopped"));
-        assert_eq!(delivered(&events, "initial"), steering);
-        assert!(root.path().join("acp-cancellation-reply").exists());
+        assert_eq!(delivered(&events, "initial"), steering || admitted);
+        if marker == "fixture:acp-permission-on-stop" {
+            let outcome =
+                std::fs::read_to_string(root.path().join("acp-cancelled-permission")).unwrap();
+            assert_eq!(outcome, "cancelled");
+        } else {
+            assert!(root.path().join("acp-cancellation-reply").exists());
+        }
         assert!(!delivered(&events, "steer"));
 
         input["sessionId"] = thread(&events).into();
@@ -1672,17 +1683,22 @@ async fn acp_resume_requires_fresh_input_after_an_unacknowledged_prompt() {
         input["antigravityManualResume"] = true.into();
         let (result, events) = run(&s, input).await;
 
-        assert_eq!(
-            result.unwrap_err().code.as_deref(),
-            Some("antigravity_acp_unconfirmed")
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| e["error"]["requiresFreshInput"] == true)
-        );
+        if admitted {
+            result.unwrap();
+            assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+        } else {
+            assert_eq!(
+                result.unwrap_err().code.as_deref(),
+                Some("antigravity_acp_unconfirmed")
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["error"]["requiresFreshInput"] == true)
+            );
+        }
         assert!(!delivered(&events, "steer"));
-        if !steering {
+        if !steering && !admitted {
             assert!(!delivered(&events, "initial"));
         }
         assert_eq!(std::fs::read_to_string(accepted).unwrap(), "received\n");

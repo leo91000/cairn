@@ -322,7 +322,7 @@ impl Session {
         Ok(())
     }
 
-    pub async fn cancel(&mut self) {
+    pub async fn cancel(&mut self, admitted: &mut bool) {
         let Some(pending) = &self.pending else {
             return;
         };
@@ -334,13 +334,26 @@ impl Session {
         // The caller bounds this drain when the agent does not respond.
         while let Ok(Some(message)) = self.client.receive().await {
             match message {
-                Message::Reply { id, .. } if id == prompt_id => return,
-                Message::Request { id, method, params } => {
-                    if self.client.respond(id, method, params).await.is_err() {
+                Message::Request { id, method, .. } if method == "session/request_permission" => {
+                    let result = Ok(json!({ "outcome": { "outcome": "cancelled" } }));
+                    if self.client.reply(id, result).await.is_err() {
                         return;
                     }
                 }
-                _ => {}
+                message => {
+                    let terminal =
+                        matches!(&message, Message::Reply { id, .. } if *id == prompt_id);
+                    let Ok(events) = self.events(message).await else {
+                        return;
+                    };
+                    *admitted |= events.iter().any(|event| match event {
+                        Event::Step(_) => true,
+                        Event::Result { result, .. } => result["status"] == "SUCCESS",
+                    });
+                    if terminal {
+                        return;
+                    }
+                }
             }
         }
     }

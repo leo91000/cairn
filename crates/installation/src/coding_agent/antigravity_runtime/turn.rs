@@ -1659,8 +1659,13 @@ async fn drive_acp(
             unreachable!("ACP was selected for this launch");
         };
         tokio::select! {
+            biased;
             () = cancel.cancelled() => {
-                let _ = tokio::time::timeout(Duration::from_millis(800), session.cancel()).await;
+                let mut admitted = false;
+                let _ = tokio::time::timeout(Duration::from_millis(800), session.cancel(&mut admitted)).await;
+                if admitted && let Some(id) = turn.unconfirmed.pop_front() {
+                    turn.deliver(&id).await?;
+                }
                 return Err(Error::bad_gateway(STOPPED));
             }
             _ = timer.tick() => {
