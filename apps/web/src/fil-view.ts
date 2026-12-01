@@ -93,13 +93,20 @@ export interface FilScrollAnchor {
   offset: number
 }
 
-/** Shared Fil filter, scroll and snooze draft state so crossing the 640 px layout switch preserves them. */
+export interface FilFocusedControl {
+  key?: string
+  control?: 'open' | 'read' | 'more'
+  section?: string
+}
+
+/** Shared Fil filter, scroll, row focus and snooze draft state so crossing the 640 px layout switch preserves them. */
 export const filFilter = ref('')
 export const filSearchOpen = ref(false)
 export const filSearchFocused = ref(false)
 export const filSearchSelection = ref<FilFilterSelection | null>(null)
 export const filScrollTop = ref(0)
 export const filScrollAnchor = ref<FilScrollAnchor | null>(null)
+export const filFocusedControl = ref<FilFocusedControl | null>(null)
 export const filSnoozing = ref<FilItem | null>(null)
 export const filSnoozeDate = ref('')
 
@@ -115,6 +122,7 @@ export function resetFilView() {
   filSearchSelection.value = null
   filScrollTop.value = 0
   filScrollAnchor.value = null
+  filFocusedControl.value = null
   filSnoozing.value = null
   filSnoozeDate.value = ''
   rememberWorkspacePath('/')

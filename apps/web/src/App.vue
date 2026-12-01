@@ -21,7 +21,12 @@ import {
   signOut,
   state,
 } from './api'
-import { consumeWorkspaceReturnPath, rememberWorkspacePath } from './beacon-location'
+import {
+  clearStoredWorkspacePath,
+  consumeWorkspaceReturnPath,
+  rememberWorkspacePath,
+  storedWorkspacePath,
+} from './beacon-location'
 import { useChatList } from './chat-list'
 import AccountMenu from './components/AccountMenu.vue'
 import CommandPalette from './components/CommandPalette.vue'
@@ -98,11 +103,21 @@ const integrationSection = computed(() => integrationPage(route.path) && !route.
   ? integrations.value.find(item => route.path === item.to || route.path.startsWith(`${item.to}/`))
   : undefined)
 // Leaving the Settings mode returns to the last page outside it.
-const restoredWorkspacePath = consumeWorkspaceReturnPath()
+const restoredWorkspacePath = consumeWorkspaceReturnPath() ?? storedWorkspacePath(state.accountId, state.installationId)
 const workspacePath = ref(restoredWorkspacePath && !settingsPage(new URL(restoredWorkspacePath, window.location.origin).pathname) ? restoredWorkspacePath : '/')
-rememberWorkspacePath(workspacePath.value)
+rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
+const sidebarBackLink = ref<HTMLAnchorElement>()
+const settingsEntryFromKeyboard = ref(false)
+watch(settingsMode, async (entering, was) => {
+  if (!entering || was || !settingsEntryFromKeyboard.value)
+    return
+  settingsEntryFromKeyboard.value = false
+  await nextTick()
+  if (sidebarBackLink.value?.getClientRects().length)
+    sidebarBackLink.value.focus({ preventScroll: true })
+})
 
 function followNewConversation(event: MouseEvent) {
   if (navigationDisabled.value) {
@@ -119,12 +134,22 @@ function followNewConversation(event: MouseEvent) {
 watch(() => route.fullPath, () => {
   if (!settingsPage(route.path)) {
     workspacePath.value = route.fullPath
-    rememberWorkspacePath(route.fullPath)
+    rememberWorkspacePath(route.fullPath, state.accountId, state.installationId)
   }
 }, { immediate: true })
 watch(() => [state.authenticated, state.accountId, state.installationId], ([authenticated, accountId, installationId], [, previousAccount, previousInstallation]) => {
-  if (!authenticated || (previousAccount && accountId !== previousAccount) || (previousInstallation && installationId !== previousInstallation))
+  if (!authenticated || (previousAccount && accountId !== previousAccount) || (previousInstallation && installationId !== previousInstallation)) {
+    clearStoredWorkspacePath(String(previousAccount || ''), String(previousInstallation || ''))
     resetFilView()
+    workspacePath.value = '/'
+  }
+  else if (authenticated && settingsPage(route.path)) {
+    const saved = storedWorkspacePath(String(accountId || ''), String(installationId || ''))
+    if (saved) {
+      workspacePath.value = saved
+      rememberWorkspacePath(saved, String(accountId || ''), String(installationId || ''))
+    }
+  }
 })
 
 const phoneQuery = window.matchMedia('(width <= 640px)')
@@ -244,6 +269,8 @@ function key(event: KeyboardEvent) {
     }[letter]
     if (destination) {
       event.preventDefault()
+      if (settingsPage(destination))
+        settingsEntryFromKeyboard.value = true
       void router.push(destination)
     }
 
@@ -381,6 +408,7 @@ function submitSnooze() {
       <template v-else>
         <a
           v-if="backToWorkspaceUrl"
+          ref="sidebarBackLink"
           :href="backToWorkspaceUrl"
           class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink"
           :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
@@ -397,6 +425,7 @@ function submitSnooze() {
           custom
         >
           <a
+            ref="sidebarBackLink"
             :href="href"
             class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink"
             :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
@@ -444,7 +473,8 @@ function submitSnooze() {
             data-tip="Settings"
             data-kbd="G S"
             data-side="top"
-            @click="(event) => navigationDisabled ? event.preventDefault() : navigate(event)"
+            @keydown.enter="settingsEntryFromKeyboard = true"
+            @click="(event) => { if (navigationDisabled) { settingsEntryFromKeyboard = false; event.preventDefault(); return } if (event.detail > 0) settingsEntryFromKeyboard = false; navigate(event) }"
           >
             <Icon :name="Settings" :size="18" />
           </a>

@@ -16,6 +16,7 @@ import { restoreConversation } from '../dismissals'
 import {
   collapsedFilSections,
   filFilter,
+  filFocusedControl,
   filScrollAnchor,
   filScrollTop,
   filSearchFocused,
@@ -509,6 +510,38 @@ function onFilterBlur() {
   searchOpen.value = !!filter.value
 }
 
+function onListFocusIn(event: FocusEvent) {
+  const target = event.target
+  if (!(target instanceof HTMLElement))
+    return
+  const row = target.closest<HTMLElement>('[data-fil-key]')
+  if (row?.dataset.filKey) {
+    const control = target.dataset.filControl === 'open' || target.dataset.filControl === 'read'
+      ? target.dataset.filControl
+      : target.getAttribute('aria-haspopup') === 'menu' || target.closest('[role="menu"]')
+        ? 'more'
+        : undefined
+    filFocusedControl.value = control ? { key: row.dataset.filKey, control } : null
+    return
+  }
+
+  const section = target.closest<HTMLElement>('[data-fil-section]')
+  if (section?.dataset.filSection && target.matches('button[aria-expanded]')) {
+    filFocusedControl.value = { section: section.dataset.filSection }
+    return
+  }
+
+  filFocusedControl.value = null
+}
+
+function onListFocusOut(event: FocusEvent) {
+  if (unmounting || !listScroller.value?.getClientRects().length)
+    return
+  if (event.relatedTarget instanceof Node && listScroller.value.contains(event.relatedTarget))
+    return
+  filFocusedControl.value = null
+}
+
 onMounted(async () => {
   hostScroller = listScroller.value?.closest<HTMLElement>('[data-fil-scroller]') ?? null
   hostScroller?.addEventListener('scroll', onScroll, { passive: true })
@@ -522,6 +555,7 @@ onMounted(async () => {
   if (!props.active) {
     filSearchFocused.value = false
     filSearchSelection.value = null
+    filFocusedControl.value = null
     return
   }
 
@@ -546,6 +580,45 @@ onMounted(async () => {
       input.setSelectionRange(start, end, selection?.direction ?? 'none')
       captureFilterSelection()
     }
+
+    return
+  }
+
+  const savedFocus = filFocusedControl.value
+  if (savedFocus) {
+    await nextTick()
+    const list = listScroller.value
+    const currentFocus = document.activeElement
+    const otherControlFocused = currentFocus instanceof HTMLElement
+      && currentFocus !== document.body
+      && currentFocus !== document.documentElement
+      && !(list?.contains(currentFocus))
+    if (otherControlFocused) {
+      filFocusedControl.value = null
+      return
+    }
+
+    if (list && savedFocus.key) {
+      const nextRow = list.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(savedFocus.key)}"]`)
+      const selector = savedFocus.control === 'more'
+        ? 'button[aria-haspopup="menu"]'
+        : `button[data-fil-control="${savedFocus.control ?? 'open'}"]`
+      const target = nextRow?.querySelector<HTMLButtonElement>(selector)
+        ?? nextRow?.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')
+      if (target) {
+        target.focus({ preventScroll: true })
+        return
+      }
+    }
+    else if (list && savedFocus.section) {
+      const toggle = list.querySelector<HTMLButtonElement>(`[data-fil-section="${CSS.escape(savedFocus.section)}"] button[aria-expanded]:not(:disabled)`)
+      if (toggle) {
+        toggle.focus({ preventScroll: true })
+        return
+      }
+    }
+
+    filFocusedControl.value = null
   }
 })
 onBeforeUnmount(() => {
@@ -658,6 +731,8 @@ onBeforeUnmount(() => {
       role="region"
       aria-label="Conversations"
       @scroll.passive="onScroll"
+      @focusin="onListFocusIn"
+      @focusout="onListFocusOut"
     >
       <p v-if="!sections.length" class="px-3 py-10 text-center text-[13px] text-muted">
         {{ filter ? `Nothing matches “${filter}”.` : 'No conversations yet.' }}

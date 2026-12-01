@@ -98,9 +98,9 @@ function active(item: Item) {
         >
           <a
             :href="href"
-            class="flex items-center gap-2.5 text-[13.5px] font-medium transition-colors"
+            class="flex items-center gap-2.5 text-[13.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
             :class="[
-              variant === 'page' ? 'min-h-12 border-b border-line px-4 last:border-0 hover:bg-hover' : 'h-8 rounded-lg px-2',
+              variant === 'page' ? 'min-h-12 border-b border-line px-4 first:rounded-t-2xl last:rounded-b-2xl last:border-0 hover:bg-hover' : 'h-8 rounded-lg px-2',
               item.danger
                 ? active(item) ? 'bg-danger-surface font-semibold text-danger shadow-arcade' : 'text-danger hover:bg-danger-surface'
                 : active(item) ? 'bg-surface font-semibold text-ink shadow-arcade' : 'text-muted hover:bg-hover hover:text-ink',

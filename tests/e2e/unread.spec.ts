@@ -282,6 +282,18 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await workspace.api('/api/snoozes', 'POST', { chatId: notes.id, action: { kind: 'restore' } })
   await expect(notesUnreadMore).toBeFocused()
 
+  // Resizing across 640 px in either direction preserves focus on a Fil conversation row.
+  const desktopNotesOpen = page.locator(`aside[aria-label="Sidebar"] [data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^Open “/ })
+  const phoneNotesOpen = page.locator(`aside[aria-label="Fil"] [data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^Open “/ })
+  await page.setViewportSize({ width: 680, height: 800 })
+  await desktopNotesOpen.focus()
+  await expect(desktopNotesOpen).toBeFocused()
+  await page.setViewportSize({ width: 390, height: 800 })
+  await expect(phoneNotesOpen).toBeFocused()
+  await page.setViewportSize({ width: 680, height: 800 })
+  await expect(desktopNotesOpen).toBeFocused()
+  await page.setViewportSize({ width: 1280, height: 800 })
+
   // Crossing 640 px in either direction preserves focus and text selection so typing replaces the selection instead of triggering shortcuts.
   await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
   const desktopFilter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })

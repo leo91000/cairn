@@ -65,7 +65,7 @@ function select(next: string) {
       <button
         ref="trigger"
         type="button"
-        class="flex min-w-0 items-center gap-1.5 rounded-md text-left text-xs text-muted hover:text-ink"
+        class="flex min-h-6 min-w-0 items-center gap-1.5 rounded-md text-left text-xs text-muted hover:text-ink"
         aria-haspopup="dialog"
         :aria-expanded="connectionOpen"
         :aria-label="`Connection: ${current.status} · ${routeLabel(state.transportRoute)}`"

@@ -31,10 +31,57 @@ export function installationUrl(slug: string, path = '/') {
 }
 
 export const workspaceReturnParam = 'cairn_workspace_return'
+const workspaceReturnStoragePrefix = 'cairn-workspace-return:'
 let lastWorkspacePath = '/'
 
-export function rememberWorkspacePath(path: string) {
-  lastWorkspacePath = path.startsWith('/') && !path.startsWith('//') ? path : '/'
+function workspaceReturnStorageKey(accountId?: string, installationId?: string) {
+  return `${workspaceReturnStoragePrefix}${accountId || 'local'}:${installationId || 'local'}`
+}
+
+function normalizeWorkspacePath(path: string | null | undefined): string | undefined {
+  if (!path || !path.startsWith('/') || path.startsWith('//'))
+    return undefined
+  try {
+    const parsed = new URL(path, typeof window !== 'undefined' ? window.location.origin : 'https://cairn.invalid')
+    if (parsed.username || parsed.password || settingsPage(parsed.pathname))
+      return undefined
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+  }
+  catch {
+    return undefined
+  }
+}
+
+export function rememberWorkspacePath(path: string, accountId?: string, installationId?: string) {
+  const safe = normalizeWorkspacePath(path) ?? '/'
+  lastWorkspacePath = safe
+  if (typeof sessionStorage === 'undefined')
+    return
+  try {
+    sessionStorage.setItem(workspaceReturnStorageKey(accountId, installationId), safe)
+  }
+  catch {}
+}
+
+export function storedWorkspacePath(accountId?: string, installationId?: string): string | undefined {
+  if (typeof sessionStorage === 'undefined')
+    return undefined
+  try {
+    return normalizeWorkspacePath(sessionStorage.getItem(workspaceReturnStorageKey(accountId, installationId)))
+  }
+  catch {
+    return undefined
+  }
+}
+
+export function clearStoredWorkspacePath(accountId?: string, installationId?: string) {
+  lastWorkspacePath = '/'
+  if (typeof sessionStorage === 'undefined')
+    return
+  try {
+    sessionStorage.removeItem(workspaceReturnStorageKey(accountId, installationId))
+  }
+  catch {}
 }
 
 export function consumeWorkspaceReturnPath(): string | undefined {

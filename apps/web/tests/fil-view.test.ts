@@ -117,6 +117,7 @@ describe('fil-view', () => {
     mod.filSearchSelection.value = { start: 0, end: 4, direction: 'backward' }
     mod.filScrollTop.value = 240
     mod.filScrollAnchor.value = { key: 'chat:1', offset: 12 }
+    mod.filFocusedControl.value = { key: 'chat:1', control: 'open' }
     mod.filSnoozeDate.value = '2099-05-01T10:30'
     mod.filSnoozing.value = { key: 'chat:1', chatId: '1' } as never
 
@@ -127,6 +128,7 @@ describe('fil-view', () => {
     expect(mod.filSearchSelection.value).toBeNull()
     expect(mod.filScrollTop.value).toBe(0)
     expect(mod.filScrollAnchor.value).toBeNull()
+    expect(mod.filFocusedControl.value).toBeNull()
     expect(mod.filSnoozing.value).toBeNull()
     expect(mod.filSnoozeDate.value).toBe('')
   })

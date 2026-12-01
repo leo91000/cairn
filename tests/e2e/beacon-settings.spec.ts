@@ -200,6 +200,9 @@ test('the installation picker offers adding an installation after the options, a
     await route.fulfill({ json: session })
   })
   await page.reload()
+  const connectionButton = sidebar(page).getByRole('button', { name: /^Connection: / })
+  await expect(connectionButton).toBeVisible()
+  expect((await connectionButton.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(24)
   const picker = page.getByRole('combobox', { name: 'Current installation', exact: true })
   await picker.press('ArrowDown')
   const add = page.getByRole('button', { name: 'Add an installation', exact: true })
@@ -451,9 +454,24 @@ test('resizing bare settings across 640 px keeps the account panel mounted', asy
   await expect(report).toBeVisible()
 
   await page.setViewportSize({ width: 390, height: 800 })
-  await expect(page.getByRole('navigation', { name: 'Settings sections', exact: true })).toBeVisible()
+  const settingsNav = page.getByRole('navigation', { name: 'Settings sections', exact: true })
+  await expect(settingsNav).toBeVisible()
   await expect(report).toBeHidden()
+  // Mobile Settings cards draw their keyboard focus ring inside the link so overflow-hidden cannot clip it.
+  const runsLink = settingsNav.getByRole('link', { name: 'Runs', exact: true })
+  await page.keyboard.press('Tab')
+  await runsLink.focus()
+  await expect(runsLink).toBeFocused()
+  expect(await runsLink.evaluate(el => getComputedStyle(el).outlineOffset)).toBe('-2px')
 
   await page.setViewportSize({ width: 920, height: 800 })
   await expect(report).toBeVisible()
+
+  // Opening desktop Settings from the keyboard focuses Back to Cairn so Tab enters the Settings links.
+  await sidebar(page).getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+  await expect(sidebar(page).getByRole('navigation', { name: 'Workspace navigation', exact: true })).toBeVisible()
+  const settingsGear = sidebar(page).getByRole('link', { name: 'Settings', exact: true })
+  await settingsGear.focus()
+  await page.keyboard.press('Enter')
+  await expect(sidebar(page).getByRole('link', { name: 'Back to Cairn', exact: true })).toBeFocused()
 })
