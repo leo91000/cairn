@@ -190,6 +190,37 @@ pub(crate) fn toolchain_environment(home: &Path, mut env: Environment) -> Enviro
 
 /// Links the image's shared toolchains into `home` and returns an environment using them.
 pub async fn environment(home: &Path, env: Environment) -> Result<Environment> {
+    prepare_environment(home, env, MiseChecks::Required).await
+}
+
+/// Link the shared tools on every saved turn, with advisory Mise checks at environment startup.
+/// The ready controller has already prepared the toolkit. Repeating the checks while replying
+/// to its turn request can exceed the control channel deadline and fence the environment.
+pub async fn environment_for_resume(
+    home: &Path,
+    env: Environment,
+    environment_ready: bool,
+) -> Result<Environment> {
+    let checks = if environment_ready {
+        MiseChecks::Skip
+    } else {
+        MiseChecks::Advisory
+    };
+    prepare_environment(home, env, checks).await
+}
+
+#[derive(Clone, Copy)]
+enum MiseChecks {
+    Required,
+    Advisory,
+    Skip,
+}
+
+async fn prepare_environment(
+    home: &Path,
+    env: Environment,
+    checks: MiseChecks,
+) -> Result<Environment> {
     let Some(directory) = env.get("CAIRN_TOOLKIT_DIR").cloned() else {
         return Ok(env);
     };
@@ -198,16 +229,76 @@ pub async fn environment(home: &Path, env: Environment) -> Result<Environment> {
     link_mise(home, directory).await?;
     link_toolchains(directory, &home.join(".rustup"), &home.join(".cargo")).await?;
     let env = toolchain_environment(home, env);
+    check_mise("/usr/local/bin/mise", &env, checks).await?;
+    Ok(env)
+}
+
+async fn check_mise(mise: &str, env: &Environment, checks: MiseChecks) -> Result<()> {
+    if matches!(checks, MiseChecks::Skip) {
+        return Ok(());
+    }
+
     for args in [vec!["reshim".into()], vec!["env".into(), "--json".into()]] {
         let output = bounded_output(
-            command("/usr/local/bin/mise", &args, &env, Some(Path::new("/tmp"))),
+            command(mise, &args, env, Some(Path::new("/tmp"))),
             Duration::from_secs(30),
             100_000,
         )
         .await?;
         if !output.success {
-            return Err(Error::unavailable("Unable to prepare the agent toolkit."));
+            if matches!(checks, MiseChecks::Required) {
+                return Err(Error::unavailable("Unable to prepare the agent toolkit."));
+            }
+            tracing::warn!(
+                check = args[0].as_str(),
+                exit_code = ?output.exit_code,
+                "Mise check failed for a saved session"
+            );
         }
     }
-    Ok(env)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_failed_shim_rebuild_does_not_prevent_a_saved_session_from_starting() {
+        let directory = tempfile::tempdir().unwrap();
+        let mise = directory.path().join("mise");
+        let probe = directory.path().join("env-ran");
+        std::fs::write(
+            &mise,
+            "#!/bin/sh
+case \"$1\" in
+  reshim) exit 1 ;;
+  env) : > \"$ENV_PROBE\"; exit 1 ;;
+esac
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = Environment::from([("ENV_PROBE".into(), probe.to_str().unwrap().into())]);
+        let mise = mise.to_str().unwrap();
+
+        assert!(check_mise(mise, &env, MiseChecks::Required).await.is_err());
+        assert!(!probe.exists());
+        check_mise(mise, &env, MiseChecks::Advisory).await.unwrap();
+        assert!(probe.exists());
+    }
+
+    #[tokio::test]
+    async fn a_ready_environment_does_not_repeat_mise_checks_for_a_saved_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing_mise = directory.path().join("mise");
+        check_mise(
+            missing_mise.to_str().unwrap(),
+            &Environment::new(),
+            MiseChecks::Skip,
+        )
+        .await
+        .unwrap();
+    }
 }
