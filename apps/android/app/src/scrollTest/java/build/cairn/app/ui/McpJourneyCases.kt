@@ -1123,13 +1123,14 @@ abstract class McpJourneyCases {
         }
 
     @Test
-    fun anotherConnectionPageReportsTheSignInOutcomeWhileTheListReadWaits() {
+    fun anotherConnectionPageKeepsTheMissingSignInWarningOffTheList() {
         val held = HeldMcpList()
         journey(
             "mcps",
             mcps = listOf(linear, notes),
             prepare = {
                 holdCallback = true
+                frozenList = listOf(linear, notes)
                 holdListAfterCallback = held
             },
         ) { fixture, _ ->
@@ -1142,7 +1143,14 @@ abstract class McpJourneyCases {
 
                 fixture.mcps.remove(linear)
                 compose.waitUntil(15000) { held.started.get() }
-                assertEquals("Cette connexion n’est plus disponible.", model.state.value.notice)
+                val warning = "L’autorisation OAuth de l’autre MCP n’est plus disponible."
+                waitForText(warning)
+
+                fixture.failList = true
+                compose.onNodeWithContentDescription("Retour").performClick()
+                waitForTag("mcp-${linear.id}")
+                compose.onNodeWithText(warning).assertDoesNotExist()
+                assertNull(model.state.value.notice)
             } finally {
                 held.release.countDown()
             }

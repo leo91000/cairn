@@ -420,8 +420,16 @@ internal fun PollMcpConnections(
                     pageConnectionId != null &&
                     outcome.connectionId != pageConnectionId
             ) {
-                // This notification has no connection row on the current page to reconcile.
-                vm.takeMcpSignInOutcome(settled)?.let { vm.notify(it.result.notice().first) }
+                vm.takeMcpSignInOutcome(settled)?.let {
+                    // A missing connection's warning must stay on this page. The MCP list
+                    // may still display that connection if the user returns during the read.
+                    if (it.result == McpSignIn.Result.MISSING)
+                        onSignInOutcome(
+                            "L’autorisation OAuth de l’autre MCP n’est plus disponible." to
+                                NoticeTone.WARNING
+                        )
+                    else vm.notify(it.result.notice().first)
+                }
                 settled = null
             }
             val applied = vm.refreshMcps()
