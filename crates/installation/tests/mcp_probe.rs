@@ -840,6 +840,15 @@ async fn a_late_catalogue_challenge_does_not_replace_verified_discovery() {
 
 #[tokio::test]
 async fn explicit_sign_in_can_use_well_known_metadata_before_anonymous_mcp_is_available() {
+    well_known_sign_in_before_legacy_init(false).await;
+}
+
+#[tokio::test]
+async fn explicit_sign_in_can_use_well_known_metadata_when_anonymous_init_stalls() {
+    well_known_sign_in_before_legacy_init(true).await;
+}
+
+async fn well_known_sign_in_before_legacy_init(stall: bool) {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     common::relay_fixture::claimed(&s).await.unwrap();
@@ -848,13 +857,15 @@ async fn explicit_sign_in_can_use_well_known_metadata_before_anonymous_mcp_is_av
     let app = Router::new()
         .route(
             "/oauth/mcp",
-            post(|Json(request): Json<Value>| async move {
+            post(move |Json(request): Json<Value>| async move {
                 if request["method"] == "server/discover" {
                     Json(json!({
                         "jsonrpc": "2.0", "id": request["id"],
                         "error": { "code": -32601, "message": "Method not found" },
                     }))
                     .into_response()
+                } else if stall {
+                    std::future::pending().await
                 } else {
                     StatusCode::NOT_FOUND.into_response()
                 }
@@ -871,8 +882,10 @@ async fn explicit_sign_in_can_use_well_known_metadata_before_anonymous_mcp_is_av
         .with_state(origin.clone());
     common::serve(listener, app);
     let endpoint = format!("{origin}/oauth/mcp");
-    let answer = probe(&s, endpoint.clone(), true).await;
-    assert!(!answer.reachable);
+    if !stall {
+        let answer = probe(&s, endpoint.clone(), true).await;
+        assert!(!answer.reachable);
+    }
     let item = s
         .mcp_fixture(
             json!({
@@ -887,11 +900,13 @@ async fn explicit_sign_in_can_use_well_known_metadata_before_anonymous_mcp_is_av
         .await
         .unwrap();
 
-    let result = s
-        .mcps
-        .connect(&s, item["id"].as_str().unwrap(), "owner")
-        .await
-        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        s.mcps.connect(&s, item["id"].as_str().unwrap(), "owner"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(
         result["url"]
             .as_str()

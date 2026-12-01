@@ -192,19 +192,23 @@ impl Client {
 
     pub(crate) async fn negotiate_http(&mut self) -> Result<()> {
         if !self.probe_modern().await? {
-            if self.has_advertised_oauth() {
-                // Retain the modern response's OAuth metadata even if legacy initialize stalls.
-                tokio::time::timeout(
-                    ADVERTISED_LEGACY_NEGOTIATION_LIMIT,
-                    self.open_legacy_session(),
-                )
-                .await
-                .map_err(|_| Error::gateway_timeout("MCP legacy initialization timed out."))??;
-            } else {
-                self.open_legacy_session().await?;
-            }
+            self.negotiate_legacy_http().await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn negotiate_legacy_http(&mut self) -> Result<()> {
+        if self.has_advertised_oauth() {
+            // Retain the modern response's OAuth metadata even if legacy initialize stalls.
+            tokio::time::timeout(
+                ADVERTISED_LEGACY_NEGOTIATION_LIMIT,
+                self.open_legacy_session(),
+            )
+            .await
+            .map_err(|_| Error::gateway_timeout("MCP legacy initialization timed out."))?
+        } else {
+            self.open_legacy_session().await
+        }
     }
 
     pub(crate) async fn connect_authorized(
@@ -334,7 +338,7 @@ impl Client {
         }
     }
 
-    fn has_advertised_oauth(&self) -> bool {
+    pub(crate) fn has_advertised_oauth(&self) -> bool {
         self.auth_challenge()
             .is_some_and(crate::mcp_oauth::has_oauth_advertisement)
     }
@@ -364,7 +368,7 @@ impl Client {
 
     /// True when the modern session is ready, false when legacy negotiation
     /// is appropriate for this transport and response.
-    async fn probe_modern(&mut self) -> Result<bool> {
+    pub(crate) async fn probe_modern(&mut self) -> Result<bool> {
         match self.request("server/discover", json!({})).await {
             Ok(discovery) => {
                 let modern = discovery["supportedVersions"]

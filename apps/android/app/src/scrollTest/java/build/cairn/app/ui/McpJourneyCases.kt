@@ -1,11 +1,16 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import android.content.ContextWrapper
+import android.content.Intent
+import android.os.Bundle
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
@@ -171,6 +176,8 @@ abstract class McpJourneyCases {
         val writes = CopyOnWriteArrayList<Pair<String, String>>()
         val probes = mutableMapOf<String, ProbeMcpOutput>()
         val requests = CopyOnWriteArrayList<String>()
+        val browserUrls = CopyOnWriteArrayList<String>()
+        val consentUrl = "https://provider.example/authorize"
         /** Starting a browser sign-in fails, after the connection was created. */
         @Volatile var failConnect = false
         @Volatile var holdCallback = false
@@ -402,9 +409,7 @@ abstract class McpJourneyCases {
                                         .setResponseCode(502)
                                         .setBody("""{"error":"Fournisseur OAuth injoignable."}""")
                                 action == "connect" ->
-                                    wireJson.encodeToString(
-                                        BeginMcpOutput("https://provider.example/authorize")
-                                    )
+                                    wireJson.encodeToString(BeginMcpOutput(fixture.consentUrl))
                                 action == "callback" && fixture.holdCallback ->
                                     wireJson.encodeToString(McpConnectionStatus(true, null))
                                 action == "callback" -> {
@@ -551,6 +556,25 @@ abstract class McpJourneyCases {
                 restoration = StateRestorationTester(compose)
                 fixtureUi.setContent(vm, restoration) {
                     val state by vm.state.collectAsStateWithLifecycle()
+                    val context = LocalContext.current
+                    val localBrowser =
+                        remember(context) {
+                            object : ContextWrapper(context) {
+                                override fun startActivity(intent: Intent, options: Bundle?) {
+                                    // Capture this journey's Custom Tab without pausing its
+                                    // activity.
+                                    if (
+                                        intent.action == Intent.ACTION_VIEW &&
+                                            intent.dataString == fixture.consentUrl &&
+                                            intent.hasExtra(CustomTabsIntent.EXTRA_SESSION)
+                                    ) {
+                                        fixture.browserUrls += fixture.consentUrl
+                                    } else {
+                                        super.startActivity(intent, options)
+                                    }
+                                }
+                            }
+                        }
                     var loaded by remember { mutableStateOf(false) }
                     if (state.agents.isNotEmpty()) loaded = true
                     LaunchedEffect(Unit) {
@@ -563,6 +587,7 @@ abstract class McpJourneyCases {
                         androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner provides
                             owner,
                         LocalFocusMode provides { fixture.focusedContent = it },
+                        LocalContext provides localBrowser,
                     ) {
                         CairnTheme {
                             Surface(Modifier.fillMaxSize()) {
@@ -1026,7 +1051,13 @@ abstract class McpJourneyCases {
             waitForTag("mcp-paste")
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput("PATH=fixture printf discarded-request")
+            waitForText("Valeur de PATH")
             compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForWrite(fixture, "POST /mcps")
+            assertEquals(
+                JsonPrimitive("fixture"),
+                fixture.bodies("POST /mcps").single()["env"]?.jsonObject?.get("PATH"),
+            )
             waitForText("Réponse de création perdue.")
             paste.performTextReplacement("printf discarded-request")
             compose.onNodeWithText("Ajouter et tester").performClick()
@@ -1461,6 +1492,7 @@ abstract class McpJourneyCases {
                     .single()["native"],
             )
             waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-00000000b001/callback")
+            assertEquals(listOf(fixture.consentUrl), fixture.browserUrls)
             waitForText("MCP connecté.")
         }
 
