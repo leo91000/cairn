@@ -33,6 +33,9 @@ pub(super) const ANSWER_LIMIT: usize = 8_000_000;
 const RECEIPT_LIMIT: usize = 6 * ANSWER_LIMIT + 8_000_000;
 const ACP_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
 const ACP_SNAPSHOT_BUDGET: usize = 16_000_000;
+// Native controller logs cap the base64-encoded stream at 64 MiB. Keep
+// headroom for its framing and other output after accounting for the answer.
+const ACP_ANSWER_LOG_BUDGET: usize = 49_000_000;
 const STOPPED: &str = "Antigravity execution stopped.";
 /// The fresh native HOME of a plan turn, inside the run's native state.
 pub(crate) const PLAN_HOME: &str = "plan-turn";
@@ -135,9 +138,13 @@ impl Receipt {
         Ok(())
     }
 
+    async fn write_answer(&self, plan: &Value) -> Result<()> {
+        atomic_write(Path::new(text(plan, "output")), self.answer.as_bytes()).await
+    }
+
     async fn replay(&self, plan: &Value, events: &mpsc::Sender<Value>) -> Result<()> {
         self.replay_deliveries(events).await?;
-        atomic_write(Path::new(text(plan, "output")), self.answer.as_bytes()).await?;
+        self.write_answer(plan).await?;
         if let Some(id) = &self.answer_item_id {
             emit(
                 events,
@@ -970,9 +977,9 @@ impl Turn<'_> {
             text(step, "state"),
             "DONE" | "ERROR" | "CANCELED" | "CANCELLED"
         );
-        let acp_preview = matches!(self.transport, Transport::Acp(_))
-            && step["step_type"] == "agent_response"
-            && !done;
+        let acp_answer =
+            matches!(self.transport, Transport::Acp(_)) && step["step_type"] == "agent_response";
+        let acp_preview = acp_answer && !done;
         if acp_preview
             && self.started.contains(&index)
             && self
@@ -981,18 +988,24 @@ impl Turn<'_> {
         {
             return Ok(());
         }
-        let content = entry.1.clone();
-        let Some(item) = step_item(&id, step, &content) else {
+        let content = if acp_answer && done {
+            entry.1.trim_end()
+        } else {
+            &entry.1
+        };
+        let Some(item) = step_item(&id, step, content) else {
             return Ok(());
         };
         if acp_preview {
             // These are cumulative snapshots. Reserve the complete answer for
             // terminal publication without forwarding every intermediate copy.
             let bytes = serde_json::to_vec(&item)?.len() + 64;
-            if self.acp_snapshot_bytes + bytes > ACP_SNAPSHOT_BUDGET {
+            let previews = self.acp_snapshot_bytes + bytes;
+            let final_bound = bytes + 6 * (ANSWER_LIMIT - content.len());
+            if previews > ACP_SNAPSHOT_BUDGET || previews + final_bound > ACP_ANSWER_LOG_BUDGET {
                 return Ok(());
             }
-            self.acp_snapshot_bytes += bytes;
+            self.acp_snapshot_bytes = previews;
             self.acp_snapshot_at = Some(Instant::now());
         }
         if step["step_type"] == "agent_response" && content.is_empty() && done {
@@ -1001,7 +1014,7 @@ impl Turn<'_> {
             return Ok(());
         }
         let started = self.started.insert(index);
-        if started {
+        if started && !(acp_answer && done) {
             emit(
                 &self.events,
                 json!({ "type": "item.started", "item": item }),
@@ -1188,7 +1201,13 @@ impl Turn<'_> {
         self.receipt.complete = true;
         self.receipt.completed_attempt = self.plan["attemptId"].as_str().map(str::to_owned);
         self.receipt.save(&self.receipt_path).await?;
-        self.receipt.replay(self.plan, &self.events).await
+        if matches!(self.transport, Transport::Acp(_)) {
+            // ACP has already emitted the final answer and deliveries live.
+            self.receipt.write_answer(self.plan).await?;
+            emit(&self.events, json!({ "type": "turn.completed" })).await
+        } else {
+            self.receipt.replay(self.plan, &self.events).await
+        }
     }
 }
 

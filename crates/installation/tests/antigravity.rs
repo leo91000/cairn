@@ -2120,6 +2120,40 @@ async fn many_acp_chunks_keep_the_full_answer_with_bounded_streaming_output() {
 }
 
 #[tokio::test]
+async fn escaped_acp_answer_fits_the_managed_encoded_log_budget() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use cairn_installation::{microvm::protocol::Event, run_output};
+
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(&root, "gemini-4-neon-high", "fixture:escaped-acp-answer");
+
+    let (result, events) = run(&s, input).await;
+
+    result.unwrap();
+    let answers = completed(&events, "agent_message");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(text(answers[0], "text").len(), 8_000_000);
+    assert!(text(answers[0], "text").bytes().all(|byte| byte == 0));
+    let mut encoded_log = 0;
+    for event in &events {
+        for bytes in run_output::event_line(event).chunks(8192) {
+            let frame = Event::Output {
+                stderr: false,
+                data: STANDARD.encode(bytes),
+            };
+            encoded_log += serde_json::to_vec(&frame).unwrap().len() + 1;
+        }
+    }
+    assert!(
+        encoded_log < 64 * 1024 * 1024,
+        "{encoded_log} encoded bytes"
+    );
+    assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+}
+
+#[tokio::test]
 async fn a_large_completed_acp_answer_replays_from_its_receipt() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -2127,7 +2161,9 @@ async fn a_large_completed_acp_answer_replays_from_its_receipt() {
     let input = plan(&root, "gemini-4-neon-high", "fixture:large-acp-answer");
     let (result, events) = run(&s, input.clone()).await;
     result.unwrap();
-    let answer_id = text(completed(&events, "agent_message").last().unwrap(), "id").to_owned();
+    let answers = completed(&events, "agent_message");
+    assert_eq!(answers.len(), 1);
+    let answer_id = text(answers[0], "id").to_owned();
     drop(events);
 
     let (result, replayed) = run(&s, input).await;

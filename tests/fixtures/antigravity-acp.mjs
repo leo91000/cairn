@@ -69,6 +69,16 @@ async function main() {
           continue
         }
 
+        if (text.includes('fixture:escaped-acp-answer')) {
+          const chunk = { type: 'text', text: '\0'.repeat(1_000_000) }
+          for (let i = 0; i < 8; i++) {
+            update({ sessionUpdate: 'agent_message_chunk', content: chunk })
+          }
+
+          respond({ stopReason: 'end_turn' })
+          continue
+        }
+
         if (text.includes('fixture:many-acp-answer-chunks')) {
           for (let i = 0; i < 2500; i++) {
             update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a'.repeat(50) } })
