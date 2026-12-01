@@ -242,7 +242,7 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   const observedNotes = (await workspace.api('/api/chats')).find((entry: { id: string }) => entry.id === notes.id)
   await workspace.api('/api/snoozes', 'POST', {
     chatId: notes.id,
-    action: { kind: 'snooze', finishedAt: observedNotes.updatedAt, until: Date.now() + 60000 },
+    action: { kind: 'snooze', finishedAt: observedNotes.readAt ?? observedNotes.updatedAt, until: Date.now() + 60000 },
   })
   const notesWaitingMore = inbox.getByRole('region', { name: 'Waiting', exact: true }).locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })
   await expect(notesWaitingMore).toBeFocused()
