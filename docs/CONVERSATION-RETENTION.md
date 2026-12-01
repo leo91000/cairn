@@ -19,6 +19,11 @@ Cairn checks staging headroom and free file entries on both filesystems before e
 workspace. It requires a sample taken without overlapping independent writes
 and after the node has acknowledged the latest released disk allowance. It also uses those checks
 when deciding whether a report confirms the space from a deletion is usable.
+If no eligible runner is ready and the controller confirms reflink support, Cairn
+also checks whether active disk reservations and the queued run's mandatory
+preparation fit the observed free space and configured disk budget. With a ready
+fallback, the preferred node checks for a shortfall with the active allowances
+treated as already backed.
 The oldest environments needed for ordinary admission must also
 cover the peak shared budget while the staged source and its workspace copy
 coexist. Cairn measures an already prepared source when its size can change

@@ -129,12 +129,15 @@ The manager can request a reclamation measurement when its pending startup
 reservations are not yet visible to the controller. The quota and aggregate
 pool counters can change independently during a heartbeat. Without coherent
 attribution, admission keeps the full active allowance in its upper bound.
-Early expiry also requires a lower bound that assumes those allowances are
-already backed. It uses observed free blocks and excludes unmaterialized
-controller and manager preparation commitments. When the ext4 controller's
-distinct project-quota sample reconciles with aggregate usage, the manager
-charges matching live allowances against the rest of the pool, without
-charging their existing data twice.
+Early expiry for placement preference requires a lower bound that assumes those
+allowances are already backed. It uses observed free blocks and excludes
+unmaterialized controller and manager preparation commitments. If no eligible
+runner is ready, a verified reflink pool can also use its live allowance promises and
+the queued run's mandatory staging against observed free blocks and the
+configured budget. In either case, the full measured oldest prefix must cover
+the admission peak. When the ext4 controller's distinct project-quota sample
+reconciles with aggregate usage, the manager charges matching live allowances
+against the rest of the pool, without charging their existing data twice.
 On reflink-enabled XFS, rewriting shared extents can allocate
 additional blocks without increasing the quota charge.
 Same-node resumes can reuse recently measured exclusive extents of the retained

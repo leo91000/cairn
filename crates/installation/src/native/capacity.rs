@@ -338,11 +338,14 @@ impl Capacity {
             } = retained.unwrap_or_default();
             let pool = super::workspace::data_root(&state);
             let filesystem = if pool.exists() { &pool } else { &state };
-            let reflink_pool = active_only
-                && std::fs::File::open(filesystem)
+            let reflink = if active_only {
+                std::fs::File::open(filesystem)
                     .ok()
                     .and_then(|file| super::quota::reflink(&file).ok())
-                    .unwrap_or(true);
+            } else {
+                Some(false)
+            };
+            let reflink_pool = reflink.unwrap_or(true);
             let bracket_ownership = active_only && !reflink_pool && !attempts.is_empty();
             let free_before = if bracket_ownership {
                 crate::storage::policy::physical_space(filesystem)?.1
@@ -438,6 +441,7 @@ impl Capacity {
                 measuring_reclaimable,
                 can_measure_reclaimable,
                 reflink_pool,
+                reflink_pool_verified: reflink == Some(true),
                 exclusive_pool_usage,
                 retained_inventory_busy,
                 preparation_bytes: prepares.workloads,
