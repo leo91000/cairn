@@ -357,14 +357,26 @@ internal suspend fun CairnViewModel.signInOutcome(id: String): Pair<String, Noti
     if (!mcpSignInLock.tryLock()) return null
     try {
         if (mcpSignIn.value !== attempt) return null
+        val target = api
         val result =
             try {
-                api.mcpConnectionStatus(McpIdInput(id))
+                target.mcpConnectionStatus(McpIdInput(id))
             } catch (e: ApiException) {
                 if (e.status != 404) throw e
-                return if (mcpSignIn.compareAndSet(attempt, McpSignIn(null)))
-                    "Cette connexion n’est plus disponible." to NoticeTone.WARNING
-                else null
+                if (mcpSignIn.value !== attempt || !isCurrentMcpTarget(target)) return null
+                // Clearing the attempt restarts either screen's poll. Reconcile the list before
+                // that can interrupt the refresh or show this warning above a deleted row.
+                val refreshError =
+                    try {
+                        refreshMcps()
+                        null
+                    } catch (error: Exception) {
+                        if (error is kotlinx.coroutines.CancellationException) throw error
+                        error
+                    }
+                if (!mcpSignIn.compareAndSet(attempt, McpSignIn(null))) return null
+                if (refreshError != null) throw refreshError
+                return "Cette connexion n’est plus disponible." to NoticeTone.WARNING
             }
         if (result.pending || !mcpSignIn.compareAndSet(attempt, McpSignIn(null))) return null
         fenceMcpRefresh()

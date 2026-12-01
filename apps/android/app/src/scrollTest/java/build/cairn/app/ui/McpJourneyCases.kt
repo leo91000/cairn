@@ -998,6 +998,25 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun aMissingSignInSettlesEvenWhenTheListReadFails() =
+        journey("mcps", mcps = listOf(linear, notes), prepare = { holdCallback = true }) {
+            fixture,
+            _ ->
+            waitForTag("mcp-${linear.id}")
+            compose.onNodeWithText("Se connecter").performClick()
+            waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+            fixture.failList = true
+            fixture.mcps.remove(linear)
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                model.mcpSignIn.value?.id == null &&
+                    model.state.value.error == "Liste indisponible."
+            }
+            compose.onNodeWithText("Cette connexion n’est plus disponible.").assertDoesNotExist()
+            compose.onNodeWithText("Tester").assertIsEnabled()
+        }
+
+    @Test
     fun aSuccessfulInFlightCreateOpensTheConnectionAfterRotation() {
         val release = java.util.concurrent.CountDownLatch(1)
         journey("mcps", mcps = listOf(files), prepare = { heldCreates[""] = release }) {
