@@ -9,11 +9,15 @@ pub(super) fn encode_context(value: &Value) -> io::Result<String> {
     Ok(encoded)
 }
 
-fn stored_manifest(directory: &Path, timeout: std::time::Duration) -> io::Result<Value> {
+fn read_only(directory: &Path, timeout: std::time::Duration) -> io::Result<Connection> {
     let path = directory.join("journal-v2.sqlite");
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(failure)?;
     db.busy_timeout(timeout).map_err(failure)?;
+    Ok(db)
+}
+
+fn stored_manifest(db: &Connection) -> io::Result<Value> {
     let encoded: String = db
         .query_row("SELECT manifest FROM state WHERE id=1", [], |row| {
             row.get(0)
@@ -29,13 +33,40 @@ impl LazyDisk {
     /// subsequent mounted Volume validates the journal headers during recovery
     /// and authenticates each payload when it is read.
     pub(crate) fn geometry(directory: &Path) -> io::Result<u64> {
-        let manifest = stored_manifest(directory, std::time::Duration::from_secs(5))?;
+        let db = read_only(directory, std::time::Duration::from_secs(5))?;
+        let manifest = stored_manifest(&db)?;
         Ok(manifest["size"].as_u64().unwrap())
     }
 
-    /// Inventory must withhold uncertain proof without waiting for SQLite.
+    /// Observe the manifest and presence of its local backing without repairing
+    /// the journal or waiting for an active SQLite writer.
     pub(crate) fn retained_geometry(directory: &Path) -> io::Result<u64> {
-        let manifest = stored_manifest(directory, std::time::Duration::ZERO)?;
+        let db = read_only(directory, std::time::Duration::ZERO)?;
+        db.execute_batch("BEGIN").map_err(failure)?;
+        let manifest = stored_manifest(&db)?;
+        check_base_blocks(directory, &manifest)?;
+        let mut statement = db
+            .prepare("SELECT name,generation,first_sequence FROM segments")
+            .map_err(failure)?;
+        let segments = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(failure)?;
+        for segment in segments {
+            let (name, generation, first) = segment.map_err(failure)?;
+            if generation < 1
+                || first < 1
+                || name != format!("payload-{generation}-{first}.segment")
+                || !std::fs::symlink_metadata(directory.join(name))?.is_file()
+            {
+                return Err(failure("A retained journal segment is unavailable"));
+            }
+        }
         Ok(manifest["size"].as_u64().unwrap())
     }
 
@@ -53,7 +84,8 @@ impl LazyDisk {
             return Ok(0);
         }
         // Withhold uncertain credit rather than delaying a lease heartbeat.
-        let manifest = stored_manifest(directory, std::time::Duration::ZERO)?;
+        let db = read_only(directory, std::time::Duration::ZERO)?;
+        let manifest = stored_manifest(&db)?;
         let mut referenced = manifest["blocks"]
             .as_array()
             .unwrap()

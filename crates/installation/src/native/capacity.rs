@@ -815,6 +815,7 @@ mod tests {
         std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
         let disk = crate::storage::LazyDisk::create(&directory, &local_manifest(&hash)).unwrap();
         std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
+        disk.write_at(0, b"saved journal data").unwrap();
         record_retained(&directory, &attempt, 20 * MIB)
             .await
             .unwrap();
@@ -853,6 +854,27 @@ mod tests {
             negotiated.retained_workspace_attempts.get(&run),
             Some(&attempt)
         );
+        let base_block = directory.join("cache").join(&hash);
+        std::fs::write(&base_block, b"truncated block").unwrap();
+        let incomplete = retained_credits(state.path(), &HashSet::new(), true)
+            .unwrap()
+            .unwrap();
+        assert!(!incomplete.workspace_attempts.contains_key(&run));
+        std::fs::write(&base_block, &payload).unwrap();
+
+        let segment = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "segment"))
+            .unwrap();
+        let hidden = directory.join("hidden-segment");
+        std::fs::rename(&segment, &hidden).unwrap();
+        let incomplete = retained_credits(state.path(), &HashSet::new(), true)
+            .unwrap()
+            .unwrap();
+        assert!(!incomplete.workspace_attempts.contains_key(&run));
+        std::fs::rename(hidden, segment).unwrap();
+
         drop(disk);
         let original = directory.with_file_name("previous");
         std::fs::rename(&directory, &original).unwrap();
