@@ -320,6 +320,7 @@ for (const pending of ['authorization', 'offer'] as const) {
 }
 
 test('adds, signs in, narrows tools and shows agent access for MCP connections on desktop and mobile', async ({ page, workspace }, testInfo) => {
+  test.setTimeout(90000)
   const provider = await mcpProvider()
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))

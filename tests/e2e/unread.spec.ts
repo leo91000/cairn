@@ -5,6 +5,7 @@ import {
   signIn as authenticateWorkspace,
   expect,
   expectSingleScroll,
+  isolatedWorkspaceTest,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -178,7 +179,7 @@ test.describe('native touch search selection', () => {
   })
 })
 
-test('filtered Mark read acknowledges only visible matching unread conversations', async ({ page, workspace }) => {
+isolatedWorkspaceTest('filtered Mark read acknowledges only visible matching unread conversations', async ({ page, workspace }) => {
   test.setTimeout(120000)
   const { chat, notes } = await seed(workspace)
   await page.goto(workspacePath('/'))
