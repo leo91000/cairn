@@ -610,9 +610,14 @@ impl RunCheckpoint {
         let Some(turn) = turn else {
             return false;
         };
+        // A queued explicit Resume still carries the old controller and
+        // progress identities until its new supervisor claims the input.
+        let preparing_manual_resume =
+            self.turn_pending == Some(true) && self.manual_antigravity_resume_pending(turn);
         if self.antigravity_controller_turn.is_none()
             || self.launched_turn.as_deref() != Some(turn)
             || self.start_rejected == Some(true)
+            || preparing_manual_resume
             || self.completed()
             || self.antigravity_fresh_input_for.as_deref() == Some(turn)
             || self.progress.as_ref().is_some_and(|progress| {

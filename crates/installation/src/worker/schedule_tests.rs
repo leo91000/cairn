@@ -4221,11 +4221,20 @@ async fn conversation_wait_releases_attempt_on_restart_even_when_cancelled() {
 
 #[tokio::test]
 async fn recovered_antigravity_stop_requires_matching_admission_evidence() {
-    for (observed, never_launched) in [
-        (None, false),
-        (Some("previous"), false),
-        (Some("execution"), false),
-        (None, true),
+    for (observed, never_launched, manual_resume, requires_fresh_input) in [
+        (None, false, None, true),
+        (Some("previous"), false, None, true),
+        (Some("execution"), false, None, false),
+        (None, true, None, false),
+        (None, false, Some(("message", None, true)), false),
+        (None, false, Some(("other-message", None, true)), true),
+        (
+            None,
+            false,
+            Some(("message", Some("execution"), true)),
+            true,
+        ),
+        (None, false, Some(("message", None, false)), true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
@@ -4246,6 +4255,14 @@ async fn recovered_antigravity_stop_requires_matching_admission_evidence() {
                     "antigravityStopObservedFor": observed,
                     "startRejected": never_launched,
                 }))?;
+                if let Some((message, attempt, pending)) = manual_resume {
+                    saved.turn_pending = Some(pending);
+                    saved.antigravity_manual_resume =
+                        Some(super::super::checkpoint::AntigravityManualResume {
+                            message_id: message.into(),
+                            attempt_id: attempt.map(str::to_owned),
+                        });
+                }
                 saved.progress = Some(super::super::progress::Progress::launched(
                     "execution".into(),
                     Some("runner".into()),
@@ -4257,7 +4274,6 @@ async fn recovered_antigravity_stop_requires_matching_admission_evidence() {
 
                 assert!(!finish_recovery(db, "run", Some(&saved))?);
 
-                let requires_fresh_input = observed != Some("execution") && !never_launched;
                 let run = db.run_state("run")?.unwrap();
                 assert_eq!(run.status, RunStatus::Cancelled);
                 assert_eq!(run.resume_available, !requires_fresh_input);
