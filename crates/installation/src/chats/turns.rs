@@ -262,15 +262,18 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         if !pending {
             continue;
         }
-        // Historical settlement discarded claim provenance. Only steering
-        // eligible before that settlement could have been requeued in it.
+        // Historical settlement discarded claim provenance. Return eligible
+        // human steering and settle bound answers. Other queued input requires
+        // exact claim evidence before it can be cancelled.
         let formerly_claimed = recorded_claims
             .is_some_and(|ids| ids.iter().any(|id| id == message.id.as_str()))
             || (legacy_settlement
                 && !own
                 && message.status == MessageStatus::Queued
                 && message.created_at <= ended_at
-                && steering_fits_turn(db, &message, run)?);
+                && steering_fits_turn(db, &message, run)?
+                && (message.question_id.is_some()
+                    || crate::conversation_writers::person(db, chat_id, &message.id)?.is_some()));
         let claimed = message.status == MessageStatus::Sending || formerly_claimed;
         if retained_unconfirmed && !own && !claimed {
             // A replacement session needs new input. Keep work that was never

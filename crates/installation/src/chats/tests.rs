@@ -1052,6 +1052,11 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                     }))?;
                     record_message(db, "chat", id, &EntryWriter::Person("alice".into()))?;
                 }
+                db.put_message(&json!({
+                    "id": "agent-steering", "chatId": "chat", "text": "Agent follow-up",
+                    "status": claimed_status, "mode": "steer", "createdAt": 63,
+                }))?;
+                record_message(db, "chat", "agent-steering", &EntryWriter::Agent)?;
                 db.save_question(&serde_json::from_value(json!({
                     "id": "question", "chatId": "chat", "runId": "run",
                     "status": "answering", "blocking": true, "messageId": "answer",
@@ -1068,7 +1073,7 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                 if current_settled {
                     db.set(
                         &requeued_claims_key("run"),
-                        &json!({"finishedAt": run["finishedAt"], "requeuedClaims": ["steering", "answer"]}),
+                        &json!({"finishedAt": run["finishedAt"], "requeuedClaims": ["steering", "answer", "agent-steering"]}),
                         None,
                     )?;
                 }
@@ -1089,6 +1094,10 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                     },
                 );
                 assert_eq!(status("unclaimed")?, MessageStatus::Queued);
+                assert_eq!(
+                    status("agent-steering")?,
+                    if legacy_settled { MessageStatus::Queued } else { MessageStatus::Cancelled },
+                );
                 assert_eq!(status("incompatible")?, MessageStatus::Queued);
                 assert_eq!(status("later_steering")?, MessageStatus::Queued);
                 assert_eq!(db.kv(&settled_key(&run))?, Some(run["finishedAt"].clone()));
