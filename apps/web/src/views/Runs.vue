@@ -129,8 +129,8 @@ onBeforeUnmount(() => clearInterval(timer))
   <UiAlert v-if="error">
     {{ error }}
   </UiAlert>
-  <div v-if="runs.length" class="panel border-t border-line overflow-hidden table-wrap overflow-auto relative">
-    <table class="run-table phone:whitespace-normal">
+  <div v-if="runs.length" class="panel table-wrap relative overflow-x-auto border-t border-line [container-type:inline-size]">
+    <table class="run-table">
       <thead>
         <tr>
           <th>Task</th>

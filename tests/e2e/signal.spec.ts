@@ -40,6 +40,40 @@ connection.rollback()
   }
 })
 
+test('Run history fits beside the sidebar at narrow desktop widths', async ({ page, workspace }) => {
+  const runs = await workspace.api('/api/runs')
+  const run = runs.find((value: { status: string }) => value.status === 'succeeded')
+  expect(run).toBeDefined()
+
+  for (const viewport of [{ width: 920, height: 900 }, { width: 720, height: 320 }]) {
+    await page.setViewportSize(viewport)
+    await page.goto(workspacePath('/runs'))
+    await authenticateWorkspace(page)
+
+    const details = page.getByRole('link', { name: `View ${run.taskName}`, exact: true })
+      .and(page.locator(`a[href="${workspacePath(`/runs/${run.id}`)}"]`))
+    await expect(details).toBeVisible()
+    const row = page.getByRole('row').filter({ has: details })
+    await expect(row.locator('[data-label="Trigger"]')).toBeVisible()
+
+    await expect.poll(() => details.evaluate((link) => {
+      const main = link.closest('main')!
+      const tableWrap = link.closest('.table-wrap')!
+      return {
+        documentFits: document.documentElement.scrollWidth <= innerWidth + 1,
+        mainFits: main.scrollWidth <= main.clientWidth + 1,
+        tableFits: tableWrap.scrollWidth <= tableWrap.clientWidth + 1,
+        detailsFit: link.getBoundingClientRect().right <= innerWidth,
+      }
+    })).toEqual({
+      documentFits: true,
+      mainFits: true,
+      tableFits: true,
+      detailsFit: true,
+    })
+  }
+})
+
 // A failed conversation needs the user while another conversation is working.
 async function seed(workspace: Workspace) {
   await workspace.api('/api/chats')

@@ -121,7 +121,32 @@ const navigationDisabled = computed(() => Boolean(installation?.current.value?.d
 const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
 const sidebarBackLink = ref<HTMLAnchorElement>()
 const settingsEntryFromKeyboard = ref(false)
+const workspaceReturnFromKeyboard = ref(false)
 watch(settingsMode, async (entering, was) => {
+  if (!entering && was && workspaceReturnFromKeyboard.value) {
+    workspaceReturnFromKeyboard.value = false
+    await nextTick()
+
+    const active = document.activeElement
+    if (!active || active === document.body || active === document.documentElement) {
+      const currentConversation = document.querySelector<HTMLButtonElement>('aside[aria-label="Sidebar"] [data-fil-key] button[aria-current="page"]')
+      const heading = mainScroller.value?.querySelector<HTMLElement>('h1')
+      if (currentConversation?.getClientRects().length) {
+        currentConversation.focus({ preventScroll: true })
+      }
+      else if (heading) {
+        if (!heading.hasAttribute('tabindex'))
+          heading.setAttribute('tabindex', '-1')
+        heading.focus({ preventScroll: true })
+      }
+      else {
+        document.querySelector<HTMLAnchorElement>('aside[aria-label="Sidebar"] a[href$="/chats"]')?.focus({ preventScroll: true })
+      }
+    }
+
+    return
+  }
+
   if (!entering || was || !settingsEntryFromKeyboard.value)
     return
   settingsEntryFromKeyboard.value = false
@@ -511,7 +536,16 @@ function submitSnooze() {
             :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
             :aria-disabled="navigationDisabled ? 'true' : undefined"
             :tabindex="navigationDisabled ? -1 : undefined"
-            @click="(event) => navigationDisabled ? event.preventDefault() : navigate(event)"
+            @keydown.enter="workspaceReturnFromKeyboard = true"
+            @click="(event) => {
+              if (navigationDisabled) {
+                workspaceReturnFromKeyboard = false;
+                event.preventDefault();
+                return;
+              }
+              if (event.detail > 0) workspaceReturnFromKeyboard = false;
+              navigate(event);
+            }"
           >
             <Icon :name="ArrowLeft" :size="16" />Back to Cairn
           </a>
