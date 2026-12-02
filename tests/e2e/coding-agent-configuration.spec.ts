@@ -707,6 +707,71 @@ test('resizing keeps the native editor reading position when its caret is offscr
   await expect.poll(() => raw.evaluate(control => control.closest('.page')!.scrollTop)).toBe(readingPosition)
 })
 
+test.describe('native editor horizontal scrolling', () => {
+  test.use({ isMobile: false, hasTouch: false })
+
+  for (const caretIsVisible of [false, true]) {
+    test(`resizing preserves the native editor when its caret is ${caretIsVisible ? 'visible' : 'offscreen'} after horizontal scrolling`, async ({ page }) => {
+      await page.setViewportSize({ width: 360, height: 640 })
+      await page.goto(workspacePath('/settings/coding-agents/codex'))
+      await page.getByRole('button', { name: 'config.toml', exact: true }).click()
+      const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
+      await raw.fill(`# ${'x'.repeat(220)}\nmodel_context_window = 200000\n`)
+      await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+      await page.evaluate(async () => {
+        await document.fonts.ready
+      })
+      const point = await raw.evaluate(async (control) => {
+        const scrollport = control.closest('.page')!
+        control.scrollLeft = 0
+        control.scrollTop = 0
+        scrollport.scrollTop += control.getBoundingClientRect().top - 375
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        const bounds = control.getBoundingClientRect()
+        return { x: bounds.left + 35, y: bounds.top + 30 }
+      })
+      await page.mouse.click(point.x, point.y)
+      await page.mouse.wheel(700, 0)
+      await expect.poll(() => raw.evaluate(control => control.scrollLeft)).toBeGreaterThan(200)
+      if (caretIsVisible)
+        await page.mouse.click(point.x + 100, point.y)
+
+      const state = () => raw.evaluate((control) => {
+        const editor = control as HTMLTextAreaElement
+        return {
+          scrollTop: editor.closest('.page')!.scrollTop,
+          scrollLeft: editor.scrollLeft,
+          selection: editor.selectionStart,
+        }
+      })
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      const before = await state()
+      expect(before.scrollLeft).toBeGreaterThan(200)
+      if (caretIsVisible)
+        expect(before.selection).toBeGreaterThan(12)
+      else
+        expect(before.selection).toBeLessThan(12)
+
+      await page.setViewportSize({ width: 360, height: 425 })
+      await expect(raw).toBeFocused()
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      const after = await state()
+      expect(after).toMatchObject({ scrollLeft: before.scrollLeft, selection: before.selection })
+      if (caretIsVisible) {
+        expect(after.scrollTop).toBeGreaterThan(before.scrollTop)
+        const firstLineInView = await raw.evaluate((control) => {
+          const bounds = control.getBoundingClientRect()
+          return control.contains(document.elementFromPoint(bounds.left + 135, bounds.top + 30))
+        })
+        expect(firstLineInView).toBe(true)
+      }
+      else {
+        expect(after.scrollTop).toBe(before.scrollTop)
+      }
+    })
+  }
+})
+
 test('a focused Save button stays visible when compact actions wrap', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 100 })
   await save(workspace, 'model_context_window = 200000\n')
@@ -752,20 +817,29 @@ test('a focused setting stays visible when a detached action row wraps', async (
 test.describe('detached configuration keyboard actions', () => {
   test.use({ viewport: { width: 900, height: 720 }, isMobile: false, hasTouch: false })
 
-  for (const startsDetached of [true, false]) {
-    test(`Tab from draft status follows the actions ${startsDetached ? 'into the editor' : 'below the editor'}`, async ({ page }) => {
+  for (const { startsDetached, origin } of [
+    { startsDetached: true, origin: 'draft status' },
+    { startsDetached: false, origin: 'draft status' },
+    { startsDetached: true, origin: 'actions padding' },
+    { startsDetached: false, origin: 'actions padding' },
+  ]) {
+    test(`Tab from ${origin} follows the actions ${startsDetached ? 'into the editor' : 'below the editor'}`, async ({ page }) => {
       const tall = { width: 360, height: 640 }
       const short = { width: 240, height: 180 }
       await page.setViewportSize(startsDetached ? tall : short)
       await page.goto(workspacePath('/settings/coding-agents/codex'))
       await page.getByLabel('Context window', { exact: true }).fill('1000000')
       const status = page.getByText('Unsaved changes', { exact: true })
+      const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
       const discard = page.getByRole('button', { name: 'Discard', exact: true })
       const saveAction = page.getByRole('button', { name: 'Save configuration', exact: true })
-      const isDetached = () => status.evaluate(element => element.closest('.page') === null)
+      const isDetached = () => actions.evaluate(element => element.closest('.page') === null)
       await expect(saveAction).toBeEnabled()
       await expect.poll(isDetached).toBe(startsDetached)
-      await status.click()
+      if (origin === 'draft status')
+        await status.click()
+      else
+        await actions.click({ position: { x: 8, y: 8 } })
 
       await page.setViewportSize(startsDetached ? short : tall)
       await expect.poll(isDetached).toBe(!startsDetached)

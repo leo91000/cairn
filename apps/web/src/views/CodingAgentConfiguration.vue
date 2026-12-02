@@ -57,7 +57,6 @@ const search = ref('')
 const leaving = ref(false)
 const editor = ref<HTMLElement>()
 const saveBar = ref<HTMLElement>()
-const saveStatus = ref<HTMLElement>()
 const actionsBesideScroll = ref(false)
 let enoughRoom: MediaQueryList | undefined
 let editorFrame: HTMLElement | null = null
@@ -68,12 +67,14 @@ interface NativeEditorViewport {
   control: HTMLTextAreaElement
   top: number
   height: number
+  width: number
   paddingTop: number
   lineHeight: number
   scrollTop: number
+  scrollLeft: number
   selection: number
   contents: string
-  line: number
+  caret: { line: number, left?: number }
 }
 
 let editorViewport: {
@@ -320,6 +321,12 @@ onBeforeRouteLeave(confirmNavigation)
 onBeforeRouteUpdate(confirmNavigation)
 watch(() => [provider.value, agentId.value], load, { immediate: true })
 
+function focusActionGroup(event: MouseEvent) {
+  // Keep the click's Tab origin when the group moves between scrollports.
+  if (event.target instanceof Element && !event.target.closest('button'))
+    saveBar.value?.focus({ preventScroll: true })
+}
+
 function actionsFit(group = saveBar.value) {
   const frame = editorFrame
   if (!enoughRoom?.matches || !group || !frame)
@@ -360,6 +367,46 @@ function editorFocusVisible(scrollport: Element, control: HTMLElement, visibilit
   return center >= top && center < bottom
 }
 
+function nativeCaretLeft(control: HTMLTextAreaElement, style: CSSStyleDeclaration, start: number, selection: number) {
+  const contents = control.value
+  const end = contents.indexOf('\n', selection)
+  const line = contents.slice(start, end === -1 ? contents.length : end)
+  const padding = Number.parseFloat(style.paddingLeft)
+  if (!line)
+    return padding
+
+  // Measure the position in the unwrapped line with the editor's font and tabs.
+  const ownerDocument = control.ownerDocument
+  const ruler = ownerDocument.createElement('span')
+  Object.assign(ruler.style, {
+    position: 'fixed',
+    top: '0',
+    left: '0',
+    width: 'max-content',
+    visibility: 'hidden',
+    pointerEvents: 'none',
+    whiteSpace: 'pre',
+    font: style.font,
+    direction: style.direction,
+    unicodeBidi: style.unicodeBidi,
+    letterSpacing: style.letterSpacing,
+    wordSpacing: style.wordSpacing,
+    tabSize: style.tabSize,
+  })
+  const text = ownerDocument.createTextNode(line)
+  ruler.append(text)
+  ownerDocument.body.append(ruler)
+  try {
+    const range = ownerDocument.createRange()
+    range.setStart(text, selection - start)
+    range.collapse(true)
+    return padding + range.getBoundingClientRect().left - ruler.getBoundingClientRect().left
+  }
+  finally {
+    ruler.remove()
+  }
+}
+
 function nativeEditorViewport(scrollport: Element, control?: HTMLElement, previous?: NativeEditorViewport): NativeEditorViewport | undefined {
   if (!(control instanceof HTMLTextAreaElement) || control.wrap !== 'off')
     return
@@ -373,24 +420,43 @@ function nativeEditorViewport(scrollport: Element, control?: HTMLElement, previo
   const controlTop = control.getBoundingClientRect().top + control.clientTop
   const selection = control.selectionDirection === 'backward' ? control.selectionStart : control.selectionEnd
   const contents = control.value
-  const line = previous?.control === control && previous.selection === selection && previous.contents === contents
-    ? previous.line
-    : contents.slice(0, selection).split('\n').length - 1
+  const horizontalOverflow = control.scrollWidth > control.clientWidth
+  let caret = previous?.control === control && previous.selection === selection && previous.contents === contents
+    ? previous.caret
+    : undefined
+  if (!caret || (horizontalOverflow && caret.left === undefined)) {
+    const precedingLines = contents.slice(0, selection).split('\n')
+    const line = precedingLines.length - 1
+    const start = selection - precedingLines[line]!.length
+    caret = {
+      line,
+      left: horizontalOverflow ? nativeCaretLeft(control, style, start, selection) : undefined,
+    }
+  }
+
   return {
     control,
     top: controlTop - scrollportTop,
     height: control.clientHeight,
+    width: control.clientWidth,
     paddingTop: Number.parseFloat(style.paddingTop),
     lineHeight,
     scrollTop: control.scrollTop,
+    scrollLeft: control.scrollLeft,
     selection,
     contents,
-    line,
+    caret,
   }
 }
 
-function nativeEditorCaret(viewport: NativeEditorViewport, line = viewport.line) {
-  const top = viewport.top + viewport.paddingTop + line * viewport.lineHeight - viewport.scrollTop
+function nativeEditorCaret(viewport: NativeEditorViewport, caret = viewport.caret) {
+  if (caret.left !== undefined) {
+    const left = caret.left - viewport.scrollLeft
+    if (left < 0 || left >= viewport.width)
+      return
+  }
+
+  const top = viewport.top + viewport.paddingTop + caret.line * viewport.lineHeight - viewport.scrollTop
   const center = top + viewport.lineHeight / 2
   if (center < viewport.top || center >= viewport.top + viewport.height)
     return
@@ -398,26 +464,22 @@ function nativeEditorCaret(viewport: NativeEditorViewport, line = viewport.line)
   return { top, center, bottom: top + viewport.lineHeight }
 }
 
-function nativeCaretInViewport(viewport: NativeEditorViewport, height: number, line = viewport.line) {
-  const caret = nativeEditorCaret(viewport, line)
-  return caret !== undefined && caret.center >= 0 && caret.center < height
+function nativeCaretInViewport(viewport: NativeEditorViewport, height: number, caret = viewport.caret) {
+  const position = nativeEditorCaret(viewport, caret)
+  return position !== undefined && position.center >= 0 && position.center < height
 }
 
-function keepNativeEditorCaretVisible(scrollport: Element, current: NativeEditorViewport | undefined) {
-  const height = scrollport.clientHeight
-  if (!current)
-    return false
-
+function keepNativeEditorCaretVisible(scrollport: Element, current: NativeEditorViewport) {
   const caret = nativeEditorCaret(current)
   if (!caret)
-    return false
+    return
 
   // The caret is already within the native textarea's own scroll area.
   // Reveal it by moving only the surrounding page.
+  const height = scrollport.clientHeight
   const offset = caret.top < 0 ? caret.top : Math.max(0, caret.bottom - height)
   if (offset)
     scrollport.scrollTop += offset
-  return true
 }
 
 function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
@@ -429,19 +491,20 @@ function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
     return
 
   const active = scrollport.ownerDocument.activeElement
-  const focused = active instanceof HTMLElement && active !== saveStatus.value && scrollport.contains(active)
+  const focused = active instanceof HTMLElement && active !== saveBar.value && scrollport.contains(active)
     ? active
     : undefined
   let nativeEditor = nativeEditorViewport(scrollport, focused, previous?.nativeEditor)
   const wasVisible = nativeEditor
     ? previous?.nativeEditor?.control === nativeEditor.control
-    && nativeCaretInViewport(previous.nativeEditor, previous.height, nativeEditor.line)
+    && nativeCaretInViewport(previous.nativeEditor, previous.height, nativeEditor.caret)
     : previous?.visibleFocus === focused
   // A direct scroll can already have moved the control before its scroll event arrives.
   if (resized && focused && wasVisible && atScrollPosition(scrollport, previous.scrollTop)) {
     const before = scrollport.scrollTop
-    const caretVisible = keepNativeEditorCaretVisible(scrollport, nativeEditor)
-    if (!caretVisible && !editorFocusVisible(scrollport, focused, 'whole'))
+    if (nativeEditor)
+      keepNativeEditorCaretVisible(scrollport, nativeEditor)
+    else if (!editorFocusVisible(scrollport, focused, 'whole'))
       focused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
     if (inlineFocusScroll?.group.contains(focused))
       inlineFocusScroll.after = scrollport.scrollTop
@@ -491,7 +554,7 @@ function updateActionsLayout() {
       return
 
     previouslyFocused.focus({ preventScroll: true })
-    if (previouslyFocused === saveStatus.value || !scrollport || before === undefined)
+    if (previouslyFocused === group || !scrollport || before === undefined)
       return
     if (!beside) {
       previouslyFocused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
@@ -505,7 +568,7 @@ function updateActionsLayout() {
       inlineFocusScroll = position
       group.addEventListener('focusin', (event) => {
         const action = event.target
-        if (!(action instanceof HTMLElement))
+        if (!(action instanceof HTMLElement) || action === group)
           return
         // Wrapped actions may need to scroll into view during keyboard navigation.
         // Measure the position immediately, including when native focus scrolls later.
@@ -762,16 +825,11 @@ onBeforeUnmount(() => {
             ref="saveBar"
             role="group"
             aria-label="Configuration actions"
+            tabindex="-1"
             class="mx-auto w-full max-w-5xl flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]"
+            @click="focusActionGroup"
           >
-            <!-- Keep the click's Tab origin when the group moves between scrollports. -->
-            <span
-              ref="saveStatus"
-              tabindex="-1"
-              class="inline-flex items-center gap-2 text-xs"
-              :class="dirty ? 'text-accent' : 'text-muted'"
-              @click="saveStatus?.focus({ preventScroll: true })"
-            ><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
+            <span class="inline-flex items-center gap-2 text-xs" :class="dirty ? 'text-accent' : 'text-muted'"><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
             <div class="flex min-w-0 flex-wrap items-center gap-2">
               <UiButton class="max-w-full whitespace-normal" :disabled="busy || checking || !dirty" @click="load">
                 Discard
