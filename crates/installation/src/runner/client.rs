@@ -618,13 +618,16 @@ impl Controller {
                         if provider_deadline <= observed_at
                             && !drain.is_some_and(CancellationToken::is_cancelled)
                         {
-                            if !retained {
+                            if retained {
+                                retained_stop.get_or_insert((
+                                    observed_at + ANTIGRAVITY_STOP_DRAIN,
+                                    PROVIDER_START_TIMEOUT_MESSAGE,
+                                ));
+                            } else if !native_preparation_admitted {
                                 return Err(Error::unavailable(PROVIDER_START_TIMEOUT_MESSAGE));
                             }
-                            retained_stop.get_or_insert((
-                                observed_at + ANTIGRAVITY_STOP_DRAIN,
-                                PROVIDER_START_TIMEOUT_MESSAGE,
-                            ));
+                            // A timely provider event can still be waiting for
+                            // its log cursor. Keep the existing bounded reconciliation.
                         }
                         deadline = if matches!(phase, TurnStartPhase::Provider) {
                             deadline.min(provider_deadline)
@@ -783,11 +786,12 @@ impl Controller {
                     Some(value) if value[NATIVE_PROVIDER_READY] == true => {
                         if let Some(elapsed_ms) = value[NATIVE_PROVIDER_ELAPSED_MS].as_u64() {
                             // The controller may sample after outbound relay
-                            // delay. Bound the window from receipt and check
-                            // the recorded age on a successful start.
-                            let remaining = TURN_START_TIMEOUT
-                                .saturating_sub(Duration::from_millis(elapsed_ms));
-                            TurnStart::ProviderPending(Some(Instant::now() + remaining))
+                            // delay. Use its reported age, including time
+                            // already spent reconciling an elapsed window.
+                            let age = Duration::from_millis(elapsed_ms)
+                                .min(TURN_START_TIMEOUT + TURN_RECONNECT_GRACE);
+                            let deadline = Instant::now() + TURN_START_TIMEOUT - age;
+                            TurnStart::ProviderPending(Some(deadline))
                         } else {
                             TurnStart::Unavailable
                         }
@@ -3114,6 +3118,56 @@ mod physical_result_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn acknowledged_native_start_reconciles_cursor_publication() {
+        let preparation = Duration::from_secs(210);
+        for (provider_seconds, publication_seconds, succeeds) in
+            [(179, 4, true), (181, 4, false), (179, 35, false)]
+        {
+            let (result, elapsed) = simulate_native_preparation(
+                Some(preparation),
+                Duration::from_secs(provider_seconds),
+                Duration::ZERO,
+                true,
+                StartupReplyDelay::ProviderCursorPublication(Duration::from_secs(
+                    publication_seconds,
+                )),
+            )
+            .await;
+            if succeeds {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+            }
+            assert!(elapsed > preparation + TURN_START_TIMEOUT, "{elapsed:?}");
+            assert!(
+                elapsed <= preparation + TURN_START_TIMEOUT + TURN_RECONNECT_GRACE,
+                "{elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_first_provider_sample_cannot_restart_startup_reconciliation() {
+        let preparation = Duration::from_secs(210);
+        let first_sample =
+            preparation + TURN_START_TIMEOUT + TURN_RECONNECT_GRACE + Duration::from_secs(3);
+        let (result, elapsed) = simulate_native_preparation(
+            Some(preparation),
+            Duration::from_secs(179),
+            first_sample,
+            true,
+            StartupReplyDelay::ProviderCursorPublication(Duration::from_secs(45)),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+        assert!(elapsed >= first_sample, "{elapsed:?}");
+        assert!(
+            elapsed < first_sample + Duration::from_secs(3),
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn relay_outage_does_not_restart_the_native_provider_deadline() {
         let (result, elapsed) = simulate_native_preparation(
             Some(Duration::from_secs(1)),
@@ -3211,6 +3265,7 @@ mod physical_result_tests {
         AcknowledgedPreparation,
         Preparation(Duration),
         ProviderObservation(Duration),
+        ProviderCursorPublication(Duration),
         InFlightProviderObservation {
             acknowledged_preparation: bool,
             admission_delay: Duration,
@@ -3263,6 +3318,7 @@ mod physical_result_tests {
                     tokio::time::sleep(delay).await;
                 }
                 if matches!(reply_delay, StartupReplyDelay::AcknowledgedPreparation
+                    | StartupReplyDelay::ProviderCursorPublication(_)
                     | StartupReplyDelay::ProviderReconnect { acknowledged_preparation: true, .. }
                     | StartupReplyDelay::InFlightProviderObservation { acknowledged_preparation: true, .. })
                 {
@@ -3307,7 +3363,13 @@ mod physical_result_tests {
                             .into_response();
                     }
                     assert!(uri.query().is_none());
-                    if now < provider_at {
+                    // The authenticated provider event records its age before
+                    // the controller can publish the corresponding log cursor.
+                    let cursor_publication = match reply_delay {
+                        StartupReplyDelay::ProviderCursorPublication(delay) => delay,
+                        _ => Duration::ZERO,
+                    };
+                    if now < provider_at + cursor_publication {
                         if matches!(reply_delay, StartupReplyDelay::Preparation(_) | StartupReplyDelay::Admission { hide_provider_pending: true, .. }) {
                             return StatusCode::BAD_GATEWAY.into_response();
                         }
