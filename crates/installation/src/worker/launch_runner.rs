@@ -622,18 +622,10 @@ impl Execution<'_> {
                 self.s.config.data_dir.to_string_lossy().into_owned(),
             );
         }
-        if self
+        let retained_before_contact = self
             .checkpoint
             .read(|saved| saved.retained_workspace_refused == Some(true))
-            .await
-        {
-            self.checkpoint
-                .update(|saved| {
-                    saved.retained_workspace_refused = None;
-                    saved.start_rejected = None;
-                })
-                .await?;
-        }
+            .await;
         let mut child =
             Supervised::spawn(&launch.binary, &launch.args, &relay_env, workspace.cwd()).await?;
         let identity = recovery::process_identity(child.child.id().unwrap()).await?;
@@ -661,10 +653,12 @@ impl Execution<'_> {
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
                     c.codex_close_lease_until = None;
-                    c.record_launch(launched_turn.clone());
-                    c.start_rejected = Some(false);
+                    if !retained_before_contact {
+                        c.record_launch(launched_turn.clone());
+                        c.start_rejected = Some(false);
+                        c.retained_workspace_refused = None;
+                    }
                     c.native_preparation_refused_at = None;
-                    c.retained_workspace_refused = None;
                     c.output_interrupted = None;
                     c.provider_failure_attempt = None;
                     c.antigravity_retry_execution = None;
@@ -714,6 +708,17 @@ impl Execution<'_> {
         let start = async {
             if paid_retry && !self.retained {
                 self.mark_paid_retry_started().await?;
+            }
+            if retained_before_contact {
+                // The supervisor cannot start the runner until it is released.
+                // Keep the durable no-contact proof through pre-launch failures.
+                self.checkpoint
+                    .update(|c| {
+                        c.record_launch(launched_turn);
+                        c.start_rejected = Some(false);
+                        c.retained_workspace_refused = None;
+                    })
+                    .await?;
             }
             child.start(launch.prompt).await
         };
