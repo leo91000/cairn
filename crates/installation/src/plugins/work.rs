@@ -2170,7 +2170,7 @@ mod tests {
         }
 
         if scheduler_settlement {
-            if scheduler_resume {
+            if scheduler_resume || older_input {
                 service.chat_pause(&chat, false).await.unwrap();
                 service.chat_tick(&active).await.unwrap();
             }
@@ -2179,7 +2179,7 @@ mod tests {
                 .store
                 .read(move |db| {
                     let run = db.run(&run)?.unwrap();
-                    if explicitly_paused || scheduler_expired || required_workspace || older_input {
+                    if explicitly_paused || scheduler_expired || required_workspace {
                         assert_eq!(run["status"], RunStatus::Failed);
                         assert!(db.conversation(&chat)?.unwrap().paused);
                         if required_workspace {

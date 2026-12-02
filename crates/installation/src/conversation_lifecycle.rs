@@ -1019,10 +1019,17 @@ fn absent_workspace_admission(
     })
 }
 
-fn queued_plugin_admission_without_wait(
+fn selects_another_provider(message: &Message) -> bool {
+    use crate::provider::Provider;
+
+    Provider::parse(&message.provider).is_ok_and(|provider| provider != Provider::Codex)
+}
+
+fn queued_admission_without_wait(
     db: &Db<'_>,
     chat: &Conversation,
     message_id: &str,
+    plugin_conversation: bool,
     starting_turn: bool,
 ) -> Result<QueuedPluginInventory> {
     use QueuedPluginInventory::{Hold, Ready, WorkspaceAbsent};
@@ -1030,9 +1037,10 @@ fn queued_plugin_admission_without_wait(
     let Some(run_id) = chat.run_id.as_deref() else {
         return Ok(Ready);
     };
-    if db
-        .kv(&format!("plugin-conversation:{}", chat.id))?
-        .is_none()
+    if !plugin_conversation
+        && db
+            .run_state(run_id)?
+            .is_none_or(|state| !state.status.is_resumable() || state.session_id.is_some())
     {
         return Ok(Ready);
     }
@@ -1047,26 +1055,30 @@ fn queued_plugin_admission_without_wait(
     };
     if message.status != MessageStatus::Queued
         || message.question_id.is_some()
-        || !run["finishedAt"]
-            .as_i64()
-            .is_some_and(|finished_at| message.created_at > finished_at)
+        || (!plugin_conversation && selects_another_provider(&message))
     {
         return Ok(Ready);
     }
-    // A plugin can submit after the scan, and Resume removes an expired wait.
-    // Admission still needs affirmative absence for the same failed turn.
+    let replay_refused = RunCheckpoint::retained_codex_replay_refused_in(db, &run)?;
+    let needs_workspace_proof = replay_refused
+        || (retained_codex_restart_candidate(db, &run)?.is_some()
+            && requires_retained_workspace(db, &run)?);
+    if !needs_workspace_proof
+        && (!plugin_conversation
+            || !run["finishedAt"]
+                .as_i64()
+                .is_some_and(|finished_at| message.created_at > finished_at))
+    {
+        return Ok(Ready);
+    }
+    // Input after Stop can precede final settlement. A queue release still
+    // needs workspace evidence for a launched turn without a saved session.
     let Some(resolution) = retained_session_inventory_resolution(db, chat, &run)? else {
         let human_release = db.retained_plugin_offer_pause(&chat.id, &run)? == Some(false)
             || crate::conversation_writers::person(db, &chat.id, message_id)?.is_some();
-        if human_release
-            && !crate::worker::checkpoint::RunCheckpoint::retained_codex_replay_refused_in(
-                db, &run,
-            )?
-        {
+        if human_release && !needs_workspace_proof {
             return Ok(Ready);
         }
-        // Releasing the queue cannot replace the missing session of a
-        // previously launched turn. Leave the new message pending for proof.
         if retained_session_restart(db, &run)?.is_some() {
             pause_for_retained_plugin_offer(db, chat, &run)?;
         } else {
@@ -1076,10 +1088,6 @@ fn queued_plugin_admission_without_wait(
         return Ok(Hold);
     };
     if let RetainedInventoryResolution::WorkspaceAbsent { captured_at, stamp } = resolution {
-        // A proven start refusal can keep a required workspace held even
-        // when there is no uncertainty about delivery of the old input.
-        let replay_refused =
-            crate::worker::checkpoint::RunCheckpoint::retained_codex_replay_refused_in(db, &run)?;
         let admission = absent_workspace_admission(db, chat, &run, replay_refused)?;
         if admission == WorkspaceAbsent && !starting_turn {
             // Snapshot preparation is asynchronous. Keep the evidence that
@@ -1118,16 +1126,43 @@ pub(crate) fn queued_plugin_inventory_admission(
 ) -> Result<QueuedPluginInventory> {
     use QueuedPluginInventory::*;
 
+    let plugin_conversation = db
+        .kv(&format!("plugin-conversation:{}", chat.id))?
+        .is_some();
     let Some(mut wait) = pending_plugin_inventory(db, &chat.id)? else {
-        return queued_plugin_admission_without_wait(db, chat, message_id, starting_turn);
+        return queued_admission_without_wait(
+            db,
+            chat,
+            message_id,
+            plugin_conversation,
+            starting_turn,
+        );
     };
+    // A person can select a different provider while their input is waiting.
+    if !plugin_conversation
+        && db
+            .conversation_message(&chat.id, message_id)?
+            .as_ref()
+            .is_some_and(selects_another_provider)
+    {
+        if starting_turn {
+            clear_queued_plugin_inventory_wait(db, &chat.id)?;
+        }
+        return Ok(Ready);
+    }
     let tracked = wait.message_ids.iter().any(|id| id == message_id);
     let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
     if !run.as_ref().is_some_and(|run| wait.matches(run))
         || !tracked && !wait.has_pending_messages(db, &chat.id)?
     {
         clear_queued_plugin_inventory_wait(db, &chat.id)?;
-        return queued_plugin_admission_without_wait(db, chat, message_id, starting_turn);
+        return queued_admission_without_wait(
+            db,
+            chat,
+            message_id,
+            plugin_conversation,
+            starting_turn,
+        );
     }
     let mut admission = Ready;
     if let Some(run) = active_session_restart_run(chat, run.as_ref()) {
