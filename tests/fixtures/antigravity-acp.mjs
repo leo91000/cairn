@@ -511,6 +511,14 @@ async function main() {
 
           respond({ stopReason: 'end_turn' })
         }
+        else if (text.includes('fixture:damaged-acp-go-details')) {
+          const suffix = text.includes('fixture:damaged-acp-go-details-missing-reason')
+            ? ', Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:fixture]]'
+            : ', Details: '
+          const short_error = `Error 429, Message: Synthetic refusal, Status: RESOURCE_EXHAUSTED${suffix}`
+          process.stderr.write(`AGY_ERROR: ${JSON.stringify({ ...capacity, short_error })}\n`)
+          send({ id: request.id, error: { code: -32603, message: 'Synthetic capacity refusal' } })
+        }
         else if (text.includes('fixture:invalid-acp-legacy-errorinfo')) {
           const invalid = warning.replace(' reason:MODEL_CAPACITY_EXHAUSTED', ' metadata:false reason:MODEL_CAPACITY_EXHAUSTED')
           process.stderr.write(record.replace(warning, invalid))

@@ -284,13 +284,17 @@ fn legacy_fields(text: &str) -> Option<Vec<TextDetail<'_>>> {
     if text.starts_with("reason:") || text.starts_with("Resource has been exhausted. reason:") {
         return Some(vec![TextDetail::Inline(text)]);
     }
-    let Some((prefix, details)) = text.trim_end().rsplit_once(", Details: [") else {
+    let Some((_, tail)) = text.trim_end().rsplit_once(", Status: RESOURCE_EXHAUSTED") else {
         return Some(Vec::new());
     };
-    if !prefix.ends_with(", Status: RESOURCE_EXHAUSTED") {
+    let Some(tail) = tail.strip_prefix(',').map(str::trim_start) else {
         return Some(Vec::new());
-    }
-    let mut rest = details.strip_suffix(']')?;
+    };
+    let Some(details) = tail.strip_prefix("Details:") else {
+        // A report cut in the details header cannot rule out retry metadata.
+        return (!"Details:".starts_with(tail)).then_some(Vec::new());
+    };
+    let mut rest = details.trim_start().strip_prefix('[')?.strip_suffix(']')?;
     // agy 1.5 renders Google RPC details using Go map notation. Parse full
     // top-level entries so the message and unrelated maps cannot supply fields.
     let mut recognized = Vec::new();
@@ -305,8 +309,7 @@ fn legacy_fields(text: &str) -> Option<Vec<TextDetail<'_>>> {
                     let (fields, reason) = fields
                         .strip_prefix("reason:")
                         .map(|reason| ("", reason))
-                        .or_else(|| fields.rsplit_once(" reason:"))
-                        .unwrap_or((fields, ""));
+                        .or_else(|| fields.rsplit_once(" reason:"))?;
                     let metadata = fields
                         .strip_prefix("metadata:")
                         .or_else(|| fields.split_once(" metadata:").map(|(_, encoded)| encoded))
