@@ -1010,6 +1010,7 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
             >= 10_000
     );
 
+    tokio::time::advance(Duration::from_secs(180)).await;
     control.begin(&turn, 23).await.unwrap();
     let response = handler(State(controller.clone()), request("/start"))
         .await
@@ -1021,7 +1022,7 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
     let started: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(started["offset"], 23);
     let provider_elapsed = &started[crate::runner::NATIVE_PROVIDER_ELAPSED_MS];
-    assert!(provider_elapsed.as_u64().unwrap() >= 10_000);
+    assert!(provider_elapsed.as_u64().unwrap() >= 190_000);
 
     tokio::time::advance(Duration::from_secs(200)).await;
     let response = handler(State(controller.clone()), request("/start"))

@@ -336,8 +336,10 @@ fn held_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<HeldTurn> {
         && let Some(state) = db
             .run_state(run_id)?
             .filter(|state| state.status.is_resumable())
-        && crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?
-            .is_some_and(|saved| saved.required_native_workspace_node.is_some())
+        && crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?.is_some_and(|saved| {
+            saved.required_native_workspace_node.is_some()
+                || saved.retained_codex_replay_refused(run)
+        })
         && !crate::worker::control::has_saved_work_resume(db, run, &state)?
     {
         // A retained restart may have reached the engine without saving a session.
@@ -2089,6 +2091,107 @@ mod tests {
                     assert!(db.plugin_delivery(&message)?.is_none());
                     Ok(())
                 }
+            })
+            .await
+            .unwrap();
+
+        let args = json!({
+            "thread": "unconfirmed-native-lookup",
+            "text": "A later fixture message",
+        });
+        context.event["payload"]["id"] = json!("before-unconfirmed-native-lookup");
+        let earlier = submit(&service, &context, &args).await.unwrap();
+        let chat = text(&earlier, "chatId").to_owned();
+        let earlier = text(&earlier, "messageId").to_owned();
+        let (run, node, initial) = (id(), id(), id());
+        service
+            .store
+            .transaction({
+                let (chat, earlier) = (chat.clone(), earlier.clone());
+                let agent = context.connection.agent_id.clone();
+                move |db| {
+                    let mut inventory = json!({
+                        "id": node, "runtimeId": crate::nodes::component_runtime(),
+                        "capabilities": {"backend": "native"},
+                    });
+                    db.put_node_fixture(&inventory)?;
+                    crate::nodes::disk_capacity::report(
+                        db,
+                        &mut inventory,
+                        &json!({
+                            "protocol": 1, "capturedAt": now(),
+                            "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                            "stamp": {"bootId": "fixture", "bootMs": 1},
+                            "retainedWorkspaceAttempts": {},
+                        }),
+                    )?;
+                    db.put_node_fixture(&inventory)?;
+                    let agent = db.agent_snapshot(&agent)?.unwrap();
+                    let run = db.add_run_fixture(
+                        &json!({
+                            "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
+                            "nodeId": node, "executionBackend": "native", "finishedAt": 20,
+                            "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                            "snapshot": {"agent": agent},
+                            "chatExecution": {"messageId": initial},
+                        }),
+                        None,
+                    )?;
+                    let run_id = text(&run, "id");
+                    db.save_checkpoint_boundary(
+                        run_id,
+                        &json!({"launched": true, "launchedTurn": initial}),
+                    )?;
+                    let mut row = db.conversation_boundary(&chat)?.unwrap();
+                    row["runId"] = json!(run_id);
+                    db.save_conversation_boundary(&row)?;
+                    db.put_message(&json!({
+                        "id": initial, "chatId": chat, "status": "delivered",
+                        "text": "Original fixture input", "createdAt": 1,
+                    }))?;
+                    db.0.execute(
+                        "UPDATE chat_messages SET created_at=10 WHERE chat_id=? AND id=?",
+                        rusqlite::params![chat, earlier],
+                    )?;
+                    let chat = db.conversation(&chat)?.unwrap();
+                    assert!(
+                        !crate::conversation_lifecycle::retained_session_verification_pending(
+                            db, &chat, &run,
+                        )?
+                    );
+                    assert!(
+                        !crate::conversation_lifecycle::has_retained_session_restart(
+                            db,
+                            &chat,
+                            Some(&run),
+                        )?
+                    );
+                    assert!(
+                        crate::worker::checkpoint::RunCheckpoint::retained_codex_replay_refused_in(
+                            db, &run,
+                        )?
+                    );
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        context.event["payload"]["id"] = json!("after-unconfirmed-native-lookup");
+        let later = submit(&service, &context, &args).await.unwrap();
+        assert_eq!(later["chatId"], chat);
+        let later = text(&later, "messageId").to_owned();
+        service
+            .store
+            .read(move |db| {
+                assert!(db.conversation(&chat)?.unwrap().paused);
+                let queued = db
+                    .conversation_messages(&chat)?
+                    .into_iter()
+                    .filter(|message| message.status == cairn_contracts::MessageStatus::Queued)
+                    .map(|message| message.id.clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(queued, [earlier, later]);
+                Ok(())
             })
             .await
             .unwrap();

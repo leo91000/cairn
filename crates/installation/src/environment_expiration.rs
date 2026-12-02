@@ -838,12 +838,24 @@ pub(crate) fn request_in(
         ));
     }
     let expired_at = now();
+    let checkpoint = if run["sessionId"].is_null() {
+        RunCheckpoint::load_in(db, run_id)?
+    } else {
+        None
+    };
+    let unconfirmed_input = checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.retained_codex_replay_refused(&run));
     let mut retains_restart_pause = run["freshSessionWorkspaceNode"].is_string()
-        || (run["sessionId"].is_null()
-            && RunCheckpoint::load_in(db, run_id)?
-                .is_some_and(|checkpoint| checkpoint.required_native_workspace_node.is_some()));
+        || checkpoint.is_some_and(|saved| saved.required_native_workspace_node.is_some())
+        || unconfirmed_input;
     crate::chats::questions::close_open(db, run_id)?;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
+        if unconfirmed_input {
+            // Retirement removes the evidence that this input may have reached Codex.
+            crate::chats::settle_unconfirmed_retained_input(db, &chat.id, &run)?;
+            chat = crate::chats::conversation(db, &chat.id)?;
+        }
         if chat.paused
             && (db.retained_plugin_offer_pause(&chat.id, &run)? == Some(true)
                 || crate::conversation_lifecycle::queued_plugin_inventory_pause(
@@ -1993,6 +2005,58 @@ mod tests {
                     pressure_reclaim_state(db, "node", Some(&stamp(13)), released_at + 30_001)?,
                     ReclaimState::Available
                 ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoked_native_lookup_failure_returns_input_before_detaching() {
+        use crate::conversation_writers::{EntryWriter, record_message};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (run, chat, node, initial, later) = (id(), id(), id(), id(), id());
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
+                        "startedAt": 1, "finishedAt": 20, "executionBackend": "native", "nodeId": node,
+                        "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                        "chatExecution": {"messageId": initial},
+                        "snapshot": {"agent": {"provider": "codex"}},
+                    }),
+                    None,
+                )?;
+                db.save_checkpoint_boundary(
+                    &run,
+                    &json!({"launched": true, "launchedTurn": initial}),
+                )?;
+                db.save_conversation_boundary(&json!({"id": chat, "runId": run}))?;
+                for (message, status, created_at) in [
+                    (&initial, "sending", 10),
+                    (&later, "queued", 30),
+                ] {
+                    db.put_message(&json!({
+                        "id": message, "chatId": chat, "text": "Fixture input",
+                        "status": status, "createdAt": created_at,
+                    }))?;
+                    record_message(db, &chat, message, &EntryWriter::Person("alice".into()))?;
+                }
+                assert!(RunCheckpoint::retained_codex_replay_refused_in(
+                    db, &db.run(&run)?.unwrap(),
+                )?);
+                let idle = std::collections::HashSet::from([run.clone()]);
+                assert_eq!(expire_node_in(db, &node, &idle)?, vec![run]);
+
+                crate::chats::pause_in(db, &chat, false)?;
+                assert_eq!(
+                    crate::chats::next_queued(db, &chat)?.unwrap()["id"],
+                    later
+                );
+                assert_eq!(db.kv(&crate::chats::returned_key(&initial))?, Some(json!("alice")));
                 Ok(())
             })
             .await
