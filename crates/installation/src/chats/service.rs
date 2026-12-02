@@ -311,8 +311,20 @@ impl Service {
             .join("chat-input");
         if tokio::fs::try_exists(&directory).await? {
             crate::skills::private_dir(&directory).await?;
-            // The empty inbox must survive a restart before the database releases the turn.
-            crate::native::atomic_write(&directory.join("messages.json"), b"[]").await?;
+            // A failed replacement must drop its temporary file before retrying.
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                use std::io::Write;
+                let mut replacement = tempfile::NamedTempFile::new_in(&directory)?;
+                replacement.write_all(b"[]")?;
+                replacement.as_file().sync_all()?;
+                replacement
+                    .persist(directory.join("messages.json"))
+                    .map_err(|error| error.error)?;
+                // Publish durable cleanup before the database releases the turn.
+                std::fs::File::open(directory)?.sync_all()
+            })
+            .await
+            .map_err(Error::internal)??;
         }
         Ok(())
     }

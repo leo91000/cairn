@@ -1184,10 +1184,13 @@ async fn retained_scheduler_persists_inbox_cleanup_after_write_failure() {
         .join("runs/run/chat-input/messages.json");
     // Make the first atomic replacement fail after the database settles.
     tokio::fs::create_dir_all(&inbox).await.unwrap();
-    service
-        .chat_tick(&std::collections::HashSet::new())
-        .await
-        .unwrap();
+    let active = std::collections::HashSet::new();
+    for _ in 0..3 {
+        service.chat_tick(&active).await.unwrap();
+    }
+    let mut entries = tokio::fs::read_dir(inbox.parent().unwrap()).await.unwrap();
+    assert_eq!(entries.next_entry().await.unwrap().unwrap().path(), inbox);
+    assert!(entries.next_entry().await.unwrap().is_none());
     service
         .store
         .read(|db| {
@@ -1215,6 +1218,51 @@ async fn retained_scheduler_persists_inbox_cleanup_after_write_failure() {
     tokio::fs::write(&inbox, br#"[{"id":"steering","text":"old steering"}]"#)
         .await
         .unwrap();
+    service.chat_tick(&active).await.unwrap();
+    assert_eq!(tokio::fs::read(inbox).await.unwrap(), b"[]");
+    service
+        .store
+        .read(|db| {
+            let run = db.run("run")?.unwrap();
+            assert_eq!(run["status"], "failed");
+            assert!(!retained_inbox_cleanup_pending(db, &run)?);
+            assert_eq!(next_queued(db, "chat")?.unwrap()["id"], "followup");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_retained_settlement_cleans_the_inbox_before_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let service = retained_steering_fixture(root.path(), false).await;
+    tokio::fs::create_dir_all(&service.config.home)
+        .await
+        .unwrap();
+    service
+        .store
+        .transaction(|db| {
+            let run = db.run("run")?.unwrap();
+            for id in ["initial", "steering"] {
+                let mut message = find_message(db, "chat", id)?.unwrap();
+                message.status = MessageStatus::Delivered;
+                db.save_message(&message)?;
+            }
+            // Older managers committed this settlement without recording the inbox write.
+            db.set(&settled_key(&run), &run["finishedAt"], None)?;
+            assert!(settled(db, &run)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let directory = service.config.data_dir.join("runs/run/chat-input");
+    tokio::fs::create_dir_all(&directory).await.unwrap();
+    let inbox = directory.join("messages.json");
+    tokio::fs::write(&inbox, br#"[{"id":"steering","text":"old steering"}]"#)
+        .await
+        .unwrap();
+
     service
         .chat_tick(&std::collections::HashSet::new())
         .await
@@ -1226,7 +1274,8 @@ async fn retained_scheduler_persists_inbox_cleanup_after_write_failure() {
             let run = db.run("run")?.unwrap();
             assert_eq!(run["status"], "failed");
             assert!(!retained_inbox_cleanup_pending(db, &run)?);
-            assert_eq!(next_queued(db, "chat")?.unwrap()["id"], "followup");
+            assert!(!conversation(db, "chat")?.paused);
+            assert_eq!(next_queued(db, "chat")?.unwrap()["id"], "later");
             Ok(())
         })
         .await

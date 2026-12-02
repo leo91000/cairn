@@ -355,11 +355,7 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
     }
     if RunCheckpoint::retained_codex_replay_refused_in(db, &run)? {
         // SQLite settlement alone does not prove that the old inbox was cleared.
-        db.set(
-            &retained_inbox_cleanup_key(&run),
-            &retained_inbox_cleanup_turn(&run),
-            None,
-        )?;
+        record_retained_inbox_cleanup(db, &run, false)?;
     }
     if settled(db, &run)? {
         return Ok(());
@@ -417,27 +413,38 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
     Ok(())
 }
 
-fn retained_inbox_cleanup_key(run: &Value) -> String {
-    format!("turn-retained-inbox-cleanup:{}", text(run, "id"))
+fn retained_inbox_cleanup_key(run_id: &str) -> String {
+    format!("turn-retained-inbox-cleanup:{run_id}")
 }
 
-fn retained_inbox_cleanup_turn(run: &Value) -> Value {
-    json!({
-        "finishedAt": run["finishedAt"],
-        "messageId": run["chatExecution"]["messageId"],
-    })
+fn record_retained_inbox_cleanup(db: &Db<'_>, run: &Value, cleared: bool) -> Result<()> {
+    db.set(
+        &retained_inbox_cleanup_key(text(run, "id")),
+        &json!({
+            "finishedAt": run["finishedAt"],
+            "messageId": run["chatExecution"]["messageId"],
+            "cleared": cleared,
+        }),
+        None,
+    )
 }
 
 pub(super) fn retained_inbox_cleanup_pending(db: &Db<'_>, run: &Value) -> Result<bool> {
-    Ok(
-        db.kv(&retained_inbox_cleanup_key(run))?.as_ref()
-            == Some(&retained_inbox_cleanup_turn(run)),
-    )
+    if let Some(state) = db.kv(&retained_inbox_cleanup_key(text(run, "id")))?
+        && state["finishedAt"] == run["finishedAt"]
+        && state["messageId"] == run["chatExecution"]["messageId"]
+    {
+        return Ok(state["cleared"] != true);
+    }
+    // A legacy manager could commit settlement before replacing the inbox.
+    Ok(run["finishedAt"].is_i64()
+        && db.kv(&settled_key(run))?.as_ref() == Some(&run["finishedAt"])
+        && RunCheckpoint::retained_codex_replay_refused_in(db, run)?)
 }
 
 pub(super) fn finish_retained_inbox_cleanup(db: &Db<'_>, run: &Value) -> Result<()> {
     if retained_inbox_cleanup_pending(db, run)? {
-        db.delete(&retained_inbox_cleanup_key(run))?;
+        record_retained_inbox_cleanup(db, run, true)?;
     }
     Ok(())
 }
@@ -912,6 +919,7 @@ pub(super) fn launch_turn(
     };
     db.delete(&format!("turn-returned:{run_id}"))?;
     db.delete(&format!("turn-settled:{run_id}"))?;
+    db.delete(&retained_inbox_cleanup_key(&run_id))?;
     db.delete(&requeued_claims_key(&run_id))?;
     match &launched_by {
         Some(message) => {
