@@ -165,13 +165,8 @@ impl ExecutionAdapter for Codex {
         match result {
             Ok(Some(id)) => Ok(id),
             Ok(None) => Err(Error::conflict(super::SAVED_CODEX_SESSION_UNAVAILABLE)),
-            // A lookup without an ID is trying to establish what an earlier turn did.
-            // Failure to open or query the app server leaves that earlier turn uncertain.
-            Err(error)
-                if saved_id.is_some() && crate::run_retry::startup_failure(&error).is_some() =>
-            {
-                Err(error)
-            }
+            // A transient app-server failure can retry the ordinary session lookup.
+            Err(error) if crate::run_retry::startup_failure(&error).is_some() => Err(error),
             Err(_) => Err(unverified()),
         }
     }
@@ -375,6 +370,48 @@ impl RootSessionSearch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ordinary_session_discovery_preserves_transient_app_server_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("disconnecting-app-server");
+        tokio::fs::write(
+            &binary,
+            b"#!/bin/sh\nIFS= read -r initialize_frame\nexit 0\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+            .await
+            .unwrap();
+        let mut config = crate::common::config(root.path());
+        config.codex_bin = binary.to_string_lossy().into_owned();
+        let service = Service::new(config).await.unwrap();
+
+        for run in [
+            json!({}),
+            json!({ "executionBackend": "firecracker", "isolated": true }),
+        ] {
+            let error = Codex
+                .resume_session(&service, &run, root.path(), root.path())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, 503);
+            assert!(crate::run_retry::startup_failure(&error).is_some());
+        }
+
+        let enrolled = json!({
+            "executionBackend": "native", "isolated": true, "nodeId": "fixture-node",
+        });
+        let error = Codex
+            .resume_session(&service, &enrolled, root.path(), root.path())
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, super::super::SAVED_CODEX_SESSION_UNVERIFIED);
+        assert!(crate::run_retry::startup_failure(&error).is_none());
+    }
 
     #[test]
     fn decoded_thread_list_distinguishes_no_match_from_an_unknown_lookup() {

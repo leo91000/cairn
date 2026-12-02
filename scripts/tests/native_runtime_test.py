@@ -247,7 +247,7 @@ def ready_controller_health(api):
 
 
 def retained_health(api, run, workspace_attempt=None):
-    path = '/health' if workspace_attempt is None else '/health?workspaceInventory=1'
+    path = '/health' if workspace_attempt is None else '/health?nativeCapacity=1'
 
     def sample():
         health = api(path, method='GET')

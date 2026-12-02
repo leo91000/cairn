@@ -18,10 +18,13 @@ class NativeRuntimeEntrypointTests(unittest.TestCase):
                 'retainedWorkspaceAttempts': {'run': 'attempt'},
             },
         }
-        api = Mock(return_value=health)
+        def read_health(path, *_args, **_kwargs):
+            return health if path == '/health?nativeCapacity=1' else {}
+
+        api = Mock(side_effect=read_health)
         with patch.object(runtime, 'eventually', side_effect=lambda sample: sample()):
             self.assertEqual(runtime.retained_health(api, 'run', workspace_attempt='attempt'), health)
-            api.assert_called_with('/health?workspaceInventory=1', method='GET')
+            api.assert_called_with('/health?nativeCapacity=1', method='GET')
             self.assertIsNone(runtime.retained_health(api, 'run', workspace_attempt='other'))
 
             health['nativeDiskCapacity'] = None
