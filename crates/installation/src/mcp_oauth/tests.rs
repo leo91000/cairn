@@ -70,26 +70,6 @@ fn slack_oauth_uses_the_advertised_resource_and_slack_scope_format() {
     assert_eq!(query["code_challenge_method"], "S256");
     assert_eq!(query["redirect_uri"], redirect);
 
-    for scopes in ["", " , "] {
-        let slack_without_scopes = McpServer {
-            scopes: scopes.into(),
-            ..server.clone()
-        };
-        let error = authorization_url(
-            &slack_without_scopes,
-            &discovery,
-            &client,
-            "verifier",
-            "state",
-            redirect,
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.message,
-            "Enter the Slack user scopes approved for your app under OAuth settings."
-        );
-    }
-
     let other_server = McpServer {
         url: "https://elsewhere.example/mcp".into(),
         ..server
@@ -105,6 +85,46 @@ fn slack_oauth_uses_the_advertised_resource_and_slack_scope_format() {
     .unwrap();
     let query: HashMap<_, _> = url.query_pairs().collect();
     assert_eq!(query["scope"], "search:read.public channels:history");
+}
+
+#[tokio::test]
+async fn slack_scope_failure_remains_actionable_after_reading_the_saved_connection() {
+    let root = TempDir::new().unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
+    let (slack, discovery) = slack_oauth_fixture();
+    let client = OAuthClient::from_registration(&json!({ "client_id": "test-client" }));
+    for scopes in ["", " , "] {
+        let item = s
+            .mcp_fixture(
+                json!({
+                    "name": "Slack",
+                    "url": slack.url,
+                    "auth": "oauth",
+                    "clientId": client.id,
+                    "scopes": scopes,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let id = item["id"].as_str().unwrap();
+        let server = s.mcps.server(&s, id).await.unwrap();
+        let error = authorization_url(
+            &server,
+            &discovery,
+            &client,
+            "verifier",
+            "state",
+            "https://cairn.example/mcps/callback",
+        )
+        .unwrap_err();
+        assert_eq!(error.message, SLACK_SCOPES_REQUIRED);
+
+        s.mcps.failure(&s, server, &error).await.unwrap();
+        let saved = s.mcps.server(&s, id).await.unwrap();
+        assert_eq!(saved.state, ConnectionState::Error);
+        assert_eq!(saved.error, SLACK_SCOPES_REQUIRED);
+    }
 }
 
 #[test]

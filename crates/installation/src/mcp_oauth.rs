@@ -41,6 +41,9 @@ const EXPIRED: &str = "Authorization session expired. Start again from MCPs.";
 pub(crate) const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
 pub(crate) const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider, then replace its OAuth client credentials or remove the saved credentials before connecting again.";
 
+pub(crate) const SLACK_SCOPES_REQUIRED: &str =
+    "Enter the Slack user scopes approved for your app under OAuth settings.";
+
 const SLACK_MCP_ENDPOINT: &str = "https://mcp.slack.com/mcp";
 const SLACK_OAUTH_ORIGIN: &str = "https://mcp.slack.com";
 const SLACK_RESOURCE_METADATA: &str = "https://mcp.slack.com/.well-known/oauth-protected-resource";
@@ -1047,9 +1050,7 @@ fn authorization_url(
             .collect::<Vec<_>>()
             .join(",");
         if scope.is_empty() {
-            return Err(Error::bad(
-                "Enter the Slack user scopes approved for your app under OAuth settings.",
-            ));
+            return Err(Error::bad(SLACK_SCOPES_REQUIRED));
         }
         scope
     } else if server.scopes.is_empty() {
