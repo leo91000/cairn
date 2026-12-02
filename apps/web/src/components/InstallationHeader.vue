@@ -69,6 +69,7 @@ function select(next: string) {
         aria-haspopup="dialog"
         :aria-expanded="connectionOpen"
         :aria-label="`Connection: ${current.status} · ${routeLabel(state.transportRoute)}`"
+        data-responsive-nav="installation-connection"
         @click="connectionOpen = true"
       >
         <span class="size-1.5 shrink-0 rounded-full" :class="connectionTone(current, state.transportRoute)" />
@@ -87,6 +88,7 @@ function select(next: string) {
       :aria-expanded="connectionOpen"
       :aria-labelledby="`${id}-name`"
       :aria-describedby="`${id}-status`"
+      data-responsive-nav="installation-connection"
       :title="`${current.name} · ${current.status} · ${routeLabel(state.transportRoute)}`"
       @click="connectionOpen = true"
     >
@@ -113,6 +115,7 @@ function select(next: string) {
       type="button"
       class="grid size-11 shrink-0 place-items-center rounded-full border border-line text-muted hover:bg-hover hover:text-ink"
       aria-label="Search workspace"
+      data-responsive-nav="workspace-search"
       @click="workspaceActions?.search()"
     >
       <Icon :name="Search" :size="18" />

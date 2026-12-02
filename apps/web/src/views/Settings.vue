@@ -234,14 +234,14 @@ async function copy(value: string) {
         </slot>
         <slot name="installation" />
         <template v-if="settings && installationSettingsAvailable">
-          <section class="border-b border-line py-7">
+          <section class="@container border-b border-line py-7">
             <h2 class="text-lg font-heading">
               Coding agent defaults
             </h2>
             <p class="mt-2 text-sm text-muted">
               Native settings shared by this installation. Agents can personalize their own configuration.
             </p>
-            <div class="mt-5 grid grid-cols-2 gap-3 phone:grid-cols-1">
+            <div class="mt-5 grid grid-cols-1 gap-3 @min-[420px]:grid-cols-2">
               <RouterLink
                 v-for="engine in [{ id: 'codex', name: 'Codex', file: 'config.toml' }, { id: 'claude', name: 'Claude Code', file: 'settings.json' }, { id: 'opencode', name: 'OpenCode', file: 'opencode.jsonc' }, { id: 'antigravity', name: 'Antigravity', file: 'settings.json' }]"
                 :key="engine.id"

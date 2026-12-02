@@ -295,7 +295,12 @@ test('delegated conversations keep their requester in attention cards and live r
       state: {
         run: null,
         chat: null,
-        chats,
+        chats: [{
+          ...chats.find(chat => chat.title === 'Working child')!,
+          id: parent.id,
+          title: 'Review the send queue',
+          requester: undefined,
+        }, ...chats],
         artifacts: [],
       },
       reset: true,
@@ -309,11 +314,78 @@ test('delegated conversations keep their requester in attention cards and live r
   for (const task of tasks) {
     const section = fil.getByRole('region', { name: expectedSection(task), exact: true })
     const row = section.locator(`[data-fil-key="chat:${task.id}"]`)
+    const open = row.getByRole('button', { name: `Open “${task.title}”`, exact: true })
+    if (task.title === 'Working child') {
+      await expect(row).toHaveAttribute('data-fil-nested', '')
+      await expect(open).toHaveAccessibleDescription('Working Delegated by Review the send queue')
+      continue
+    }
+
     await expect(row.getByTestId('fil-requester')).toHaveText('Delegated by Review the send queue')
     await expect(row.getByRole('img', { name: 'Latest harness: Claude Code', exact: true })).toBeVisible()
     if (task.title === 'Unread child report')
-      await expect(row.getByRole('button', { name: `Open “${task.title}”`, exact: true })).toHaveAccessibleDescription('Unread Finished Delegated by Review the send queue')
+      await expect(open).toHaveAccessibleDescription('Unread Finished Delegated by Review the send queue')
   }
+})
+
+isolatedWorkspaceTest('Fil actions keep keyboard focus when a filter closes or a header action disappears', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await workspace.api('/api/chats')
+  const agent = workspace.service.agent({ name: 'Fil focus agent' })
+  const { run } = await startConversation(workspace, 'Finished focus report', 'Summarize the result.', agent.id)
+  await expect.poll(() => workspace.service.store.run(run.id)?.status, { timeout: 20000 }).toBe('succeeded')
+  const { chat } = await startConversation(workspace, 'Running focus report', 'Wait. fixture:chat-hang', agent.id)
+  await signIn(page, false)
+  const filter = page.getByRole('button', { name: 'Filter the Fil', exact: true })
+  const filterInput = page.getByRole('textbox', { name: 'Filter conversations' })
+  const closeFilter = page.getByRole('button', { name: 'Close the filter' })
+  const markAll = page.getByRole('button', { name: 'Mark all as read' })
+  const atWork = page.getByTestId('fil-at-work')
+
+  for (const control of [atWork, markAll]) {
+    await expect(control).toBeVisible()
+    await control.focus()
+    await expect(control).toBeFocused()
+    await page.setViewportSize({ width: 640, height: 844 })
+    await expect(control).toBeFocused()
+    await page.setViewportSize({ width: 641, height: 844 })
+    await expect(control).toBeFocused()
+  }
+
+  await filter.press('Enter')
+  await expect(filterInput).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(closeFilter).toBeFocused()
+  await page.setViewportSize({ width: 640, height: 844 })
+  await expect(closeFilter).toBeFocused()
+  await page.setViewportSize({ width: 641, height: 844 })
+  await expect(closeFilter).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(filter).toBeFocused()
+  await expect(filter).toHaveAttribute('aria-expanded', 'false')
+
+  await filter.press('Enter')
+  await expect(filterInput).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(filter).toBeFocused()
+
+  await filter.press('Enter')
+  await filterInput.fill('Finished')
+  await page.keyboard.press('Tab')
+  await expect(closeFilter).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(filter).toHaveAttribute('aria-expanded', 'false')
+  await expect(filter).toBeFocused()
+
+  await markAll.press('Enter')
+  await expect(markAll).toBeHidden()
+  await expect(filter).toBeFocused()
+
+  await atWork.focus()
+  await expect(atWork).toBeFocused()
+  await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
+  await expect(atWork).toBeHidden()
+  await expect(filter).toBeFocused()
 })
 
 test('At work reveals and focuses the Running section in a short landscape window', async ({ page, workspace }) => {

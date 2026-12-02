@@ -4,15 +4,19 @@ import { rememberWorkspacePath } from './beacon-location'
 import { localDateTime } from './schedule-time'
 import { isUnread, tomorrowMorning } from './signal'
 
-export function filRowDescription(rowId: string, item: FilItem, nested: boolean, previewId?: string) {
+export function filRowDescription(rowId: string, item: FilItem, previewId?: string) {
   return [
     isUnread(item) && `${rowId}-unread`,
     `${rowId}-status`,
-    item.requester && !nested && `${rowId}-requester`,
+    item.requester && `${rowId}-requester`,
     item.originRule && `${rowId}-origin`,
     item.wakeAt !== undefined && `${rowId}-wait`,
     previewId,
   ].filter(Boolean).join(' ')
+}
+
+export function keepFilFilterOpen(query: string, group: HTMLElement, next: EventTarget | null) {
+  return Boolean(query) || (next instanceof Node && group.contains(next))
 }
 
 export function canReadOpenConversation(target: HTMLElement) {

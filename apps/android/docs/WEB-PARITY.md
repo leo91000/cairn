@@ -956,6 +956,12 @@ coverage used, not a claim that every production account/provider was exercised.
   when the sidebar's Rules, Runs or New conversation link is activated by keyboard.
   Keyboard entry to Integrations starts at the active tab, and **Back to settings**
   returns keyboard focus to the Integrations link.
+- Web moves focus to the corresponding control when switching between the sidebar
+  and phone layouts. Cancelling a search command that would discard a draft returns
+  focus to the editor. Closing the Fil filter or losing a focused Fil header action
+  returns focus to the filter button. Web includes the requester's name in the
+  accessible description of nested Fil rows. The compact MCP Overview follows its
+  visual order when tabbing. Android uses its native navigation and accessibility focus.
 - A subagent's activity opens in a bottom sheet on every window size, where the wide web
   layout shows a side panel. A team row opens that sheet directly instead of expanding inline.
 - The plan bar opens the whole plan in a bottom sheet, where the web shows it in a popover

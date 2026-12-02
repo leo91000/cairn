@@ -344,7 +344,7 @@ const healthLabels: Record<ConnectionHealth, string> = {
   'off': 'Off',
 }
 const healthTones: Record<ConnectionHealth, string> = {
-  'error': 'bg-coral-soft text-coral',
+  'error': 'bg-coral-soft text-danger',
   'sign-in': 'bg-warning-surface text-warning',
   'credentials': 'bg-warning-surface text-warning',
   'untested': 'bg-hover text-muted',
@@ -403,7 +403,7 @@ const effectLabels: Record<ToolEffect, string> = { read: 'Read-only', write: 'Wr
 const effectTones: Record<ToolEffect, string> = {
   read: 'bg-[light-dark(#dff3ee,#163a33)] text-success',
   write: 'bg-warning-surface text-warning',
-  destructive: 'bg-coral-soft text-coral',
+  destructive: 'bg-coral-soft text-danger',
 }
 
 function setPolicy(all: boolean) {
@@ -819,9 +819,133 @@ const accountState = computed(() => {
         :disabled="!!busy"
         class="m-0 grid min-w-0 grid-cols-[232px_minmax(0,1fr)] items-start gap-8 border-0 p-0 @max-[660px]:grid-cols-1 @max-[660px]:gap-0"
       >
+        <section v-if="!section" class="grid min-w-0 gap-4 pb-6 @min-[660px]:col-start-2 @min-[660px]:row-start-1" aria-label="Overview">
+          <div
+            v-if="health !== 'connected'"
+            class="flex flex-wrap items-start gap-3 rounded-xl px-5 py-4 text-sm"
+            :class="health === 'error' ? 'bg-coral-soft text-[light-dark(#8a3520,#ffb4a2)]' : health === 'off' ? 'bg-hover text-muted' : 'bg-warning-surface text-warning'"
+            role="status"
+          >
+            <Icon :name="health === 'error' ? TriangleAlert : health === 'off' ? Info : health === 'credentials' ? KeyRound : LogIn" :size="17" class="mt-0.5 shrink-0" />
+            <p class="min-w-0 flex-1 leading-relaxed">
+              <template v-if="health === 'off'">
+                Turned off: agents keep their selection but cannot call this MCP until it is available again.
+              </template>
+              <template v-else-if="health === 'sign-in'">
+                {{ connection.error || `Sign in so agents can discover and call the tools of ${connection.name}.` }}
+              </template>
+              <template v-else-if="health === 'untested'">
+                Test the connection to discover its tools.
+              </template>
+              <template v-else-if="health === 'credentials'">
+                {{ credentialsReason(connection) }}
+              </template>
+              <template v-else>
+                {{ connection.error || 'The last check failed.' }}
+              </template>
+              <span v-if="fix !== 'oauth-settings' && health !== 'off' && connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="mt-1.5 block text-xs text-muted">
+                If the provider stops sign-in, return here and enter its registered client ID in
+                <button type="button" class="font-semibold text-accent hover:underline" @click="open('sign-in', true)">
+                  OAuth settings
+                </button>.
+              </span>
+            </p>
+            <UiButton
+              v-if="fix === 'sign-in'"
+              size="small"
+              variant="primary"
+              :disabled="!!busy || dirty"
+              @click="act('connect')"
+            >
+              <Icon :name="LogIn" :size="14" />Sign in
+            </UiButton>
+            <UiButton
+              v-if="connection.state === 'needs-auth' && connection.auth === 'oauth' && (!fix || fix === 'sign-in')"
+              size="small"
+              :disabled="!!busy"
+              @click="act('cancel')"
+            >
+              Cancel sign-in
+            </UiButton>
+            <UiButton
+              v-if="fix && fix !== 'sign-in'"
+              size="small"
+              variant="primary"
+              @click="open(fixSection(fix), fix === 'oauth-settings')"
+            >
+              <Icon :name="KeyRound" :size="14" />{{ fixLabel(fix) }}
+            </UiButton>
+          </div>
+
+          <div class="grid grid-cols-2 overflow-hidden rounded-xl border border-line bg-surface">
+            <button type="button" class="grid gap-0.5 border-r border-line px-5 py-4 text-left hover:bg-hover" @click="open('tools')">
+              <span class="font-heading text-xl font-extrabold">{{ enabledCount }}<span class="text-sm font-semibold text-muted"> / {{ connection.tools.length }}</span></span>
+              <span class="text-xs text-muted">tools enabled</span>
+            </button>
+            <button type="button" class="grid gap-0.5 px-5 py-4 text-left hover:bg-hover" @click="open('agents')">
+              <span class="font-heading text-xl font-extrabold">{{ access.length }}</span>
+              <span class="text-xs text-muted">{{ access.length === 1 ? 'agent' : 'agents' }} with access</span>
+            </button>
+          </div>
+
+          <div class="overflow-hidden rounded-xl border border-line bg-surface">
+            <div class="flex min-w-0 items-center gap-3 border-b border-line px-5 py-3.5">
+              <Icon :name="connection.transport === 'http' ? Server : Terminal" :size="16" class="shrink-0 text-muted" />
+              <span class="min-w-0 flex-1">
+                <span class="block text-xs text-muted">{{ connection.transport === 'http' ? 'Server URL' : 'Command · runs in the agent VM' }}</span>
+                <span class="block truncate font-mono text-xs">{{ connection.transport === 'http' ? connection.url : endpointLabel(connection) }}</span>
+              </span>
+              <button
+                type="button"
+                :class="twMerge(iconButton, 'icon-button')"
+                :aria-label="connection.transport === 'http' ? 'Copy server URL' : 'Copy command'"
+                @click="copy(connection.transport === 'http' ? connection.url : formatMcpCommand(connection.command, connection.args), connection.transport === 'http' ? 'Server URL' : 'Command')"
+              >
+                <Icon :name="Copy" :size="15" />
+              </button>
+            </div>
+            <button
+              v-if="connection.transport === 'http'"
+              type="button"
+              class="flex w-full min-w-0 items-center gap-3 border-b border-line px-5 py-3.5 text-left hover:bg-hover"
+              @click="open('sign-in')"
+            >
+              <Icon :name="KeyRound" :size="16" class="shrink-0 text-muted" />
+              <span class="min-w-0 flex-1">
+                <span class="block text-xs text-muted">Sign-in</span>
+                <span class="block text-sm">{{ authLabels[connection.auth] }}<template v-if="accountState">
+                  · {{ accountState }}
+                </template></span>
+              </span>
+              <Icon :name="ChevronRight" :size="16" class="text-subtle" />
+            </button>
+            <button type="button" class="flex w-full min-w-0 items-center gap-3 px-5 py-3.5 text-left hover:bg-hover" @click="open('agents')">
+              <Icon :name="Wrench" :size="16" class="shrink-0 text-muted" />
+              <span class="min-w-0 flex-1">
+                <span class="block text-xs text-muted">Agents with access</span>
+                <span class="flex min-w-0 items-center gap-2 text-sm">
+                  <template v-if="access.length">
+                    <span class="flex shrink-0"><AgentAvatar
+                      v-for="entry in access.slice(0, 4)"
+                      :key="entry.agent.id"
+                      :name="entry.agent.name"
+                      :identity="entry.agent.id"
+                      :size="20"
+                      class="-ml-1 ring-2 ring-surface first:ml-0"
+                    /></span>
+                    <span class="truncate">{{ access.map(entry => entry.agent.name).join(', ') }}</span>
+                  </template>
+                  <span v-else class="text-muted">No agent yet</span>
+                </span>
+              </span>
+              <Icon :name="ChevronRight" :size="16" class="text-subtle" />
+            </button>
+          </div>
+        </section>
+
         <nav
           ref="sectionList"
-          class="sticky top-0 grid min-w-0 gap-0.5 @max-[660px]:static"
+          class="sticky top-0 grid min-w-0 gap-0.5 @min-[660px]:col-start-1 @min-[660px]:row-start-1 @max-[660px]:static"
           :class="section ? '@max-[660px]:hidden' : ''"
           aria-label="MCP sections"
         >
@@ -857,9 +981,8 @@ const accountState = computed(() => {
           </template>
         </nav>
 
-        <div class="min-w-0 pb-6" :class="!section ? '@max-[660px]:order-first' : ''">
+        <div v-if="section" class="min-w-0 pb-6 @min-[660px]:col-start-2 @min-[660px]:row-start-1">
           <RouterLink
-            v-if="section"
             v-slot="{ href, navigate }"
             :to="{ query: {} }"
             custom
@@ -874,132 +997,7 @@ const accountState = computed(() => {
             </a>
           </RouterLink>
 
-          <!-- Overview -->
-          <section v-if="!section" class="grid min-w-0 gap-4" aria-label="Overview">
-            <div
-              v-if="health !== 'connected'"
-              class="flex flex-wrap items-start gap-3 rounded-xl px-5 py-4 text-sm"
-              :class="health === 'error' ? 'bg-coral-soft text-[light-dark(#8a3520,#ffb4a2)]' : health === 'off' ? 'bg-hover text-muted' : 'bg-warning-surface text-warning'"
-              role="status"
-            >
-              <Icon :name="health === 'error' ? TriangleAlert : health === 'off' ? Info : health === 'credentials' ? KeyRound : LogIn" :size="17" class="mt-0.5 shrink-0" />
-              <p class="min-w-0 flex-1 leading-relaxed">
-                <template v-if="health === 'off'">
-                  Turned off: agents keep their selection but cannot call this MCP until it is available again.
-                </template>
-                <template v-else-if="health === 'sign-in'">
-                  {{ connection.error || `Sign in so agents can discover and call the tools of ${connection.name}.` }}
-                </template>
-                <template v-else-if="health === 'untested'">
-                  Test the connection to discover its tools.
-                </template>
-                <template v-else-if="health === 'credentials'">
-                  {{ credentialsReason(connection) }}
-                </template>
-                <template v-else>
-                  {{ connection.error || 'The last check failed.' }}
-                </template>
-                <span v-if="fix !== 'oauth-settings' && health !== 'off' && connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="mt-1.5 block text-xs text-muted">
-                  If the provider stops sign-in, return here and enter its registered client ID in
-                  <button type="button" class="font-semibold text-accent hover:underline" @click="open('sign-in', true)">
-                    OAuth settings
-                  </button>.
-                </span>
-              </p>
-              <UiButton
-                v-if="fix === 'sign-in'"
-                size="small"
-                variant="primary"
-                :disabled="!!busy || dirty"
-                @click="act('connect')"
-              >
-                <Icon :name="LogIn" :size="14" />Sign in
-              </UiButton>
-              <UiButton
-                v-if="connection.state === 'needs-auth' && connection.auth === 'oauth' && (!fix || fix === 'sign-in')"
-                size="small"
-                :disabled="!!busy"
-                @click="act('cancel')"
-              >
-                Cancel sign-in
-              </UiButton>
-              <UiButton
-                v-if="fix && fix !== 'sign-in'"
-                size="small"
-                variant="primary"
-                @click="open(fixSection(fix), fix === 'oauth-settings')"
-              >
-                <Icon :name="KeyRound" :size="14" />{{ fixLabel(fix) }}
-              </UiButton>
-            </div>
-
-            <div class="grid grid-cols-2 overflow-hidden rounded-xl border border-line bg-surface">
-              <button type="button" class="grid gap-0.5 border-r border-line px-5 py-4 text-left hover:bg-hover" @click="open('tools')">
-                <span class="font-heading text-xl font-extrabold">{{ enabledCount }}<span class="text-sm font-semibold text-muted"> / {{ connection.tools.length }}</span></span>
-                <span class="text-xs text-muted">tools enabled</span>
-              </button>
-              <button type="button" class="grid gap-0.5 px-5 py-4 text-left hover:bg-hover" @click="open('agents')">
-                <span class="font-heading text-xl font-extrabold">{{ access.length }}</span>
-                <span class="text-xs text-muted">{{ access.length === 1 ? 'agent' : 'agents' }} with access</span>
-              </button>
-            </div>
-
-            <div class="overflow-hidden rounded-xl border border-line bg-surface">
-              <div class="flex min-w-0 items-center gap-3 border-b border-line px-5 py-3.5">
-                <Icon :name="connection.transport === 'http' ? Server : Terminal" :size="16" class="shrink-0 text-muted" />
-                <span class="min-w-0 flex-1">
-                  <span class="block text-xs text-muted">{{ connection.transport === 'http' ? 'Server URL' : 'Command · runs in the agent VM' }}</span>
-                  <span class="block truncate font-mono text-xs">{{ connection.transport === 'http' ? connection.url : endpointLabel(connection) }}</span>
-                </span>
-                <button
-                  type="button"
-                  :class="twMerge(iconButton, 'icon-button')"
-                  :aria-label="connection.transport === 'http' ? 'Copy server URL' : 'Copy command'"
-                  @click="copy(connection.transport === 'http' ? connection.url : formatMcpCommand(connection.command, connection.args), connection.transport === 'http' ? 'Server URL' : 'Command')"
-                >
-                  <Icon :name="Copy" :size="15" />
-                </button>
-              </div>
-              <button
-                v-if="connection.transport === 'http'"
-                type="button"
-                class="flex w-full min-w-0 items-center gap-3 border-b border-line px-5 py-3.5 text-left hover:bg-hover"
-                @click="open('sign-in')"
-              >
-                <Icon :name="KeyRound" :size="16" class="shrink-0 text-muted" />
-                <span class="min-w-0 flex-1">
-                  <span class="block text-xs text-muted">Sign-in</span>
-                  <span class="block text-sm">{{ authLabels[connection.auth] }}<template v-if="accountState">
-                    · {{ accountState }}
-                  </template></span>
-                </span>
-                <Icon :name="ChevronRight" :size="16" class="text-subtle" />
-              </button>
-              <button type="button" class="flex w-full min-w-0 items-center gap-3 px-5 py-3.5 text-left hover:bg-hover" @click="open('agents')">
-                <Icon :name="Wrench" :size="16" class="shrink-0 text-muted" />
-                <span class="min-w-0 flex-1">
-                  <span class="block text-xs text-muted">Agents with access</span>
-                  <span class="flex min-w-0 items-center gap-2 text-sm">
-                    <template v-if="access.length">
-                      <span class="flex shrink-0"><AgentAvatar
-                        v-for="entry in access.slice(0, 4)"
-                        :key="entry.agent.id"
-                        :name="entry.agent.name"
-                        :identity="entry.agent.id"
-                        :size="20"
-                        class="-ml-1 ring-2 ring-surface first:ml-0"
-                      /></span>
-                      <span class="truncate">{{ access.map(entry => entry.agent.name).join(', ') }}</span>
-                    </template>
-                    <span v-else class="text-muted">No agent yet</span>
-                  </span>
-                </span>
-                <Icon :name="ChevronRight" :size="16" class="text-subtle" />
-              </button>
-            </div>
-          </section>
-
-          <section v-else :aria-labelledby="`mcp-section-${section}`" class="grid min-w-0 gap-5">
+          <section :aria-labelledby="`mcp-section-${section}`" class="grid min-w-0 gap-5">
             <h2
               :id="`mcp-section-${section}`"
               ref="heading"
@@ -1071,7 +1069,7 @@ const accountState = computed(() => {
                   <legend class="px-1 text-xs font-medium text-muted">
                     Environment variables
                   </legend>
-                  <div v-for="(row, index) in draft.env" :key="index" class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_36px] gap-1.75 phone:grid-cols-[minmax(0,1fr)_36px]">
+                  <div v-for="(row, index) in draft.env" :key="index" class="grid grid-cols-[minmax(0,1fr)_36px] gap-1.75 @min-[450px]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_36px]">
                     <input
                       v-model="row.key"
                       :readonly="row.saved"
@@ -1083,13 +1081,13 @@ const accountState = computed(() => {
                       v-model="row.value"
                       type="password"
                       autocomplete="new-password"
-                      class="phone:col-start-1"
+                      class="col-start-1 @min-[450px]:col-start-auto"
                       :aria-label="`Variable ${index + 1} value`"
                       :placeholder="row.saved ? 'Saved · blank to keep' : 'Value'"
                     >
                     <button
                       type="button"
-                      :class="twMerge(iconButton, 'icon-button phone:row-span-2 phone:col-start-2 phone:row-start-1')"
+                      :class="twMerge(iconButton, 'icon-button @max-[450px]:row-span-2 @max-[450px]:col-start-2 @max-[450px]:row-start-1')"
                       :aria-label="`Remove variable ${index + 1}`"
                       @click="draft.env.splice(index, 1)"
                     >
@@ -1119,7 +1117,7 @@ const accountState = computed(() => {
               <p v-if="endpointChanged" class="text-xs text-warning">
                 {{ endpointNotice }}
               </p>
-              <div class="grid grid-cols-3 gap-2 phone:grid-cols-1" role="radiogroup" aria-label="How Cairn signs in">
+              <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,160px),1fr))] gap-2" role="radiogroup" aria-label="How Cairn signs in">
                 <button
                   v-for="choice in signInChoices"
                   :key="choice.value"
@@ -1209,7 +1207,7 @@ const accountState = computed(() => {
               <p class="-mt-3 text-[13px] text-muted">
                 Agents with access to {{ connection.name }} can call only the enabled tools. You can narrow this further per agent.
               </p>
-              <div class="grid grid-cols-2 gap-2.5 phone:grid-cols-1" role="radiogroup" aria-label="Tool access">
+              <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,200px),1fr))] gap-2.5" role="radiogroup" aria-label="Tool access">
                 <button
                   v-for="choice in [{ all: true, title: 'All tools, including new ones', detail: 'Tools the server adds later are available right away.' }, { all: false, title: 'Only the tools I pick', detail: 'New tools stay off until you enable them here.' }]"
                   :key="String(choice.all)"
@@ -1228,7 +1226,7 @@ const accountState = computed(() => {
               <p
                 v-if="draft.enabledTools !== null && (overPicked || connection.tools.length > MAX_PICKED_TOOLS)"
                 class="rounded-xl px-4 py-3 text-xs leading-relaxed"
-                :class="overPicked ? 'bg-coral-soft text-coral' : 'bg-soft text-accent'"
+                :class="overPicked ? 'bg-coral-soft text-danger' : 'bg-soft text-accent'"
                 role="status"
               >
                 {{ draft.enabledTools.length }} of at most {{ MAX_PICKED_TOOLS }} tools picked. To give agents more, choose « All tools, including new ones ».

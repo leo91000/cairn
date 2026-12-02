@@ -12,8 +12,8 @@ const tones: Record<NodeHealthState, string> = {
   reserved: 'bg-power-surface text-power',
   paused: 'bg-hover text-muted',
   revoked: 'bg-hover text-muted',
-  attention: 'bg-coral-soft text-coral',
-  offline: 'bg-coral-soft text-coral',
+  attention: 'bg-coral-soft text-danger',
+  offline: 'bg-coral-soft text-danger',
 }
 </script>
 

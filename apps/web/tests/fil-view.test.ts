@@ -107,23 +107,45 @@ describe('fil-view', () => {
     installBrowserStub()
     const { filRowDescription } = await import('../src/fil-view')
     const reconnect = { kind: 'reconnect', subtitle: 'Codex account needed' } as FilItem
-    expect(filRowDescription('row-1', reconnect, false)).toBe('row-1-status')
+    expect(filRowDescription('row-1', reconnect)).toBe('row-1-status')
 
     const finished = { kind: 'unread', finished: true, preview: 'The result' } as FilItem
-    expect(filRowDescription('row-2', finished, true, 'fil-preview')).toBe('row-2-unread row-2-status fil-preview')
+    expect(filRowDescription('row-2', finished, 'fil-preview')).toBe('row-2-unread row-2-status fil-preview')
   })
 
-  it('references only rendered row metadata and includes a nested row status once', async () => {
+  it('includes the requester in the descriptions of nested and separate delegated rows', async () => {
     installBrowserStub()
     const { filRowDescription } = await import('../src/fil-view')
-    const waiting = {
-      kind: 'waiting',
-      requester: { title: 'Parent' },
+    const { filThread } = await import('../src/signal')
+    const parent = { chatId: 'parent', kind: 'running' } as FilItem
+    const child = {
+      chatId: 'child',
+      kind: 'running',
+      requester: { chatId: 'parent', title: 'Parent' },
       originRule: { ruleName: 'Check results' },
       wakeAt: 0,
     } as FilItem
-    expect(filRowDescription('row', waiting, false)).toBe('row-status row-requester row-origin row-wait')
-    expect(filRowDescription('row', waiting, true)).toBe('row-status row-origin row-wait')
+    const nested = filThread([parent, child]).find(row => row.item === child)!
+    const [separate] = filThread([child])
+    expect(nested.nested).toBe(true)
+    expect(separate?.nested).toBe(false)
+    expect(filRowDescription('child', nested.item)).toBe('child-status child-requester child-origin child-wait')
+    expect(filRowDescription('child', separate!.item)).toBe('child-status child-requester child-origin child-wait')
+  })
+
+  it('keeps an empty filter open while focus moves to its close button', async () => {
+    class TestNode {}
+
+    vi.stubGlobal('Node', TestNode)
+    const { keepFilFilterOpen } = await import('../src/fil-view')
+    const close = new TestNode() as Node
+    const outside = new TestNode() as Node
+    const group = { contains: (element: Node) => element === close } as HTMLElement
+
+    expect(keepFilFilterOpen('', group, close)).toBe(true)
+    expect(keepFilFilterOpen('', group, outside)).toBe(false)
+    expect(keepFilFilterOpen('', group, null)).toBe(false)
+    expect(keepFilFilterOpen('notes', group, outside)).toBe(true)
   })
 
   it('stores each section independently so concurrent tabs never overwrite each other and migrates legacy arrays', async () => {

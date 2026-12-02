@@ -69,7 +69,7 @@ interface Card {
 const tones = {
   ok: 'bg-[light-dark(#dff3ee,#163a33)] text-success',
   muted: 'bg-hover text-muted',
-  coral: 'bg-coral-soft text-coral',
+  coral: 'bg-coral-soft text-danger',
   warn: 'bg-warning-surface text-warning',
 }
 
@@ -236,7 +236,7 @@ async function install() {
               <span v-if="item.effort" class="inline-flex h-5.5 items-center rounded-full px-2.25 text-2xs font-semibold" :class="item.effort.tone === 'warn' ? 'bg-warning-surface text-warning' : 'bg-soft text-accent'">
                 {{ item.effort.label }}
               </span>
-              <span v-if="item.requests" class="inline-flex h-5.5 items-center rounded-full bg-coral-soft px-2.25 text-2xs font-semibold text-coral">
+              <span v-if="item.requests" class="inline-flex h-5.5 items-center rounded-full bg-coral-soft px-2.25 text-2xs font-semibold text-danger">
                 {{ item.requests }} request{{ item.requests > 1 ? 's' : '' }}
               </span>
               <span class="text-2xs text-muted">{{ item.meta }}</span>

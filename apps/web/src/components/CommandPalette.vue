@@ -43,7 +43,7 @@ import Icon from './Icon.vue'
 const emit = defineEmits<{
   close: []
   shortcuts: []
-  navigate: [to: string, keyboard: boolean]
+  navigate: [to: string, keyboard: boolean, opener: HTMLElement | null]
   create: [text: string, keyboard: boolean]
   trash: []
 }>()
@@ -340,7 +340,7 @@ function run(command: Command, keyboard = false) {
   handOffFocus = keyboard && ('to' in command || 'create' in command)
   emit('close')
   if ('to' in command)
-    emit('navigate', command.to, keyboard)
+    emit('navigate', command.to, keyboard, previous)
   else if ('create' in command)
     emit('create', command.create, keyboard)
   else

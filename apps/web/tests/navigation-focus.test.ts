@@ -15,6 +15,7 @@ import {
   focusNavigationDestination,
   focusResponsiveNav,
   plainLinkActivation,
+  restoreUnclaimedFocus,
   useEditorSectionReturn,
 } from '../src/navigation-focus'
 import { settingsKeyboardDestination } from '../src/settings-paths'
@@ -55,6 +56,23 @@ it('restores focus to a link while Settings temporarily marks it aria-disabled',
 
   expect(focusAndReveal(target.element)).toBe(true)
   expect(target.focus).toHaveBeenCalledOnce()
+})
+
+it('restores the opener after a cancelled navigation only if focus was lost', () => {
+  const opener = focusTarget()
+  const { element: body } = focusTarget()
+  const { element: otherControl } = focusTarget()
+  const document = { body, activeElement: otherControl }
+  expect(restoreUnclaimedFocus(document as unknown as Document, opener.element)).toBe(false)
+  expect(opener.focus).not.toHaveBeenCalled()
+
+  document.activeElement = body
+  expect(restoreUnclaimedFocus(document as unknown as Document, opener.element)).toBe(true)
+  expect(opener.focus).toHaveBeenCalledOnce()
+
+  opener.getClientRects.mockReturnValue([])
+  expect(restoreUnclaimedFocus(document as unknown as Document, opener.element)).toBe(false)
+  expect(opener.focus).toHaveBeenCalledOnce()
 })
 
 it('waits for the compact section list before focusing the section that was closed', async () => {
@@ -197,6 +215,22 @@ it('moves responsive navigation focus to the visible matching control and leaves
   expect(fallback).toHaveBeenCalledOnce()
 })
 
+it.each(['/projects', 'workspace-search', 'fil-filter'])('transfers %s focus after its old control unmounts', (key) => {
+  vi.stubGlobal('CSS', { escape: (value: string) => value })
+  const old = focusTarget(false)
+  const counterpart = focusTarget()
+  const { element: body } = focusTarget()
+  vi.mocked(old.element.getAttribute).mockReturnValue(key)
+  const querySelectorAll = vi.fn(() => [counterpart.element])
+  const document = { body, activeElement: body, querySelectorAll } as unknown as Document
+  const fallback = vi.fn()
+
+  focusResponsiveNav(document, old.element, fallback)
+  expect(querySelectorAll).toHaveBeenCalledWith(`[data-responsive-nav="${key}"]`)
+  expect(counterpart.focus).toHaveBeenCalledOnce()
+  expect(fallback).not.toHaveBeenCalled()
+})
+
 it('focuses the matching section when an editor Overview card hides and the matching card when a compact-only control hides', async () => {
   const card = focusTarget()
   const compact = focusTarget(false)
@@ -236,6 +270,7 @@ it('focuses the matching section when an editor Overview card hides and the matc
 
     const event = new Event('focusin')
     Object.defineProperty(event, 'target', { value: compact.element })
+    document.activeElement = compact.element
     document.dispatchEvent(event)
     card.getClientRects.mockReturnValue([{}])
     resize([], {} as ResizeObserver)
@@ -296,14 +331,14 @@ it('restores focus to a visible counterpart when the editor layout hides the ori
     observe = vi.fn()
     disconnect = vi.fn()
   })
-  const documentEvents = new EventTarget()
+  const documentEvents = Object.assign(new EventTarget(), { activeElement: activeSection.element as HTMLElement | null })
   const scope = effectScope()
   const { sectionList, compactReturn } = scope.run(() => useEditorSectionReturn(ref('server')))!
   try {
     sectionList.value = {
       contains: (element: HTMLElement) => element === activeSection.element,
       querySelector: () => activeSection.element,
-      ownerDocument: Object.assign(documentEvents, { activeElement: activeSection.element }),
+      ownerDocument: documentEvents,
     } as unknown as HTMLElement
     compactReturn.value = back.element as HTMLAnchorElement
     await nextTick()
@@ -311,6 +346,7 @@ it('restores focus to a visible counterpart when the editor layout hides the ori
     const focus = (type: string, target: HTMLElement) => {
       const event = new Event(type)
       Object.defineProperty(event, 'target', { value: target })
+      documentEvents.activeElement = type === 'focusin' ? target : null
       documentEvents.dispatchEvent(event)
     }
 

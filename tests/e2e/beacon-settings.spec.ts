@@ -43,33 +43,57 @@ test('Settings keeps the focused navigation link across the phone breakpoint in 
 })
 
 test('workspace controls preserve focus across the phone breakpoint', async ({ page }) => {
-  await page.setViewportSize({ width: 920, height: 844 })
+  await page.setViewportSize({ width: 641, height: 844 })
   await page.goto(workspacePath('/'))
   await signIn(page)
 
   const desktop = sidebar(page)
   const dock = page.getByRole('navigation', { name: 'Quick navigation' })
-  for (const name of ['New conversation', 'Rules', 'Settings']) {
+  for (const name of ['New conversation', 'Fil', 'Rules', 'Settings']) {
     const wideControl = desktop.getByRole('link', { name, exact: true })
     const phoneControl = dock.getByRole('link', { name, exact: true })
     await wideControl.focus()
     await expect(wideControl).toBeFocused()
-    await page.setViewportSize({ width: 390, height: 844 })
+    await page.setViewportSize({ width: 640, height: 844 })
     await expect(phoneControl).toBeFocused()
-    await page.setViewportSize({ width: 920, height: 844 })
+    await page.setViewportSize({ width: 641, height: 844 })
     await expect(wideControl).toBeFocused()
   }
 
-  const desktopAccount = desktop.getByRole('button', { name: /^Account:/ })
-  await desktopAccount.focus()
-  await page.setViewportSize({ width: 390, height: 844 })
-  await expect(page.getByRole('main').getByRole('button', { name: 'Account', exact: true })).toBeFocused()
-  await page.setViewportSize({ width: 920, height: 844 })
-  await expect(desktopAccount).toBeFocused()
+  const phone = page.getByRole('main')
+  const installation = (container: typeof desktop) => container.getByRole('group', { name: 'Installation', exact: true })
+  const pairs = [
+    [desktop.getByRole('button', { name: /^Account:/ }), phone.getByRole('button', { name: 'Account', exact: true })],
+    [installation(desktop).locator('button[aria-haspopup="dialog"]'), installation(phone).locator('button[aria-haspopup="dialog"]')],
+    ...['Search workspace', 'Filter the Fil'].map(name => [
+      desktop.getByRole('button', { name, exact: true }),
+      phone.getByRole('button', { name, exact: true }),
+    ] as const),
+  ] as const
+  for (const [wideControl, phoneControl] of pairs) {
+    await wideControl.focus()
+    await expect(wideControl).toBeFocused()
+    await page.setViewportSize({ width: 640, height: 844 })
+    await expect(phoneControl).toBeFocused()
+    await page.setViewportSize({ width: 641, height: 844 })
+    await expect(wideControl).toBeFocused()
+  }
 
   await desktop.getByRole('link', { name: 'Runs', exact: true }).focus()
-  await page.setViewportSize({ width: 390, height: 844 })
+  await page.setViewportSize({ width: 640, height: 844 })
   await expect(dock.getByRole('link', { name: 'Settings', exact: true })).toBeFocused()
+})
+
+test('phone Settings transfers Projects focus on the first widen', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(workspacePath('/settings'))
+  await signIn(page)
+
+  const phoneProjects = page.getByRole('main').getByRole('link', { name: 'Projects', exact: true })
+  await phoneProjects.focus()
+  await expect(phoneProjects).toBeFocused()
+  await page.setViewportSize({ width: 641, height: 844 })
+  await expect(sidebar(page).getByRole('link', { name: 'Projects', exact: true })).toBeFocused()
 })
 
 test('an explicit performance opt-out survives focus when browser storage writes fail', async ({ page }) => {

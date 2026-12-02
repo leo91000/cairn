@@ -151,10 +151,10 @@ onBeforeUnmount(() => clearInterval(timer))
           <td data-label="Outcome">
             <Status :status="runDisplayStatus(run)" /><Outcome :outcome="run.outcome" :status="run.status" />
           </td>
-          <td data-label="Started">
+          <td data-label="Started" class="text-muted">
             {{ date(run.createdAt) }}
           </td>
-          <td data-label="Duration">
+          <td data-label="Duration" class="text-muted">
             {{ duration(run.startedAt, run.finishedAt) }}
           </td>
           <td data-label="Trigger">

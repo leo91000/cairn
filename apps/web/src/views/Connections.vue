@@ -89,7 +89,7 @@ function closeSignIn() {
       <h2 id="coding-agents" class="eyebrow">
         Coding agents
       </h2>
-      <span class="flex items-center gap-2 text-xs text-subtle">
+      <span class="flex items-center gap-2 text-xs text-muted">
         <span class="phone:hidden">New runs use the account with the most capacity left</span>
         <button
           type="button"

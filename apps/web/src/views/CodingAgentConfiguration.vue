@@ -362,11 +362,11 @@ onBeforeUnmount(() => {
           <div v-if="!groups.length" class="rounded-xl border border-line p-8 text-center text-sm text-muted">
             No matching settings. The text editor also supports advanced native options.
           </div>
-          <section v-for="[group, fields] in groups" :key="group" class="mb-7 overflow-hidden rounded-2xl border border-line bg-surface">
+          <section v-for="[group, fields] in groups" :key="group" class="@container mb-7 overflow-hidden rounded-2xl border border-line bg-surface">
             <h2 class="border-b border-line bg-soft/50 px-6 py-4 text-sm font-semibold">
               {{ group }}
             </h2>
-            <div v-for="field in fields" :key="field.path" class="grid grid-cols-[minmax(0,1fr)_minmax(180px,260px)] gap-6 border-b border-line px-6 py-5 last:border-0 phone:grid-cols-1 phone:gap-3 phone:px-4">
+            <div v-for="field in fields" :key="field.path" class="grid grid-cols-1 gap-3 border-b border-line px-4 py-5 last:border-0 @min-[520px]:grid-cols-[minmax(0,1fr)_minmax(180px,260px)] @min-[520px]:gap-6 @min-[520px]:px-6">
               <div>
                 <label :for="`native-${field.path}`" class="text-sm font-semibold">{{ field.label }}</label>
                 <p class="mt-1.5 text-xs leading-relaxed text-muted">

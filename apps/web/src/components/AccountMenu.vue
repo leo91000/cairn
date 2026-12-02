@@ -95,7 +95,10 @@ function outside(event: Event) {
     close(false)
 }
 
-watch(() => props.disabled, disabled => disabled && close())
+watch(() => props.disabled, (disabled) => {
+  if (disabled && open.value)
+    close(false)
+})
 onMounted(() => {
   document.addEventListener('pointerdown', outside, true)
   document.addEventListener('focusin', outside)

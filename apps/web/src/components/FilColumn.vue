@@ -25,6 +25,7 @@ import {
   filSearchFocused,
   filSearchOpen,
   filSearchSelection,
+  keepFilFilterOpen,
   openFilSnooze,
   revealFilFocus,
   setFilSectionCollapsed,
@@ -46,6 +47,7 @@ import {
   Search,
   X,
 } from '../icons'
+import { focusIsUnclaimed } from '../navigation-focus'
 import { localReads, markRead } from '../reads'
 import { typingTarget } from '../shortcuts'
 import {
@@ -76,6 +78,8 @@ const router = useRouter()
 const filter = filFilter
 const filterToggle = ref<HTMLButtonElement>()
 const filterInput = ref<HTMLInputElement>()
+const markAllButton = ref<HTMLButtonElement>()
+const atWorkButton = ref<HTMLButtonElement>()
 const listScroller = ref<HTMLElement>()
 const filRoot = ref<HTMLElement>()
 const filId = useId()
@@ -181,10 +185,15 @@ async function openSearch() {
   filterInput.value?.focus()
 }
 
-function closeSearch() {
+async function closeSearch(restoreFocus = true) {
   filter.value = ''
   searchOpen.value = false
-  filterInput.value?.blur()
+  filSearchFocused.value = false
+  filSearchSelection.value = null
+  if (restoreFocus) {
+    await nextTick()
+    focusFilElement(filterToggle.value)
+  }
 }
 
 watch(() => props.selected, () => {
@@ -261,7 +270,7 @@ function read(item: FilItem) {
 
 async function showSection(key: 'running') {
   if (filter.value)
-    closeSearch()
+    void closeSearch(false)
   setFilSectionCollapsed(key, false)
   await nextTick()
 
@@ -467,6 +476,7 @@ watch(sections, async () => {
   const previousSectionIndex = sectionEl ? [...list.querySelectorAll<HTMLElement>('[data-fil-section]')].indexOf(sectionEl) : -1
   const control = active.dataset.filControl
     ?? (active.getAttribute('aria-haspopup') === 'menu' || active.closest('[role="menu"]') ? 'more' : undefined)
+  const headerAction = active === markAllButton.value || active === atWorkButton.value
 
   await nextTick()
   const current = document.activeElement
@@ -478,8 +488,13 @@ watch(sections, async () => {
     return
   }
 
-  if (current && current !== document.body && current !== document.documentElement)
+  if (!focusIsUnclaimed(document))
     return
+
+  if (headerAction) {
+    focusFilElement(filterToggle.value)
+    return
+  }
 
   if (row) {
     const key = row.dataset.filKey
@@ -558,7 +573,12 @@ function onFilterBlur() {
 
   filSearchFocused.value = false
   filSearchSelection.value = null
-  searchOpen.value = !!filter.value
+}
+
+function onSearchFocusOut(event: FocusEvent) {
+  const group = event.currentTarget as HTMLElement
+  if (!unmounting && group.getClientRects().length)
+    searchOpen.value = keepFilFilterOpen(filter.value, group, event.relatedTarget)
 }
 
 function onListFocusIn(event: FocusEvent) {
@@ -686,7 +706,12 @@ onBeforeUnmount(() => {
       <InstallationHeader v-if="!embedded" class="mb-4" />
       <div class="flex items-center gap-2" :class="embedded ? 'h-8 pl-2' : 'h-9'">
         <h2 v-if="embedded" class="text-[11px]! font-bold! uppercase tracking-[0.06em]">
-          <RouterLink to="/" class="text-muted hover:text-ink" :aria-current="$route.path === '/' ? 'page' : undefined">
+          <RouterLink
+            to="/"
+            class="text-muted hover:text-ink"
+            data-responsive-nav="/"
+            :aria-current="$route.path === '/' ? 'page' : undefined"
+          >
             Fil
           </RouterLink>
         </h2>
@@ -695,9 +720,11 @@ onBeforeUnmount(() => {
         </h1>
         <button
           v-if="working.length"
+          ref="atWorkButton"
           type="button"
           class="ml-1 flex items-center gap-1.5 rounded-full bg-soft py-0.5 pl-0.5 pr-2.5 text-[11px] font-medium text-accent transition-colors hover:bg-soft/70"
           data-testid="fil-at-work"
+          data-responsive-nav="fil-at-work"
           @click="showSection('running')"
         >
           <span class="flex -space-x-1">
@@ -714,6 +741,7 @@ onBeforeUnmount(() => {
             class="grid size-8 place-items-center rounded-lg transition-colors hover:bg-hover hover:text-ink"
             :class="searching ? 'bg-hover text-ink' : 'text-muted'"
             aria-label="Filter the Fil"
+            data-responsive-nav="fil-filter"
             title="Filter the Fil (/)"
             :aria-expanded="searching"
             aria-controls="fil-search"
@@ -724,9 +752,11 @@ onBeforeUnmount(() => {
           </button>
           <button
             v-if="views.unread.length"
+            ref="markAllButton"
             type="button"
             class="grid size-8 place-items-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
             aria-label="Mark all as read"
+            data-responsive-nav="fil-mark-all"
             title="Mark all as read"
             @click="readAll()"
           >
@@ -739,6 +769,8 @@ onBeforeUnmount(() => {
         class="fil-search grid transition-[grid-template-rows,opacity,margin] duration-200 ease-out motion-reduce:transition-none"
         :class="searching ? 'mt-3 grid-rows-[1fr] opacity-100' : 'mt-0 grid-rows-[0fr] opacity-0'"
         :inert="!searching"
+        @focusout="onSearchFocusOut"
+        @keydown.esc.stop.prevent="closeSearch()"
       >
         <div class="min-h-0 overflow-hidden">
           <label
@@ -752,7 +784,6 @@ onBeforeUnmount(() => {
               class="min-h-0! min-w-0 flex-1 border-0! bg-transparent! p-0! text-[12px] text-ink shadow-none! outline-none"
               placeholder="Title, agent or project"
               aria-label="Filter conversations"
-              @keydown.esc.stop="closeSearch"
               @focus="onFilterFocus"
               @blur="onFilterBlur"
               @input="captureFilterSelection"
@@ -764,8 +795,9 @@ onBeforeUnmount(() => {
               type="button"
               class="grid size-6 place-items-center rounded-full hover:bg-hover"
               aria-label="Close the filter"
+              data-responsive-nav="fil-close-filter"
               @mousedown.prevent
-              @click="closeSearch"
+              @click="closeSearch()"
             ><Icon :name="X" :size="14" /></button>
           </label>
         </div>
@@ -831,7 +863,7 @@ onBeforeUnmount(() => {
               :class="nested ? 'pl-2.5' : 'pl-1.5'"
               :aria-label="`Open “${item.title}”`"
               :aria-current="opened(item) ? 'page' : undefined"
-              :aria-describedby="filRowDescription(rowId, item, nested, peeked?.item.key === item.key ? `${filId}-preview` : undefined)"
+              :aria-describedby="filRowDescription(rowId, item, peeked?.item.key === item.key ? `${filId}-preview` : undefined)"
               @click="open(item)"
               @mouseenter="peek(item, $event)"
               @mouseleave="leavePeek"
@@ -867,9 +899,9 @@ onBeforeUnmount(() => {
                   <span :id="`${rowId}-status`" :class="item.finished ? 'sr-only' : ['truncate font-medium', tone(item)]">{{ label(item) }}</span><span v-if="!item.finished && !nested">·</span><template v-if="!nested"><HarnessMark v-if="item.harness" :provider="item.harness" /><span class="truncate">{{ item.project || item.agent }}</span></template>
                 </span>
                 <span
-                  v-if="item.requester && !nested"
+                  v-if="item.requester"
                   :id="`${rowId}-requester`"
-                  class="mt-0.5 flex items-center gap-1 truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]"
+                  :class="nested ? 'sr-only' : 'mt-0.5 flex items-center gap-1 truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]'"
                   data-testid="fil-requester"
                 ><Icon :name="CornerDownRight" :size="10" />Delegated by {{ item.requester.title }}</span>
                 <span v-if="item.originRule" :id="`${rowId}-origin`" class="mt-0.5 block truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]">{{ item.originRule.schedule ? 'Schedule' : 'Rule' }} · {{ item.originRule.ruleName }}</span>

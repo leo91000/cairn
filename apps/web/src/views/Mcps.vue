@@ -69,12 +69,12 @@ const healthLabels: Record<ConnectionHealth, string> = {
   'off': 'Off',
 }
 const healthTones: Record<ConnectionHealth, string> = {
-  'error': 'text-coral',
+  'error': 'text-danger',
   'sign-in': 'text-warning',
   'credentials': 'text-warning',
   'untested': 'text-muted',
   'connected': 'text-success',
-  'off': 'text-subtle',
+  'off': 'text-muted',
 }
 
 function matches(connection: McpView) {
@@ -204,7 +204,7 @@ function openFixSettings(item: McpView) {
       <section v-for="section in sections" :key="section.key" :aria-labelledby="`mcps-${section.key}`">
         <h2
           :id="`mcps-${section.key}`"
-          class="grid h-9 grid-cols-[minmax(0,1fr)_150px_150px_170px_20px] items-center gap-5 border-b border-line bg-inset px-4.5 text-3xs! font-bold! uppercase tracking-[.12em] text-subtle [&:not(:first-child)]:border-t @max-[820px]:grid-cols-1"
+          class="grid h-9 grid-cols-[minmax(0,1fr)_150px_150px_170px_20px] items-center gap-5 border-b border-line bg-inset px-4.5 text-3xs! font-bold! uppercase tracking-[.12em] text-muted [&:not(:first-child)]:border-t @max-[820px]:grid-cols-1"
         >
           <span>{{ section.title }}</span>
           <template v-if="section.key === 'connected'">
@@ -256,7 +256,7 @@ function openFixSettings(item: McpView) {
                 <span class="inline-flex items-center gap-1.5 font-semibold" :class="healthTones[connectionHealth(item)]"><span class="size-1.5 rounded-full bg-current" />{{ healthLabels[connectionHealth(item)] }}</span>
                 <span v-if="item.enabled">{{ enabledToolCount(item) }}/{{ item.tools.length }} tools</span>
                 <span v-if="agentsOf(item).length">{{ agentsOf(item).length }} {{ agentsOf(item).length === 1 ? 'agent' : 'agents' }}</span>
-                <span v-if="item.checkedAt" class="text-subtle">{{ checkedLabel(item.checkedAt) }}</span>
+                <span v-if="item.checkedAt">{{ checkedLabel(item.checkedAt) }}</span>
               </p>
               <div v-if="section.key === 'attention'" class="relative z-1 mt-2.5 hidden gap-2 @max-[820px]:flex">
                 <UiButton
@@ -344,7 +344,7 @@ function openFixSettings(item: McpView) {
             </div>
             <div class="text-xs @max-[820px]:hidden">
               <span class="flex items-center gap-1.5 font-semibold" :class="healthTones[connectionHealth(item)]"><span class="size-1.5 rounded-full bg-current" />{{ healthLabels[connectionHealth(item)] }}</span>
-              <span v-if="item.checkedAt" class="mt-0.5 block pl-3 text-2xs text-subtle">{{ checkedLabel(item.checkedAt) }}</span>
+              <span v-if="item.checkedAt" class="mt-0.5 block pl-3 text-2xs text-muted">{{ checkedLabel(item.checkedAt) }}</span>
             </div>
           </template>
           <span class="text-subtle @max-[820px]:self-center"><Icon :name="ChevronRight" :size="17" /></span>

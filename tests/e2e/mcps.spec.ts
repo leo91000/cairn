@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test'
 import { mcpProvider } from '../fixtures/mcp-provider'
+import { textContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
   createAgent,
@@ -17,6 +18,139 @@ function connectionState(page: Page) {
 }
 
 test.describe.configure({ mode: 'parallel' })
+
+test('cancelling keyboard palette navigation returns to the edited MCP field', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Original keyboard MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  const editor = `${workspace.url}${workspacePath(`/mcps/${connection.id}?section=server`)}`
+  await page.goto(editor)
+  await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved keyboard MCP')
+
+  async function goToRules() {
+    await page.keyboard.press('Control+k')
+    const palette = page.getByRole('dialog', { name: 'Search and commands' })
+    await palette.getByRole('combobox').fill('rules')
+    await expect(palette.getByRole('option', { selected: true })).toContainText('Go to Rules')
+    await page.keyboard.press('Enter')
+    const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+    await expect(discard).toBeVisible()
+    return discard
+  }
+
+  const discard = await goToRules()
+  await page.keyboard.press('Escape')
+  await expect(discard).toBeHidden()
+  await expect(page).toHaveURL(editor)
+  await expect(name).toHaveValue('Unsaved keyboard MCP')
+  await expect(name).toBeFocused()
+
+  await (await goToRules()).getByRole('button', { name: 'Discard changes', exact: true }).press('Enter')
+  await expect(page).toHaveURL(`${workspace.url}${workspacePath('/rules')}`)
+  await expect(page.getByRole('heading', { name: 'Rules', level: 1, exact: true })).toBeFocused()
+})
+
+test('compact MCP Overview controls precede the section list in Tab order', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Compact overview MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+
+  const overview = page.getByRole('region', { name: 'Overview', exact: true })
+  const sections = page.getByRole('navigation', { name: 'MCP sections' })
+  const server = sections.getByRole('button', { name: /^Server/ })
+  const tools = overview.getByRole('button', { name: /tools enabled/ })
+  expect((await tools.boundingBox())!.y).toBeLessThan((await server.boundingBox())!.y)
+  await page.getByRole('button', { name: `Actions for ${connection.name}` }).focus()
+  for (const next of [
+    tools,
+    overview.getByRole('button', { name: /agents? with access/i }).first(),
+    overview.getByRole('button', { name: 'Copy server URL' }),
+    overview.getByRole('button', { name: /Sign-in/ }),
+    overview.getByRole('button', { name: /Agents with access/ }).last(),
+    server,
+  ]) {
+    await page.keyboard.press('Tab')
+    await expect(next).toBeFocused()
+  }
+})
+
+test('compact MCP health and last-checked labels meet AA contrast in both themes', async ({ page, workspace }) => {
+  const provider = await mcpProvider()
+  try {
+    const connection = await workspace.api('/api/mcps', 'POST', {
+      name: 'Contrast fixture MCP',
+      transport: 'http',
+      url: `${provider.origin}/mcp`,
+      auth: 'bearer',
+      token: 'fixture-access-token',
+      allowPrivateNetwork: true,
+    })
+    expect(await workspace.api(`/api/mcps/${connection.id}/test`, 'POST', {})).toMatchObject({
+      state: 'connected',
+      checkedAt: expect.any(Number),
+    })
+
+    await page.setViewportSize({ width: 1100, height: 844 })
+    await page.goto(workspacePath('/mcps'))
+    await authenticateWorkspace(page)
+    const row = page.locator('.mcp-row').filter({ has: page.getByRole('link', { name: connection.name, exact: true }) })
+    const labels = [
+      row.getByText('Connected', { exact: true }).filter({ visible: true }),
+      row.getByText(/^Checked /).filter({ visible: true }),
+    ]
+
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme })
+      for (const hover of [false, true]) {
+        if (hover)
+          await row.hover()
+        else
+          await page.getByRole('heading', { name: 'MCPs', level: 1 }).hover()
+
+        for (const label of labels) {
+          await expect(label).toBeVisible()
+          await expect.poll(async () => {
+            const { background, foreground } = await label.evaluate((element) => {
+              const canvas = document.createElement('canvas')
+              canvas.width = canvas.height = 1
+              const pixel = canvas.getContext('2d')!
+              const colors: string[] = []
+              for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement)
+                colors.unshift(getComputedStyle(ancestor).backgroundColor)
+
+              const paint = (color: string) => {
+                pixel.fillStyle = color
+                pixel.fillRect(0, 0, 1, 1)
+              }
+
+              colors.forEach(paint)
+              const background = Array.from(pixel.getImageData(0, 0, 1, 1).data)
+              paint(getComputedStyle(element).color)
+              const foreground = Array.from(pixel.getImageData(0, 0, 1, 1).data)
+              return { background, foreground }
+            })
+            return textContrast(foreground, background)
+          }, { message: `${colorScheme} contrast${hover ? ' on hover' : ''}` }).toBeGreaterThanOrEqual(4.5)
+        }
+      }
+    }
+  }
+  finally {
+    await provider.close()
+  }
+})
 
 test('Overview returns keyboard focus to the compact MCP section control', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 920, height: 440 })
@@ -76,8 +210,10 @@ test('MCP section navigation keeps keyboard focus when resizing', async ({ page,
   await expect(activeSection).toBeFocused()
 
   await page.setViewportSize({ width: 720, height: 320 })
+  await expect(page.getByRole('link', { name: 'Overview', exact: true })).toBeFocused()
   const name = page.getByLabel('Name', { exact: true })
-  await name.focus()
+  await page.keyboard.press('Tab')
+  await expect(name).toBeFocused()
   await page.keyboard.type('X')
   await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
   await page.keyboard.press('Tab')

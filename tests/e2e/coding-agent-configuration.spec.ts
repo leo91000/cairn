@@ -18,6 +18,28 @@ test.beforeEach(async ({ page, workspace }) => {
   await signIn(page)
 })
 
+test('configuration labels and inputs fit beside the sidebar at 641 px', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const effort = page.getByLabel('Reasoning effort', { exact: true })
+  await effort.scrollIntoViewIfNeeded()
+
+  const placement = await effort.evaluate((input) => {
+    const label = (input as HTMLSelectElement).labels![0]!
+    const text = label.parentElement!.getBoundingClientRect()
+    const field = input.getBoundingClientRect()
+    const pane = input.closest('main')!
+    return {
+      labelWidth: text.width,
+      stacked: text.bottom <= field.top,
+      overflow: Math.max(pane.scrollWidth - pane.clientWidth, document.documentElement.scrollWidth - innerWidth),
+    }
+  })
+  expect(placement.labelWidth).toBeGreaterThan(0)
+  expect(placement.stacked).toBe(true)
+  expect(placement.overflow).toBeLessThanOrEqual(1)
+})
+
 test('new agents inherit installation preferences saved after the catalog was loaded', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await save(workspace, '{}', 'opencode')

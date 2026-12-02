@@ -60,7 +60,7 @@ const label = computed(() => {
         <span class="max-w-full truncate text-[14px] font-semibold" :title="node.name">{{ node.name }}</span>
         <NodeHealthBadge :health="health" />
       </span>
-      <span class="block truncate text-xs" :class="['offline', 'attention'].includes(health.state) ? 'text-coral' : 'text-muted'">{{ node.local ? `Built-in runner · ${health.detail}` : health.detail }}</span>
+      <span class="block truncate text-xs" :class="['offline', 'attention'].includes(health.state) ? 'text-danger' : 'text-muted'">{{ node.local ? `Built-in runner · ${health.detail}` : health.detail }}</span>
     </span>
     <span class="node-runtime">
       <span class="inline-flex h-[22px] items-center rounded-full px-2.5 text-[11.5px] font-semibold whitespace-nowrap" :class="runtime === 'Native · admin' ? 'bg-power-surface text-power' : 'bg-hover text-muted'">{{ runtime }}</span>
@@ -71,7 +71,7 @@ const label = computed(() => {
       </template>
       <template v-else>—</template>
     </span>
-    <span class="node-usage grid gap-1.5 text-[11px] text-muted" :class="{ 'opacity-40': !live }">
+    <span class="node-usage grid gap-1.5 text-[11px] text-muted">
       <template v-if="node.usage && live">
         <span class="grid grid-cols-[2.2rem_minmax(0,1fr)] items-center gap-2" :title="`${formatMiB(node.usage.memoryMiB)} of ${formatMiB(node.limits.memoryMiB)} RAM`">RAM<NodeMeter :used="usedPercent(node.usage.memoryMiB, node.limits.memoryMiB)" :label="`${node.name} RAM in use`" /></span>
         <span class="grid grid-cols-[2.2rem_minmax(0,1fr)] items-center gap-2" :title="`${formatMiB(node.usage.diskMiB)} of ${formatMiB(node.limits.diskMiB)} disk`">Disk<NodeMeter :used="usedPercent(node.usage.diskMiB, node.limits.diskMiB)" :label="`${node.name} disk in use`" /></span>

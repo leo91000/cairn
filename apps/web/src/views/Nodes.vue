@@ -504,7 +504,7 @@ function revoke() {
           <dt class="text-xs text-muted">
             {{ summary.attention === 1 ? 'needs attention' : 'need attention' }}
           </dt>
-          <dd class="font-heading text-xl font-bold tabular-nums" :class="{ 'text-coral': summary.attention }">
+          <dd class="font-heading text-xl font-bold tabular-nums" :class="{ 'text-danger': summary.attention }">
             {{ summary.attention }}
           </dd>
         </div>

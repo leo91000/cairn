@@ -14,6 +14,15 @@ export function focusAndReveal(target: HTMLElement | null | undefined) {
   return true
 }
 
+export function focusIsUnclaimed(document: Document) {
+  const active = document.activeElement
+  return !active || active === document.body || active === document.documentElement
+}
+
+export function restoreUnclaimedFocus(document: Document, target: HTMLElement | null | undefined) {
+  return focusIsUnclaimed(document) && focusAndReveal(target)
+}
+
 export function focusPageHeading(container: HTMLElement | undefined) {
   const headings = container?.querySelectorAll<HTMLElement>('h1') ?? []
   for (const heading of headings) {
@@ -69,8 +78,7 @@ export function focusResponsiveNav(document: Document, source: Element, fallback
   if (!key || source.getClientRects().length)
     return
 
-  const active = document.activeElement
-  if (active && active !== document.body && active !== document.documentElement && active !== source)
+  if (document.activeElement !== source && !focusIsUnclaimed(document))
     return
 
   const matches = document.querySelectorAll<HTMLElement>(`[data-responsive-nav="${CSS.escape(key)}"]`)
@@ -104,6 +112,9 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
       const focused = focus.current()
       if (!focused || focused.getClientRects().length)
         return
+      if (document.activeElement !== focused && !focusIsUnclaimed(document))
+        return
+
       if (focused === back && id) {
         focusAndReveal(sectionControl(list, id)) || focusAndReveal(editorHeading.value)
       }

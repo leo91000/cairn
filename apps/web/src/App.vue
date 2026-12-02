@@ -12,7 +12,12 @@ import {
   ref,
   watch,
 } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import {
+  isNavigationFailure,
+  NavigationFailureType,
+  useRoute,
+  useRouter,
+} from 'vue-router'
 import { useAgentPortraits } from './agent-avatars'
 import {
   ownerPage,
@@ -66,6 +71,7 @@ import {
   focusPageHeading,
   focusResponsiveNav,
   plainLinkActivation,
+  restoreUnclaimedFocus,
   trackLayoutFocus,
 } from './navigation-focus'
 import { localReads } from './reads'
@@ -180,11 +186,16 @@ function focusDestination(path: string) {
 
 provide(focusSettingsDestinationKey, () => focusDestination(route.path))
 
-async function navigateWorkspace(to: string, keyboard: boolean) {
+async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLElement | null) {
   const destination = router.resolve(to)
-  await router.push(to)
+  const failure = await router.push(to)
   await nextTick()
-  if (keyboard && route.fullPath === destination.fullPath)
+  if (!keyboard)
+    return
+
+  if (isNavigationFailure(failure, NavigationFailureType.aborted))
+    restoreUnclaimedFocus(document, opener)
+  else if (route.fullPath === destination.fullPath)
     focusDestination(route.path)
 }
 
@@ -286,9 +297,11 @@ const layoutFocus = trackLayoutFocus(document)
 async function onPhone() {
   const focused = layoutFocus.current()
   const source = focused?.isConnected ? focused : undefined
-  phone.value = phoneQuery.matches
+  const isPhone = phoneQuery.matches
+  phone.value = isPhone
+  // The target may be a newly mounted Fil or Settings control.
   await nextTick()
-  if (!source)
+  if (!source || phone.value !== isPhone)
     return
 
   focusResponsiveNav(document, source, () => {
@@ -557,6 +570,7 @@ function submitSnooze() {
               type="button"
               class="sidebar-item"
               aria-label="Search workspace"
+              data-responsive-nav="workspace-search"
               @click="paletteOpen = true"
             >
               <Icon :name="Search" :size="16" />Search<kbd class="keycap ml-auto">{{ modifier }} K</kbd>
