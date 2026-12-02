@@ -1623,6 +1623,9 @@ async fn fresh_codex_session_requires_current_directory_workspace_evidence() {
                 db.put_node_fixture(&node)?;
                 assert_eq!(eligible(&available)?, recoverable);
             }
+            let mut other_provider = available.clone();
+            other_provider["snapshot"]["agent"]["provider"] = "claude".into();
+            assert!(!eligible(&other_provider)?);
             let mut unavailable = run.clone();
             unavailable["storage"]["availability"] = "unavailable".into();
             unavailable["storage"]["availabilityObservedAt"] = (captured_at + 1).into();

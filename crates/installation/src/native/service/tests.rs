@@ -972,10 +972,7 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
     );
     let response = tokio::time::timeout(
         Duration::from_secs(1),
-        handler(
-            State(controller.clone()),
-            request("/start?observe=native-preparation"),
-        ),
+        handler(State(controller.clone()), request("/start")),
     )
     .await
     .unwrap()

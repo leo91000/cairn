@@ -263,6 +263,28 @@ fn origin(context: &Context) -> crate::native::policy::Origin {
     })
 }
 
+const REPLAY_NOT_APPLICABLE: &str = "plugin_replay_not_applicable";
+
+fn plugin_replay_allowed(chat: &Value) -> bool {
+    chat["cancelledByDeletion"] != true
+        && chat["sessionRestartRequested"] != true
+        && chat["environmentState"].is_null()
+}
+
+fn require_plugin_replay(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    let chat = db
+        .conversation_boundary(chat_id)?
+        .ok_or_else(|| Error::not_found("Conversation no longer exists."))?;
+    if plugin_replay_allowed(&chat) {
+        return Ok(());
+    }
+    Err(Error::coded(
+        409,
+        REPLAY_NOT_APPLICABLE,
+        "This conversation is awaiting new input.",
+    ))
+}
+
 /// Hourly counters to increment when the submission is accepted.
 struct Counters {
     counts: Vec<(String, u64)>,
@@ -484,21 +506,26 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             .await?;
         if crate::run_status::RunStatus::of(&run)
             .is_some_and(crate::run_status::RunStatus::is_resumable)
-            && chat["cancelledByDeletion"] != true
-            && chat["sessionRestartRequested"] != true
-            && chat["environmentState"].is_null()
+            && plugin_replay_allowed(&chat)
             && held
         {
             let expected = expected.clone();
             let event = event.clone();
             let origin = origin.clone();
             let resumed = run_id.to_owned();
-            s.worker
+            let replay_chat = chat_id.clone();
+            if let Err(error) = s
+                .worker
                 .resume_authorized(s, run_id, move |db| {
                     admit(db, &expected, &event)?;
-                    crate::native::policy::authorize_run_in(db, &resumed, &origin)
+                    crate::native::policy::authorize_run_in(db, &resumed, &origin)?;
+                    require_plugin_replay(db, &replay_chat)
                 })
-                .await?;
+                .await
+                && error.code.as_deref() != Some(REPLAY_NOT_APPLICABLE)
+            {
+                return Err(error);
+            }
         }
     }
     let mut attachment_ids = Vec::new();
@@ -1090,6 +1117,22 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            // A stale caller may have already decided to replay before this pause.
+            let replay = service
+                .store
+                .read({
+                    let chat = chat_id.clone();
+                    move |db| require_plugin_replay(db, &chat)
+                })
+                .await;
+            if stays_paused {
+                assert_eq!(
+                    replay.unwrap_err().code.as_deref(),
+                    Some(REPLAY_NOT_APPLICABLE)
+                );
+            } else {
+                replay.unwrap();
+            }
             context.event["payload"]["id"] = json!(event_id);
             let receipt = submit(&service, &context, &args).await.unwrap();
             assert_eq!(receipt["chatId"], chat_id);

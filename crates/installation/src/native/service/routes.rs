@@ -481,29 +481,16 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 );
             };
             if start {
-                // A client still timing preparation needs the published control
-                // state before it can begin its separate provider-start wait.
-                if request.uri().query() == Some(crate::runner::NATIVE_PREPARATION_QUERY) {
-                    if let Some(offset) = control.read_start_offset(turn).await? {
-                        return Ok(Json(json!({ "offset": offset })).into_response());
-                    }
+                // Native preparation and provider startup have separate
+                // deadlines. Publish readiness without waiting for the provider.
+                if let Some(offset) = control.read_start_offset(turn).await? {
+                    json!({ "offset": offset })
+                } else {
                     return Ok((
                         axum::http::StatusCode::ACCEPTED,
                         Json(json!({ "pending": true })),
                     )
                         .into_response());
-                }
-                match tokio::time::timeout(Duration::from_secs(20), control.start_offset(turn))
-                    .await
-                {
-                    Ok(offset) => json!({ "offset": offset? }),
-                    Err(_) => {
-                        return Ok((
-                            axum::http::StatusCode::ACCEPTED,
-                            Json(json!({"pending":true})),
-                        )
-                            .into_response());
-                    }
                 }
             } else {
                 match tokio::time::timeout(Duration::from_secs(20), control.wait(turn)).await {

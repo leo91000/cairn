@@ -716,6 +716,7 @@ pub(crate) fn can_request_new_session(
 
 fn missing_enrolled_codex_session(run: &Value) -> bool {
     run["status"] == RunStatus::Failed
+        && run["snapshot"]["agent"]["provider"] == "codex"
         && run["error"] == crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
         && run["sessionId"].is_null()
         && run["executionBackend"] == "native"

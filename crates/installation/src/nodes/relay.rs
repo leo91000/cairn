@@ -215,8 +215,6 @@ fn route(method: &str, path: &str) -> Result<()> {
                         | crate::runner::CODEX_CLOSE_WAIT_QUERY
                 ) => {}
             ("GET", ["runs", _, "turn", _]) if query == crate::runner::CODEX_RECEIPT_QUERY => {}
-            ("GET", ["runs", _, "turn", _, "start"])
-                if query == crate::runner::NATIVE_PREPARATION_QUERY => {}
             _ => return Err(Error::bad("Unsupported execution query.")),
         }
     }
