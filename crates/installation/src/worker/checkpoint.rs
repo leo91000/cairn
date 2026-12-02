@@ -51,6 +51,8 @@ pub(crate) struct ConfirmedRetainedStartup {
     pub(super) attempt_id: String,
     message_id: String,
     workspace_attempt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unconfirmed_attempt: Option<String>,
 }
 
 /// Restart state persisted once in `run_checkpoints`, serialized from this type.
@@ -621,6 +623,36 @@ impl RunCheckpoint {
         self.launched_turn = turn;
     }
 
+    pub(super) fn record_retained_native_launch(&mut self, turn: Option<String>) {
+        let prior = self.confirmed_retained_startup.take().filter(|proof| {
+            proof.unconfirmed_attempt.is_none()
+                && self.launched_turn.as_deref() == Some(proof.message_id.as_str())
+                && turn.as_deref() == Some(proof.message_id.as_str())
+        });
+        self.record_launch(turn);
+        self.retained_native_start_attempt = self.runner_id().map(str::to_owned);
+        if let Some(mut proof) = prior
+            && let Some(attempt) = &self.retained_native_start_attempt
+        {
+            // The new runner could receive the input. Preserve the earlier proof
+            // for a confirmed no-start result, but never authorize replay with it.
+            proof.unconfirmed_attempt = Some(attempt.clone());
+            self.confirmed_retained_startup = Some(proof);
+        }
+    }
+
+    pub(super) fn restore_startup_proof_after_native_refusal(&mut self) {
+        let Some(attempt) = self.runner_id.as_ref().and_then(Option::as_deref) else {
+            return;
+        };
+        if self.retained_native_start_attempt.as_deref() == Some(attempt)
+            && let Some(proof) = &mut self.confirmed_retained_startup
+            && proof.unconfirmed_attempt.as_deref() == Some(attempt)
+        {
+            proof.unconfirmed_attempt = None;
+        }
+    }
+
     pub(super) fn retries_antigravity_without_session(&self, message: Option<&str>) -> bool {
         self.antigravity_probe_retry
             .as_ref()
@@ -654,7 +686,8 @@ impl RunCheckpoint {
         let Some(proof) = &self.confirmed_retained_startup else {
             return false;
         };
-        run["snapshot"]["agent"]["provider"] == "codex"
+        proof.unconfirmed_attempt.is_none()
+            && run["snapshot"]["agent"]["provider"] == "codex"
             && run["executionBackend"] == "native"
             && run["sessionId"].is_null()
             && self.required_native_workspace_node.as_deref() == Some(crate::nodes::owner_node(run))
@@ -904,6 +937,7 @@ impl RunCheckpoint {
                 attempt_id: receipt.attempt_id.clone(),
                 message_id: message_id.clone(),
                 workspace_attempt: workspace_attempt.clone(),
+                unconfirmed_attempt: None,
             });
         }
         true
@@ -1068,6 +1102,7 @@ impl RunCheckpoint {
             self.terminal_code = None;
         }
         self.retained_workspace_refused = Some(true);
+        self.restore_startup_proof_after_native_refusal();
         if self.start_rejected != Some(true) {
             self.start_rejected = Some(true);
             self.launched_turn = self.launched_turn_before.take();

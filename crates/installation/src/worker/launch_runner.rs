@@ -39,8 +39,7 @@ pub(super) async fn start_retained_runner(
     // failed start-frame write proves the supervisor could not start the runner.
     checkpoint
         .update(|saved| {
-            saved.record_launch(turn);
-            saved.retained_native_start_attempt = saved.runner_id().map(str::to_owned);
+            saved.record_retained_native_launch(turn);
             saved.start_rejected = Some(false);
             saved.retained_workspace_refused = None;
         })

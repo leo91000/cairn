@@ -1490,6 +1490,107 @@ async fn a_closed_supervisor_control_preserves_the_prior_retained_generation() {
 }
 
 #[tokio::test]
+async fn a_refused_guarded_retry_restores_the_prior_confirmed_startup() {
+    assert_refused_guarded_retry_preserves_startup(true).await;
+}
+
+#[tokio::test]
+async fn a_fenced_guarded_retry_restores_the_prior_confirmed_startup() {
+    assert_refused_guarded_retry_preserves_startup(false).await;
+}
+
+async fn assert_refused_guarded_retry_preserves_startup(capacity_refused: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "id").to_owned();
+    run["executionBackend"] = "native".into();
+    run["nodeId"] = "fixture-node".into();
+    run["snapshot"]["agent"]["provider"] = "codex".into();
+    run["chatExecution"] = json!({ "messageId": "same-input" });
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "launched": true, "launchedTurn": "same-input", "runnerId": "second-attempt",
+        "requiredNativeWorkspaceNode": "fixture-node",
+        "requiredNativeWorkspaceAttempt": "workspace-owner",
+        "confirmedRetainedStartup": {
+            "attemptId": "first-attempt", "messageId": "same-input",
+            "workspaceAttempt": "workspace-owner",
+        },
+    }))
+    .unwrap();
+    assert!(saved.confirmed_retained_codex_startup(&run));
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    let (mut child, control) = Supervised::controlled_process_fixture("/bin/sleep", &["10"]);
+    let started = start_retained_runner(
+        &checkpoint,
+        &mut child,
+        "fixture".into(),
+        Some("same-input".into()),
+    )
+    .await;
+    child.stop().await;
+    drop(control);
+    started.unwrap();
+
+    let reloaded = RunCheckpoint::load(&service.store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!reloaded.confirmed_retained_codex_startup(&run));
+    let mut unrelated = reloaded.clone();
+    unrelated.runner_id = Some(Some("another-attempt".into()));
+    unrelated.retained_native_start_attempt = Some("another-attempt".into());
+    unrelated.record_fenced_native_start();
+    assert!(!unrelated.confirmed_retained_codex_startup(&run));
+    if capacity_refused {
+        let mut log_total = 0;
+        let mut activity =
+            crate::performance::Activity::new(&id, "fixture", "worker", Provider::Codex);
+        output::record(
+            &service,
+            &output::Output {
+                kind: output::OutputKind::Stdout,
+                raw: json!({
+                    "type": "runner.start_rejected",
+                    "message": "Native staging capacity refused.",
+                    "nativePreparationRefusal": true,
+                    "capacityRejection": true,
+                })
+                .to_string(),
+                received: tokio::time::Instant::now(),
+            },
+            &checkpoint,
+            output::Attempt {
+                previously_launched: true,
+                ..Default::default()
+            },
+            &[],
+            &mut log_total,
+            &mut activity,
+        )
+        .await
+        .unwrap();
+    } else {
+        let mut fenced = reloaded;
+        fenced.record_fenced_native_start();
+        fenced.store(&service.store, &id).await.unwrap();
+    }
+    let restored = RunCheckpoint::load(&service.store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(restored.confirmed_retained_codex_startup(&run));
+    assert_eq!(
+        restored
+            .confirmed_retained_startup
+            .as_ref()
+            .unwrap()
+            .attempt_id,
+        "first-attempt",
+    );
+}
+
+#[tokio::test]
 async fn antigravity_recovery_preserves_a_saved_first_session_after_no_send() {
     for saved_after_open in [false, true] {
         let root = tempfile::tempdir().unwrap();

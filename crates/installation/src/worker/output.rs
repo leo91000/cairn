@@ -487,6 +487,9 @@ pub(super) async fn record(
                         && (event["retainedWorkspaceRefusal"] == true
                             || event["nativePreparationRefusal"] == true))
                         .then_some(true);
+                    if rejection_proven && c.retained_workspace_refused == Some(true) {
+                        c.restore_startup_proof_after_native_refusal();
+                    }
                     if probe_retry_rejected && let Some(retry) = &mut c.antigravity_probe_retry {
                         retry.started = false;
                     }

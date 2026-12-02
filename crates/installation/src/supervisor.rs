@@ -30,15 +30,26 @@ impl Supervised {
 
     #[cfg(test)]
     pub(crate) fn process_fixture(program: &str, args: &[&str]) -> Self {
-        let (parent, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        Self::controlled_process_fixture(program, args).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn controlled_process_fixture(
+        program: &str,
+        args: &[&str],
+    ) -> (Self, std::os::unix::net::UnixStream) {
+        let (parent, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         parent.set_nonblocking(true).unwrap();
-        Self {
-            child: tokio::process::Command::new(program)
-                .args(args)
-                .spawn()
-                .unwrap(),
-            control: UnixStream::from_std(parent).unwrap(),
-        }
+        (
+            Self {
+                child: tokio::process::Command::new(program)
+                    .args(args)
+                    .spawn()
+                    .unwrap(),
+                control: UnixStream::from_std(parent).unwrap(),
+            },
+            peer,
+        )
     }
 
     pub async fn spawn(
