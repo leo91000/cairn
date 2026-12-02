@@ -10,6 +10,7 @@ mod terminal_tests;
 use super::{atomic_write, bootstrap, directory as block, disk, mode, systemd, workspace};
 use crate::runner::exclusive::{Ledger, Reservations};
 use crate::{
+    background_jobs::controller::{Control, STOPPED_TURN_RECEIPT_FILE},
     error::{Error, Result},
     microvm::{plan::Plan, protocol::Event, wire},
     skills::private_dir,
@@ -389,7 +390,7 @@ struct Controller {
     stop: CancellationToken,
     identity: Arc<systemd::Identity>,
     cleanup: super::cleanup::Registry,
-    environments: Arc<Mutex<HashMap<String, crate::background_jobs::controller::Control>>>,
+    environments: Arc<Mutex<HashMap<String, Control>>>,
 }
 
 impl Controller {
@@ -399,7 +400,7 @@ impl Controller {
         plan: &Value,
         expected_uid: u32,
         listener: tokio::net::UnixListener,
-        control: crate::background_jobs::controller::Control,
+        control: Control,
         stop: CancellationToken,
     ) -> Result<()> {
         use crate::background_jobs::{
@@ -488,9 +489,8 @@ impl Controller {
                         .await?;
                 }
                 Some(EnvironmentEvent::TurnFinished { turn_id, code }) => {
-                    let _log = self.log_lock.lock().await;
-                    let length = tokio::fs::metadata(self.file(id, "log")).await?.len();
-                    control.finished(id, &turn_id, code, length).await?;
+                    self.finish_environment_turn(id, &control, &turn_id, code)
+                        .await?;
                 }
                 Some(EnvironmentEvent::TurnFailed { message, .. }) => {
                     return Err(Error::coded(
@@ -513,6 +513,20 @@ impl Controller {
                 None => return Err(channel.disconnect_error()),
             }
         }
+    }
+
+    async fn finish_environment_turn(
+        &self,
+        id: &str,
+        control: &Control,
+        turn: &str,
+        code: i32,
+    ) -> Result<()> {
+        let length = {
+            let _log = self.log_lock.lock().await;
+            tokio::fs::metadata(self.file(id, "log")).await?.len()
+        };
+        control.finished(id, turn, code, length).await
     }
 
     fn bases(&self) -> super::bases::Bases {
@@ -870,7 +884,8 @@ impl Controller {
             if plan["chat"]["provider"] == "antigravity" {
                 tokio::fs::File::open(&self.state).await?.sync_all().await?;
             }
-            let control = crate::background_jobs::controller::Control::for_plan(plan.clone());
+            let control =
+                Control::for_native_plan(plan.clone(), self.file(id, STOPPED_TURN_RECEIPT_FILE));
             self.environments.lock().await.insert(id.into(), control);
         }
         active.insert(

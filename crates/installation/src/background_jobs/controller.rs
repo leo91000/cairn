@@ -5,7 +5,12 @@ use super::{
 };
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::{Mutex, Notify},
     time::Instant,
@@ -53,15 +58,16 @@ pub(crate) async fn record_unregistered_turn(
 }
 
 async fn record_unstarted_turn(path: &Path, turn: &str) {
-    write_stop_record(path, turn.as_bytes()).await;
+    let _ = write_stop_record(path, turn.as_bytes()).await;
 }
 
-async fn write_stop_record(path: &Path, bytes: &[u8]) {
-    let _ = tokio::time::timeout(
+async fn write_stop_record(path: &Path, bytes: &[u8]) -> Result<()> {
+    tokio::time::timeout(
         Duration::from_secs(1),
         crate::skills::atomic_write(path, bytes),
     )
-    .await;
+    .await
+    .map_err(|_| Error::timeout("Could not save the native turn record in time."))?
 }
 
 pub(crate) async fn check_unstarted_turn(path: &Path, turn: &str) -> Result<()> {
@@ -129,6 +135,7 @@ pub struct Control {
     changed: Arc<Notify>,
     transition: Arc<Mutex<()>>,
     file_refresh: Arc<Mutex<()>>,
+    guarded_receipt_path: Option<Arc<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -158,6 +165,14 @@ impl State {
                 u64::try_from(observed_at.saturating_duration_since(*ready_at).as_millis())
                     .unwrap_or(u64::MAX)
             })
+    }
+
+    fn is_guarded_codex_turn(&self, turn: &str) -> bool {
+        self.canonical_plan.as_ref().is_some_and(|plan| {
+            plan["turnId"].as_str() == Some(turn)
+                && plan["chat"]["provider"] == "codex"
+                && plan["requireRetainedWorkspaceAttempt"].is_string()
+        })
     }
 }
 
@@ -213,6 +228,13 @@ impl Control {
                 ..Default::default()
             })),
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_native_plan(plan: serde_json::Value, guarded_receipt_path: PathBuf) -> Self {
+        Self {
+            guarded_receipt_path: Some(Arc::new(guarded_receipt_path)),
+            ..Self::for_plan(plan)
         }
     }
 
@@ -309,7 +331,7 @@ impl Control {
             Some(StoppedTurn::Unstarted(turn)) => record_unstarted_turn(unstarted, &turn).await,
             Some(StoppedTurn::Finished(receipt)) => {
                 if let Ok(bytes) = serde_json::to_vec(&receipt) {
-                    write_stop_record(finished, &bytes).await;
+                    let _ = write_stop_record(finished, &bytes).await;
                 }
             }
             None => {}
@@ -323,10 +345,7 @@ impl Control {
         let state = self.state.lock().await;
         let plan = state.canonical_plan.as_ref()?;
         let turn = plan["turnId"].as_str()?;
-        if plan["chat"]["provider"] != "codex"
-            || !plan["requireRetainedWorkspaceAttempt"].is_string()
-            || expected.is_some_and(|expected| expected != turn)
-        {
+        if !state.is_guarded_codex_turn(turn) || expected.is_some_and(|expected| expected != turn) {
             return None;
         }
         state
@@ -647,6 +666,14 @@ impl Control {
                 return Err(Error::conflict("Conflicting turn completion."));
             }
             return Ok(());
+        }
+        if let Some(path) = &self.guarded_receipt_path
+            && code == 1
+            && state.is_guarded_codex_turn(turn)
+        {
+            // A lease can expire while the manager is offline. Publish the exact
+            // receipt before announcing completion or dropping the environment.
+            write_stop_record(path, &serde_json::to_vec(&receipt)?).await?;
         }
         state.turns.insert(turn.into(), receipt);
         self.changed.notify_waiters();

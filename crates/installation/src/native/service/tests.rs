@@ -1071,6 +1071,15 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
 
 #[tokio::test]
 async fn guarded_codex_failure_receipt_survives_relay_and_attempt_stop() {
+    guarded_codex_failure_receipt_survives_retirement(false).await;
+}
+
+#[tokio::test]
+async fn guarded_codex_failure_receipt_survives_native_lease_expiry() {
+    guarded_codex_failure_receipt_survives_retirement(true).await;
+}
+
+async fn guarded_codex_failure_receipt_survives_retirement(lease_expires: bool) {
     use crate::background_jobs::{
         channel::Channel,
         controller::{Control, STOPPED_TURN_RECEIPT_FILE, TurnReceipt, UNSTARTED_TURN_FILE},
@@ -1087,7 +1096,12 @@ async fn guarded_codex_failure_receipt_survives_relay_and_attempt_stop() {
         "requireRetainedWorkspaceAttempt": source,
         "chat": {"provider": "codex"},
     });
-    let control = Control::for_plan(plan);
+    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
+    let control = if lease_expires {
+        Control::for_native_plan(plan, receipt_path.clone())
+    } else {
+        Control::for_plan(plan)
+    };
     let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
     let (channel, _events) = Channel::attach(stream);
     control.attach(channel, crate::config::id()).await.unwrap();
@@ -1100,20 +1114,28 @@ async fn guarded_codex_failure_receipt_survives_relay_and_attempt_stop() {
     atomic_write(&controller.file(&attempt, "log"), &[0; 31])
         .await
         .unwrap();
-    control.finished(&attempt, &turn, 1, 31).await.unwrap();
 
     let unstarted = controller.file(&attempt, UNSTARTED_TURN_FILE);
-    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
     let unrelated = crate::config::id();
-    control
-        .preserve_stopped_turn(&unstarted, &receipt_path, Some(&unrelated))
-        .await;
-    assert!(!receipt_path.exists());
-    // Generic relay Stop has no turn query. Preserve the receipt before it
-    // retires Control and the restarted manager tries the exact lookup.
-    control
-        .preserve_stopped_turn(&unstarted, &receipt_path, None)
-        .await;
+    if lease_expires {
+        controller
+            .finish_environment_turn(&attempt, &control, &turn, 1)
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        controller.watch_lease(&attempt, stop.clone()).await;
+        assert!(stop.is_cancelled());
+    } else {
+        control.finished(&attempt, &turn, 1, 31).await.unwrap();
+        control
+            .preserve_stopped_turn(&unstarted, &receipt_path, Some(&unrelated))
+            .await;
+        assert!(!receipt_path.exists());
+        // A generic relay Stop has no turn query.
+        control
+            .preserve_stopped_turn(&unstarted, &receipt_path, None)
+            .await;
+    }
     assert!(!unstarted.exists());
     controller.environments.lock().await.remove(&attempt);
     drop(control);
@@ -1135,7 +1157,7 @@ async fn guarded_codex_failure_receipt_survives_relay_and_attempt_stop() {
         (receipt.code, receipt.log_start, receipt.log_end),
         (1, 23, 31)
     );
-    let result = read(&crate::config::id()).await.unwrap_err();
+    let result = read(&unrelated).await.unwrap_err();
     assert_eq!(result.status, 503);
 }
 
