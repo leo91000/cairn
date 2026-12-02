@@ -97,6 +97,7 @@ enum TurnStart {
     Terminal,
     NativePreparation(Instant),
     ProviderPending(Option<Instant>),
+    ProviderOverdue,
     Started(u64),
     Unstarted,
 }
@@ -478,6 +479,7 @@ impl Controller {
             (TurnStartPhase::Unconfirmed, post_ack_deadline)
         };
         let mut terminal_until = None;
+        let mut active_stop_until = None;
         let mut delay = Duration::ZERO;
         loop {
             let observation_deadline = deadline.min(terminal_until.unwrap_or(deadline));
@@ -493,11 +495,12 @@ impl Controller {
                 })
             };
             let observing_native_provider = native && matches!(phase, TurnStartPhase::Provider);
-            let read_deadline = if observing_native_provider
-                && admission.is_some()
-                && !retained
-                && !drain.is_some_and(CancellationToken::is_cancelled)
-            {
+            let stopping = drain.is_some_and(CancellationToken::is_cancelled);
+            let read_deadline = if stopping {
+                // Stop can arrive while a same-turn GET outlives startup's
+                // deadline. Give the fence its own bounded receipt observation.
+                *active_stop_until.get_or_insert_with(|| Instant::now() + ANTIGRAVITY_STOP_DRAIN)
+            } else if observing_native_provider && admission.is_some() && !retained {
                 // Let an existing exact-turn GET deliver its result during
                 // reconciliation. Its recorded age still bounds provider startup.
                 if native_preparation_admitted {
@@ -508,7 +511,7 @@ impl Controller {
             } else {
                 observation_deadline
             };
-            let (observed_at, observation) = observe_turn_start_until(read_deadline, async {
+            let observed = observe_turn_start_until(read_deadline, async {
                 let delay = if observing_native_provider {
                     // Leave time for a final observation even when less than
                     // one poll interval remains in the provider window.
@@ -552,8 +555,13 @@ impl Controller {
                     observation.await
                 }
             })
-            .await?
-            .ok_or_else(timed_out)?;
+            .await?;
+            let Some((observed_at, observation)) = observed else {
+                if !stopping && drain.is_some_and(CancellationToken::is_cancelled) {
+                    continue;
+                }
+                return Err(timed_out());
+            };
             match observation {
                 TurnStart::Started(offset) => return Ok(Some(offset)),
                 TurnStart::Unstarted => return Ok(None),
@@ -578,7 +586,9 @@ impl Controller {
                 }
                 TurnStart::ProviderPending(provider_deadline) => {
                     if let Some(provider_deadline) = provider_deadline {
-                        if provider_deadline <= observed_at {
+                        if provider_deadline <= observed_at
+                            && !drain.is_some_and(CancellationToken::is_cancelled)
+                        {
                             return Err(Error::unavailable(PROVIDER_START_TIMEOUT_MESSAGE));
                         }
                         deadline = if matches!(phase, TurnStartPhase::Provider) {
@@ -589,7 +599,15 @@ impl Controller {
                     }
                     phase = TurnStartPhase::Provider;
                 }
-                TurnStart::NativePreparation(_) | TurnStart::Terminal | TurnStart::Unavailable => {}
+                TurnStart::ProviderOverdue
+                    if !drain.is_some_and(CancellationToken::is_cancelled) =>
+                {
+                    return Err(Error::unavailable(PROVIDER_START_TIMEOUT_MESSAGE));
+                }
+                TurnStart::NativePreparation(_)
+                | TurnStart::ProviderOverdue
+                | TurnStart::Terminal
+                | TurnStart::Unavailable => {}
             }
             delay = if retained {
                 // The manager stops retained turns without a local relay cancellation.
@@ -752,7 +770,7 @@ impl Controller {
                 .as_u64()
                 .is_some_and(|elapsed_ms| Duration::from_millis(elapsed_ms) >= TURN_START_TIMEOUT)
         {
-            return Err(Error::unavailable(PROVIDER_START_TIMEOUT_MESSAGE));
+            return Ok(TurnStart::ProviderOverdue);
         }
         started["offset"]
             .as_u64()
@@ -2376,6 +2394,98 @@ mod physical_result_tests {
             ..Default::default()
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn native_stop_after_provider_deadline_observes_the_unstarted_receipt() {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let stop = CancellationToken::new();
+        let first = Arc::new(AtomicBool::new(true));
+        let receipt_ready = Arc::new(AtomicBool::new(false));
+        let pending_read = Arc::new(Notify::new());
+        let overdue_pending = Arc::new(AtomicBool::new(false));
+        let overdue_start = Arc::new(Notify::new());
+        let app = Router::new().route(
+            "/start",
+            get({
+                let stop = stop.clone();
+                let receipt_ready = receipt_ready.clone();
+                let pending_read = pending_read.clone();
+                let overdue_start = overdue_start.clone();
+                move || async move {
+                    if receipt_ready.load(Ordering::Acquire) {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "code": ANTIGRAVITY_TURN_NOT_ADMITTED,
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let elapsed = if first.swap(false, Ordering::AcqRel) {
+                        179_500
+                    } else if stop.is_cancelled() {
+                        if overdue_pending.swap(true, Ordering::AcqRel) {
+                            overdue_start.notify_one();
+                            return Json(json!({
+                                "offset": 17,
+                                (NATIVE_PROVIDER_ELAPSED_MS): 180_500,
+                            }))
+                            .into_response();
+                        }
+                        180_500
+                    } else {
+                        pending_read.notify_one();
+                        return std::future::pending().await;
+                    };
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            (NATIVE_PROVIDER_READY): true,
+                            (NATIVE_PROVIDER_ELAPSED_MS): elapsed,
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let url = format!("{}/start", controller.url);
+        let admission = TurnAdmission {
+            requested_at: Instant::now(),
+            native_preparation: true,
+        };
+        let observation = controller.wait_for_turn_start(
+            &url,
+            true,
+            AntigravityStopObservation::Drain(&stop),
+            Some(admission),
+        );
+        let stop_turn = async {
+            pending_read.notified().await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            stop.cancel();
+            overdue_start.notified().await;
+            tokio::time::sleep(ANTIGRAVITY_STOP_POLL).await;
+            receipt_ready.store(true, Ordering::Release);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(observation, stop_turn)
+        })
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(result.unwrap(), None);
     }
 
     #[tokio::test]
