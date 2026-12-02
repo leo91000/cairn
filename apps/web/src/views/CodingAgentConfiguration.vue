@@ -56,12 +56,15 @@ const search = ref('')
 const leaving = ref(false)
 const editor = ref<HTMLElement>()
 const saveBar = ref<HTMLElement>()
+const stickSaveBar = ref(true)
 let leave: ((value: boolean) => void) | undefined
 let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let replacing = false
 let layoutObserver: ResizeObserver | undefined
 let revealFrame: number | undefined
+let previousScrollport: DOMRect | undefined
+let focusMoved = false
 const dirty = computed(() => document.value !== saved.value || !!fieldError.value || Object.keys(fieldDrafts.value).length > 0 || inheritedResets.value.size > 0)
 const back = computed(() => agentId.value ? `/agents/${agentId.value}?section=model` : '/settings/installation')
 const backLabel = computed(() => agentId.value ? 'Back to agent' : 'Back to installation settings')
@@ -285,24 +288,47 @@ function confirmNavigation() {
   })
 }
 
-function revealFocusedControl() {
+function revealFocusedControl(event?: Event) {
+  if (event?.type === 'focusin')
+    focusMoved = true
   if (revealFrame !== undefined)
     return
   revealFrame = requestAnimationFrame(() => {
     revealFrame = undefined
+    const newFocus = focusMoved
+    focusMoved = false
     const panel = editor.value
     const bar = saveBar.value
     const scroller = panel?.closest('main')
-    const focused = panel?.ownerDocument.activeElement
-    if (!scroller || !panel || !bar || !focused || !panel.contains(focused) || bar.contains(focused))
+    if (!scroller || !panel || !bar)
       return
 
-    const availableBottom = bar.getBoundingClientRect().top - 8
-    const availableHeight = availableBottom - scroller.getBoundingClientRect().top
-    if (availableHeight <= 0)
+    const scrollport = scroller.getBoundingClientRect()
+    const oldScrollport = previousScrollport ?? scrollport
+    previousScrollport = scrollport
+    const barBounds = bar.getBoundingClientRect()
+    // Keep room for an input and its focus ring in very short windows.
+    stickSaveBar.value = scrollport.height >= barBounds.height + 64
+
+    const focused = panel.ownerDocument.activeElement
+    if (!focused || !panel.contains(focused) || bar.contains(focused))
       return
 
     const bounds = focused.getBoundingClientRect()
+    // Reclaim focus that fell below a shrinking scrollport, while preserving a scroll away.
+    const intersectsScrollport = bounds.top < Math.max(scrollport.bottom, oldScrollport.bottom) && bounds.bottom > Math.min(scrollport.top, oldScrollport.top)
+    if (!newFocus && !intersectsScrollport)
+      return
+
+    const viewport = window.visualViewport
+    const visibleTop = Math.max(scrollport.top, viewport?.offsetTop ?? scrollport.top)
+    const visibleBottom = viewport ? viewport.offsetTop + viewport.height : scrollport.bottom
+    const barTop = Math.min(barBounds.top, scrollport.bottom - barBounds.height)
+    const availableBottom = Math.min(visibleBottom, stickSaveBar.value ? barTop : scrollport.bottom) - 8
+    const availableHeight = availableBottom - visibleTop
+    if (availableHeight <= 0)
+      return
+
     const overflow = bounds.top + Math.min(bounds.height, availableHeight) - availableBottom
     if (overflow > 0)
       scroller.scrollTop += overflow
@@ -312,21 +338,16 @@ function revealFocusedControl() {
 onBeforeRouteLeave(confirmNavigation)
 onBeforeRouteUpdate(confirmNavigation)
 watch(() => [provider.value, agentId.value], load, { immediate: true })
-watch(saveBar, (bar, previous) => {
-  if (previous)
-    layoutObserver?.unobserve(previous)
-  if (bar)
-    layoutObserver?.observe(bar)
-})
 onMounted(() => {
   window.addEventListener('keydown', shortcut)
   window.addEventListener('beforeunload', beforeUnload)
-  const scroller = editor.value?.closest('main')
-  if (scroller) {
-    layoutObserver = new ResizeObserver(revealFocusedControl)
+  window.visualViewport?.addEventListener('resize', revealFocusedControl)
+  const panel = editor.value
+  const scroller = panel?.closest('main')
+  if (panel && scroller) {
+    layoutObserver = new ResizeObserver(() => revealFocusedControl())
     layoutObserver.observe(scroller)
-    if (saveBar.value)
-      layoutObserver.observe(saveBar.value)
+    layoutObserver.observe(panel)
   }
 })
 onBeforeUnmount(() => {
@@ -335,6 +356,7 @@ onBeforeUnmount(() => {
   layoutObserver?.disconnect()
   if (revealFrame !== undefined)
     cancelAnimationFrame(revealFrame)
+  window.visualViewport?.removeEventListener('resize', revealFocusedControl)
   window.removeEventListener('keydown', shortcut)
   window.removeEventListener('beforeunload', beforeUnload)
 })
@@ -519,7 +541,7 @@ onBeforeUnmount(() => {
             {{ notice }}
           </p>
         </div>
-        <footer ref="saveBar" class="sticky bottom-0 z-10 mt-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]">
+        <footer ref="saveBar" class="bottom-0 z-10 mt-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]" :class="{ sticky: stickSaveBar }">
           <span class="inline-flex items-center gap-2 text-xs" :class="dirty ? 'text-accent' : 'text-muted'"><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
           <div class="flex items-center gap-2">
             <UiButton :disabled="busy || checking || !dirty" @click="load">
