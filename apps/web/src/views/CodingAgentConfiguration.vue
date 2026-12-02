@@ -404,10 +404,12 @@ function updateActionsLayout() {
         action.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
         position.after = scrollport.scrollTop
       }, { signal: observation.signal })
-      // Remember scrolling in the compact layout before an expansion can clamp it.
+      // Remember the reader's new position separately from later focus scrolling.
       scrollport.addEventListener('scroll', () => {
-        if (!actionsFit() && !atScrollPosition(scrollport, position.after))
-          takeInlineFocusScroll()
+        if (!actionsFit() && !atScrollPosition(scrollport, position.after)) {
+          position.before = scrollport.scrollTop
+          position.after = scrollport.scrollTop
+        }
       }, { passive: true, signal: observation.signal })
     }
     else if (restoreReadingPosition) {

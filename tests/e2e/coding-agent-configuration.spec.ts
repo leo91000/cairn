@@ -343,8 +343,9 @@ test('the same focused save action stays reachable when a short window puts it i
   }
 })
 
-for (const width of [360, 200]) {
-  test(`switching between compact save actions preserves the editor position at ${width}px`, async ({ page, workspace }) => {
+for (const [width, scrollFirst] of [[360, false], [200, false], [360, true], [200, true]] as const) {
+  const action = scrollFirst ? 'scrolling then switching' : 'switching'
+  test(`${action} between compact save actions preserves the editor position at ${width}px`, async ({ page, workspace }) => {
     await page.setViewportSize({ width, height: 640 })
     await save(workspace, 'model_context_window = 200000\n')
     await page.goto(workspacePath('/settings/coding-agents/codex'))
@@ -363,6 +364,16 @@ for (const width of [360, 200]) {
     await expect.poll(() => saveButton.evaluate(element => element.closest('.page') !== null)).toBe(true)
     await expect(saveButton).toBeFocused()
     await expectUncovered(saveButton)
+    if (scrollFirst) {
+      await editor.evaluate(async (element) => {
+        const scrolled = new Promise<void>((resolve) => {
+          element.addEventListener('scroll', () => resolve(), { once: true })
+        })
+        element.scrollTop = 800
+        await scrolled
+      })
+    }
+
     await page.keyboard.press('Shift+Tab')
     await expect(discard).toBeFocused()
     await expectUncovered(discard)
@@ -370,7 +381,7 @@ for (const width of [360, 200]) {
     await page.setViewportSize({ width, height: 640 })
     await expect.poll(() => discard.evaluate(element => element.closest('.page') === null)).toBe(true)
     await expect(discard).toBeFocused()
-    await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBe(500)
+    await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBe(scrollFirst ? 800 : 500)
   })
 }
 
