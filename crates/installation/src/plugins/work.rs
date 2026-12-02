@@ -1308,6 +1308,10 @@ mod tests {
         SchedulerExplicitlyPaused,
         SchedulerWithExpiredInventory,
         SchedulerWithRequiredWorkspace,
+        SchedulerRequiredWorkspaceAfterEmptyInventory,
+        SchedulerInputAfterEmptyInventory,
+        SchedulerResumeAfterExpiredInventory,
+        SchedulerOlderInputWithEmptyInventory,
     }
 
     #[tokio::test]
@@ -1381,6 +1385,26 @@ mod tests {
         assert_inventory_wait(InventoryTiming::SchedulerWithRequiredWorkspace).await;
     }
 
+    #[tokio::test]
+    async fn scheduler_keeps_a_refused_required_workspace_held_after_the_empty_scan() {
+        assert_inventory_wait(InventoryTiming::SchedulerRequiredWorkspaceAfterEmptyInventory).await;
+    }
+
+    #[tokio::test]
+    async fn scheduler_accepts_plugin_input_submitted_after_the_empty_scan() {
+        assert_inventory_wait(InventoryTiming::SchedulerInputAfterEmptyInventory).await;
+    }
+
+    #[tokio::test]
+    async fn scheduler_rechecks_empty_inventory_after_an_explicit_resume() {
+        assert_inventory_wait(InventoryTiming::SchedulerResumeAfterExpiredInventory).await;
+    }
+
+    #[tokio::test]
+    async fn scheduler_holds_input_written_before_the_failed_turn_finished() {
+        assert_inventory_wait(InventoryTiming::SchedulerOlderInputWithEmptyInventory).await;
+    }
+
     async fn assert_inventory_wait(timing: InventoryTiming) {
         let root = tempfile::tempdir().unwrap();
         let service = Service::new(crate::common::config(root.path()))
@@ -1393,11 +1417,21 @@ mod tests {
         let replay_after_timeout = timing == InventoryTiming::PluginReplayAfterMissedTimeout;
         let explicitly_paused = timing == InventoryTiming::SchedulerExplicitlyPaused;
         let scheduler_expired = timing == InventoryTiming::SchedulerWithExpiredInventory;
-        let required_workspace = timing == InventoryTiming::SchedulerWithRequiredWorkspace;
+        let workspace_refused =
+            timing == InventoryTiming::SchedulerRequiredWorkspaceAfterEmptyInventory;
+        let required_workspace =
+            timing == InventoryTiming::SchedulerWithRequiredWorkspace || workspace_refused;
+        let older_input = timing == InventoryTiming::SchedulerOlderInputWithEmptyInventory;
+        let submitted_after_scan = timing == InventoryTiming::SchedulerInputAfterEmptyInventory
+            || older_input
+            || workspace_refused;
+        let scheduler_resume = timing == InventoryTiming::SchedulerResumeAfterExpiredInventory;
         let scheduler_settlement = timing == InventoryTiming::SchedulerAfterSettlement
             || explicitly_paused
             || scheduler_expired
-            || required_workspace;
+            || required_workspace
+            || submitted_after_scan
+            || scheduler_resume;
         let earlier = if timing == InventoryTiming::RetirementAfterMissedTimeout {
             context.event["payload"]["id"] = json!("before-the-turn-failed");
             let queued = submit(&service, &context, &args).await.unwrap();
@@ -1421,7 +1455,11 @@ mod tests {
                         &json!({
                             "id": run, "taskId": chat, "status": "failed", "trigger": "chat",
                             "finishedAt": now() - 120_000, "executionBackend": "native", "nodeId": node,
-                            "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                            "error": if workspace_refused {
+                                "The original native workspace generation has changed."
+                            } else {
+                                crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+                            },
                             "snapshot": {"agent": {"provider": "codex"}},
                             "chatExecution": {"messageId": initial},
                         }),
@@ -1436,6 +1474,10 @@ mod tests {
                             checkpoint["requiredNativeWorkspaceNode"] = json!(node);
                             checkpoint["requiredNativeWorkspaceAttempt"] = json!(id());
                         }
+                        if workspace_refused {
+                            checkpoint["startRejected"] = true.into();
+                            checkpoint["retainedWorkspaceRefused"] = true.into();
+                        }
                         db.save_checkpoint_boundary(&run, &checkpoint)?;
                     }
                     let mut row = db.conversation_boundary(&chat)?.unwrap();
@@ -1448,6 +1490,17 @@ mod tests {
                         cairn_contracts::MessageStatus::Delivered
                     };
                     db.save_message(&message)?;
+                    if submitted_after_scan {
+                        let mut node = db.node_boundary(&node)?.unwrap();
+                        let report = json!({
+                            "protocol": 1, "capturedAt": now(),
+                            "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                            "stamp": {"bootId": "fixture", "bootMs": 1},
+                            "retainedWorkspaceAttempts": {},
+                        });
+                        crate::nodes::disk_capacity::report(db, &mut node, &report)?;
+                        db.put_node_fixture(&node)?;
+                    }
                     Ok(())
                 }
             })
@@ -1459,6 +1512,33 @@ mod tests {
         let older = text(&older, "messageId").to_owned();
         let queue_head = earlier.unwrap_or_else(|| older.clone());
         let active = std::collections::HashSet::new();
+        if older_input {
+            service
+                .store
+                .transaction({
+                    let (chat, older, run) = (chat.clone(), older.clone(), run.clone());
+                    move |db| {
+                        let finished_at = db.run(&run)?.unwrap()["finishedAt"].as_i64().unwrap();
+                        db.change_run(
+                            &run,
+                            crate::runs::RunChanges {
+                                cancel_requested_at: Some(Some(finished_at - 400)),
+                                ..Default::default()
+                            },
+                        )?;
+                        assert_eq!(
+                            db.0.execute(
+                                "UPDATE chat_messages SET created_at=? WHERE id=? AND chat_id=?",
+                                rusqlite::params![finished_at - 200, older, chat],
+                            )?,
+                            1
+                        );
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap();
+        }
         if scheduler_settlement {
             tokio::fs::create_dir_all(&service.config.home)
                 .await
@@ -1467,6 +1547,19 @@ mod tests {
                 service.chat_pause(&chat, true).await.unwrap();
             }
             service.chat_tick(&active).await.unwrap();
+            if scheduler_resume {
+                let key = format!("plugin-retained-inventory:{chat}");
+                service
+                    .store
+                    .transaction(move |db| {
+                        let mut wait = db.kv(&key)?.unwrap();
+                        wait["deadlineAt"] = json!(now() - 1_000);
+                        db.set(&key, &wait, None)
+                    })
+                    .await
+                    .unwrap();
+                service.chat_tick(&active).await.unwrap();
+            }
         }
         let timely = matches!(
             timing,
@@ -1480,6 +1573,10 @@ mod tests {
                 | InventoryTiming::SchedulerExplicitlyPaused
                 | InventoryTiming::SchedulerWithExpiredInventory
                 | InventoryTiming::SchedulerWithRequiredWorkspace
+                | InventoryTiming::SchedulerRequiredWorkspaceAfterEmptyInventory
+                | InventoryTiming::SchedulerInputAfterEmptyInventory
+                | InventoryTiming::SchedulerResumeAfterExpiredInventory
+                | InventoryTiming::SchedulerOlderInputWithEmptyInventory
         );
         service
             .store
@@ -1504,8 +1601,11 @@ mod tests {
                     }
                     assert_eq!(
                         db.conversation(&chat)?.unwrap().paused,
-                        scheduler_observed_timeout || explicitly_paused,
+                        scheduler_observed_timeout || explicitly_paused || scheduler_resume || older_input,
                     );
+                    if submitted_after_scan {
+                        assert!(db.kv(&key)?.is_none());
+                    }
 
                     let retire = |db: &Db<'_>| -> Result<()> {
                         let expiration = crate::environment_expiration::Expiration::new(
@@ -1532,7 +1632,7 @@ mod tests {
                     let mut report = json!({
                         "protocol": 1, "capturedAt": now(),
                         "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
-                        "stamp": {"bootId": "fixture", "bootMs": 1},
+                        "stamp": {"bootId": "fixture", "bootMs": if submitted_after_scan { 2 } else { 1 }},
                     });
                     let mut run = db.run(&run)?.unwrap();
                     let conversation = db.conversation(&chat)?.unwrap();
@@ -1709,12 +1809,16 @@ mod tests {
             .unwrap();
 
         if scheduler_settlement {
+            if scheduler_resume {
+                service.chat_pause(&chat, false).await.unwrap();
+                service.chat_tick(&active).await.unwrap();
+            }
             service.chat_tick(&active).await.unwrap();
             service
                 .store
                 .read(move |db| {
                     let run = db.run(&run)?.unwrap();
-                    if explicitly_paused || scheduler_expired || required_workspace {
+                    if explicitly_paused || scheduler_expired || required_workspace || older_input {
                         assert_eq!(run["status"], RunStatus::Failed);
                         assert!(db.conversation(&chat)?.unwrap().paused);
                         if required_workspace {
@@ -1743,6 +1847,10 @@ mod tests {
                     );
                     assert_eq!(checkpoint.workspace_initialized, Some(false));
                     assert!(run["chatExecution"]["context"].is_string());
+                    assert!(
+                        db.kv(&format!("plugin-retained-inventory:{chat}"))?
+                            .is_none()
+                    );
                     Ok(())
                 })
                 .await

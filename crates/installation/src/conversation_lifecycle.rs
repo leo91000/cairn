@@ -932,7 +932,7 @@ pub(crate) fn continue_plugin_queue_with_new_input(db: &Db<'_>, chat: &Conversat
     db.set_retained_plugin_offer_pause(&chat.id, run, false)
 }
 
-/// A pending inventory check can hold newly queued plugin input across settlement.
+/// A pending or conclusive inventory can govern newly queued plugin input across settlement.
 pub(crate) fn apply_queued_plugin_inventory_pause(
     db: &Db<'_>,
     chat: &Conversation,
@@ -943,14 +943,20 @@ pub(crate) fn apply_queued_plugin_inventory_pause(
     let Some(first) = messages.first() else {
         return Ok(false);
     };
-    let Some(wait) = pending_plugin_inventory(db, &chat.id)?.filter(|wait| wait.matches(run))
+    let wait = pending_plugin_inventory(db, &chat.id)?.filter(|wait| wait.matches(run));
+    let Some(ended_at) = wait
+        .as_ref()
+        .map(|_| ended_at)
+        .or_else(|| run["finishedAt"].as_i64())
     else {
         return Ok(false);
     };
     if !messages.iter().all(|message| {
         message.status == MessageStatus::Queued
             && message.created_at > ended_at
-            && wait.message_ids.contains(&message.id)
+            && wait
+                .as_ref()
+                .is_none_or(|wait| wait.message_ids.contains(&message.id))
     }) {
         return Ok(false);
     }
@@ -967,6 +973,82 @@ pub(crate) enum QueuedPluginInventory {
     WorkspaceAbsent,
 }
 
+fn absent_workspace_admission(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+    input_eligible: bool,
+) -> Result<QueuedPluginInventory> {
+    use QueuedPluginInventory::*;
+
+    let required_workspace = run["freshSessionWorkspaceNode"].is_string()
+        || run["freshSessionWorkspaceAttempt"].is_string()
+        || crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "id"))?.is_some_and(
+            |checkpoint| {
+                checkpoint.required_native_workspace_node.is_some()
+                    || checkpoint.required_native_workspace_attempt.is_some()
+            },
+        );
+    if required_workspace {
+        // A verified absence cannot release an explicit requirement.
+        crate::chats::pause_in(db, &chat.id, true)?;
+        return Ok(Hold);
+    }
+    Ok(if input_eligible {
+        WorkspaceAbsent
+    } else {
+        Ready
+    })
+}
+
+fn queued_plugin_admission_without_wait(
+    db: &Db<'_>,
+    chat: &Conversation,
+    message_id: &str,
+) -> Result<QueuedPluginInventory> {
+    use QueuedPluginInventory::Ready;
+
+    let Some(run_id) = chat.run_id.as_deref() else {
+        return Ok(Ready);
+    };
+    if db
+        .kv(&format!("plugin-conversation:{}", chat.id))?
+        .is_none()
+    {
+        return Ok(Ready);
+    }
+    let Some(run) = db.run(run_id)? else {
+        return Ok(Ready);
+    };
+    if run["chatExecution"]["messageId"].as_str() == Some(message_id) {
+        return Ok(Ready);
+    }
+    let Some(message) = db.conversation_message(&chat.id, message_id)? else {
+        return Ok(Ready);
+    };
+    if message.status != MessageStatus::Queued
+        || message.question_id.is_some()
+        || !run["finishedAt"]
+            .as_i64()
+            .is_some_and(|finished_at| message.created_at > finished_at)
+    {
+        return Ok(Ready);
+    }
+    // A plugin can submit after the scan, and Resume removes an expired wait.
+    // Admission still needs affirmative absence for the same failed turn.
+    if matches!(
+        retained_session_inventory_resolution(db, chat, &run)?,
+        Some(RetainedInventoryResolution::WorkspaceAbsent { .. })
+    ) {
+        // A proven start refusal can keep a required workspace held even
+        // when there is no uncertainty about delivery of the old input.
+        let replay_refused =
+            crate::worker::checkpoint::RunCheckpoint::retained_codex_replay_refused_in(db, &run)?;
+        return absent_workspace_admission(db, chat, &run, replay_refused);
+    }
+    Ok(Ready)
+}
+
 /// Keep the stopped turn intact until the inventory wait settles. A verified
 /// workspace turns the temporary wait into the ordinary explicit restart pause.
 pub(crate) fn queued_plugin_inventory_admission(
@@ -978,7 +1060,7 @@ pub(crate) fn queued_plugin_inventory_admission(
     use QueuedPluginInventory::*;
 
     let Some(mut wait) = pending_plugin_inventory(db, &chat.id)? else {
-        return Ok(Ready);
+        return queued_plugin_admission_without_wait(db, chat, message_id);
     };
     let tracked = wait.message_ids.iter().any(|id| id == message_id);
     // Starting any queued entry advances the turn that owns this wait.
@@ -1030,20 +1112,9 @@ pub(crate) fn queued_plugin_inventory_admission(
             resolution,
             Some(RetainedInventoryResolution::WorkspaceAbsent { .. })
         ) {
-            let required_workspace = run["freshSessionWorkspaceNode"].is_string()
-                || run["freshSessionWorkspaceAttempt"].is_string()
-                || crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "id"))?
-                    .is_some_and(|checkpoint| {
-                        checkpoint.required_native_workspace_node.is_some()
-                            || checkpoint.required_native_workspace_attempt.is_some()
-                    });
-            if required_workspace {
-                // A verified absence cannot release an explicit requirement.
-                crate::chats::pause_in(db, &chat.id, true)?;
+            admission = absent_workspace_admission(db, chat, run, tracked)?;
+            if admission == Hold {
                 return Ok(Hold);
-            }
-            if tracked {
-                admission = WorkspaceAbsent;
             }
         }
     }
