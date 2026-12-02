@@ -360,6 +360,9 @@ impl Controller {
                 TurnStart::NativePreparation if !matches!(phase, TurnStartPhase::Provider) => {
                     phase = TurnStartPhase::NativePreparation;
                     query_confirmed |= preparation_query;
+                    // A plain receipt can follow a transient query failure. Try the
+                    // immediate observation again before the provider becomes ready.
+                    preparation_query = true;
                     deadline = (Instant::now() + TURN_START_TIMEOUT)
                         .min(started_at + NATIVE_PREPARATION_TIMEOUT);
                 }
@@ -1875,6 +1878,39 @@ mod physical_result_tests {
     }
 
     #[tokio::test]
+    async fn native_preparation_recovers_immediate_observations_after_one_query_failure() {
+        let preparation = r#"{"pending":true,"nativePreparation":true}"#;
+        let provider = r#"{"pending":true}"#;
+        let replies = vec![
+            (
+                true,
+                "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .into(),
+            ),
+            (
+                false,
+                format!(
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{preparation}",
+                    preparation.len()
+                ),
+            ),
+            (
+                true,
+                format!(
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{provider}",
+                    provider.len()
+                ),
+            ),
+            (
+                false,
+                "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"offset\":17}"
+                    .into(),
+            ),
+        ];
+        assert_eq!(native_start_over_fixture(replies).await, 17);
+    }
+
+    #[tokio::test]
     async fn native_preparation_keeps_working_through_a_relay_without_query_support() {
         let pending = r#"{"pending":true,"nativePreparation":true}"#;
         let unavailable =
@@ -1888,6 +1924,7 @@ mod physical_result_tests {
                     pending.len()
                 ),
             ),
+            (true, unavailable.into()),
             (false, String::new()),
             (true, unavailable.into()),
             (
