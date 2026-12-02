@@ -1273,6 +1273,7 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
         };
         crate::conversation_lifecycle::clear_queued_plugin_inventory_wait(db, id)?;
         if held_offer
+            || db.retired_restart_paused(run_id)?
             || RunCheckpoint::load_in(db, run_id)?
                 .is_some_and(|saved| saved.required_native_workspace_node.is_some())
         {

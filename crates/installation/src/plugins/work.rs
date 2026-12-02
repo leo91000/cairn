@@ -1233,7 +1233,7 @@ mod tests {
         connection.enabled = true;
         connection.revision = id();
         connection.user_ids = vec!["fixture-person".into()];
-        connection.max_messages_per_hour = 10;
+        connection.max_messages_per_hour = 12;
         let saved = connection.clone();
         service
             .store
@@ -1755,6 +1755,7 @@ mod tests {
             .await
             .unwrap();
         let pending_chat = queue_chat.clone();
+        let retiring_run = run_id.clone();
         service
             .store
             .transaction(move |db| {
@@ -1786,6 +1787,7 @@ mod tests {
         context.event["payload"]["id"] = json!("after-retained-resumption");
         let additional = submit(&service, &context, &args).await.unwrap();
         assert_eq!(additional["chatId"], queue_chat);
+        let retiring_chat = queue_chat.clone();
         service
             .store
             .transaction(move |db| {
@@ -1795,6 +1797,86 @@ mod tests {
                     message
                 );
                 Ok(())
+            })
+            .await
+            .unwrap();
+
+        service
+            .store
+            .transaction({
+                let run = retiring_run.clone();
+                move |db| {
+                    db.change_run(
+                        &run,
+                        crate::runs::RunChanges {
+                            finished_at: Some(Some(now())),
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        context.event["payload"]["id"] = json!("before-unconfirmed-offer-retirement");
+        let receipt = submit(&service, &context, &args).await.unwrap();
+        let delivery_id = text(&receipt, "messageId").to_owned();
+        let connection = context.connection.clone();
+        service
+            .store
+            .transaction({
+                let (chat, run, message) = (
+                    retiring_chat.clone(),
+                    retiring_run.clone(),
+                    delivery_id.clone(),
+                );
+                move |db| {
+                    let before = db.conversation(&chat)?.unwrap();
+                    assert!(before.paused && !before.session_restart_requested);
+                    let stopped = db.run(&run)?.unwrap();
+                    assert_eq!(db.retained_plugin_offer_pause(&chat, &stopped)?, Some(true));
+                    let expiration = crate::environment_expiration::Expiration::new(
+                        cairn_contracts::EnvironmentExpirationCause::Inactivity,
+                    );
+                    assert!(!crate::environment_expiration::request_in(
+                        db,
+                        &run,
+                        &expiration,
+                        false
+                    )?);
+                    assert!(db.retired_restart_paused(&run)?);
+                    let delivery = db.plugin_delivery(&message)?.unwrap();
+                    assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                    db.0.execute(
+                        "UPDATE plugin_deliveries SET created_at=0 WHERE id=?",
+                        [&message],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let cutoff = now() - 86_400_000;
+        assert!(
+            !finish_expired(&service, &delivery_id, cutoff)
+                .await
+                .unwrap()
+        );
+        service
+            .store
+            .transaction({
+                let message = delivery_id.clone();
+                move |db| {
+                    assert_eq!(
+                        crate::chats::pause_in(db, &retiring_chat, false)?["paused"],
+                        false
+                    );
+                    assert!(crate::chats::next_queued(db, &retiring_chat)?.is_some());
+                    let delivery = db.plugin_delivery(&message)?.unwrap();
+                    assert!(delivery.created_at >= cutoff);
+                    assert!(delivery_message_pending(db, &delivery)?);
+                    Ok(())
+                }
             })
             .await
             .unwrap();

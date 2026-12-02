@@ -838,17 +838,21 @@ pub(crate) fn request_in(
         ));
     }
     let expired_at = now();
-    let retires_confirmed_restart = run["freshSessionWorkspaceNode"].is_string()
+    let mut retains_restart_pause = run["freshSessionWorkspaceNode"].is_string()
         || (run["sessionId"].is_null()
             && RunCheckpoint::load_in(db, run_id)?
                 .is_some_and(|checkpoint| checkpoint.required_native_workspace_node.is_some()));
     crate::chats::questions::close_open(db, run_id)?;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
+        if chat.paused && db.retained_plugin_offer_pause(&chat.id, &run)? == Some(true) {
+            retains_restart_pause = true;
+            db.clear_retained_plugin_offer(&chat.id)?;
+        }
         chat.environment_state = Some(ConversationEnvironmentState::Expired);
         chat.environment_expired_at = Some(expired_at);
         chat.environment_error = None;
         chat.environment_retry_after = None;
-        if retires_confirmed_restart {
+        if retains_restart_pause {
             chat.session_restart_requested = false;
             chat.paused = true;
         }
@@ -862,7 +866,7 @@ pub(crate) fn request_in(
         "freshSessionWorkspaceNode": null,
         "freshSessionWorkspaceAttempt": null,
     });
-    if retires_confirmed_restart {
+    if retains_restart_pause {
         boundary["retiredRestartPaused"] = true.into();
     }
     db.update_run_boundary(run_id, &boundary)?;

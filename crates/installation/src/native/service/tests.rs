@@ -3420,7 +3420,10 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
     atomic_write(&controller.file(&attempt, "active"), run.as_bytes())
         .await
         .unwrap();
-    assert_eq!(controller.stopped_result(&attempt).await, json!({}));
+    assert_eq!(
+        controller.stopped_result(&attempt).await,
+        json!({ "NativeStartFencePending": { "attemptId": attempt } })
+    );
 
     let owner =
         crate::file_lock::exclusive(&root.join("owner.lock"), "Fixture owns workspace").unwrap();

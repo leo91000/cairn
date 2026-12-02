@@ -797,6 +797,11 @@ async fn fence_runner(
         Ok(response) if response.status().is_success() => {
             let mut status_protocol = None;
             if let Ok(value) = response.json::<Value>().await {
+                if value["NativeStartFencePending"]["attemptId"].as_str() == Some(attempt) {
+                    return Err(Error::unavailable(
+                        "Waiting for the previous native start receipt.",
+                    ));
+                }
                 if value["NativeStartFenced"]["attemptId"].as_str() == Some(attempt) {
                     return Ok(FencedCleanup::UnstartedNative);
                 }
@@ -945,4 +950,84 @@ pub async fn session(s: &Service, run: &Value, home: &Path, cwd: &Path) -> Resul
         .adapter()
         .resume_session(s, run, home, cwd)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{common::attempt_fixture::DbAttemptFixture, run_fixture::DbRunFixture};
+    use axum::{Json, Router, routing::delete};
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[tokio::test]
+    async fn a_pending_native_stop_receipt_keeps_the_attempt_until_the_final_reply() {
+        let attempt = crate::config::id();
+        let ready = Arc::new(AtomicBool::new(false));
+        let app = Router::new().route(
+            "/runs/{attempt}",
+            delete({
+                let (attempt, ready) = (attempt.clone(), ready.clone());
+                move || async move {
+                    if ready.load(Ordering::Acquire) {
+                        Json(json!({ "NativeStartFenced": { "attemptId": attempt } }))
+                    } else {
+                        Json(json!({ "NativeStartFencePending": { "attemptId": attempt } }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut config = crate::common::config(root.path());
+        config.runner_url = format!("http://{}", listener.local_addr().unwrap());
+        let service = Service::new(config).await.unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (run, saved) = service.store.transaction({
+            let attempt = attempt.clone();
+            move |db| {
+                let id = crate::config::id();
+                let node = crate::nodes::LOCAL_NODE_ID;
+                let run = db.add_run_fixture(&json!({
+                    "id": id, "taskId": id, "trigger": "chat", "status": "failed",
+                    "executionBackend": "native", "nodeId": node,
+                }), None)?;
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "runId": id, "nodeId": node,
+                    "leaseRequired": true, "diskMaterialized": true,
+                }))?;
+                let saved = RunCheckpoint::from_value(json!({
+                    "runnerId": attempt, "nodeId": node, "launched": true,
+                    "launchedTurn": "fixture", "prepared": { "backend": "native", "isolated": true },
+                    "requiredNativeWorkspaceNode": node,
+                    "requiredNativeWorkspaceAttempt": crate::config::id(),
+                }))?;
+                saved.store_in(db, &id)?;
+                Ok((run, saved))
+            }
+        }).await.unwrap();
+        service.node_lease_deadlines.lock().await.insert(
+            attempt.clone(),
+            tokio::time::Instant::now() - Duration::from_secs(60),
+        );
+        assert!(node_lease_expired(&service, &attempt).await.unwrap());
+        let pending = fence_attempt(&service, &run, Some(&saved)).await;
+        assert!(matches!(pending, Err(error) if error.status == 503));
+        let retained = service.store.attempt(&attempt).await.unwrap().unwrap();
+        assert!(!retained.released && retained.disk_materialized);
+
+        ready.store(true, Ordering::Release);
+        assert!(matches!(
+            fence_attempt(&service, &run, Some(&saved)).await.unwrap(),
+            FenceDisposition::Fenced
+        ));
+        let released = service.store.attempt(&attempt).await.unwrap().unwrap();
+        assert!(released.released && !released.disk_materialized);
+        server.abort();
+        service.shutdown.cancel();
+    }
 }

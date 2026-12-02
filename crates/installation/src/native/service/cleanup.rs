@@ -151,6 +151,15 @@ impl Controller {
     }
 
     pub(super) async fn stopped_result(&self, id: &str) -> Value {
+        // Cold recovery fences systemd before it removes this marker. For a
+        // guarded start, a stop alone cannot settle which generation survived.
+        if matches!(self.file(id, "active").try_exists(), Ok(true))
+            && read_native_plan(&self.data, id)
+                .await
+                .is_ok_and(|plan| plan.get("requireRetainedWorkspaceAttempt").is_some())
+        {
+            return json!({ "NativeStartFencePending": { "attemptId": id } });
+        }
         let bytes = match tokio::fs::read(self.file(id, "exit")).await {
             Ok(bytes) => bytes,
             Err(error)
