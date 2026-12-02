@@ -237,7 +237,7 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   await hookContribution.scrollIntoViewIfNeeded()
   await expect(hookContribution).toBeInViewport()
   const hookResources = hookContribution.locator('xpath=../..').getByRole('group', { name: 'Resource restrictions' })
-  await expect(hookResources.getByText('Team › #support', { exact: true })).toBeVisible()
+  await expect(hookResources.getByRole('list', { name: 'Selected resources' }).getByText('Team › #support', { exact: true })).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('agent-plugin-grants-hook.png') })
   const resourceSearch = page.getByLabel('Search resources').first()
   await resourceSearch.evaluate(element => element.scrollIntoView({ block: 'center', inline: 'nearest' }))
@@ -445,6 +445,12 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
 
   await page.route('**/api/plugins', async (route) => {
     const response = await route.fetch()
+    // Let the application recover if a read races relay reconnection.
+    if (!response.ok()) {
+      await route.fulfill({ response })
+      return
+    }
+
     const catalog = await response.json()
     const grantUi = catalog.packages.find((item: any) => item.id === 'grant-ui')
     grantUi.manifest.tools = grantUi.manifest.tools.filter((item: any) => item.name !== 'grant_ui_read')
@@ -489,6 +495,11 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
     await page.setViewportSize({ width: 390, height: 844 })
     await page.route('**/api/plugins', async (route) => {
       const response = await route.fetch()
+      if (!response.ok()) {
+        await route.fulfill({ response })
+        return
+      }
+
       const catalog = await response.json()
       if (condition === 'disabled')
         catalog.connections.find((item: any) => item.id === first).enabled = false

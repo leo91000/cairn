@@ -100,13 +100,26 @@ test('automatic placement saves ordered node priorities on the agent', async ({ 
   await page.getByRole('button', { name: 'Prioritize Priority machine three', exact: true }).click()
   const priorities = page.getByRole('list', { name: 'Node priorities', exact: true })
   const handle = (name: string) => priorities.getByRole('button', { name: `Drag Priority machine ${name} to reorder`, exact: true })
+  const dragPoints = async (from: string, to: string) => {
+    // Both endpoints must remain reachable after scrolling, including on phones.
+    await priorities.evaluate(list => list.scrollIntoView({ block: 'center' }))
+    const source = handle(from)
+    const target = handle(to)
+    await expectUncovered(source)
+    await expectUncovered(target)
+    const start = (await source.boundingBox())!
+    const end = (await target.boundingBox())!
+    return {
+      start: { x: start.x + start.width / 2, y: start.y + start.height / 2 },
+      end: { x: end.x + end.width / 2, y: end.y + end.height / 2 },
+    }
+  }
+
   const drag = async (from: string, to: string, cancel = false) => {
-    await handle(from).scrollIntoViewIfNeeded()
-    const start = (await handle(from).boundingBox())!
-    const end = (await handle(to).boundingBox())!
-    await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2)
+    const { start, end } = await dragPoints(from, to)
+    await page.mouse.move(start.x, start.y)
     await page.mouse.down()
-    await page.mouse.move(end.x + end.width / 2, end.y + end.height / 2, { steps: 12 })
+    await page.mouse.move(end.x, end.y, { steps: 12 })
     if (cancel)
       await page.keyboard.press('Escape')
     await page.mouse.up()
@@ -133,15 +146,14 @@ test('automatic placement saves ordered node priorities on the agent', async ({ 
     const session = await page.context().newCDPSession(page)
     await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
     const touchDrag = async (from: string, to: string, cancel = false) => {
-      const start = (await handle(from).boundingBox())!
-      const end = (await handle(to).boundingBox())!
-      const x = start.x + start.width / 2
-      const y = start.y + start.height / 2
-      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+      const { start, end } = await dragPoints(from, to)
+      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [start] })
       for (let step = 1; step <= 10; step++) {
+        const x = start.x + (end.x - start.x) * step / 10
+        const y = start.y + (end.y - start.y) * step / 10
         await session.send('Input.dispatchTouchEvent', {
           type: 'touchMove',
-          touchPoints: [{ x, y: y + (end.y + end.height / 2 - y) * step / 10 }],
+          touchPoints: [{ x, y }],
         })
       }
 

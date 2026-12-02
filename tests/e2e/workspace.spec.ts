@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import {
   signIn as authenticateWorkspace,
   createAgent,
@@ -11,14 +12,43 @@ import { runSchedule, startConversation } from './schedule-fixture'
 
 test.describe.configure({ mode: 'serial' })
 
+async function waitForRender(page: Page) {
+  // WebKit exposes first contentful paint, which may never occur with the app blocked.
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+}
+
 // One fresh application exercises persistence between screens and real child execution.
 test('sign in, author skills, schedule work, inspect results, and sign out', async ({
+  browserName,
   page,
   workspace,
 }) => {
   test.setTimeout(120000)
   const errors: string[] = []
-  page.on('pageerror', error => errors.push(error.message))
+  let departingChat: string | undefined
+  const navigateFromChat = async (slug: string, navigate: () => Promise<unknown>) => {
+    departingChat = `/${new URL(workspace.url).host}/api/installations/${workspace.installationId}/api/chats/${slug}`
+    try {
+      await navigate()
+    }
+    finally {
+      departingChat = undefined
+    }
+  }
+
+  page.on('pageerror', (error) => {
+    // WebKit can report cancelled reads as access-control diagnostics when
+    // Playwright replaces the document. Match only this chat during that navigation.
+    if (browserName === 'webkit' && departingChat) {
+      const suffix = ' due to access control checks.'
+      if (error.name === 'Fetch API cannot load http' && error.message === departingChat + suffix)
+        return
+      if (error.name === 'EventSource cannot load http' && error.message.startsWith(`${departingChat}/stream?`) && error.message.endsWith(suffix))
+        return
+    }
+
+    errors.push(error.message)
+  })
   page.on('console', (message) => {
     if (
       message.type() === 'error'
@@ -33,7 +63,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   })
   await page.goto(workspacePath('/'))
   await page.emulateMedia({ colorScheme: 'dark' })
-  await page.waitForFunction(() => performance.getEntriesByType('paint').some(entry => entry.name === 'first-paint'))
+  await waitForRender(page)
   await page.screenshot({ path: 'test-results/theme-setup-desktop.png', fullPage: true, animations: 'disabled' })
   await page.setViewportSize({ width: 320, height: 568 })
   await page.screenshot({ path: 'test-results/theme-setup-mobile.png', fullPage: true, animations: 'disabled' })
@@ -91,9 +121,9 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).status).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.slug}`))
   await expect(page.getByText('Ready for the next step.', { exact: true })).toBeVisible()
-  await page.reload()
+  await navigateFromChat(chat.slug, () => page.reload())
   await expect(page.getByText('Ready for the next step.', { exact: true })).toBeVisible()
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
+  await navigateFromChat(chat.slug, () => page.goto(workspacePath(`/rules?rule=${rule.id}`)))
   await page.getByRole('button', { name: 'Disable', exact: true }).click()
   await expect(page.getByText('Disabled', { exact: true }).first()).toBeVisible()
   await page.setViewportSize({ width: 1440, height: 1000 })
@@ -247,7 +277,7 @@ test('appearance follows the device, persists overrides, syncs tabs and paints b
   await expect(root).toHaveAttribute('data-theme', 'dark')
   await expect(root).toHaveAttribute('data-theme-preference', 'system')
   await expect(page.locator('#app')).toBeEmpty()
-  await page.waitForFunction(() => performance.getEntriesByType('paint').some(entry => entry.name === 'first-paint'))
+  await waitForRender(page)
   expect(await root.evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(15, 15, 20)')
   const beforeApp = await page.screenshot({ path: testInfo.outputPath('dark-before-app.png'), fullPage: true, animations: 'disabled' })
   const canvasPixel = await page.evaluate(async (png) => {

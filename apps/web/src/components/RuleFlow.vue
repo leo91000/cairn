@@ -69,13 +69,30 @@ const zoom = computed({
   set: value => manualZoom.value = value,
 })
 let resizeObserver: ResizeObserver | undefined
+let resizeFrame: number | undefined
 onMounted(() => {
-  if (!root.value || !viewport.value)
+  const element = viewport.value
+  if (!root.value || !element)
     return
-  resizeObserver = new ResizeObserver(() => viewportWidth.value = viewport.value?.clientWidth ?? 0)
-  resizeObserver.observe(viewport.value)
+
+  viewportWidth.value = element.clientWidth
+  resizeObserver = new ResizeObserver(() => {
+    if (resizeFrame !== undefined)
+      return
+
+    // Applying zoom changes the viewport's layout. Do that after resize delivery.
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = undefined
+      viewportWidth.value = element.clientWidth
+    })
+  })
+  resizeObserver.observe(element)
 })
-onBeforeUnmount(() => resizeObserver?.disconnect())
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  if (resizeFrame !== undefined)
+    cancelAnimationFrame(resizeFrame)
+})
 
 function fit() {
   manualZoom.value = null

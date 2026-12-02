@@ -334,7 +334,7 @@ async function withWorkspace(
     await api('/api/accounts')
     await syncLegacyCodexLogin()
 
-    if (workerInfo.project.name !== 'journeys') {
+    if (!workerInfo.project.metadata.emptyWorkspace) {
       const agent = service.agent({ name: 'Release engineer' })
       const project = await service.project({ name: 'Design system', path: projectPath })
       await service.skills.save('review', '---\nname: review\ndescription: Review the project carefully\n---\nInspect the project and report checks.')

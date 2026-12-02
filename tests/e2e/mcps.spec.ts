@@ -73,7 +73,7 @@ test('MCP section navigation keeps keyboard focus when resizing', async ({ page,
   await expectUncovered(url)
 })
 
-type OAuthDepartureProbe = { kind: 'background' } | { kind: 'offer', closed: boolean }
+type OAuthDepartureProbe = { kind: 'background' } | { kind: 'authorization-abort' } | { kind: 'offer', closed: boolean }
 
 declare global {
   interface Window { cairnOAuthProbe: (probe: OAuthDepartureProbe) => Promise<void> }
@@ -206,10 +206,16 @@ for (const pending of ['authorization', 'offer'] as const) {
     const name = `Slow OAuth (${pending})`
     let backgroundRequests = 0
     const closedOffers: boolean[] = []
+    const authorizationAborted = Promise.withResolvers<void>()
     const offerCompleted = Promise.withResolvers<void>()
     await page.exposeFunction('cairnOAuthProbe', (probe: OAuthDepartureProbe) => {
       if (probe.kind === 'background') {
         backgroundRequests++
+        return
+      }
+
+      if (probe.kind === 'authorization-abort') {
+        authorizationAborted.resolve()
         return
       }
 
@@ -222,16 +228,17 @@ for (const pending of ['authorization', 'offer'] as const) {
       const request = window.fetch
       window.fetch = (...args) => {
         const path = args[0]
-        if (typeof path === 'string' && path.endsWith('/direct/authorize')) {
-          const signal = args[1]?.signal
-          if (signal?.aborted) {
+        const signal = args[1]?.signal
+        if (signal && typeof path === 'string' && path.endsWith('/direct/authorize')) {
+          const abort = () => {
             departing = true
+            void window.cairnOAuthProbe({ kind: 'authorization-abort' })
           }
-          else {
-            signal?.addEventListener('abort', () => {
-              departing = true
-            }, { once: true })
-          }
+
+          if (signal.aborted)
+            abort()
+          else
+            signal.addEventListener('abort', abort, { once: true })
         }
 
         const background = typeof path === 'string' && (path === '/api/installations' || path.endsWith('/tasks/activity') || path.endsWith('/direct/authorize'))
@@ -282,7 +289,6 @@ for (const pending of ['authorization', 'offer'] as const) {
       },
     })
     const errors: string[] = []
-    let directCancelled = false
     let directCancellationUrl: string | undefined
     let directCancellationReason: string | undefined
     page.on('pageerror', error => errors.push(error.message))
@@ -299,7 +305,6 @@ for (const pending of ['authorization', 'offer'] as const) {
       const directCompleted = Promise.withResolvers<void>()
       page.on('requestfailed', (request) => {
         if (request.url().endsWith('/direct/authorize')) {
-          directCancelled = true
           directCancellationUrl = request.url()
           directCancellationReason = request.failure()?.errorText
         }
@@ -325,8 +330,10 @@ for (const pending of ['authorization', 'offer'] as const) {
       const row = page.locator('.mcp-row').filter({ hasText: name })
       const connecting = row.getByRole('button', { name: `Sign in to ${name}`, exact: true }).click()
       await authorizing.promise
+      // The abort signal is observable even when route fulfillment races the
+      // browser's requestfailed event.
       if (pending === 'authorization')
-        await directCompleted.promise
+        await Promise.all([authorizationAborted.promise, directCompleted.promise])
       else
         await offerCompleted.promise
 
@@ -345,8 +352,6 @@ for (const pending of ['authorization', 'offer'] as const) {
       expect(backgroundRequests).toBe(0)
       if (pending === 'offer')
         expect(closedOffers).toEqual([true])
-      else
-        expect(directCancelled).toBe(true)
       // WebKit reports this held, cancelled fetch as an access-control page error.
       const expectedWebKitCancellation = browserName === 'webkit'
         && pending === 'authorization'
@@ -506,7 +511,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
 
     // The list shows it ready, with its tools and agents.
     await page.setViewportSize({ width: 1440, height: 1000 })
-    await page.goto(workspacePath('/mcps'))
+    await page.getByRole('link', { name: 'Back to MCPs', exact: true }).click()
     const row = page.locator('.mcp-row').filter({ hasText: 'Design workspace' })
     await expect(row).toHaveAttribute('data-health', 'connected')
     await expect(row).toContainText('1 of 2')
@@ -554,7 +559,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     expect((await workspace.api('/api/mcps')).find((item: { name: string }) => item.name === 'Local tooling').envKeys).toEqual(['API_TOKEN'])
 
     // A failing connection comes first, with its reason and the action that fixes it.
-    await page.goto(workspacePath('/mcps'))
+    await page.getByRole('link', { name: 'Back to MCPs', exact: true }).click()
     await expect(page.locator('.mcp-row').filter({ hasText: 'Local tooling' })).not.toHaveAttribute('data-health', 'connected')
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 1440 ? 1000 : 844 })
@@ -563,8 +568,9 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     }
 
     // The open actions menu floats above the header instead of squeezing the name.
-    await page.goto(workspacePath(`/mcps/${id}`))
+    await row.getByRole('link', { name: 'Design workspace', exact: true }).click()
     const heading = page.getByRole('heading', { name: 'Design workspace', exact: true, level: 1 })
+    await expect(heading).toBeVisible()
     const closedHeading = await heading.boundingBox()
     await page.getByRole('button', { name: 'Actions for Design workspace' }).click()
     await expect(page.getByRole('menuitem', { name: 'Remove credentials', exact: true })).toBeVisible()
