@@ -70,6 +70,9 @@ interface NativeEditorViewport {
   paddingTop: number
   lineHeight: number
   scrollTop: number
+  selection: number
+  contents: string
+  line: number
 }
 
 let editorViewport: {
@@ -356,7 +359,7 @@ function editorFocusVisible(scrollport: Element, control: HTMLElement, visibilit
   return center >= top && center < bottom
 }
 
-function nativeEditorViewport(scrollport: Element, control?: HTMLElement): NativeEditorViewport | undefined {
+function nativeEditorViewport(scrollport: Element, control?: HTMLElement, previous?: NativeEditorViewport): NativeEditorViewport | undefined {
   if (!(control instanceof HTMLTextAreaElement) || control.wrap !== 'off')
     return
 
@@ -367,6 +370,11 @@ function nativeEditorViewport(scrollport: Element, control?: HTMLElement): Nativ
 
   const scrollportTop = scrollport.getBoundingClientRect().top + scrollport.clientTop
   const controlTop = control.getBoundingClientRect().top + control.clientTop
+  const selection = control.selectionDirection === 'backward' ? control.selectionStart : control.selectionEnd
+  const contents = control.value
+  const line = previous?.control === control && previous.selection === selection && previous.contents === contents
+    ? previous.line
+    : contents.slice(0, selection).split('\n').length - 1
   return {
     control,
     top: controlTop - scrollportTop,
@@ -374,10 +382,13 @@ function nativeEditorViewport(scrollport: Element, control?: HTMLElement): Nativ
     paddingTop: Number.parseFloat(style.paddingTop),
     lineHeight,
     scrollTop: control.scrollTop,
+    selection,
+    contents,
+    line,
   }
 }
 
-function nativeEditorCaret(viewport: NativeEditorViewport, line: number) {
+function nativeEditorCaret(viewport: NativeEditorViewport, line = viewport.line) {
   const top = viewport.top + viewport.paddingTop + line * viewport.lineHeight - viewport.scrollTop
   const center = top + viewport.lineHeight / 2
   if (center < viewport.top || center >= viewport.top + viewport.height)
@@ -386,27 +397,23 @@ function nativeEditorCaret(viewport: NativeEditorViewport, line: number) {
   return { top, center, bottom: top + viewport.lineHeight }
 }
 
-function keepNativeEditorCaretVisible(
-  scrollport: Element,
-  current: NativeEditorViewport | undefined,
-  previous: NativeEditorViewport | undefined,
-  previousHeight: number,
-) {
+function nativeCaretInViewport(viewport: NativeEditorViewport, height: number, line = viewport.line) {
+  const caret = nativeEditorCaret(viewport, line)
+  return caret !== undefined && caret.center >= 0 && caret.center < height
+}
+
+function keepNativeEditorCaretVisible(scrollport: Element, current: NativeEditorViewport | undefined) {
   const height = scrollport.clientHeight
-  if (!current || previous?.control !== current.control || current.height <= height)
+  if (!current || current.height <= height)
     return false
 
-  const control = current.control
-  const selection = control.selectionDirection === 'backward' ? control.selectionStart : control.selectionEnd
-  const line = control.value.slice(0, selection).split('\n').length - 1
-  const before = nativeEditorCaret(previous, line)
-  const after = nativeEditorCaret(current, line)
-  if (!before || !after || before.center < 0 || before.center >= previousHeight)
+  const caret = nativeEditorCaret(current)
+  if (!caret)
     return false
 
   // The caret is already within the native textarea's own scroll area.
   // Reveal it by moving only the surrounding page.
-  const offset = after.top < 0 ? after.top : Math.max(0, after.bottom - height)
+  const offset = caret.top < 0 ? caret.top : Math.max(0, caret.bottom - height)
   if (offset)
     scrollport.scrollTop += offset
   return true
@@ -414,34 +421,42 @@ function keepNativeEditorCaretVisible(
 
 function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
   const { clientWidth: width, clientHeight: height } = scrollport
-  const resized = editorViewport && (editorViewport.width !== width || editorViewport.height !== height)
+  const previous = editorViewport
+  const resized = previous && (previous.width !== width || previous.height !== height)
   // Focus and scroll notifications can arrive before ResizeObserver reports reflow.
   if (resized && !layoutObserved)
     return
 
   const active = scrollport.ownerDocument.activeElement
   const focused = active instanceof HTMLElement && scrollport.contains(active) ? active : undefined
-  let nativeEditor = nativeEditorViewport(scrollport, focused)
+  let nativeEditor = nativeEditorViewport(scrollport, focused, previous?.nativeEditor)
+  const wasVisible = nativeEditor
+    ? previous?.nativeEditor?.control === nativeEditor.control
+    && nativeCaretInViewport(previous.nativeEditor, previous.height, nativeEditor.line)
+    : previous?.visibleFocus === focused
   // A direct scroll can already have moved the control before its scroll event arrives.
-  if (resized && focused && editorViewport?.visibleFocus === focused && atScrollPosition(scrollport, editorViewport.scrollTop)) {
+  if (resized && focused && wasVisible && atScrollPosition(scrollport, previous.scrollTop)) {
     const before = scrollport.scrollTop
-    const caretVisible = keepNativeEditorCaretVisible(scrollport, nativeEditor, editorViewport.nativeEditor, editorViewport.height)
+    const caretVisible = keepNativeEditorCaretVisible(scrollport, nativeEditor)
     if (!caretVisible && !editorFocusVisible(scrollport, focused, 'whole'))
       focused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
     if (inlineFocusScroll?.group.contains(focused))
       inlineFocusScroll.after = scrollport.scrollTop
     if (before !== scrollport.scrollTop)
-      nativeEditor = nativeEditorViewport(scrollport, focused)
+      nativeEditor = nativeEditorViewport(scrollport, focused, nativeEditor)
   }
 
-  // A clipped edge can leave the focused control usable before the resize.
-  const visibleFocus = focused && editorFocusVisible(scrollport, focused, 'center') ? focused : undefined
-  scrollport.toggleAttribute('data-configuration-visible-focus', visibleFocus !== undefined)
+  // A clipped edge can leave a control usable, but a raw editor can be visible
+  // while the reader has deliberately scrolled away from its active line.
+  const isVisible = focused && (nativeEditor
+    ? nativeCaretInViewport(nativeEditor, height)
+    : editorFocusVisible(scrollport, focused, 'center'))
+  scrollport.toggleAttribute('data-configuration-visible-focus', !!isVisible)
   editorViewport = {
     width,
     height,
     scrollTop: scrollport.scrollTop,
-    visibleFocus,
+    visibleFocus: isVisible ? focused : undefined,
     nativeEditor,
   }
 }
@@ -527,8 +542,17 @@ onMounted(() => {
     layoutObserver.observe(scrollport)
     editorFocusObserver = new AbortController()
     const track = () => trackEditorFocus(scrollport, false)
-    scrollport.addEventListener('focusin', track, { signal: editorFocusObserver.signal })
-    scrollport.addEventListener('scroll', track, { capture: true, passive: true, signal: editorFocusObserver.signal })
+    const trackSelection = () => {
+      if (scrollport.ownerDocument.activeElement instanceof HTMLTextAreaElement)
+        track()
+    }
+
+    const { signal } = editorFocusObserver
+    scrollport.addEventListener('focusin', track, { signal })
+    scrollport.addEventListener('scroll', track, { capture: true, passive: true, signal })
+    scrollport.addEventListener('input', trackSelection, { signal })
+    scrollport.addEventListener('pointerup', trackSelection, { passive: true, signal })
+    scrollport.ownerDocument.addEventListener('selectionchange', trackSelection, { capture: true, signal })
   }
 
   if (saveBar.value)

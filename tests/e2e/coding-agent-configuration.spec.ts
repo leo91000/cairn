@@ -662,6 +662,34 @@ for (const {
   })
 }
 
+test('resizing keeps the native editor reading position when its caret is offscreen', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  await page.getByRole('button', { name: 'config.toml', exact: true }).click()
+  const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
+  const comments = Array.from({ length: 17 }, (_, index) => `# comment ${index}`).join('\n')
+  await raw.fill(`${comments}\nmodel_context_window = 200000\n`)
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
+  const readingPosition = await raw.evaluate(async (control) => {
+    const editor = control as HTMLTextAreaElement
+    const scrollport = editor.closest('.page')!
+    editor.focus({ preventScroll: true })
+    editor.setSelectionRange(0, 0)
+    editor.scrollTop = 0
+    scrollport.scrollTop += editor.getBoundingClientRect().top + 200
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    return scrollport.scrollTop
+  })
+  await expect.poll(() => raw.evaluate(control => control.getBoundingClientRect().top)).toBeLessThan(-150)
+
+  await page.setViewportSize({ width: 360, height: 580 })
+  await expect(raw).toBeFocused()
+  await expect.poll(() => raw.evaluate(control => control.closest('.page')!.scrollTop)).toBe(readingPosition)
+})
+
 test('a focused Save button stays visible when compact actions wrap', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 100 })
   await save(workspace, 'model_context_window = 200000\n')
