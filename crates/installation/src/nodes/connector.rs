@@ -373,12 +373,12 @@ async fn local_health(client: &reqwest::Client, runner: &str) -> Value {
     if runner.is_empty() {
         return Value::Null;
     }
-    match client
-        .get(format!("{}/health", runner.trim_end_matches('/')))
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-    {
+    let mut url = format!("{}/health", runner.trim_end_matches('/'));
+    if crate::native::enabled() {
+        url.push('?');
+        url.push_str(crate::native::HEALTH_WORKSPACE_INVENTORY_QUERY);
+    }
+    match client.get(url).timeout(Duration::from_secs(3)).send().await {
         Ok(r) => r.json::<Value>().await.unwrap_or_default(),
         Err(_) => Value::Null,
     }

@@ -218,6 +218,63 @@ impl Controller {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn legacy_host_health_probe_omits_the_opt_in_workspace_inventory() {
+        use axum::{body::Body, extract::State, http::Request};
+
+        let (_root, controller) = super::super::tests::fixture().await;
+        let owners = (0..1024)
+            .map(|_| (crate::config::id(), crate::config::id()))
+            .collect::<std::collections::HashMap<_, _>>();
+        let sampled = json!({
+            "nativeDiskCapacity": {
+                "observedFreeBytes": 32,
+                "retainedWorkspaceAttempts": owners,
+                "unverifiedRetainedWorkspaces": [],
+                "retainedWorkspaceInventoryTruncated": false,
+            },
+        });
+        *controller.telemetry.0.lock().await = Some((Instant::now(), sampled));
+
+        let probe = super::super::handler(
+            State(controller.clone()),
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        // The already installed host script reads exactly this much before decoding.
+        let bytes = axum::body::to_bytes(probe.into_body(), 65_536)
+            .await
+            .unwrap();
+        let health: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["runtimeId"], crate::nodes::component_runtime());
+        let capacity = health["nativeDiskCapacity"].as_object().unwrap();
+        assert_eq!(capacity["observedFreeBytes"], 32);
+        assert!(!capacity.contains_key("retainedWorkspaceAttempts"));
+
+        let detailed = super::super::handler(
+            State(controller),
+            Request::builder()
+                .uri("/health?workspaceInventory=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(detailed.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let health: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            health["nativeDiskCapacity"]["retainedWorkspaceAttempts"],
+            json!(owners)
+        );
+    }
+
     #[test]
     fn work_pool_reclamation_cannot_restore_headroom_to_a_separate_controller_disk() {
         let root = tempfile::tempdir_in("/var/tmp").unwrap();

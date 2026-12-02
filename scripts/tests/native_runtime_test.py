@@ -235,8 +235,10 @@ def eventually(check, timeout=60):
 
 
 def retained_health(api, run, workspace_attempt=None):
+    path = '/health' if workspace_attempt is None else '/health?workspaceInventory=1'
+
     def sample():
-        health = api('/health', method='GET')
+        health = api(path, method='GET')
         if health.get('status') != 'ok':
             return None
         growth = health.get('diskGrowth') or {}

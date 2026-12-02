@@ -38,6 +38,7 @@ pub use watchdog::serve as watchdog;
 
 pub(crate) const MISSING_NATIVE_JOURNAL_CODE: &str = "missing_native_journal";
 pub(crate) const RETAINED_WORKSPACE_UNAVAILABLE: &str = "retained_native_workspace_unavailable";
+pub(crate) const HEALTH_WORKSPACE_INVENTORY_QUERY: &str = "workspaceInventory=1";
 
 pub fn enabled() -> bool {
     std::env::var("CAIRN_NODE_BACKEND").is_ok_and(|value| value == "native")

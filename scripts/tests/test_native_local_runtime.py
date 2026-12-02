@@ -21,6 +21,7 @@ class NativeRuntimeEntrypointTests(unittest.TestCase):
         api = Mock(return_value=health)
         with patch.object(runtime, 'eventually', side_effect=lambda sample: sample()):
             self.assertEqual(runtime.retained_health(api, 'run', workspace_attempt='attempt'), health)
+            api.assert_called_with('/health?workspaceInventory=1', method='GET')
             self.assertIsNone(runtime.retained_health(api, 'run', workspace_attempt='other'))
 
             health['nativeDiskCapacity'] = None

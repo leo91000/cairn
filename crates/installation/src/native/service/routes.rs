@@ -40,7 +40,23 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
     let path = request.uri().path().to_owned();
     let method = request.method().as_str().to_owned();
     if path == "/health" && method == "GET" {
-        return Ok(Json(controller.health().await).into_response());
+        let mut health = controller.health().await;
+        if request.uri().query() != Some(crate::native::HEALTH_WORKSPACE_INVENTORY_QUERY)
+            && let Some(capacity) = health
+                .get_mut("nativeDiskCapacity")
+                .and_then(Value::as_object_mut)
+        {
+            // Installed host probes decode at most 64 KiB. Only an opted-in
+            // reader needs the potentially large retained owner inventory.
+            for key in [
+                "retainedWorkspaceAttempts",
+                "unverifiedRetainedWorkspaces",
+                "retainedWorkspaceInventoryTruncated",
+            ] {
+                capacity.remove(key);
+            }
+        }
+        return Ok(Json(health).into_response());
     }
 
     // This read-only endpoint is local to the root-private controller socket.
