@@ -1,5 +1,6 @@
 use super::*;
 use std::path::PathBuf;
+use tokio::sync::OwnedMutexGuard;
 
 impl Service {
     pub async fn chat_list(&self) -> Result<Vec<Value>> {
@@ -228,7 +229,7 @@ impl Service {
                         self.schedule_retained_inbox_cleanup(run).await;
                     } else {
                         let directory = self.turn_inbox_directory(text(run, "id"));
-                        Self::clear_settled_turn_inbox(directory).await?;
+                        Self::clear_settled_turn_inbox(directory, None).await?;
                     }
                     continue;
                 }
@@ -300,8 +301,11 @@ impl Service {
             if shutdown.is_cancelled() || worker.active.lock().await.contains_key(&run_id) {
                 return;
             }
-            let result = Self::reconcile_retained_turn_inbox(&store, directory, ended).await;
-            drop(guard);
+            let result = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                result = Self::reconcile_retained_turn_inbox(&store, directory, ended, guard) => result,
+            };
             match result {
                 Ok(true) => worker.notify(),
                 Ok(false) => {}
@@ -318,6 +322,7 @@ impl Service {
         store: &crate::store::Store,
         directory: PathBuf,
         ended: Value,
+        preparation: OwnedMutexGuard<()>,
     ) -> Result<bool> {
         let expected = ended.clone();
         if !store
@@ -326,7 +331,7 @@ impl Service {
         {
             return Ok(false);
         }
-        Self::clear_settled_turn_inbox(directory).await?;
+        let _preparation = Self::clear_settled_turn_inbox(directory, Some(preparation)).await?;
         store
             .transaction(move |db| {
                 if !retained_inbox_cleanup_matches(db, &ended)? {
@@ -347,32 +352,37 @@ impl Service {
     }
 
     /// Remove old steering before another turn can read the inbox.
-    async fn clear_settled_turn_inbox(directory: PathBuf) -> Result<()> {
-        if tokio::fs::try_exists(&directory).await? {
-            crate::skills::private_dir(&directory).await?;
+    async fn clear_settled_turn_inbox(
+        directory: PathBuf,
+        preparation: Option<OwnedMutexGuard<()>>,
+    ) -> Result<Option<OwnedMutexGuard<()>>> {
+        if !tokio::fs::try_exists(&directory).await? {
+            return Ok(preparation);
+        }
+        crate::skills::private_dir(&directory).await?;
+        // The writer keeps the fence even when shutdown stops awaiting it.
+        let preparation = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            use std::io::Write;
             #[cfg(test)]
             if let Ok(mut gate) =
-                tokio::net::UnixStream::connect(directory.join("fixture-cleanup.sock")).await
+                std::os::unix::net::UnixStream::connect(directory.join("fixture-cleanup.sock"))
             {
-                use tokio::io::AsyncReadExt;
-                gate.read_u8().await?;
+                use std::io::Read;
+                gate.read_exact(&mut [0])?;
             }
-            // A failed replacement must drop its temporary file before retrying.
-            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                use std::io::Write;
-                let mut replacement = tempfile::NamedTempFile::new_in(&directory)?;
-                replacement.write_all(b"[]")?;
-                replacement.as_file().sync_all()?;
-                replacement
-                    .persist(directory.join("messages.json"))
-                    .map_err(|error| error.error)?;
-                // Publish durable cleanup before the database releases the turn.
-                std::fs::File::open(directory)?.sync_all()
-            })
-            .await
-            .map_err(Error::internal)??;
-        }
-        Ok(())
+            let mut replacement = tempfile::NamedTempFile::new_in(&directory)?;
+            replacement.write_all(b"[]")?;
+            replacement.as_file().sync_all()?;
+            replacement
+                .persist(directory.join("messages.json"))
+                .map_err(|error| error.error)?;
+            // Publish durable cleanup before the database releases the turn.
+            std::fs::File::open(directory)?.sync_all()?;
+            Ok(preparation)
+        })
+        .await
+        .map_err(Error::internal)??;
+        Ok(preparation)
     }
 
     /// Conversations with a side question their reply may still receive.

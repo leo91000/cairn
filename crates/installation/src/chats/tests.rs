@@ -1275,6 +1275,74 @@ async fn retained_inbox_cleanup_stall_leaves_other_chats_schedulable() {
 }
 
 #[tokio::test]
+async fn shutdown_preserves_the_cleanup_fence_and_pending_receipt() {
+    use std::{collections::HashSet, time::Duration};
+    use tokio::io::AsyncWriteExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let service = retained_steering_fixture(root.path(), true).await;
+    tokio::fs::create_dir_all(&service.config.home)
+        .await
+        .unwrap();
+    service.chat_pause("chat", false).await.unwrap();
+    let inbox = service.config.data_dir.join("runs/run/chat-input");
+    tokio::fs::create_dir_all(&inbox).await.unwrap();
+    let messages = inbox.join("messages.json");
+    let previous = br#"[{"id":"steering","text":"old steering"}]"#;
+    tokio::fs::write(&messages, previous).await.unwrap();
+    let listener = tokio::net::UnixListener::bind(inbox.join("fixture-cleanup.sock")).unwrap();
+    service.chat_tick(&HashSet::new()).await.unwrap();
+    let (mut stalled_write, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("cleanup is blocked inside its filesystem writer")
+        .unwrap();
+
+    let preparation = service.worker.run_preparation_lock("run").await;
+    service.shutdown.cancel();
+    let closed = tokio::time::timeout(Duration::from_millis(200), service.worker.close()).await;
+    let fenced = preparation.try_lock().is_err();
+    stalled_write.write_u8(1).await.unwrap();
+    drop(stalled_write);
+    drop(listener);
+    let guard = tokio::time::timeout(Duration::from_secs(3), preparation.lock())
+        .await
+        .expect("the old writer releases ownership when its filesystem work returns");
+    assert!(
+        closed.is_ok(),
+        "manager shutdown must not join a stalled inbox writer"
+    );
+    assert!(fenced, "a stalled filesystem writer must still own its run");
+    service
+        .store
+        .read(|db| {
+            assert!(retained_inbox_cleanup_pending(
+                db,
+                &db.run("run")?.unwrap()
+            )?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(guard);
+
+    let reopened = Service::new(service.config.clone()).await.unwrap();
+    reopened.chat_tick(&HashSet::new()).await.unwrap();
+    wait_for_retained_steering_cleanup(&reopened).await;
+    assert_eq!(tokio::fs::read(messages).await.unwrap(), b"[]");
+    reopened
+        .store
+        .read(|db| {
+            assert!(!retained_inbox_cleanup_pending(
+                db,
+                &db.run("run")?.unwrap()
+            )?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn retained_scheduler_persists_inbox_cleanup_after_write_failure() {
     let root = tempfile::tempdir().unwrap();
     let service = retained_steering_fixture(root.path(), false).await;
