@@ -1627,23 +1627,33 @@ async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manu
     use axum::{
         Json, Router,
         extract::Path,
+        http::StatusCode,
         routing::{delete, get},
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     for restarting in [false, true] {
         let (attempt, turn) = (crate::config::id(), crate::config::id());
+        let finished = Arc::new(AtomicBool::new(false));
         let app = Router::new()
             .route("/runs/{attempt}/turn/{turn}", get({
                 let (attempt, turn) = (attempt.clone(), turn.clone());
+                let finished = finished.clone();
                 move |Path((requested_attempt, requested_turn)): Path<(String, String)>| async move {
                     assert_eq!((requested_attempt, requested_turn), (attempt.clone(), turn.clone()));
-                    Json(json!({
+                    let status = if finished.load(Ordering::Acquire) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::ACCEPTED
+                    };
+                    (status, Json(json!({
                         "attemptId": attempt, "turnId": turn, "generation": "native-fixture",
                         "code": 1, "logStart": 0, "logEnd": 32,
-                    }))
+                    })))
                 }
             }))
-            .route("/runs/{attempt}", delete(|Path(attempt): Path<String>| async move {
+            .route("/runs/{attempt}", delete(move |Path(attempt): Path<String>| async move {
+                finished.store(true, Ordering::Release);
                 Json(json!({"NativeStartFenced": {"attemptId": attempt}}))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1693,6 +1703,17 @@ async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manu
             super::super::execution::reconcile(&service, &checkpoint, &cancel)
                 .await
                 .unwrap();
+            checkpoint
+                .update(|saved| {
+                    saved.settled = Some(Some(Settled::failure(RunStatus::Cancelled, "Stopped")));
+                })
+                .await
+                .unwrap();
+            assert!(
+                super::super::execution::fence(&service, &checkpoint)
+                    .await
+                    .unwrap()
+            );
             service
                 .store
                 .transaction({

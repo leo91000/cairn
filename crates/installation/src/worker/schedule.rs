@@ -1287,11 +1287,10 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
                     return Ok(());
                 };
                 if recovery::same_execution(Some(&current), expected.as_ref())
-                    && current.stopped_native_startup_receipt().is_some()
                     && db
                         .run_state(&id)?
                         .is_some_and(|state| state.cancel_requested_at.is_some())
-                    && current.record_provider_retry_receipt(&receipt)
+                    && current.record_stopped_native_startup_receipt(&receipt)
                 {
                     current.store_in(db, &id)?;
                 }

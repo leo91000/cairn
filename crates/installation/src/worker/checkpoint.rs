@@ -914,6 +914,10 @@ impl RunCheckpoint {
 
     pub(super) fn provider_receipt_to_observe(&self) -> Option<&str> {
         self.retry_receipt_attempt()?;
+        self.unconfirmed_receipt_turn()
+    }
+
+    fn unconfirmed_receipt_turn(&self) -> Option<&str> {
         if self.turn_failure_confirmed == Some(true)
             || (self.controller_turn_id.is_some() && self.terminal_code().is_some())
             || self.confirmed_provider_failure().is_some()
@@ -924,8 +928,12 @@ impl RunCheckpoint {
     }
 
     pub(super) fn stopped_native_startup_receipt(&self) -> Option<&str> {
-        let turn = self.provider_receipt_to_observe()?;
-        (self.retained_native_startup_turn() == Some(turn)
+        self.provider_failure_receipt_attempt()?;
+        let turn = self.unconfirmed_receipt_turn()?;
+        (self
+            .settled()
+            .is_none_or(|outcome| outcome.status == RunStatus::Cancelled)
+            && self.retained_native_startup_turn() == Some(turn)
             && self.required_native_workspace_node.is_some()
             && self.required_native_workspace_attempt.is_some()
             && self
@@ -938,10 +946,27 @@ impl RunCheckpoint {
         &mut self,
         receipt: &crate::background_jobs::controller::TurnReceipt,
     ) -> bool {
-        if receipt.code != 1
-            || self.runner_id() != Some(receipt.attempt_id.as_str())
-            || self.provider_receipt_to_observe() != Some(receipt.turn_id.as_str())
-        {
+        if self.provider_receipt_to_observe() != Some(receipt.turn_id.as_str()) {
+            return false;
+        }
+        self.record_matching_retry_receipt(receipt)
+    }
+
+    pub(super) fn record_stopped_native_startup_receipt(
+        &mut self,
+        receipt: &crate::background_jobs::controller::TurnReceipt,
+    ) -> bool {
+        if self.stopped_native_startup_receipt() != Some(receipt.turn_id.as_str()) {
+            return false;
+        }
+        self.record_matching_retry_receipt(receipt)
+    }
+
+    fn record_matching_retry_receipt(
+        &mut self,
+        receipt: &crate::background_jobs::controller::TurnReceipt,
+    ) -> bool {
+        if receipt.code != 1 || self.runner_id() != Some(receipt.attempt_id.as_str()) {
             return false;
         }
         self.turn_failure_confirmed = Some(true);
@@ -961,10 +986,16 @@ impl RunCheckpoint {
     }
 
     fn retry_receipt_attempt(&self) -> Option<&str> {
+        if self.settled().is_some() {
+            return None;
+        }
+        self.provider_failure_receipt_attempt()
+    }
+
+    fn provider_failure_receipt_attempt(&self) -> Option<&str> {
         let attempt = self.runner_id()?;
         (self.managed()
             && !self.completed()
-            && self.settled().is_none()
             && self.turn_pending != Some(true)
             && self.provider_failure_attempt.as_deref() == Some(attempt)
             && self.retry_cause.as_ref().and_then(Option::as_ref).is_some())

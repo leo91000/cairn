@@ -782,6 +782,16 @@ impl Control {
         self.fail_with(Error::unavailable(message)).await;
     }
 
+    pub(crate) async fn retire_guarded_turn(&self, message: String) {
+        self.state.lock().await.stopping = true;
+        self.fail(message).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_file_refresh_fixture(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.file_refresh.lock().await
+    }
+
     pub(crate) async fn fail_with(&self, error: Error) {
         // A cancelled HTTP request cannot release captured inodes while its
         // blocking refresh still writes them. Keep physical teardown behind it.

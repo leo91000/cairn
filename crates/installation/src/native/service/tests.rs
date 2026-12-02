@@ -1286,6 +1286,70 @@ async fn guarded_codex_completion_queued_before_stop_keeps_its_log_boundary() {
 }
 
 #[tokio::test]
+async fn guarded_codex_receipt_is_observable_while_retirement_retries_persistence() {
+    let (_root, controller) = fixture().await;
+    let (attempt, turn) = (crate::config::id(), crate::config::id());
+    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
+    tokio::fs::create_dir(&receipt_path).await.unwrap();
+    let control = Control::for_native_plan(
+        json!({
+            "turnId": turn,
+            "requireRetainedWorkspaceAttempt": crate::config::id(),
+            "chat": {"provider": "codex"},
+        }),
+        receipt_path.clone(),
+    );
+    let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(stream);
+    control.attach(channel, crate::config::id()).await.unwrap();
+    control.begin(&turn, 23).await.unwrap();
+    control.finished(&attempt, &turn, 1, 31).await.unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
+    tokio::fs::remove_dir(&receipt_path).await.unwrap();
+
+    let refresh = control.hold_file_refresh_fixture().await;
+    let (sent, started) = tokio::sync::oneshot::channel();
+    let retiring = tokio::spawn({
+        let (controller, attempt) = (controller.clone(), attempt.clone());
+        async move {
+            sent.send(()).unwrap();
+            controller
+                .retire_environment(&attempt, "Fixture retired.".into())
+                .await;
+        }
+    });
+    started.await.unwrap();
+    let read = || {
+        let request = Request::builder()
+            .uri(format!("/runs/{attempt}/turn/{turn}"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::empty())
+            .unwrap();
+        handler(State(controller.clone()), request)
+    };
+    let live = read().await;
+    drop(refresh);
+    retiring.await.unwrap();
+
+    for response in [live, read().await] {
+        let bytes = axum::body::to_bytes(response.unwrap().into_body(), 1024)
+            .await
+            .unwrap();
+        let receipt: crate::background_jobs::controller::TurnReceipt =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((&receipt.attempt_id, &receipt.turn_id), (&attempt, &turn));
+        assert_eq!(
+            (receipt.code, receipt.log_start, receipt.log_end),
+            (1, 23, 31)
+        );
+    }
+}
+
+#[tokio::test]
 async fn bootstrap_phase_is_visible_while_real_admission_waits() {
     let (_root, controller) = fixture().await;
     let id = crate::config::id();

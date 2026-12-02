@@ -563,6 +563,29 @@ impl Controller {
         control.finished(id, turn, code, length).await
     }
 
+    async fn retire_environment(&self, id: &str, message: String) {
+        let (environment, retain_guarded_turn) = {
+            let mut environments = self.environments.lock().await;
+            match environments.get(id) {
+                Some(environment) if environment.retains_guarded_receipt() => {
+                    (Some(environment.clone()), true)
+                }
+                _ => (environments.remove(id), false),
+            }
+        };
+        let Some(environment) = environment else {
+            return;
+        };
+        if retain_guarded_turn {
+            // Until the last durable write attempt finishes, GET can still
+            // use the authenticated receipt from this exact Control.
+            environment.retire_guarded_turn(message).await;
+            self.environments.lock().await.remove(id);
+        } else {
+            environment.fail(message).await;
+        }
+    }
+
     fn bases(&self) -> super::bases::Bases {
         super::bases::Bases {
             data: self.data.clone(),
@@ -996,14 +1019,11 @@ impl Controller {
                 }
                 Err(error) => Err(error),
             };
-            let environment = controller.environments.lock().await.remove(&id);
-            if let Some(environment) = environment {
-                let message = result.as_ref().err().map_or_else(
-                    || "Execution environment stopped.".to_owned(),
-                    |error| error.message.clone(),
-                );
-                environment.fail(message).await;
-            }
+            let message = result.as_ref().err().map_or_else(
+                || "Execution environment stopped.".to_owned(),
+                |error| error.message.clone(),
+            );
+            controller.retire_environment(&id, message).await;
 
             if result.is_err() {
                 observation.rejected();
@@ -2208,10 +2228,8 @@ impl Controller {
         if let Some((task, retain_guarded_turn)) = environment_task {
             settle_environment_driver(task, retain_guarded_turn).await;
         }
-        let control = self.environments.lock().await.remove(id);
-        if let Some(control) = control {
-            control.fail("Execution environment stopped.".into()).await;
-        }
+        self.retire_environment(id, "Execution environment stopped.".into())
+            .await;
         let mounted = { self.mounted.lock().await.get(text(&plan, "runId")).cloned() };
         let consumer_result = if let Some(mounted) = mounted {
             mounted.fence_consumers().await

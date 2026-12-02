@@ -194,43 +194,6 @@ pub(super) async fn reconcile(
     checkpoint: &Checkpoint,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    reconcile_live(s, checkpoint, cancel).await?;
-    if !cancel.is_cancelled() {
-        return Ok(());
-    }
-    let saved = checkpoint.snapshot().await;
-    if saved.stopped_native_startup_receipt().is_none()
-        || s.store
-            .run_state(&checkpoint.id)
-            .await?
-            .cancel_requested_at
-            .is_none()
-    {
-        return Ok(());
-    }
-    let Some(receipt) = read_stopped_native_startup_receipt(s, &checkpoint.id, &saved).await else {
-        return Ok(());
-    };
-    let id = checkpoint.id.clone();
-    checkpoint
-        .decide(move |current, db| {
-            if current.stopped_native_startup_receipt().is_some()
-                && db
-                    .run_state(&id)?
-                    .is_some_and(|state| state.cancel_requested_at.is_some())
-            {
-                current.record_provider_retry_receipt(&receipt);
-            }
-            Ok(())
-        })
-        .await
-}
-
-async fn reconcile_live(
-    s: &Service,
-    checkpoint: &Checkpoint,
-    cancel: &CancellationToken,
-) -> Result<()> {
     let saved = checkpoint.snapshot().await;
     if !saved.managed()
         || saved.terminal_code.is_some()
@@ -756,17 +719,43 @@ fn failure_changes(status: RunStatus, needs_fence: bool, summary: &str) -> crate
 
 /// Returns whether the execution is confirmed stopped. Otherwise recovery
 /// still owes the fence, with the outcome saved in the checkpoint.
-async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
+pub(super) async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
     let run_id = checkpoint.id.as_str();
     let has_runner = checkpoint
         .read(|c| c.isolated() && c.runner_id().is_some())
         .await;
-    if !has_runner
-        || checkpoint
-            .fence(s, &s.store.run(run_id).await?)
-            .await
-            .is_ok()
+    if !has_runner {
+        return Ok(true);
+    }
+    if checkpoint
+        .fence(s, &s.store.run(run_id).await?)
+        .await
+        .is_ok()
     {
+        // The retiring node can seal the receipt during Stop. The run is still
+        // cancelled, so retain the proof only for a later explicit retry.
+        let saved = checkpoint.snapshot().await;
+        if saved.stopped_native_startup_receipt().is_some()
+            && s.store
+                .run_state(run_id)
+                .await?
+                .cancel_requested_at
+                .is_some()
+            && let Some(receipt) = read_stopped_native_startup_receipt(s, run_id, &saved).await
+        {
+            let id = run_id.to_owned();
+            checkpoint
+                .decide(move |current, db| {
+                    if db
+                        .run_state(&id)?
+                        .is_some_and(|state| state.cancel_requested_at.is_some())
+                    {
+                        current.record_stopped_native_startup_receipt(&receipt);
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
         return Ok(true);
     }
     let current = s.store.run_state(run_id).await?;
