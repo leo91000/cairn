@@ -19,6 +19,47 @@ async fn native_ingress_refused(mut response: reqwest::Response) -> bool {
     }
 }
 
+pub(super) async fn start_retained_runner(
+    checkpoint: &Checkpoint,
+    child: &mut Supervised,
+    prompt: String,
+    turn: Option<String>,
+) -> Result<()> {
+    let previous = checkpoint
+        .read(|saved| {
+            (
+                saved.launched,
+                saved.launched_turn.clone(),
+                saved.launched_turn_before.clone(),
+            )
+        })
+        .await;
+    // Persist that contact is possible before releasing the supervisor. A
+    // failed start-frame write proves the supervisor could not start the runner.
+    checkpoint
+        .update(|saved| {
+            saved.record_launch(turn);
+            saved.start_rejected = Some(false);
+            saved.retained_workspace_refused = None;
+        })
+        .await?;
+    let result = child.start(prompt).await;
+    if result.is_err() {
+        checkpoint
+            .update(|saved| {
+                (
+                    saved.launched,
+                    saved.launched_turn,
+                    saved.launched_turn_before,
+                ) = previous;
+                saved.start_rejected = Some(true);
+                saved.retained_workspace_refused = Some(true);
+            })
+            .await?;
+    }
+    result
+}
+
 impl Execution<'_> {
     pub(super) async fn resume_environment(
         &mut self,
@@ -713,15 +754,13 @@ impl Execution<'_> {
                 self.mark_paid_retry_started().await?;
             }
             if retained_before_contact {
-                // The supervisor cannot start the runner until it is released.
-                // Keep the durable no-contact proof through pre-launch failures.
-                self.checkpoint
-                    .update(|c| {
-                        c.record_launch(launched_turn);
-                        c.start_rejected = Some(false);
-                        c.retained_workspace_refused = None;
-                    })
-                    .await?;
+                return start_retained_runner(
+                    self.checkpoint,
+                    &mut child,
+                    launch.prompt,
+                    launched_turn,
+                )
+                .await;
             }
             child.start(launch.prompt).await
         };

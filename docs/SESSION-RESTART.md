@@ -7,16 +7,18 @@ offer it again while the restoration marker remains.
 
 A failed Codex session lookup with no saved session can also offer a fresh session
 when an enrolled native node has retained the workspace in directory storage.
-The controller verifies the workspace and reports the attempt that owns it. The installation checks this evidence for the current
-environment before offering the action. Web, Android, public MCP and the
+The controller verifies the workspace and reports the attempt that owns it. The
+installation checks this evidence for the current environment before offering the action. Web, Android, public MCP and the
 installation tool share the same eligibility and confirmation.
 
 Confirmation clears the run's native session and resume availability, pauses the
 queue, clears its durable wakeup and records `chat.sessionRestartRequested`.
 A repeated confirmation returns the pending intention, so a lost HTTP response
-can be retried. For the failed Codex lookup, confirmation also records the original
-node. The next turn binds its checkpoint to that node, and the controller
-checks the retained files before starting the turn.
+can be retried. For a failed Codex lookup, confirmation records the original node
+and the attempt that owns the files. The controller checks the workspace and
+its ownership under the workspace lock before starting the turn. If that
+workspace is retired before a new session exists, the queue waits for someone
+to resume the conversation again.
 The next queued message, after the user resumes, consumes that intention in
 `continue_run` before `launch_turn` clears it in the same transaction. Continuation also reads the
 checkpoint `freshSession` flag. These same-node restarts transfer the visible transcript,

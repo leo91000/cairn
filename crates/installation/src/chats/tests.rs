@@ -1526,6 +1526,21 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     assert_eq!(checkpoint["requiredNativeWorkspaceAttempt"], attempt);
                 }
                 assert_eq!(checkpoint["launched"], false);
+                if retirement.is_none() {
+                    assert!(!conversation(db, "chat")?.paused);
+                    let expiration = crate::environment_expiration::Expiration::new(
+                        cairn_contracts::EnvironmentExpirationCause::NodeRevocation,
+                    );
+                    assert!(crate::environment_expiration::request_in(
+                        db,
+                        "run",
+                        &expiration,
+                        true
+                    )?);
+                    assert!(conversation(db, "chat")?.paused);
+                    assert!(db.retired_restart_paused("run")?);
+                    assert!(next_queued(db, "chat")?.is_none());
+                }
                 Ok(())
             })
             .await

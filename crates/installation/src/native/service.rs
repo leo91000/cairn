@@ -67,8 +67,8 @@ const DISK_RELEASE_WAIT: Duration = Duration::from_secs(120);
 const DISK_WAIT_TIMEOUT: &str =
     "Native disk ownership was not released before the preparation deadline.";
 
-fn retained_preflight_error(error: Error) -> Error {
-    if error.is_conflict() {
+fn retained_preflight_error(error: Error, requires_retained: bool) -> Error {
+    if requires_retained && error.is_conflict() && error.code.is_none() {
         Error::coded(409, super::RETAINED_WORKSPACE_UNAVAILABLE, error.message)
     } else {
         error
@@ -708,8 +708,13 @@ impl Controller {
             return Err(Error::conflict("Attempt has already stopped."));
         }
         if !self.leased(id).await {
-            return Err(Error::conflict(
-                "Native execution lease is missing or expired.",
+            let requires_retained = self
+                .plan(id)
+                .await
+                .is_ok_and(|plan| plan.get("requireRetainedWorkspaceAttempt").is_some());
+            return Err(retained_preflight_error(
+                Error::conflict("Native execution lease is missing or expired."),
+                requires_retained,
             ));
         }
         if self.active.lock().await.len() as u64
@@ -723,15 +728,10 @@ impl Controller {
         trace.phase(Phase::Plan);
         let plan = self.plan(id).await?;
         let requires_retained = plan.get("requireRetainedWorkspaceAttempt").is_some();
-        super::cleanup::check(&self.state, text(&plan, "runId")).map_err(|error| {
-            if requires_retained {
-                retained_preflight_error(error)
-            } else {
-                error
-            }
-        })?;
+        let preflight = |error| retained_preflight_error(error, requires_retained);
+        super::cleanup::check(&self.state, text(&plan, "runId")).map_err(preflight)?;
         observation.context(text(&plan, "runId"), plan["runtimeId"].as_str());
-        mode::check_plan(&*self.mode.lock().await, &plan)?;
+        mode::check_plan(&*self.mode.lock().await, &plan).map_err(preflight)?;
         let resources: crate::nodes::Resources = serde_json::from_value(plan["resources"].clone())?;
         super::validate_launch_resources(&resources)?;
         let budget: crate::nodes::Resources =
@@ -740,19 +740,19 @@ impl Controller {
             || resources.memory_mi_b > budget.memory_mi_b
             || resources.disk_mi_b > budget.disk_mi_b
         {
-            return Err(Error::conflict(
+            return Err(preflight(Error::conflict(
                 "Native plan exceeds the node owner's configured resource budget.",
-            ));
+            )));
         }
         trace.phase(Phase::StorageAdmission);
-        let disk = self.start_storage(id, &plan).await?;
+        let disk = self.start_storage(id, &plan).await.map_err(preflight)?;
         let run = text(&plan, "runId");
         let retained_owner = if requires_retained {
             trace.phase(Phase::WorkspaceOwnership);
             let owner = Arc::new(
                 workspace::execution_ownership(&self.state, run)
                     .await
-                    .map_err(retained_preflight_error)?,
+                    .map_err(preflight)?,
             );
             // Check the retained source before capacity accounting can try to open it.
             self.bases().check_retained_workspace(&plan)?;
@@ -763,7 +763,8 @@ impl Controller {
         trace.phase(Phase::PoolAccounting);
         let space = self
             .check_preparation_space(&plan, true, retained_owner.clone())
-            .await?;
+            .await
+            .map_err(preflight)?;
         let pool = workspace::data_root(&self.state);
         let filesystem = if pool.try_exists()? {
             &pool

@@ -838,7 +838,10 @@ pub(crate) fn request_in(
         ));
     }
     let expired_at = now();
-    let retires_confirmed_restart = run["freshSessionWorkspaceNode"].is_string();
+    let retires_confirmed_restart = run["freshSessionWorkspaceNode"].is_string()
+        || (run["sessionId"].is_null()
+            && RunCheckpoint::load_in(db, run_id)?
+                .is_some_and(|checkpoint| checkpoint.required_native_workspace_node.is_some()));
     crate::chats::questions::close_open(db, run_id)?;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
         chat.environment_state = Some(ConversationEnvironmentState::Expired);

@@ -1297,6 +1297,44 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
 }
 
 #[tokio::test]
+async fn a_closed_supervisor_control_preserves_the_prior_retained_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "id").to_owned();
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.record_launch(Some("earlier-turn".into()));
+    saved.record_launch(Some("prior-turn".into()));
+    saved.start_rejected = Some(true);
+    saved.retained_workspace_refused = Some(true);
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    let mut child = Supervised::exited_fixture();
+
+    let result = start_retained_runner(
+        &checkpoint,
+        &mut child,
+        "fixture".into(),
+        Some("pending-turn".into()),
+    )
+    .await;
+    child.stop().await;
+    assert!(result.is_err());
+    let persisted = service
+        .store
+        .read(move |db| RunCheckpoint::load_in(db, &id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.launched, Some(true));
+    assert_eq!(persisted.launched_turn.as_deref(), Some("prior-turn"));
+    assert_eq!(
+        persisted.launched_turn_before.as_deref(),
+        Some("earlier-turn")
+    );
+    assert_eq!(persisted.start_rejected, Some(true));
+    assert_eq!(persisted.retained_workspace_refused, Some(true));
+}
+
+#[tokio::test]
 async fn an_unrecorded_antigravity_session_durably_requires_new_input() {
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;

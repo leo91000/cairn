@@ -3215,7 +3215,7 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
         "cwd": workspace, "projectRoot": workspace, "sandbox": "workspace-write",
         "args": [], "prompt": "fixture", "expires": null,
         "resumeWorkspace": true, "requireRetainedWorkspaceAttempt": crate::config::id(),
-        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
+        "resources": { "cpu": 1, "memoryMiB": 256, "diskMiB": 128 },
         "imports": [
             { "source": workspace, "target": workspace },
             { "source": home, "target": "/home/node" },
@@ -3227,6 +3227,21 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
     )
     .await
     .unwrap();
+    let assert_refused = |error: Error| {
+        assert_eq!(error.status, 409);
+        assert_eq!(
+            error.code.as_deref(),
+            Some(super::super::RETAINED_WORKSPACE_UNAVAILABLE)
+        );
+        assert!(!controller.file(&attempt, "active").exists());
+    };
+    let start = || {
+        handler(
+            State(controller.clone()),
+            request(&format!("/runs/{attempt}"), &Value::Null),
+        )
+    };
+    assert_refused(start().await.unwrap_err());
     handler(
         State(controller.clone()),
         request(
@@ -3236,21 +3251,17 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
     )
     .await
     .unwrap();
+    controller.mode.lock().await["generation"] = json!(crate::config::id());
+    assert_refused(start().await.unwrap_err());
+    controller.mode.lock().await["generation"] = Value::Null;
+
+    controller.budget.lock().await["limits"]["memoryMiB"] = json!(128);
+    assert_refused(start().await.unwrap_err());
+    controller.budget.lock().await["limits"]["memoryMiB"] = json!(1024);
     let owner = workspace::execution_ownership(&controller.state, &run)
         .await
         .unwrap();
-    let busy = handler(
-        State(controller.clone()),
-        request(&format!("/runs/{attempt}"), &Value::Null),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(busy.status, 409);
-    assert_eq!(
-        busy.code.as_deref(),
-        Some(super::super::RETAINED_WORKSPACE_UNAVAILABLE)
-    );
-    assert!(!controller.file(&attempt, "active").exists());
+    assert_refused(start().await.unwrap_err());
     drop(owner);
 
     let error = handler(
