@@ -179,12 +179,6 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         ("DELETE", ["runs", id]) => {
             controller.stop_attempt(id).await?;
             let mut result = controller.stopped_result(id).await;
-            if result.as_object().is_some_and(serde_json::Map::is_empty)
-                && controller.unstarted_retained_plan(id).await
-            {
-                // stop_attempt persisted the fence and waited for admission to exit.
-                result["NativeStartFenced"] = json!({ "attemptId": id });
-            }
             if crate::runner::client_cleanup_result(&result, id).is_some() {
                 result["NativeCleanup"]["cleanupStatusProtocol"] =
                     crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL.into();

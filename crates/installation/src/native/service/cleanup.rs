@@ -151,8 +151,16 @@ impl Controller {
     }
 
     pub(super) async fn stopped_result(&self, id: &str) -> Value {
-        let Ok(bytes) = tokio::fs::read(self.file(id, "exit")).await else {
-            return json!({});
+        let bytes = match tokio::fs::read(self.file(id, "exit")).await {
+            Ok(bytes) => bytes,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && matches!(self.file(id, "stopped").try_exists(), Ok(true))
+                    && self.unstarted_retained_plan(id).await =>
+            {
+                return json!({ "NativeStartFenced": { "attemptId": id } });
+            }
+            Err(_) => return json!({}),
         };
         let Ok(mut result) = serde_json::from_slice::<Value>(&bytes) else {
             return json!({});
