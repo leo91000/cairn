@@ -3236,6 +3236,23 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
     )
     .await
     .unwrap();
+    let owner = workspace::execution_ownership(&controller.state, &run)
+        .await
+        .unwrap();
+    let busy = handler(
+        State(controller.clone()),
+        request(&format!("/runs/{attempt}"), &Value::Null),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(busy.status, 409);
+    assert_eq!(
+        busy.code.as_deref(),
+        Some(super::super::RETAINED_WORKSPACE_UNAVAILABLE)
+    );
+    assert!(!controller.file(&attempt, "active").exists());
+    drop(owner);
+
     let error = handler(
         State(controller.clone()),
         request(&format!("/runs/{attempt}"), &Value::Null),

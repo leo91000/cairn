@@ -67,6 +67,14 @@ const DISK_RELEASE_WAIT: Duration = Duration::from_secs(120);
 const DISK_WAIT_TIMEOUT: &str =
     "Native disk ownership was not released before the preparation deadline.";
 
+fn retained_preflight_error(error: Error) -> Error {
+    if error.is_conflict() {
+        Error::coded(409, super::RETAINED_WORKSPACE_UNAVAILABLE, error.message)
+    } else {
+        error
+    }
+}
+
 fn disk_retirement_busy() -> Error {
     Error::coded(
         503,
@@ -714,7 +722,14 @@ impl Controller {
         let trace = observation.trace();
         trace.phase(Phase::Plan);
         let plan = self.plan(id).await?;
-        super::cleanup::check(&self.state, text(&plan, "runId"))?;
+        let requires_retained = plan["requireRetainedWorkspace"] == true;
+        super::cleanup::check(&self.state, text(&plan, "runId")).map_err(|error| {
+            if requires_retained {
+                retained_preflight_error(error)
+            } else {
+                error
+            }
+        })?;
         observation.context(text(&plan, "runId"), plan["runtimeId"].as_str());
         mode::check_plan(&*self.mode.lock().await, &plan)?;
         let resources: crate::nodes::Resources = serde_json::from_value(plan["resources"].clone())?;
@@ -732,9 +747,13 @@ impl Controller {
         trace.phase(Phase::StorageAdmission);
         let disk = self.start_storage(id, &plan).await?;
         let run = text(&plan, "runId");
-        let retained_owner = if plan["requireRetainedWorkspace"] == true {
+        let retained_owner = if requires_retained {
             trace.phase(Phase::WorkspaceOwnership);
-            let owner = Arc::new(workspace::execution_ownership(&self.state, run).await?);
+            let owner = Arc::new(
+                workspace::execution_ownership(&self.state, run)
+                    .await
+                    .map_err(retained_preflight_error)?,
+            );
             // Check the retained source before capacity accounting can try to open it.
             self.bases().check_retained_workspace(&plan)?;
             Some(owner)
