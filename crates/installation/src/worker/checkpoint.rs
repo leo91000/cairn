@@ -682,7 +682,7 @@ impl RunCheckpoint {
             && run["sessionId"].is_null()
     }
 
-    pub(super) fn confirmed_retained_codex_startup(&self, run: &Value) -> bool {
+    pub(crate) fn confirmed_retained_codex_startup(&self, run: &Value) -> bool {
         let Some(proof) = &self.confirmed_retained_startup else {
             return false;
         };

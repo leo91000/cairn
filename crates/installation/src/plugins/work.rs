@@ -883,7 +883,14 @@ fn restart_holds_delivery(
     };
     let chat_id = text(chat, "id");
     let held = held_turn(db, chat_id, run)?;
+    // The verified retry still owns the original turn. Follow-ups keep their
+    // own reply deadline while that turn and its queue remain held.
+    let guarded_followup = held == HeldTurn::Replay
+        && run["chatExecution"]["messageId"] != message_id
+        && crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "id"))?
+            .is_some_and(|saved| saved.confirmed_retained_codex_startup(run));
     Ok(held.pauses_queue()
+        || guarded_followup
         || (held == HeldTurn::AwaitingInventory
             && crate::conversation_lifecycle::queued_plugin_inventory_wait_open(
                 db, chat_id, run, message_id,
@@ -1528,10 +1535,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preadmitted_plugin_followup_waits_through_guarded_stop_and_interruption() {
-        for (status, failed) in [
-            (RunStatus::Cancelled, false),
-            (RunStatus::Interrupted, true),
+    async fn preadmitted_plugin_followup_waits_through_guarded_recovery() {
+        for (status, failed, startup_failed) in [
+            (RunStatus::Cancelled, false, false),
+            (RunStatus::Interrupted, true, false),
+            (RunStatus::Failed, true, true),
         ] {
             let root = tempfile::tempdir().unwrap();
             let service = Service::new(crate::common::config(root.path()))
@@ -1581,10 +1589,26 @@ mod tests {
                     ..Default::default()
                 })?;
                 crate::chats::pause_in(db, &chat, true)?;
+                if startup_failed {
+                    let mut checkpoint = db.checkpoint_boundary(&run)?.unwrap();
+                    checkpoint["confirmedRetainedStartup"] = json!({
+                        "attemptId": checkpoint["runnerId"],
+                        "messageId": initial,
+                        "workspaceAttempt": checkpoint["requiredNativeWorkspaceAttempt"],
+                    });
+                    db.save_checkpoint_boundary(&run, &checkpoint)?;
+                    let original = db.conversation_message(&chat, &initial)?.unwrap();
+                    let digest = crate::conversation_writers::entry_digest(&original)?;
+                    db.update_run_boundary(&run, &json!({ "chatMessageDigest": digest }))?;
+                }
                 let stopped = db.run(&run)?.unwrap();
-                assert!(crate::conversation_lifecycle::guarded_codex_restart_pending(
-                    db, &db.conversation(&chat)?.unwrap(), Some(&stopped),
-                )?);
+                if startup_failed {
+                    assert!(matches!(held_turn(db, &chat, &stopped)?, HeldTurn::Replay));
+                } else {
+                    assert!(crate::conversation_lifecycle::guarded_codex_restart_pending(
+                        db, &db.conversation(&chat)?.unwrap(), Some(&stopped),
+                    )?);
+                }
                 assert!(db.kv(&format!("plugin-retained-inventory:{chat}"))?.is_none());
                 let earlier = db.plugin_delivery(&initial)?.unwrap();
                 assert!(matches!(turn(db, &context.connection, &earlier)?, Turn::Stopped { failed: actual } if actual == failed));
