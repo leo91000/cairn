@@ -9,8 +9,10 @@ A failed Codex session lookup with no saved session can also offer a fresh sessi
 when an enrolled native node has retained the workspace in directory storage.
 The controller verifies the workspace and reports the attempt that owns it. The
 installation checks this evidence for the current environment before offering the
-choice. Older failures can use the recorded lookup failure and the absence of a
-saved session ID. Current builds report incomplete or ambiguous lookups separately.
+choice. Older failures can use the recorded lookup failure or native controller
+interruption when Cairn saved no session ID. Earlier provider contact may be
+unknown, so restart requires explicit confirmation and current workspace evidence.
+Current builds mark incomplete or ambiguous lookups as unverified.
 Web, Android, public MCP and the installation tool share the same eligibility and
 confirmation.
 

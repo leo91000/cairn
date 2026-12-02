@@ -1347,7 +1347,12 @@ async fn expired_chat_unpauses_without_replaying_a_retired_turn() {
 async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_failure() {
     use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 
-    for retirement in [None, Some(false), Some(true)] {
+    for (retirement, controller_interrupted) in [
+        (None, false),
+        (Some(false), false),
+        (Some(true), false),
+        (None, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
@@ -1360,11 +1365,15 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                         "createdAt": 0,
                         "status": "failed",
                         "finishedAt": 10,
-                        "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                        "error": if controller_interrupted {
+                            "Native controller interrupted execution. Working files were preserved, but no resumable agent session was confirmed."
+                        } else {
+                            crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+                        },
                         "executionBackend": "native",
                         "nodeId": node_id,
-                        "environmentExpiredAt": 7,
-                        "retiredSharedCheckout": true,
+                        "environmentExpiredAt": (!controller_interrupted).then_some(7),
+                        "retiredSharedCheckout": !controller_interrupted,
                         "storage": { "mode": "native", "storage": "local-directory-v1" },
                         "snapshot": { "agent": { "provider": "codex" } },
                     }),
@@ -1390,6 +1399,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     "id": attempt, "runId": "run", "nodeId": node_id, "createdAt": 8,
                     "released": true, "diskMaterialized": true, "releasedAt": 9,
                 }))?;
+                assert!(!conversation_view(db, conversation(db, "chat")?)?.can_request_new_session);
                 crate::nodes::disk_capacity::report(
                     db,
                     &mut node,

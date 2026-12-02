@@ -770,6 +770,10 @@ fn retained_session_restart(db: &Db<'_>, run: &Value) -> Result<Option<SessionRe
     }))
 }
 
+// Persisted when a native controller interruption left no confirmed session.
+// An explicit restart still requires verified retained workspace evidence.
+const NATIVE_SESSION_UNCONFIRMED: &str = "Native controller interrupted execution. Working files were preserved, but no resumable agent session was confirmed.";
+
 fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {
     if !matches!(
         RunStatus::of(run),
@@ -785,7 +789,10 @@ fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {
         return Ok(false);
     }
     if run["status"] == RunStatus::Failed
-        && run["error"] == crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+        && matches!(
+            run["error"].as_str(),
+            Some(crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE | NATIVE_SESSION_UNCONFIRMED)
+        )
     {
         return Ok(true);
     }
