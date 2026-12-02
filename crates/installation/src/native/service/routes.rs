@@ -177,7 +177,15 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         }
         ("POST", ["runs", id]) => {
             controller.start(id).await?;
-            json!({})
+            // The relay preserves Content-Type even if its response body is lost.
+            return Ok((
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    crate::runner::NATIVE_ADMISSION_CONTENT_TYPE,
+                )],
+                Json(json!({})),
+            )
+                .into_response());
         }
         ("GET", ["runs", id, "bootstrap"]) => {
             uuid(id)?;

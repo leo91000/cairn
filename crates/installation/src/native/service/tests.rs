@@ -952,6 +952,23 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
             live_access: Arc::default(),
         },
     );
+    let response = handler(
+        State(controller.clone()),
+        Request::builder()
+            .method("POST")
+            .uri(format!("/runs/{attempt}"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        crate::runner::NATIVE_ADMISSION_CONTENT_TYPE
+    );
+
     let response = handler(State(controller.clone()), request("/start"))
         .await
         .unwrap();

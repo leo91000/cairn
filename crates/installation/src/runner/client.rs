@@ -1,7 +1,7 @@
 //! Guest-side `runner` client: starts an attempt and relays its output and exit.
 use super::{
-    CONTROLLER_INTERRUPTED, NATIVE_PREPARATION_PENDING, NATIVE_PROVIDER_ELAPSED_MS,
-    NATIVE_PROVIDER_READY,
+    CONTROLLER_INTERRUPTED, NATIVE_ADMISSION_CONTENT_TYPE, NATIVE_PREPARATION_PENDING,
+    NATIVE_PROVIDER_ELAPSED_MS, NATIVE_PROVIDER_READY,
 };
 use crate::{
     background_jobs::controller::{ANTIGRAVITY_TURN_NOT_ADMITTED, TURN_RECEIPT_TERMINAL},
@@ -60,13 +60,19 @@ const ANTIGRAVITY_STOP_POLL: Duration = Duration::from_millis(50);
 const ANTIGRAVITY_STOP_READ_TIMEOUT: Duration = Duration::from_millis(200);
 
 const NATIVE_TURN_START_TERMINAL: &str =
-    "Native environment stopped before the provider turn started.";
+    "Native environment stopped before Cairn could confirm the provider turn.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StartupMode {
     Ordinary,
     Native,
     RetainedNative,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TurnAdmission {
+    requested_at: Instant,
+    native_preparation: bool,
 }
 
 struct Controller {
@@ -169,7 +175,8 @@ impl Controller {
         &self,
         mode: StartupMode,
         events: &mut (impl tokio::io::AsyncWrite + Unpin),
-    ) -> Result<()> {
+    ) -> Result<TurnAdmission> {
+        let requested_at = Instant::now();
         let mut response = self
             .http
             .post(&self.url)
@@ -217,7 +224,15 @@ impl Controller {
             }
             return Err(Error::unavailable(message));
         }
-        Ok(())
+        let native_preparation = mode != StartupMode::Ordinary
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .is_some_and(|content_type| content_type == NATIVE_ADMISSION_CONTENT_TYPE);
+        Ok(TurnAdmission {
+            requested_at,
+            native_preparation,
+        })
     }
 
     async fn logs(&self, offset: u64) -> Result<reqwest::Response> {
@@ -306,16 +321,14 @@ impl Controller {
         drain: Option<&AntigravityDrain<'_>>,
     ) -> Result<i32> {
         uuid(turn)?;
-        let admission_requested_at = Instant::now();
-        self.start(mode, &mut tokio::io::stdout()).await?;
+        let admission = self.start(mode, &mut tokio::io::stdout()).await?;
         if let Some(drain) = drain {
             drain.started.store(true, Ordering::Relaxed);
         }
         let stop = drain.map_or(AntigravityStopObservation::Ordinary, |drain| {
             AntigravityStopObservation::Drain(drain.stop)
         });
-        self.observe_turn(turn, mode, stop, Some(admission_requested_at))
-            .await
+        self.observe_turn(turn, mode, stop, Some(admission)).await
     }
 
     async fn observe_turn(
@@ -323,7 +336,7 @@ impl Controller {
         turn: &str,
         mode: StartupMode,
         stop: AntigravityStopObservation<'_>,
-        admission_requested_at: Option<Instant>,
+        admission: Option<TurnAdmission>,
     ) -> Result<i32> {
         uuid(turn)?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
@@ -334,7 +347,7 @@ impl Controller {
             AntigravityStopObservation::Ordinary
         };
         let offset = self
-            .wait_for_turn_start(&start_url, native, stop, admission_requested_at)
+            .wait_for_turn_start(&start_url, native, stop, admission)
             .await?;
         let Some(offset) = offset else {
             let event = json!({
@@ -447,7 +460,7 @@ impl Controller {
         url: &str,
         native: bool,
         stop: AntigravityStopObservation<'_>,
-        admission_requested_at: Option<Instant>,
+        admission: Option<TurnAdmission>,
     ) -> Result<Option<u64>> {
         let (drain, retained) = match stop {
             AntigravityStopObservation::Ordinary => (None, false),
@@ -456,10 +469,15 @@ impl Controller {
         };
         let started_at = Instant::now();
         let preparation_deadline =
-            admission_requested_at.unwrap_or(started_at) + NATIVE_PREPARATION_TIMEOUT;
-        let mut deadline = started_at + TURN_START_TIMEOUT;
+            admission.map_or(started_at, |start| start.requested_at) + NATIVE_PREPARATION_TIMEOUT;
+        let native_preparation_admitted = admission.is_some_and(|start| start.native_preparation);
+        let post_ack_deadline = started_at + TURN_START_TIMEOUT;
+        let (mut phase, mut deadline) = if native_preparation_admitted {
+            (TurnStartPhase::NativePreparation, preparation_deadline)
+        } else {
+            (TurnStartPhase::Unconfirmed, post_ack_deadline)
+        };
         let mut terminal_until = None;
-        let mut phase = TurnStartPhase::Unconfirmed;
         let mut delay = Duration::ZERO;
         loop {
             let observation_deadline = deadline.min(terminal_until.unwrap_or(deadline));
@@ -474,40 +492,70 @@ impl Controller {
                     _ => PROVIDER_START_TIMEOUT_MESSAGE,
                 })
             };
-            let (observed_at, observation) =
-                observe_turn_start_until(observation_deadline, async {
-                    if !delay.is_zero() {
-                        match drain {
-                            Some(stop) if stop.is_cancelled() => {
-                                tokio::time::sleep(delay.min(ANTIGRAVITY_STOP_POLL)).await;
-                            }
-                            Some(stop) => {
-                                // Wake for Stop without spending the normal poll interval on its drain.
-                                tokio::select! {
-                                    () = stop.cancelled() => {}
-                                    () = tokio::time::sleep(delay) => {}
-                                }
-                            }
-                            None => tokio::time::sleep(delay).await,
+            let observation = observe_turn_start_until(observation_deadline, async {
+                let delay = if native && matches!(phase, TurnStartPhase::Provider) {
+                    // Leave time for a final observation even when less than
+                    // one poll interval remains in the provider window.
+                    let remaining = observation_deadline.saturating_duration_since(Instant::now());
+                    delay.min(remaining / 2)
+                } else {
+                    delay
+                };
+                if !delay.is_zero() {
+                    match drain {
+                        Some(stop) if stop.is_cancelled() => {
+                            tokio::time::sleep(delay.min(ANTIGRAVITY_STOP_POLL)).await;
                         }
+                        Some(stop) => {
+                            // Wake for Stop without spending the normal poll interval on its drain.
+                            tokio::select! {
+                                () = stop.cancelled() => {}
+                                () = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                        None => tokio::time::sleep(delay).await,
                     }
-                    if retained || drain.is_some_and(CancellationToken::is_cancelled) {
-                        return self.observe_turn_start_with_retry(url).await;
+                }
+                if retained || drain.is_some_and(CancellationToken::is_cancelled) {
+                    return self.observe_turn_start_with_retry(url).await;
+                }
+                let observation = self.observe_turn_start(url, native);
+                if let Some(stop) = drain {
+                    // Stop can publish a receipt while the outstanding GET is stalled.
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => Ok(TurnStart::Unavailable),
+                        result = observation => result,
                     }
-                    let observation = self.observe_turn_start(url, native);
-                    if let Some(stop) = drain {
-                        // Stop can publish a receipt while the outstanding GET is stalled.
+                } else {
+                    observation.await
+                }
+            })
+            .await?;
+            let Some((observed_at, observation)) = observation else {
+                if native
+                    && admission.is_some()
+                    && matches!(phase, TurnStartPhase::Provider)
+                    && !retained
+                    && terminal_until.is_none()
+                    && Instant::now() < post_ack_deadline
+                {
+                    // A late acknowledgement can leave part of the original
+                    // observation window. Read the same turn without allowing
+                    // a provider start past its own deadline.
+                    let reconcile = self.reconcile_native_turn_start(url, post_ack_deadline);
+                    return if let Some(stop) = drain {
                         tokio::select! {
                             biased;
-                            () = stop.cancelled() => Ok(TurnStart::Unavailable),
-                            result = observation => result,
+                            () = stop.cancelled() => Err(timed_out()),
+                            result = reconcile => result,
                         }
                     } else {
-                        observation.await
-                    }
-                })
-                .await?
-                .ok_or_else(timed_out)?;
+                        reconcile.await
+                    };
+                }
+                return Err(timed_out());
+            };
             match observation {
                 TurnStart::Started(offset) => return Ok(Some(offset)),
                 TurnStart::Unstarted => return Ok(None),
@@ -524,9 +572,11 @@ impl Controller {
                     if !matches!(phase, TurnStartPhase::Provider) =>
                 {
                     phase = TurnStartPhase::NativePreparation;
-                    // The preparation reply describes an earlier observation
-                    // and can spend time in transit before reaching this runner.
-                    deadline = (requested_at + TURN_START_TIMEOUT).min(preparation_deadline);
+                    if !native_preparation_admitted {
+                        // Older acknowledgements carry no preparation contract.
+                        // Credit preparation observed at the GET's dispatch time.
+                        deadline = (requested_at + TURN_START_TIMEOUT).min(preparation_deadline);
+                    }
                 }
                 TurnStart::ProviderPending(provider_deadline) => {
                     if let Some(provider_deadline) = provider_deadline {
@@ -549,6 +599,28 @@ impl Controller {
                 Duration::from_millis(250)
             };
         }
+    }
+
+    async fn reconcile_native_turn_start(
+        &self,
+        url: &str,
+        deadline: Instant,
+    ) -> Result<Option<u64>> {
+        while Instant::now() < deadline {
+            match observe_turn_start_until(deadline, self.observe_turn_start(url, true)).await? {
+                Some((_, TurnStart::Started(offset))) => return Ok(Some(offset)),
+                Some((_, TurnStart::Unstarted)) => return Ok(None),
+                Some((_, TurnStart::Terminal)) => {
+                    return Err(Error::unavailable(NATIVE_TURN_START_TERMINAL));
+                }
+                Some((_, TurnStart::Unavailable)) => {}
+                Some((observed_at, TurnStart::ProviderPending(Some(provider_deadline))))
+                    if observed_at < provider_deadline => {}
+                _ => break,
+            }
+            tokio::time::sleep_until((Instant::now() + TURN_RECONNECT_DELAY).min(deadline)).await;
+        }
+        Err(Error::unavailable(PROVIDER_START_TIMEOUT_MESSAGE))
     }
 
     async fn observe_turn_start_with_retry(&self, url: &str) -> Result<TurnStart> {
@@ -653,7 +725,7 @@ impl Controller {
                 }
                 (StatusCode::BAD_GATEWAY, Some(CONTROL_INTERRUPTED | INVALID_CONTROL_FRAME)) => {
                     return Err(Error::unavailable(
-                        "Native environment control failed before the provider turn started.",
+                        "Native environment control failed while Cairn was confirming the provider turn.",
                     ));
                 }
                 _ => return Ok(TurnStart::Unavailable),
@@ -2612,6 +2684,125 @@ mod physical_result_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn acknowledged_native_preparation_survives_lost_initial_observations() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(205)),
+            Duration::from_secs(5),
+            Duration::from_secs(190),
+            true,
+            StartupReplyDelay::AcknowledgedPreparation,
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(elapsed > TURN_START_TIMEOUT, "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_native_preparation_without_observations_has_a_hard_limit() {
+        let (result, elapsed) = simulate_native_preparation(
+            None,
+            Duration::ZERO,
+            NATIVE_PREPARATION_TIMEOUT + Duration::from_secs(10),
+            true,
+            StartupReplyDelay::AcknowledgedPreparation,
+        )
+        .await;
+        assert!(result.unwrap_err().is_unavailable());
+        assert!(elapsed >= NATIVE_PREPARATION_TIMEOUT, "{elapsed:?}");
+        assert!(
+            elapsed < NATIVE_PREPARATION_TIMEOUT + Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_provider_observation_can_use_a_partial_poll_interval() {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let requested = Arc::new(AtomicBool::new(false));
+        let app = Router::new().route(
+            "/start",
+            get(move || {
+                let requested = requested.clone();
+                async move {
+                    if requested.swap(true, Ordering::SeqCst) {
+                        return Json(json!({
+                            "offset": 23,
+                            (NATIVE_PROVIDER_ELAPSED_MS): 179_450,
+                        }))
+                        .into_response();
+                    }
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            (NATIVE_PROVIDER_READY): true,
+                            (NATIVE_PROVIDER_ELAPSED_MS): 179_400,
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://{address}/start");
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: url.clone(),
+            token: "fixture".into(),
+        };
+        let result = controller
+            .wait_for_turn_start(&url, true, AntigravityStopObservation::Ordinary, None)
+            .await;
+        server.abort();
+        assert_eq!(result.unwrap(), Some(23));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_reconnect_can_reconcile_completion_after_the_provider_deadline() {
+        for completed_at in [Duration::from_secs(182), Duration::from_secs(200)] {
+            let (result, elapsed) = simulate_native_preparation(
+                Some(Duration::from_secs(1)),
+                Duration::from_secs(179),
+                Duration::ZERO,
+                true,
+                StartupReplyDelay::ProviderReconnect {
+                    admission_delay: Duration::from_secs(25),
+                    relay_lost: Duration::from_secs(175),
+                    relay_restored: Duration::from_secs(185),
+                    completed_at,
+                },
+            )
+            .await;
+            assert_eq!(result.unwrap(), 0);
+            assert!(elapsed >= Duration::from_secs(185), "{elapsed:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_reconnect_cannot_extend_provider_start_allowance() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(190),
+            Duration::ZERO,
+            true,
+            StartupReplyDelay::ProviderReconnect {
+                admission_delay: Duration::from_secs(25),
+                relay_lost: Duration::from_secs(175),
+                relay_restored: Duration::from_secs(192),
+                completed_at: Duration::from_secs(205),
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+        assert!(elapsed >= Duration::from_secs(192), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(195), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn relay_outage_does_not_restart_the_native_provider_deadline() {
         let (result, elapsed) = simulate_native_preparation(
             Some(Duration::from_secs(1)),
@@ -2706,8 +2897,15 @@ mod physical_result_tests {
     #[derive(Clone, Copy)]
     enum StartupReplyDelay {
         None,
+        AcknowledgedPreparation,
         Preparation(Duration),
         ProviderObservation(Duration),
+        ProviderReconnect {
+            admission_delay: Duration,
+            relay_lost: Duration,
+            relay_restored: Duration,
+            completed_at: Duration,
+        },
         Admission {
             delay: Duration,
             hide_provider_pending: bool,
@@ -2741,10 +2939,19 @@ mod physical_result_tests {
         });
         let app = Router::new()
             .route("/runs/{attempt}", post(move || async move {
-                if let StartupReplyDelay::Admission { delay, .. } = reply_delay {
+                if let StartupReplyDelay::Admission { delay, .. }
+                | StartupReplyDelay::ProviderReconnect { admission_delay: delay, .. } = reply_delay
+                {
                     tokio::time::sleep(delay).await;
                 }
-                StatusCode::OK
+                if matches!(reply_delay, StartupReplyDelay::AcknowledgedPreparation) {
+                    return (
+                        [("content-type", NATIVE_ADMISSION_CONTENT_TYPE)],
+                        "{}",
+                    )
+                        .into_response();
+                }
+                StatusCode::OK.into_response()
             }))
             .route(
                 "/runs/{attempt}/turn/{turn}/start",
@@ -2752,6 +2959,11 @@ mod physical_result_tests {
                     let mut now = tokio::time::Instant::now();
                     if now < started_at + observations_after {
                         return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    if let StartupReplyDelay::ProviderReconnect { relay_lost, relay_restored, .. } = reply_delay
+                        && (relay_lost..relay_restored).contains(&(now - started_at))
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
                     if let StartupReplyDelay::ProviderObservation(delay) = reply_delay
                         && now < started_at + observations_after + delay
@@ -2789,7 +3001,8 @@ mod physical_result_tests {
                         };
                         return (StatusCode::ACCEPTED, Json(pending)).into_response();
                     }
-                    let started = if explicit_provider_ready {
+                    let completed = matches!(reply_delay, StartupReplyDelay::ProviderReconnect { completed_at, .. } if now >= started_at + completed_at);
+                    let started = if explicit_provider_ready && !completed {
                         json!({
                             "offset": 0,
                             (NATIVE_PROVIDER_ELAPSED_MS): provider.as_millis() as u64,
@@ -2900,7 +3113,7 @@ mod physical_result_tests {
         let error = result.unwrap().unwrap_err();
         assert_eq!(
             error.message,
-            "Native environment stopped before the provider turn started."
+            "Native environment stopped before Cairn could confirm the provider turn."
         );
         assert_eq!(polls.load(Ordering::SeqCst), 4);
     }

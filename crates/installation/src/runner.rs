@@ -19,6 +19,10 @@ pub(crate) use client::{
 pub use client::{TerminalReason, client};
 
 pub(crate) const NATIVE_CLEANUP_STATUS_PROTOCOL: u64 = 1;
+
+pub(crate) const NATIVE_ADMISSION_CONTENT_TYPE: &str =
+    "application/vnd.cairn.native-admission+json";
+
 pub(crate) const NATIVE_PREPARATION_PENDING: &str = "nativePreparation";
 pub(crate) const NATIVE_PROVIDER_READY: &str = "nativeProviderReady";
 pub(crate) const NATIVE_PROVIDER_ELAPSED_MS: &str = "nativeProviderElapsedMs";
