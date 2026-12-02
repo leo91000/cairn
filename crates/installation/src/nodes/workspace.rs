@@ -449,6 +449,15 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
     let root = s.config.data_dir.join("runs").join(text(&run, "id"));
     match *operation {
         "lease" => {
+            // An older executor asks for this initial lease with an empty body.
+            // Its controller cannot check the confirmed generation before writing.
+            if let Some(expected) = plan.get("requireRetainedWorkspaceAttempt")
+                && (!expected.is_string() || &input.body["retainedWorkspaceAttempt"] != expected)
+            {
+                return Err(Error::conflict(
+                    "The node must acknowledge the retained native workspace before leasing it.",
+                ));
+            }
             let lease_ms = renew_lease(s, attempt).await?;
             Ok(Json(json!({ "remainingMs": lease_ms })).into_response())
         }
