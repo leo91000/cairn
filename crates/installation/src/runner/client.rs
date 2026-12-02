@@ -492,12 +492,33 @@ impl Controller {
                     _ => PROVIDER_START_TIMEOUT_MESSAGE,
                 })
             };
-            let observation = observe_turn_start_until(observation_deadline, async {
-                let delay = if native && matches!(phase, TurnStartPhase::Provider) {
+            let observing_native_provider = native && matches!(phase, TurnStartPhase::Provider);
+            let read_deadline = if observing_native_provider
+                && admission.is_some()
+                && !retained
+                && !drain.is_some_and(CancellationToken::is_cancelled)
+            {
+                // Let an existing exact-turn GET deliver its result during
+                // reconciliation. Its recorded age still bounds provider startup.
+                if native_preparation_admitted {
+                    observation_deadline + TURN_RECONNECT_GRACE
+                } else {
+                    observation_deadline.max(post_ack_deadline)
+                }
+            } else {
+                observation_deadline
+            };
+            let (observed_at, observation) = observe_turn_start_until(read_deadline, async {
+                let delay = if observing_native_provider {
                     // Leave time for a final observation even when less than
                     // one poll interval remains in the provider window.
-                    let remaining = observation_deadline.saturating_duration_since(Instant::now());
-                    delay.min(remaining / 2)
+                    let now = Instant::now();
+                    let pace_until = if now < observation_deadline {
+                        observation_deadline
+                    } else {
+                        read_deadline
+                    };
+                    delay.min(pace_until.saturating_duration_since(now) / 2)
                 } else {
                     delay
                 };
@@ -531,36 +552,8 @@ impl Controller {
                     observation.await
                 }
             })
-            .await?;
-            let Some((observed_at, observation)) = observation else {
-                let reconcile_until = if native_preparation_admitted {
-                    observation_deadline + TURN_RECONNECT_GRACE
-                } else {
-                    post_ack_deadline
-                };
-                if native
-                    && admission.is_some()
-                    && matches!(phase, TurnStartPhase::Provider)
-                    && !retained
-                    && terminal_until.is_none()
-                    && Instant::now() < reconcile_until
-                {
-                    // Long native preparation can outlast the legacy post-ack
-                    // window. Read the same admitted turn without changing
-                    // which provider start ages are accepted.
-                    let reconcile = self.reconcile_native_turn_start(url, reconcile_until);
-                    return if let Some(stop) = drain {
-                        tokio::select! {
-                            biased;
-                            () = stop.cancelled() => Err(timed_out()),
-                            result = reconcile => result,
-                        }
-                    } else {
-                        reconcile.await
-                    };
-                }
-                return Err(timed_out());
-            };
+            .await?
+            .ok_or_else(timed_out)?;
             match observation {
                 TurnStart::Started(offset) => return Ok(Some(offset)),
                 TurnStart::Unstarted => return Ok(None),
@@ -585,6 +578,9 @@ impl Controller {
                 }
                 TurnStart::ProviderPending(provider_deadline) => {
                     if let Some(provider_deadline) = provider_deadline {
+                        if provider_deadline <= observed_at {
+                            return Err(Error::unavailable(PROVIDER_START_TIMEOUT_MESSAGE));
+                        }
                         deadline = if matches!(phase, TurnStartPhase::Provider) {
                             deadline.min(provider_deadline)
                         } else {
@@ -604,28 +600,6 @@ impl Controller {
                 Duration::from_millis(250)
             };
         }
-    }
-
-    async fn reconcile_native_turn_start(
-        &self,
-        url: &str,
-        deadline: Instant,
-    ) -> Result<Option<u64>> {
-        while Instant::now() < deadline {
-            match observe_turn_start_until(deadline, self.observe_turn_start(url, true)).await? {
-                Some((_, TurnStart::Started(offset))) => return Ok(Some(offset)),
-                Some((_, TurnStart::Unstarted)) => return Ok(None),
-                Some((_, TurnStart::Terminal)) => {
-                    return Err(Error::unavailable(NATIVE_TURN_START_TERMINAL));
-                }
-                Some((_, TurnStart::Unavailable)) => {}
-                Some((observed_at, TurnStart::ProviderPending(Some(provider_deadline))))
-                    if observed_at < provider_deadline => {}
-                _ => break,
-            }
-            tokio::time::sleep_until((Instant::now() + TURN_RECONNECT_DELAY).min(deadline)).await;
-        }
-        Err(Error::unavailable(PROVIDER_START_TIMEOUT_MESSAGE))
     }
 
     async fn observe_turn_start_with_retry(&self, url: &str) -> Result<TurnStart> {
@@ -2789,6 +2763,29 @@ mod physical_result_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn native_reconciliation_keeps_a_timely_observation_in_flight() {
+        for (preparation, acknowledgement, modern) in [(1, 25, false), (210, 0, true)] {
+            let (result, elapsed) = simulate_native_preparation(
+                Some(Duration::from_secs(preparation)),
+                Duration::from_secs(178),
+                Duration::ZERO,
+                true,
+                StartupReplyDelay::InFlightProviderObservation {
+                    acknowledged_preparation: modern,
+                    admission_delay: Duration::from_secs(acknowledgement),
+                    body_delay: Duration::from_secs(4),
+                },
+            )
+            .await;
+            assert_eq!(result.unwrap(), 0);
+            assert!(
+                elapsed >= Duration::from_secs(preparation + 182),
+                "{elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn native_reconnect_cannot_extend_provider_start_allowance() {
         let (result, elapsed) = simulate_native_preparation(
             Some(Duration::from_secs(1)),
@@ -2934,6 +2931,11 @@ mod physical_result_tests {
         AcknowledgedPreparation,
         Preparation(Duration),
         ProviderObservation(Duration),
+        InFlightProviderObservation {
+            acknowledged_preparation: bool,
+            admission_delay: Duration,
+            body_delay: Duration,
+        },
         ProviderReconnect {
             acknowledged_preparation: bool,
             admission_delay: Duration,
@@ -2975,12 +2977,14 @@ mod physical_result_tests {
         let app = Router::new()
             .route("/runs/{attempt}", post(move || async move {
                 if let StartupReplyDelay::Admission { delay, .. }
+                | StartupReplyDelay::InFlightProviderObservation { admission_delay: delay, .. }
                 | StartupReplyDelay::ProviderReconnect { admission_delay: delay, .. } = reply_delay
                 {
                     tokio::time::sleep(delay).await;
                 }
                 if matches!(reply_delay, StartupReplyDelay::AcknowledgedPreparation
-                    | StartupReplyDelay::ProviderReconnect { acknowledged_preparation: true, .. })
+                    | StartupReplyDelay::ProviderReconnect { acknowledged_preparation: true, .. }
+                    | StartupReplyDelay::InFlightProviderObservation { acknowledged_preparation: true, .. })
                 {
                     return (
                         [("content-type", NATIVE_ADMISSION_CONTENT_TYPE)],
@@ -3038,6 +3042,15 @@ mod physical_result_tests {
                         };
                         return (StatusCode::ACCEPTED, Json(pending)).into_response();
                     }
+                    let delayed_body = if let StartupReplyDelay::InFlightProviderObservation { body_delay, .. } = reply_delay {
+                        if now >= environment_at + TURN_START_TIMEOUT {
+                            // Any replacement GET loses its relay while the original GET holds the result.
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        Some(body_delay)
+                    } else {
+                        None
+                    };
                     let completed = matches!(reply_delay, StartupReplyDelay::ProviderReconnect { completed_at, .. } if now >= started_at + completed_at);
                     let started = if explicit_provider_ready && !completed {
                         json!({
@@ -3047,6 +3060,13 @@ mod physical_result_tests {
                     } else {
                         json!({"offset": 0})
                     };
+                    if let Some(delay) = delayed_body {
+                        let body = Body::from_stream(futures_util::stream::once(async move {
+                            tokio::time::sleep(delay).await;
+                            Ok::<_, std::io::Error>(serde_json::to_vec(&started).unwrap())
+                        }));
+                        return ([("content-type", "application/json")], body).into_response();
+                    }
                     Json(started).into_response()
                 }),
             )

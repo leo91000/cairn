@@ -35,6 +35,23 @@ pub fn defaults() -> Resources {
     }
 }
 
+pub(super) const NATIVE_DISK_BEFORE_ATTEMPT: &str = "nativeDiskBeforeAttempt";
+
+fn remember_native_disk_before_attempt(volume: &mut Value, attempt: &str, disk_mi_b: u64) {
+    if volume["storageMode"] != "native"
+        || volume["materialized"] != true
+        || volume["materializedBy"] == attempt
+        || volume[NATIVE_DISK_BEFORE_ATTEMPT]["attemptId"] == attempt
+    {
+        return;
+    }
+    volume[NATIVE_DISK_BEFORE_ATTEMPT] = json!({
+        "attemptId": attempt,
+        "diskMiB": disk_mi_b,
+        "activeDiskMiB": volume["activeDiskMiB"],
+    });
+}
+
 fn disk_total(volume: &Value, requested: u64, replacing: bool) -> u64 {
     if volume.is_null() || volume["storageMode"] == super::ON_DEMAND {
         let local = volume["diskMiB"]
@@ -1910,6 +1927,7 @@ fn admit(
     }
     let previous = volume["diskMiB"].as_u64().unwrap_or(0);
     let disk = disk_total(&volume, best.resources.disk_mi_b, request.replacing(id));
+    remember_native_disk_before_attempt(&mut volume, attempt, previous);
     volume["diskMiB"] = disk.into();
     let lease_expires_at = now() + RESERVATION_LEASE_MS;
     let automatic = policy(&run["snapshot"]["agent"])["backend"] == "auto";
@@ -2261,6 +2279,9 @@ pub(crate) fn release_with_start_fence(
     let Some(mut volume) = db.get("node-volumes", &volume_id)? else {
         return Ok(());
     };
+    let previous_disk = (volume[NATIVE_DISK_BEFORE_ATTEMPT]["attemptId"] == record.id)
+        .then(|| volume.as_object_mut()?.remove(NATIVE_DISK_BEFORE_ATTEMPT))
+        .flatten();
     if returned_provisional && volume["materializedBy"] == record.id {
         // Keep staged-file cleanup scope without counting a working volume
         // that this controller positively refused to create.
@@ -2270,11 +2291,30 @@ pub(crate) fn release_with_start_fence(
         volume["stagingCleanup"] = true.into();
     }
     if !record.disk_materialized {
-        volume["diskMiB"] = volume["diskMiB"]
-            .as_u64()
-            .unwrap_or(0)
-            .saturating_sub(record.additional_disk_mi_b)
-            .into();
+        if let Some(previous) = previous_disk.filter(|_| volume["materialized"] == true) {
+            volume["diskMiB"] = previous["diskMiB"].clone();
+            volume["activeDiskMiB"] = previous["activeDiskMiB"].clone();
+        } else {
+            let disk_mi_b = volume["diskMiB"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(record.additional_disk_mi_b);
+            volume["diskMiB"] = disk_mi_b.into();
+            if returned_provisional
+                && volume["storageMode"] == "native"
+                && volume["activeDiskMiB"] == record.resources.disk_mi_b
+                && record.additional_disk_mi_b > 0
+            {
+                // Older attempts have no saved measurements. The original
+                // reservation's added backing bounds the retained allowance.
+                volume["activeDiskMiB"] = record
+                    .resources
+                    .disk_mi_b
+                    .saturating_sub(record.additional_disk_mi_b)
+                    .min(disk_mi_b)
+                    .into();
+            }
+        }
     }
     let unused = volume["materialized"] != true
         && volume["stagingCleanup"] != true
@@ -2376,6 +2416,11 @@ fn materialize_in(db: &Db<'_>, mut record: Attempt) -> Result<()> {
     let mut volume = db
         .get("node-volumes", &id)?
         .ok_or_else(|| Error::conflict("Missing disk allocation."))?;
+    let previous = volume["diskMiB"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_sub(record.additional_disk_mi_b);
+    remember_native_disk_before_attempt(&mut volume, &record.id, previous);
     if volume["materialized"] != true {
         volume["materializedBy"] = record.id.clone().into();
     }
@@ -2625,6 +2670,55 @@ mod tests {
             }
             Ok(())
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_unstarted_fence_restores_the_retained_volume_allowance() {
+        use crate::{attempt_fixture::DbAttemptFixture, config::id};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (node, run, owner, attempt) = (id(), id(), id(), id());
+                db.put_node_fixture(&json!({
+                    "id": node, "capabilities": {"backend": "native"},
+                }))?;
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": run, "status": "queued", "trigger": "chat",
+                        "nodeId": node, "executionBackend": "native",
+                    }),
+                    None,
+                )?;
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "runId": run, "nodeId": node, "additionalDiskMiB": 64,
+                    "resources": {"cpu": 1, "memoryMiB": 512, "diskMiB": 128},
+                }))?;
+                let volume_id = format!("{run}:{node}");
+                db.put(
+                    "node-volumes",
+                    &json!({
+                        "id": volume_id, "runId": run, "nodeId": node, "storageMode": "native",
+                        "diskMiB": 128, "activeDiskMiB": 64, "materialized": true,
+                        "materializedBy": owner,
+                    }),
+                )?;
+                materialize_in(db, db.attempt(&attempt)?.unwrap())?;
+                materialize_in(db, db.attempt(&attempt)?.unwrap())?;
+                let after_admission = db.get("node-volumes", &volume_id)?.unwrap();
+                assert_eq!(after_admission["activeDiskMiB"], 128);
+                release_with_start_fence(db, &attempt, true)?;
+                let after_fence = db.get("node-volumes", &volume_id)?.unwrap();
+                assert_eq!(after_fence["materializedBy"], owner);
+                assert_eq!(after_fence["diskMiB"], 64);
+                assert_eq!(after_fence["activeDiskMiB"], 64);
+                assert!(after_fence[NATIVE_DISK_BEFORE_ATTEMPT].is_null());
+                assert_eq!(disk_total(&after_fence, 128, false), 128);
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

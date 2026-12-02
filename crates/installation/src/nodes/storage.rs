@@ -34,9 +34,20 @@ fn record_volume(db: &Db<'_>, run: &str, node: &str, status: &Value) -> Result<(
         return Ok(());
     };
     let mi_b = |key: &str| status[key].as_u64().unwrap_or(0).div_ceil(1_048_576);
+    let active_disk = mi_b("activeLocalBytes");
+    let local_disk = mi_b("localBytes");
     volume["storageMode"] = status["mode"].clone();
-    volume["activeDiskMiB"] = mi_b("activeLocalBytes").into();
-    volume["diskMiB"] = mi_b("localBytes").into();
+    volume["activeDiskMiB"] = active_disk.into();
+    volume["diskMiB"] = local_disk.into();
+    if let Some(provisional) = volume
+        .get_mut(super::placement::NATIVE_DISK_BEFORE_ATTEMPT)
+        .filter(|value| value.is_object())
+    {
+        // A no-start fence can restore this real observation without
+        // subtracting the provisional allocation from measured backing.
+        provisional["activeDiskMiB"] = active_disk.into();
+        provisional["diskMiB"] = local_disk.into();
+    }
     db.put("node-volumes", &volume)?;
     Ok(())
 }

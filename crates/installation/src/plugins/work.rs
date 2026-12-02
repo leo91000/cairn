@@ -658,7 +658,8 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                 };
                 let paused_while_waiting =
                     held == HeldTurn::AwaitingInventory && (chat["paused"] == true || inventory_expired);
-                held.pauses_queue() || paused_while_waiting
+                // The replay tried before admission may have lost its exact turn.
+                held.pauses_queue() || held == HeldTurn::Replay || paused_while_waiting
             } else {
                 false
             };
@@ -1437,6 +1438,101 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_plugin_replay_keeps_the_current_held_turn_paused() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let (mut context, args) = plugin_queue_fixture(&service).await;
+        let first = submit(&service, &context, &args).await.unwrap();
+        let chat = text(&first, "chatId").to_owned();
+        let first = text(&first, "messageId").to_owned();
+        let (old, current) = (id(), id());
+        service
+            .store
+            .transaction({
+                let (chat, old, current) = (chat.clone(), old.clone(), current.clone());
+                let agent = context.connection.agent_id.clone();
+                move |db| {
+                    let agent = db.agent_snapshot(&agent)?.unwrap();
+                    let mut row = db.conversation_boundary(&chat)?.unwrap();
+                    for run in [&old, &current] {
+                        db.add_run_fixture(
+                            &json!({
+                                "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
+                                "executionBackend": "firecracker", "finishedAt": now(),
+                                "nativeProvenanceUnknown": row["nativeProvenanceUnknown"],
+                                "nativePrincipals": row["nativePrincipals"],
+                                "snapshot": {"agent": agent}, "chatExecution": {"messageId": first},
+                            }),
+                            None,
+                        )?;
+                        assert!(held_turn(db, &chat, &db.run(run)?.unwrap())? == HeldTurn::Replay);
+                    }
+                    row["runId"] = json!(old);
+                    row["paused"] = true.into();
+                    db.save_conversation_boundary(&row)?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        let preparation = service.worker.run_preparation_lock(&old).await;
+        let locked = preparation.clone().lock_owned().await;
+        let references = std::sync::Arc::strong_count(&preparation);
+        context.event["payload"]["id"] = json!("stale-replay-submission");
+        let submitting = tokio::spawn({
+            let service = service.clone();
+            async move { submit(&service, &context, &args).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            // Wait until submission has chosen the original turn and is blocked on its lock.
+            while std::sync::Arc::strong_count(&preparation) == references {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        service
+            .store
+            .transaction({
+                let (chat, current) = (chat.clone(), current.clone());
+                move |db| {
+                    let mut row = db.conversation_boundary(&chat)?.unwrap();
+                    row["runId"] = json!(current);
+                    db.save_conversation_boundary(&row)?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        drop(locked);
+
+        let receipt = submitting.await.unwrap().unwrap();
+        assert_eq!(receipt["chatId"], chat);
+        let message = text(&receipt, "messageId").to_owned();
+        service
+            .store
+            .read(move |db| {
+                let conversation = db.conversation(&chat)?.unwrap();
+                assert_eq!(conversation.run_id.as_deref(), Some(current.as_str()));
+                assert!(conversation.paused);
+                assert_eq!(db.run(&old)?.unwrap()["status"], "failed");
+                assert_eq!(db.run(&current)?.unwrap()["status"], "failed");
+                assert_eq!(
+                    db.conversation_message(&chat, &message)?.unwrap().status,
+                    cairn_contracts::MessageStatus::Queued,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
     }
 
     #[tokio::test]

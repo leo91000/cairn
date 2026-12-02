@@ -39,6 +39,59 @@ async fn peer(app: Router) -> (String, tokio::task::AbortHandle) {
     (url, server.abort_handle())
 }
 
+#[tokio::test]
+async fn a_no_start_fence_preserves_a_newer_volume_measurement() {
+    use crate::{
+        attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture, run_fixture::DbRunFixture,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let (node, run, owner, attempt) = (id(), id(), id(), id());
+            db.put_node_fixture(&json!({"id": node, "capabilities": {"backend": "native"}}))?;
+            db.add_run_fixture(
+                &json!({"id": run, "taskId": run, "status": "queued", "nodeId": node}),
+                None,
+            )?;
+            db.put_attempt_fixture(&json!({
+                "id": attempt, "runId": run, "nodeId": node,
+                "additionalDiskMiB": 64, "diskMaterialized": true,
+            }))?;
+            let key = format!("{run}:{node}");
+            db.put(
+                "node-volumes",
+                &json!({
+                    "id": key, "runId": run, "nodeId": node, "storageMode": "native",
+                    "diskMiB": 128, "activeDiskMiB": 128, "materialized": true,
+                    "materializedBy": owner,
+                    (crate::nodes::placement::NATIVE_DISK_BEFORE_ATTEMPT): {
+                        "attemptId": attempt, "diskMiB": 64, "activeDiskMiB": 64,
+                    },
+                }),
+            )?;
+            record_volume(
+                db,
+                &run,
+                &node,
+                &json!({
+                    "mode": "native", "localBytes": 72 * 1_048_576,
+                    "activeLocalBytes": 48 * 1_048_576,
+                }),
+            )?;
+            crate::nodes::placement::release_with_start_fence(db, &attempt, true)?;
+            let volume = db.get("node-volumes", &key)?.unwrap();
+            assert_eq!(volume["diskMiB"], 72);
+            assert_eq!(volume["activeDiskMiB"], 48);
+            assert_eq!(volume["materializedBy"], owner);
+            assert!(volume[crate::nodes::placement::NATIVE_DISK_BEFORE_ATTEMPT].is_null());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 #[test]
 fn missing_native_journal_marks_last_good_metrics_stale_without_zeroing_them() {
     let previous = json!({
