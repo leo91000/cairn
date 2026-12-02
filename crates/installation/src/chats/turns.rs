@@ -461,11 +461,12 @@ pub(crate) fn settle_unconfirmed_retained_input(
     db: &Db<'_>,
     chat_id: &str,
     run: &Value,
-) -> Result<()> {
-    if RunCheckpoint::retained_codex_replay_refused_in(db, run)? {
+) -> Result<bool> {
+    let replay_refused = RunCheckpoint::retained_codex_replay_refused_in(db, run)?;
+    if replay_refused {
         settle_turn(db, chat_id, run)?;
     }
-    Ok(())
+    Ok(replay_refused)
 }
 
 pub(crate) fn returned_key(message: &str) -> String {

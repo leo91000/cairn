@@ -834,6 +834,12 @@ fn retained_credits(
             } else {
                 inventory.mark_unverified(run.clone());
             }
+        } else if super::workspace::workload(state, &run)
+            .and_then(|workload| super::directory::require_fresh(&environment, &root, &workload))
+            .is_err()
+        {
+            // Legacy or ambiguous backing cannot prove that the workspace is absent.
+            inventory.mark_unverified(run.clone());
         }
         if active_only && !direct {
             continue;
@@ -935,6 +941,40 @@ fn retained_credits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_inventory_distinguishes_legacy_and_ambiguous_backing_from_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let empty = crate::config::id();
+        std::fs::create_dir_all(super::super::workspace::directory(state, &empty).unwrap())
+            .unwrap();
+        let mut unverified = HashSet::new();
+        for (marker, control_marker) in [
+            ("lazy/journal-v2.sqlite", None),
+            ("resize-source/lazy/journal-v2.sqlite", None),
+            ("", Some("block-initialized")),
+        ] {
+            let run = crate::config::id();
+            let control = super::super::workspace::directory(state, &run).unwrap();
+            std::fs::create_dir_all(&control).unwrap();
+            if let Some(marker) = control_marker {
+                std::fs::write(control.join(marker), b"initialized").unwrap();
+            } else {
+                let saved = crate::storage::environment::directory(state, &run).unwrap();
+                let journal = saved.join(marker);
+                std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+                std::fs::write(journal, b"retained journal").unwrap();
+            }
+            unverified.insert(run);
+        }
+        let inventory = retained_credits(state, &HashSet::new(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inventory.unverified, unverified);
+        assert!(inventory.workspace_attempts.is_empty());
+        assert!(!inventory.workspace_inventory_truncated);
+    }
 
     #[test]
     fn queued_reclamation_measures_the_requested_prefix_before_unrelated_workspaces() {
@@ -1355,6 +1395,7 @@ mod tests {
             .await
             .unwrap();
         assert!(sample.retained_bytes[&run] > 0);
+        assert!(sample.unverified_retained_workspaces.contains(&run));
         assert!(
             !sample
                 .retained_workspace_attempts
@@ -1397,7 +1438,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!negotiated.retained_bytes.contains_key(&run));
-        assert!(!negotiated.unverified_retained_workspaces.contains(&run));
+        assert!(negotiated.unverified_retained_workspaces.contains(&run));
         drop(disk);
         let original = directory.with_file_name("previous");
         std::fs::rename(&directory, &original).unwrap();

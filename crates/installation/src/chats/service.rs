@@ -188,11 +188,10 @@ impl Service {
             }
             let id = chat.id.clone();
             if let Some(run) = run.as_ref().filter(|run| {
-                run["executionBackend"] == "native"
-                    && matches!(
-                        RunStatus::of(run),
-                        Some(RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled)
-                    )
+                matches!(
+                    RunStatus::of(run),
+                    Some(RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled)
+                )
             }) {
                 let ended = run.clone();
                 let pending = self

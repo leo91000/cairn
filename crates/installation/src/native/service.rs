@@ -471,13 +471,16 @@ impl Controller {
             let event = tokio::select! { () = stop.cancelled() => return Ok(()), event = events.recv() => event };
             match event {
                 Some(EnvironmentEvent::TurnStarted { turn_id }) => {
+                    let observed_at = tokio::time::Instant::now();
                     let _log = self.log_lock.lock().await;
                     let length = match tokio::fs::metadata(self.file(id, "log")).await {
                         Ok(metadata) => metadata.len(),
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
                         Err(error) => return Err(error.into()),
                     };
-                    control.begin(&turn_id, length).await?;
+                    control
+                        .begin_observed(&turn_id, length, observed_at)
+                        .await?;
                 }
                 Some(EnvironmentEvent::Output { stderr, data, .. }) => {
                     let bytes = STANDARD.decode(data).map_err(Error::internal)?;

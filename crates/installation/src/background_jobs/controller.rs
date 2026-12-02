@@ -150,11 +150,14 @@ struct State {
 }
 
 impl State {
-    fn provider_elapsed_ms(&self, turn: &str) -> Option<u64> {
+    fn provider_elapsed_ms(&self, turn: &str, observed_at: Instant) -> Option<u64> {
         self.provider_ready_at
             .as_ref()
             .filter(|(ready_turn, _)| ready_turn == turn)
-            .map(|(_, ready_at)| u64::try_from(ready_at.elapsed().as_millis()).unwrap_or(u64::MAX))
+            .map(|(_, ready_at)| {
+                u64::try_from(observed_at.saturating_duration_since(*ready_at).as_millis())
+                    .unwrap_or(u64::MAX)
+            })
     }
 }
 
@@ -559,6 +562,15 @@ impl Control {
     }
 
     pub async fn begin(&self, turn: &str, offset: u64) -> Result<()> {
+        self.begin_observed(turn, offset, Instant::now()).await
+    }
+
+    pub(crate) async fn begin_observed(
+        &self,
+        turn: &str,
+        offset: u64,
+        observed_at: Instant,
+    ) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.failure.is_some() || state.generation.is_none() {
             return Err(Error::conflict("Environment is not active."));
@@ -572,7 +584,7 @@ impl Control {
         if state.starts.len() >= 4096 {
             return Err(Error::too_many_requests("Environment turn limit reached."));
         }
-        let provider_elapsed_ms = state.provider_elapsed_ms(turn);
+        let provider_elapsed_ms = state.provider_elapsed_ms(turn, observed_at);
         state
             .starts
             .insert(turn.into(), (offset, provider_elapsed_ms));
@@ -689,7 +701,7 @@ impl Control {
             return Ok(TurnStart::Preparing);
         }
         Ok(TurnStart::WaitingForProvider(
-            state.provider_elapsed_ms(turn),
+            state.provider_elapsed_ms(turn, Instant::now()),
         ))
     }
 
@@ -805,6 +817,26 @@ mod tests {
                 assert!(request.await.unwrap().is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn authenticated_turn_start_excludes_log_publication_delay() {
+        let control = Control::for_plan(serde_json::json!({"id": "attempt"}));
+        let (manager, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        let dispatch = Instant::now() - Duration::from_secs(181);
+        let observed_at = dispatch + Duration::from_secs(179);
+        control.state.lock().await.provider_ready_at = Some(("turn".into(), dispatch));
+        control
+            .begin_observed("turn", 23, observed_at)
+            .await
+            .unwrap();
+        assert!(matches!(
+            control.read_turn_start("turn").await.unwrap(),
+            TurnStart::Started { offset: 23, provider_elapsed_ms: Some(elapsed) }
+                if elapsed == 179_000
+        ));
     }
 
     #[tokio::test]

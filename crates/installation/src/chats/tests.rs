@@ -1292,6 +1292,31 @@ async fn legacy_retained_settlement_cleans_the_inbox_before_dispatch() {
 }
 
 #[tokio::test]
+async fn coding_agent_switch_does_not_offer_replay_of_uncertain_native_input() {
+    let root = tempfile::tempdir().unwrap();
+    let service = retained_steering_fixture(root.path(), false).await;
+    service
+        .store
+        .transaction(|db| {
+            db.change_run(
+                "run",
+                crate::runs::RunChanges {
+                    error: Some(Some(
+                        "You've hit your usage limit. Upgrade or try again later.".into(),
+                    )),
+                    ..Default::default()
+                },
+            )?;
+            let run = db.run("run")?.unwrap();
+            assert!(RunCheckpoint::retained_codex_replay_refused_in(db, &run)?);
+            assert!(!super::coding_agent::provider_blocked(db, &run)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn initial_native_codex_session_failure_settles_claimed_input_before_confirmation() {
     use crate::conversation_writers::{EntryWriter, record_message};
 
