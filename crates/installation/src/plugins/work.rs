@@ -329,6 +329,11 @@ fn held_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<HeldTurn> {
             return Ok(HeldTurn::AwaitingInventory);
         }
     }
+    if chat.paused
+        && crate::conversation_lifecycle::queued_plugin_inventory_pause(db, chat_id, run)?
+    {
+        return Ok(HeldTurn::Pause);
+    }
     let run_id = text(run, "id");
     let message_held =
         crate::chats::turn_held(db, chat_id, run)? && !crate::chats::turn_returned(db, run_id)?;
@@ -1236,12 +1241,7 @@ mod tests {
     use crate::run_fixture::DbRunFixture;
     use crate::{common::attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 
-    #[tokio::test]
-    async fn plugin_messages_respect_a_restart_or_retirement_pause() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::common::config(root.path()))
-            .await
-            .unwrap();
+    async fn plugin_queue_fixture(service: &Service) -> (Context, Value) {
         let mut connection = Connection::draft(&id(), "fixture", json!({}), Vec::new());
         let settings = serde_json::from_value(json!({
             "name": "Fixture agent", "provider": "codex",
@@ -1267,7 +1267,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let mut context = Context {
+        let context = Context {
             management: None,
             package_digest: None,
             link: None,
@@ -1284,6 +1284,108 @@ mod tests {
             connection,
         };
         let args = json!({ "thread": "fixture-thread", "text": "A fixture message" });
+        (context, args)
+    }
+
+    #[tokio::test]
+    async fn later_plugin_input_preserves_an_expired_inventory_pause() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let (mut context, args) = plugin_queue_fixture(&service).await;
+        let first = submit(&service, &context, &args).await.unwrap();
+        let chat = text(&first, "chatId").to_owned();
+        let initial = text(&first, "messageId").to_owned();
+        let (run, node) = (id(), id());
+        service
+            .store
+            .transaction({
+                let (chat, run, node) = (chat.clone(), run.clone(), node.clone());
+                move |db| {
+                    db.put_node_fixture(&json!({
+                        "id": node, "runtimeId": crate::nodes::component_runtime(),
+                        "capabilities": {"backend": "native"},
+                    }))?;
+                    db.add_run_fixture(
+                        &json!({
+                            "id": run, "taskId": chat, "status": "failed", "trigger": "chat",
+                            "finishedAt": now() - 120_000, "executionBackend": "native", "nodeId": node,
+                            "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                            "snapshot": {"agent": {"provider": "codex"}},
+                            "chatExecution": {"messageId": initial},
+                        }),
+                        None,
+                    )?;
+                    let mut row = db.conversation_boundary(&chat)?.unwrap();
+                    row["runId"] = json!(run);
+                    db.save_conversation_boundary(&row)?;
+                    let mut message = db.conversation_message(&chat, &initial)?.unwrap();
+                    message.status = cairn_contracts::MessageStatus::Delivered;
+                    db.save_message(&message)?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        context.event["payload"]["id"] = json!("while-inventory-unavailable");
+        let older = submit(&service, &context, &args).await.unwrap();
+        let older = text(&older, "messageId").to_owned();
+        service
+            .store
+            .transaction({
+                let chat = chat.clone();
+                move |db| {
+                    let key = format!("plugin-retained-inventory:{chat}");
+                    let mut wait = db.kv(&key)?.unwrap();
+                    wait["deadlineAt"] = json!(0);
+                    db.set(&key, &wait, None)?;
+                    assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                    assert!(db.conversation(&chat)?.unwrap().paused);
+
+                    let mut node = db.node_boundary(&node)?.unwrap();
+                    crate::nodes::disk_capacity::report(db, &mut node, &json!({
+                        "protocol": 1, "capturedAt": now(),
+                        "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                        "stamp": {"bootId": "fixture", "bootMs": 1}, "retainedWorkspaceAttempts": {},
+                    }))?;
+                    db.put_node_fixture(&node)?;
+                    let run = db.run(&run)?.unwrap();
+                    let conversation = db.conversation(&chat)?.unwrap();
+                    assert!(!crate::conversation_lifecycle::retained_session_verification_pending(
+                        db, &conversation, &run
+                    )?);
+                    assert!(!crate::chats::turn_held(db, &chat, &run)?);
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        context.event["payload"]["id"] = json!("after-inventory-timeout");
+        let later = submit(&service, &context, &args).await.unwrap();
+        assert_eq!(later["chatId"], chat);
+        service
+            .store
+            .transaction(move |db| {
+                assert!(db.conversation(&chat)?.unwrap().paused);
+                assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                crate::chats::pause_in(db, &chat, false)?;
+                assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn plugin_messages_respect_a_restart_or_retirement_pause() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let (mut context, args) = plugin_queue_fixture(&service).await;
         let first = submit(&service, &context, &args).await.unwrap();
         let chat_id = text(&first, "chatId").to_owned();
         let run_id = id();
