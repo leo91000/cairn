@@ -187,6 +187,27 @@ impl Service {
                 continue;
             }
             let id = chat.id.clone();
+            if let Some(run) = run.as_ref().filter(|run| {
+                run["executionBackend"] == "native"
+                    && matches!(
+                        RunStatus::of(run),
+                        Some(RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled)
+                    )
+            }) {
+                let ended = run.clone();
+                let pending = self
+                    .store
+                    .read(move |db| retained_inbox_cleanup_pending(db, &ended))
+                    .await?;
+                if pending {
+                    self.clear_settled_turn_inbox(run).await?;
+                    let ended = run.clone();
+                    self.store
+                        .transaction(move |db| finish_retained_inbox_cleanup(db, &ended))
+                        .await?;
+                    continue;
+                }
+            }
             if let Some(run) = run.as_ref().filter(|run| needs_attention(&chat, Some(run))) {
                 self.chat_cancel_wait(&id).await?;
                 // Read first: an idle failed conversation needs no writer on each tick.
@@ -203,22 +224,7 @@ impl Service {
                         .await?;
                     // No turn runs now: steering returned to its author must not wait in the
                     // inbox for the next turn's process.
-                    let directory = self
-                        .config
-                        .data_dir
-                        .join("runs")
-                        .join(text(run, "id"))
-                        .join("chat-input");
-                    if tokio::fs::try_exists(&directory).await.unwrap_or(false) {
-                        side_questions::publish_inbox(
-                            &self.store,
-                            text(run, "id"),
-                            "",
-                            &directory,
-                            Vec::new(),
-                        )
-                        .await?;
-                    }
+                    self.clear_settled_turn_inbox(run).await?;
                     continue;
                 }
                 if chat.paused {
@@ -270,6 +276,21 @@ impl Service {
                     .transaction(move |db| preparation_failed(db, &chat, error))
                     .await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Remove old steering before another turn can read the inbox.
+    async fn clear_settled_turn_inbox(&self, run: &Value) -> Result<()> {
+        let run_id = text(run, "id");
+        let directory = self
+            .config
+            .data_dir
+            .join("runs")
+            .join(run_id)
+            .join("chat-input");
+        if tokio::fs::try_exists(&directory).await? {
+            side_questions::publish_inbox(&self.store, run_id, "", &directory, Vec::new()).await?;
         }
         Ok(())
     }

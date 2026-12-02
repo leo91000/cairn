@@ -343,16 +343,16 @@ pub(crate) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
 /// Returns a person's unsent messages to them instead of replaying them, and holds the rest
 /// behind a pause, queued again. The run is read again here: a manual resume since the
 /// tick read it keeps its message.
-pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<()> {
+pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<bool> {
     let Some(run) = db.run(text(ended, "id"))? else {
-        return Ok(());
+        return Ok(false);
     };
     if run["status"] != ended["status"]
         || run["finishedAt"] != ended["finishedAt"]
         || run["chatExecution"]["messageId"] != ended["chatExecution"]["messageId"]
         || settled(db, &run)?
     {
-        return Ok(());
+        return Ok(false);
     }
     let turn = run["chatExecution"]["messageId"].as_str();
     let unsent = unsent(db, chat_id, &run)?;
@@ -404,6 +404,31 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
         message.status = MessageStatus::Cancelled;
         db.save_message(&message)?;
     }
+    Ok(true)
+}
+
+fn retained_inbox_cleanup_key(run: &Value) -> String {
+    format!("turn-retained-inbox-cleanup:{}", text(run, "id"))
+}
+
+fn retained_inbox_cleanup_turn(run: &Value) -> Value {
+    json!({
+        "finishedAt": run["finishedAt"],
+        "messageId": run["chatExecution"]["messageId"],
+    })
+}
+
+pub(super) fn retained_inbox_cleanup_pending(db: &Db<'_>, run: &Value) -> Result<bool> {
+    Ok(
+        db.kv(&retained_inbox_cleanup_key(run))?.as_ref()
+            == Some(&retained_inbox_cleanup_turn(run)),
+    )
+}
+
+pub(super) fn finish_retained_inbox_cleanup(db: &Db<'_>, run: &Value) -> Result<()> {
+    if retained_inbox_cleanup_pending(db, run)? {
+        db.delete(&retained_inbox_cleanup_key(run))?;
+    }
     Ok(())
 }
 
@@ -412,8 +437,13 @@ pub(crate) fn settle_unconfirmed_retained_input(
     chat_id: &str,
     run: &Value,
 ) -> Result<()> {
-    if RunCheckpoint::retained_codex_replay_refused_in(db, run)? {
-        settle_turn(db, chat_id, run)?;
+    if RunCheckpoint::retained_codex_replay_refused_in(db, run)? && settle_turn(db, chat_id, run)? {
+        // Resume can settle SQLite before the scheduler clears the old inbox.
+        db.set(
+            &retained_inbox_cleanup_key(run),
+            &retained_inbox_cleanup_turn(run),
+            None,
+        )?;
     }
     Ok(())
 }
@@ -545,6 +575,11 @@ pub(super) fn continue_run(
     {
         return Err(Error::conflict(
             crate::conversation_lifecycle::UNCONFIRMED_RETAINED_INPUT,
+        ));
+    }
+    if retained_inbox_cleanup_pending(db, run)? {
+        return Err(Error::conflict(
+            "Previous chat input is still being cleared.",
         ));
     }
     let provider = Provider::of_run(snapshot)?;
@@ -798,6 +833,7 @@ pub(super) fn launch_turn(
         // this conversation again. Its poll may be behind the scheduler.
         if crate::environment_expiration::pending(db, run_id)?
             || RunCheckpoint::awaiting_native_retirement_in(db, run_id)?
+            || retained_inbox_cleanup_pending(db, run)?
             || (run["status"] == RunStatus::Succeeded
                 && RunCheckpoint::held_deadline_elapsed_in(db, run_id, now())?)
         {
