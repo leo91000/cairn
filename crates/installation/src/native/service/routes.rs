@@ -516,7 +516,11 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                         .await
                 {
                     return Ok(if starting {
-                        Json(json!({ "offset": receipt.log_start })).into_response()
+                        Json(json!({
+                            "offset": receipt.log_start,
+                            (crate::runner::NATIVE_TURN_STOPPED): true,
+                        }))
+                        .into_response()
                     } else {
                         Json(receipt).into_response()
                     });

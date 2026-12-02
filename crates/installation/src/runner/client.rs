@@ -1,7 +1,7 @@
 //! Guest-side `runner` client: starts an attempt and relays its output and exit.
 use super::{
     CONTROLLER_INTERRUPTED, NATIVE_ADMISSION_CONTENT_TYPE, NATIVE_PREPARATION_PENDING,
-    NATIVE_PROVIDER_ELAPSED_MS, NATIVE_PROVIDER_READY,
+    NATIVE_PROVIDER_ELAPSED_MS, NATIVE_PROVIDER_READY, NATIVE_TURN_STOPPED,
 };
 use crate::{
     background_jobs::controller::{ANTIGRAVITY_TURN_NOT_ADMITTED, TURN_RECEIPT_TERMINAL},
@@ -99,6 +99,7 @@ enum TurnStart {
     ProviderPending(Option<Instant>),
     ProviderOverdue,
     Started(u64),
+    Stopped(u64),
     Unstarted,
 }
 
@@ -479,6 +480,7 @@ impl Controller {
             (TurnStartPhase::Unconfirmed, post_ack_deadline)
         };
         let mut retained_stop = None;
+        let mut stop_receipt_only = false;
         let mut active_stop_until = None;
         let mut delay = Duration::ZERO;
         loop {
@@ -556,25 +558,39 @@ impl Controller {
                     observation.await
                 }
             })
-            .await?;
+            .await;
+            let observed = match observed {
+                Err(_) if stop_receipt_only => Some((Instant::now(), TurnStart::Unavailable)),
+                observed => observed?,
+            };
             let Some((observed_at, observation)) = observed else {
                 if !stopping && drain.is_some_and(CancellationToken::is_cancelled) {
                     continue;
                 }
-                if retained && observing_native_provider && retained_stop.is_none() {
+                let unconfirmed = matches!(phase, TurnStartPhase::Unconfirmed);
+                if retained
+                    && native
+                    && (observing_native_provider || unconfirmed)
+                    && retained_stop.is_none()
+                {
                     // The manager stops retained turns separately. A short
                     // read-only drain preserves their exact Stop receipt.
                     retained_stop = Some((
                         Instant::now() + ANTIGRAVITY_STOP_DRAIN,
                         PROVIDER_START_TIMEOUT_MESSAGE,
                     ));
+                    // A late active observation cannot confirm a turn whose
+                    // provider readiness was never observed before the cutoff.
+                    stop_receipt_only = unconfirmed;
                     continue;
                 }
                 return Err(timed_out());
             };
             match observation {
-                TurnStart::Started(offset) => return Ok(Some(offset)),
+                TurnStart::Stopped(offset) => return Ok(Some(offset)),
                 TurnStart::Unstarted => return Ok(None),
+                _ if stop_receipt_only => {}
+                TurnStart::Started(offset) => return Ok(Some(offset)),
                 TurnStart::Terminal if retained => {
                     retained_stop.get_or_insert((
                         observed_at + ANTIGRAVITY_STOP_DRAIN,
@@ -799,7 +815,13 @@ impl Controller {
         }
         started["offset"]
             .as_u64()
-            .map(TurnStart::Started)
+            .map(|offset| {
+                if native && started[NATIVE_TURN_STOPPED] == true {
+                    TurnStart::Stopped(offset)
+                } else {
+                    TurnStart::Started(offset)
+                }
+            })
             .ok_or_else(|| Error::bad("Invalid turn start cursor."))
     }
 
@@ -2434,6 +2456,100 @@ mod physical_result_tests {
     #[tokio::test]
     async fn retained_native_stop_at_provider_deadline_keeps_a_fixed_drain_limit() {
         observe_provider_deadline_stop(true, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retained_native_stop_before_provider_readiness_drains_the_exact_receipt() {
+        for (late_reply, expected) in [
+            (
+                (
+                    StatusCode::CONFLICT,
+                    json!({ "code": ANTIGRAVITY_TURN_NOT_ADMITTED }),
+                ),
+                None,
+            ),
+            (
+                (
+                    StatusCode::OK,
+                    json!({ "offset": 17, (NATIVE_TURN_STOPPED): true }),
+                ),
+                Some(17),
+            ),
+        ] {
+            let result = observe_unconfirmed_retained_stop(late_reply).await;
+            assert_eq!(result.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retained_native_stop_before_provider_readiness_preserves_the_timeout_without_receipt()
+    {
+        for late_reply in [
+            (StatusCode::OK, json!({ "offset": 17 })),
+            (StatusCode::CONFLICT, json!({})),
+        ] {
+            let result = observe_unconfirmed_retained_stop(late_reply).await;
+            assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+        }
+    }
+
+    async fn observe_unconfirmed_retained_stop(
+        late_reply: (StatusCode, Value),
+    ) -> Result<Option<u64>> {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let pending = Arc::new(Notify::new());
+        let receipt_ready = Arc::new(AtomicBool::new(false));
+        let app = Router::new().route(
+            "/start",
+            get({
+                let pending = pending.clone();
+                let reply_ready = receipt_ready.clone();
+                move || {
+                    let pending = pending.clone();
+                    let reply_ready = reply_ready.clone();
+                    let (status, reply) = late_reply.clone();
+                    async move {
+                        if !reply_ready.load(Ordering::Acquire) {
+                            pending.notify_one();
+                            return std::future::pending().await;
+                        }
+                        (status, Json(reply)).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let url = format!("{}/start", controller.url);
+        let cutoff = Instant::now() + TURN_START_TIMEOUT;
+        let observe =
+            controller.wait_for_turn_start(&url, true, AntigravityStopObservation::Retained, None);
+        let publish_stop = async {
+            pending.notified().await;
+            let receipt_at = cutoff + ANTIGRAVITY_STOP_POLL;
+            tokio::time::advance(receipt_at.saturating_duration_since(Instant::now())).await;
+            receipt_ready.store(true, Ordering::Release);
+        };
+        tokio::pin!(observe);
+        let result = tokio::select! {
+            result = &mut observe => result,
+            () = publish_stop => {
+                tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN + 4 * ANTIGRAVITY_STOP_POLL, observe)
+                    .await
+                    .expect("The retained Stop observation must keep a fixed deadline")
+            }
+        };
+        server.abort();
+        result
     }
 
     async fn observe_provider_deadline_stop(retained: bool, publish_receipt: bool) {
