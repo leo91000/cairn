@@ -479,6 +479,35 @@ test('a focused setting survives scroll anchoring when the editor narrows', asyn
   await expectUncovered(field)
 })
 
+for (const label of ['Automatic compaction threshold', 'Web search']) {
+  test(`${label} stays reachable when the editor gets wider and shorter`, async ({ page, workspace }) => {
+    await page.setViewportSize({ width: 240, height: 640 })
+    await save(workspace, 'model_context_window = 200000\n')
+    await page.goto(workspacePath('/settings/coding-agents/codex'))
+    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+    await page.evaluate(async () => {
+      await document.fonts.ready
+    })
+    const field = page.getByLabel(label, { exact: true })
+    await field.focus()
+    await field.evaluate(async (control) => {
+      const scrollport = control.closest('.page')!
+      const bounds = control.getBoundingClientRect()
+      const scrolled = new Promise<void>((resolve) => {
+        scrollport.addEventListener('scroll', () => resolve(), { once: true })
+      })
+      scrollport.scrollTop += bounds.top + bounds.height / 2 - scrollport.getBoundingClientRect().bottom + 6
+      await scrolled
+    })
+    await expectUncovered(field)
+
+    await page.setViewportSize({ width: 360, height: 380 })
+    await expect(field).toBeFocused()
+    await expectUncovered(field)
+  })
+}
+
 test('a focused native editor stays accessible when the save actions wrap', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 640 })
   await page.goto(workspacePath('/settings/coding-agents/codex'))
@@ -607,7 +636,15 @@ test.describe('detached configuration keyboard actions', () => {
     await scrollport.evaluate((element) => {
       element.scrollTop = 500
     })
-    await page.getByText('Unsaved changes', { exact: true }).click()
+    const status = page.getByText('Unsaved changes', { exact: true })
+    await status.click()
+    await page.keyboard.press('Tab')
+    await expect(page.getByRole('button', { name: 'Discard', exact: true })).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(button).toBeFocused()
+    await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBe(500)
+
+    await status.click()
     await page.keyboard.press('PageDown')
     await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(500)
 

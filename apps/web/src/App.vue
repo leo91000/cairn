@@ -121,6 +121,7 @@ watch(() => [state.installationRole, route.path], () => {
 
 const configurationActions = computed(() => route.meta.configurationActions === true)
 const main = ref<HTMLElement>()
+let configurationScrollAnchor: string | undefined
 const touchScrollThreshold = 8
 let actionTouch: {
   id: number
@@ -148,7 +149,7 @@ function scrollFromConfigurationWheel(event: WheelEvent) {
 
 function scrollFromConfigurationKey(event: KeyboardEvent) {
   const scroller = main.value
-  if (!scroller || event.defaultPrevented)
+  if (!scroller || event.defaultPrevented || event.isComposing)
     return
 
   const {
@@ -159,7 +160,8 @@ function scrollFromConfigurationKey(event: KeyboardEvent) {
     shiftKey,
   } = event
   const arrow = key === 'ArrowUp' || key === 'ArrowDown'
-  const page = key === 'PageUp' || key === 'PageDown'
+  const space = key === ' ' && event.target === document.body
+  const page = key === 'PageUp' || key === 'PageDown' || space
   const boundary = key === 'Home' || key === 'End'
   if (!arrow && !page && !boundary)
     return
@@ -168,7 +170,8 @@ function scrollFromConfigurationKey(event: KeyboardEvent) {
   const chromium = navigator.vendor === 'Google Inc.'
   const firefox = navigator.vendor === ''
   const firefoxOnMac = firefox && modifier === '⌘'
-  const backwards = key === 'ArrowUp' || key === 'PageUp' || key === 'Home'
+  const backwards = key === 'ArrowUp' || key === 'PageUp' || key === 'Home' || (space && shiftKey)
+  const shiftPage = shiftKey && !altKey && !ctrlKey && !metaKey && (space || (firefox && page))
   const edge = backwards ? scroller.scrollTop : scroller.scrollHeight
   const viewport = scroller.clientHeight * 0.9
   const line = webkit ? 75 : 40
@@ -191,7 +194,7 @@ function scrollFromConfigurationKey(event: KeyboardEvent) {
     else if (ctrlKey && !altKey && !metaKey && !shiftKey && ((firefox && !firefoxOnMac && (arrow || boundary)) || (chromium && boundary))) {
       distance = edge
     }
-    else if (!(firefox && page && shiftKey && !altKey && !ctrlKey && !metaKey)) {
+    else if (!shiftPage) {
       return
     }
   }
@@ -200,21 +203,15 @@ function scrollFromConfigurationKey(event: KeyboardEvent) {
   scroller.scrollBy(0, backwards ? -distance : distance)
 }
 
-function restoreConfigurationScrollFocus() {
-  const scrollport = main.value
-  if (scrollport && scrollport.ownerDocument.activeElement === scrollport.ownerDocument.body)
-    scrollport.focus({ preventScroll: true })
-}
-
-function restoreConfigurationFocusAfterDisable(event: FocusEvent) {
-  const action = event.target
-  if (event.relatedTarget || !(action instanceof HTMLButtonElement))
+function recordConfigurationScrollAnchor(event: FocusEvent | PointerEvent) {
+  const target = event.target
+  if (!(target instanceof Element) || (event.type === 'focusin' && target === document.body))
     return
 
-  void nextTick(() => {
-    if (action.disabled)
-      restoreConfigurationScrollFocus()
-  })
+  // Keep the browser's Tab starting point in the detached row when focus falls to body.
+  configurationScrollAnchor = configurationActions.value && target.closest('#coding-configuration-actions')
+    ? route.fullPath
+    : undefined
 }
 
 function beginConfigurationSwipe(event: TouchEvent) {
@@ -358,6 +355,8 @@ function visible() {
 
 onMounted(async () => {
   document.addEventListener('keydown', key)
+  document.addEventListener('focusin', recordConfigurationScrollAnchor)
+  document.addEventListener('pointerdown', recordConfigurationScrollAnchor, true)
   document.addEventListener('visibilitychange', visible)
   usableTimer = window.setInterval(visible, USABLE_REFRESH_MS)
 
@@ -373,11 +372,14 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   stopConfigurationFlick()
   document.removeEventListener('keydown', key)
+  document.removeEventListener('focusin', recordConfigurationScrollAnchor)
+  document.removeEventListener('pointerdown', recordConfigurationScrollAnchor, true)
   document.removeEventListener('visibilitychange', visible)
   window.clearInterval(usableTimer)
 })
 
 watch(() => route.fullPath, () => {
+  configurationScrollAnchor = undefined
   paletteOpen.value = false
 })
 
@@ -399,7 +401,11 @@ function key(event: KeyboardEvent) {
     return
   }
 
-  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || typingTarget(event.target) || document.querySelector('dialog[open]'))
+  const dialogOpen = !!document.querySelector('dialog[open]')
+  if (event.target === document.body && configurationScrollAnchor === route.fullPath && !dialogOpen)
+    scrollFromConfigurationKey(event)
+
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || typingTarget(event.target) || dialogOpen)
     return
   const letter = event.key.toLowerCase()
   if (chord && Date.now() - chord < 1200) {
@@ -553,7 +559,6 @@ function openShortcuts() {
     >
       <div
         ref="main"
-        :tabindex="configurationActions ? -1 : undefined"
         class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
         :class="{
           'page-fil': filPage,
@@ -562,6 +567,8 @@ function openShortcuts() {
           'flex overflow-hidden': filWorkspace,
           'page-chat': route.path.startsWith('/chats'),
           'page-default': !filPage && !route.path.startsWith('/chats'),
+          // Configuration manages its focused controls across changes to the scrollport.
+          '[overflow-anchor:none]': configurationActions,
           // These editors own the spacing around their sticky save bar.
           'page-flush': route.path.startsWith('/agents/') || (route.path.startsWith('/mcps/') && route.path !== '/mcps/callback') || route.path.startsWith('/settings/coding-agents/'),
         }"
@@ -623,8 +630,6 @@ function openShortcuts() {
         class="mx-auto w-full max-w-340 shrink-0 px-9 tablet:px-6 phone:px-3"
         @wheel="scrollFromConfigurationWheel"
         @keydown="scrollFromConfigurationKey"
-        @click="restoreConfigurationScrollFocus"
-        @focusout="restoreConfigurationFocusAfterDisable"
         @touchstart.passive="beginConfigurationSwipe"
         @touchmove="moveConfigurationSwipe"
         @touchend="endConfigurationSwipe"
