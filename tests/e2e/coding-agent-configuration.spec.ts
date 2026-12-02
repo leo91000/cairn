@@ -416,6 +416,32 @@ for (const [width, compactHeight, fieldTop] of [[360, 150, null], [200, 190, 36]
   })
 }
 
+test('a slightly clipped focused setting stays in view after resizing', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const field = page.getByLabel('Context window', { exact: true })
+  await field.fill('1000000')
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
+  await field.focus()
+  await field.evaluate(async (control) => {
+    const scrollport = control.closest('.page')!
+    const scrolled = new Promise<void>((resolve) => {
+      scrollport.addEventListener('scroll', () => resolve(), { once: true })
+    })
+    scrollport.scrollTop += control.getBoundingClientRect().bottom - scrollport.getBoundingClientRect().bottom - 2
+    await scrolled
+  })
+  await expectUncovered(field)
+
+  await page.setViewportSize({ width: 360, height: 580 })
+  await expect(field).toBeFocused()
+  await expectUncovered(field)
+})
+
 test('a focused Save button stays visible when compact actions wrap', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 100 })
   await save(workspace, 'model_context_window = 200000\n')
@@ -536,6 +562,33 @@ test('pressing the exposed part of a setting reset at the scroll edge activates 
 isolatedWorkspaceTest.describe('desktop configuration actions', () => {
   isolatedWorkspaceTest.use({ viewport: { width: 900, height: 720 }, isMobile: false, hasTouch: false })
 
+  isolatedWorkspaceTest('macOS Firefox scroll shortcuts work from the detached save row', async ({ page, workspace }) => {
+    await page.addInitScript(() => Object.defineProperties(navigator, {
+      platform: { value: 'MacIntel' },
+      vendor: { value: '' },
+    }))
+    await save(workspace, 'model_context_window = 200000\n')
+    await page.goto(workspacePath('/settings/coding-agents/codex'))
+    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    const actions = page.locator('#coding-configuration-actions')
+    const button = actions.getByRole('button', { name: 'Save configuration', exact: true })
+    await expect(button).toBeEnabled()
+    await button.focus()
+    const scroller = page.locator('.page')
+    const scrollTop = () => scroller.evaluate(element => element.scrollTop)
+    const bottom = await scroller.evaluate(element => element.scrollHeight - element.clientHeight)
+    await scroller.evaluate(element => element.scrollTo(0, 500))
+
+    await page.keyboard.press('Alt+ArrowDown')
+    await expect.poll(scrollTop).toBeGreaterThan(500)
+    expect(await scrollTop()).toBeLessThan(bottom)
+    await page.keyboard.press('Meta+ArrowDown')
+    await expect.poll(scrollTop).toBe(bottom)
+    await page.keyboard.press('Meta+ArrowUp')
+    await expect.poll(scrollTop).toBe(0)
+    await expect(button).toBeFocused()
+  })
+
   isolatedWorkspaceTest('wheel and navigation keys scroll the editor from the save row', async ({ page, workspace, browserName }) => {
     await save(workspace, 'model_context_window = 200000\n')
     const agent = await workspace.api('/api/agents', 'POST', {
@@ -598,11 +651,15 @@ isolatedWorkspaceTest.describe('desktop configuration actions', () => {
       await expect.poll(scrollTop).toBeGreaterThan(500)
 
       await saved.click()
-      for (const key of ['PageDown', 'ArrowDown', 'Space', 'End']) {
+      for (const key of ['PageDown', 'ArrowDown', 'Space']) {
         await scrollToMiddle()
         await page.keyboard.press(key)
         await expect.poll(scrollTop).toBeGreaterThan(500)
       }
+
+      const bottom = await scroller.evaluate(element => element.scrollHeight - element.clientHeight)
+      await page.keyboard.press('End')
+      await expect.poll(scrollTop).toBe(bottom)
 
       await scrollToMiddle()
       await page.keyboard.press('Shift+Space')

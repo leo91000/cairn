@@ -322,10 +322,15 @@ function atScrollPosition(scrollport: Element, position: number) {
   return Math.abs(scrollport.scrollTop - Math.min(position, scrollport.scrollHeight - scrollport.clientHeight)) < 1
 }
 
-function editorFocusVisible(scrollport: Element, control: HTMLElement) {
+function editorFocusVisible(scrollport: Element, control: HTMLElement, visibility: 'center' | 'whole') {
   const top = scrollport.getBoundingClientRect().top + scrollport.clientTop
+  const bottom = top + scrollport.clientHeight
   const bounds = control.getBoundingClientRect()
-  return bounds.top >= top && bounds.bottom <= top + scrollport.clientHeight
+  if (visibility === 'whole' && bounds.height <= scrollport.clientHeight)
+    return bounds.top >= top && bounds.bottom <= bottom
+
+  const center = bounds.top + bounds.height / 2
+  return center >= top && center < bottom
 }
 
 function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
@@ -337,7 +342,7 @@ function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
 
   const active = scrollport.ownerDocument.activeElement
   const focused = active instanceof HTMLElement && scrollport.contains(active) ? active : undefined
-  if (resized && focused && editorViewport?.visibleFocus === focused && !editorFocusVisible(scrollport, focused)) {
+  if (resized && focused && editorViewport?.visibleFocus === focused && !editorFocusVisible(scrollport, focused, 'whole')) {
     focused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
     if (inlineFocusScroll?.group.contains(focused))
       inlineFocusScroll.after = scrollport.scrollTop
@@ -346,7 +351,8 @@ function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
   editorViewport = {
     width,
     height,
-    visibleFocus: focused && editorFocusVisible(scrollport, focused) ? focused : undefined,
+    // A clipped edge can leave the focused control usable before the resize.
+    visibleFocus: focused && editorFocusVisible(scrollport, focused, 'center') ? focused : undefined,
   }
 }
 

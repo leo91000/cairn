@@ -167,6 +167,7 @@ function scrollFromConfigurationKey(event: KeyboardEvent) {
   const webkit = navigator.vendor === 'Apple Computer, Inc.'
   const chromium = navigator.vendor === 'Google Inc.'
   const firefox = navigator.vendor === ''
+  const firefoxOnMac = firefox && modifier === '⌘'
   const backwards = key === 'ArrowUp' || key === 'PageUp' || key === 'Home'
   const edge = backwards ? scroller.scrollTop : scroller.scrollHeight
   const viewport = scroller.clientHeight * 0.9
@@ -181,10 +182,13 @@ function scrollFromConfigurationKey(event: KeyboardEvent) {
       else if (modifier === '⌘' && altKey)
         distance = viewport
     }
-    else if (chromium && arrow && altKey && !ctrlKey && !metaKey && !shiftKey) {
+    else if ((chromium || firefoxOnMac) && arrow && altKey && !ctrlKey && !metaKey && !shiftKey) {
       distance = viewport
     }
-    else if (ctrlKey && !altKey && !metaKey && !shiftKey && ((firefox && arrow) || ((chromium || firefox) && boundary))) {
+    else if (firefoxOnMac && arrow && metaKey && !altKey && !ctrlKey && !shiftKey) {
+      distance = edge
+    }
+    else if (ctrlKey && !altKey && !metaKey && !shiftKey && ((firefox && !firefoxOnMac && (arrow || boundary)) || (chromium && boundary))) {
       distance = edge
     }
     else if (!(firefox && page && shiftKey && !altKey && !ctrlKey && !metaKey)) {
