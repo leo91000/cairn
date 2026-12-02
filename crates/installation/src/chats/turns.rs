@@ -635,6 +635,7 @@ pub(super) fn continue_run(
             "sourceTaskInitialTurn": null,
             "freshSessionWorkspaceNode": null,
             "freshSessionWorkspaceAttempt": null,
+            "retiredRestartPaused": null,
             "retiredSharedCheckout": retired_shared_checkout.then_some(true),
             "chatMessageDigest": null,
             "chatMessageChanged": null,

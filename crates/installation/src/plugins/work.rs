@@ -271,6 +271,18 @@ fn plugin_replay_allowed(chat: &Value) -> bool {
         && chat["environmentState"].is_null()
 }
 
+fn restart_holds_plugin_queue(db: &Db<'_>, chat: &Value) -> Result<bool> {
+    if chat["sessionRestartRequested"] == true {
+        return Ok(true);
+    }
+    Ok(chat["environmentState"] == "expired"
+        && chat["runId"]
+            .as_str()
+            .map(|run| db.retired_restart_paused(run))
+            .transpose()?
+            .unwrap_or(false))
+}
+
 fn replay_unavailable() -> Error {
     Error::coded(
         409,
@@ -570,7 +582,7 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             let mut chat = db.conversation_boundary(&chat_id)?
                 .ok_or_else(|| Error::not_found("Conversation no longer exists."))?;
             crate::conversation_lifecycle::require_active(&chat)?;
-            if chat["sessionRestartRequested"] != true && chat["environmentState"].is_null() {
+            if !restart_holds_plugin_queue(db, &chat)? {
                 chat["paused"] = json!(false);
                 db.save_conversation_boundary(&chat)?;
             }
@@ -778,6 +790,17 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         rusqlite::params![run_id, delivery.id.as_str()], |row| row.get(0),
     ).optional()?;
     let Some(delivered) = delivered else {
+        if restart_holds_plugin_queue(db, &chat)?
+            && db
+                .0
+                .prepare_cached(
+                    "SELECT 1 FROM chat_messages
+                 WHERE chat_id=? AND id=? AND status IN ('queued','sending')",
+                )?
+                .exists(rusqlite::params![delivery.chat_id, delivery.id])?
+        {
+            return Ok(Turn::Waiting);
+        }
         let run = db.run(&run_id)?;
         // Queued requests can fail before their message reaches the agent.
         return Ok(match run.as_ref().and_then(|run| run["status"].as_str()) {
@@ -1066,6 +1089,7 @@ pub async fn finish(s: &Service, delivery: &Delivery, status: &'static str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run_fixture::DbRunFixture;
 
     #[tokio::test]
     async fn plugin_messages_respect_a_restart_or_retirement_pause() {
@@ -1117,12 +1141,33 @@ mod tests {
         let args = json!({ "thread": "fixture-thread", "text": "A fixture message" });
         let first = submit(&service, &context, &args).await.unwrap();
         let chat_id = text(&first, "chatId").to_owned();
-        for (event_id, restart, environment, stays_paused) in [
-            ("restart", true, None, true),
-            ("expired", false, Some("expired"), true),
-            ("ordinary", false, None, false),
+        let run_id = id();
+        let (chat, run) = (chat_id.clone(), run_id.clone());
+        service
+            .store
+            .transaction(move |db| {
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": chat, "status": "failed", "trigger": "chat",
+                        "createdAt": 1, "finishedAt": 1,
+                    }),
+                    None,
+                )?;
+                let mut row = db.conversation_boundary(&chat)?.unwrap();
+                row["runId"] = json!(run);
+                db.save_conversation_boundary(&row)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for (event_id, restart, environment, retired_pause, stays_paused) in [
+            ("ordinary-expired", false, Some("expired"), false, false),
+            ("restart", true, None, false, true),
+            ("retired-restart", false, Some("expired"), true, true),
+            ("ordinary", false, None, false, false),
         ] {
             let chat = chat_id.clone();
+            let run = run_id.clone();
             service
                 .store
                 .transaction(move |db| {
@@ -1131,6 +1176,10 @@ mod tests {
                     row["sessionRestartRequested"] = json!(restart);
                     row["environmentState"] = json!(environment);
                     db.save_conversation_boundary(&row)?;
+                    db.update_run_boundary(
+                        &run,
+                        &json!({ "retiredRestartPaused": retired_pause }),
+                    )?;
                     Ok(())
                 })
                 .await
@@ -1143,7 +1192,7 @@ mod tests {
                     move |db| require_plugin_replay(db, &chat)
                 })
                 .await;
-            if stays_paused {
+            if restart || environment.is_some() {
                 assert_eq!(
                     replay.unwrap_err().code.as_deref(),
                     Some(REPLAY_NOT_APPLICABLE)
@@ -1156,6 +1205,19 @@ mod tests {
             assert_eq!(receipt["chatId"], chat_id);
             let chat = service.conversation_boundary(&chat_id).await.unwrap();
             assert_eq!(chat["paused"], stays_paused);
+            if stays_paused {
+                let message = text(&receipt, "messageId").to_owned();
+                let connection = context.connection.clone();
+                service
+                    .store
+                    .read(move |db| {
+                        let delivery = db.plugin_delivery(&message)?.unwrap();
+                        assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
         }
         service.shutdown.cancel();
     }

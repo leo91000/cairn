@@ -311,6 +311,18 @@ impl Db<'_> {
             .optional()?)
     }
 
+    pub(crate) fn retired_restart_paused(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT COALESCE(json_extract(boundary,'$.retiredRestartPaused'),0)
+                 FROM runs WHERE id=?",
+            )?
+            .query_row([id], |row| row.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false))
+    }
+
     pub fn active_run_states(&self) -> Result<Vec<RunState>> {
         let mut query = self.0.prepare_cached(&format!("SELECT {STATE_COLUMNS} FROM runs WHERE status IN ('queued','running','waiting') ORDER BY created_at"))?;
         Ok(query

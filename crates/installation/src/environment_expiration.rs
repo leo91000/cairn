@@ -838,28 +838,31 @@ pub(crate) fn request_in(
         ));
     }
     let expired_at = now();
+    let retires_confirmed_restart = run["freshSessionWorkspaceNode"].is_string();
     crate::chats::questions::close_open(db, run_id)?;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
         chat.environment_state = Some(ConversationEnvironmentState::Expired);
         chat.environment_expired_at = Some(expired_at);
         chat.environment_error = None;
         chat.environment_retry_after = None;
-        if run["freshSessionWorkspaceNode"].is_string() {
+        if retires_confirmed_restart {
             chat.session_restart_requested = false;
+            chat.paused = true;
         }
         db.save_conversation(&chat)?;
     }
-    db.update_run_boundary(
-        run_id,
-        &json!({
-            "environmentState": "expired",
-            "environmentExpiredAt": expired_at,
-            "environmentExpirationCause": expiration.cause,
-            "environmentAdmissionRevision": id(),
-            "freshSessionWorkspaceNode": null,
-            "freshSessionWorkspaceAttempt": null,
-        }),
-    )?;
+    let mut boundary = json!({
+        "environmentState": "expired",
+        "environmentExpiredAt": expired_at,
+        "environmentExpirationCause": expiration.cause,
+        "environmentAdmissionRevision": id(),
+        "freshSessionWorkspaceNode": null,
+        "freshSessionWorkspaceAttempt": null,
+    });
+    if retires_confirmed_restart {
+        boundary["retiredRestartPaused"] = true.into();
+    }
+    db.update_run_boundary(run_id, &boundary)?;
     db.revoke_mcp_run(run_id)?;
     let executing = matches!(
         RunStatus::of(&run),

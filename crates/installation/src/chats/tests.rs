@@ -1468,6 +1468,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 node["diskCapacity"] = Value::Null;
                 db.put_node_fixture(&node)?;
                 if let Some(live) = retirement {
+                    pause_in(db, "chat", false)?;
                     let expiration = crate::environment_expiration::Expiration::new(
                         cairn_contracts::EnvironmentExpirationCause::Inactivity,
                     );
@@ -1475,7 +1476,10 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                         crate::environment_expiration::request_in(db, "run", &expiration, live)?,
                         live
                     );
-                    assert!(!conversation(db, "chat")?.session_restart_requested);
+                    let retired = conversation(db, "chat")?;
+                    assert!(!retired.session_restart_requested);
+                    assert!(retired.paused);
+                    assert_eq!(db.run("run")?.unwrap()["retiredRestartPaused"], true);
                     assert_eq!(
                         find_message(db, "chat", "next")?.unwrap().status,
                         MessageStatus::Queued
@@ -1505,6 +1509,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 let next = db.run("run")?.unwrap();
                 assert_eq!(next["status"], "queued");
                 assert_eq!(next["chatExecution"]["messageId"], "next");
+                assert!(next["retiredRestartPaused"].is_null());
                 assert!(
                     text(&next["chatExecution"], "context").contains("Earlier conversation input")
                 );
