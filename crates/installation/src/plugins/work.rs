@@ -301,6 +301,34 @@ fn require_plugin_replay(db: &Db<'_>, chat_id: &str) -> Result<Value> {
     Err(replay_unavailable())
 }
 
+#[derive(PartialEq, Eq)]
+enum HeldTurn {
+    None,
+    Replay,
+    Pause,
+}
+
+fn held_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<HeldTurn> {
+    let chat = crate::chats::conversation(db, chat_id)?;
+    if crate::conversation_lifecycle::has_retained_session_restart(db, &chat, Some(run))? {
+        return Ok(HeldTurn::Pause);
+    }
+    let run_id = text(run, "id");
+    if !crate::chats::turn_held(db, chat_id, run)? || crate::chats::turn_returned(db, run_id)? {
+        return Ok(HeldTurn::None);
+    }
+    let checkpoint = crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?;
+    if checkpoint.is_some_and(|saved| saved.required_native_workspace_node.is_some())
+        && let Some(state) = db.run_state(run_id)?
+        && !crate::worker::control::has_saved_work_resume(db, run, &state)?
+    {
+        // A retained restart may have reached the engine without saving a session.
+        // Store later input without sending the earlier turn again.
+        return Ok(HeldTurn::Pause);
+    }
+    Ok(HeldTurn::Replay)
+}
+
 /// Hourly counters to increment when the submission is accepted.
 struct Counters {
     counts: Vec<(String, u64)>,
@@ -509,21 +537,17 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
     let chat = s.conversation_boundary(&chat_id).await?;
     if let Some(run_id) = chat["runId"].as_str() {
         let run = s.store.run(run_id).await?;
-        // A turn whose message went back to its author is over, held messages or not.
         let held = s
             .store
             .read({
                 let (chat_id, run) = (chat_id.clone(), run.clone());
-                move |db| {
-                    Ok(crate::chats::turn_held(db, &chat_id, &run)?
-                        && !crate::chats::turn_returned(db, text(&run, "id"))?)
-                }
+                move |db| held_turn(db, &chat_id, &run)
             })
             .await?;
         if crate::run_status::RunStatus::of(&run)
             .is_some_and(crate::run_status::RunStatus::is_resumable)
             && plugin_replay_allowed(&chat)
-            && held
+            && held == HeldTurn::Replay
         {
             let expected = expected.clone();
             let event = event.clone();
@@ -544,8 +568,7 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                         || current["finishedAt"] != run["finishedAt"]
                         || current["chatExecution"]["messageId"]
                             != run["chatExecution"]["messageId"]
-                        || !crate::chats::turn_held(db, &replay_chat, &current)?
-                        || crate::chats::turn_returned(db, &resumed)?
+                        || held_turn(db, &replay_chat, &current)? != HeldTurn::Replay
                     {
                         return Err(replay_unavailable());
                     }
@@ -582,8 +605,17 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             let mut chat = db.conversation_boundary(&chat_id)?
                 .ok_or_else(|| Error::not_found("Conversation no longer exists."))?;
             crate::conversation_lifecycle::require_active(&chat)?;
-            if !restart_holds_plugin_queue(db, &chat)? {
-                chat["paused"] = json!(false);
+            let held_turn_paused = if plugin_replay_allowed(&chat)
+                && let Some(run) = db.run(text(&chat, "runId"))?
+                && crate::run_status::RunStatus::of(&run)
+                    .is_some_and(crate::run_status::RunStatus::is_resumable)
+            {
+                held_turn(db, &chat_id, &run)? == HeldTurn::Pause
+            } else {
+                false
+            };
+            if held_turn_paused || !restart_holds_plugin_queue(db, &chat)? {
+                chat["paused"] = json!(held_turn_paused);
                 db.save_conversation_boundary(&chat)?;
             }
             let counters = limits(db, &connection, &author, plugins.rate_limit_now())?;
@@ -1363,6 +1395,71 @@ mod tests {
                 );
             }
         }
+        let held_message = text(&first, "messageId").to_owned();
+        let (run, message) = (run_id.clone(), held_message.clone());
+        service
+            .store
+            .transaction(move |db| {
+                db.update_run_boundary(&run, &json!({"chatExecution": {"messageId": message}}))?;
+                crate::worker::checkpoint::RunCheckpoint {
+                    launched: Some(true),
+                    launched_turn: Some(message),
+                    ..Default::default()
+                }
+                .store_in(db, &run)
+            })
+            .await
+            .unwrap();
+        context.event["payload"]["id"] = json!("before-restart-confirmation");
+        let before = submit(&service, &context, &args).await.unwrap();
+        assert_eq!(before["chatId"], chat_id);
+        let before_message = text(&before, "messageId").to_owned();
+
+        let (chat, run, message) = (chat_id.clone(), run_id.clone(), held_message.clone());
+        service
+            .store
+            .transaction(move |db| {
+                db.change_run(
+                    &run,
+                    crate::runs::RunChanges {
+                        error: Some(None),
+                        ..Default::default()
+                    },
+                )?;
+                let mut row = db.conversation_boundary(&chat)?.unwrap();
+                row["paused"] = true.into();
+                db.save_conversation_boundary(&row)?;
+                db.update_run_boundary(&run, &json!({"chatExecution": {"messageId": message}}))?;
+                crate::worker::checkpoint::RunCheckpoint {
+                    launched: Some(true),
+                    launched_turn: Some(message),
+                    required_native_workspace_node: Some(id()),
+                    required_native_workspace_attempt: Some(id()),
+                    ..Default::default()
+                }
+                .store_in(db, &run)
+            })
+            .await
+            .unwrap();
+        context.event["payload"]["id"] = json!("after-unsaved-retained-launch");
+        let followup = submit(&service, &context, &args).await.unwrap();
+        let followup_message = text(&followup, "messageId").to_owned();
+        service
+            .store
+            .read(move |db| {
+                assert!(db.conversation(&chat_id)?.unwrap().paused);
+                assert!(db.plugin_delivery(&before_message)?.is_some());
+                assert!(db.plugin_delivery(&followup_message)?.is_some());
+                let messages = db.conversation_messages(&chat_id)?;
+                for id in [held_message, before_message, followup_message] {
+                    assert!(messages.iter().any(|message| {
+                        message.id == id && message.status == cairn_contracts::MessageStatus::Queued
+                    }));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
         service.shutdown.cancel();
     }
 }

@@ -392,9 +392,10 @@ pub(super) async fn record(
                     c.start_rejected = Some(true);
                     c.native_preparation_refused_at =
                         native_preparation_refused.then(crate::config::now);
-                    c.retained_workspace_refused = (event["retainedWorkspaceRefusal"] == true
-                        && c.required_native_workspace_node.is_some())
-                    .then_some(true);
+                    c.retained_workspace_refused = (c.required_native_workspace_node.is_some()
+                        && (event["retainedWorkspaceRefusal"] == true
+                            || event["nativePreparationRefusal"] == true))
+                        .then_some(true);
                     if probe_retry_rejected && let Some(retry) = &mut c.antigravity_probe_retry {
                         retry.started = false;
                     }

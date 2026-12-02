@@ -537,14 +537,13 @@ async fn fence_attempt_authorized(
                 if confirmed_native_flush {
                     saved.native_flushed_attempt = expected.clone();
                 }
-                if confirmed_unstarted
-                    && saved.required_native_workspace_node.is_some()
-                    && saved.start_rejected != Some(true)
-                {
-                    saved.start_rejected = Some(true);
+                if confirmed_unstarted && saved.required_native_workspace_node.is_some() {
                     saved.retained_workspace_refused = Some(true);
-                    saved.launched_turn = saved.launched_turn_before.take();
-                    saved.launched = Some(saved.launched_turn.is_some());
+                    if saved.start_rejected != Some(true) {
+                        saved.start_rejected = Some(true);
+                        saved.launched_turn = saved.launched_turn_before.take();
+                        saved.launched = Some(saved.launched_turn.is_some());
+                    }
                 }
                 saved.store_in(db, &id)?;
             }

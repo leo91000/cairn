@@ -293,7 +293,11 @@ fn unique_root_session(result: &Value, cwd: &str) -> Result<Option<String>> {
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(invalid)?;
-        if directory == cwd && thread["parentThreadId"].is_null() {
+        let parent = &thread["parentThreadId"];
+        if !parent.is_null() && !parent.is_string() {
+            return Err(invalid());
+        }
+        if directory == cwd && parent.is_null() {
             if matching.is_some() {
                 return Err(Error::bad(
                     "Multiple Codex sessions match the saved workspace.",
@@ -320,6 +324,15 @@ mod tests {
         );
         assert!(unique_root_session(&json!({"data": [{}]}), "/fixture").is_err());
         assert!(unique_root_session(&json!({}), "/fixture").is_err());
+        assert!(
+            unique_root_session(
+                &json!({"data": [
+                    {"id": "invalid", "cwd": "/fixture", "parentThreadId": false},
+                ]}),
+                "/fixture"
+            )
+            .is_err()
+        );
         assert!(
             unique_root_session(&json!({"data": [], "nextCursor": "next"}), "/fixture").is_err()
         );
