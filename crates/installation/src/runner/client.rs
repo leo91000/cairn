@@ -49,6 +49,7 @@ pub(crate) const MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV: &str = "CAIRN_MANAGED_ANTIG
 pub(crate) const RETAINED_ANTIGRAVITY_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAVITY_RELAY";
 // Stay inside the supervisor's two-second child grace period.
 pub(crate) const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
+const ANTIGRAVITY_STOP_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StartupMode {
@@ -61,6 +62,11 @@ struct Controller {
     http: reqwest::Client,
     url: String,
     token: String,
+}
+
+struct AntigravityDrain<'a> {
+    started: AtomicBool,
+    stop: &'a CancellationToken,
 }
 
 enum TurnStart {
@@ -232,14 +238,14 @@ impl Controller {
         &self,
         turn: Option<&str>,
         mode: StartupMode,
-        started: Option<&AtomicBool>,
+        drain: Option<&AntigravityDrain<'_>>,
     ) -> Result<i32> {
         if let Some(turn) = turn {
-            return self.run_turn(turn, mode, started).await;
+            return self.run_turn(turn, mode, drain).await;
         }
         self.start(mode, &mut tokio::io::stdout()).await?;
-        if let Some(started) = started {
-            started.store(true, Ordering::Relaxed);
+        if let Some(drain) = drain {
+            drain.started.store(true, Ordering::Relaxed);
         }
         let output = self.output();
         let (output, status) = collect_completion(output, self.wait()).await;
@@ -279,21 +285,28 @@ impl Controller {
         &self,
         turn: &str,
         mode: StartupMode,
-        started: Option<&AtomicBool>,
+        drain: Option<&AntigravityDrain<'_>>,
     ) -> Result<i32> {
         uuid(turn)?;
         self.start(mode, &mut tokio::io::stdout()).await?;
-        if let Some(started) = started {
-            started.store(true, Ordering::Relaxed);
+        if let Some(drain) = drain {
+            drain.started.store(true, Ordering::Relaxed);
         }
-        self.observe_turn(turn, mode).await
+        self.observe_turn(turn, mode, drain.map(|drain| drain.stop))
+            .await
     }
 
-    async fn observe_turn(&self, turn: &str, mode: StartupMode) -> Result<i32> {
+    async fn observe_turn(
+        &self,
+        turn: &str,
+        mode: StartupMode,
+        drain: Option<&CancellationToken>,
+    ) -> Result<i32> {
         uuid(turn)?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
+        let native = mode != StartupMode::Ordinary;
         let offset = self
-            .wait_for_turn_start(&start_url, mode != StartupMode::Ordinary)
+            .wait_for_turn_start(&start_url, native, drain.filter(|_| native))
             .await?;
         let Some(offset) = offset else {
             let event = json!({
@@ -401,7 +414,12 @@ impl Controller {
         .await
     }
 
-    async fn wait_for_turn_start(&self, url: &str, native: bool) -> Result<Option<u64>> {
+    async fn wait_for_turn_start(
+        &self,
+        url: &str,
+        native: bool,
+        drain: Option<&CancellationToken>,
+    ) -> Result<Option<u64>> {
         let started_at = Instant::now();
         let mut deadline = started_at + TURN_START_TIMEOUT;
         let mut phase = TurnStartPhase::Unconfirmed;
@@ -417,7 +435,19 @@ impl Controller {
             };
             let (observed_at, observation) = observe_turn_start_until(deadline, async {
                 if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
+                    match drain {
+                        Some(stop) if stop.is_cancelled() => {
+                            tokio::time::sleep(delay.min(ANTIGRAVITY_STOP_POLL)).await;
+                        }
+                        Some(stop) => {
+                            // Wake for Stop without spending the normal poll interval on its drain.
+                            tokio::select! {
+                                () = stop.cancelled() => {}
+                                () = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                        None => tokio::time::sleep(delay).await,
+                    }
                 }
                 self.observe_turn_start(url, phase, native).await
             })
@@ -1263,7 +1293,7 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
             .ok_or_else(|| Error::bad("Missing retained Antigravity turn."))?;
         tokio::select! {
             () = stop.cancelled() => Ok(STOPPED),
-            result = controller.observe_turn(turn, mode) => result,
+            result = controller.observe_turn(turn, mode, None) => result,
         }
     } else if std::env::var_os(MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV).is_some() {
         controller
@@ -1296,15 +1326,18 @@ impl Controller {
         mode: StartupMode,
         stop: &CancellationToken,
     ) -> Result<i32> {
-        let started = AtomicBool::new(false);
+        let drain = AntigravityDrain {
+            started: AtomicBool::new(false),
+            stop,
+        };
         let result = {
-            let relay = self.run(turn, mode, Some(&started));
+            let relay = self.run(turn, mode, Some(&drain));
             tokio::pin!(relay);
 
             tokio::select! {
                 biased;
                 () = stop.cancelled() => {
-                    if started.load(Ordering::Relaxed) {
+                    if drain.started.load(Ordering::Relaxed) {
                         let _ = tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN, async {
                             tokio::join!(&mut relay, self.stop(turn))
                         }).await;
@@ -1324,7 +1357,10 @@ impl Controller {
             if let Some(turn) = turn {
                 // The controller may have registered the attempt before the
                 // POST reply. Observe that turn without continuing the POST.
-                let _ = tokio::join!(self.observe_turn(turn, mode), self.stop(Some(turn)));
+                let _ = tokio::join!(
+                    self.observe_turn(turn, mode, Some(stop)),
+                    self.stop(Some(turn))
+                );
             } else {
                 self.stop(None).await;
             }
@@ -1997,7 +2033,7 @@ mod physical_result_tests {
         let url = format!("{}/turn/{}/start", controller.url, crate::config::id());
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            controller.wait_for_turn_start(&url, continued),
+            controller.wait_for_turn_start(&url, continued, None),
         )
         .await
         .unwrap();
@@ -2043,7 +2079,7 @@ mod physical_result_tests {
         };
         let offset = tokio::time::timeout(
             Duration::from_secs(3),
-            controller.wait_for_turn_start(&format!("http://{address}/start"), false),
+            controller.wait_for_turn_start(&format!("http://{address}/start"), false, None),
         )
         .await
         .unwrap()
@@ -2128,7 +2164,7 @@ mod physical_result_tests {
         };
         let offset = tokio::time::timeout(
             Duration::from_secs(12),
-            controller.wait_for_turn_start(&format!("http://{address}/start"), true),
+            controller.wait_for_turn_start(&format!("http://{address}/start"), true, None),
         )
         .await
         .unwrap()
@@ -2154,6 +2190,74 @@ mod physical_result_tests {
             assert!(send.send(reply).is_ok());
             assert!(observation.await.unwrap().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn native_antigravity_drain_observes_a_delayed_unstarted_receipt() {
+        use axum::{Json, Router, response::IntoResponse, routing::get, routing::post};
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::Notify;
+
+        let pending = Arc::new(Notify::new());
+        let fence_at = Arc::new(Mutex::new(None));
+        let observed = Arc::new(AtomicBool::new(false));
+        let stopping = fence_at.clone();
+        let app = Router::new()
+            .route(
+                "/runs/{attempt}",
+                post(|| async { StatusCode::OK }).delete(move || async move {
+                    *stopping.lock().unwrap() = Some(Instant::now() + Duration::from_millis(1200));
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/runs/{attempt}/turn/{turn}/start",
+                get({
+                    let pending = pending.clone();
+                    let observed = observed.clone();
+                    move || async move {
+                        if fence_at
+                            .lock()
+                            .unwrap()
+                            .is_some_and(|at| Instant::now() >= at)
+                        {
+                            observed.store(true, Ordering::Relaxed);
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({ "code": ANTIGRAVITY_TURN_NOT_ADMITTED })),
+                            )
+                                .into_response();
+                        }
+                        pending.notify_one();
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(json!({ "pending": true, "nativePreparation": true })),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}/runs/{}", crate::config::id()),
+            token: "fixture".into(),
+        };
+        let turn = crate::config::id();
+        let stop = CancellationToken::new();
+        let (result, ()) = tokio::join!(
+            controller.run_antigravity(Some(&turn), StartupMode::Native, &stop),
+            async {
+                pending.notified().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                stop.cancel();
+            }
+        );
+        server.abort();
+        assert_eq!(result.unwrap(), STOPPED);
+        assert!(observed.load(Ordering::Relaxed));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2337,7 +2441,7 @@ mod physical_result_tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(8),
-            controller.wait_for_turn_start(&format!("http://{address}/start"), true),
+            controller.wait_for_turn_start(&format!("http://{address}/start"), true, None),
         )
         .await;
         server.abort();
