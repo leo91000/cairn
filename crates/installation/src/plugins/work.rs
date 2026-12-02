@@ -1310,6 +1310,7 @@ mod tests {
         SchedulerWithRequiredWorkspace,
         SchedulerRequiredWorkspaceAfterEmptyInventory,
         SchedulerInputAfterEmptyInventory,
+        SchedulerEmptyInventoryInvalidatedDuringLaunch,
         SchedulerResumeAfterExpiredInventory,
         SchedulerOlderInputWithEmptyInventory,
     }
@@ -1396,6 +1397,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launch_rechecks_the_empty_inventory_that_selected_a_new_plugin_message() {
+        assert_inventory_wait(InventoryTiming::SchedulerEmptyInventoryInvalidatedDuringLaunch)
+            .await;
+    }
+
+    #[tokio::test]
     async fn scheduler_rechecks_empty_inventory_after_an_explicit_resume() {
         assert_inventory_wait(InventoryTiming::SchedulerResumeAfterExpiredInventory).await;
     }
@@ -1422,9 +1429,12 @@ mod tests {
         let required_workspace =
             timing == InventoryTiming::SchedulerWithRequiredWorkspace || workspace_refused;
         let older_input = timing == InventoryTiming::SchedulerOlderInputWithEmptyInventory;
+        let invalidated_during_launch =
+            timing == InventoryTiming::SchedulerEmptyInventoryInvalidatedDuringLaunch;
         let submitted_after_scan = timing == InventoryTiming::SchedulerInputAfterEmptyInventory
             || older_input
-            || workspace_refused;
+            || workspace_refused
+            || invalidated_during_launch;
         let scheduler_resume = timing == InventoryTiming::SchedulerResumeAfterExpiredInventory;
         let scheduler_settlement = timing == InventoryTiming::SchedulerAfterSettlement
             || explicitly_paused
@@ -1512,6 +1522,17 @@ mod tests {
         let older = text(&older, "messageId").to_owned();
         let queue_head = earlier.unwrap_or_else(|| older.clone());
         let active = std::collections::HashSet::new();
+        if submitted_after_scan {
+            let key = format!("plugin-retained-inventory:{chat}");
+            service
+                .store
+                .read(move |db| {
+                    assert!(db.kv(&key)?.is_none());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
         if older_input {
             service
                 .store
@@ -1575,6 +1596,7 @@ mod tests {
                 | InventoryTiming::SchedulerWithRequiredWorkspace
                 | InventoryTiming::SchedulerRequiredWorkspaceAfterEmptyInventory
                 | InventoryTiming::SchedulerInputAfterEmptyInventory
+                | InventoryTiming::SchedulerEmptyInventoryInvalidatedDuringLaunch
                 | InventoryTiming::SchedulerResumeAfterExpiredInventory
                 | InventoryTiming::SchedulerOlderInputWithEmptyInventory
         );
@@ -1603,10 +1625,6 @@ mod tests {
                         db.conversation(&chat)?.unwrap().paused,
                         scheduler_observed_timeout || explicitly_paused || scheduler_resume || older_input,
                     );
-                    if submitted_after_scan {
-                        assert!(db.kv(&key)?.is_none());
-                    }
-
                     let retire = |db: &Db<'_>| -> Result<()> {
                         let expiration = crate::environment_expiration::Expiration::new(
                             cairn_contracts::EnvironmentExpirationCause::Inactivity,
@@ -1650,6 +1668,22 @@ mod tests {
                             None,
                         )
                     };
+                    if invalidated_during_launch {
+                        assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
+                        record_missing(&run, &node, now(), 2)?;
+                        let admission = crate::conversation_lifecycle::queued_plugin_inventory_admission(
+                            db,
+                            &conversation,
+                            &older,
+                            true,
+                        )?;
+                        assert!(matches!(
+                            admission,
+                            crate::conversation_lifecycle::QueuedPluginInventory::Hold,
+                        ));
+                        assert!(db.kv(&key)?.is_some());
+                        return Ok(());
+                    }
                     if timing == InventoryTiming::LegacyInventory {
                         crate::nodes::disk_capacity::report(db, &mut node, &report)?;
                         db.put_node_fixture(&node)?;
@@ -1807,6 +1841,10 @@ mod tests {
             })
             .await
             .unwrap();
+
+        if invalidated_during_launch {
+            return;
+        }
 
         if scheduler_settlement {
             if scheduler_resume {

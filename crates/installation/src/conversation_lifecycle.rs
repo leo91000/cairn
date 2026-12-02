@@ -1005,8 +1005,9 @@ fn queued_plugin_admission_without_wait(
     db: &Db<'_>,
     chat: &Conversation,
     message_id: &str,
+    starting_turn: bool,
 ) -> Result<QueuedPluginInventory> {
-    use QueuedPluginInventory::Ready;
+    use QueuedPluginInventory::{Ready, WorkspaceAbsent};
 
     let Some(run_id) = chat.run_id.as_deref() else {
         return Ok(Ready);
@@ -1036,15 +1037,31 @@ fn queued_plugin_admission_without_wait(
     }
     // A plugin can submit after the scan, and Resume removes an expired wait.
     // Admission still needs affirmative absence for the same failed turn.
-    if matches!(
-        retained_session_inventory_resolution(db, chat, &run)?,
-        Some(RetainedInventoryResolution::WorkspaceAbsent { .. })
-    ) {
+    if let Some(RetainedInventoryResolution::WorkspaceAbsent { captured_at, stamp }) =
+        retained_session_inventory_resolution(db, chat, &run)?
+    {
         // A proven start refusal can keep a required workspace held even
         // when there is no uncertainty about delivery of the old input.
         let replay_refused =
             crate::worker::checkpoint::RunCheckpoint::retained_codex_replay_refused_in(db, &run)?;
-        return absent_workspace_admission(db, chat, &run, replay_refused);
+        let admission = absent_workspace_admission(db, chat, &run, replay_refused)?;
+        if admission == WorkspaceAbsent && !starting_turn {
+            // Snapshot preparation is asynchronous. Keep the evidence that
+            // selected this message until the launch transaction rechecks it.
+            save_pending_plugin_inventory(
+                db,
+                &chat.id,
+                &PendingPluginInventory {
+                    run_id: run_id.to_owned(),
+                    finished_at: run["finishedAt"].as_i64(),
+                    deadline_at: now().saturating_add(RETAINED_PLUGIN_INVENTORY_WAIT_MS),
+                    resolved_inventory_at: Some(captured_at),
+                    resolved_inventory_stamp: Some(stamp),
+                    message_ids: vec![message_id.to_owned()],
+                },
+            )?;
+        }
+        return Ok(admission);
     }
     Ok(Ready)
 }
@@ -1060,7 +1077,7 @@ pub(crate) fn queued_plugin_inventory_admission(
     use QueuedPluginInventory::*;
 
     let Some(mut wait) = pending_plugin_inventory(db, &chat.id)? else {
-        return queued_plugin_admission_without_wait(db, chat, message_id);
+        return queued_plugin_admission_without_wait(db, chat, message_id, starting_turn);
     };
     let tracked = wait.message_ids.iter().any(|id| id == message_id);
     // Starting any queued entry advances the turn that owns this wait.
