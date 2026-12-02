@@ -1274,6 +1274,31 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         return Ok(false);
     }
     let current_state = s.store.run_state(run_id).await?;
+    if current_state.cancel_requested_at.is_some()
+        && let Some(saved) = current.as_ref()
+        && let Some(receipt) =
+            super::execution::read_stopped_native_startup_receipt(s, run_id, saved).await
+    {
+        let id = run_id.to_owned();
+        let expected = expected_fenced.clone();
+        s.store
+            .transaction(move |db| {
+                let Some(mut current) = RunCheckpoint::load_in(db, &id)? else {
+                    return Ok(());
+                };
+                if recovery::same_execution(Some(&current), expected.as_ref())
+                    && current.stopped_native_startup_receipt().is_some()
+                    && db
+                        .run_state(&id)?
+                        .is_some_and(|state| state.cancel_requested_at.is_some())
+                    && current.record_provider_retry_receipt(&receipt)
+                {
+                    current.store_in(db, &id)?;
+                }
+                Ok(())
+            })
+            .await?;
+    }
     let current_run = s.store.run(run_id).await?;
     let cannot_replay_after_fence = recovery_cannot_replay(
         current.as_ref(),

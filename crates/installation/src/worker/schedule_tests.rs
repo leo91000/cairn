@@ -1623,6 +1623,110 @@ async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
 }
 
 #[tokio::test]
+async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manual_retry() {
+    use axum::{
+        Json, Router,
+        extract::Path,
+        routing::{delete, get},
+    };
+
+    for restarting in [false, true] {
+        let (attempt, turn) = (crate::config::id(), crate::config::id());
+        let app = Router::new()
+            .route("/runs/{attempt}/turn/{turn}", get({
+                let (attempt, turn) = (attempt.clone(), turn.clone());
+                move |Path((requested_attempt, requested_turn)): Path<(String, String)>| async move {
+                    assert_eq!((requested_attempt, requested_turn), (attempt.clone(), turn.clone()));
+                    Json(json!({
+                        "attemptId": attempt, "turnId": turn, "generation": "native-fixture",
+                        "code": 1, "logStart": 0, "logEnd": 32,
+                    }))
+                }
+            }))
+            .route("/runs/{attempt}", delete(|Path(attempt): Path<String>| async move {
+                Json(json!({"NativeStartFenced": {"attemptId": attempt}}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
+        service
+            .store
+            .change_run(
+                &run,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Running),
+                    trigger: Some("chat".into()),
+                    cancel_requested_at: Some(Some(now())),
+                    recovery_pending: Some(restarting),
+                    boundary: Some(json!({"chatExecution": {"messageId": "guarded-input"}})),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let frame = crate::run_retry::startup_failure(&Error::gateway_timeout(
+            "Codex initialize request timed out.",
+        ))
+        .unwrap();
+        let cause = crate::run_retry::Cause::classify(&frame["error"]).unwrap();
+        let saved = RunCheckpoint::from_value(json!({
+            "prepared": {"backend": "native", "isolated": true},
+            "runnerId": attempt, "retainedNativeCodexTurn": turn, "providerFailureAttempt": attempt,
+            "launched": true, "launchedTurn": "guarded-input",
+            "requiredNativeWorkspaceNode": "fixture-node", "requiredNativeWorkspaceAttempt": crate::config::id(),
+            "providerFailed": true, "lastError": cause.message, "retryCause": cause, "remainingMs": null,
+        })).unwrap();
+        saved.store(&service.store, &run).await.unwrap();
+
+        if restarting {
+            let original = service.store.run(&run).await.unwrap();
+            assert!(!recover(&service, &original).await.unwrap());
+        } else {
+            let checkpoint = super::super::checkpoint::Checkpoint::new(
+                service.store.clone(),
+                run.clone(),
+                saved,
+            );
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            super::super::execution::reconcile(&service, &checkpoint, &cancel)
+                .await
+                .unwrap();
+            service
+                .store
+                .transaction({
+                    let run = run.clone();
+                    move |db| {
+                        let current = RunCheckpoint::load_in(db, &run)?;
+                        assert!(!finish_recovery(db, &run, current.as_ref())?);
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap();
+        }
+
+        let state = service.store.run_state(&run).await.unwrap();
+        assert_eq!(state.status, RunStatus::Cancelled);
+        assert!(state.retry.is_none());
+        let saved = RunCheckpoint::load(&service.store, &run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved
+                .confirmed_retained_startup
+                .as_ref()
+                .map(|proof| proof.attempt_id.as_str()),
+            Some(attempt.as_str()),
+            "restarting: {restarting}"
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn a_recovering_codex_close_leaves_the_scheduler_and_cancellation_responsive() {
     for receipt_pending in [false, true] {
         verify_codex_recovery_cancellation(receipt_pending).await;

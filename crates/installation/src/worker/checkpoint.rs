@@ -923,6 +923,17 @@ impl RunCheckpoint {
         self.retry_receipt_turn()
     }
 
+    pub(super) fn stopped_native_startup_receipt(&self) -> Option<&str> {
+        let turn = self.provider_receipt_to_observe()?;
+        (self.retained_native_startup_turn() == Some(turn)
+            && self.required_native_workspace_node.is_some()
+            && self.required_native_workspace_attempt.is_some()
+            && self
+                .prepared()
+                .is_some_and(|plan| plan["backend"] == "native"))
+        .then_some(turn)
+    }
+
     pub(super) fn record_provider_retry_receipt(
         &mut self,
         receipt: &crate::background_jobs::controller::TurnReceipt,

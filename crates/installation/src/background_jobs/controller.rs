@@ -58,16 +58,38 @@ pub(crate) async fn record_unregistered_turn(
 }
 
 async fn record_unstarted_turn(path: &Path, turn: &str) {
-    let _ = write_stop_record(path, turn.as_bytes()).await;
+    write_stop_record(path, turn.as_bytes()).await;
 }
 
-async fn write_stop_record(path: &Path, bytes: &[u8]) -> Result<()> {
-    tokio::time::timeout(
+async fn write_stop_record(path: &Path, bytes: &[u8]) {
+    let _ = tokio::time::timeout(
         Duration::from_secs(1),
         crate::skills::atomic_write(path, bytes),
     )
-    .await
-    .map_err(|_| Error::timeout("Could not save the native turn record in time."))?
+    .await;
+}
+
+fn guarded_codex_turn(plan: &serde_json::Value) -> Option<&str> {
+    if plan["chat"]["provider"] != "codex" || !plan["requireRetainedWorkspaceAttempt"].is_string() {
+        return None;
+    }
+    plan["turnId"].as_str()
+}
+
+async fn save_guarded_receipt(path: &Path, receipt: &TurnReceipt) -> bool {
+    let Ok(bytes) = serde_json::to_vec(receipt) else {
+        return false;
+    };
+    let written = tokio::time::timeout(
+        Duration::from_secs(1),
+        crate::native::atomic_write(path, &bytes),
+    )
+    .await;
+    if matches!(written, Ok(Ok(()))) {
+        return true;
+    }
+    tracing::warn!(attempt = %receipt.attempt_id, "Could not save guarded native turn receipt");
+    false
 }
 
 pub(crate) async fn check_unstarted_turn(path: &Path, turn: &str) -> Result<()> {
@@ -144,6 +166,7 @@ struct State {
     guest_socket: Option<std::path::PathBuf>,
     generation: Option<String>,
     turns: HashMap<String, TurnReceipt>,
+    guarded_receipt_saved: bool,
     starts: HashMap<String, (u64, Option<u64>)>,
     failure: Option<Error>,
     stopping: bool,
@@ -167,12 +190,8 @@ impl State {
             })
     }
 
-    fn is_guarded_codex_turn(&self, turn: &str) -> bool {
-        self.canonical_plan.as_ref().is_some_and(|plan| {
-            plan["turnId"].as_str() == Some(turn)
-                && plan["chat"]["provider"] == "codex"
-                && plan["requireRetainedWorkspaceAttempt"].is_string()
-        })
+    fn guarded_codex_turn(&self) -> Option<&str> {
+        self.canonical_plan.as_ref().and_then(guarded_codex_turn)
     }
 }
 
@@ -233,9 +252,13 @@ impl Control {
 
     pub(crate) fn for_native_plan(plan: serde_json::Value, guarded_receipt_path: PathBuf) -> Self {
         Self {
-            guarded_receipt_path: Some(Arc::new(guarded_receipt_path)),
+            guarded_receipt_path: guarded_codex_turn(&plan).map(|_| Arc::new(guarded_receipt_path)),
             ..Self::for_plan(plan)
         }
+    }
+
+    pub(crate) fn retains_guarded_receipt(&self) -> bool {
+        self.guarded_receipt_path.is_some()
     }
 
     pub async fn attach(&self, channel: Channel, generation: String) -> Result<()> {
@@ -331,7 +354,7 @@ impl Control {
             Some(StoppedTurn::Unstarted(turn)) => record_unstarted_turn(unstarted, &turn).await,
             Some(StoppedTurn::Finished(receipt)) => {
                 if let Ok(bytes) = serde_json::to_vec(&receipt) {
-                    let _ = write_stop_record(finished, &bytes).await;
+                    write_stop_record(finished, &bytes).await;
                 }
             }
             None => {}
@@ -343,9 +366,8 @@ impl Control {
     /// admitted with a retained-workspace guard.
     async fn guarded_codex_failure_for_stop(&self, expected: Option<&str>) -> Option<TurnReceipt> {
         let state = self.state.lock().await;
-        let plan = state.canonical_plan.as_ref()?;
-        let turn = plan["turnId"].as_str()?;
-        if !state.is_guarded_codex_turn(turn) || expected.is_some_and(|expected| expected != turn) {
+        let turn = state.guarded_codex_turn()?;
+        if expected.is_some_and(|expected| expected != turn) {
             return None;
         }
         state
@@ -669,11 +691,11 @@ impl Control {
         }
         if let Some(path) = &self.guarded_receipt_path
             && code == 1
-            && state.is_guarded_codex_turn(turn)
+            && state.guarded_codex_turn() == Some(turn)
         {
-            // A lease can expire while the manager is offline. Publish the exact
-            // receipt before announcing completion or dropping the environment.
-            write_stop_record(path, &serde_json::to_vec(&receipt)?).await?;
+            // A lease can expire while the manager is offline. Try to make the
+            // exact receipt durable before publishing the authenticated result.
+            state.guarded_receipt_saved = save_guarded_receipt(path, &receipt).await;
         }
         state.turns.insert(turn.into(), receipt);
         self.changed.notify_waiters();
@@ -765,6 +787,15 @@ impl Control {
         // blocking refresh still writes them. Keep physical teardown behind it.
         let _refresh = self.file_refresh.lock().await;
         let mut state = self.state.lock().await;
+        if let Some(path) = &self.guarded_receipt_path
+            && !state.guarded_receipt_saved
+            && let Some(receipt) = state
+                .guarded_codex_turn()
+                .and_then(|turn| state.turns.get(turn))
+                .filter(|receipt| receipt.code == 1)
+        {
+            state.guarded_receipt_saved = save_guarded_receipt(path, receipt).await;
+        }
         if state.failure.as_ref().is_none_or(Error::is_unavailable) {
             state.failure = Some(error);
         }
@@ -1128,6 +1159,50 @@ mod tests {
                 if expected_code.is_some() { 502 } else { 503 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn guarded_receipt_remains_visible_and_is_saved_when_storage_recovers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(STOPPED_TURN_RECEIPT_FILE);
+        tokio::fs::create_dir(&path).await.unwrap();
+        let control = Control::for_native_plan(
+            serde_json::json!({
+                "turnId": "turn",
+                "requireRetainedWorkspaceAttempt": "workspace",
+                "chat": {"provider": "codex"},
+            }),
+            path.clone(),
+        );
+        let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(stream);
+        control.attach(channel, "generation".into()).await.unwrap();
+        control.begin("turn", 23).await.unwrap();
+        control.finished("attempt", "turn", 1, 31).await.unwrap();
+        assert_eq!(
+            control
+                .read_turn_receipt("turn")
+                .await
+                .unwrap()
+                .unwrap()
+                .code,
+            1
+        );
+        assert!(
+            stopped_turn_receipt(&path, "attempt", "turn")
+                .await
+                .is_none()
+        );
+
+        tokio::fs::remove_dir(&path).await.unwrap();
+        control.fail("Fixture environment retired.".into()).await;
+        let receipt = stopped_turn_receipt(&path, "attempt", "turn")
+            .await
+            .unwrap();
+        assert_eq!(
+            (receipt.code, receipt.log_start, receipt.log_end),
+            (1, 23, 31)
+        );
     }
 
     #[tokio::test]

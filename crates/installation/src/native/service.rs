@@ -10,7 +10,11 @@ mod terminal_tests;
 use super::{atomic_write, bootstrap, directory as block, disk, mode, systemd, workspace};
 use crate::runner::exclusive::{Ledger, Reservations};
 use crate::{
-    background_jobs::controller::{Control, STOPPED_TURN_RECEIPT_FILE},
+    background_jobs::{
+        channel::Channel,
+        controller::{Control, STOPPED_TURN_RECEIPT_FILE},
+        protocol::{Event as EnvironmentEvent, Request as EnvironmentRequest},
+    },
     error::{Error, Result},
     microvm::{plan::Plan, protocol::Event, wire},
     skills::private_dir,
@@ -38,7 +42,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::{Mutex, Notify, watch},
+    sync::{Mutex, Notify, mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -289,6 +293,23 @@ async fn settle_output(
     }
 }
 
+async fn settle_environment_driver(
+    mut task: tokio::task::JoinHandle<()>,
+    retain_guarded_turn: bool,
+) {
+    // The unit is stopped. Allow its authenticated frames to be drained before
+    // discarding the only live owner of the guarded turn receipt.
+    if retain_guarded_turn
+        && tokio::time::timeout(Duration::from_secs(3), &mut task)
+            .await
+            .is_ok()
+    {
+        return;
+    }
+    task.abort();
+    let _ = task.await;
+}
+
 fn completion_status(previous: i32, completion: block::Completion) -> (i32, bool) {
     (
         completion.exit_code(previous),
@@ -403,10 +424,6 @@ impl Controller {
         control: Control,
         stop: CancellationToken,
     ) -> Result<()> {
-        use crate::background_jobs::{
-            channel::Channel,
-            protocol::{Event as EnvironmentEvent, Request as EnvironmentRequest},
-        };
         let (stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
             .await
             .map_err(|_| Error::timeout("Execution environment did not connect."))??;
@@ -468,8 +485,24 @@ impl Controller {
         if let EnvironmentEvent::Refused { message, .. } = initial {
             return Err(Error::unavailable(message));
         }
+        self.environment_events(id, &control, &channel, events, &stop)
+            .await
+    }
+
+    async fn environment_events(
+        &self,
+        id: &str,
+        control: &Control,
+        channel: &Channel,
+        mut events: mpsc::Receiver<EnvironmentEvent>,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let retain_guarded_turn = control.retains_guarded_receipt();
         loop {
-            let event = tokio::select! { () = stop.cancelled() => return Ok(()), event = events.recv() => event };
+            let event = tokio::select! {
+                () = stop.cancelled(), if !retain_guarded_turn => return Ok(()),
+                event = events.recv() => event,
+            };
             match event {
                 Some(EnvironmentEvent::TurnStarted { turn_id }) => {
                     let observed_at = tokio::time::Instant::now();
@@ -489,7 +522,7 @@ impl Controller {
                         .await?;
                 }
                 Some(EnvironmentEvent::TurnFinished { turn_id, code }) => {
-                    self.finish_environment_turn(id, &control, &turn_id, code)
+                    self.finish_environment_turn(id, control, &turn_id, code)
                         .await?;
                 }
                 Some(EnvironmentEvent::TurnFailed { message, .. }) => {
@@ -510,6 +543,7 @@ impl Controller {
                     ));
                 }
                 Some(_) => {}
+                None if retain_guarded_turn && stop.is_cancelled() => return Ok(()),
                 None => return Err(channel.disconnect_error()),
             }
         }
@@ -2034,7 +2068,8 @@ impl Controller {
             let id = id.to_owned();
             let plan = plan.clone();
             let stop = stop.clone();
-            Some(tokio::spawn(async move {
+            let retain_guarded_turn = control.retains_guarded_receipt();
+            let task = tokio::spawn(async move {
                 if let Err(error) = controller
                     .environment(&id, &plan, uid, listener, control.clone(), stop.clone())
                     .await
@@ -2042,7 +2077,8 @@ impl Controller {
                     control.fail_with(error).await;
                     stop.cancel();
                 }
-            }))
+            });
+            Some((task, retain_guarded_turn))
         } else {
             None
         };
@@ -2169,9 +2205,8 @@ impl Controller {
         };
         systemd::stop(id).await?;
         stop.cancel();
-        if let Some(task) = environment_task {
-            task.abort();
-            let _ = task.await;
+        if let Some((task, retain_guarded_turn)) = environment_task {
+            settle_environment_driver(task, retain_guarded_turn).await;
         }
         let control = self.environments.lock().await.remove(id);
         if let Some(control) = control {

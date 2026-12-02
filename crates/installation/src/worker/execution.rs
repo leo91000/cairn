@@ -194,6 +194,43 @@ pub(super) async fn reconcile(
     checkpoint: &Checkpoint,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    reconcile_live(s, checkpoint, cancel).await?;
+    if !cancel.is_cancelled() {
+        return Ok(());
+    }
+    let saved = checkpoint.snapshot().await;
+    if saved.stopped_native_startup_receipt().is_none()
+        || s.store
+            .run_state(&checkpoint.id)
+            .await?
+            .cancel_requested_at
+            .is_none()
+    {
+        return Ok(());
+    }
+    let Some(receipt) = read_stopped_native_startup_receipt(s, &checkpoint.id, &saved).await else {
+        return Ok(());
+    };
+    let id = checkpoint.id.clone();
+    checkpoint
+        .decide(move |current, db| {
+            if current.stopped_native_startup_receipt().is_some()
+                && db
+                    .run_state(&id)?
+                    .is_some_and(|state| state.cancel_requested_at.is_some())
+            {
+                current.record_provider_retry_receipt(&receipt);
+            }
+            Ok(())
+        })
+        .await
+}
+
+async fn reconcile_live(
+    s: &Service,
+    checkpoint: &Checkpoint,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let saved = checkpoint.snapshot().await;
     if !saved.managed()
         || saved.terminal_code.is_some()
@@ -343,6 +380,23 @@ pub(super) async fn read_provider_failure_receipt(
     })
     .await
     .ok()?
+}
+
+/// A stopped guarded turn may keep its confirmed proof for a later explicit retry.
+/// This reads the exact receipt without closing, starting or scheduling work.
+pub(super) async fn read_stopped_native_startup_receipt(
+    s: &Service,
+    run_id: &str,
+    saved: &RunCheckpoint,
+) -> Option<crate::background_jobs::controller::TurnReceipt> {
+    let turn = saved.stopped_native_startup_receipt()?;
+    let receipt = tokio::select! {
+        () = s.shutdown.cancelled() => return None,
+        result = tokio::time::timeout(
+            Duration::from_secs(2), super::held::turn_receipt(s, run_id, turn, true)
+        ) => result.ok()?.ok()?,
+    };
+    (receipt.code == 1).then_some(receipt)
 }
 
 fn observation_budget(limit: Duration, deadline: Option<i64>) -> Duration {

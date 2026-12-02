@@ -1162,6 +1162,130 @@ async fn guarded_codex_failure_receipt_survives_retirement(lease_expires: bool) 
 }
 
 #[tokio::test]
+async fn guarded_codex_completion_in_progress_survives_driver_retirement() {
+    use crate::background_jobs::{
+        channel::Channel,
+        controller::{STOPPED_TURN_RECEIPT_FILE, stopped_turn_receipt},
+    };
+
+    let (_root, controller) = fixture().await;
+    let (attempt, turn) = (crate::config::id(), crate::config::id());
+    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
+    let control = Control::for_native_plan(
+        json!({
+            "turnId": turn,
+            "requireRetainedWorkspaceAttempt": crate::config::id(),
+            "chat": {"provider": "codex"},
+        }),
+        receipt_path.clone(),
+    );
+    let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(stream);
+    control.attach(channel, crate::config::id()).await.unwrap();
+    control.begin(&turn, 23).await.unwrap();
+    atomic_write(&controller.file(&attempt, "log"), &[0; 31])
+        .await
+        .unwrap();
+
+    let log = controller.log_lock.lock().await;
+    let (received, accepted) = tokio::sync::oneshot::channel();
+    let driver = tokio::spawn({
+        let (controller, attempt, turn) = (controller.clone(), attempt.clone(), turn.clone());
+        async move {
+            received.send(()).unwrap();
+            controller
+                .finish_environment_turn(&attempt, &control, &turn, 1)
+                .await
+                .unwrap();
+        }
+    });
+    accepted.await.unwrap();
+    let mut retiring = tokio::spawn(settle_environment_driver(driver, true));
+    let joining = tokio::time::timeout(Duration::from_millis(100), &mut retiring).await;
+    drop(log);
+    match joining {
+        Ok(result) => result.unwrap(),
+        Err(_) => retiring.await.unwrap(),
+    }
+
+    let receipt = stopped_turn_receipt(&receipt_path, &attempt, &turn)
+        .await
+        .expect("retirement preserves the completion already accepted by the driver");
+    assert_eq!(
+        (receipt.code, receipt.log_start, receipt.log_end),
+        (1, 23, 31)
+    );
+}
+
+#[tokio::test]
+async fn guarded_codex_completion_queued_before_stop_keeps_its_log_boundary() {
+    use crate::background_jobs::controller::stopped_turn_receipt;
+
+    let (_root, controller) = fixture().await;
+    let (attempt, turn) = (crate::config::id(), crate::config::id());
+    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
+    let control = Control::for_native_plan(
+        json!({
+            "turnId": turn,
+            "requireRetainedWorkspaceAttempt": crate::config::id(),
+            "chat": {"provider": "codex"},
+        }),
+        receipt_path.clone(),
+    );
+    let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(stream);
+    control
+        .attach(channel.clone(), crate::config::id())
+        .await
+        .unwrap();
+    atomic_write(&controller.file(&attempt, "log"), &[0; 23])
+        .await
+        .unwrap();
+    let (queued, events) = mpsc::channel(3);
+    for event in [
+        EnvironmentEvent::TurnStarted {
+            turn_id: turn.clone(),
+        },
+        EnvironmentEvent::Output {
+            turn_id: turn.clone(),
+            stderr: false,
+            data: STANDARD.encode(b"finished"),
+        },
+        EnvironmentEvent::TurnFinished {
+            turn_id: turn.clone(),
+            code: 1,
+        },
+    ] {
+        queued.send(event).await.unwrap();
+    }
+    drop(queued);
+    let stop = CancellationToken::new();
+    stop.cancel();
+    controller
+        .environment_events(&attempt, &control, &channel, events, &stop)
+        .await
+        .unwrap();
+
+    let receipt = stopped_turn_receipt(&receipt_path, &attempt, &turn)
+        .await
+        .unwrap();
+    let log = tokio::fs::read(controller.file(&attempt, "log"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (receipt.code, receipt.log_start, receipt.log_end),
+        (1, 23, log.len() as u64)
+    );
+    let mut output = &log[23..];
+    let event: Event =
+        serde_json::from_value(wire::read(&mut output).await.unwrap().unwrap()).unwrap();
+    assert!(
+        matches!(event, Event::Output { stderr: false, data } if data == STANDARD.encode(b"finished"))
+    );
+    assert!(wire::read(&mut output).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn bootstrap_phase_is_visible_while_real_admission_waits() {
     let (_root, controller) = fixture().await;
     let id = crate::config::id();
