@@ -708,8 +708,6 @@ test('resizing keeps the native editor reading position when its caret is offscr
 })
 
 test.describe('native editor horizontal scrolling', () => {
-  test.use({ isMobile: false, hasTouch: false })
-
   for (const caretIsVisible of [false, true]) {
     test(`resizing preserves the native editor when its caret is ${caretIsVisible ? 'visible' : 'offscreen'} after horizontal scrolling`, async ({ page }) => {
       await page.setViewportSize({ width: 360, height: 640 })
@@ -731,8 +729,8 @@ test.describe('native editor horizontal scrolling', () => {
         return { x: bounds.left + 35, y: bounds.top + 30 }
       })
       await page.mouse.click(point.x, point.y)
-      await page.mouse.wheel(700, 0)
-      await expect.poll(() => raw.evaluate(control => control.scrollLeft)).toBeGreaterThan(200)
+      await raw.evaluate(control => control.scrollTo({ left: 700, behavior: 'instant' }))
+      await expect.poll(() => raw.evaluate(control => control.scrollLeft)).toBe(700)
       if (caretIsVisible)
         await page.mouse.click(point.x + 100, point.y)
 
@@ -746,7 +744,7 @@ test.describe('native editor horizontal scrolling', () => {
       })
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
       const before = await state()
-      expect(before.scrollLeft).toBeGreaterThan(200)
+      expect(before.scrollLeft).toBe(700)
       if (caretIsVisible)
         expect(before.selection).toBeGreaterThan(12)
       else
