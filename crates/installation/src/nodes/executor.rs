@@ -611,11 +611,17 @@ async fn stage_plan(
     plan["nodeLeaseRequired"] = true.into();
 
     check_preparing(stop)?;
-    crate::skills::atomic_write(
-        &plan_path(data, &session.attempt),
-        &serde_json::to_vec(&plan)?,
-    )
-    .await?;
+    let path = plan_path(data, &session.attempt);
+    let bytes = serde_json::to_vec(&plan)?;
+    if plan["backend"] == "native" && plan["requireRetainedWorkspaceAttempt"].is_string() {
+        // A guarded launch can be stopped after preparation is acknowledged
+        // but before registration. Keep its binding across power loss, even
+        // when this is the first plan in the node's import directory.
+        crate::native::atomic_write(&path, &bytes).await?;
+        tokio::fs::File::open(data).await?.sync_all().await?;
+    } else {
+        crate::skills::atomic_write(&path, &bytes).await?;
+    }
     drop(publish);
     timing.finish();
     Ok(plan)

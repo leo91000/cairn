@@ -174,7 +174,8 @@ async fn registered_retained_source(
     attempt: &str,
 ) -> Result<Option<String>> {
     let source =
-        match read_attempt_evidence(&marker.with_extension("retained-source"), 36, false).await? {
+        match read_attempt_evidence(&marker.with_extension(RETAINED_SOURCE_FILE), 36, false).await?
+        {
             Some(bytes) => Some(String::from_utf8(bytes).map_err(Error::internal)?),
             None => {
                 let plan = read_native_plan(data, attempt).await?;
@@ -229,7 +230,8 @@ impl Controller {
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     && matches!(self.file(id, "stopped").try_exists(), Ok(true))
-                    && self.retained_admission_unpublished(id).await =>
+                    && (self.stopped_before_registration(id).await
+                        || self.retained_admission_unpublished(id).await) =>
             {
                 return json!({ "NativeStartFenced": { "attemptId": id } });
             }
@@ -268,6 +270,13 @@ impl Controller {
             }
         }
         result
+    }
+
+    async fn stopped_before_registration(&self, id: &str) -> bool {
+        // Stop is already durable. The same lock protects every registration
+        // write, and a later start must see the stop marker before publishing.
+        let active = self.active.lock().await;
+        !active.contains_key(id) && self.registration_markers_absent(id)
     }
 
     async fn guarded_generation_materialized(&self, id: &str) -> bool {
@@ -989,6 +998,52 @@ mod tests {
         assert!(!root.join("docker-runtime").exists());
         assert!(!controller.file(&attempt, "active").exists());
         assert!(!start_fence_recorded(&controller.file(&attempt, "exit"), &attempt).await);
+    }
+
+    #[tokio::test]
+    async fn guarded_stop_proves_no_registration_after_losing_the_staged_plan() {
+        let (_root, controller) = super::super::tests::fixture().await;
+        let (run, source, prior, attempt) = (
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+        );
+        let root =
+            guarded_direct_cleanup_fixture(&controller, &run, &source, &prior, &attempt).await;
+        tokio::fs::remove_file(controller.file(&attempt, "active"))
+            .await
+            .unwrap();
+        tokio::fs::remove_file(
+            controller
+                .data
+                .join("runner-plans")
+                .join(format!("{attempt}.json")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(controller.stopped_result(&attempt).await, json!({}));
+
+        atomic_write(&controller.file(&attempt, "stopped"), b"1")
+            .await
+            .unwrap();
+        assert_eq!(
+            controller.stopped_result(&attempt).await,
+            json!({
+                "NativeStartFenced": { "attemptId": attempt },
+            })
+        );
+        assert_eq!(
+            workspace::attempt_marker(&root, "attempt").as_deref(),
+            Some(prior.as_str())
+        );
+
+        for marker in ["run", "active", "log", "retained-source", "exit"] {
+            let path = controller.file(&attempt, marker);
+            atomic_write(&path, run.as_bytes()).await.unwrap();
+            assert!(controller.stopped_result(&attempt).await["NativeStartFenced"].is_null());
+            tokio::fs::remove_file(path).await.unwrap();
+        }
     }
 
     #[tokio::test]

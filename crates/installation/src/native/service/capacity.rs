@@ -785,10 +785,7 @@ impl Controller {
             let stop = active
                 .get(id)
                 .map(|attempt| attempt.stop.clone().drop_guard());
-            let unregistered = stop.is_none()
-                && ["run", "active", "exit", "log"]
-                    .into_iter()
-                    .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)));
+            let unregistered = stop.is_none() && self.registration_markers_absent(id);
             (stop, unregistered)
         };
         if !self.stop.is_cancelled() {

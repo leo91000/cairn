@@ -63,6 +63,7 @@ struct TerminalMetadata {
 }
 
 const DISK_RELEASE_WAIT: Duration = Duration::from_secs(120);
+const RETAINED_SOURCE_FILE: &str = "retained-source";
 
 const DISK_WAIT_TIMEOUT: &str =
     "Native disk ownership was not released before the preparation deadline.";
@@ -525,6 +526,19 @@ impl Controller {
         self.state.join(format!("{id}.{extension}"))
     }
 
+    // The caller holds the admission publication lock while checking these
+    // files. Registration leaves an exit record when it retires the owner.
+    fn registration_markers_absent(&self, id: &str) -> bool {
+        ["run", "active", "exit", "log", RETAINED_SOURCE_FILE]
+            .into_iter()
+            .all(|kind| {
+                matches!(
+                    self.file(id, kind).symlink_metadata(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            })
+    }
+
     async fn record_active_attempt(
         &self,
         id: &str,
@@ -533,7 +547,7 @@ impl Controller {
     ) -> Result<()> {
         if let Some(source) = retained_source {
             // The import area and controller state may be on different filesystems.
-            atomic_write(&self.file(id, "retained-source"), source.as_bytes()).await?;
+            atomic_write(&self.file(id, RETAINED_SOURCE_FILE), source.as_bytes()).await?;
         }
         // Recovery can establish ownership from this marker, so publish it last.
         atomic_write(&self.file(id, "active"), run.as_bytes()).await

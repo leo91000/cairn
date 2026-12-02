@@ -65,6 +65,7 @@ pub(super) async fn erase_native_attempts(
             "lease",
             "terminal",
             "cleanup-result",
+            RETAINED_SOURCE_FILE,
             crate::background_jobs::controller::UNSTARTED_TURN_FILE,
             crate::background_jobs::controller::STOPPED_TURN_RECEIPT_FILE,
         ] {

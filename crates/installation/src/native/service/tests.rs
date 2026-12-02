@@ -3643,7 +3643,7 @@ async fn native_retirement_retries_attempt_cleanup_before_persisting_its_receipt
         tokio::fs::write(controller.file(&attempt, "run"), run.as_bytes())
             .await
             .unwrap();
-        for extension in ["active", "vm.json", "lease", "terminal"] {
+        for extension in ["active", "vm.json", "lease", "terminal", "retained-source"] {
             tokio::fs::write(
                 controller.file(&attempt, extension),
                 b"private attempt metadata",
@@ -3706,7 +3706,15 @@ async fn native_retirement_retries_attempt_cleanup_before_persisting_its_receipt
         );
         assert!(receipt.exists());
         assert!(!directory.exists());
-        for extension in ["active", "vm.json", "run", "log", "lease", "terminal"] {
+        for extension in [
+            "active",
+            "vm.json",
+            "run",
+            "log",
+            "lease",
+            "terminal",
+            "retained-source",
+        ] {
             assert!(
                 !controller.file(&attempt, extension).exists(),
                 "retired attempt retained {extension}"
