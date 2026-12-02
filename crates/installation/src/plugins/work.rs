@@ -926,16 +926,21 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             .transpose()?
             .flatten()
             .is_some();
-        // A follow-up already admitted before the failure has no inventory
-        // record. It still has its own reply deadline while the queue is paused.
-        let unresolved_native_session = run
-            .as_ref()
-            .is_some_and(crate::conversation_lifecycle::retained_codex_session_lookup_failed);
-        let awaiting_turn =
-            (chat["paused"] != true || recorded_inventory_wait || unresolved_native_session)
-                && run
-                    .as_ref()
-                    .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
+        let waiting_in_queue = chat["paused"] != true || recorded_inventory_wait;
+        let awaiting_turn = match &run {
+            Some(run) if run["chatExecution"]["messageId"] == delivery.id => false,
+            Some(run) if !waiting_in_queue => {
+                // A follow-up admitted before the failure may have no inventory
+                // record. It retains its own reply deadline through session recovery.
+                crate::conversation_lifecycle::retained_codex_session_lookup_failed(run)
+                    || crate::conversation_lifecycle::guarded_codex_restart_pending(
+                        db,
+                        &crate::chats::conversation(db, &delivery.chat_id)?,
+                        Some(run),
+                    )?
+            }
+            _ => waiting_in_queue,
+        };
         if (awaiting_turn || restart_holds_delivery(db, &chat, run.as_ref(), &delivery.id)?)
             && delivery_message_pending(db, delivery)?
         {
@@ -1520,6 +1525,75 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn preadmitted_plugin_followup_waits_through_guarded_stop_and_interruption() {
+        for (status, failed) in [
+            (RunStatus::Cancelled, false),
+            (RunStatus::Interrupted, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let service = Service::new(crate::common::config(root.path()))
+                .await
+                .unwrap();
+            let (mut context, args) = plugin_queue_fixture(&service).await;
+            let first = submit(&service, &context, &args).await.unwrap();
+            let chat = text(&first, "chatId").to_owned();
+            let initial = text(&first, "messageId").to_owned();
+            let (run, node, source, guarded) = (id(), id(), id(), id());
+            service.store.transaction({
+                let (chat, initial, run) = (chat.clone(), initial.clone(), run.clone());
+                move |db| {
+                    db.put_node_fixture(&json!({
+                        "id": node, "runtimeId": crate::nodes::component_runtime(),
+                        "capabilities": {"backend": "native"},
+                    }))?;
+                    db.add_run_fixture(&json!({
+                        "id": run, "taskId": chat, "status": "running", "trigger": "chat",
+                        "startedAt": now() - 150_000, "executionBackend": "native", "nodeId": node,
+                        "snapshot": {"agent": {"provider": "codex"}},
+                        "chatExecution": {"messageId": initial},
+                    }), None)?;
+                    db.save_checkpoint_boundary(&run, &json!({
+                        "runnerId": guarded, "launched": true, "launchedTurn": initial,
+                        "startRejected": false, "retainedNativeStartAttempt": guarded,
+                        "requiredNativeWorkspaceNode": node, "requiredNativeWorkspaceAttempt": source,
+                    }))?;
+                    let mut row = db.conversation_boundary(&chat)?.unwrap();
+                    row["runId"] = json!(run);
+                    db.save_conversation_boundary(&row)?;
+                    Ok(())
+                }
+            }).await.unwrap();
+            context.event["payload"]["id"] = json!("follow-up-admitted-during-guarded-turn");
+            let next = submit(&service, &context, &args).await.unwrap();
+            assert_eq!(next["chatId"], chat);
+            let next = text(&next, "messageId").to_owned();
+            service.store.transaction(move |db| {
+                let ended = now() - 120_000;
+                db.0.execute(
+                    "UPDATE chat_messages SET created_at=? WHERE id=? AND chat_id=?",
+                    rusqlite::params![ended - 1_000, next, chat],
+                )?;
+                db.change_run(&run, crate::runs::RunChanges {
+                    status: Some(status), finished_at: Some(Some(ended)),
+                    ..Default::default()
+                })?;
+                crate::chats::pause_in(db, &chat, true)?;
+                let stopped = db.run(&run)?.unwrap();
+                assert!(crate::conversation_lifecycle::guarded_codex_restart_pending(
+                    db, &db.conversation(&chat)?.unwrap(), Some(&stopped),
+                )?);
+                assert!(db.kv(&format!("plugin-retained-inventory:{chat}"))?.is_none());
+                let earlier = db.plugin_delivery(&initial)?.unwrap();
+                assert!(matches!(turn(db, &context.connection, &earlier)?, Turn::Stopped { failed: actual } if actual == failed));
+                let pending = db.plugin_delivery(&next)?.unwrap();
+                assert!(matches!(turn(db, &context.connection, &pending)?, Turn::Waiting));
+                assert!(delivery_message_pending(db, &pending)?);
+                Ok(())
+            }).await.unwrap();
+        }
     }
 
     async fn assert_inventory_wait(timing: InventoryTiming) {
