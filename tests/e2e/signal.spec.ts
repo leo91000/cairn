@@ -156,11 +156,13 @@ test.describe('hover previews', () => {
     const tooltip = page.getByRole('tooltip')
     await trigger.hover()
     await expect(tooltip).toBeVisible()
+    await expect(trigger).toHaveAccessibleDescription('Unread Finished The build passed and the result is ready to read.')
     await tooltip.hover()
     await expect(tooltip).toBeVisible()
     await expect(row).toHaveAttribute('data-unread', '')
     await page.keyboard.press('Escape')
     await expect(tooltip).toBeHidden()
+    await expect(trigger).toHaveAccessibleDescription('Unread Finished')
 
     await trigger.focus()
     await expect(tooltip).toBeVisible()
@@ -251,7 +253,7 @@ test('delegated conversations keep their requester in attention cards and live r
     await expect(row.getByTestId('fil-requester')).toHaveText('Delegated by Review the send queue')
     await expect(row.getByRole('img', { name: 'Latest harness: Claude Code', exact: true })).toBeVisible()
     if (task.title === 'Unread child report')
-      await expect(row.getByRole('button', { name: `Open “${task.title}”`, exact: true })).toHaveAccessibleDescription('Finished')
+      await expect(row.getByRole('button', { name: `Open “${task.title}”`, exact: true })).toHaveAccessibleDescription('Unread Finished Delegated by Review the send queue')
   }
 })
 
@@ -303,6 +305,79 @@ test('At work reveals and focuses the Running section in a short landscape windo
   await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   await expect(toggle).toBeFocused()
   await expect(toggle).toBeInViewport({ ratio: 1 })
+})
+
+isolatedWorkspaceTest('Back to Cairn reveals keyboard focus and preserves pointer scroll in a short window', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  for (let index = 1; index <= 14; index++) {
+    const recent = await workspace.api('/api/chats', 'POST', {})
+    workspace.service.store.put('chats', { id: recent.id, title: `Recent conversation ${index}` })
+  }
+
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const title = 'Conversation near the top'
+  workspace.service.store.put('chats', { id: chat.id, title })
+  await signIn(page)
+  const row = filList(page).getByRole('button', { name: `Open “${title}”`, exact: true })
+  await row.click()
+  await expect(row).toHaveAttribute('aria-current', 'page')
+
+  const scroller = page.locator('[data-fil-scroller]')
+  const settings = page.getByRole('link', { name: 'Settings', exact: true })
+  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+  const savedScroll = await scroller.evaluate(async (element) => {
+    const scrolled = new Promise(resolve => element.addEventListener('scroll', resolve, { once: true }))
+    element.scrollTop = element.scrollHeight
+    await scrolled
+    return element.scrollTop
+  })
+  expect(savedScroll).toBeGreaterThan(0)
+  await expect(row).not.toBeInViewport()
+
+  await settings.click()
+  await back.click()
+  await expect(row).toHaveAttribute('aria-current', 'page')
+  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(savedScroll)
+
+  await settings.press('Enter')
+  await expect(back).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(row).toBeFocused()
+  await expect(row).toBeInViewport({ ratio: 1 })
+  await expect.poll(() => row.evaluate((element) => {
+    const viewport = element.closest('[data-fil-scroller]')!.getBoundingClientRect()
+    const bounds = element.closest('article')!.getBoundingClientRect()
+    return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom
+  })).toBe(true)
+})
+
+isolatedWorkspaceTest('the Fil open button describes the provider account needed', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await page.route('**/api/chats/stream?**', route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
+      events: [],
+      state: {
+        run: null,
+        chat: null,
+        chats: [{
+          ...chat,
+          title: 'Working conversation',
+          status: 'queued',
+          accountRequired: 'codex',
+        }],
+        artifacts: [],
+      },
+      reset: true,
+      more: false,
+    })}\n\n`,
+  }))
+  await signIn(page)
+  const needsYou = filList(page).getByRole('region', { name: 'Needs you', exact: true })
+  const open = needsYou.getByRole('button', { name: 'Open “Working conversation”', exact: true })
+  await expect(open.getByText('Codex account needed', { exact: true })).toBeVisible()
+  await expect(open).toHaveAccessibleDescription('Codex account needed')
 })
 
 test('automatic quota waits appear with scheduled resumptions without a deadline', async ({ page, workspace }) => {

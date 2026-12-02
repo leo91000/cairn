@@ -7,6 +7,7 @@ import {
   onBeforeUnmount,
   onMounted,
   ref,
+  useId,
   watch,
 } from 'vue'
 import { useRouter } from 'vue-router'
@@ -17,6 +18,7 @@ import {
   collapsedFilSections,
   filFilter,
   filFocusedControl,
+  filRowDescription,
   filScrollAnchor,
   filScrollTop,
   filSearchFocused,
@@ -72,6 +74,7 @@ const filter = filFilter
 const filterToggle = ref<HTMLButtonElement>()
 const filterInput = ref<HTMLInputElement>()
 const listScroller = ref<HTMLElement>()
+const filId = useId()
 const cursor = ref<string | null>(null)
 const now = ref(Date.now())
 const clock = setInterval(() => now.value = Date.now(), 30000)
@@ -89,6 +92,7 @@ const sections = computed(() => filSections(fil.value).map((section) => {
     : section.items
   const collapsed = !query.value && collapsedFilSections.value.includes(section.key)
   const rows = filThread(collapsed ? items.filter(opened) : items)
+    .map(row => ({ ...row, rowId: `${filId}-${row.item.key}` }))
   return {
     ...section,
     items,
@@ -773,7 +777,7 @@ onBeforeUnmount(() => {
             Mark read
           </button>
         </div>
-        <template v-for="{ item, nested } in section.rows" :key="item.key">
+        <template v-for="{ item, nested, rowId } in section.rows" :key="item.key">
           <article
             :data-fil-key="item.key"
             :data-fil-kind="item.kind"
@@ -788,9 +792,8 @@ onBeforeUnmount(() => {
               class="flex min-w-0 flex-1 items-start gap-2 py-2.5 pr-2 text-left"
               :class="nested ? 'pl-2.5' : 'pl-1.5'"
               :aria-label="`Open “${item.title}”`"
-              :aria-description="item.finished ? label(item) : undefined"
               :aria-current="opened(item) ? 'page' : undefined"
-              :aria-describedby="peeked?.item.key === item.key ? 'fil-peek' : undefined"
+              :aria-describedby="filRowDescription(rowId, item, nested, peeked?.item.key === item.key ? `${filId}-preview` : undefined)"
               @click="open(item)"
               @mouseenter="peek(item, $event)"
               @mouseleave="leavePeek"
@@ -802,6 +805,7 @@ onBeforeUnmount(() => {
             >
               <span class="mt-[11px] w-1.5 shrink-0"><span
                 v-if="isUnread(item)"
+                :id="`${rowId}-unread`"
                 class="block size-1.5 rounded-full bg-accent"
                 role="img"
                 aria-label="Unread"
@@ -821,12 +825,17 @@ onBeforeUnmount(() => {
               </span>
               <span class="min-w-0 flex-1">
                 <span class="flex items-baseline gap-2"><span class="truncate text-[13px] leading-snug" :class="[isUnread(item) ? 'font-semibold text-ink' : 'font-medium', !isUnread(item) && (nested ? 'text-[light-dark(#5c5968,var(--dark-muted))]' : 'text-ink/85')]">{{ item.title }}</span><span class="ml-auto shrink-0 text-[10px] tabular-nums text-[light-dark(#5c5968,var(--dark-muted))] phone:visible! group-hover:invisible group-has-[[aria-expanded=true]]:invisible">{{ shortAge(item.at, now) }}</span></span>
-                <span v-if="!nested || !item.finished" class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-[light-dark(#5c5968,var(--dark-muted))]">
-                  <span :class="item.finished ? 'sr-only' : ['truncate font-medium', tone(item)]">{{ label(item) }}</span><span v-if="!item.finished && !nested">·</span><template v-if="!nested"><HarnessMark v-if="item.harness" :provider="item.harness" /><span class="truncate">{{ item.project || item.agent }}</span></template>
+                <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-[light-dark(#5c5968,var(--dark-muted))]" :class="{ 'sr-only': nested && item.finished }">
+                  <span :id="`${rowId}-status`" :class="item.finished ? 'sr-only' : ['truncate font-medium', tone(item)]">{{ label(item) }}</span><span v-if="!item.finished && !nested">·</span><template v-if="!nested"><HarnessMark v-if="item.harness" :provider="item.harness" /><span class="truncate">{{ item.project || item.agent }}</span></template>
                 </span>
-                <span v-if="item.requester && !nested" class="mt-0.5 flex items-center gap-1 truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]" data-testid="fil-requester"><Icon :name="CornerDownRight" :size="10" />Delegated by {{ item.requester.title }}</span>
-                <span v-if="item.originRule" class="mt-0.5 block truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]">{{ item.originRule.schedule ? 'Schedule' : 'Rule' }} · {{ item.originRule.ruleName }}</span>
-                <span v-if="item.wakeAt !== undefined" class="mt-0.5 block text-[10px] text-accent">{{ waitLeft({ wakeAt: item.wakeAt, condition: item.condition, resolved: item.resolved }, now) }}</span>
+                <span
+                  v-if="item.requester && !nested"
+                  :id="`${rowId}-requester`"
+                  class="mt-0.5 flex items-center gap-1 truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]"
+                  data-testid="fil-requester"
+                ><Icon :name="CornerDownRight" :size="10" />Delegated by {{ item.requester.title }}</span>
+                <span v-if="item.originRule" :id="`${rowId}-origin`" class="mt-0.5 block truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]">{{ item.originRule.schedule ? 'Schedule' : 'Rule' }} · {{ item.originRule.ruleName }}</span>
+                <span v-if="item.wakeAt !== undefined" :id="`${rowId}-wait`" class="mt-0.5 block text-[10px] text-accent">{{ waitLeft({ wakeAt: item.wakeAt, condition: item.condition, resolved: item.resolved }, now) }}</span>
               </span>
             </button>
             <button
@@ -894,7 +903,6 @@ onBeforeUnmount(() => {
       >
         <div
           v-if="peeked"
-          id="fil-peek"
           ref="peekCard"
           role="tooltip"
           class="fixed z-40 w-80 rounded-xl border border-line bg-raised p-3.5 shadow-[0_12px_32px_#0000002e]"
@@ -910,7 +918,7 @@ onBeforeUnmount(() => {
           <p class="mt-2 line-clamp-2 text-[13px] font-semibold text-ink">
             {{ peeked.item.title }}
           </p>
-          <p class="mt-1.5 line-clamp-6 text-[12.5px] leading-relaxed whitespace-pre-line text-muted">
+          <p :id="`${filId}-preview`" class="mt-1.5 line-clamp-6 text-[12.5px] leading-relaxed whitespace-pre-line text-muted">
             {{ peeked.item.preview }}
           </p>
           <p class="mt-2.5 text-[10.5px] text-subtle">

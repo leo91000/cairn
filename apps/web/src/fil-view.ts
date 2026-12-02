@@ -2,7 +2,18 @@ import type { FilItem, FilSectionKey } from './signal'
 import { ref } from 'vue'
 import { rememberWorkspacePath } from './beacon-location'
 import { localDateTime } from './schedule-time'
-import { tomorrowMorning } from './signal'
+import { isUnread, tomorrowMorning } from './signal'
+
+export function filRowDescription(rowId: string, item: FilItem, nested: boolean, previewId?: string) {
+  return [
+    isUnread(item) && `${rowId}-unread`,
+    `${rowId}-status`,
+    item.requester && !nested && `${rowId}-requester`,
+    item.originRule && `${rowId}-origin`,
+    item.wakeAt !== undefined && `${rowId}-wait`,
+    previewId,
+  ].filter(Boolean).join(' ')
+}
 
 const legacyStorageKey = 'cairn.fil.collapsed'
 const sectionKeyPrefix = 'cairn.fil.collapsed.'

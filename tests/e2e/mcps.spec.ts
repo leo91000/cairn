@@ -17,6 +17,25 @@ function connectionState(page: Page) {
 
 test.describe.configure({ mode: 'parallel' })
 
+test('Overview returns keyboard focus to the compact MCP section control', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 440 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Keyboard focus MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+
+  const control = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Network/ })
+  await control.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Network', level: 2, exact: true })).toBeFocused()
+  await page.getByRole('link', { name: 'Overview', exact: true }).press('Enter')
+  await expect(control).toBeFocused()
+  await expect(control).toBeInViewport({ ratio: 1 })
+})
+
 type OAuthDepartureProbe = { kind: 'background' } | { kind: 'offer', closed: boolean }
 
 declare global {

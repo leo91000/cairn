@@ -1,3 +1,4 @@
+import type { FilItem } from '../src/signal'
 import {
   afterEach,
   describe,
@@ -40,6 +41,29 @@ describe('fil-view', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     vi.resetModules()
+  })
+
+  it('describes the reconnect status with or without a rendered preview', async () => {
+    installBrowserStub()
+    const { filRowDescription } = await import('../src/fil-view')
+    const reconnect = { kind: 'reconnect', subtitle: 'Codex account needed' } as FilItem
+    expect(filRowDescription('row-1', reconnect, false)).toBe('row-1-status')
+
+    const finished = { kind: 'unread', finished: true, preview: 'The result' } as FilItem
+    expect(filRowDescription('row-2', finished, true, 'fil-preview')).toBe('row-2-unread row-2-status fil-preview')
+  })
+
+  it('references only rendered row metadata and includes a nested row status once', async () => {
+    installBrowserStub()
+    const { filRowDescription } = await import('../src/fil-view')
+    const waiting = {
+      kind: 'waiting',
+      requester: { title: 'Parent' },
+      originRule: { ruleName: 'Check results' },
+      wakeAt: 0,
+    } as FilItem
+    expect(filRowDescription('row', waiting, false)).toBe('row-status row-requester row-origin row-wait')
+    expect(filRowDescription('row', waiting, true)).toBe('row-status row-origin row-wait')
   })
 
   it('stores each section independently so concurrent tabs never overwrite each other and migrates legacy arrays', async () => {

@@ -6,6 +6,7 @@ import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import * as agentAccess from '../src/agent-access'
 import * as agentUse from '../src/agent-use'
+import * as navigationFocus from '../src/navigation-focus'
 import * as pluginGrants from '../src/plugin-grants'
 
 // Execute the actual page setup and save path without mounting its unrelated presentation.
@@ -43,6 +44,7 @@ function pageSetup() {
     '../agent-access': agentAccess,
     '../plugin-grants': pluginGrants,
     '../agent-use': agentUse,
+    '../navigation-focus': navigationFocus,
     // The owner's member list is not part of these save paths.
     '../agent-people': {
       useAgentPeople: () => ({

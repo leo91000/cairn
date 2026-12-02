@@ -103,6 +103,7 @@ import {
   TriangleAlert,
 } from '../icons'
 import { modelCatalogs } from '../models'
+import { useEditorSectionReturn } from '../navigation-focus'
 import {
   grantDescription,
   grantDetails,
@@ -127,6 +128,8 @@ const section = computed<SectionId | undefined>(() => {
   const value = String(route.query.section ?? '')
   return value in titles ? value as SectionId : undefined
 })
+
+const { sectionList, editorHeading, returnToSections } = useEditorSectionReturn(section)
 
 const loaded = ref(false)
 const loadError = ref('')
@@ -1079,7 +1082,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
       </RouterLink>
       <AgentAvatar :name="draft.name || 'New agent'" :identity="isNew ? '' : id" :size="44" />
       <div class="min-w-0 flex-1">
-        <h1 class="truncate text-2xl! leading-tight! tracking-[-0.03em]! @max-[660px]:text-xl!">
+        <h1 ref="editorHeading" tabindex="-1" class="truncate text-2xl! leading-tight! tracking-[-0.03em]! @max-[660px]:text-xl!">
           {{ isNew ? (draft.name.trim() || 'New agent') : (saved.name || 'Agent') }}
         </h1>
         <p v-if="!isNew && saved.description" class="truncate text-sm text-muted">
@@ -1121,7 +1124,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
 
     <div v-else-if="loaded && !loadError" class="@container min-w-0 flex-1">
       <div class="grid min-w-0 grid-cols-[232px_minmax(0,1fr)] items-start gap-8 @max-[660px]:grid-cols-1 @max-[660px]:gap-0">
-        <nav class="sticky top-0 grid min-w-0 gap-0.5 short:static @max-[660px]:static" :class="section ? '@max-[660px]:hidden' : ''" aria-label="Agent sections">
+        <nav
+          ref="sectionList"
+          class="sticky top-0 grid min-w-0 gap-0.5 short:static @max-[660px]:static"
+          :class="section ? '@max-[660px]:hidden' : ''"
+          aria-label="Agent sections"
+        >
           <p v-if="isMain" class="mb-3 hidden rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed @max-[660px]:block">
             The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
           </p>
@@ -1152,6 +1160,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               class="flex min-h-10 min-w-0 items-center gap-2 rounded-lg px-3.5 text-sm @max-[660px]:min-h-16 @max-[660px]:rounded-none @max-[660px]:border-b @max-[660px]:border-line @max-[660px]:px-1 @max-[660px]:py-2.5"
               :class="section === item ? 'bg-soft font-semibold text-accent' : 'text-ink hover:bg-hover'"
               :aria-current="section === item ? 'page' : undefined"
+              :data-editor-section="item"
             >
               <span class="min-w-0 flex-1">
                 <span class="block truncate">{{ titles[item] }}</span>
@@ -1179,8 +1188,19 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
         </nav>
 
         <div class="min-w-0 pb-6" :class="!section ? '@max-[660px]:hidden' : ''">
-          <RouterLink :to="{ query: {} }" class="mb-4 hidden min-h-11 items-center gap-1.5 text-sm text-muted hover:text-ink @max-[660px]:inline-flex">
-            <Icon :name="ArrowLeft" :size="16" />All settings
+          <RouterLink
+            v-if="section"
+            v-slot="{ href, navigate }"
+            :to="{ query: {} }"
+            custom
+          >
+            <a
+              :href="href"
+              class="mb-4 hidden min-h-11 items-center gap-1.5 text-sm text-muted hover:text-ink @max-[660px]:inline-flex"
+              @click="returnToSections($event, navigate)"
+            >
+              <Icon :name="ArrowLeft" :size="16" />All settings
+            </a>
           </RouterLink>
 
           <template v-if="!section">

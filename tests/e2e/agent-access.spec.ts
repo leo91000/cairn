@@ -9,6 +9,7 @@ import {
   expect,
   expectSingleScroll,
   expectUncovered,
+  isolatedWorkspaceTest,
   openAgentSection,
   saveAgent,
   test,
@@ -18,6 +19,20 @@ import {
 import { withSettledRoutes } from './route-lifecycle'
 
 const MAIN_AGENT_ID = '00000000-0000-4000-8000-000000000001'
+
+isolatedWorkspaceTest('All settings returns keyboard focus to the compact Agent section control', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 768, height: 440 })
+  const agent = workspace.service.agent({ name: 'Keyboard focus agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+
+  const control = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Nodes/ })
+  await control.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Nodes', level: 2, exact: true })).toBeFocused()
+  await page.getByRole('link', { name: 'All settings', exact: true }).press('Enter')
+  await expect(control).toBeFocused()
+  await expect(control).toBeInViewport({ ratio: 1 })
+})
 
 test('automatic placement saves ordered node priorities on the agent', async ({ page, workspace, browserName }) => {
   test.setTimeout(60000)

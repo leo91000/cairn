@@ -90,6 +90,7 @@ import {
   toolEffect,
   toolEnabled,
 } from '../mcp-tools'
+import { useEditorSectionReturn } from '../navigation-focus'
 import { iconButton } from '../ui'
 
 type Section = 'server' | 'sign-in' | 'tools' | 'agents' | 'network'
@@ -166,6 +167,7 @@ const section = computed<Section | undefined>(() => {
   const value = String(route.query.section ?? '') as Section
   return value in titles ? value : undefined
 })
+const { sectionList, editorHeading, returnToSections } = useEditorSectionReturn(section)
 const sections = computed<{ group: string, items: Section[] }[]>(() => [
   { group: 'Connection', items: draft.value.transport === 'http' ? ['server', 'sign-in'] : ['server'] },
   { group: 'Access', items: ['tools', 'agents'] },
@@ -735,7 +737,7 @@ const accountState = computed(() => {
         :muted="connection && !connection.enabled"
       />
       <div class="min-w-0 flex-1">
-        <h1 class="truncate text-2xl! leading-tight! tracking-[-0.03em]! @max-[660px]:text-xl!">
+        <h1 ref="editorHeading" tabindex="-1" class="truncate text-2xl! leading-tight! tracking-[-0.03em]! @max-[660px]:text-xl!">
           {{ connection?.name ?? 'MCP' }}
         </h1>
         <p v-if="connection" class="mt-1 flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted">
@@ -810,7 +812,12 @@ const accountState = computed(() => {
         :disabled="!!busy"
         class="m-0 grid min-w-0 grid-cols-[232px_minmax(0,1fr)] items-start gap-8 border-0 p-0 @max-[660px]:grid-cols-1 @max-[660px]:gap-0"
       >
-        <nav class="sticky top-0 grid min-w-0 gap-0.5 @max-[660px]:static" :class="section ? '@max-[660px]:hidden' : ''" aria-label="MCP sections">
+        <nav
+          ref="sectionList"
+          class="sticky top-0 grid min-w-0 gap-0.5 @max-[660px]:static"
+          :class="section ? '@max-[660px]:hidden' : ''"
+          aria-label="MCP sections"
+        >
           <button
             type="button"
             class="flex min-h-10 items-center rounded-lg px-3.5 text-sm font-semibold @max-[660px]:hidden"
@@ -830,6 +837,7 @@ const accountState = computed(() => {
               class="flex min-h-10 min-w-0 items-center gap-2 rounded-lg px-3.5 text-left text-sm @max-[660px]:min-h-14 @max-[660px]:rounded-none @max-[660px]:border-b @max-[660px]:border-line @max-[660px]:px-1"
               :class="section === item ? 'bg-soft font-semibold text-accent' : 'text-ink hover:bg-hover'"
               :aria-current="section === item ? 'page' : undefined"
+              :data-editor-section="item"
               @click="open(item)"
             >
               <span class="min-w-0 flex-1 truncate">{{ titles[item] }}</span>
@@ -841,8 +849,19 @@ const accountState = computed(() => {
         </nav>
 
         <div class="min-w-0 pb-6" :class="!section ? '@max-[660px]:order-first' : ''">
-          <RouterLink v-if="section" :to="{ query: {} }" class="mb-4 hidden min-h-11 items-center gap-1.5 text-sm text-muted hover:text-ink @max-[660px]:inline-flex">
-            <Icon :name="ArrowLeft" :size="16" />Overview
+          <RouterLink
+            v-if="section"
+            v-slot="{ href, navigate }"
+            :to="{ query: {} }"
+            custom
+          >
+            <a
+              :href="href"
+              class="mb-4 hidden min-h-11 items-center gap-1.5 text-sm text-muted hover:text-ink @max-[660px]:inline-flex"
+              @click="returnToSections($event, navigate)"
+            >
+              <Icon :name="ArrowLeft" :size="16" />Overview
+            </a>
           </RouterLink>
 
           <!-- Overview -->

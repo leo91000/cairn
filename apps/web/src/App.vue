@@ -40,6 +40,9 @@ import ShortcutSheet from './components/ShortcutSheet.vue'
 import UiButton from './components/UiButton.vue'
 import { snoozeConversation } from './dismissals'
 import {
+  filFocusedControl,
+  filSearchFocused,
+  filSearchSelection,
   filSnoozeDate,
   filSnoozing,
   resetFilView,
@@ -57,6 +60,7 @@ import {
   Zap,
 } from './icons'
 import { installationKey } from './installation-context'
+import { focusAndReveal } from './navigation-focus'
 import { localReads } from './reads'
 import { scheduledTimestamp } from './schedule-time'
 import { integrationPage, phoneSettingsKeyboardNavigation, settingsPage } from './settings-paths'
@@ -125,16 +129,16 @@ const workspaceReturnFromKeyboard = ref(false)
 watch(settingsMode, async (entering, was) => {
   if (!entering && was && workspaceReturnFromKeyboard.value) {
     workspaceReturnFromKeyboard.value = false
+    // The Fil restores its saved scroll position when it mounts.
     await nextTick()
 
     const active = document.activeElement
     if (!active || active === document.body || active === document.documentElement) {
       const currentConversation = document.querySelector<HTMLButtonElement>('aside[aria-label="Sidebar"] [data-fil-key] button[aria-current="page"]')
       const heading = mainScroller.value?.querySelector<HTMLElement>('h1')
-      if (currentConversation?.getClientRects().length) {
-        currentConversation.focus({ preventScroll: true })
-      }
-      else if (heading) {
+      if (focusAndReveal(currentConversation))
+        return
+      if (heading) {
         if (!heading.hasAttribute('tabindex'))
           heading.setAttribute('tabindex', '-1')
         heading.focus({ preventScroll: true })
@@ -158,7 +162,26 @@ watch(settingsMode, async (entering, was) => {
     const heading = mainScroller.value?.querySelector<HTMLElement>('h1[tabindex="-1"]')
     heading?.focus({ preventScroll: true })
   }
-})
+}, { flush: 'post' })
+
+function returnToWorkspace(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {
+  if (navigationDisabled.value) {
+    workspaceReturnFromKeyboard.value = false
+    event.preventDefault()
+    return
+  }
+
+  if (!event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+    workspaceReturnFromKeyboard.value = event.detail === 0
+    if (!workspaceReturnFromKeyboard.value) {
+      filFocusedControl.value = null
+      filSearchFocused.value = false
+      filSearchSelection.value = null
+    }
+  }
+
+  void navigate(event)
+}
 
 function followNewConversation(event: MouseEvent) {
   if (navigationDisabled.value) {
@@ -536,16 +559,7 @@ function submitSnooze() {
             :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
             :aria-disabled="navigationDisabled ? 'true' : undefined"
             :tabindex="navigationDisabled ? -1 : undefined"
-            @keydown.enter="workspaceReturnFromKeyboard = true"
-            @click="(event) => {
-              if (navigationDisabled) {
-                workspaceReturnFromKeyboard = false;
-                event.preventDefault();
-                return;
-              }
-              if (event.detail > 0) workspaceReturnFromKeyboard = false;
-              navigate(event);
-            }"
+            @click="returnToWorkspace($event, navigate)"
           >
             <Icon :name="ArrowLeft" :size="16" />Back to Cairn
           </a>

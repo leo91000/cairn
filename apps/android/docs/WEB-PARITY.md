@@ -15,14 +15,19 @@ trouve aussi les conversations des sections repliées. Le balayage entre
 conversations suit l’ordre affiché des sections et du regroupement par demandeur.
 Sur Android, il conserve cet ordre lorsque la lecture d’un résultat le déplace
 dans le Fil. Sur le web, la ligne du Fil qui a le focus reste visible quand la
-fenêtre devient moins haute.
+fenêtre devient moins haute ou quand on active **Back to Cairn** au clavier.
+Au pointeur, ce retour conserve la position de défilement. Le bouton d’ouverture
+annonce le statut de la conversation, y compris le compte à reconnecter, et le
+texte de l’aperçu quand il est affiché.
 
 **Atelier** devient **Réglages**, avec les groupes **Espace de travail**,
 **Activité** et **Installation et compte**. Les destinations existantes
 restent accessibles selon le rôle dans l’installation.
 Sur le web mobile, ouvrir une section de réglages ramène l’affichage en haut et
 place le focus sur le bouton de retour quand le lien d’origine disparaît. Le
-retour depuis les réglages du compte sur Beacon conserve la conversation et
+retour au clavier depuis une section compacte de l’éditeur d’agents ou de MCP
+replace le focus sur cette section dans la liste.
+Le retour depuis les réglages du compte sur Beacon conserve la conversation et
 transfère ses brouillons entre origines. Quand le stockage de session est plein,
 l’historique du navigateur conserve la destination de retour après rechargement.
 
