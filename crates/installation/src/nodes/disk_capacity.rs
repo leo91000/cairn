@@ -1080,34 +1080,35 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
 }
 
 /// Match a retained workspace observation to the released execution that owns it.
-pub(crate) fn reports_retained_workspace(
+pub(crate) fn retained_workspace_attempt(
     db: &Db<'_>,
     node: &Value,
     run: &str,
     environment_since: i64,
     unavailable_at: Option<i64>,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     if node["revoked"] == true {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(sample) = observation(node).filter(|sample| {
         sample.captured_at >= environment_since
             && unavailable_at.is_none_or(|at| sample.captured_at > at)
     }) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(pressure) = pressure_sample(db, node, &sample)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(attempt) = pressure.retained_workspace_attempts.get(run) else {
-        return Ok(false);
+        return Ok(None);
     };
     let attempts = db.run_attempts(run)?;
     let current_attempts = attempts
         .iter()
         .filter(|attempt| attempt.created_at >= environment_since);
-    Ok(!attempts.iter().any(super::is_active_attempt)
-        && matches_retained_generation(current_attempts, text(node, "id"), attempt))
+    let matches = !attempts.iter().any(super::is_active_attempt)
+        && matches_retained_generation(current_attempts, text(node, "id"), attempt);
+    Ok(matches.then(|| attempt.clone()))
 }
 
 fn retirement_baseline_key(node: &str) -> String {

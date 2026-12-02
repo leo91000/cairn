@@ -51,7 +51,8 @@ async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Polic
 async fn retained_only_start_refuses_a_missing_or_incomplete_workspace() {
     let (_root, bases, _archive, _policy) = fixture().await;
     let run = crate::config::id();
-    let plan = json!({ "runId": run, "requireRetainedWorkspace": true });
+    let expected = crate::config::id();
+    let plan = json!({ "runId": run, "requireRetainedWorkspaceAttempt": expected });
     let stop = CancellationToken::new();
     let root = super::workspace::directory(&bases.state, &run).unwrap();
     let directory = storage::environment::directory(&bases.state, &run).unwrap();
@@ -61,6 +62,9 @@ async fn retained_only_start_refuses_a_missing_or_incomplete_workspace() {
 
     private_dir(&root).await.unwrap();
     private_dir(&directory).await.unwrap();
+    super::workspace::record_attempt(&root, &expected, None)
+        .await
+        .unwrap();
     tokio::fs::write(directory.join("directory.json"), b"{}")
         .await
         .unwrap();
@@ -126,6 +130,20 @@ async fn retained_only_start_refuses_a_missing_or_incomplete_workspace() {
             .is_conflict()
     );
     assert_eq!(tokio::fs::read(held).await.unwrap(), b"saved files");
+    let successor = crate::config::id();
+    super::workspace::require_attempt(&root, &expected).unwrap();
+    super::workspace::record_attempt(&root, &successor, Some(&expected))
+        .await
+        .unwrap();
+    super::workspace::require_attempt(&root, &expected).unwrap();
+    super::workspace::record_attempt(&root, &successor, None)
+        .await
+        .unwrap();
+    assert!(
+        super::workspace::require_attempt(&root, &expected)
+            .unwrap_err()
+            .is_conflict()
+    );
 }
 
 #[tokio::test]

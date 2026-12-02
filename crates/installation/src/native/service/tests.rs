@@ -3214,7 +3214,7 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
         "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true,
         "cwd": workspace, "projectRoot": workspace, "sandbox": "workspace-write",
         "args": [], "prompt": "fixture", "expires": null,
-        "resumeWorkspace": true, "requireRetainedWorkspace": true,
+        "resumeWorkspace": true, "requireRetainedWorkspaceAttempt": crate::config::id(),
         "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
         "imports": [
             { "source": workspace, "target": workspace },

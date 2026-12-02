@@ -17,6 +17,50 @@ pub fn directory(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+const RETAINED_SESSION_SOURCE: &str = "retained-session-source";
+
+fn attempt_marker(root: &Path, name: &str) -> Option<String> {
+    let path = root.join(name);
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() || metadata.len() != 36 {
+        return None;
+    }
+    let attempt = std::fs::read_to_string(path).ok()?;
+    crate::validation::uuid(&attempt).ok()?;
+    Some(attempt)
+}
+
+/// The caller holds workspace ownership from validation through recording.
+/// A retry without a provider session may already have advanced `attempt`.
+pub(super) fn require_attempt(root: &Path, required: &str) -> Result<()> {
+    let current = attempt_marker(root, "attempt");
+    if current.as_deref() == Some(required)
+        || (current.is_some()
+            && attempt_marker(root, RETAINED_SESSION_SOURCE).as_deref() == Some(required))
+    {
+        return Ok(());
+    }
+    Err(Error::conflict(
+        "The original native workspace generation has changed.",
+    ))
+}
+
+pub(super) async fn record_attempt(
+    root: &Path,
+    attempt: &str,
+    retained: Option<&str>,
+) -> Result<()> {
+    let source = root.join(RETAINED_SESSION_SOURCE);
+    if let Some(retained) = retained {
+        super::atomic_write(&source, retained.as_bytes()).await?;
+    } else if let Err(error) = tokio::fs::remove_file(source).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    super::atomic_write(&root.join("attempt"), attempt.as_bytes()).await
+}
+
 pub(super) fn data_root(state: &Path) -> PathBuf {
     state.join("native-data")
 }

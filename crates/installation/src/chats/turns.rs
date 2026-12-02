@@ -475,6 +475,15 @@ pub(super) fn continue_run(
         .as_deref()
         .filter(|_| !expired && run["sessionId"].is_null());
     let required_node = confirmed_node.or(prior_required_node).map(str::to_owned);
+    let required_attempt = if confirmed_node.is_some() {
+        run["freshSessionWorkspaceAttempt"]
+            .as_str()
+            .map(str::to_owned)
+    } else if prior_required_node.is_some() {
+        checkpoint.required_native_workspace_attempt.clone()
+    } else {
+        None
+    };
     let retired_shared_checkout = !expired
         && required_node.is_none()
         && run["retiredSharedCheckout"] == true
@@ -511,6 +520,7 @@ pub(super) fn continue_run(
     checkpoint
         .required_native_workspace_node
         .clone_from(&required_node);
+    checkpoint.required_native_workspace_attempt = required_attempt;
     if let Some(node) = &required_node {
         checkpoint.node_id = Some(Some(node.clone()));
     }
@@ -624,6 +634,7 @@ pub(super) fn continue_run(
             "chatExecution": serde_json::to_value(execution)?,
             "sourceTaskInitialTurn": null,
             "freshSessionWorkspaceNode": null,
+            "freshSessionWorkspaceAttempt": null,
             "retiredSharedCheckout": retired_shared_checkout.then_some(true),
             "chatMessageDigest": null,
             "chatMessageChanged": null,

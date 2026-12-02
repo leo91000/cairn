@@ -2676,9 +2676,13 @@ mod tests {
                         "retainedWorkspaceAttempts": { (&run_id): owner },
                     }),
                 )?;
-                assert!(super::super::disk_capacity::reports_retained_workspace(
-                    db, &node, &run_id, 0, None,
-                )?);
+                assert_eq!(
+                    super::super::disk_capacity::retained_workspace_attempt(
+                        db, &node, &run_id, 0, None,
+                    )?
+                    .as_deref(),
+                    Some(owner.as_str())
+                );
                 Ok(())
             })
             .await

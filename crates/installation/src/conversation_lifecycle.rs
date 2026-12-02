@@ -670,10 +670,23 @@ pub(crate) fn can_request_new_session(
     chat: &crate::chats::Conversation,
     run: Option<&Value>,
 ) -> Result<bool> {
+    Ok(session_restart(db, chat, run)?.is_some())
+}
+
+enum SessionRestart {
+    Restored,
+    Retained { node: String, attempt: String },
+}
+
+fn session_restart(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+) -> Result<Option<SessionRestart>> {
     let Some(run) =
         run.filter(|_| chat.lifecycle == Lifecycle::Active && !chat.session_restart_requested)
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if !run["restoredAt"].is_null()
         && matches!(
@@ -681,18 +694,18 @@ pub(crate) fn can_request_new_session(
             Some(RunStatus::Failed | RunStatus::Interrupted)
         )
     {
-        return Ok(true);
+        return Ok(Some(SessionRestart::Restored));
     }
     if !missing_enrolled_codex_session(run)
         || run["recoveryPending"] == true
         || (db.has_pending_messages(&chat.id)? && !crate::chats::settled(db, run)?)
     {
-        return Ok(false);
+        return Ok(None);
     }
 
     let storage = &run["storage"];
     if storage["waitingFor"] == "integrity" {
-        return Ok(false);
+        return Ok(None);
     }
     // A cached directory observation can precede workspace initialization.
     // Only a newer workspace observation can supersede an earlier missing journal.
@@ -703,15 +716,19 @@ pub(crate) fn can_request_new_session(
     });
     let node_id = crate::nodes::owner_node(run);
     let Some(node) = db.node_boundary(node_id)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    crate::nodes::disk_capacity::reports_retained_workspace(
+    let attempt = crate::nodes::disk_capacity::retained_workspace_attempt(
         db,
         &node,
         text(run, "id"),
         run["environmentExpiredAt"].as_i64().unwrap_or(0),
         unavailable_at,
-    )
+    )?;
+    Ok(attempt.map(|attempt| SessionRestart::Retained {
+        node: node_id.to_owned(),
+        attempt,
+    }))
 }
 
 fn missing_enrolled_codex_session(run: &Value) -> bool {
@@ -740,19 +757,24 @@ pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
         return Ok(serde_json::to_value(chat)?);
     }
 
-    if !can_request_new_session(db, &chat, Some(&run))? {
-        return Err(Error::conflict(
-            "This conversation cannot start a fresh session with its retained files.",
-        ));
-    }
-    let required_node =
-        missing_enrolled_codex_session(&run).then(|| crate::nodes::owner_node(&run));
+    let (required_node, required_attempt) = match session_restart(db, &chat, Some(&run))? {
+        Some(SessionRestart::Retained { node, attempt }) => (Some(node), Some(attempt)),
+        Some(SessionRestart::Restored) => (None, None),
+        None => {
+            return Err(Error::conflict(
+                "This conversation cannot start a fresh session with its retained files.",
+            ));
+        }
+    };
     db.change_run(
         text(&run, "id"),
         crate::runs::RunChanges {
             session_id: Some(None),
             resume_available: Some(false),
-            boundary: Some(json!({ "freshSessionWorkspaceNode": required_node })),
+            boundary: Some(json!({
+                "freshSessionWorkspaceNode": required_node,
+                "freshSessionWorkspaceAttempt": required_attempt,
+            })),
             ..Default::default()
         },
     )?;

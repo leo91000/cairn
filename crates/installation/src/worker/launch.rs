@@ -259,7 +259,7 @@ struct RunnerPlan<'a> {
     run_id: &'a str,
     resume_workspace: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    require_retained_workspace: Option<bool>,
+    require_retained_workspace_attempt: Option<&'a str>,
     args: &'a [String],
     cwd: &'a Value,
     project_root: &'a Value,

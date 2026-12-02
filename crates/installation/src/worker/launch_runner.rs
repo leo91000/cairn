@@ -398,17 +398,20 @@ impl Execution<'_> {
     ) -> Result<()> {
         let s = self.s;
         let prepared = &workspace.prepared;
-        let (workspace_initialized, required_native_workspace_node) = self
+        let (workspace_initialized, required_native_workspace_node, required_attempt) = self
             .checkpoint
             .read(|saved| {
                 (
                     saved.workspace_initialized == Some(true),
                     saved.required_native_workspace_node.clone(),
+                    saved.required_native_workspace_attempt.clone(),
                 )
             })
             .await;
         if let Some(node) = &required_native_workspace_node
-            && (prepared["backend"] != "native" || placement["nodeId"] != node.as_str())
+            && (prepared["backend"] != "native"
+                || placement["nodeId"] != node.as_str()
+                || required_attempt.is_none())
         {
             return Err(Error::conflict(
                 "The fresh session requires its original native workspace.",
@@ -469,7 +472,7 @@ impl Execution<'_> {
             id: runner,
             run_id: &self.id,
             resume_workspace,
-            require_retained_workspace: required_native_workspace_node.is_some().then_some(true),
+            require_retained_workspace_attempt: required_attempt.as_deref(),
             args: &launch.args,
             cwd: &prepared["cwd"],
             project_root: &prepared["projectRoot"],

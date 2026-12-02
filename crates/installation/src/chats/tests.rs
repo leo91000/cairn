@@ -1447,6 +1447,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 assert_eq!(restart["sessionRestartRequested"], true);
                 assert!(next_queued(db, "chat")?.is_none());
                 let confirmed = db.run("run")?.unwrap();
+                assert_eq!(confirmed["freshSessionWorkspaceAttempt"], attempt);
                 launch_turn(
                     db,
                     "chat",
@@ -1512,10 +1513,12 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 if retirement.is_some() {
                     assert!(checkpoint["prepared"].is_null());
                     assert!(checkpoint["requiredNativeWorkspaceNode"].is_null());
+                    assert!(checkpoint["requiredNativeWorkspaceAttempt"].is_null());
                 } else {
                     assert_eq!(checkpoint["prepared"], prepared);
                     assert_eq!(checkpoint["workspaceInitialized"], true);
                     assert_eq!(checkpoint["requiredNativeWorkspaceNode"], node_id);
+                    assert_eq!(checkpoint["requiredNativeWorkspaceAttempt"], attempt);
                 }
                 assert_eq!(checkpoint["launched"], false);
                 Ok(())

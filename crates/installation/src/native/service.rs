@@ -722,7 +722,7 @@ impl Controller {
         let trace = observation.trace();
         trace.phase(Phase::Plan);
         let plan = self.plan(id).await?;
-        let requires_retained = plan["requireRetainedWorkspace"] == true;
+        let requires_retained = plan.get("requireRetainedWorkspaceAttempt").is_some();
         super::cleanup::check(&self.state, text(&plan, "runId")).map_err(|error| {
             if requires_retained {
                 retained_preflight_error(error)
@@ -1517,7 +1517,8 @@ impl Controller {
         if stop.is_cancelled() {
             return Ok(143);
         }
-        atomic_write(&root.join("attempt"), id.as_bytes()).await?;
+        workspace::record_attempt(&root, id, plan["requireRetainedWorkspaceAttempt"].as_str())
+            .await?;
         atomic_write(
             &root.join("resources.json"),
             &serde_json::to_vec(&plan["resources"])?,

@@ -794,19 +794,26 @@ impl Bases {
     }
 
     pub(super) fn check_retained_workspace(&self, plan: &Value) -> Result<()> {
-        if plan["requireRetainedWorkspace"] != true {
+        let Some(required) = plan.get("requireRetainedWorkspaceAttempt") else {
             return Ok(());
-        }
-        workspace::mount_points()
-            .and_then(|mounts| require_retained_workspace(&self.state, text(plan, "runId"), &mounts))
-            .map_err(|error| {
-                tracing::warn!(message = %error.message, "Native retained workspace validation failed");
-                Error::coded(
-                    409,
-                    super::RETAINED_WORKSPACE_UNAVAILABLE,
-                    "The original native workspace is unavailable.",
-                )
-            })
+        };
+        let run = text(plan, "runId");
+        let validate = || {
+            let required = required
+                .as_str()
+                .ok_or_else(|| Error::bad("Missing retained workspace attempt."))?;
+            let root = workspace::directory(&self.state, run)?;
+            workspace::require_attempt(&root, required)?;
+            require_retained_workspace(&self.state, run, &workspace::mount_points()?)
+        };
+        validate().map_err(|error| {
+            tracing::warn!(message = %error.message, "Native retained workspace validation failed");
+            Error::coded(
+                409,
+                super::RETAINED_WORKSPACE_UNAVAILABLE,
+                "The original native workspace is unavailable.",
+            )
+        })
     }
 
     pub async fn initialize_reserved(

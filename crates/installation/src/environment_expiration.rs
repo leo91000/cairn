@@ -857,6 +857,7 @@ pub(crate) fn request_in(
             "environmentExpirationCause": expiration.cause,
             "environmentAdmissionRevision": id(),
             "freshSessionWorkspaceNode": null,
+            "freshSessionWorkspaceAttempt": null,
         }),
     )?;
     db.revoke_mcp_run(run_id)?;
@@ -1159,6 +1160,7 @@ fn detach_environment_in(
         "workspaces": [],
         "restoredAt": null,
         "freshSessionWorkspaceNode": null,
+        "freshSessionWorkspaceAttempt": null,
         "contextUsage": null,
         "backendMigration": null,
         "backendMigrationError": null,

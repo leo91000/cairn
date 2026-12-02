@@ -88,6 +88,9 @@ pub struct RunCheckpoint {
     /// An explicitly restarted session must reuse this node's retained workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) required_native_workspace_node: Option<String>,
+    /// Attempt owning the directory when the workspace was confirmed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) required_native_workspace_attempt: Option<String>,
     /// Explicit controller rejection of this attempt; absent is not proof of rejection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_rejected: Option<bool>,
