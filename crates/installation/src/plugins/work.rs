@@ -1266,7 +1266,7 @@ mod tests {
                     if event_id == "ordinary" {
                         let mut row = db.conversation_boundary(&delivery.chat_id)?.unwrap();
                         row["paused"] = true.into();
-                        db.save_conversation_boundary(&row)?;
+                        let mut row = db.save_conversation_boundary(&row)?;
                         assert!(matches!(
                             turn(db, &connection, &delivery)?,
                             Turn::Stopped { failed: true }

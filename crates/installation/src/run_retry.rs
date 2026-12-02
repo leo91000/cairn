@@ -14,6 +14,7 @@ pub fn startup_failure(error: &crate::error::Error) -> Option<Value> {
             "account/login/start",
             "thread/resume",
             "thread/read",
+            "thread/list",
             "thread/turns/list",
             "thread/items/list",
         ]
@@ -46,6 +47,7 @@ mod tests {
             "account/login/start",
             "thread/resume",
             "thread/read",
+            "thread/list",
             "thread/turns/list",
             "thread/items/list",
         ] {

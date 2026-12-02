@@ -154,12 +154,14 @@ impl ExecutionAdapter for Codex {
             result
         }
         .await;
-        result.map_err(|error| {
-            if crate::run_retry::startup_failure(&error).is_some() {
-                return error;
-            }
-            Error::conflict(super::SAVED_CODEX_SESSION_UNAVAILABLE)
-        })
+        match result {
+            Ok(Some(id)) => Ok(id),
+            Ok(None) => Err(Error::conflict(super::SAVED_CODEX_SESSION_UNAVAILABLE)),
+            Err(error) if crate::run_retry::startup_failure(&error).is_some() => Err(error),
+            Err(_) => Err(Error::conflict(
+                "Cairn could not verify the saved Codex conversation. Working files were preserved.",
+            )),
+        }
     }
 
     async fn run(
@@ -265,14 +267,11 @@ async fn install_auth(home: &Path, config: &Config, codex_home: Option<&Path>) -
     .await
 }
 
-async fn find_session(rpc: &mut Session, run: &Value, cwd: &Path) -> Result<String> {
+async fn find_session(rpc: &mut Session, run: &Value, cwd: &Path) -> Result<Option<String>> {
     if let Some(id) = run["sessionId"].as_str() {
         let params = json!({ "threadId": id, "includeTurns": false });
         let result = rpc.request("thread/read", params).await?;
-        if result["thread"]["id"] == id {
-            return Ok(id.to_owned());
-        }
-        return Err(Error::bad("Session mismatch"));
+        return Ok((result["thread"]["id"] == id).then(|| id.to_owned()));
     }
     let params = json!({
         "limit": 2,
@@ -281,17 +280,49 @@ async fn find_session(rpc: &mut Session, run: &Value, cwd: &Path) -> Result<Stri
         "archived": false,
     });
     let result = rpc.request("thread/list", params).await?;
-    let cwd = cwd.to_string_lossy();
-    let matches = result["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|t| t["cwd"] == cwd.as_ref() && t["parentThreadId"].is_null())
-        .collect::<Vec<_>>();
-    if let [thread] = matches.as_slice()
-        && !text(thread, "id").is_empty()
-    {
-        return Ok(text(thread, "id").to_owned());
+    unique_root_session(&result, &cwd.to_string_lossy())
+}
+
+fn unique_root_session(result: &Value, cwd: &str) -> Result<Option<String>> {
+    let invalid = || Error::bad("Invalid Codex session search response.");
+    let threads = result["data"].as_array().ok_or_else(invalid)?;
+    let mut matching = None;
+    for thread in threads {
+        let directory = thread["cwd"].as_str().ok_or_else(invalid)?;
+        let id = thread["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(invalid)?;
+        if directory == cwd && thread["parentThreadId"].is_null() {
+            if matching.is_some() {
+                return Ok(None);
+            }
+            matching = Some(id);
+        }
     }
-    Err(Error::bad("No unique session"))
+    Ok(matching.map(str::to_owned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_thread_list_distinguishes_no_match_from_an_unknown_lookup() {
+        assert_eq!(
+            unique_root_session(&json!({"data": []}), "/fixture").unwrap(),
+            None
+        );
+        assert!(unique_root_session(&json!({"data": [{}]}), "/fixture").is_err());
+        assert!(unique_root_session(&json!({}), "/fixture").is_err());
+        assert_eq!(
+            unique_root_session(
+                &json!({"data": [{"id": "saved", "cwd": "/fixture"}]}),
+                "/fixture"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("saved")
+        );
+    }
 }
