@@ -245,6 +245,28 @@ async function main() {
           })
           update({
             sessionUpdate: 'tool_call',
+            toolCallId: 'create',
+            kind: 'edit',
+            name: 'write_file',
+            title: 'Create a file',
+            args: { Path: 'created.txt', Overwrite: false, Content: 'synthetic-write-body' },
+            status: 'pending',
+          })
+          const created = [{ type: 'diff', path: 'created.txt', newText: 'synthetic-write-body' }]
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'create',
+            status: 'completed',
+            content: created,
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'create',
+            title: 'Created a file',
+            content: created,
+          })
+          update({
+            sessionUpdate: 'tool_call',
             toolCallId: 'failed-read',
             kind: 'read',
             name: 'read_file',

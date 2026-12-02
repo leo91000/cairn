@@ -1828,7 +1828,7 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
     let changes = completed(&events, "file_change");
     assert_eq!(
         changes[0]["changes"],
-        json!([{ "path": "write.txt", "kind": "add" }])
+        json!([{ "path": "write.txt", "kind": "update" }])
     );
     let replacement = events
         .iter()
@@ -1837,9 +1837,22 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
     assert_eq!(
         replacement["item"]["changes"],
         json!([
-            { "path": "write.txt", "kind": "add" },
+            { "path": "write.txt", "kind": "update" },
             { "path": "additional.txt", "kind": "update" },
         ])
+    );
+    let created = changes
+        .iter()
+        .find(|item| item["changes"][0]["path"] == "created.txt")
+        .unwrap();
+    assert_eq!(
+        created["changes"],
+        json!([{ "path": "created.txt", "kind": "add" }])
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["type"] == "item.updated" && event["item"]["id"] == created["id"])
     );
     let mixed = changes
         .iter()
@@ -2567,7 +2580,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             if marker.contains("fixture:initially-finished-file") {
                 assert_eq!(
                     changes[0]["changes"],
-                    json!([{ "path": "old-stop.txt", "kind": "add" }])
+                    json!([{ "path": "old-stop.txt", "kind": "update" }])
                 );
                 let replacement = events
                     .iter()
@@ -2578,7 +2591,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
                 let expected: Vec<_> = (0..48)
                     .map(|index| {
                         json!({
-                            "path": format!("late-{index}-{}.txt", "p".repeat(48)), "kind": "add",
+                            "path": format!("late-{index}-{}.txt", "p".repeat(48)), "kind": "update",
                         })
                     })
                     .collect();
@@ -2586,7 +2599,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             } else {
                 assert_eq!(
                     changes[0]["changes"],
-                    json!([{ "path": "late-write.txt", "kind": "add" }])
+                    json!([{ "path": "late-write.txt", "kind": "update" }])
                 );
             }
             assert_eq!(

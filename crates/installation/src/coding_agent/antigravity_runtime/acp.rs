@@ -989,7 +989,16 @@ fn updates_tool_activity(update: &Value) -> bool {
 fn completed_tool_metadata(call: &Value, step: &Value) -> Value {
     // Keep fields needed for sparse updates within the prompt's terminal budget.
     // Keep `locations` distinct from native parameters so it can be replaced.
-    let file_tool = native_file_tool(call, text(step, "tool_name"));
+    let tool_name = text(step, "tool_name");
+    let file_tool = native_file_tool(call, tool_name);
+    let retain_paths = |parameters: &Value| {
+        let mut paths = path_parameters(parameters);
+        if tool_name == "write_file" && creates_without_overwrite(parameters) {
+            // Sparse diff updates still need the exact creation proof.
+            paths["Overwrite"] = false.into();
+        }
+        paths
+    };
     let mut retained = serde_json::Map::new();
     for name in [
         "status",
@@ -1003,11 +1012,11 @@ fn completed_tool_metadata(call: &Value, step: &Value) -> Value {
         "locations",
     ] {
         let value = match name {
-            "args" if file_tool && call[name].is_object() => path_parameters(&call[name]),
+            "args" if file_tool && call[name].is_object() => retain_paths(&call[name]),
             "rawInput" if file_tool && call[name]["parameters"].is_object() => {
-                json!({ "parameters": path_parameters(&call[name]["parameters"]) })
+                json!({ "parameters": retain_paths(&call[name]["parameters"]) })
             }
-            "rawInput" if file_tool && call[name].is_object() => path_parameters(&call[name]),
+            "rawInput" if file_tool && call[name].is_object() => retain_paths(&call[name]),
             "rawOutput" if file_tool => step["tool_info"]["error"]["message"].clone(),
             "content" if file_tool => continue,
             "content" if call[name].is_array() => Value::Array(
@@ -1044,6 +1053,18 @@ fn path_parameters(parameters: &Value) -> Value {
         .into()
 }
 
+fn native_parameters(call: &Value) -> &Value {
+    let input = &call["rawInput"];
+    call.get("args")
+        .or_else(|| input.get("parameters"))
+        .unwrap_or(input)
+}
+
+fn creates_without_overwrite(parameters: &Value) -> bool {
+    parameters["Overwrite"] == false
+        && (parameters["Append"].is_null() || parameters["Append"] == false)
+}
+
 fn tool_step(index: i64, call: &Value) -> Value {
     let input = &call["rawInput"];
     let name = match text(call, "name") {
@@ -1052,10 +1073,7 @@ fn tool_step(index: i64, call: &Value) -> Value {
         "" => text(call, "title"),
         name => name,
     };
-    let parameters = call
-        .get("args")
-        .or_else(|| input.get("parameters"))
-        .unwrap_or(input);
+    let parameters = native_parameters(call);
     let file_tool = native_file_tool(call, name);
     let mut parameters = if file_tool {
         path_parameters(parameters)
@@ -1145,6 +1163,7 @@ fn file_changes(index: i64, call: &Value, previous: &mut Option<[u8; 32]>) -> Op
     if call["status"] != "completed" {
         return None;
     }
+    let parameters = native_parameters(call);
     let changes = call["content"]
         .as_array()?
         .iter()
@@ -1155,9 +1174,14 @@ fn file_changes(index: i64, call: &Value, previous: &mut Option<[u8; 32]>) -> Op
             }
             let kind = if call["kind"] == "delete" {
                 "delete"
-            } else if content["oldText"].is_null() {
+            } else if call["name"] == "write_file"
+                && content["oldText"].is_null()
+                && creates_without_overwrite(parameters)
+                && parameters["Path"] == path
+            {
                 "add"
             } else {
+                // agy can omit oldText both for a new file and an empty file.
                 "update"
             };
             Some(json!({ "path": path, "kind": kind }))
