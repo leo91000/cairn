@@ -567,8 +567,8 @@ function openShortcuts() {
           'flex overflow-hidden': filWorkspace,
           'page-chat': route.path.startsWith('/chats'),
           'page-default': !filPage && !route.path.startsWith('/chats'),
-          // Configuration manages its focused controls across changes to the scrollport.
-          '[overflow-anchor:none]': configurationActions,
+          // Let the browser anchor the native text editor. The configuration form manages its own focus on resize.
+          '[&:not(:has(textarea[wrap=off]))]:[overflow-anchor:none]': configurationActions,
           // These editors own the spacing around their sticky save bar.
           'page-flush': route.path.startsWith('/agents/') || (route.path.startsWith('/mcps/') && route.path !== '/mcps/callback') || route.path.startsWith('/settings/coding-agents/'),
         }"

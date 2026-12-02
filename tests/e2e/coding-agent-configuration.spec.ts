@@ -538,46 +538,69 @@ test('a focused native editor stays accessible when the save actions wrap', asyn
   await expect.poll(firstLineInView).toBe(true)
 })
 
-test('the native editor keeps a focused lower line visible when it fits after resize', async ({ page }) => {
-  await page.setViewportSize({ width: 360, height: 900 })
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  await page.getByRole('button', { name: 'config.toml', exact: true }).click()
-  const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
-  const comments = Array.from({ length: 17 }, (_, index) => `# comment ${index}`).join('\n')
-  await raw.fill(`${comments}\nmodel_context_window = 200000\n`)
-  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-  await page.evaluate(async () => {
-    await document.fonts.ready
-  })
-  const clickPoint = await raw.evaluate(async (control) => {
-    const editor = control as HTMLTextAreaElement
-    const scrollport = editor.closest('.page')!
-    scrollport.scrollTop += editor.getBoundingClientRect().top - 160
-    editor.scrollTop = 0
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-    const bounds = editor.getBoundingClientRect()
-    const style = getComputedStyle(editor)
-    return {
-      x: bounds.left + Number.parseFloat(style.paddingLeft) + 10,
-      y: bounds.top + Number.parseFloat(style.paddingTop) + 12.5 * Number.parseFloat(style.lineHeight),
-    }
-  })
-  await page.mouse.click(clickPoint.x, clickPoint.y)
-  const caretLine = () => raw.evaluate((control) => {
-    const editor = control as HTMLTextAreaElement
-    const rowIndex = editor.value.slice(0, editor.selectionStart).split('\n').length - 1
-    const bounds = editor.getBoundingClientRect()
-    const style = getComputedStyle(editor)
-    const x = bounds.left + Number.parseFloat(style.paddingLeft) + 10
-    const y = bounds.top + Number.parseFloat(style.paddingTop) + (rowIndex + 0.5) * Number.parseFloat(style.lineHeight) - editor.scrollTop
-    return { rowIndex, visible: editor.contains(document.elementFromPoint(x, y)) }
-  })
-  await expect.poll(caretLine).toEqual({ rowIndex: 12, visible: true })
+for (const {
+  name,
+  startHeight,
+  editorTop,
+  rowIndex,
+  endViewport,
+} of [
+    {
+      name: 'when it fits after resize',
+      startHeight: 900,
+      editorTop: 160,
+      rowIndex: 12,
+      endViewport: { width: 360, height: 540 },
+    },
+    {
+      name: 'when it exceeds the resized scrollport',
+      startHeight: 640,
+      editorTop: 40,
+      rowIndex: 6,
+      endViewport: { width: 200, height: 450 },
+    },
+  ]) {
+  test(`the native editor keeps a focused line visible ${name}`, async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: startHeight })
+    await page.goto(workspacePath('/settings/coding-agents/codex'))
+    await page.getByRole('button', { name: 'config.toml', exact: true }).click()
+    const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
+    const comments = Array.from({ length: 17 }, (_, index) => `# comment ${index}`).join('\n')
+    await raw.fill(`${comments}\nmodel_context_window = 200000\n`)
+    await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+    await page.evaluate(async () => {
+      await document.fonts.ready
+    })
+    const clickPoint = await raw.evaluate(async (control, { top, line }) => {
+      const editor = control as HTMLTextAreaElement
+      const scrollport = editor.closest('.page')!
+      scrollport.scrollTop += editor.getBoundingClientRect().top - top
+      editor.scrollTop = 0
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      const bounds = editor.getBoundingClientRect()
+      const style = getComputedStyle(editor)
+      return {
+        x: bounds.left + Number.parseFloat(style.paddingLeft) + 10,
+        y: bounds.top + Number.parseFloat(style.paddingTop) + (line + 0.5) * Number.parseFloat(style.lineHeight),
+      }
+    }, { top: editorTop, line: rowIndex })
+    await page.mouse.click(clickPoint.x, clickPoint.y)
+    const caretLine = () => raw.evaluate((control) => {
+      const editor = control as HTMLTextAreaElement
+      const rowIndex = editor.value.slice(0, editor.selectionStart).split('\n').length - 1
+      const bounds = editor.getBoundingClientRect()
+      const style = getComputedStyle(editor)
+      const x = bounds.left + Number.parseFloat(style.paddingLeft) + 10
+      const y = bounds.top + Number.parseFloat(style.paddingTop) + (rowIndex + 0.5) * Number.parseFloat(style.lineHeight) - editor.scrollTop
+      return { rowIndex, visible: editor.contains(document.elementFromPoint(x, y)) }
+    })
+    await expect.poll(caretLine).toEqual({ rowIndex, visible: true })
 
-  await page.setViewportSize({ width: 360, height: 540 })
-  await expect(raw).toBeFocused()
-  await expect.poll(caretLine).toEqual({ rowIndex: 12, visible: true })
-})
+    await page.setViewportSize(endViewport)
+    await expect(raw).toBeFocused()
+    await expect.poll(caretLine).toEqual({ rowIndex, visible: true })
+  })
+}
 
 test('a focused Save button stays visible when compact actions wrap', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 100 })
