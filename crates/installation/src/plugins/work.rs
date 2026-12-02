@@ -1554,7 +1554,8 @@ mod tests {
             service
                 .store
                 .transaction({
-                    let (run, node) = (run.clone(), node.clone());
+                    let (chat, older, run, node) =
+                        (chat.clone(), older.clone(), run.clone(), node.clone());
                     move |db| {
                         let observed_at = now();
                         db.update_run_boundary(&run, &json!({ "storage": {
@@ -1567,6 +1568,27 @@ mod tests {
                                 "stamp": { "bootId": "fixture", "bootMs": 2 },
                             }),
                             None,
+                        )?;
+                        db.0.execute_batch("SAVEPOINT direct_person_input")?;
+                        let mut plugin_message = db.conversation_message(&chat, &older)?.unwrap();
+                        plugin_message.status = cairn_contracts::MessageStatus::Delivered;
+                        db.save_message(&plugin_message)?;
+                        let person = crate::chats::send_as_in(
+                            db,
+                            &chat,
+                            json!({ "id": id(), "text": "Continue from here" }),
+                            &crate::native::policy::Origin::Human("fixture-account".to_owned()),
+                        )?;
+                        assert!(db.kv(&format!("plugin-retained-inventory:{chat}"))?.is_none());
+                        let stopped = db.run(&run)?.unwrap();
+                        assert!(db.retained_plugin_offer_pause(&chat, &stopped)?.is_none());
+                        assert_eq!(
+                            crate::chats::next_queued(db, &chat)?
+                                .expect("A person's first queued message can continue directly")["id"],
+                            person["id"],
+                        );
+                        db.0.execute_batch(
+                            "ROLLBACK TO direct_person_input; RELEASE direct_person_input",
                         )?;
                         Ok(())
                     }
