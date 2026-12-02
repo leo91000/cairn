@@ -346,7 +346,7 @@ impl RootSessionSearch {
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .ok_or_else(invalid)?;
-            let parent = thread.get("parentThreadId").ok_or_else(invalid)?;
+            let parent = &thread["parentThreadId"];
             if !parent.is_null() && parent.as_str().is_none_or(str::is_empty) {
                 return Err(invalid());
             }
@@ -360,7 +360,7 @@ impl RootSessionSearch {
             }
         }
         let invalid_cursor = || Error::bad("Invalid Codex session search pagination.");
-        let cursor = result.get("nextCursor").ok_or_else(invalid_cursor)?;
+        let cursor = &result["nextCursor"];
         if cursor.is_null() {
             return Ok(SessionSearchPage::Complete(self.matching.take()));
         }
@@ -387,6 +387,21 @@ mod tests {
                 .read_page(&empty, "/fixture")
                 .unwrap(),
             SessionSearchPage::Complete(None)
+        );
+        assert_eq!(
+            RootSessionSearch::new()
+                .read_page(&json!({"data":[]}), "/fixture")
+                .unwrap(),
+            SessionSearchPage::Complete(None)
+        );
+        assert_eq!(
+            RootSessionSearch::new()
+                .read_page(
+                    &json!({"data":[{"id":"root", "cwd":"/fixture"}]}),
+                    "/fixture"
+                )
+                .unwrap(),
+            SessionSearchPage::Complete(Some("root".into()))
         );
 
         let mut search = RootSessionSearch::new();
@@ -419,9 +434,7 @@ mod tests {
         assert!(search.read_page(&empty_page, "/fixture").is_err());
         for malformed in [
             json!({}),
-            json!({"data":[]}),
             json!({"data":[{}], "nextCursor":null}),
-            json!({"data":[{"id":"incomplete", "cwd":"/fixture"}], "nextCursor":null}),
             json!({"data":[{"id":"incomplete", "cwd":"/fixture", "parentThreadId":""}], "nextCursor":null}),
             json!({"data":[], "nextCursor":true}),
             json!({"data":[
