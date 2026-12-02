@@ -38,6 +38,30 @@ pub struct Launch {
 
 type Preparation = Pin<Box<dyn Future<Output = Result<Launch>> + Send>>;
 
+#[derive(Clone, Default)]
+struct TurnStop {
+    cancel: CancellationToken,
+    graceful: CancellationToken,
+    unstarted_output: Option<String>,
+}
+
+fn unstarted_turn_output(plan: &Value) -> Option<String> {
+    let chat = &plan["chat"];
+    if chat["provider"] != "antigravity" {
+        return None;
+    }
+    let attempt = chat["attemptId"].as_str()?;
+    let message = chat["execution"]["messageId"].as_str()?;
+    let output = serde_json::json!({
+        "type": "antigravity.stop_disposition",
+        "attemptId": attempt,
+        "messageId": message,
+        "requiresFreshInput": false,
+        "inputNeverStarted": true,
+    });
+    Some(STANDARD.encode(format!("{output}\n")))
+}
+
 /// Pin the managed credential directory before a provider can change paths.
 /// The environment, which outlives that provider, removes its access snapshot
 /// before publishing completion, including when the provider was killed.
@@ -179,7 +203,7 @@ pub async fn serve(
     let mut job_admission =
         initial["chat"]["planning"] != true && initial["chat"]["sandbox"] != "read-only";
     let mut turn = None;
-    let mut turn_stop = CancellationToken::new();
+    let mut turn_stop = TurnStop::default();
     let operation = async {
         loop {
             tokio::select! {
@@ -263,13 +287,30 @@ pub async fn serve(
                                         // Publish the boundary before spawning: the controller must
                                         // record the log cursor before any provider output arrives.
                                         wire::write(&mut write, &Event::TurnStarted { turn_id: turn_id.clone() }).await?;
-                                        turn_stop = lifetime.child_token();
-                                        turn = Some(spawn_turn((command, credentials), &executable, deadline, turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?);
+                                        turn_stop = TurnStop {
+                                            cancel: lifetime.child_token(),
+                                            graceful: CancellationToken::new(),
+                                            unstarted_output: unstarted_turn_output(&plan),
+                                        };
+                                        let helper = spawn_turn((command, credentials), &executable, deadline, turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
+                                        turn = Some((turn_id.clone(), helper));
                                         job_admission = plan["chat"]["planning"] != true && plan["chat"]["sandbox"] != "read-only";
                                         turns.insert(turn_id, plan);
                                         Event::Accepted { request_id }
                                     }
                                 }
+                            }
+                        }
+                        Ok(Request::CancelTurn { request_id, turn_id }) => {
+                            if initial["chat"]["provider"] == "antigravity"
+                                && turn.as_ref().is_some_and(|(active, _)| *active == turn_id)
+                            {
+                                job_admission = false;
+                                turn_stop.graceful.cancel();
+                                turn_stop.cancel.cancel();
+                                Event::Accepted { request_id }
+                            } else {
+                                Event::Refused { request_id, message: "The Antigravity turn is no longer active.".into() }
                             }
                         }
                         Ok(Request::Close { request_id }) => {
@@ -291,9 +332,9 @@ pub async fn serve(
     };
     watchdog.abort();
     reader.abort();
-    turn_stop.cancel();
+    turn_stop.cancel.cancel();
     let jobs_closed = jobs.lock().await.close().await;
-    let provider_closed = if let Some(turn) = turn {
+    let provider_closed = if let Some((_, turn)) = turn {
         tokio::time::timeout(Duration::from_secs(4), turn)
             .await
             .map_err(|_| {
@@ -325,7 +366,7 @@ fn spawn_turn(
     deadline_boot_ms: u64,
     turn_id: String,
     events: mpsc::Sender<Event>,
-    stop: CancellationToken,
+    stop: TurnStop,
     poisoned: CancellationToken,
 ) -> Result<tokio::task::JoinHandle<Result<()>>> {
     let (launch, credentials) = prepared;
@@ -379,14 +420,39 @@ fn spawn_turn(
     Ok(tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
         let mut control = control;
-        let delivered = tokio::select! {
-            () = stop.cancelled() => Err(std::io::Error::other("Provider launch cancelled")),
-            result = async {
-                control.write_all(&encoded).await?;
-                control.write_all(b"\n").await
-            } => result,
+        let body = tokio::select! {
+            () = stop.cancel.cancelled() => None,
+            result = control.write_all(&encoded) => Some(result),
         };
-        if delivered.is_err() {
+        let delivered = match body {
+            Some(Ok(())) => tokio::select! {
+                () = stop.cancel.cancelled() => None,
+                result = control.write_all(b"\n") => Some(result),
+            },
+            other => other,
+        };
+        if delivered.is_none()
+            && let Some(data) = stop.unstarted_output.as_ref()
+        {
+            // The helper cannot launch without the terminating newline.
+            let _ = control.shutdown().await;
+            child.kill().await?;
+            stdin.abort();
+            events
+                .send(Event::Output {
+                    turn_id: turn_id.clone(),
+                    stderr: false,
+                    data: data.clone(),
+                })
+                .await
+                .map_err(Error::internal)?;
+            events
+                .send(Event::TurnFinished { turn_id, code: 143 })
+                .await
+                .map_err(Error::internal)?;
+            return Ok(());
+        }
+        if !matches!(delivered, Some(Ok(()))) {
             poisoned.cancel();
             let _ = control.shutdown().await;
             let _ = events
@@ -418,7 +484,10 @@ fn spawn_turn(
         tokio::pin!(receiving);
         let result = tokio::select! {
             result = &mut receiving => result,
-            () = stop.cancelled() => {
+            () = stop.cancel.cancelled() => {
+                if stop.graceful.is_cancelled() {
+                    let _ = write.write_all(super::process::GRACEFUL_PROVIDER_STOP).await;
+                }
                 let _ = write.shutdown().await;
                 receiving.await
             }
@@ -448,6 +517,19 @@ fn spawn_turn(
         if !closed {
             poisoned.cancel();
         }
+        let no_spawn = closed
+            && receipt.as_ref().is_some_and(|receipt| {
+                receipt.stopped && receipt.exit_code.is_none() && receipt.signal.is_none()
+            });
+        let unstarted = if no_spawn {
+            stop.unstarted_output.map(|data| Event::Output {
+                turn_id: turn_id.clone(),
+                stderr: false,
+                data,
+            })
+        } else {
+            None
+        };
         let event = match closed {
             true => Event::TurnFinished { turn_id, code },
             _ => Event::TurnFailed {
@@ -459,8 +541,14 @@ fn spawn_turn(
                 },
             },
         };
+        let forwarding = async {
+            if let Some(unstarted) = unstarted {
+                events.send(unstarted).await?;
+            }
+            events.send(event).await
+        };
         let delivered = matches!(
-            tokio::time::timeout(Duration::from_secs(2), events.send(event)).await,
+            tokio::time::timeout(Duration::from_secs(2), forwarding).await,
             Ok(Ok(()))
         );
         if !delivered {
@@ -503,6 +591,59 @@ async fn forward(
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopped_launch_reports_that_the_provider_wrapper_never_started() {
+        let directory = tempfile::tempdir().unwrap();
+        let plan = serde_json::json!({
+            "chat": { "provider": "antigravity", "attemptId": "execution", "execution": { "messageId": "input" } },
+        });
+        let stop = TurnStop {
+            unstarted_output: unstarted_turn_output(&plan),
+            ..TurnStop::default()
+        };
+        stop.cancel.cancel();
+        let launch = Launch {
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            cwd: directory.path().into(),
+            environment: crate::process::Environment::new(),
+            prompt: String::new(),
+        };
+        let (events, mut output) = mpsc::channel(4);
+        let poisoned = CancellationToken::new();
+        let turn = spawn_turn(
+            (launch, TurnCredentials(None)),
+            &std::env::current_exe().unwrap(),
+            super::super::process::boot_ms().unwrap() + 5000,
+            "provider-turn".into(),
+            events,
+            stop,
+            poisoned.clone(),
+        )
+        .unwrap();
+
+        turn.await.unwrap().unwrap();
+
+        let Some(Event::Output {
+            turn_id,
+            data,
+            stderr: false,
+        }) = output.recv().await
+        else {
+            panic!("expected unstarted provider proof");
+        };
+        assert_eq!(turn_id, "provider-turn");
+        let proof: Value = serde_json::from_slice(&STANDARD.decode(data).unwrap()).unwrap();
+        assert_eq!(proof["attemptId"], "execution");
+        assert_eq!(proof["messageId"], "input");
+        assert_eq!(proof["inputNeverStarted"], true);
+        assert!(matches!(
+            output.recv().await,
+            Some(Event::TurnFinished { code: 143, .. })
+        ));
+        assert!(!poisoned.is_cancelled());
+    }
 
     #[test]
     fn manages_claude_credentials_after_switching_a_retained_firecracker_home() {

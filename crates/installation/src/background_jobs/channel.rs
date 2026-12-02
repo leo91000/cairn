@@ -179,6 +179,7 @@ impl Channel {
             | Request::JobStatus { request_id, .. }
             | Request::LookupJob { request_id, .. }
             | Request::ResumeTurn { request_id, .. }
+            | Request::CancelTurn { request_id, .. }
             | Request::Close { request_id }
             | Request::Activity { request_id } => request_id.clone(),
         };

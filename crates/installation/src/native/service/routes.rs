@@ -177,7 +177,8 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             json!({ "source": "memory", "bootstrap": report })
         }
         ("DELETE", ["runs", id]) => {
-            controller.stop_attempt(id).await?;
+            let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
+            controller.stop_attempt_turn(id, turn).await?;
             let mut result = controller.stopped_result(id).await;
             if crate::runner::client_cleanup_result(&result, id).is_some() {
                 result["NativeCleanup"]["cleanupStatusProtocol"] =
@@ -451,19 +452,36 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             serde_json::to_value(control.request(operation).await?)?
         }
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
+            use crate::background_jobs::controller::{
+                STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, check_unstarted_turn,
+                stopped_turn_receipt,
+            };
+
+            uuid(id)?;
             crate::validation::uuid(turn)?;
-            let control = controller
-                .environments
-                .lock()
-                .await
-                .get(*id)
-                .cloned()
-                .ok_or_else(|| {
+            let starting = parts.last() == Some(&"start");
+            let control = controller.environments.lock().await.get(*id).cloned();
+            let Some(control) = control else {
+                if starting {
+                    check_unstarted_turn(&controller.file(id, UNSTARTED_TURN_FILE), turn).await?;
+                }
+                if let Some(receipt) =
+                    stopped_turn_receipt(&controller.file(id, STOPPED_TURN_RECEIPT_FILE), id, turn)
+                        .await
+                {
+                    return Ok(if starting {
+                        Json(json!({ "offset": receipt.log_start })).into_response()
+                    } else {
+                        Json(receipt).into_response()
+                    });
+                }
+                return Err(
                     crate::background_jobs::controller::turn_receipt_unavailable(
                         "Execution environment is not active.",
-                    )
-                })?;
-            if parts.last() == Some(&"start") {
+                    ),
+                );
+            };
+            if starting {
                 match tokio::time::timeout(Duration::from_secs(20), control.start_offset(turn))
                     .await
                 {

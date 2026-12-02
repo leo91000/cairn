@@ -454,6 +454,22 @@ async function print() {
 
   async function answer(content) {
     turns++
+    const result = fields => write({ event: 'result', result: { conversation_id: conversation, num_turns: turns, ...fields } })
+    const failExpiredToken = () => {
+      if (!content.includes('fixture:agy-expired') || current.kind !== 'google')
+        return false
+      const key = `expired:${current.token.token.access_token}`
+      if (db.prepare('SELECT value FROM meta WHERE key = ?').get(key))
+        return false
+      db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run(key, '1')
+      fail({ short_error: 'request failed: oauth2: token expired and refresh token is not set', status: '', error_code: 0 })
+      result({ status: 'ERROR', error: 'oauth2: token expired and refresh token is not set' })
+      return true
+    }
+
+    if (content.includes('fixture:agy-expired-before-user-step') && failExpiredToken())
+      return
+
     const earlier = count()
     const userIndex = step++
     insert.run(userIndex, 'user', content)
@@ -466,8 +482,6 @@ async function print() {
         text: content,
       },
     })
-    const result = fields => write({ event: 'result', result: { conversation_id: conversation, num_turns: turns, ...fields } })
-
     if (content.includes('fixture:agy-no-result')) {
       await new Promise(resolve => process.stdout.end(resolve))
       process.exit(3)
@@ -565,15 +579,8 @@ async function print() {
       process.exit(3)
     }
 
-    if (content.includes('fixture:agy-expired') && current.kind === 'google') {
-      const key = `expired:${current.token.token.access_token}`
-      if (!db.prepare('SELECT value FROM meta WHERE key = ?').get(key)) {
-        db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run(key, '1')
-        fail({ short_error: 'request failed: oauth2: token expired and refresh token is not set', status: '', error_code: 0 })
-        result({ status: 'ERROR', error: 'oauth2: token expired and refresh token is not set' })
-        return
-      }
-    }
+    if (failExpiredToken())
+      return
 
     if (content.includes('fixture:agy-tools')) {
       const cwd = process.cwd()

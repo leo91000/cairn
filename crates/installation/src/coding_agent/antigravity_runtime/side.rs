@@ -3,7 +3,9 @@
 //! refused, then the copy is deleted. The running turn and its history are untouched.
 use super::{
     hook::Mode,
-    turn::{Group, args, configure, emit, policy, read_line, spawn},
+    turn::{
+        Group, ProviderDiagnostic, apply_acp_stderr, drain_provider_stderr, emit, launch, read_line,
+    },
 };
 use crate::{
     config::Config,
@@ -15,6 +17,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, io::BufReader, sync::mpsc, task::JoinHandle};
@@ -211,64 +214,125 @@ impl Task {
             .await
             .map_err(Error::internal)??;
         super::prepare_native_home(&self.config, &home, Some(&credentials)).await?;
-        configure(&home, &self.plan, &policy(&self.plan, Mode::Side)).await?;
-        let mut launch = args(&self.plan, &credentials, Mode::Side)?;
-        launch.extend([
-            "--conversation".into(),
-            self.conversation.clone(),
-            "-p=".into(),
-        ]);
-        let cwd = PathBuf::from(text(&self.plan, "cwd"));
-        let mut child = spawn(&self.config, &home, &cwd, &launch, &credentials).await?;
+        let (mut child, use_acp) = launch(
+            &self.config,
+            &home,
+            &self.plan,
+            &credentials,
+            Mode::Side,
+            &self.conversation,
+            false,
+        )
+        .await?;
         let mut group = Group::of(&child);
-        let mut stdin = child.stdin.take().unwrap();
         // An undrained stderr pipe would block `agy` once it fills.
-        let mut stderr = child.stderr.take().unwrap();
-        let drain = tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        });
-        let message = json!({
-            "event": "user",
-            "message": {
-                "content": format!(
-                    "Side question about this conversation. Answer briefly from the conversation so far. Tools are unavailable, and neither the question nor the answer is added to the conversation.\n\n{question}"
-                ),
-            },
-        });
-        let mut line = serde_json::to_vec(&message)?;
-        line.push(b'\n');
-        stdin.write_all(&line).await?;
-        drop(stdin);
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let outcome = async {
-            while let Some(line) = read_line(&mut stdout).await? {
-                let Ok(event) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if event["event"] == "result" {
-                    let result = &event["result"];
-                    let answer = text(result, "response").trim().to_owned();
-                    return if result["status"] == "SUCCESS" && !answer.is_empty() {
-                        Ok(answer)
-                    } else {
-                        Err(Error::bad_gateway(
-                            "Antigravity could not answer this side question.",
-                        ))
-                    };
-                }
-            }
-            Err(Error::bad_gateway(
-                "Antigravity could not answer this side question.",
+        let stderr = child.stderr.take().unwrap();
+        let (error_tx, mut errors) = mpsc::channel(8);
+        let worker_stderr = Arc::new(super::acp::WorkerStderr::default());
+        let drain = if use_acp {
+            tokio::spawn(drain_provider_stderr(
+                stderr,
+                Some(worker_stderr.clone()),
+                error_tx,
             ))
-        }
-        .await;
+        } else {
+            tokio::spawn(async move {
+                let mut stderr = stderr;
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            })
+        };
+        let prompt = format!(
+            "Side question about this conversation. Answer briefly from the conversation so far. Tools are unavailable, and neither the question nor the answer is added to the conversation.\n\n{question}"
+        );
+        let outcome = if use_acp {
+            self.acp_answer(
+                &mut child,
+                &credentials,
+                &prompt,
+                worker_stderr,
+                &mut errors,
+            )
+            .await
+        } else {
+            let stdin = child.stdin.take().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            headless_answer(stdin, stdout, &prompt).await
+        };
         group.stop();
         let _ = child.wait().await;
         drain.abort();
         outcome
     }
 
+    async fn acp_answer(
+        &self,
+        child: &mut tokio::process::Child,
+        credentials: &Value,
+        prompt: &str,
+        stderr: Arc<super::acp::WorkerStderr>,
+        errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+    ) -> Result<String> {
+        let mut session = super::acp::Session::open(
+            child,
+            &self.plan,
+            credentials,
+            Mode::Side,
+            &self.conversation,
+            stderr,
+        )
+        .await?;
+        let prepared = session
+            .prepare_prompt(prompt, &Value::Null, Path::new(""))
+            .await?;
+        while errors.try_recv().is_ok() {}
+        session.dispatch(prepared).await?;
+        while let Some(message) = session.receive().await? {
+            for event in session.events(message).await? {
+                if let super::acp::Event::Result { mut result, .. } = event {
+                    apply_acp_stderr(&mut result, errors).await;
+                    return side_answer(&result);
+                }
+            }
+        }
+        side_answer(&Value::Null)
+    }
+
     async fn clean(&self) {
         let _ = tokio::fs::remove_dir_all(side_home(&self.home, &self.id)).await;
     }
+}
+
+async fn headless_answer(
+    mut stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    prompt: &str,
+) -> Result<String> {
+    let message = json!({
+        "event": "user",
+        "message": { "content": prompt },
+    });
+    let mut line = serde_json::to_vec(&message)?;
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    drop(stdin);
+    let mut stdout = BufReader::new(stdout);
+    while let Some(line) = read_line(&mut stdout).await? {
+        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if event["event"] == "result" {
+            return side_answer(&event["result"]);
+        }
+    }
+    side_answer(&Value::Null)
+}
+
+fn side_answer(result: &Value) -> Result<String> {
+    let answer = text(result, "response").trim();
+    if result["status"] == "SUCCESS" && !answer.is_empty() {
+        return Ok(answer.into());
+    }
+    Err(Error::bad_gateway(
+        "Antigravity could not answer this side question.",
+    ))
 }

@@ -41,25 +41,72 @@ Les mesures suivantes ont été faites sur 1.5.14 avec un faux serveur Gemini lo
 
 ## Décision
 
-Enregistrer `antigravity` comme agent de code avec un adaptateur `stream-json` :
-un processus natif par exécution, réutilisé pour les messages qui rejoignent le
-tour. Les messages sont attribués dans l'ordre des étapes `user_input`, et chaque
-`result` termine le message suivant de la file. Un reçu durable rejoue un tour
-terminé sans nouvelle requête au modèle. L'annulation et la fin de l'exécution
-arrêtent l'arbre de processus d'`agy` : Cairn retrouve dans `/proc` ses descendants,
-dont les sessions de ses commandes, et tue leurs groupes. La session native est l'identifiant de conversation (UUID) ; la reprise
-exige le même répertoire de travail et `--conversation`.
+Antigravity utilise ACP v1 à partir d'`agy` 1.5.21. Le client Cairn négocie
+les capacités, ouvre ou reprend une session et associe chaque réponse à sa
+requête JSON-RPC. L'adaptateur Antigravity configure le processus, le modèle et
+les comptes, puis traduit les événements ACP vers les événements de Cairn.
+`stream-json` reste utilisé sur les nœuds plus anciens et pour les agents
+qui configurent des restrictions natives de terminal ou des règles `deny`.
+Lors d'une reprise explicite, le reçu permet de conserver `stream-json` pour
+un tour interrompu même après une mise à jour d'`agy`.
+Le worker ACP testé n'appliquait pas toujours les règles de la CLI issues de ses
+réglages sur disque.
+
+Chaque exécution réutilise un processus natif. Cairn envoie les messages ACP
+dans l'ordre, un à la fois, car les fragments de réponse identifient la session
+sans identifier la requête. Le reçu durable restitue un tour terminé sans
+nouvelle requête au modèle. Si un envoi ACP a été enregistré avant une
+interruption et que son résultat reste inconnu, Cairn demande un nouveau
+message. Reprendre autorise un seul nouvel essai du message initial après
+un refus confirmé avant le début du travail. Après une réponse partielle,
+une action d'outil ou le refus d'une notification interne, Reprendre repart
+de la session sauvegardée. Après un arrêt, l'action reprend dans cette session
+à partir de son historique lorsque Cairn a reçu l'accusé du message initial.
+L'arrêt attend brièvement la réponse d'annulation d'ACP avant de fermer `agy`.
+Le relais continue de lire les mises à jour du même tour pendant l'arrêt.
+Sur les nœuds natifs et les VM, le contrôleur demande d'abord l'annulation
+du tour Antigravity actif et attend jusqu'à 1,5 s que ses dernières lignes
+arrivent dans le journal. Le superviseur donne brièvement au wrapper Cairn
+le temps de transmettre l'annulation à `agy` avant de signaler ses descendants.
+La fermeture forcée de l'environnement reste la dernière étape.
+Le client clôt les outils encore en cours lorsque le tour se termine ou que
+le canal se ferme. L'activité indique que leur résultat reste non confirmé et
+conserve celui des outils déjà terminés.
+Si le canal se ferme ou renvoie une trame invalide, Cairn conserve le texte
+partiel déjà reçu dans la conversation et affiche l'échec du tour.
+Le manager retire l'action Reprendre lorsque l'admission de la tentative
+courante reste incertaine, y compris si l'arrêt interrompt l'observation du relais.
+Un message initial ou de pilotage envoyé sans accusé exige un nouveau message.
+Un arrêt avant le premier envoi conserve la preuve que le message est encore
+disponible, même lorsque `agy` ouvrait la première session.
+Après l'action Reprendre, un reçu de préparation permet de conserver le texte et
+les pièces jointes d'origine.
+Cairn prépare le message et valide sa taille avant d'enregistrer un envoi possible.
+Le manager conserve l'autorisation donnée par Reprendre pendant la préparation
+de l'exécution et la lie à une seule tentative au démarrage. La reprise automatique
+d'un tour envoyé exige une autorisation du manager. Sans session enregistrée,
+le manager peut autoriser le premier envoi avec un checkpoint attestant que
+ce message n'a jamais démarré. La reprise conserve le chemin
+`stream-json` quand les restrictions natives figées du tour l'imposent.
+L'annulation et la fin de
+l'exécution arrêtent l'arbre de processus d'`agy`, y compris les groupes de ses
+commandes. Les deux modes rouvrent le
+même identifiant de conversation dans le même répertoire de travail.
 
 L'état natif vit dans le HOME privé du run (`home/.antigravity`), passé comme
 `HOME` au seul processus `agy` : les autres outils gardent le HOME du shell. Cairn
-écrit les réglages de chaque lancement par `--settings` (`modelProvider`, règles
-`deny`) et remet à zéro le `settings.json` natif ; `AGY_CLI_DISABLE_AUTO_UPDATE`
-empêche les mises à jour. Le mode sans terminal de 1.5.14 n'a aucun réglage pour
-couper la télémétrie (seul `agy acp --disable-telemetry` existe) : les conditions de
-Google s'appliquent aux interactions. Cairn écrit aussi la configuration
+réécrit le `settings.json` privé pour ACP. En `stream-json`, Cairn réinitialise
+ce fichier et passe les réglages par `--settings` (`modelProvider`, règles
+`deny`). `AGY_CLI_DISABLE_AUTO_UPDATE` empêche les mises à jour. ACP démarre
+avec `--process-per-session` et `--disable-telemetry`. Cairn écrit la configuration
 MCP dans `~/.gemini/config/mcp_config.json` et ses hooks dans
-`~/.gemini/config/hooks.json`. Les réglages du projet (`.agents/`) restent ceux du
-dépôt, comme pour les autres moteurs.
+`~/.gemini/config/hooks.json`. Le fichier MCP conserve les listes d'outils
+autorisés et les autorisations de l'exécution, dont les questionnaires et la
+publication d'artefacts. ACP reçoit aussi les images jointes si le serveur
+annonce cette capacité et que les fichiers préparés passent le contrôle
+d'intégrité. Les réglages du projet (`.agents/`) restent ceux du dépôt.
+Pour les outils natifs de fichiers, l'activité Cairn conserve les chemins,
+le statut et le type de modification. Le contenu reste dans la session native.
 
 **Le hook de Cairn est la frontière.** Il est le binaire Cairn lui-même
 (`cairn antigravity-hook`), qui lit sa politique dans un fichier du HOME privé :
@@ -75,8 +122,9 @@ dépôt, comme pour les autres moteurs.
   Antigravity n'a pas de shell** : `agy` n'a aucun sandbox en lecture seule ;
 - question à côté : tout outil est refusé.
 
-Un tour de plan reçoit aussi `--mode plan` pour guider le modèle ; ce mode n'est
-pas une frontière. Un tour de plan tourne dans un HOME neuf : rien de ce qu'un tour YOLO a écrit dans
+Un tour de plan active le mode natif `plan` pour guider le modèle. Le hook
+impose la lecture seule aux outils natifs, et le serveur MCP de Cairn applique
+les droits du tour à ses propres outils. Un tour de plan tourne dans un HOME neuf : rien de ce qu'un tour YOLO a écrit dans
 l'état natif (plugins, réglages) ne s'y applique. Seul son dossier
 `conversations` est un lien vers celui de l'état natif, où `agy` reprend et
 enregistre directement la conversation : rien n'est recopié, et un tour de plan
@@ -87,10 +135,11 @@ fichier spécial : SQLite écrirait à travers, hors de l'état natif. Un tour d
 le répertoire de travail ou l'un de ses parents contient `.agents/hooks.json` ou
 `.agents/mcp_config.json` : ces commandes du dépôt ne peuvent pas être bornées.
 
-**Questions à côté.** `/btw` n'existe que dans l'interface interactive. L'adaptateur
-copie la seule base de la conversation dans un HOME temporaire neuf, lance un second
-`agy --conversation <id>` avec le hook qui refuse tout et les identifiants courants
-du courtier (le jeton du lancement a pu expirer), puis supprime la copie.
+**Questions à côté.** ACP ne fournit pas `/btw` ni `session/fork` sur la
+version testée. L'adaptateur copie la seule base de la conversation dans un HOME
+temporaire neuf et la reprend dans un second processus ACP avec un hook qui
+refuse tous les outils et les identifiants courants du courtier. Le mode
+`stream-json` utilise `--conversation <id>`. Cairn supprime ensuite la copie.
 Le processus principal et son historique ne sont pas touchés. La réponse voit le
 contexte enregistré jusqu'à la dernière étape terminée, pas l'étape en cours.
 
@@ -119,7 +168,9 @@ rafraîchit lui-même, et Cairn n'embarque jamais le secret client OAuth de la C
 Un processus `agy` ne relit pas son fichier : quand son jeton expire pendant un tour,
 l'étape échoue (`token expired and refresh token is not set`). L'adaptateur obtient
 alors un nouveau jeton du courtier et relance la même conversation avec une consigne
-de reprise, au plus 48 fois par tour.
+de reprise, au plus 48 fois par tour. En ACP, cette consigne repart de l'historique
+de la session pour un message déjà reçu. Si l'expiration survient avant l'accusé
+du message, l'utilisateur envoie un nouveau message.
 
 Le propriétaire peut lire les quotas d'un compte Google actif avec le bouton de
 vérification dans Connexions. Le manager utilise `agy -p /usage --output-format json`
@@ -144,7 +195,14 @@ quota demande une action explicite. Une violation structurée du quota quotidien
 Gemini API constitue aussi un refus de quota confirmé.
 
 Pour un refus temporaire de capacité ou une limite de débit, Cairn conserve les
-champs de diagnostic validés d'`AGY_ERROR` et suit la reprise bornée d'un tour
+champs de diagnostic validés d'`AGY_ERROR`. Si ACP remonte l'erreur dans un
+fragment de réponse, Cairn vérifie que le même diagnostic est arrivé sur le
+canal d'erreur du processus `agy` pendant le prompt. Il redirige les
+diagnostics natifs vers ce canal avec `--log-file /dev/stderr`. La confirmation
+d'un refus ou de l'épuisement du compte exige ce diagnostic natif. Un diagnostic
+structuré endommagé empêche une relance automatique. Un avertissement corroboré
+par un diagnostic tronqué signale l'échec du tour et exige un nouveau message.
+Cairn suit la reprise bornée d'un tour
 confirmé en échec. Une relance automatique attend au moins le délai fournisseur
 et la fin de l'exécution précédente. Seul un refus confirmé avant une réponse
 ou un appel d'outil permet une reprise automatique. Un tour où un message de
@@ -158,8 +216,9 @@ a été enregistrée, ou transférés vers un autre moteur.
 **Catalogue.** `agy models` liste des identifiants qui incluent le niveau
 (`gemini-4-neon-high`). Cairn les regroupe en un modèle et ses niveaux de
 raisonnement. Au lancement, Cairn résout le modèle et le niveau choisis dans le
-catalogue du type de compte loué et passe l'identifiant natif
-(`--model gemini-4-neon-high`). Le catalogue dépend du type de compte ; un agent
+catalogue du type de compte loué et passe l'identifiant natif à ACP ou à
+`--model`. Si la session ACP ne propose pas le modèle demandé, Cairn signale
+le refus avant d'envoyer le message. Le catalogue dépend du type de compte ; un agent
 sans modèle prend le premier modèle du type de compte loué. Quand la liste d'un
 type de compte échoue, le catalogue n'est gardé que 30 secondes, et le lancement
 liste à nouveau un type absent au lieu de refuser le compte.

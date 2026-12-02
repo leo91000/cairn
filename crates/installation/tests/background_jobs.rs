@@ -348,6 +348,116 @@ async fn close_waits_for_job_termination_receipt() {
 }
 
 #[tokio::test]
+async fn antigravity_turn_cancel_keeps_native_child_alive_for_the_provider_tail() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use cairn_installation::background_jobs::{
+        channel::Channel,
+        environment,
+        protocol::{Event, Request},
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let plan = serde_json::json!({
+        "id": "attempt",
+        "runId": "run",
+        "cwd": directory.path(),
+        "chat": { "provider": "antigravity" },
+    });
+    let jobs = Registry::new(
+        Path::new(env!("CARGO_BIN_EXE_cairn")),
+        directory.path(),
+        Environment::new(),
+        deadline(),
+    );
+    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
+    let initial = plan.clone();
+    let serving = tokio::spawn(async move {
+        environment::serve(
+            workload,
+            initial,
+            jobs,
+            tokio_util::sync::CancellationToken::new(),
+            |plan| {
+                let cwd = plan["cwd"].as_str().unwrap().to_owned();
+                Box::pin(async move {
+                    let wrapper = r#"
+                        trap 'trap "" TERM; sleep 0.1; touch cancel; wait "$engine"; test -f acknowledged || exit 91; printf "provider-tail\n"; exit 143' TERM
+                        (while [ ! -f cancel ]; do sleep 0.02; done; touch acknowledged) &
+                        engine=$!
+                        printf 'provider-ready\n'
+                        wait "$engine"
+                    "#;
+                    Ok(environment::Launch {
+                        program: "/bin/sh".into(),
+                        args: vec!["-c".into(), wrapper.into()],
+                        cwd: cwd.into(),
+                        environment: Environment::new(),
+                        prompt: String::new(),
+                    })
+                })
+            },
+        )
+        .await
+    });
+    let (channel, mut events) = Channel::attach(controller);
+    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    assert!(matches!(
+        channel
+            .request(Request::ResumeTurn {
+                request_id: "start".into(),
+                turn_id: "turn".into(),
+                plan,
+            })
+            .await
+            .unwrap(),
+        Event::Accepted { .. }
+    ));
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TurnStarted { .. })
+    ));
+    let Some(Event::Output { data, .. }) = events.recv().await else {
+        panic!("expected provider readiness");
+    };
+    assert_eq!(STANDARD.decode(data).unwrap(), b"provider-ready\n");
+
+    for (turn_id, accepted) in [("previous", false), ("turn", true)] {
+        let reply = channel
+            .request(Request::CancelTurn {
+                request_id: format!("stop-{turn_id}"),
+                turn_id: turn_id.into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(matches!(reply, Event::Accepted { .. }), accepted);
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut tail = Vec::new();
+        loop {
+            match events.recv().await.unwrap() {
+                Event::Output { data, .. } => tail.extend(STANDARD.decode(data).unwrap()),
+                Event::TurnFinished { turn_id, code } => {
+                    assert_eq!(turn_id, "turn");
+                    assert_eq!(code, 143);
+                    break;
+                }
+                _ => panic!("expected tail output or stopped turn receipt"),
+            }
+        }
+        assert_eq!(tail, b"provider-tail\n");
+    })
+    .await
+    .unwrap();
+    channel
+        .request(Request::Close {
+            request_id: "close".into(),
+        })
+        .await
+        .unwrap();
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn lost_provider_supervisor_requires_environment_fencing() {
     use cairn_installation::background_jobs::{
         channel::Channel,

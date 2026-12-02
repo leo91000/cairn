@@ -473,6 +473,25 @@ pub(crate) async fn request_bound(
     expected_attempt: Option<&str>,
     request: &crate::background_jobs::protocol::Request,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
+    request_after_preparation(s, run, expected_attempt, request, || {}).await
+}
+
+pub(super) async fn request_tracking_dispatch(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    request: &crate::background_jobs::protocol::Request,
+    attempted: &mut bool,
+) -> crate::error::Result<crate::background_jobs::protocol::Event> {
+    request_after_preparation(s, run, None, request, || *attempted = true).await
+}
+
+async fn request_after_preparation(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    expected_attempt: Option<&str>,
+    request: &crate::background_jobs::protocol::Request,
+    on_dispatch: impl FnOnce(),
+) -> crate::error::Result<crate::background_jobs::protocol::Event> {
     use crate::background_jobs::{
         Outcome,
         protocol::{Event, Request},
@@ -490,7 +509,7 @@ pub(crate) async fn request_bound(
         s,
         saved.node_id.as_ref().and_then(|value| value.as_deref()),
     );
-    let response = s
+    let dispatch = s
         .http
         .post(format!("{url}/runs/{attempt}/environment"))
         .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
@@ -501,14 +520,11 @@ pub(crate) async fn request_bound(
             } else {
                 12
             },
-        ))
-        .send()
-        .await
-        .map_err(|_| {
-            observation_unavailable(
-                "Environment request outcome is unknown; do not restart this job.",
-            )
-        })?;
+        ));
+    on_dispatch();
+    let response = dispatch.send().await.map_err(|_| {
+        observation_unavailable("Environment request outcome is unknown; do not restart this job.")
+    })?;
     let status = response.status();
     if !status.is_success() && status != reqwest::StatusCode::BAD_GATEWAY {
         if matches!(
