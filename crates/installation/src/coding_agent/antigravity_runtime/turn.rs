@@ -691,6 +691,14 @@ struct Turn<'a> {
 struct StopEvidence {
     submitted: bool,
     unconfirmed: bool,
+    saving_acp_admission: bool,
+}
+
+impl StopEvidence {
+    fn requires_fresh_input(&self, recovering_previous_input: bool) -> bool {
+        self.unconfirmed
+            || (self.saving_acp_admission && (self.submitted || recovering_previous_input))
+    }
 }
 
 enum Transport {
@@ -805,6 +813,10 @@ impl Turn<'_> {
             self.receipt.pending_acp_admission = Some(id.into());
         }
         self.receipt.submissions.push(id.into());
+        // The atomic receipt update can reach disk before its future returns.
+        // An interrupted save or rollback can leave an armed marker behind.
+        self.stop.saving_acp_admission =
+            acp_prompt.is_some() && !self.receipt.operational_notices.contains(id);
         self.receipt.save(&self.receipt_path).await?;
         if acp_prompt.is_some() {
             while errors.try_recv().is_ok() {}
@@ -818,14 +830,14 @@ impl Turn<'_> {
             self.receipt.last_submission_acp = previous_transport;
             self.receipt.pending_acp_admission = previous_admission;
             self.receipt.save(&self.receipt_path).await?;
+            self.stop.saving_acp_admission = false;
             return Err(Error::bad_gateway(STOPPED));
         }
         self.submission_started = true;
         // A dropped dispatch future can still have sent bytes. Record the
         // possibility before starting the write, across every renewal.
         self.stop.submitted = true;
-        self.stop.unconfirmed =
-            acp_prompt.is_some() && !self.receipt.operational_notices.contains(id);
+        self.stop.unconfirmed = std::mem::take(&mut self.stop.saving_acp_admission);
         match &mut self.transport {
             Transport::Headless(stdin) => {
                 let mut line = serde_json::to_vec(&json!({
@@ -1217,8 +1229,14 @@ pub async fn run(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let retry_authorized = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default() > 0
-        && plan["antigravityRetryAuthorized"] == true;
+    let retry = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default() > 0;
+    let retry_authorized = retry && plan["antigravityRetryAuthorized"] == true;
+    // The manager can restore an initial input with no earlier submission.
+    // An unsettled receipt for a steer or a repeated initial send is ambiguous.
+    let recovering_previous_input = plan["antigravityInputNeverStarted"] != true
+        && (retry
+            || plan["execution"]["recovery"] == true
+            || plan["antigravityManualResume"] == true);
     let mut stop = StopEvidence::default();
     let attempt = plan["attemptId"].clone();
     let message = plan["execution"]["messageId"].clone();
@@ -1246,7 +1264,7 @@ pub async fn run(
             "type": "antigravity.stop_disposition",
             "attemptId": attempt,
             "messageId": message,
-            "requiresFreshInput": stop.unconfirmed,
+            "requiresFreshInput": stop.requires_fresh_input(recovering_previous_input),
             "inputNeverStarted": !stop.submitted,
         });
         let _ = tokio::time::timeout(Duration::from_millis(100), emit(&events, event)).await;
@@ -2113,6 +2131,24 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_with_an_unsettled_acp_receipt_only_restores_a_new_initial_input() {
+        let mut stop = StopEvidence {
+            saving_acp_admission: true,
+            ..StopEvidence::default()
+        };
+        assert!(!stop.requires_fresh_input(false));
+        assert!(stop.requires_fresh_input(true));
+
+        stop.submitted = true;
+        assert!(stop.requires_fresh_input(false));
+        stop.saving_acp_admission = false;
+        assert!(!stop.requires_fresh_input(true));
+
+        stop.unconfirmed = true;
+        assert!(stop.requires_fresh_input(false));
+    }
 
     #[tokio::test]
     async fn stop_during_prompt_preparation_prevents_dispatch() {
