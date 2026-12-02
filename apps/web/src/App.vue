@@ -196,6 +196,23 @@ function scrollFromConfigurationKey(event: KeyboardEvent) {
   scroller.scrollBy(0, backwards ? -distance : distance)
 }
 
+function restoreConfigurationScrollFocus() {
+  const scrollport = main.value
+  if (scrollport && scrollport.ownerDocument.activeElement === scrollport.ownerDocument.body)
+    scrollport.focus({ preventScroll: true })
+}
+
+function restoreConfigurationFocusAfterDisable(event: FocusEvent) {
+  const action = event.target
+  if (event.relatedTarget || !(action instanceof HTMLButtonElement))
+    return
+
+  void nextTick(() => {
+    if (action.disabled)
+      restoreConfigurationScrollFocus()
+  })
+}
+
 function beginConfigurationSwipe(event: TouchEvent) {
   const touch = event.touches.length === 1 ? event.touches[0] : undefined
   actionTouch = touch
@@ -533,6 +550,7 @@ function openShortcuts() {
       <component
         :is="configurationActions ? 'div' : 'main'"
         ref="main"
+        :tabindex="configurationActions ? -1 : undefined"
         class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
         :class="{
           'page-fil': filPage,
@@ -602,6 +620,8 @@ function openShortcuts() {
         class="mx-auto w-full max-w-340 shrink-0 px-9 tablet:px-6 phone:px-3"
         @wheel="scrollFromConfigurationWheel"
         @keydown="scrollFromConfigurationKey"
+        @click="restoreConfigurationScrollFocus"
+        @focusout="restoreConfigurationFocusAfterDisable"
         @touchstart.passive="beginConfigurationSwipe"
         @touchmove="moveConfigurationSwipe"
         @touchend="endConfigurationSwipe"

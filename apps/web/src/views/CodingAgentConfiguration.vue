@@ -61,7 +61,8 @@ const actionsBesideScroll = ref(false)
 let enoughRoom: MediaQueryList | undefined
 let editorFrame: HTMLElement | null = null
 let layoutObserver: ResizeObserver | undefined
-let editorViewportHeight = 0
+let editorFocusObserver: AbortController | undefined
+let editorViewport: { width: number, height: number, visibleFocus: HTMLElement | undefined } | undefined
 let inlineFocusScroll: {
   group: HTMLElement
   before: number
@@ -321,31 +322,39 @@ function atScrollPosition(scrollport: Element, position: number) {
   return Math.abs(scrollport.scrollTop - Math.min(position, scrollport.scrollHeight - scrollport.clientHeight)) < 1
 }
 
-function keepEditorFocusVisible(scrollport?: Element | null) {
-  if (!scrollport)
-    return
-
-  const previousHeight = editorViewportHeight
-  const height = scrollport.clientHeight
-  editorViewportHeight = height
-  if (!actionsBesideScroll.value || height >= previousHeight)
-    return
-
-  const focused = scrollport.ownerDocument.activeElement
-  if (!(focused instanceof HTMLElement) || !scrollport.contains(focused) || saveBar.value?.contains(focused))
-    return
-
+function editorFocusVisible(scrollport: Element, control: HTMLElement) {
   const top = scrollport.getBoundingClientRect().top + scrollport.clientTop
-  const bounds = focused.getBoundingClientRect()
-  // Keep a visible control in view when the reserved actions shrink the editor.
-  if (bounds.top >= top && bounds.bottom <= top + previousHeight && bounds.bottom > top + height)
+  const bounds = control.getBoundingClientRect()
+  return bounds.top >= top && bounds.bottom <= top + scrollport.clientHeight
+}
+
+function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
+  const { clientWidth: width, clientHeight: height } = scrollport
+  const resized = editorViewport && (editorViewport.width !== width || editorViewport.height !== height)
+  // Focus and scroll notifications can arrive before ResizeObserver reports reflow.
+  if (resized && !layoutObserved)
+    return
+
+  const active = scrollport.ownerDocument.activeElement
+  const focused = active instanceof HTMLElement && scrollport.contains(active) ? active : undefined
+  if (resized && focused && editorViewport?.visibleFocus === focused && !editorFocusVisible(scrollport, focused)) {
     focused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+    if (inlineFocusScroll?.group.contains(focused))
+      inlineFocusScroll.after = scrollport.scrollTop
+  }
+
+  editorViewport = {
+    width,
+    height,
+    visibleFocus: focused && editorFocusVisible(scrollport, focused) ? focused : undefined,
+  }
 }
 
 function updateActionsLayout() {
   const group = saveBar.value
   const scrollport = editor.value?.closest('.page')
-  keepEditorFocusVisible(scrollport)
+  if (scrollport)
+    trackEditorFocus(scrollport, true)
   const beside = actionsFit(group)
   if (beside === actionsBesideScroll.value)
     return
@@ -416,8 +425,14 @@ onMounted(() => {
   layoutObserver = new ResizeObserver(updateActionsLayout)
   if (editorFrame)
     layoutObserver.observe(editorFrame)
-  if (scrollport)
+  if (scrollport) {
     layoutObserver.observe(scrollport)
+    editorFocusObserver = new AbortController()
+    const track = () => trackEditorFocus(scrollport, false)
+    scrollport.addEventListener('focusin', track, { signal: editorFocusObserver.signal })
+    scrollport.addEventListener('scroll', track, { passive: true, signal: editorFocusObserver.signal })
+  }
+
   if (saveBar.value)
     layoutObserver.observe(saveBar.value)
   updateActionsLayout()
@@ -429,6 +444,7 @@ onBeforeUnmount(() => {
   ++generation
   clearTimeout(timer)
   takeInlineFocusScroll()
+  editorFocusObserver?.abort()
   layoutObserver?.disconnect()
   enoughRoom?.removeEventListener('change', updateActionsLayout)
   window.removeEventListener('keydown', shortcut)

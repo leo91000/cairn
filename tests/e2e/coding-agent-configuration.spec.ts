@@ -416,6 +416,77 @@ for (const [width, compactHeight, fieldTop] of [[360, 150, null], [200, 190, 36]
   })
 }
 
+test('a focused Save button stays visible when compact actions wrap', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 360, height: 100 })
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  await page.getByLabel('Context window', { exact: true }).fill('1000000')
+  const button = page.getByRole('button', { name: 'Save configuration', exact: true })
+  await expect(button).toBeEnabled()
+  await button.focus()
+  await expectUncovered(button)
+
+  await page.setViewportSize({ width: 260, height: 100 })
+  await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
+  await expect(button).toBeFocused()
+  await expectUncovered(button)
+})
+
+test('a focused setting stays visible when a detached action row wraps', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 360, height: 400 })
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const field = page.getByLabel('Context window', { exact: true })
+  await field.fill('1000000')
+  const button = page.getByRole('button', { name: 'Save configuration', exact: true })
+  await expect(button).toBeEnabled()
+  await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
+  await field.focus()
+  await field.evaluate((element) => {
+    const scrollport = element.closest('.page')!
+    const bounds = element.getBoundingClientRect()
+    scrollport.scrollTop += bounds.top + bounds.height / 2 - 250
+  })
+  await expectUncovered(field)
+
+  await page.setViewportSize({ width: 240, height: 400 })
+  await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
+  await expect(field).toBeFocused()
+  await expectUncovered(field)
+})
+
+test.describe('detached configuration keyboard actions', () => {
+  test.use({ viewport: { width: 900, height: 720 }, isMobile: false, hasTouch: false })
+
+  test('PageDown scrolls after clicking status and saving', async ({ page, workspace }) => {
+    await save(workspace, 'model_context_window = 200000\n')
+    await page.goto(workspacePath('/settings/coding-agents/codex'))
+    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    const button = page.getByRole('button', { name: 'Save configuration', exact: true })
+    const scrollport = page.getByRole('main').locator('.page')
+    await expect(button).toBeEnabled()
+    await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
+
+    await scrollport.evaluate((element) => {
+      element.scrollTop = 500
+    })
+    await page.getByText('Unsaved changes', { exact: true }).click()
+    await page.keyboard.press('PageDown')
+    await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(500)
+
+    await scrollport.evaluate((element) => {
+      element.scrollTop = 500
+    })
+    await button.click()
+    await expect(page.getByText('All changes saved', { exact: true })).toBeVisible()
+    await page.keyboard.press('PageDown')
+    await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(500)
+  })
+})
+
 test('pressing the exposed part of a setting reset at the scroll edge activates it', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 640 })
   await save(workspace, 'model_context_window = 200000\n')
