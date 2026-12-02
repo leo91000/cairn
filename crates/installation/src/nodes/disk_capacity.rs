@@ -300,6 +300,90 @@ const INITIAL_CAPACITY_REPORTS: &str = "native-capacity-negotiations";
 const RETIREMENT_BASELINES: &str = "native-capacity-retirement-baselines";
 const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
 const STAGE_RESERVATIONS: &str = "native-stage-reservations";
+const MEASUREMENT_WAIT_MS: i64 = 60_000;
+pub(crate) const MEASUREMENT_ADMISSION: &str = "nativeReclamationMeasurement";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MeasurementRequest {
+    run_id: String,
+    scope: Value,
+    target_node: Value,
+    paused_for_account: bool,
+    started_at: i64,
+    refreshed_at: i64,
+    runs: Vec<String>,
+}
+
+fn measurement_scope(run: &Value) -> Value {
+    json!({
+        "execution": crate::waits::execution_id(run),
+        "admissionRevision": run["environmentAdmissionRevision"],
+        "manualResume": run[MEASUREMENT_ADMISSION]["generation"],
+        "pin": run["pinnedNodeId"],
+        "preference": run["preferredNodeId"],
+    })
+}
+
+impl MeasurementRequest {
+    fn matches(&self, scope: &Value, target_node: &Value) -> bool {
+        self.scope == *scope && self.target_node == *target_node
+    }
+
+    fn still_waiting(&self, db: &Db<'_>) -> Result<bool> {
+        use crate::run_status::RunStatus;
+        let Some(run) = db.run(&self.run_id)? else {
+            return Ok(false);
+        };
+        Ok(self.matches(&measurement_scope(&run), &run["targetNodeId"])
+            && matches!(
+                RunStatus::of(&run),
+                Some(RunStatus::Queued | RunStatus::Running)
+            )
+            && run["cancelRequestedAt"].is_null()
+            && crate::conversation_lifecycle::require_active_run(db, &self.run_id).is_ok()
+            && !db
+                .run_attempts(&self.run_id)?
+                .iter()
+                .any(super::is_active_attempt))
+    }
+}
+
+fn measurement_requests(record: &Value) -> HashMap<String, MeasurementRequest> {
+    serde_json::from_value(record["requests"].clone()).unwrap_or_default()
+}
+
+fn has_live_measurement_waiter(db: &Db<'_>, key: &str) -> Result<bool> {
+    let Some(record) = db.get(PRESSURE_MEASUREMENTS, key)? else {
+        return Ok(false);
+    };
+    for request in measurement_requests(&record).into_values() {
+        if request.still_waiting(db)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Placement passed its capacity check and is waiting for a coding account.
+/// Withdraw its controller hints while preserving the original admission deadline.
+pub(crate) fn pause_reclamation_measurement_for_account(db: &Db<'_>, run_id: &str) -> Result<()> {
+    for mut record in db.list(PRESSURE_MEASUREMENTS)? {
+        let mut requests = measurement_requests(&record);
+        let mut updated = false;
+        for request in requests.values_mut() {
+            if request.run_id == run_id && !request.paused_for_account {
+                request.paused_for_account = true;
+                updated = true;
+            }
+        }
+        if updated {
+            record["requests"] = serde_json::to_value(requests)?;
+            db.put(PRESSURE_MEASUREMENTS, &record)?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -312,6 +396,8 @@ pub(super) struct PressureSample {
     #[serde(default)]
     pub retained_quota: HashMap<String, RetainedQuota>,
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
+    #[serde(default)]
+    pub measurement_estimates: HashMap<String, ReclaimableFootprint>,
     pub measuring_reclaimable: bool,
     pub can_measure_reclaimable: bool,
     pub reflink_pool: bool,
@@ -851,18 +937,107 @@ pub(super) fn request_extended_report(db: &Db<'_>, node: &str) -> Result<Value> 
 
 /// Keep a requested scan running after the admission wait expires. Its result
 /// can still help later requests without making them wait on the entire scan.
-pub(super) fn wait_for_measurement(db: &Db<'_>, node: &str) -> Result<bool> {
+pub(super) fn wait_for_measurement(
+    db: &Db<'_>,
+    node: &str,
+    run_id: &str,
+    resume: bool,
+    candidates: &[&str],
+    needed: usize,
+) -> Result<bool> {
+    let Some(run) = db.run(run_id)? else {
+        return Ok(false);
+    };
+    let scope = measurement_scope(&run);
+    // Automatic removal of an unavailable first target changes the scan hint
+    // without restarting the admission's bounded wait.
+    let target_node = run["targetNodeId"].clone();
+    let at = now();
+    let admission = &run[MEASUREMENT_ADMISSION];
+    let wait_until = match admission["waitUntil"]
+        .as_i64()
+        .filter(|_| admission["scope"] == scope)
+    {
+        Some(deadline) => deadline,
+        None => {
+            let deadline = at + MEASUREMENT_WAIT_MS;
+            db.update_run_boundary(
+                run_id,
+                &json!({ (MEASUREMENT_ADMISSION): {
+                    "generation": admission["generation"],
+                    "scope": scope,
+                    "waitUntil": deadline,
+                } }),
+            )?;
+            deadline
+        }
+    };
     let key = measurement_key(node);
-    if let Some(record) = db.get(PRESSURE_MEASUREMENTS, &key)? {
-        return Ok(record["waitUntil"]
-            .as_i64()
-            .is_some_and(|until| until > now()));
+    let mut requests = db
+        .get(PRESSURE_MEASUREMENTS, &key)?
+        .as_ref()
+        .map_or_else(HashMap::new, measurement_requests);
+    let requester = if resume {
+        format!("resume:{run_id}")
+    } else {
+        run_id.to_owned()
+    };
+    if requests
+        .get(&requester)
+        .is_none_or(|request| !request.matches(&scope, &target_node))
+    {
+        let all_requests = std::mem::take(&mut requests);
+        for (requester, request) in all_requests {
+            if request.still_waiting(db)? {
+                requests.insert(requester, request);
+            }
+        }
     }
-    db.put(
-        PRESSURE_MEASUREMENTS,
-        &json!({ "id": key, "waitUntil": now() + 60_000 }),
-    )?;
-    Ok(true)
+    let previous = requests
+        .get(&requester)
+        .filter(|request| request.matches(&scope, &target_node));
+    // Keep an expanded prefix when an older proof ages out. Only current
+    // candidates may carry that progress into the next request.
+    let old_prefix = previous.map(|previous| {
+        previous
+            .runs
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>()
+    });
+    let retained = old_prefix
+        .as_ref()
+        .and_then(|runs| candidates.iter().rposition(|target| runs.contains(target)))
+        .map_or(0, |index| index + 1);
+    let runs = &candidates[..needed.max(retained)];
+    if previous.is_none_or(|previous| {
+        previous
+            .runs
+            .iter()
+            .map(String::as_str)
+            .ne(runs.iter().copied())
+            || previous.paused_for_account
+            || at.saturating_sub(previous.refreshed_at) >= MEASUREMENT_WAIT_MS / 2
+    }) {
+        let started_at = previous.map_or(at, |previous| previous.started_at);
+        requests.insert(
+            requester,
+            MeasurementRequest {
+                run_id: run_id.to_owned(),
+                scope,
+                target_node,
+                paused_for_account: false,
+                started_at,
+                refreshed_at: at,
+                runs: runs.iter().map(|run| (*run).to_owned()).collect(),
+            },
+        );
+        db.put(
+            PRESSURE_MEASUREMENTS,
+            &json!({ "id": key, "requests": requests }),
+        )?;
+    }
+    Ok(wait_until > at)
 }
 
 /// A controller advertising the extended report still needs its first
@@ -962,7 +1137,9 @@ fn load_pressure_sample(
         return Ok(None);
     };
     if now().saturating_sub(observation.captured_at) >= i64::from(RECLAIMABLE_FRESH_MS) {
-        pressure.reclaimable.clear();
+        pressure
+            .measurement_estimates
+            .extend(std::mem::take(&mut pressure.reclaimable));
     }
     pressure.current_allowance_release = allowance_release_epoch(db, node)?;
     pressure.reconcile_pending_staging(db, node)?;
@@ -978,6 +1155,20 @@ pub(super) fn save_observation(
     let id = format!("{PRESSURE_SAMPLES}:{node_id}");
     if let Some(stamp) = sample.stamp.take() {
         let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
+        // Old measurements can scope the next scan but cannot justify expiry.
+        // Keep only estimates absent from the current set of fresh proofs.
+        let mut measurement_estimates = previous["measurementEstimates"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(previous_proofs) = previous["reclaimable"].as_object() {
+            measurement_estimates.extend(previous_proofs.clone());
+        }
+        if !sample.retained_inventory_busy {
+            measurement_estimates.retain(|run, _| {
+                sample.retained_bytes.contains_key(run) && !sample.reclaimable.contains_key(run)
+            });
+        }
         let observed_allowance_release = sample
             .allowance_release_ack
             .take()
@@ -1019,6 +1210,7 @@ pub(super) fn save_observation(
                 "observedFreeBytes": sample.observed_free_bytes.take(),
                 "retainedQuota": std::mem::take(&mut sample.retained_quota),
                 "reclaimable": std::mem::take(&mut sample.reclaimable),
+                "measurementEstimates": measurement_estimates,
                 "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
                 "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
                 "reflinkPool": std::mem::take(&mut sample.reflink_pool),
@@ -1583,6 +1775,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || !(sample.measuring_reclaimable
             || sample.can_measure_reclaimable
             || sample.retained_inventory_busy)
+            && !has_live_measurement_waiter(db, &measurement)?
     {
         db.remove(PRESSURE_MEASUREMENTS, &measurement)?;
     }
@@ -1677,10 +1870,39 @@ fn disk_growth_reply(
     task_limit_mib: u64,
     grants: &[Value],
 ) -> Result<Value> {
+    let requested = db.get(PRESSURE_MEASUREMENTS, measurement)?;
+    let legacy_scan = requested
+        .as_ref()
+        .is_some_and(|record| !record["requests"].is_object());
+    let at = now();
+    let mut requests = Vec::new();
+    if let Some(record) = requested.as_ref() {
+        for (requester, request) in measurement_requests(record) {
+            if !request.paused_for_account
+                && at.saturating_sub(request.refreshed_at) < MEASUREMENT_WAIT_MS
+                && request.still_waiting(db)?
+            {
+                requests.push((requester, request));
+            }
+        }
+    }
+    requests.sort_unstable_by(|a, b| {
+        a.1.started_at
+            .cmp(&b.1.started_at)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut seen = HashSet::new();
+    let runs: Vec<_> = requests
+        .iter()
+        .flat_map(|(_, request)| request.runs.iter().map(String::as_str))
+        .filter(|run| seen.insert(*run))
+        .take(4096)
+        .collect();
     Ok(json!({
         "protocol": 1,
         "nativePoolActiveAllowancesOnly": true,
-        "measureReclaimable": db.get(PRESSURE_MEASUREMENTS, measurement)?.is_some(),
+        "measureReclaimable": legacy_scan || !runs.is_empty(),
+        "reclaimableMeasurementRuns": runs,
         "maxTaskDiskMiB": task_limit_mib,
         "grants": grants,
     }))
@@ -1707,6 +1929,299 @@ fn persist_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn measurement_deadlines_follow_admissions_and_hints_follow_nodes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                use crate::{run_status::RunStatus, runs::RunChanges};
+                let node = "node";
+                let key = measurement_key(node);
+                let fixture =
+                    |id| json!({"id": id, "taskId": crate::config::id(), "status": "queued"});
+                for run in ["first", "second", "later", "same", "upgrade"] {
+                    db.add_run_fixture(&fixture(run), None)?;
+                }
+                let expire_deadline = |run: &str| -> Result<()> {
+                    let mut admission = db.run(run)?.unwrap()[MEASUREMENT_ADMISSION].clone();
+                    admission["waitUntil"] = 0.into();
+                    db.update_run_boundary(run, &json!({ (MEASUREMENT_ADMISSION): admission }))
+                };
+                assert!(wait_for_measurement(
+                    db,
+                    node,
+                    "first",
+                    false,
+                    &["oldest", "shared"],
+                    2
+                )?);
+                let mut record = db.get(PRESSURE_MEASUREMENTS, &key)?.unwrap();
+                expire_deadline("first")?;
+                record["requests"]["first"]["refreshedAt"] = (now() - MEASUREMENT_WAIT_MS).into();
+                db.put(PRESSURE_MEASUREMENTS, &record)?;
+                assert_eq!(
+                    request_extended_report(db, node)?["measureReclaimable"],
+                    false
+                );
+                let mut controller = json!({"id": node, "capabilities": {"backend": "native"}});
+                let mut sample = json!({
+                    "protocol": 1, "capturedAt": now(), "usedBytes": 64, "freeBytes": 16,
+                    "ownedBytes": {}, "requests": [], "stamp": {"bootId": "fixture", "bootMs": 1},
+                    "retainedBytes": {"oldest": 32, "shared": 32},
+                    "reclaimable": {
+                        "oldest": {"bytes": 16, "attemptId": "old"},
+                        "shared": {"bytes": 16, "attemptId": "new"}
+                    }
+                });
+                report(db, &mut controller, &sample)?;
+                sample["stamp"]["bootMs"] = 2.into();
+                sample["reclaimable"] = json!({});
+                sample["canMeasureReclaimable"] = true.into();
+                report(db, &mut controller, &sample)?;
+                // Expired hints do not let an existing requester start a fresh wait or shrink its plan.
+                assert!(!wait_for_measurement(
+                    db,
+                    node,
+                    "first",
+                    false,
+                    &["oldest", "shared"],
+                    1
+                )?);
+                assert!(wait_for_measurement(
+                    db,
+                    node,
+                    "second",
+                    false,
+                    &["shared", "own"],
+                    2
+                )?);
+                let reply = request_extended_report(db, node)?;
+                assert_eq!(
+                    reply["reclaimableMeasurementRuns"],
+                    json!(["oldest", "shared", "own"])
+                );
+                // A refreshed self measurement cannot overwrite the same run's victim plan.
+                expire_deadline("second")?;
+                assert!(!wait_for_measurement(
+                    db,
+                    node,
+                    "second",
+                    true,
+                    &["resume"],
+                    1
+                )?);
+                let reply = request_extended_report(db, node)?;
+                let requested = reply["reclaimableMeasurementRuns"].as_array().unwrap();
+                assert_eq!(requested.len(), 4);
+                assert!(requested.contains(&json!("resume")));
+                assert!(requested.contains(&json!("own")));
+                assert_eq!(
+                    db.run("second")?.unwrap()[MEASUREMENT_ADMISSION]["waitUntil"],
+                    0
+                );
+                // A different automatic destination keeps the same deadline and gets its own plan.
+                let other = "other-node";
+                assert!(!wait_for_measurement(
+                    db,
+                    other,
+                    "second",
+                    false,
+                    &["other"],
+                    1
+                )?);
+                assert_eq!(
+                    request_extended_report(db, other)?["reclaimableMeasurementRuns"],
+                    json!(["other"])
+                );
+                assert_eq!(
+                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    reply["reclaimableMeasurementRuns"]
+                );
+
+                // An account wait withdraws fresh hints immediately and leaves the admission deadline intact.
+                pause_reclamation_measurement_for_account(db, "first")?;
+                let reply = request_extended_report(db, node)?;
+                assert!(
+                    !reply["reclaimableMeasurementRuns"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("oldest"))
+                );
+                assert!(!wait_for_measurement(
+                    db,
+                    node,
+                    "first",
+                    false,
+                    &["oldest", "shared"],
+                    2
+                )?);
+                assert!(
+                    request_extended_report(db, node)?["reclaimableMeasurementRuns"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("oldest"))
+                );
+
+                // A preference change invalidates both phases of the original request.
+                db.update_run_placement(
+                    "second",
+                    super::super::run_placement::PlacementChanges {
+                        preferred_node_id: Some(Some(crate::config::id())),
+                        ..Default::default()
+                    },
+                )?;
+                let reply = request_extended_report(db, node)?;
+                assert_eq!(
+                    reply["reclaimableMeasurementRuns"],
+                    json!(["oldest", "shared"])
+                );
+
+                for owner in ["first", "second"] {
+                    db.change_run(
+                        owner,
+                        RunChanges {
+                            status: Some(RunStatus::Succeeded),
+                            ..Default::default()
+                        },
+                    )?;
+                    let reply = request_extended_report(db, node)?;
+                    let targets = reply["reclaimableMeasurementRuns"].as_array().unwrap();
+                    assert!(!targets.contains(&json!("oldest")));
+                    assert!(!targets.contains(&json!("own")));
+                }
+                assert!(wait_for_measurement(db, node, "same", false, &["own"], 1)?);
+                db.change_run(
+                    "same",
+                    RunChanges {
+                        status: Some(RunStatus::Succeeded),
+                        ..Default::default()
+                    },
+                )?;
+                assert!(wait_for_measurement(
+                    db,
+                    node,
+                    "later",
+                    false,
+                    &["different"],
+                    1
+                )?);
+                assert_eq!(
+                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["different"])
+                );
+
+                let legacy = measurement_key("legacy");
+                db.put(
+                    PRESSURE_MEASUREMENTS,
+                    &json!({ "id": legacy, "waitUntil": 0 }),
+                )?;
+                assert_eq!(
+                    request_extended_report(db, "legacy")?["measureReclaimable"],
+                    true
+                );
+                assert!(wait_for_measurement(
+                    db,
+                    "legacy",
+                    "upgrade",
+                    false,
+                    &["different"],
+                    1
+                )?);
+                assert_eq!(
+                    request_extended_report(db, "legacy")?["reclaimableMeasurementRuns"],
+                    json!(["different"])
+                );
+                assert!(
+                    db.run("upgrade")?.unwrap()[MEASUREMENT_ADMISSION]["waitUntil"]
+                        .as_i64()
+                        .unwrap()
+                        > now()
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_resume_refreshes_the_deadline_and_fences_old_scan_hints() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "status": "queued", "trigger": "chat",
+                        "resumeAvailable": true, "chatExecution": { "messageId": "saved-turn" },
+                    }),
+                    None,
+                )?;
+                assert!(wait_for_measurement(
+                    db,
+                    "first",
+                    "run",
+                    false,
+                    &["old"],
+                    1
+                )?);
+                assert_eq!(
+                    request_extended_report(db, "first")?["reclaimableMeasurementRuns"],
+                    json!(["old"])
+                );
+                let mut previous = db.run("run")?.unwrap()[MEASUREMENT_ADMISSION].clone();
+                previous["waitUntil"] = 0.into();
+                db.update_run_boundary("run", &json!({ (MEASUREMENT_ADMISSION): previous }))?;
+                db.change_run(
+                    "run",
+                    crate::runs::RunChanges {
+                        status: Some(crate::run_status::RunStatus::Cancelled),
+                        ..Default::default()
+                    },
+                )?;
+                db.save_checkpoint_boundary(
+                    "run",
+                    &json!({
+                        "completed": false, "outputInterrupted": true, "launched": true,
+                        "prepared": { "cwd": "/workspace" },
+                    }),
+                )?;
+                let resumed = crate::worker::control::requeue(
+                    db,
+                    "run",
+                    Some("saved-turn"),
+                    None,
+                    None,
+                    None,
+                )?;
+                assert_eq!(resumed["chatExecution"]["messageId"], "saved-turn");
+                assert_eq!(
+                    request_extended_report(db, "first")?["reclaimableMeasurementRuns"],
+                    json!([])
+                );
+                assert!(wait_for_measurement(
+                    db,
+                    "second",
+                    "run",
+                    false,
+                    &["new"],
+                    1
+                )?);
+                assert_eq!(
+                    request_extended_report(db, "second")?["reclaimableMeasurementRuns"],
+                    json!(["new"])
+                );
+                assert_eq!(
+                    request_extended_report(db, "first")?["reclaimableMeasurementRuns"],
+                    json!([])
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn aged_capacity_remains_usable_without_crediting_old_footprints() {

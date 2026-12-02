@@ -1601,6 +1601,58 @@ async fn transport_failure_schedules_only_confirmed_provider_ending_for_current_
 }
 
 #[tokio::test]
+async fn reclamation_measurement_rechecks_before_the_capacity_refusal_backoff() {
+    use crate::nodes::placement::{NO_CAPACITY, RECLAMATION_MEASUREMENT_PENDING};
+
+    let root = tempfile::tempdir().unwrap();
+    let service = Service::new(crate::common::config(root.path()))
+        .await
+        .unwrap();
+    for (error, expected) in [
+        (
+            Error::coded(503, RECLAMATION_MEASUREMENT_PENDING, NO_CAPACITY),
+            1_000,
+        ),
+        (Error::unavailable(NO_CAPACITY), 30_000),
+    ] {
+        let id = crate::config::id();
+        let run = json!({ "id": id, "taskId": id, "status": "running" });
+        service
+            .store
+            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+            .await
+            .unwrap();
+        let saved = RunCheckpoint::from_value(json!({
+            "prepared": { "backend": "native", "isolated": true },
+            "remainingMs": null,
+        }))
+        .unwrap();
+        saved.store(&service.store, &id).await.unwrap();
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        let before = now();
+        record_failure(
+            &service,
+            &checkpoint,
+            &CancellationToken::new(),
+            &error,
+            &[],
+        )
+        .await
+        .unwrap();
+        let state = service.store.run_state(&id).await.unwrap();
+        let checkpoint = RunCheckpoint::load(&service.store, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status, RunStatus::Queued, "{:?}", state.error);
+        assert!(
+            (before + expected..=now() + expected).contains(&checkpoint.capacity_retry_at.unwrap())
+        );
+    }
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn capacity_refunds_only_paid_rejected_current_attempt() {
     let root = tempfile::tempdir().unwrap();
     let service = Service::new(crate::config::Config {

@@ -125,6 +125,30 @@ allowance is never reduced. Early expiry also preserves stopped turns that
 offer a retry or resume from their saved environment. Retained backing
 measurements age from the start of each individual scan, and the installation
 checks the age of their heartbeat before using them.
+When a placement needs more measurements, the manager sends the shortest
+plausible oldest-first prefix to the controller. The controller measures that
+list before scanning other workspaces. The manager keeps an expanded prefix
+when earlier proofs age out, and keeps a resume's own measurement alongside
+its victim plan. First measurements take priority over refreshing expired
+proofs. Under a focused scan, the controller queues refreshes before their
+proofs age out. It wakes its telemetry sampler when the scan finishes or new
+results overlap with proofs nearing expiry. A report selects one simultaneous
+proof set and checks its generations against the retained inventory. A small
+buffer lets the connector deliver a collected proof set when capacity and
+retained generations still match the latest health report. The controller
+measures one workspace at a time. If the required walks take longer than the
+proof window or their overlap passes during a telemetry observation, placement
+follows its bounded fallback policy.
+An aged footprint from the same retained generation can help plan a wider
+scan. Only fresh measurements count toward an expiration decision.
+After preparing a seed, a placement waiting on those measurements retries at
+the worker scheduling interval. Each admission keeps its original measurement
+deadline across retries, including when placement tries another node. An
+explicit Resume starts a new measurement window for the saved turn.
+Independent admissions can share scan results and have separate deadlines.
+Changing a destination or waiting for a coding account withdraws obsolete
+measurement priorities. A retirement justified by fresh measurements starts
+its existing wait for the deletion receipt and a later capacity report.
 The manager can request a reclamation measurement when its pending startup
 reservations are not yet visible to the controller. The quota and aggregate
 pool counters can change independently during a heartbeat. Without coherent
