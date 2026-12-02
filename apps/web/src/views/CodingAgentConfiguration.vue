@@ -404,7 +404,7 @@ function nativeCaretInViewport(viewport: NativeEditorViewport, height: number, l
 
 function keepNativeEditorCaretVisible(scrollport: Element, current: NativeEditorViewport | undefined) {
   const height = scrollport.clientHeight
-  if (!current || current.height <= height)
+  if (!current)
     return false
 
   const caret = nativeEditorCaret(current)

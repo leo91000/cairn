@@ -591,6 +591,7 @@ for (const {
   lines,
   editorScroll,
   endViewport,
+  keepReadingPosition,
 } of [
     {
       name: 'when it fits after resize',
@@ -618,6 +619,16 @@ for (const {
       lines: 60,
       editorScroll: 576,
       endViewport: { width: 240, height: 640 },
+    },
+    {
+      name: 'without moving an already visible line in a clipped editor',
+      startHeight: 640,
+      editorTop: -200,
+      rowIndex: 12,
+      lines: 60,
+      editorScroll: 0,
+      endViewport: { width: 360, height: 580 },
+      keepReadingPosition: true,
     },
   ]) {
   test(`the native editor keeps a focused line visible ${name}`, async ({ page }) => {
@@ -655,10 +666,16 @@ for (const {
       return { rowIndex, visible: editor.contains(document.elementFromPoint(x, y)) }
     })
     await expect.poll(caretLine).toEqual({ rowIndex, visible: true })
+    const readingPosition = () => raw.evaluate(control => control.closest('.page')!.scrollTop)
+    const before = keepReadingPosition ? await readingPosition() : undefined
 
     await page.setViewportSize(endViewport)
     await expect(raw).toBeFocused()
     await expect.poll(caretLine).toEqual({ rowIndex, visible: true })
+    if (before !== undefined) {
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      expect(await readingPosition()).toBe(before)
+    }
   })
 }
 
