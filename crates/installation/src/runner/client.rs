@@ -332,6 +332,7 @@ impl Controller {
         let mut deadline = started_at + TURN_START_TIMEOUT;
         let mut phase = TurnStartPhase::Unconfirmed;
         let mut preparation_query = native;
+        let mut query_confirmed = false;
         let mut delay = Duration::ZERO;
         loop {
             let timed_out = || {
@@ -358,7 +359,7 @@ impl Controller {
                 TurnStart::Started(offset) => return Ok(offset),
                 TurnStart::NativePreparation if !matches!(phase, TurnStartPhase::Provider) => {
                     phase = TurnStartPhase::NativePreparation;
-                    preparation_query = true;
+                    query_confirmed |= preparation_query;
                     deadline = (Instant::now() + TURN_START_TIMEOUT)
                         .min(started_at + NATIVE_PREPARATION_TIMEOUT);
                 }
@@ -369,7 +370,7 @@ impl Controller {
                     phase = TurnStartPhase::Provider;
                 }
                 TurnStart::Unavailable
-                    if native && matches!(phase, TurnStartPhase::Unconfirmed) =>
+                    if native && !query_confirmed && !matches!(phase, TurnStartPhase::Provider) =>
                 {
                     // Older relays may reject the query before it reaches a controller.
                     preparation_query = !preparation_query;
@@ -1835,8 +1836,6 @@ mod physical_result_tests {
     }
 
     async fn observe_interrupted_native_start(lose_first_observation: bool) {
-        use tokio::io::AsyncBufReadExt;
-
         let pending = r#"{"pending":true,"nativePreparation":true}"#;
         let started = r#"{"offset":17}"#;
         let mut replies = vec![
@@ -1868,18 +1867,53 @@ mod physical_result_tests {
                 ),
             ];
         }
+        let replies = replies
+            .into_iter()
+            .enumerate()
+            .map(|(index, reply)| (!lose_first_observation || index % 2 == 0, reply));
+        assert_eq!(native_start_over_fixture(replies.collect()).await, 17);
+    }
+
+    #[tokio::test]
+    async fn native_preparation_keeps_working_through_a_relay_without_query_support() {
+        let pending = r#"{"pending":true,"nativePreparation":true}"#;
+        let unavailable =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let replies = vec![
+            (true, unavailable.into()),
+            (
+                false,
+                format!(
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pending}",
+                    pending.len()
+                ),
+            ),
+            (false, String::new()),
+            (true, unavailable.into()),
+            (
+                false,
+                "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"offset\":17}"
+                    .into(),
+            ),
+        ];
+        assert_eq!(native_start_over_fixture(replies).await, 17);
+    }
+
+    async fn native_start_over_fixture(replies: Vec<(bool, String)>) -> u64 {
+        use tokio::io::AsyncBufReadExt;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for (index, reply) in replies.into_iter().enumerate() {
+            for (query, reply) in replies {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
-                let path = if lose_first_observation && index % 2 == 1 {
-                    "/start".to_owned()
-                } else {
+                let path = if query {
                     format!("/start?{NATIVE_PREPARATION_QUERY}")
+                } else {
+                    "/start".to_owned()
                 };
                 assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
                 loop {
@@ -1905,8 +1939,8 @@ mod physical_result_tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(offset, 17);
         server.await.unwrap();
+        offset
     }
 
     #[tokio::test(start_paused = true)]
