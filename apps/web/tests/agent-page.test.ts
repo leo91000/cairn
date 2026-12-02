@@ -8,6 +8,7 @@ import * as agentAccess from '../src/agent-access'
 import * as agentUse from '../src/agent-use'
 import * as navigationFocus from '../src/navigation-focus'
 import * as pluginGrants from '../src/plugin-grants'
+import * as stickySaveBar from '../src/sticky-save-bar'
 
 // Execute the actual page setup and save path without mounting its unrelated presentation.
 // API calls are observed at the generated-client boundary; draft/computed logic stays real.
@@ -45,6 +46,7 @@ function pageSetup() {
     '../plugin-grants': pluginGrants,
     '../agent-use': agentUse,
     '../navigation-focus': navigationFocus,
+    '../sticky-save-bar': stickySaveBar,
     // The owner's member list is not part of these save paths.
     '../agent-people': {
       useAgentPeople: () => ({

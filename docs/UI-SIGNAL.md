@@ -44,9 +44,10 @@ Single keys never fire while typing or while a dialog is open (`apps/web/src/sho
 The Fil highlights unread results in **Unread** and unread failures, blocked
 outcomes or pending questions in **Needs you** for the signed-in account. A
 conversation started by a rule stays quiet until someone participates or the
-conversation needs attention. **Mark as read**, E on the focused/selected row,
-**Mark read** on **Unread** and **Mark all as read** acknowledge the displayed
-activity.
+conversation needs attention. The row action **Mark as read** and the **E**
+shortcut on a focused Fil row or in the open conversation acknowledge one
+conversation. **Mark read** on **Unread** and **Mark all as read** acknowledge
+multiple conversations.
 
 Read marks live on the installation per account. The generated `mark_read`
 operation at `POST /api/reads` takes items shaped as

@@ -34,6 +34,53 @@ isolatedWorkspaceTest('All settings returns keyboard focus to the compact Agent 
   await expect(control).toBeInViewport({ ratio: 1 })
 })
 
+isolatedWorkspaceTest('the Agent save bar leaves focused fields visible at short window heights', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Short window agent' })
+  for (const { width, height, field } of [
+    { width: 1024, height: 520, field: 'Description' },
+    { width: 720, height: 320, field: 'Additional instructions' },
+    { width: 390, height: 420, field: 'Additional instructions' },
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.goto(workspacePath(`/agents/${agent.id}?section=identity`))
+    await authenticateWorkspace(page)
+    const name = page.getByLabel('Name', { exact: true })
+    await name.focus()
+    await page.keyboard.type('X')
+    const saveBar = page.getByRole('region', { name: 'Unsaved changes' })
+    await expect(saveBar).toBeVisible()
+
+    await page.keyboard.press('Tab')
+    if (field === 'Additional instructions')
+      await page.keyboard.press('Tab')
+    const focused = page.getByLabel(field, { exact: true })
+    await expect(focused).toBeFocused()
+    await expectUncovered(focused)
+    await expect.poll(async () => {
+      const bounds = await focused.boundingBox()
+      const bar = await saveBar.boundingBox()
+      return bounds && bar ? bounds.y + bounds.height - bar.y : Infinity
+    }).toBeLessThanOrEqual(1)
+  }
+})
+
+isolatedWorkspaceTest('Agent section navigation keeps keyboard focus when resizing', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 800 })
+  const agent = workspace.service.agent({ name: 'Resize focus agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}?section=identity`))
+  await authenticateWorkspace(page)
+  const sections = page.getByRole('navigation', { name: 'Agent sections' })
+  const activeSection = sections.getByRole('link', { name: /^Identity & instructions/ })
+  await sections.getByRole('link', { name: 'Overview', exact: true }).focus()
+  await page.keyboard.press('Tab')
+  await expect(activeSection).toBeFocused()
+
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(page.getByRole('link', { name: 'All settings', exact: true })).toBeFocused()
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(activeSection).toBeFocused()
+})
+
 test('automatic placement saves ordered node priorities on the agent', async ({ page, workspace, browserName }) => {
   test.setTimeout(60000)
   await signIn(page)

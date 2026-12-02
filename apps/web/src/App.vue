@@ -60,10 +60,10 @@ import {
   Zap,
 } from './icons'
 import { installationKey } from './installation-context'
-import { focusAndReveal } from './navigation-focus'
+import { focusAndReveal, plainLinkActivation } from './navigation-focus'
 import { localReads } from './reads'
 import { scheduledTimestamp } from './schedule-time'
-import { integrationPage, phoneSettingsKeyboardNavigation, settingsPage } from './settings-paths'
+import { integrationPage, settingsKeyboardNavigation, settingsPage } from './settings-paths'
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filViews } from './signal'
 import { workspaceActionsKey } from './workspace-actions'
@@ -80,12 +80,10 @@ provide(workspaceActionsKey, {
 })
 
 function newConversation(text?: string) {
-  if (route.path.startsWith('/chats') && conversationView.value?.newConversation) {
-    conversationView.value.newConversation(text)
-    return
-  }
+  if (route.path.startsWith('/chats') && conversationView.value?.newConversation)
+    return conversationView.value.newConversation(text)
 
-  void router.push({ path: '/chats', query: text ? { draft: text } : undefined })
+  return router.push({ path: '/chats', query: text ? { draft: text } : undefined })
 }
 
 async function openTrash() {
@@ -171,7 +169,7 @@ function returnToWorkspace(event: MouseEvent, navigate: (event: MouseEvent) => P
     return
   }
 
-  if (!event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+  if (plainLinkActivation(event)) {
     workspaceReturnFromKeyboard.value = event.detail === 0
     if (!workspaceReturnFromKeyboard.value) {
       filFocusedControl.value = null
@@ -183,16 +181,54 @@ function returnToWorkspace(event: MouseEvent, navigate: (event: MouseEvent) => P
   void navigate(event)
 }
 
-function followNewConversation(event: MouseEvent) {
+function focusMain() {
+  mainScroller.value?.focus({ preventScroll: true })
+}
+
+function focusPageHeading() {
+  const heading = mainScroller.value?.querySelector<HTMLElement>('h1')
+  if (heading) {
+    if (!heading.hasAttribute('tabindex'))
+      heading.setAttribute('tabindex', '-1')
+    return focusAndReveal(heading)
+  }
+
+  return false
+}
+
+async function followWorkspacePage(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>, path: string) {
+  const keyboard = event.detail === 0 && plainLinkActivation(event)
+  await navigate(event)
+  if (keyboard && route.path === path && !focusPageHeading())
+    focusMain()
+}
+
+async function followNewConversation(event: MouseEvent) {
   if (navigationDisabled.value) {
     event.preventDefault()
     return
   }
 
-  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+  if (!plainLinkActivation(event))
     return
   event.preventDefault()
-  newConversation()
+  await newConversation()
+  if (event.detail === 0 && route.path === '/chats') {
+    const composer = mainScroller.value?.querySelector<HTMLTextAreaElement>('.chat-composer textarea')
+    if (!focusAndReveal(composer))
+      focusMain()
+  }
+}
+
+async function backFromIntegrations(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {
+  const keyboard = event.detail === 0 && plainLinkActivation(event)
+  const failure = await navigate(event)
+  if (failure || !keyboard || route.path !== '/settings')
+    return
+
+  await nextTick()
+  const entries = document.querySelectorAll<HTMLAnchorElement>('[data-integrations-entry]')
+  Array.from(entries).some(focusAndReveal)
 }
 
 function followBackToWorkspace(event: MouseEvent) {
@@ -201,7 +237,7 @@ function followBackToWorkspace(event: MouseEvent) {
     return
   }
 
-  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+  if (!plainLinkActivation(event))
     return
   const destination = backToWorkspaceUrl.value
   if (destination && installation?.returnToWorkspace) {
@@ -268,26 +304,19 @@ watch(() => [state.installationRole, route.path], () => {
 const filPage = computed(() => route.path === '/')
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
 watch(() => route.path, async (nextPath, previousPath) => {
-  const focusHeading = previousPath === '/settings'
-    && phoneSettingsKeyboardNavigation.delete(router)
-    && nextPath !== '/settings'
-    && !nextPath.startsWith('/settings/')
+  const focusDestination = settingsKeyboardNavigation.delete(router)
 
   await nextTick()
   if (!filWorkspace.value)
     mainScroller.value?.scrollTo(0, 0)
 
-  if (focusHeading) {
+  if (focusDestination && integrationSection.value) {
+    focusAndReveal(mainScroller.value?.querySelector<HTMLElement>('.integration-tabs [aria-current="page"]'))
+  }
+  else if (focusDestination && previousPath === '/settings' && nextPath !== '/settings' && !nextPath.startsWith('/settings/')) {
     const active = document.activeElement
-    if (!active || active === document.body || active === document.documentElement) {
-      const heading = mainScroller.value?.querySelector<HTMLElement>('h1')
-      if (heading) {
-        if (!heading.hasAttribute('tabindex'))
-          heading.setAttribute('tabindex', '-1')
-        heading.focus({ preventScroll: true })
-        heading.scrollIntoView({ block: 'nearest' })
-      }
-    }
+    if (!active || active === document.body || active === document.documentElement)
+      focusPageHeading()
   }
 }, { flush: 'post' })
 const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value || route.path.startsWith('/runs') ? 2 : -1)
@@ -460,6 +489,13 @@ function submitSnooze() {
     Loading…
   </div>
   <div v-else class="shell relative flex min-h-0 overflow-hidden" :class="state.installationId ? 'flex-1' : 'h-dvh'">
+    <a
+      href="#main-content"
+      class="absolute top-3 left-3 z-50 rounded-lg bg-ink px-4 py-2 font-semibold text-canvas [&:not(:focus)]:sr-only"
+      @click.prevent="focusMain"
+    >
+      Skip to main content
+    </a>
     <p
       v-if="state.connectionLost"
       role="status"
@@ -507,20 +543,30 @@ function submitSnooze() {
               <Icon :name="Search" :size="16" />Search<kbd class="keycap ml-auto">{{ modifier }} K</kbd>
             </button>
             <RouterLink
+              v-slot="{ href, navigate }"
               to="/rules"
-              class="sidebar-item"
-              :class="{ 'sidebar-item-current': route.path.startsWith('/rules') }"
-              :aria-current="route.path.startsWith('/rules') ? 'page' : undefined"
+              custom
             >
-              <Icon :name="Zap" :size="16" />Rules
+              <a
+                :href="href"
+                class="sidebar-item"
+                :class="{ 'sidebar-item-current': route.path.startsWith('/rules') }"
+                :aria-current="route.path.startsWith('/rules') ? 'page' : undefined"
+                @click="followWorkspacePage($event, navigate, '/rules')"
+              ><Icon :name="Zap" :size="16" />Rules</a>
             </RouterLink>
             <RouterLink
+              v-slot="{ href, navigate }"
               to="/runs"
-              class="sidebar-item"
-              :class="{ 'sidebar-item-current': route.path.startsWith('/runs') }"
-              :aria-current="route.path.startsWith('/runs') ? 'page' : undefined"
+              custom
             >
-              <Icon :name="Activity" :size="16" />Runs
+              <a
+                :href="href"
+                class="sidebar-item"
+                :class="{ 'sidebar-item-current': route.path.startsWith('/runs') }"
+                :aria-current="route.path.startsWith('/runs') ? 'page' : undefined"
+                @click="followWorkspacePage($event, navigate, '/runs')"
+              ><Icon :name="Activity" :size="16" />Runs</a>
             </RouterLink>
           </nav>
           <div class="mx-3.5 mt-2.5 shrink-0 border-t border-line" />
@@ -610,8 +656,10 @@ function submitSnooze() {
       </footer>
     </aside>
     <main
+      id="main-content"
       ref="mainScroller"
-      class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 phone:[&.page-default]:[scroll-padding-bottom:calc(6.5rem+env(safe-area-inset-bottom))] [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
+      tabindex="-1"
+      class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scroll-padding-bottom:var(--editor-save-clearance,0px)] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 phone:[&.page-default]:[scroll-padding-bottom:max(var(--editor-save-clearance,0px),calc(6.5rem+env(safe-area-inset-bottom)))] [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
       :class="{
         'page-fil': filPage,
         'page-tasks': route.path === '/rules',
@@ -636,12 +684,24 @@ function submitSnooze() {
           :active="!reading"
         />
       </aside>
+      <RouterLink
+        v-if="integrationSection"
+        v-slot="{ href, navigate }"
+        to="/settings"
+        custom
+      >
+        <a
+          :href="href"
+          class="mb-2 inline-flex min-h-11 items-center gap-1.5 rounded-lg text-sm text-muted hover:text-ink"
+          @click="backFromIntegrations($event, navigate)"
+        ><Icon :name="ArrowLeft" :size="16" />Back to settings</a>
+      </RouterLink>
       <nav v-if="integrationSection" class="integration-tabs -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Integrations">
         <RouterLink
           v-for="item in integrations"
           :key="item.to"
           :to="item.to"
-          class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors"
+          class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors focus-visible:-outline-offset-3"
           :class="item === integrationSection ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
           :aria-current="item === integrationSection ? 'page' : undefined"
         >

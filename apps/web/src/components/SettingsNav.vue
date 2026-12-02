@@ -16,7 +16,8 @@ import {
   Users,
 } from '../icons'
 import { installationKey } from '../installation-context'
-import { integrationPaths, phoneSettingsKeyboardNavigation } from '../settings-paths'
+import { plainLinkActivation } from '../navigation-focus'
+import { integrationPaths, settingsKeyboardNavigation } from '../settings-paths'
 import Icon from './Icon.vue'
 
 // Everything that equips the agents and configures Cairn, in one place: the settings sidebar on
@@ -93,18 +94,18 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
     return
   }
 
-  if (props.variant === 'page' && !item.to.startsWith('/settings')) {
-    if (event.detail === 0)
-      phoneSettingsKeyboardNavigation.add(router)
-    else
-      phoneSettingsKeyboardNavigation.delete(router)
-  }
+  const enteringIntegration = item.matches === integrationPaths
+  const focusDestination = event.detail === 0 && plainLinkActivation(event)
+    && (enteringIntegration || (props.variant === 'page' && !item.to.startsWith('/settings')))
+  if (focusDestination)
+    settingsKeyboardNavigation.add(router)
 
   try {
     await navigate(event)
   }
   finally {
-    phoneSettingsKeyboardNavigation.delete(router)
+    if (focusDestination)
+      settingsKeyboardNavigation.delete(router)
   }
 }
 </script>
@@ -136,6 +137,7 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
             :aria-current="active(item) ? 'page' : undefined"
             :aria-disabled="navigationDisabled ? 'true' : undefined"
             :tabindex="navigationDisabled ? -1 : undefined"
+            :data-integrations-entry="item.matches === integrationPaths ? '' : undefined"
             @click="(event) => followSection(event, item, navigate)"
           >
             <Icon :name="item.icon" :size="16" class="shrink-0" />{{ item.label }}

@@ -803,7 +803,7 @@ function newConversation(text = '') {
   submission = undefined
   editing.value = null
   error.value = ''
-  void router.push('/chats').finally(() => {
+  return router.push('/chats').finally(() => {
     if (generation !== compositionGeneration)
       return
     loadDraft()

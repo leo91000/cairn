@@ -89,6 +89,11 @@ export function tomorrowMorning(now = Date.now()) {
 /** Finished work waiting to be read, as opposed to what needs an answer or a decision. */
 export const isUnread = (item: FilItem) => item.unread ?? (item.kind === 'unread' || item.kind === 'review')
 
+export function filReadShortcutItem(items: FilItem[], focusedRowKey?: string, openChatId?: string | null) {
+  const key = focusedRowKey ?? (openChatId ? `chat:${openChatId}` : undefined)
+  return items.find(item => item.key === key && isUnread(item))
+}
+
 /**
  * What needs the user first (questions, failures, blocked conversations to review, then finished
  * work they have not read), then live work, waiting/snoozed conversations, then recent conversations.

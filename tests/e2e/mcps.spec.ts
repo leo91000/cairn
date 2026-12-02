@@ -5,6 +5,7 @@ import {
   createAgent,
   expect,
   expectSingleScroll,
+  expectUncovered,
   openAgentSection,
   isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
@@ -34,6 +35,42 @@ test('Overview returns keyboard focus to the compact MCP section control', async
   await page.getByRole('link', { name: 'Overview', exact: true }).press('Enter')
   await expect(control).toBeFocused()
   await expect(control).toBeInViewport({ ratio: 1 })
+})
+
+test('MCP section navigation keeps keyboard focus when resizing', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 800 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Resize focus MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}?section=server`))
+  await authenticateWorkspace(page)
+  const sections = page.getByRole('navigation', { name: 'MCP sections' })
+  const activeSection = sections.getByRole('button', { name: /^Server/ })
+  await sections.getByRole('button', { name: 'Overview', exact: true }).focus()
+  await page.keyboard.press('Tab')
+  await expect(activeSection).toBeFocused()
+
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(page.getByRole('link', { name: 'Overview', exact: true })).toBeFocused()
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(activeSection).toBeFocused()
+
+  await page.setViewportSize({ width: 720, height: 320 })
+  const name = page.getByLabel('Name', { exact: true })
+  await name.focus()
+  await page.keyboard.type('X')
+  await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Remote URL', exact: true })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Command in the agent VM', exact: true })).toBeFocused()
+  await page.keyboard.press('Tab')
+  const url = page.getByLabel('Server URL', { exact: true })
+  await expect(url).toBeFocused()
+  await expectUncovered(url)
 })
 
 type OAuthDepartureProbe = { kind: 'background' } | { kind: 'offer', closed: boolean }

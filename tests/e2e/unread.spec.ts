@@ -42,6 +42,37 @@ async function capture(page: Page, testInfo: TestInfo, name: string) {
 
 const unreadOf = async (workspace: Workspace, id: string) => (await workspace.api('/api/chats')).find((chat: { id: string }) => chat.id === id)?.unread
 
+isolatedWorkspaceTest('E on the Rules link never acknowledges a previously focused Fil row', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 800 })
+  const { chat } = await seed(workspace)
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  const row = filList(page).locator(`[data-fil-key="chat:${chat.id}"]`)
+  await expect(row).toHaveAttribute('data-unread', '')
+  await row.getByRole('button', { name: /^Open “/ }).focus()
+
+  const requests: string[] = []
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/api/reads'))
+      requests.push(request.url())
+  })
+  const rules = page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Rules', exact: true })
+  await rules.click()
+  await expect(rules).toBeFocused()
+  await expect(page.getByRole('heading', { name: 'Rules', exact: true })).toBeVisible()
+  await page.keyboard.press('e')
+  await expect(row).toHaveAttribute('data-unread', '')
+  expect(await unreadOf(workspace, chat.id)).toBe(true)
+  expect(requests).toHaveLength(0)
+
+  await row.getByRole('button', { name: /^More actions for “/ }).press('ArrowDown')
+  await expect(page.getByRole('menuitem', { name: 'Mark as read', exact: true })).toBeFocused()
+  await page.keyboard.press('e')
+  await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
+  expect(requests).toHaveLength(1)
+})
+
 test('Fil sections acknowledge results and errors on desktop and phone', async ({ page, workspace }, testInfo) => {
   test.setTimeout(150000)
   const { chat, notes } = await seed(workspace)

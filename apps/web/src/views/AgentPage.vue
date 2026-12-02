@@ -115,6 +115,7 @@ import {
 import { pluginRequest } from '../plugin-operations'
 import { cachedPluginResourcePath, resolvePluginResourcePath } from '../plugin-resource-paths'
 import { useResourceSave } from '../resourceSave'
+import { useStickySaveBar } from '../sticky-save-bar'
 import { buttonBase, buttonSizes, buttonVariants } from '../ui'
 
 const route = useRoute()
@@ -129,7 +130,14 @@ const section = computed<SectionId | undefined>(() => {
   return value in titles ? value as SectionId : undefined
 })
 
-const { sectionList, editorHeading, returnToSections } = useEditorSectionReturn(section)
+const {
+  sectionList,
+  editorHeading,
+  sectionHeading: heading,
+  compactReturn,
+  returnToSections,
+} = useEditorSectionReturn(section)
+const saveBar = useStickySaveBar()
 
 const loaded = ref(false)
 const loadError = ref('')
@@ -160,7 +168,6 @@ const reviewError = ref('')
 const leaving = ref(false)
 const pendingLeave = ref<string | null>(null)
 const deleting = ref(false)
-const heading = ref<HTMLElement>()
 // Account access applies immediately and never joins the unsaved profile draft.
 const people = useAgentPeople(computed(() => isNew.value || notFound.value ? null : id.value))
 // Until access loads, the overview neither claims the agent is private nor shared.
@@ -1195,6 +1202,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             custom
           >
             <a
+              ref="compactReturn"
               :href="href"
               class="mb-4 hidden min-h-11 items-center gap-1.5 text-sm text-muted hover:text-ink @max-[660px]:inline-flex"
               @click="returnToSections($event, navigate)"
@@ -1578,6 +1586,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
 
     <div
       v-if="loaded && !loadError && !notFound && (dirty || isNew || serverError || conflict)"
+      ref="saveBar"
       class="sticky bottom-0 z-10 -mx-2 flex flex-wrap items-center gap-3 rounded-t-xl border border-b-0 border-line bg-raised px-5 py-3.5 shadow-lift phone:-mx-1 phone:px-4 phone:pb-[max(14px,env(safe-area-inset-bottom))]"
       role="region"
       aria-label="Unsaved changes"

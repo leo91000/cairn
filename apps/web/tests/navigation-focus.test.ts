@@ -4,19 +4,30 @@ import {
   it,
   vi,
 } from 'vitest'
-import { ref } from 'vue'
-import { focusAndReveal, useEditorSectionReturn } from '../src/navigation-focus'
+import {
+  effectScope,
+  markRaw,
+  nextTick,
+  ref,
+} from 'vue'
+import { focusAndReveal, plainLinkActivation, useEditorSectionReturn } from '../src/navigation-focus'
 
 function focusTarget(visible = true, disabled = false) {
   const focus = vi.fn()
   const scrollIntoView = vi.fn()
-  const element = {
+  const getClientRects = vi.fn(() => visible ? [{}] : [])
+  const element = markRaw({
     focus,
     scrollIntoView,
-    getClientRects: () => visible ? [{}] : [],
+    getClientRects,
     matches: (selector: string) => selector === ':disabled' && disabled,
-  } as unknown as HTMLElement
-  return { element, focus, scrollIntoView }
+  } as unknown as HTMLElement)
+  return {
+    element,
+    focus,
+    scrollIntoView,
+    getClientRects,
+  }
 }
 
 afterEach(() => vi.unstubAllGlobals())
@@ -80,4 +91,67 @@ it('leaves focus alone for pointer activation and unsuccessful navigation', asyn
 
   expect(heading.focus).not.toHaveBeenCalled()
   expect(heading.scrollIntoView).not.toHaveBeenCalled()
+})
+
+it('respects cancelled or modified link activations', () => {
+  const event = { button: 0 } as MouseEvent
+  expect(plainLinkActivation(event)).toBe(true)
+  expect(plainLinkActivation({ ...event, button: 1 })).toBe(false)
+  expect(plainLinkActivation({ ...event, defaultPrevented: true })).toBe(false)
+  expect(plainLinkActivation({ ...event, metaKey: true })).toBe(false)
+  expect(plainLinkActivation({ ...event, shiftKey: true })).toBe(false)
+})
+
+it('restores focus to a visible counterpart when the editor layout hides the original control', async () => {
+  const activeSection = focusTarget()
+  const back = focusTarget(false)
+  const layoutChanged = Promise.withResolvers<ResizeObserverCallback>()
+  vi.stubGlobal('CSS', { escape: (value: string) => value })
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: ResizeObserverCallback) {
+      layoutChanged.resolve(callback)
+    }
+
+    observe = vi.fn()
+    disconnect = vi.fn()
+  })
+  const documentEvents = new EventTarget()
+  vi.stubGlobal('document', Object.assign(documentEvents, { activeElement: activeSection.element }))
+  const scope = effectScope()
+  const { sectionList, compactReturn } = scope.run(() => useEditorSectionReturn(ref('server')))!
+  try {
+    sectionList.value = {
+      contains: (element: HTMLElement) => element === activeSection.element,
+      querySelector: () => activeSection.element,
+    } as unknown as HTMLElement
+    compactReturn.value = back.element as HTMLAnchorElement
+    await nextTick()
+    const resize = await layoutChanged.promise
+    const focus = (type: string, target: HTMLElement) => {
+      const event = new Event(type)
+      Object.defineProperty(event, 'target', { value: target })
+      documentEvents.dispatchEvent(event)
+    }
+
+    activeSection.getClientRects.mockReturnValue([])
+    back.getClientRects.mockReturnValue([{}])
+    focus('focusout', activeSection.element)
+    resize([], {} as ResizeObserver)
+    expect(back.focus).toHaveBeenCalledOnce()
+
+    focus('focusin', back.element)
+    back.getClientRects.mockReturnValue([])
+    activeSection.getClientRects.mockReturnValue([{}])
+    resize([], {} as ResizeObserver)
+    expect(activeSection.focus).toHaveBeenCalledOnce()
+
+    focus('focusin', focusTarget().element)
+    activeSection.getClientRects.mockReturnValue([])
+    back.getClientRects.mockReturnValue([{}])
+    resize([], {} as ResizeObserver)
+    expect(back.focus).toHaveBeenCalledOnce()
+  }
+  finally {
+    scope.stop()
+  }
 })

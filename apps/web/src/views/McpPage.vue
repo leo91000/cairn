@@ -91,6 +91,7 @@ import {
   toolEnabled,
 } from '../mcp-tools'
 import { useEditorSectionReturn } from '../navigation-focus'
+import { useStickySaveBar } from '../sticky-save-bar'
 import { iconButton } from '../ui'
 
 type Section = 'server' | 'sign-in' | 'tools' | 'agents' | 'network'
@@ -144,7 +145,6 @@ const removing = ref<'delete' | 'credentials' | null>(null)
 const removalError = ref('')
 const pendingLeave = ref<((discard: boolean) => void) | null>(null)
 const leaving = ref(false)
-const heading = ref<HTMLElement>()
 const toolQuery = ref('')
 const toolFilter = ref<'all' | 'on' | 'off'>('all')
 const effectFilter = ref<ToolEffect | 'any'>('any')
@@ -167,7 +167,14 @@ const section = computed<Section | undefined>(() => {
   const value = String(route.query.section ?? '') as Section
   return value in titles ? value : undefined
 })
-const { sectionList, editorHeading, returnToSections } = useEditorSectionReturn(section)
+const {
+  sectionList,
+  editorHeading,
+  sectionHeading: heading,
+  compactReturn,
+  returnToSections,
+} = useEditorSectionReturn(section)
+const saveBar = useStickySaveBar()
 const sections = computed<{ group: string, items: Section[] }[]>(() => [
   { group: 'Connection', items: draft.value.transport === 'http' ? ['server', 'sign-in'] : ['server'] },
   { group: 'Access', items: ['tools', 'agents'] },
@@ -856,6 +863,7 @@ const accountState = computed(() => {
             custom
           >
             <a
+              ref="compactReturn"
               :href="href"
               class="mb-4 hidden min-h-11 items-center gap-1.5 text-sm text-muted hover:text-ink @max-[660px]:inline-flex"
               @click="returnToSections($event, navigate)"
@@ -1374,6 +1382,7 @@ const accountState = computed(() => {
 
     <div
       v-if="connection && dirty"
+      ref="saveBar"
       class="sticky bottom-0 z-10 -mx-2 mt-4 flex flex-wrap items-center gap-3 rounded-t-xl border border-b-0 border-line bg-raised px-5 py-3.5 shadow-lift phone:-mx-1 phone:px-4 phone:pb-[max(14px,env(safe-area-inset-bottom))]"
       role="region"
       aria-label="Unsaved changes"

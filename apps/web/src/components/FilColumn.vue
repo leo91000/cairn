@@ -48,6 +48,7 @@ import { localReads, markRead } from '../reads'
 import { typingTarget } from '../shortcuts'
 import {
   filOf,
+  filReadShortcutItem,
   filSections,
   filThread,
   filViews,
@@ -284,7 +285,37 @@ function move(delta: number) {
   row?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true })
 }
 
+function readShortcut(event: KeyboardEvent) {
+  const target = event.target
+  if (!(target instanceof HTMLElement) || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(target) || document.querySelector('dialog[open]'))
+    return
+
+  const row = props.active && listScroller.value?.contains(target)
+    ? target.closest<HTMLElement>('[data-fil-key]')
+    : undefined
+  const openMenu = document.querySelector('[popover]:popover-open')
+  if (openMenu && !(row?.contains(openMenu) && openMenu.contains(target)))
+    return
+
+  const item = filReadShortcutItem(views.value.all, row?.dataset.filKey, props.selected)
+  if (item) {
+    event.preventDefault()
+    read(item)
+  }
+}
+
+function readShortcutInMenu(event: KeyboardEvent) {
+  // MenuButton stops keydown bubbling, so handle its E before it reaches the popup.
+  if (event.target instanceof HTMLElement && event.target.closest('[popover]:popover-open'))
+    readShortcut(event)
+}
+
 function key(event: KeyboardEvent) {
+  if (event.key === 'e') {
+    readShortcut(event)
+    return
+  }
+
   if (!props.active)
     return
   if (!event.defaultPrevented && event.key === 'Escape' && (peeked.value || peekTimer)) {
@@ -304,17 +335,6 @@ function key(event: KeyboardEvent) {
     if (item) {
       event.preventDefault()
       open(item)
-    }
-  }
-  else if (event.key === 'e') {
-    const focusedKey = document.activeElement instanceof HTMLElement
-      ? document.activeElement.closest<HTMLElement>('[data-fil-key]')?.dataset.filKey
-      : undefined
-    const targetKey = focusedKey ?? cursor.value
-    const item = flat.value.find(item => item.key === targetKey)
-    if (item && isUnread(item)) {
-      event.preventDefault()
-      read(item)
     }
   }
   else if (event.key === '/') {
@@ -743,6 +763,7 @@ onBeforeUnmount(() => {
       @scroll.passive="onScroll"
       @focusin="onListFocusIn"
       @focusout="onListFocusOut"
+      @keydown.e.capture="readShortcutInMenu"
     >
       <p v-if="!sections.length" class="px-3 py-10 text-center text-[13px] text-muted">
         {{ filter ? `Nothing matches “${filter}”.` : 'No conversations yet.' }}

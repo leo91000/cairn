@@ -943,6 +943,10 @@ coverage used, not a claim that every production account/provider was exercised.
   closes a section, then asks before discarding unsaved changes (web: route guard and
   `beforeunload`).
 - On wide web screens, Settings switches the single sidebar into Settings mode with a left section list (`Workspace`, `Installation`, `You`, `Sensitive zone`) and uses Integrations tabs across Connections, Plugins and MCPs. Android keeps its grouped Réglages screen (`Espace de travail`, `Activité`, `Installation et compte`) selected from the dock or rail, with each destination pushed as its own screen.
+- The web shell offers **Skip to main content** and moves focus into the page
+  when the sidebar's Rules, Runs or New conversation link is activated by keyboard.
+  Keyboard entry to Integrations starts at the active tab, and **Back to settings**
+  returns keyboard focus to the Integrations link.
 - A subagent's activity opens in a bottom sheet on every window size, where the wide web
   layout shows a side panel. A team row opens that sheet directly instead of expanding inline.
 - The plan bar opens the whole plan in a bottom sheet, where the web shows it in a popover

@@ -5,6 +5,7 @@ import { exclusiveSuspensionLabel } from '../src/run-status'
 import {
   backgroundWait,
   filOf,
+  filReadShortcutItem,
   filSections,
   filThread,
   filViews,
@@ -48,6 +49,18 @@ function chat(id: string, values: Partial<ChatView> = {}): ChatView {
     ...values,
   }
 }
+
+it('marks only a focused Fil row or the currently open conversation with E', () => {
+  const { all } = filViews(filOf([
+    chat('focused', { status: 'succeeded', unread: true }),
+    chat('open', { status: 'succeeded', unread: true }),
+    chat('read', { status: 'succeeded' }),
+  ]))
+  expect(filReadShortcutItem(all)).toBeUndefined()
+  expect(filReadShortcutItem(all, undefined, 'open')?.key).toBe('chat:open')
+  expect(filReadShortcutItem(all, 'chat:focused', 'open')?.key).toBe('chat:focused')
+  expect(filReadShortcutItem(all, 'chat:read', 'open')).toBeUndefined()
+})
 
 function command(id: number, at: number, value: string, running = false): RunEvent {
   return {

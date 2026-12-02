@@ -8,6 +8,7 @@ import {
   signIn as authenticateWorkspace,
   expect,
   expectSingleScroll,
+  expectUncovered,
   headerStatus,
   isolatedWorkspaceTest,
   test,
@@ -98,6 +99,64 @@ async function capture(page: Page, testInfo: TestInfo, name: string) {
   await page.evaluate(() => document.fonts.ready)
   await page.screenshot({ path: testInfo.outputPath(`${name}.png`) })
 }
+
+test('workspace keyboard navigation bypasses a long Fil', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const chats = Array.from({ length: 31 }, (_, index) => ({
+    ...chat,
+    id: randomUUID(),
+    slug: null,
+    title: `Running conversation ${index + 1}`,
+    status: 'running',
+    runId: randomUUID(),
+  }))
+  await page.route('**/api/chats/stream?**', route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
+      events: [],
+      state: {
+        run: null,
+        chat: null,
+        chats,
+        artifacts: [],
+      },
+      reset: true,
+      more: false,
+    })}\n\n`,
+  }))
+  await signIn(page)
+  await expect(filList(page).getByRole('region', { name: 'Running', exact: true }).locator('[data-fil-key]')).toHaveCount(31)
+
+  const skip = page.getByRole('link', { name: 'Skip to main content', exact: true })
+  await page.keyboard.press('Tab')
+  await expect(skip).toBeFocused()
+  await expect(skip).toBeInViewport()
+  await expectUncovered(skip)
+
+  const navigation = page.getByRole('navigation', { name: 'Workspace navigation' })
+  await navigation.getByRole('link', { name: 'Rules', exact: true }).press('Enter')
+  const heading = page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })
+  await expect(heading).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Schedule an agent', exact: true })).toBeEnabled()
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Schedule an agent', exact: true })).toBeFocused()
+
+  await skip.press('Enter')
+  await expect(page.getByRole('main')).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Schedule an agent', exact: true })).toBeFocused()
+
+  await navigation.getByRole('link', { name: 'Runs', exact: true }).press('Enter')
+  await expect(page.getByRole('heading', { name: 'Run history', exact: true, level: 1 })).toBeFocused()
+  const create = navigation.getByRole('link', { name: 'New conversation', exact: true })
+  const composer = page.locator('.chat-composer textarea')
+  await create.press('Enter')
+  await expect(composer).toBeFocused()
+  await create.press('Enter')
+  await expect(composer).toBeFocused()
+})
 
 test('the Fil search toggle closes an empty focused search', async ({ page }) => {
   await signIn(page, false)

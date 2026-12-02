@@ -512,6 +512,36 @@ test('phone Settings keeps keyboard focus when opening the list and returning fr
   await expect(page.getByRole('link', { name: 'New agent', exact: true })).toBeFocused()
 })
 
+for (const width of [390, 1440]) {
+  test(`Integrations starts at the active tab and returns focus to Settings at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 })
+    await page.goto(workspacePath('/settings'))
+    await signIn(page)
+    const entry = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Integrations', exact: true })
+    await expect(entry).toBeEnabled()
+    await entry.press('Enter')
+
+    const tabs = page.getByRole('navigation', { name: 'Integrations', exact: true })
+    const connections = tabs.getByRole('link', { name: 'Connections', exact: true })
+    const plugins = tabs.getByRole('link', { name: 'Plugins', exact: true })
+    await expect(connections).toHaveAttribute('aria-current', 'page')
+    await expect(connections).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(plugins).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(tabs.getByRole('link', { name: 'MCPs', exact: true })).toBeFocused()
+    await page.keyboard.press('Shift+Tab')
+    await page.keyboard.press('Shift+Tab')
+    await page.keyboard.press('Shift+Tab')
+    const back = page.getByRole('link', { name: 'Back to settings', exact: true })
+    await expect(back).toBeFocused()
+    await page.keyboard.press('Enter')
+
+    await expect(page).toHaveURL(workspacePath('/settings'))
+    await expect(entry).toBeFocused()
+  })
+}
+
 test('resizing bare settings across 640 px keeps the account panel mounted', async ({ page }) => {
   await page.setViewportSize({ width: 920, height: 800 })
   await page.goto(workspacePath('/settings'))
