@@ -20,6 +20,7 @@ fn slack_oauth_fixture() -> (McpServer, OAuthDiscovery) {
             "scopes_supported": ["search:read.private", "chat:write"],
         }),
         authorization_server_metadata: json!({
+            "issuer": "https://mcp.slack.com",
             "authorization_endpoint": "https://slack.com/oauth/v2_user/authorize",
             "token_endpoint": "https://slack.com/api/oauth.v2.user.access",
         }),
@@ -88,19 +89,23 @@ fn slack_oauth_uses_the_advertised_resource_and_slack_scope_format() {
 }
 
 #[tokio::test]
-async fn slack_scope_failure_remains_actionable_after_reading_the_saved_connection() {
+async fn slack_setup_failures_remain_actionable_after_reading_the_saved_connection() {
     let root = TempDir::new().unwrap();
     let s = Service::new(common::config(root.path())).await.unwrap();
     let (slack, discovery) = slack_oauth_fixture();
-    let client = OAuthClient::from_registration(&json!({ "client_id": "test-client" }));
-    for scopes in ["", " , "] {
+    let redirect = "https://cairn.example/mcps/callback";
+    for (client_id, scopes, message) in [
+        ("test-client", "", SLACK_SCOPES_REQUIRED),
+        ("test-client", " , ", SLACK_SCOPES_REQUIRED),
+        ("", "search:read.public", SLACK_CLIENT_REQUIRED),
+    ] {
         let item = s
             .mcp_fixture(
                 json!({
                     "name": "Slack",
                     "url": slack.url,
                     "auth": "oauth",
-                    "clientId": client.id,
+                    "clientId": client_id,
                     "scopes": scopes,
                 }),
                 None,
@@ -109,21 +114,27 @@ async fn slack_scope_failure_remains_actionable_after_reading_the_saved_connecti
             .unwrap();
         let id = item["id"].as_str().unwrap();
         let server = s.mcps.server(&s, id).await.unwrap();
-        let error = authorization_url(
+        let client = client(
+            &s,
             &server,
             &discovery,
-            &client,
-            "verifier",
-            "state",
-            "https://cairn.example/mcps/callback",
+            Authorization::new(&s, |_| Ok(())),
+            Some(redirect),
         )
-        .unwrap_err();
-        assert_eq!(error.message, SLACK_SCOPES_REQUIRED);
+        .await;
+        let error = match client {
+            Ok(client) => {
+                authorization_url(&server, &discovery, &client, "verifier", "state", redirect)
+                    .unwrap_err()
+            }
+            Err(error) => error,
+        };
+        assert_eq!(error.message, message);
 
         s.mcps.failure(&s, server, &error).await.unwrap();
         let saved = s.mcps.server(&s, id).await.unwrap();
         assert_eq!(saved.state, ConnectionState::Error);
-        assert_eq!(saved.error, SLACK_SCOPES_REQUIRED);
+        assert_eq!(saved.error, message);
     }
 }
 

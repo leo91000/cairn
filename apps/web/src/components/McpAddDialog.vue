@@ -82,6 +82,7 @@ const callbackUrl = computed(() => mcpCallbackUrl())
 const text = ref('')
 const parsed = computed(() => parseMcpInput(text.value))
 const single = computed(() => parsed.value.kind === 'url' || parsed.value.kind === 'command' ? parsed.value.draft : null)
+const slackEndpoint = computed(() => isSlackMcpEndpoint(single.value?.url ?? ''))
 const unresolvedSingle = computed(() => single.value !== null && hasEndpointPlaceholders(single.value))
 
 const name = ref('')
@@ -1331,12 +1332,13 @@ function endpoint(server: McpDraft) {
           </label>
           <details v-if="single.transport === 'http' && auth === 'oauth'" class="group rounded-xl border border-line px-3.5 py-2.5">
             <summary class="cursor-pointer text-[12.5px] font-semibold text-muted">
-              OAuth client and scopes <span class="font-normal text-subtle">· {{ isSlackMcpEndpoint(single.url) ? 'Slack scopes required' : 'automatic when supported' }}</span>
+              OAuth client and scopes <span class="font-normal text-subtle">· {{ slackEndpoint ? 'Slack Client ID and scopes required' : 'automatic when supported' }}</span>
             </summary>
             <div class="mt-3 grid gap-4">
               <div class="grid gap-1">
-                <label>Client ID<input v-model="clientId" placeholder="Automatic when supported"></label>
-                <small class="text-2xs text-muted">If the provider refuses the automatic client, enter the client ID it issued.</small>
+                <label>Client ID<input v-model="clientId" :placeholder="slackEndpoint ? 'Registered Slack app Client ID' : 'Automatic when supported'"></label>
+                <small v-if="slackEndpoint" class="text-2xs text-muted">Use a Slack app with MCP and PKCE enabled.</small>
+                <small v-else class="text-2xs text-muted">If the provider refuses the automatic client, enter the client ID it issued.</small>
               </div>
               <label>Client secret<input
                 v-model="clientSecret"

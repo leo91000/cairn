@@ -140,8 +140,8 @@ On Android, if the process
 dies with no reply to a create on a credential-bearing endpoint, the sheet asks the person
 to check the list before submitting again. A failed sign-in start opens
 the created connection's page with the error, and an import acknowledges each successful
-stanza separately. The official Slack endpoint requires the app's approved user scopes
-on both clients. A missing-scopes error offers the OAuth settings to add them. The paste parser
+stanza separately. The official Slack endpoint requires a registered client ID and the
+app's approved user scopes on both clients. Setup errors offer the OAuth settings. The paste parser
 (`McpInput.kt`) and connection rules (`McpModel.kt`) mirror `mcp-input.ts` and `mcp-tools.ts`
 and are tested case for case, including the suggested names.
 

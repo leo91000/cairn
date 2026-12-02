@@ -59,6 +59,7 @@ const KNOWN_FAILURES: &[&str] = &[
     "Instance metadata endpoints are unavailable.",
     crate::mcp_oauth::CIMD_REFUSED,
     crate::mcp_oauth::ISSUER_CHANGED,
+    crate::mcp_oauth::SLACK_CLIENT_REQUIRED,
     crate::mcp_oauth::SLACK_SCOPES_REQUIRED,
 ];
 

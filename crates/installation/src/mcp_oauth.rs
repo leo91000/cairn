@@ -41,6 +41,9 @@ const EXPIRED: &str = "Authorization session expired. Start again from MCPs.";
 pub(crate) const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
 pub(crate) const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider, then replace its OAuth client credentials or remove the saved credentials before connecting again.";
 
+pub(crate) const SLACK_CLIENT_REQUIRED: &str =
+    "Enter the Client ID from your Slack app under OAuth settings.";
+
 pub(crate) const SLACK_SCOPES_REQUIRED: &str =
     "Enter the Slack user scopes approved for your app under OAuth settings.";
 
@@ -753,6 +756,9 @@ async fn client(
     }
     let endpoint = discovery.server("registration_endpoint");
     if endpoint.is_empty() {
+        if is_slack_oauth(server, discovery) {
+            return Err(Error::bad(SLACK_CLIENT_REQUIRED));
+        }
         return Err(Error::bad(
             "Enter an OAuth client ID registered with this provider.",
         ));

@@ -149,6 +149,9 @@ private fun issuerChanged(connection: Mcp) =
 private fun slackScopesRequired(connection: Mcp) =
     connection.error == "Enter the Slack user scopes approved for your app under OAuth settings."
 
+private fun slackClientRequired(connection: Mcp) =
+    connection.error == "Enter the Client ID from your Slack app under OAuth settings."
+
 fun isSlackMcpEndpoint(url: String) =
     url.toHttpUrlOrNull()?.toString() == "https://mcp.slack.com/mcp"
 
@@ -156,6 +159,7 @@ fun oauthSettingsRequired(connection: Mcp) =
     connection.auth == "oauth" &&
         (issuerChanged(connection) ||
             slackScopesRequired(connection) ||
+            slackClientRequired(connection) ||
             connection.error.startsWith("The provider rejected Cairn's OAuth client metadata."))
 
 fun oauthSignInReason(connection: Mcp, fallback: String) =
@@ -164,6 +168,8 @@ fun oauthSignInReason(connection: Mcp, fallback: String) =
             "L’émetteur OAuth a changé. Vérifiez le fournisseur, puis remplacez ou retirez les identifiants avant de vous reconnecter."
         slackScopesRequired(connection) ->
             "Saisissez les scopes utilisateur approuvés pour votre app Slack dans les réglages OAuth."
+        slackClientRequired(connection) ->
+            "Saisissez l’identifiant du client de votre app Slack dans les réglages OAuth."
         oauthSettingsRequired(connection) ->
             "Le fournisseur a refusé le client OAuth de Cairn. Saisissez un identifiant client enregistré dans les réglages OAuth."
         else -> connection.error.ifBlank { fallback }

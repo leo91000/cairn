@@ -166,6 +166,7 @@ export function afterCredentialRemoval(connection: McpView, revision: number): M
 export function oauthSettingsRequired(connection: Pick<McpView, 'auth' | 'error'>) {
   return connection.auth === 'oauth' && (connection.error.startsWith('The provider rejected Cairn\'s OAuth client metadata.')
     || connection.error.startsWith('The OAuth issuer changed.')
+    || connection.error === 'Enter the Client ID from your Slack app under OAuth settings.'
     || connection.error === 'Enter the Slack user scopes approved for your app under OAuth settings.')
 }
 

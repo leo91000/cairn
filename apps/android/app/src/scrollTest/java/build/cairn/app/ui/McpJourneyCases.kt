@@ -1703,21 +1703,45 @@ abstract class McpJourneyCases {
 
     @Test
     fun missingSlackScopesOpenOAuthSettings() =
+        missingSlackSettingOpensOAuthSettings(
+            clientId = "fixture-slack-client",
+            scopes = "",
+            error = "Enter the Slack user scopes approved for your app under OAuth settings.",
+            localized = "Saisissez les scopes utilisateur approuvés",
+        )
+
+    @Test
+    fun missingSlackClientIdOpensOAuthSettings() =
+        missingSlackSettingOpensOAuthSettings(
+            clientId = "",
+            scopes = "search:read.public",
+            error = "Enter the Client ID from your Slack app under OAuth settings.",
+            localized = "Saisissez l’identifiant du client de votre app Slack",
+        )
+
+    private fun missingSlackSettingOpensOAuthSettings(
+        clientId: String,
+        scopes: String,
+        error: String,
+        localized: String,
+    ) =
         journey(
             "mcps",
             mcps =
                 listOf(
                     linear.copy(
                         url = "https://mcp.slack.com/mcp",
+                        clientId = clientId,
+                        scopes = scopes,
                         state = "error",
-                        error =
-                            "Enter the Slack user scopes approved for your app under OAuth settings.",
+                        error = error,
                     )
                 ),
         ) { fixture, _ ->
-            waitForText("Saisissez les scopes utilisateur approuvés", substring = true)
+            waitForText(localized, substring = true)
             click("Réglages OAuth")
-            waitForText("scopes Slack requis", substring = true)
+            waitForText("identifiant et scopes Slack requis", substring = true)
+            waitForText("Identifiant du client Slack (requis)")
             waitForText("Scopes approuvés, séparés par des espaces")
             compose.onNodeWithText("Se connecter").assertIsNotEnabled()
             assertTrue(fixture.bodies("POST /mcps/${linear.id}/connect").isEmpty())
