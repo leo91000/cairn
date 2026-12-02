@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import {
   closeSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -22,6 +23,36 @@ const phases = {
 const profiles = {
   'native': { seconds: { update: 120, install: 360 }, packages: ['libclang-dev', 'age', 'e2fsprogs', 'fakeroot', 'xfsprogs'] },
   'android-network': { seconds: { update: 90, install: 90 }, packages: ['iproute2', 'iptables', 'util-linux'] },
+}
+
+export function prepareHostedNativeMirror({
+  runnerEnvironment = process.env.RUNNER_ENVIRONMENT,
+  mirrorList = '/etc/apt/apt-mirrors.txt',
+  run = spawnSync,
+} = {}) {
+  if (runnerEnvironment !== 'github-hosted' || !existsSync(mirrorList)
+    || !readFileSync(mirrorList, 'utf8').includes('us-west-2.ec2.archive.ubuntu.com/ubuntu')) {
+    return
+  }
+
+  // The West EC2 mirror can stall during the libclang package body transfer.
+  // Keep the runner's fallback priorities and signed Ubuntu source definitions.
+  const replacement = String.raw`s~^https?://us-west-2\.ec2\.archive\.ubuntu\.com/ubuntu(/?)([[:blank:]]|\r?$)~https://azure.archive.ubuntu.com/ubuntu\1\2~`
+  const result = run('timeout', [
+    '--kill-after=1s',
+    '10s',
+    'sudo',
+    '-n',
+    'sed',
+    '-E',
+    '-i',
+    '-e',
+    replacement,
+    '--',
+    mirrorList,
+  ], { stdio: 'inherit' })
+  if (result.status !== 0)
+    throw new Error('Could not configure the hosted native Ubuntu mirror.')
 }
 
 // The privileged shell owns APT's group until cleanup finishes. Its GNU
@@ -523,12 +554,16 @@ export async function installNativeCiDependencies({
 
 if (import.meta.main) {
   const args = process.argv.slice(2)
-  if (args.length === 0)
-    process.exitCode = await installNativeCiDependencies()
-  else if (args.length === 2 && args[0] === '--profile')
-    process.exitCode = await installNativeCiDependencies({ profile: args[1] })
-  else if (args.length === 6 && args[0] === '--apt-phase')
+  if (args.length === 0 || (args.length === 2 && args[0] === '--profile')) {
+    const profile = args[1] ?? 'native'
+    if (profile === 'native')
+      prepareHostedNativeMirror()
+    process.exitCode = await installNativeCiDependencies({ profile })
+  }
+  else if (args.length === 6 && args[0] === '--apt-phase') {
     process.exitCode = await runAptPhase(args[1], Number(args[2]), Number(args[3]), args[4], args[5])
-  else
+  }
+  else {
     process.exitCode = 2
+  }
 }

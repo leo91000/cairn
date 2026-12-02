@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import {
   existsSync,
   mkdtempSync,
@@ -13,6 +13,7 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
+import { prepareHostedNativeMirror } from '../ci/install-native-ci-dependencies.mjs'
 
 const root = new URL('../../', import.meta.url)
 const workflow = parse(readFileSync(new URL('.github/workflows/ci.yaml', root), 'utf8'))
@@ -32,6 +33,62 @@ const realSetsid = ['/usr/bin/setsid', '/bin/setsid'].find(candidate => existsSy
 const entryExpirySeconds = 0.15
 const admittedExpirySeconds = 0.45
 const startedFixtureSeconds = 0.75
+
+describe('hosted native APT mirror', () => {
+  const runnerMirrors = [
+    'http://us-west-2.ec2.archive.ubuntu.com/ubuntu/\tpriority:1',
+    'https://archive.ubuntu.com/ubuntu/\tpriority:2',
+    'https://security.ubuntu.com/ubuntu/\tpriority:3',
+    '',
+  ].join('\n')
+
+  it('uses Azure HTTPS in place of the West EC2 mirror and preserves the fallback entries', () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'cairn-native-mirrors-'))
+    const mirrorList = path.join(directory, 'apt-mirrors.txt')
+    try {
+      writeFileSync(mirrorList, runnerMirrors, { mode: 0o644 })
+      prepareHostedNativeMirror({
+        runnerEnvironment: 'github-hosted',
+        mirrorList,
+        run(command, args, options) {
+          expect(command).toBe('timeout')
+          expect(args.slice(0, 4)).toEqual(['--kill-after=1s', '10s', 'sudo', '-n'])
+          return spawnSync(command, realSudo ? args : [...args.slice(0, 2), ...args.slice(4)], options)
+        },
+      })
+      expect(readFileSync(mirrorList, 'utf8')).toBe(runnerMirrors.replace(
+        'http://us-west-2.ec2.archive.ubuntu.com',
+        'https://azure.archive.ubuntu.com',
+      ))
+    }
+    finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    ['self-hosted', runnerMirrors],
+    ['', runnerMirrors],
+    ['github-hosted', runnerMirrors.replace('us-west-2', 'us-east-1')],
+  ])('does not start a privileged edit outside the West EC2 hosted route (%s)', (runnerEnvironment, mirrors) => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'cairn-native-mirrors-'))
+    const mirrorList = path.join(directory, 'apt-mirrors.txt')
+    try {
+      writeFileSync(mirrorList, mirrors)
+      prepareHostedNativeMirror({
+        runnerEnvironment,
+        mirrorList,
+        run() {
+          throw new Error('unexpected package configuration change')
+        },
+      })
+      expect(readFileSync(mirrorList, 'utf8')).toBe(mirrors)
+    }
+    finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
 
 async function executeSetup(fault = '', {
   profile = 'native',
