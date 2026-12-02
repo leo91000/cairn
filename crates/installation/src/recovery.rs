@@ -822,14 +822,17 @@ async fn fence_runner(
         Ok(response) if response.status().is_success() => {
             let mut status_protocol = None;
             if let Ok(value) = response.json::<Value>().await {
-                if value["NativeStartFencePending"]["attemptId"].as_str() == Some(attempt) {
-                    return Err(waiting_for_native_start_receipt());
+                use crate::runner::NativeStartDisposition;
+                match NativeStartDisposition::for_attempt(&value, attempt) {
+                    Some(NativeStartDisposition::Pending) => {
+                        return Err(waiting_for_native_start_receipt());
+                    }
+                    Some(NativeStartDisposition::Fenced) => {
+                        return Ok(FencedCleanup::UnstartedNative);
+                    }
+                    Some(NativeStartDisposition::Materialized) => native_disposition = true,
+                    None => {}
                 }
-                if value["NativeStartFenced"]["attemptId"].as_str() == Some(attempt) {
-                    return Ok(FencedCleanup::UnstartedNative);
-                }
-                native_disposition =
-                    value["NativeStartMaterialized"]["attemptId"].as_str() == Some(attempt);
                 if policy.require_native_disposition && !native_disposition {
                     return Err(waiting_for_native_start_receipt());
                 }

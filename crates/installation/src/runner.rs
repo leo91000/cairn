@@ -18,6 +18,27 @@ pub(crate) use client::{
 };
 pub use client::{TerminalReason, client};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeStartDisposition {
+    Pending,
+    Fenced,
+    Materialized,
+}
+
+impl NativeStartDisposition {
+    pub(crate) fn for_attempt(receipt: &serde_json::Value, attempt: &str) -> Option<Self> {
+        [
+            ("NativeStartFencePending", Self::Pending),
+            ("NativeStartFenced", Self::Fenced),
+            ("NativeStartMaterialized", Self::Materialized),
+        ]
+        .into_iter()
+        .find_map(|(key, disposition)| {
+            (receipt[key]["attemptId"].as_str() == Some(attempt)).then_some(disposition)
+        })
+    }
+}
+
 pub(crate) const NATIVE_CLEANUP_STATUS_PROTOCOL: u64 = 1;
 
 pub(crate) const NATIVE_ADMISSION_CONTENT_TYPE: &str =
