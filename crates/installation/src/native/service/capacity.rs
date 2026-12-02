@@ -222,7 +222,13 @@ impl Controller {
                 && headroom.fits(start.incoming)
                 && !headroom.fits(start.granted)
             {
-                headroom.reuse = resumable_backing(&state, &start.run, partitioned).unwrap_or(0);
+                headroom.reuse = resumable_backing(
+                    &state,
+                    &start.run,
+                    partitioned,
+                    start.retained_owner.as_deref(),
+                )
+                .unwrap_or(0);
             }
             Ok(headroom)
         })
@@ -236,6 +242,7 @@ impl Controller {
         incoming: u64,
         usage: disk::Usage,
         capacity: Arc<Capacity>,
+        retained_owner: Option<Arc<crate::file_lock::Guard>>,
     ) -> Result<()> {
         let limit = self.disk_limit().await?;
         let run = text(plan, "runId");
@@ -249,6 +256,7 @@ impl Controller {
                     granted,
                     incoming,
                     usage,
+                    retained_owner,
                 }),
             )
             .await?;
@@ -333,6 +341,7 @@ impl Controller {
         &self,
         plan: &Value,
         for_new_start: bool,
+        retained_owner: Option<Arc<crate::file_lock::Guard>>,
     ) -> Result<PreparationSpace> {
         let run = text(plan, "runId");
         let root = workspace::directory(&self.state, run)?;
@@ -488,7 +497,7 @@ impl Controller {
             ));
         }
         if let Some(active) = active {
-            self.check_start_allowance(plan, incoming, usage, active)
+            self.check_start_allowance(plan, incoming, usage, active, retained_owner)
                 .await?;
         }
         Ok(PreparationSpace {
@@ -885,6 +894,7 @@ struct StartupCommitment {
     granted: u64,
     incoming: u64,
     usage: disk::Usage,
+    retained_owner: Option<Arc<crate::file_lock::Guard>>,
 }
 
 struct AllowanceHeadroom {
@@ -902,14 +912,25 @@ impl AllowanceHeadroom {
     }
 }
 
-fn resumable_backing(state: &Path, run: &str, partitioned: bool) -> Result<u64> {
+fn resumable_backing(
+    state: &Path,
+    run: &str,
+    partitioned: bool,
+    retained_owner: Option<&crate::file_lock::Guard>,
+) -> Result<u64> {
     let directory = storage::environment::directory(state, run)?;
     if !directory.join("directory.json").is_file() {
         return Ok(0);
     }
-    let root = workspace::directory(state, run)?;
-    let _owner =
-        crate::file_lock::exclusive(&root.join("owner.lock"), "Native workspace is active.")?;
+    let _owner = if retained_owner.is_none() {
+        let root = workspace::directory(state, run)?;
+        Some(crate::file_lock::exclusive(
+            &root.join("owner.lock"),
+            "Native workspace is active.",
+        )?)
+    } else {
+        None
+    };
     let workload = workspace::workload(state, run)?;
     if partitioned {
         return super::super::quota::usage(&workload);

@@ -734,7 +734,7 @@ impl Controller {
         let run = text(&plan, "runId");
         let retained_owner = if plan["requireRetainedWorkspace"] == true {
             trace.phase(Phase::WorkspaceOwnership);
-            let owner = workspace::execution_ownership(&self.state, run).await?;
+            let owner = Arc::new(workspace::execution_ownership(&self.state, run).await?);
             // Check the retained source before capacity accounting can try to open it.
             self.bases().check_retained_workspace(&plan)?;
             Some(owner)
@@ -742,7 +742,9 @@ impl Controller {
             None
         };
         trace.phase(Phase::PoolAccounting);
-        let space = self.check_preparation_space(&plan, true).await?;
+        let space = self
+            .check_preparation_space(&plan, true, retained_owner.clone())
+            .await?;
         let pool = workspace::data_root(&self.state);
         let filesystem = if pool.try_exists()? {
             &pool
@@ -751,13 +753,13 @@ impl Controller {
         };
         let preparation =
             disk::Preparation::reserve_on(&self.state, id, space.incoming, filesystem).await?;
-        let owner = Arc::new(match retained_owner {
+        let owner = match retained_owner {
             Some(owner) => owner,
             None => {
                 trace.phase(Phase::WorkspaceOwnership);
-                workspace::execution_ownership(&self.state, run).await?
+                Arc::new(workspace::execution_ownership(&self.state, run).await?)
             }
-        });
+        };
         let stop = self.stop.child_token();
         let live_access = Arc::new(Mutex::new(()));
         atomic_write(&self.file(id, "run"), text(&plan, "runId").as_bytes()).await?;
@@ -1233,7 +1235,7 @@ impl Controller {
             let result: Result<(bool, block::Mounted)> = async {
                 trace.phase(Phase::PoolAccounting);
                 if workspace_owner.is_none() {
-                    self.check_preparation_space(plan, false).await?;
+                    self.check_preparation_space(plan, false, None).await?;
                 }
                 trace.phase(Phase::FilesystemInitialize);
                 let from_base = self

@@ -131,7 +131,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     {
         let _storage = disk::lock(&controller.state).await.unwrap();
         let error = controller
-            .check_preparation_space(&plan, true)
+            .check_preparation_space(&plan, true, None)
             .await
             .unwrap_err();
         assert_eq!(error.status, 507);
@@ -164,7 +164,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     {
         let _storage = disk::lock(&controller.state).await.unwrap();
         controller
-            .check_preparation_space(&plan, true)
+            .check_preparation_space(&plan, true, None)
             .await
             .unwrap();
     }
@@ -173,6 +173,52 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     assert_eq!(capacity.attempts[&active].bytes, 768 * disk::MIB);
     assert!(!capacity.attempts[&active].requested);
     drop(owned);
+}
+
+#[tokio::test]
+async fn retained_start_counts_backing_under_its_existing_workspace_owner() {
+    let (_root, controller) = fixture().await;
+    controller.budget.lock().await["limits"]["diskMiB"] = json!(132);
+    disk::use_active_allowances(&controller.state)
+        .await
+        .unwrap();
+    let run = crate::config::id();
+    let directory = crate::storage::environment::directory(&controller.state, &run).unwrap();
+    let root = workspace::directory(&controller.state, &run).unwrap();
+    let workload = workspace::workload(&controller.state, &run).unwrap();
+    for path in [&directory, &root, &workload] {
+        private_dir(path).await.unwrap();
+    }
+    atomic_write(&directory.join("directory.json"), b"{}")
+        .await
+        .unwrap();
+    atomic_write(&root.join("initialized"), b"1").await.unwrap();
+    atomic_write(
+        &workload.join("paid-backing"),
+        &vec![1; (16 * disk::MIB) as usize],
+    )
+    .await
+    .unwrap();
+
+    let plan = json!({ "runId": run, "resources": { "diskMiB": 128 } });
+    let _storage = disk::lock(&controller.state).await.unwrap();
+    let owner = Arc::new(
+        workspace::execution_ownership(&controller.state, &run)
+            .await
+            .unwrap(),
+    );
+    let rejected = controller
+        .check_preparation_space(&plan, true, None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rejected.message,
+        crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
+    );
+    controller
+        .check_preparation_space(&plan, true, Some(owner))
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -456,7 +502,7 @@ async fn optional_base_limits_do_not_reject_valid_zip_preparation() {
             "nativeProjectArchives": archives
         });
         controller
-            .check_preparation_space(&plan, false)
+            .check_preparation_space(&plan, false, None)
             .await
             .unwrap();
         assert!(
@@ -494,7 +540,7 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
 
     let before = disk::usage_scans_of(&controller.state);
     controller
-        .check_preparation_space(&plan(15), false)
+        .check_preparation_space(&plan(15), false, None)
         .await
         .unwrap();
     assert_eq!(disk::usage_scans_of(&controller.state) - before, 1);
@@ -504,7 +550,7 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
     let huge = controller.disk_limit().await.unwrap() * 2;
     assert!(
         controller
-            .check_preparation_space(&plan(huge), false)
+            .check_preparation_space(&plan(huge), false, None)
             .await
             .is_err()
     );
@@ -526,7 +572,7 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
     });
     controller.budget.lock().await["limits"]["diskMiB"] = 10.into();
     let error = controller
-        .check_preparation_space(&plan, false)
+        .check_preparation_space(&plan, false, None)
         .await
         .unwrap_err();
     assert_eq!(error.status, 507);
@@ -536,7 +582,7 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
     );
     plan["resources"]["diskMiB"] = 4.into();
     let error = controller
-        .check_preparation_space(&plan, false)
+        .check_preparation_space(&plan, false, None)
         .await
         .unwrap_err();
     assert_eq!(error.status, 409);
@@ -544,7 +590,7 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
     plan["resources"]["diskMiB"] = 16.into();
     controller.budget.lock().await["limits"]["diskMiB"] = 16.into();
     controller
-        .check_preparation_space(&plan, false)
+        .check_preparation_space(&plan, false, None)
         .await
         .unwrap();
 }
@@ -584,7 +630,7 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
     // A negotiated pool does not count a configured percentage reserve.
     disk::use_active_allowances(state).await.unwrap();
     controller
-        .check_preparation_space(&plan, false)
+        .check_preparation_space(&plan, false, None)
         .await
         .unwrap();
     assert!(pool.join(&evictable).is_dir());
@@ -604,7 +650,7 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
     controller.budget.lock().await["limits"]["diskMiB"] = (limit + seed.div_ceil(disk::MIB)).into();
     assert!(controller.disk_growth().await.unwrap() > seed);
     let error = controller
-        .check_preparation_space(&plan, false)
+        .check_preparation_space(&plan, false, None)
         .await
         .unwrap_err();
     assert_eq!(error.status, 507);

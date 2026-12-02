@@ -486,6 +486,7 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             .is_some_and(crate::run_status::RunStatus::is_resumable)
             && chat["cancelledByDeletion"] != true
             && chat["sessionRestartRequested"] != true
+            && chat["environmentState"].is_null()
             && held
         {
             let expected = expected.clone();
@@ -524,7 +525,7 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             let mut chat = db.conversation_boundary(&chat_id)?
                 .ok_or_else(|| Error::not_found("Conversation no longer exists."))?;
             crate::conversation_lifecycle::require_active(&chat)?;
-            if chat["sessionRestartRequested"] != true {
+            if chat["sessionRestartRequested"] != true && chat["environmentState"].is_null() {
                 chat["paused"] = json!(false);
                 db.save_conversation_boundary(&chat)?;
             }
@@ -1022,7 +1023,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn plugin_messages_respect_a_confirmed_session_restart_pause() {
+    async fn plugin_messages_respect_a_restart_or_retirement_pause() {
         let root = tempfile::tempdir().unwrap();
         let service = Service::new(crate::common::config(root.path()))
             .await
@@ -1071,7 +1072,11 @@ mod tests {
         let args = json!({ "thread": "fixture-thread", "text": "A fixture message" });
         let first = submit(&service, &context, &args).await.unwrap();
         let chat_id = text(&first, "chatId").to_owned();
-        for (event_id, restart) in [("second", true), ("third", false)] {
+        for (event_id, restart, environment, stays_paused) in [
+            ("restart", true, None, true),
+            ("expired", false, Some("expired"), true),
+            ("ordinary", false, None, false),
+        ] {
             let chat = chat_id.clone();
             service
                 .store
@@ -1079,6 +1084,7 @@ mod tests {
                     let mut row = db.conversation_boundary(&chat)?.unwrap();
                     row["paused"] = json!(true);
                     row["sessionRestartRequested"] = json!(restart);
+                    row["environmentState"] = json!(environment);
                     db.save_conversation_boundary(&row)?;
                     Ok(())
                 })
@@ -1088,7 +1094,7 @@ mod tests {
             let receipt = submit(&service, &context, &args).await.unwrap();
             assert_eq!(receipt["chatId"], chat_id);
             let chat = service.conversation_boundary(&chat_id).await.unwrap();
-            assert_eq!(chat["paused"], restart);
+            assert_eq!(chat["paused"], stays_paused);
         }
         service.shutdown.cancel();
     }
