@@ -1987,6 +1987,100 @@ async fn expired_chat_unpauses_without_replaying_a_retired_turn() {
 }
 
 #[tokio::test]
+async fn consumed_guarded_codex_confirmation_requires_the_current_workspace_owner() {
+    use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let node_id = crate::config::id();
+            let previous = crate::config::id();
+            let latest = crate::config::id();
+            let mut node = json!({
+                "id": node_id, "runtimeId": crate::nodes::component_runtime(),
+                "capabilities": {"backend": "native"},
+            });
+            db.put_node_fixture(&node)?;
+            let run = db.add_run_fixture(
+                &json!({
+                    "id": "run", "taskId": "chat", "trigger": "chat", "status": "interrupted",
+                    "finishedAt": 10, "executionBackend": "native", "nodeId": node_id,
+                    "storage": {"mode": "native", "storage": "local-directory-v1"},
+                    "chatExecution": {"messageId": "initial", "text": "First", "context": "History"},
+                    "snapshot": {"agent": {
+                        "id": crate::config::MAIN_AGENT_ID, "provider": "codex", "model": "gpt-5.4",
+                    }},
+                }),
+                None,
+            )?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+            }))?;
+            db.save_checkpoint_boundary("run", &json!({
+                "runnerId": latest, "retainedNativeStartAttempt": latest, "launched": true,
+                "launchedTurn": "initial", "startRejected": false,
+                "prepared": {"backend": "native", "isolated": true},
+                "requiredNativeWorkspaceNode": node_id, "requiredNativeWorkspaceAttempt": previous,
+            }))?;
+            for (id, created_at, status) in [("initial", 5, "sending"), ("later", 11, "queued")] {
+                db.put_message(&json!({
+                    "id": id, "chatId": "chat", "text": id, "createdAt": created_at, "status": status,
+                }))?;
+                crate::conversation_writers::record_message(
+                    db, "chat", id, &crate::conversation_writers::EntryWriter::Person("alice".into()),
+                )?;
+            }
+            let later = serde_json::to_value(find_message(db, "chat", "later")?.unwrap())?;
+            settle_turn(db, "chat", &run)?;
+            finish_retained_inbox_cleanup(db, &run)?;
+            pause_in(db, "chat", false)?;
+
+            let first_capture = crate::config::now() - 2;
+            for (index, attempt) in [&previous, &latest].into_iter().enumerate() {
+                let stamp = index as i64 + 1;
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "runId": "run", "nodeId": node_id, "createdAt": stamp,
+                    "released": true, "diskMaterialized": true, "releasedAt": stamp + 2,
+                }))?;
+                crate::nodes::disk_capacity::report(db, &mut node, &json!({
+                    "protocol": 1, "capturedAt": first_capture + stamp,
+                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                    "stamp": {"bootId": "node", "bootMs": stamp},
+                    "retainedWorkspaceAttempts": {"run": attempt},
+                }))?;
+                db.put_node_fixture(&node)?;
+                assert_eq!(
+                    crate::nodes::disk_capacity::retained_workspace_attempt(db, &node, &run)?,
+                    Some(attempt.to_owned())
+                );
+                let chat = conversation(db, "chat")?;
+                assert_eq!(conversation_view(db, chat)?.can_request_new_session, attempt == &latest);
+                assert!(next_queued(db, "chat")?.is_none());
+                launch_turn(db, "chat", Some(&run), later.clone(), run.clone())?;
+                assert_eq!(db.run("run")?.unwrap()["status"], "interrupted");
+                assert_eq!(find_message(db, "chat", "later")?.unwrap().status, MessageStatus::Queued);
+            }
+
+            let restart = crate::conversation_lifecycle::request_new_session(db, "chat")?;
+            assert_eq!(restart["sessionRestartRequested"], true);
+            let confirmed = db.run("run")?.unwrap();
+            assert_eq!(confirmed["freshSessionWorkspaceAttempt"], latest);
+            pause_in(db, "chat", false)?;
+            launch_turn(db, "chat", Some(&confirmed), later, confirmed.clone())?;
+            let next = db.run("run")?.unwrap();
+            assert_eq!(next["status"], "queued");
+            assert_eq!(next["chatExecution"]["messageId"], "later");
+            let saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+            assert_eq!(saved.required_native_workspace_attempt.as_deref(), Some(latest.as_str()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_failure() {
     use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 

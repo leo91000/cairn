@@ -1,5 +1,7 @@
 use super::*;
-use crate::conversation_lifecycle::{QueuedPluginInventory, queued_plugin_inventory_admission};
+use crate::conversation_lifecycle::{
+    QueuedPluginInventory, guarded_codex_restart_pending, queued_plugin_inventory_admission,
+};
 
 pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result<()> {
     let Some(mut chat) = db.conversation_for_run(run_id)? else {
@@ -123,6 +125,11 @@ pub(crate) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
     }) else {
         return Ok(None);
     };
+    if let Some(run_id) = &chat.run_id
+        && guarded_codex_restart_pending(db, &chat, db.run(run_id)?.as_ref())?
+    {
+        return Ok(None);
+    }
     if queued_plugin_inventory_admission(db, &chat, &message.id, false)?
         == QueuedPluginInventory::Hold
     {
@@ -869,6 +876,7 @@ pub(super) fn launch_turn(
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
         || held_by_pause(&chat, message["questionId"].is_string())
         || !unchanged
+        || guarded_codex_restart_pending(db, &chat, current.as_ref())?
     {
         return Ok(());
     }

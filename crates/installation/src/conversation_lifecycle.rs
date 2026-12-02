@@ -9,6 +9,7 @@ use crate::{
     service::Service,
     store::Db,
     validation::{string_enum, text},
+    worker::checkpoint::RunCheckpoint,
 };
 use cairn_contracts::{ConversationEnvironmentState as EnvironmentState, RunState};
 use serde::{Deserialize, Serialize};
@@ -710,7 +711,9 @@ fn retained_session_inventory_resolution(
     let Some(run) = active_session_restart_run(chat, Some(run)) else {
         return Ok(Some(Unneeded));
     };
-    if !retained_codex_restart_candidate(db, run)? || run["storage"]["waitingFor"] == "integrity" {
+    if retained_codex_restart_candidate(db, run)?.is_none()
+        || run["storage"]["waitingFor"] == "integrity"
+    {
         return Ok(Some(Unneeded));
     }
     let Some(node) = db.node_boundary(crate::nodes::owner_node(run))? else {
@@ -1200,19 +1203,22 @@ fn session_restart(
 }
 
 fn retained_session_restart(db: &Db<'_>, run: &Value) -> Result<Option<SessionRestart>> {
-    if !retained_codex_restart_candidate(db, run)? || run["recoveryPending"] == true {
+    if run["recoveryPending"] == true || run["storage"]["waitingFor"] == "integrity" {
         return Ok(None);
     }
-
-    let storage = &run["storage"];
-    if storage["waitingFor"] == "integrity" {
+    let Some(candidate) = retained_codex_restart_candidate(db, run)? else {
         return Ok(None);
-    }
+    };
     let node_id = crate::nodes::owner_node(run);
     let Some(node) = db.node_boundary(node_id)? else {
         return Ok(None);
     };
-    let attempt = crate::nodes::disk_capacity::retained_workspace_attempt(db, &node, run)?;
+    let attempt = crate::nodes::disk_capacity::retained_workspace_attempt(db, &node, run)?.filter(
+        |attempt| match &candidate {
+            RetainedRestartCandidate::Current => true,
+            RetainedRestartCandidate::Guarded(expected) => attempt == expected,
+        },
+    );
     Ok(attempt.map(|attempt| SessionRestart::Retained {
         node: node_id.to_owned(),
         attempt,
@@ -1252,20 +1258,58 @@ pub(crate) fn retained_codex_session_lookup_failed(run: &Value) -> bool {
         )
 }
 
-fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {
-    if retained_codex_session_lookup_failed(run) {
-        return Ok(true);
-    }
-    if !retained_codex_workspace_candidate(run) {
+enum RetainedRestartCandidate {
+    Current,
+    Guarded(String),
+}
+
+fn guarded_codex_restart_attempt<'a>(run: &Value, saved: &'a RunCheckpoint) -> Option<&'a str> {
+    let attempt = saved.retained_native_start_attempt.as_deref()?;
+    // This attempt might have taken ownership after the prior confirmation.
+    // Its last confirmed predecessor cannot authorize a different input.
+    (saved.runner_id() == Some(attempt)
+        && saved.required_native_workspace_node.as_deref() == Some(crate::nodes::owner_node(run))
+        && saved.required_native_workspace_attempt.is_some()
+        && saved.retained_codex_replay_refused(run))
+    .then_some(attempt)
+}
+
+pub(crate) fn guarded_codex_restart_pending(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+) -> Result<bool> {
+    let Some(run) =
+        active_session_restart_run(chat, run).filter(|run| retained_codex_workspace_candidate(run))
+    else {
         return Ok(false);
+    };
+    let saved = RunCheckpoint::load_in(db, text(run, "id"))?;
+    Ok(saved.is_some_and(|saved| guarded_codex_restart_attempt(run, &saved).is_some()))
+}
+
+fn retained_codex_restart_candidate(
+    db: &Db<'_>,
+    run: &Value,
+) -> Result<Option<RetainedRestartCandidate>> {
+    if !retained_codex_workspace_candidate(run) {
+        return Ok(None);
     }
-    let saved = crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "id"))?;
-    Ok(saved.is_some_and(|saved| {
+    let saved = RunCheckpoint::load_in(db, text(run, "id"))?;
+    if let Some(attempt) = saved
+        .as_ref()
+        .and_then(|saved| guarded_codex_restart_attempt(run, saved))
+    {
+        return Ok(Some(RetainedRestartCandidate::Guarded(attempt.to_owned())));
+    }
+    let rejected = saved.is_some_and(|saved| {
         saved.required_native_workspace_node.as_deref() == Some(crate::nodes::owner_node(run))
             && saved.required_native_workspace_attempt.is_some()
             && saved.start_rejected == Some(true)
             && saved.retained_workspace_refused == Some(true)
-    }))
+    });
+    Ok((retained_codex_session_lookup_failed(run) || rejected)
+        .then_some(RetainedRestartCandidate::Current))
 }
 
 pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
