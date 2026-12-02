@@ -533,17 +533,22 @@ impl Controller {
             })
             .await?;
             let Some((observed_at, observation)) = observation else {
+                let reconcile_until = if native_preparation_admitted {
+                    observation_deadline + TURN_RECONNECT_GRACE
+                } else {
+                    post_ack_deadline
+                };
                 if native
                     && admission.is_some()
                     && matches!(phase, TurnStartPhase::Provider)
                     && !retained
                     && terminal_until.is_none()
-                    && Instant::now() < post_ack_deadline
+                    && Instant::now() < reconcile_until
                 {
-                    // A late acknowledgement can leave part of the original
-                    // observation window. Read the same turn without allowing
-                    // a provider start past its own deadline.
-                    let reconcile = self.reconcile_native_turn_start(url, post_ack_deadline);
+                    // Long native preparation can outlast the legacy post-ack
+                    // window. Read the same admitted turn without changing
+                    // which provider start ages are accepted.
+                    let reconcile = self.reconcile_native_turn_start(url, reconcile_until);
                     return if let Some(stop) = drain {
                         tokio::select! {
                             biased;
@@ -2770,6 +2775,7 @@ mod physical_result_tests {
                 Duration::ZERO,
                 true,
                 StartupReplyDelay::ProviderReconnect {
+                    acknowledged_preparation: false,
                     admission_delay: Duration::from_secs(25),
                     relay_lost: Duration::from_secs(175),
                     relay_restored: Duration::from_secs(185),
@@ -2790,6 +2796,7 @@ mod physical_result_tests {
             Duration::ZERO,
             true,
             StartupReplyDelay::ProviderReconnect {
+                acknowledged_preparation: false,
                 admission_delay: Duration::from_secs(25),
                 relay_lost: Duration::from_secs(175),
                 relay_restored: Duration::from_secs(192),
@@ -2800,6 +2807,33 @@ mod physical_result_tests {
         assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
         assert!(elapsed >= Duration::from_secs(192), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(195), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_native_preparation_leaves_time_to_reconcile_the_same_turn() {
+        for (provider, completed_at, succeeds) in [(179, 391, true), (183, 420, false)] {
+            let (result, elapsed) = simulate_native_preparation(
+                Some(Duration::from_secs(210)),
+                Duration::from_secs(provider),
+                Duration::ZERO,
+                true,
+                StartupReplyDelay::ProviderReconnect {
+                    acknowledged_preparation: true,
+                    admission_delay: Duration::ZERO,
+                    relay_lost: Duration::from_secs(386),
+                    relay_restored: Duration::from_secs(395),
+                    completed_at: Duration::from_secs(completed_at),
+                },
+            )
+            .await;
+            if succeeds {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+            }
+            assert!(elapsed >= Duration::from_secs(395), "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(400), "{elapsed:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2901,6 +2935,7 @@ mod physical_result_tests {
         Preparation(Duration),
         ProviderObservation(Duration),
         ProviderReconnect {
+            acknowledged_preparation: bool,
             admission_delay: Duration,
             relay_lost: Duration,
             relay_restored: Duration,
@@ -2944,7 +2979,9 @@ mod physical_result_tests {
                 {
                     tokio::time::sleep(delay).await;
                 }
-                if matches!(reply_delay, StartupReplyDelay::AcknowledgedPreparation) {
+                if matches!(reply_delay, StartupReplyDelay::AcknowledgedPreparation
+                    | StartupReplyDelay::ProviderReconnect { acknowledged_preparation: true, .. })
+                {
                     return (
                         [("content-type", NATIVE_ADMISSION_CONTENT_TYPE)],
                         "{}",
