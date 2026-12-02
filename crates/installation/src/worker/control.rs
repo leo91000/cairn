@@ -485,11 +485,16 @@ fn request_cancel(db: &Db<'_>, id: &str, is_active: bool) -> Result<()> {
         },
     )?;
     pause_conversation(db, id)?;
-    let recover_managed_antigravity = !is_active
+    let recover_unowned_execution = !is_active
         && run.status == RunStatus::Running
-        && RunCheckpoint::load_in(db, id)?
-            .is_some_and(|saved| saved.managed() && saved.antigravity_controller_turn.is_some());
-    if recover_managed_antigravity {
+        && RunCheckpoint::load_in(db, id)?.is_some_and(|saved| {
+            let guarded_native_start = saved
+                .retained_native_start_attempt
+                .as_deref()
+                .is_some_and(|attempt| saved.runner_id() == Some(attempt));
+            saved.managed() && (saved.antigravity_controller_turn.is_some() || guarded_native_start)
+        });
+    if recover_unowned_execution {
         // A relay can accept Stop before this manager has restored its worker
         // owners. Leave fencing and settlement to recovery.
         db.change_run(

@@ -1010,6 +1010,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_before_worker_restoration_fences_the_guarded_native_start() {
+        native_stop_receipt_required("running", None, NativeStop::Unstarted).await;
+    }
+
+    #[tokio::test]
     async fn a_fresh_restart_fences_the_previous_ordinary_attempt_with_its_original_protocol() {
         native_stop_receipt_required("queued", None, NativeStop::PriorOrdinary).await;
     }
@@ -1144,6 +1149,15 @@ mod tests {
             })
             .await
             .unwrap();
+        let run_id = text(&run, "id");
+        let cold_stop = status == "running";
+        if cold_stop {
+            service.worker.cancel(&service, run_id).await.unwrap();
+            let cancelling = service.store.run_state(run_id).await.unwrap();
+            assert_eq!(cancelling.status, RunStatus::Queued);
+            assert!(cancelling.recovery_pending);
+            assert!(cancelling.cancel_requested_at.is_some());
+        }
         service.node_lease_deadlines.lock().await.insert(
             attempt.clone(),
             tokio::time::Instant::now() - Duration::from_secs(60),
@@ -1152,8 +1166,15 @@ mod tests {
         if matches!(stop, NativeStop::Unstarted | NativeStop::Materialized) {
             for stage in 0..8 {
                 response_stage.store(stage, Ordering::Release);
-                let pending = fence_attempt(&service, &run, Some(&saved)).await;
-                assert!(matches!(pending, Err(error) if error.status == 503));
+                if cold_stop {
+                    service.worker.tick(&service).await.unwrap();
+                    let pending = service.store.run_state(run_id).await.unwrap();
+                    assert_eq!(pending.status, RunStatus::Queued);
+                    assert!(pending.recovery_pending);
+                } else {
+                    let pending = fence_attempt(&service, &run, Some(&saved)).await;
+                    assert!(matches!(pending, Err(error) if error.status == 503));
+                }
                 let retained = service.store.attempt(&attempt).await.unwrap().unwrap();
                 assert!(!retained.released && retained.disk_materialized);
             }
@@ -1167,10 +1188,17 @@ mod tests {
             NativeStop::PriorOrdinary => 5,
         };
         response_stage.store(terminal_stage, Ordering::Release);
-        assert!(matches!(
-            fence_attempt(&service, &run, Some(&saved)).await.unwrap(),
-            FenceDisposition::Fenced
-        ));
+        if cold_stop {
+            service.worker.tick(&service).await.unwrap();
+            let cancelled = service.store.run_state(run_id).await.unwrap();
+            assert_eq!(cancelled.status, RunStatus::Cancelled);
+            assert!(!cancelled.recovery_pending);
+        } else {
+            assert!(matches!(
+                fence_attempt(&service, &run, Some(&saved)).await.unwrap(),
+                FenceDisposition::Fenced
+            ));
+        }
         let released = service.store.attempt(&attempt).await.unwrap().unwrap();
         assert!(released.released);
         assert_eq!(
