@@ -33,6 +33,10 @@ checkpoint `freshSession` flag. These same-node restarts transfer the visible tr
 reset launch/controller recovery state, and preserve the prepared workspace.
 A subsequent ordinary message resumes the newly established session normally.
 
+Plugin input deferred during workspace verification keeps its place in the
+queue even if its reply record is removed. Explicit Resume releases the wait
+for that stopped turn.
+
 The regression forces a real live `Checkpoint::persist` after the request on an
 isolated temporary database. This is a non-VM, forced interleaving, not evidence
 of a production incident or its frequency. Continuation coverage separately

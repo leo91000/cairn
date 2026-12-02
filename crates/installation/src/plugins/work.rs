@@ -627,6 +627,7 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             let mut chat = db.conversation_boundary(&chat_id)?
                 .ok_or_else(|| Error::not_found("Conversation no longer exists."))?;
             crate::conversation_lifecycle::require_active(&chat)?;
+            let message_id = id();
             let held_turn_paused = if plugin_replay_allowed(&chat)
                 && let Some(run) = db.run(text(&chat, "runId"))?
                 && crate::run_status::RunStatus::of(&run)
@@ -642,7 +643,7 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                     }
                     HeldTurn::AwaitingInventory => {
                         crate::conversation_lifecycle::record_queued_plugin_inventory_wait(
-                            db, &chat_id, &run,
+                            db, &chat_id, &run, &message_id,
                         )?;
                     }
                     _ => {}
@@ -656,7 +657,6 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                 db.save_conversation_boundary(&chat)?;
             }
             let counters = limits(db, &connection, &author, plugins.rate_limit_now())?;
-            let message_id = id();
             let queued = crate::chats::send_as_in(
                 db,
                 &chat_id,
@@ -1693,23 +1693,30 @@ mod tests {
         );
         let message = text(&receipt, "messageId").to_owned();
         let connection = context.connection.clone();
-        let publish_inventory = |db: &Db<'_>, run_id: &str| -> Result<()> {
-            let run = db.run(run_id)?.unwrap();
-            let attempt = db.run_attempts(run_id)?.pop().unwrap();
-            let mut node = db.node_boundary(text(&run, "nodeId"))?.unwrap();
-            crate::nodes::disk_capacity::report(
-                db,
-                &mut node,
-                &json!({
-                    "protocol": 1, "capturedAt": now(),
-                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
-                    "stamp": { "bootId": "fixture", "bootMs": 3 },
-                    "retainedWorkspaceAttempts": { (run_id): attempt.id },
-                }),
-            )?;
-            db.put_node_fixture(&node)?;
-            Ok(())
-        };
+        let publish_inventory =
+            |db: &Db<'_>, run_id: &str, stamp: u64, retained: bool| -> Result<()> {
+                let run = db.run(run_id)?.unwrap();
+                let attempt = db.run_attempts(run_id)?.pop().unwrap();
+                let mut node = db.node_boundary(text(&run, "nodeId"))?.unwrap();
+                node["runtimeId"] = crate::nodes::component_runtime().into();
+                let workspaces = if retained {
+                    json!({ (run_id): attempt.id })
+                } else {
+                    json!({})
+                };
+                crate::nodes::disk_capacity::report(
+                    db,
+                    &mut node,
+                    &json!({
+                        "protocol": 1, "capturedAt": now(),
+                        "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                        "stamp": { "bootId": "fixture", "bootMs": stamp },
+                        "retainedWorkspaceAttempts": workspaces,
+                    }),
+                )?;
+                db.put_node_fixture(&node)?;
+                Ok(())
+            };
         service
             .store
             .transaction({
@@ -1717,9 +1724,27 @@ mod tests {
                     (queue_chat.clone(), run_id.clone(), message.clone());
                 move |db| {
                     assert!(crate::chats::next_queued(db, &queue_chat)?.is_none());
+                    db.0.execute_batch("SAVEPOINT without_reply")?;
+                    db.remove_plugin_delivery(&message)?;
+                    assert!(db.plugin_delivery(&message)?.is_none());
+                    assert_eq!(
+                        db.conversation_message(&queue_chat, &message)?
+                            .unwrap()
+                            .status,
+                        cairn_contracts::MessageStatus::Queued
+                    );
+                    assert!(crate::chats::next_queued(db, &queue_chat)?.is_none());
+                    assert!(!db.conversation(&queue_chat)?.unwrap().paused);
+                    crate::chats::pause_in(db, &queue_chat, false)?;
+                    assert_eq!(
+                        crate::chats::next_queued(db, &queue_chat)?.unwrap()["id"],
+                        message
+                    );
+                    db.0.execute_batch("ROLLBACK TO without_reply; RELEASE without_reply")?;
+
                     db.0.execute_batch("SAVEPOINT verified_inventory")?;
                     let run = db.run(&run_id)?.unwrap();
-                    publish_inventory(db, &run_id)?;
+                    publish_inventory(db, &run_id, 3, true)?;
                     assert!(crate::chats::next_queued(db, &queue_chat)?.is_none());
                     assert!(db.conversation(&queue_chat)?.unwrap().paused);
                     assert_eq!(
@@ -1744,10 +1769,12 @@ mod tests {
                         },
                     )?;
                     let run = db.run(&run_id)?.unwrap();
+                    publish_inventory(db, &run_id, 3, false)?;
                     crate::conversation_lifecycle::record_queued_plugin_inventory_wait(
                         db,
                         &queue_chat,
                         &run,
+                        &message,
                     )?;
                     let chat = db.conversation(&queue_chat)?.unwrap();
                     assert!(!chat.paused);
@@ -1772,7 +1799,7 @@ mod tests {
         service
             .store
             .transaction(move |db| {
-                publish_inventory(db, &run_id)?;
+                publish_inventory(db, &run_id, 4, true)?;
                 let run = db.run(&run_id)?.unwrap();
                 let chat = db.conversation(&pending_chat)?.unwrap();
                 assert!(crate::conversation_lifecycle::has_retained_session_restart(

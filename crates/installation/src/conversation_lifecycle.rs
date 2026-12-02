@@ -10,6 +10,7 @@ use crate::{
     validation::{string_enum, text},
 };
 use cairn_contracts::{ConversationEnvironmentState as EnvironmentState, RunState};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub type StorageLock = crate::file_lock::Guard;
@@ -711,20 +712,77 @@ fn queued_plugin_inventory_key(chat_id: &str) -> String {
     format!("plugin-retained-inventory:{chat_id}")
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingPluginInventory {
+    run_id: String,
+    finished_at: Option<i64>,
+    message_ids: Vec<String>,
+}
+
+impl PendingPluginInventory {
+    fn matches(&self, run: &Value) -> bool {
+        run["id"] == self.run_id && run["finishedAt"].as_i64() == self.finished_at
+    }
+}
+
+fn pending_plugin_inventory(db: &Db<'_>, chat_id: &str) -> Result<Option<PendingPluginInventory>> {
+    db.kv(&queued_plugin_inventory_key(chat_id))?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(Into::into)
+}
+
 pub(crate) fn record_queued_plugin_inventory_wait(
     db: &Db<'_>,
     chat_id: &str,
     run: &Value,
+    message_id: &str,
 ) -> Result<()> {
+    let mut message_ids = Vec::new();
+    if let Some(wait) = pending_plugin_inventory(db, chat_id)?.filter(|wait| wait.matches(run)) {
+        for id in wait.message_ids {
+            if id != message_id
+                && db
+                    .conversation_message(chat_id, &id)?
+                    .is_some_and(|message| {
+                        matches!(
+                            message.status,
+                            MessageStatus::Queued | MessageStatus::Sending
+                        )
+                    })
+            {
+                message_ids.push(id);
+            }
+        }
+    }
+    message_ids.push(message_id.to_owned());
+    let wait = PendingPluginInventory {
+        run_id: text(run, "id").to_owned(),
+        finished_at: run["finishedAt"].as_i64(),
+        message_ids,
+    };
     db.set(
         &queued_plugin_inventory_key(chat_id),
-        &json!({ "runId": run["id"], "finishedAt": run["finishedAt"] }),
-        Some(now() + 86_400_000),
+        &serde_json::to_value(wait)?,
+        None,
     )
 }
 
 pub(crate) fn clear_queued_plugin_inventory_wait(db: &Db<'_>, chat_id: &str) -> Result<()> {
     db.delete(&queued_plugin_inventory_key(chat_id))
+}
+
+pub(crate) fn resume_queued_plugin_inventory(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+) -> Result<bool> {
+    let Some(wait) = pending_plugin_inventory(db, chat_id)? else {
+        return Ok(false);
+    };
+    clear_queued_plugin_inventory_wait(db, chat_id)?;
+    Ok(wait.matches(run))
 }
 
 /// Keep the stopped turn intact until the inventory wait settles. A verified
@@ -735,15 +793,15 @@ pub(crate) fn queued_plugin_input_waits_for_inventory(
     message_id: &str,
     starting_turn: bool,
 ) -> Result<bool> {
-    let Some(wait) = db.kv(&queued_plugin_inventory_key(&chat.id))? else {
+    let Some(wait) = pending_plugin_inventory(db, &chat.id)? else {
         return Ok(false);
     };
-    if db.plugin_delivery(message_id)?.is_none() {
+    if !wait.message_ids.iter().any(|id| id == message_id) {
         return Ok(false);
     }
     let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
-    if let Some(run) = active_session_restart_run(chat, run.as_ref())
-        .filter(|run| run["id"] == wait["runId"] && run["finishedAt"] == wait["finishedAt"])
+    if let Some(run) =
+        active_session_restart_run(chat, run.as_ref()).filter(|run| wait.matches(run))
     {
         if retained_session_restart(db, run)?.is_some() {
             crate::chats::pause_in(db, &chat.id, true)?;
