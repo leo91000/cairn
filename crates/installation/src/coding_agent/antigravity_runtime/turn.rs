@@ -1,5 +1,5 @@
 use super::{
-    failure,
+    acp, failure,
     hook::{Mode, Policy},
     side::Sides,
 };
@@ -16,7 +16,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -27,6 +28,14 @@ use tokio_util::sync::CancellationToken;
 
 const LIMIT: usize = 2_000_000;
 const LINE_LIMIT: usize = 16_000_000;
+pub(super) const ANSWER_LIMIT: usize = 8_000_000;
+// Every answer byte can expand to six JSON bytes. Allow room for the turn's metadata.
+const RECEIPT_LIMIT: usize = 6 * ANSWER_LIMIT + 8_000_000;
+const ACP_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+const ACP_SNAPSHOT_BUDGET: usize = 16_000_000;
+// Native controller logs cap the base64-encoded stream at 64 MiB. Keep
+// headroom for its framing and other output after accounting for the answer.
+const ACP_ANSWER_LOG_BUDGET: usize = 49_000_000;
 const STOPPED: &str = "Antigravity execution stopped.";
 /// The fresh native HOME of a plan turn, inside the run's native state.
 pub(crate) const PLAN_HOME: &str = "plan-turn";
@@ -34,6 +43,7 @@ pub(crate) const PLAN_HOME: &str = "plan-turn";
 /// renew it without the refresh token the manager keeps.
 const RENEWALS: usize = 48;
 const RENEWED: &str = "Your access was renewed after the previous step failed with an expired token. Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.";
+const RESUME_SAVED_ACP: &str = "Continue from the saved Antigravity conversation. Preserve completed work and verify external effects before repeating an action. If the preceding request is missing, ask the user what to continue.";
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,11 +54,40 @@ struct Receipt {
     delivered: HashSet<String>,
     previously_delivered: HashSet<String>,
     operational_notices: HashSet<String>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    admitted_acp_notices: HashSet<String>,
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed_attempt: Option<String>,
+    #[serde(default)]
+    acp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_submission_acp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_acp_admission: Option<String>,
+    #[serde(
+        default,
+        alias = "acpPreparedSession",
+        skip_serializing_if = "Option::is_none"
+    )]
+    prepared_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acp_refusal: Option<AcpRefusal>,
+    #[serde(skip)]
+    previous_turn_headless: bool,
     answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answer_item_id: Option<String>,
+    // Older receipts carry the full replay item instead of its identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     items: Vec<Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpRefusal {
+    submission_id: String,
+    before_work: bool,
 }
 
 pub(super) async fn emit(events: &mpsc::Sender<Value>, value: Value) -> Result<()> {
@@ -61,7 +100,9 @@ pub(super) async fn emit(events: &mpsc::Sender<Value>, value: Value) -> Result<(
 impl Receipt {
     async fn read(path: &Path, id: &str) -> Option<Self> {
         let file = tokio::fs::File::open(path).await.ok()?;
-        let bytes = crate::process::read_bounded(file, 8_000_000).await.ok()?;
+        let bytes = crate::process::read_bounded(file, RECEIPT_LIMIT)
+            .await
+            .ok()?;
         let value = serde_json::from_slice::<Self>(&bytes).ok()?;
         if value.message_id == id {
             return Some(value);
@@ -75,12 +116,19 @@ impl Receipt {
         Some(Self {
             message_id: id.into(),
             previously_delivered,
+            previous_turn_headless: !value.acp && !value.submissions.is_empty(),
             ..Self::default()
         })
     }
 
     async fn save(&self, path: &Path) -> Result<()> {
-        atomic_write(path, &serde_json::to_vec(self)?).await
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() > RECEIPT_LIMIT {
+            return Err(Error::bad_gateway(
+                "Antigravity receipt exceeded the supported limit.",
+            ));
+        }
+        atomic_write(path, &bytes).await
     }
 
     async fn replay_deliveries(&self, events: &mpsc::Sender<Value>) -> Result<()> {
@@ -90,11 +138,26 @@ impl Receipt {
         Ok(())
     }
 
+    async fn write_answer(&self, plan: &Value) -> Result<()> {
+        atomic_write(Path::new(text(plan, "output")), self.answer.as_bytes()).await
+    }
+
     async fn replay(&self, plan: &Value, events: &mpsc::Sender<Value>) -> Result<()> {
         self.replay_deliveries(events).await?;
-        atomic_write(Path::new(text(plan, "output")), self.answer.as_bytes()).await?;
-        for item in &self.items {
-            emit(events, json!({ "type": "item.completed", "item": item })).await?;
+        self.write_answer(plan).await?;
+        if let Some(id) = &self.answer_item_id {
+            emit(
+                events,
+                json!({
+                    "type": "item.completed",
+                    "item": { "id": id, "type": "agent_message", "text": self.answer },
+                }),
+            )
+            .await?;
+        } else {
+            for item in &self.items {
+                emit(events, json!({ "type": "item.completed", "item": item })).await?;
+            }
         }
         emit(events, json!({ "type": "turn.completed" })).await
     }
@@ -125,6 +188,11 @@ pub(super) fn step_item(id: &str, step: &Value, text_so_far: &str) -> Option<Val
             "id": id,
             "type": "agent_message",
             "text": text_so_far,
+        }),
+        "file_change" => json!({
+            "id": id,
+            "type": "file_change",
+            "changes": step["changes"],
         }),
         "tool" => {
             let info = &step["tool_info"];
@@ -176,8 +244,7 @@ pub(super) fn parse_agy_error(line: &str) -> Option<Value> {
         .filter(Value::is_object)
 }
 
-/// Launch arguments shared by turns and side questions.
-pub(super) fn args(plan: &Value, credentials: &Value, mode: Mode) -> Result<Vec<String>> {
+fn native_settings(plan: &Value, credentials: &Value, mode: Mode) -> Result<Value> {
     let mut settings = json!({
         "disableSlashCommands": true,
         "permissions": {
@@ -217,6 +284,12 @@ pub(super) fn args(plan: &Value, credentials: &Value, mode: Mode) -> Result<Vec<
     if credentials["kind"] == super::GEMINI {
         settings["modelProvider"] = super::GEMINI.into();
     }
+    Ok(settings)
+}
+
+/// Headless launch arguments on older native nodes.
+fn args(plan: &Value, credentials: &Value, mode: Mode) -> Result<Vec<String>> {
+    let settings = native_settings(plan, credentials, mode)?;
     let model = text(plan, "antigravityModel");
     if !super::valid_slug(model) {
         return Err(Error::bad("Choose an Antigravity model."));
@@ -247,7 +320,7 @@ pub(super) fn conversation_id(value: &str) -> Result<&str> {
 }
 
 /// Writes the per-launch native configuration into the private state.
-pub(super) async fn configure(home: &Path, plan: &Value, policy: &Policy) -> Result<()> {
+async fn configure(home: &Path, plan: &Value, policy: &Policy, settings: &Value) -> Result<()> {
     let config = home.join(".gemini/config");
     private_dir(&config).await?;
     let mcp = if policy.mode == Mode::Side || !plan["antigravityMcp"].is_object() {
@@ -262,11 +335,15 @@ pub(super) async fn configure(home: &Path, plan: &Value, policy: &Policy) -> Res
     )
     .await?;
     policy.save(home).await?;
-    // Settings an earlier YOLO turn may have written never outlive it: each launch
-    // passes its own with --settings.
+    // Replace any settings a previous turn wrote. ACP reads this file; old
+    // launches receive session settings on the command line.
     let native = home.join(".gemini/antigravity-cli");
     private_dir(&native).await?;
-    atomic_write(&native.join("settings.json"), b"{}").await?;
+    atomic_write(
+        &native.join("settings.json"),
+        &serde_json::to_vec(settings)?,
+    )
+    .await?;
     // Cairn's instructions are the user rules of every launch.
     atomic_write(
         &home.join(".gemini/GEMINI.md"),
@@ -275,27 +352,57 @@ pub(super) async fn configure(home: &Path, plan: &Value, policy: &Policy) -> Res
     .await
 }
 
-pub(super) fn policy(plan: &Value, mode: Mode) -> Policy {
+fn policy(plan: &Value, mode: Mode) -> Policy {
     Policy {
         mode,
         mcp: serde_json::from_value(plan["antigravityPolicyMcp"].clone()).unwrap_or_default(),
     }
 }
 
-pub(super) async fn spawn(
+pub(super) async fn launch(
     config: &Config,
     home: &Path,
-    cwd: &Path,
-    args: &[String],
+    plan: &Value,
     credentials: &Value,
-) -> Result<Child> {
+    mode: Mode,
+    conversation: &str,
+    continue_headless: bool,
+) -> Result<(Child, bool)> {
     let env = super::environment(config, home, Some(credentials));
-    super::check_version(config, &env).await?;
-    let mut command = crate::process::command(&config.antigravity_bin, args, &env, Some(cwd));
+    let version = super::check_version(config, &env).await?;
+    let use_acp = !continue_headless && use_acp(version, plan);
+    let (launch, settings) = if use_acp {
+        (acp::args(mode), native_settings(plan, credentials, mode)?)
+    } else {
+        let mut launch = args(plan, credentials, mode)?;
+        if !conversation.is_empty() {
+            launch.extend(["--conversation".into(), conversation.into()]);
+        }
+        launch.push("-p=".into());
+        (launch, json!({}))
+    };
+    configure(home, plan, &policy(plan, mode), &settings).await?;
+    let cwd = Path::new(text(plan, "cwd"));
+    let mut command = crate::process::command(&config.antigravity_bin, &launch, &env, Some(cwd));
     command.stdin(Stdio::piped()).process_group(0);
-    command
+    let child = command
         .spawn()
-        .map_err(|_| Error::unavailable("Unable to start the Antigravity CLI."))
+        .map_err(|_| Error::unavailable("Unable to start the Antigravity CLI."))?;
+    Ok((child, use_acp))
+}
+
+fn use_acp(version: [u64; 3], plan: &Value) -> bool {
+    version >= super::ACP_MINIMUM && !requires_headless(plan)
+}
+
+fn requires_headless(plan: &Value) -> bool {
+    let settings = &plan["antigravitySettings"];
+    // The ACP worker did not enforce every CLI deny rule during qualification.
+    // Keep using per-launch CLI overrides for agents with operator restrictions.
+    settings["enableTerminalSandbox"].as_bool().is_some()
+        || settings["permissions"]["deny"]
+            .as_array()
+            .is_some_and(|deny| !deny.is_empty())
 }
 
 /// Resets a private native HOME for a turn that must have no effect. Removing it
@@ -518,6 +625,18 @@ fn kill_group(group: i32) {
 pub(super) async fn read_line(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
 ) -> Result<Option<String>> {
+    Ok(read_line_bytes(reader).await?.map(|line| line_text(&line)))
+}
+
+fn line_text(line: &[u8]) -> String {
+    String::from_utf8_lossy(line)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned()
+}
+
+pub(super) async fn read_line_bytes(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     let read = reader
         .take(LINE_LIMIT as u64 + 1)
@@ -531,13 +650,14 @@ pub(super) async fn read_line(
             "Antigravity output exceeded the supported limit.",
         ));
     }
-    Ok(Some(String::from_utf8_lossy(&line).trim_end().to_owned()))
+    Ok(Some(line))
 }
 
 struct Turn<'a> {
     plan: &'a Value,
+    cancel: &'a CancellationToken,
     events: mpsc::Sender<Value>,
-    stdin: ChildStdin,
+    transport: Transport,
     receipt: Receipt,
     receipt_path: PathBuf,
     /// Cairn messages sent in this process, awaiting their native user step.
@@ -549,6 +669,9 @@ struct Turn<'a> {
     replayable: bool,
     paid_retry: bool,
     submission_started: bool,
+    stop: &'a mut StopEvidence,
+    acp_snapshot_at: Option<Instant>,
+    acp_snapshot_bytes: usize,
     items: HashMap<i64, (String, String)>,
     started: HashSet<i64>,
     finished: HashSet<i64>,
@@ -564,10 +687,48 @@ struct Turn<'a> {
     group: Group,
 }
 
+#[derive(Default)]
+struct StopEvidence {
+    submitted: bool,
+    unconfirmed: bool,
+    saving_acp_admission: bool,
+}
+
+impl StopEvidence {
+    fn requires_fresh_input(&self, recovering_previous_input: bool) -> bool {
+        self.unconfirmed
+            || (self.saving_acp_admission && (self.submitted || recovering_previous_input))
+    }
+}
+
+enum Transport {
+    Headless(ChildStdin),
+    Acp(Box<acp::Session>),
+}
+
 enum Outcome {
     Complete,
     /// The access token expired: relaunch the same conversation with a new one.
     Renew,
+}
+
+async fn prepare_before_stop<T>(
+    cancel: &CancellationToken,
+    preparation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::bad_gateway(STOPPED)),
+        result = preparation => result,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Refusal<'a> {
+    Unknown,
+    NativeStop(&'a str),
+    Terminal(&'a str),
+    BeforeResponse(&'a str),
 }
 
 fn expired_token(error: Option<&Value>, message: &str) -> bool {
@@ -594,11 +755,22 @@ impl Turn<'_> {
     }
 
     async fn deliver(&mut self, id: &str) -> Result<()> {
-        if self.receipt.operational_notices.contains(id) {
-            return Ok(());
+        let acp_admitted = self.receipt.pending_acp_admission.as_deref() == Some(id);
+        let operational = self.receipt.operational_notices.contains(id);
+        if acp_admitted {
+            self.receipt.pending_acp_admission = None;
+            if operational {
+                self.receipt.admitted_acp_notices.insert(id.into());
+            }
         }
-        if self.receipt.delivered.insert(id.into()) {
+        let chat_delivered = !operational && self.receipt.delivered.insert(id.into());
+        if acp_admitted || chat_delivered {
             self.receipt.save(&self.receipt_path).await?;
+        }
+        if acp_admitted {
+            self.stop.unconfirmed = false;
+        }
+        if chat_delivered {
             emit(
                 &self.events,
                 json!({ "type": "chat.delivered", "messageId": id }),
@@ -608,32 +780,91 @@ impl Turn<'_> {
         Ok(())
     }
 
-    async fn submit(&mut self, id: &str, body: &str, attachments: &Value) -> Result<()> {
-        let content = input(
-            body,
-            attachments,
-            Path::new(text(self.plan, "inputDirectory")),
-        );
+    async fn submit(
+        &mut self,
+        id: &str,
+        body: &str,
+        attachments: &Value,
+        errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+    ) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::bad_gateway(STOPPED));
+        }
+        let inbox = Path::new(text(self.plan, "inputDirectory"));
+        let acp_prompt = if let Transport::Acp(session) = &mut self.transport {
+            let preparation = session.prepare_prompt(body, attachments, inbox);
+            Some(prepare_before_stop(self.cancel, preparation).await?)
+        } else {
+            None
+        };
+        if self.cancel.is_cancelled() {
+            return Err(Error::bad_gateway(STOPPED));
+        }
+        let previous_preparation = self.receipt.prepared_session.take();
+        let previous_refusal = self.receipt.acp_refusal.take();
+        let previous_acp = self.receipt.acp;
+        let previous_transport = self.receipt.last_submission_acp;
+        let previous_admission = self.receipt.pending_acp_admission.clone();
+        if self.receipt.submissions.is_empty() || acp_prompt.is_some() {
+            self.receipt.acp = acp_prompt.is_some();
+        }
+        self.receipt.last_submission_acp = Some(acp_prompt.is_some());
+        if acp_prompt.is_some() {
+            self.receipt.pending_acp_admission = Some(id.into());
+        }
         self.receipt.submissions.push(id.into());
+        // The atomic receipt update can reach disk before its future returns.
+        // An interrupted save or rollback can leave an armed marker behind.
+        self.stop.saving_acp_admission =
+            acp_prompt.is_some() && !self.receipt.operational_notices.contains(id);
         self.receipt.save(&self.receipt_path).await?;
-        let mut line = serde_json::to_vec(&json!({
-            "event": "user",
-            "message": { "content": content },
-        }))?;
-        line.push(b'\n');
+        if acp_prompt.is_some() {
+            while errors.try_recv().is_ok() {}
+        }
+        if self.cancel.is_cancelled() {
+            // The durable marker was armed, but no bytes reached the transport.
+            self.receipt.submissions.pop();
+            self.receipt.prepared_session = previous_preparation;
+            self.receipt.acp_refusal = previous_refusal;
+            self.receipt.acp = previous_acp;
+            self.receipt.last_submission_acp = previous_transport;
+            self.receipt.pending_acp_admission = previous_admission;
+            self.receipt.save(&self.receipt_path).await?;
+            self.stop.saving_acp_admission = false;
+            return Err(Error::bad_gateway(STOPPED));
+        }
         self.submission_started = true;
-        self.stdin
-            .write_all(&line)
-            .await
-            .map_err(|_| Error::bad_gateway("Antigravity stopped receiving messages."))?;
-        self.stdin.flush().await?;
+        // A dropped dispatch future can still have sent bytes. Record the
+        // possibility before starting the write, across every renewal.
+        self.stop.submitted = true;
+        self.stop.unconfirmed = std::mem::take(&mut self.stop.saving_acp_admission);
+        match &mut self.transport {
+            Transport::Headless(stdin) => {
+                let mut line = serde_json::to_vec(&json!({
+                    "event": "user",
+                    "message": { "content": input(body, attachments, inbox) },
+                }))?;
+                line.push(b'\n');
+                stdin
+                    .write_all(&line)
+                    .await
+                    .map_err(|_| Error::bad_gateway("Antigravity stopped receiving messages."))?;
+                stdin.flush().await?;
+            }
+            Transport::Acp(session) => {
+                session
+                    .dispatch(acp_prompt.expect("prepared ACP prompt"))
+                    .await?;
+                self.last_answer = None;
+            }
+        }
         self.submitted.insert(id.into());
         self.unconfirmed.push_back(id.into());
         self.unanswered.push_back(id.into());
         Ok(())
     }
 
-    async fn poll_inbox(&mut self) -> Result<()> {
+    async fn poll_inbox(&mut self, errors: &mut mpsc::Receiver<ProviderDiagnostic>) -> Result<()> {
         let directory = Path::new(text(self.plan, "inputDirectory"));
         let Some(bytes) = crate::chat_inbox::read(directory, LIMIT).await? else {
             return Ok(());
@@ -642,6 +873,9 @@ impl Turn<'_> {
             return Ok(());
         };
         for message in messages {
+            if self.cancel.is_cancelled() {
+                break;
+            }
             let id = text(&message, "id");
             if message["operationalNotice"] == true {
                 self.receipt.operational_notices.insert(id.to_owned());
@@ -668,7 +902,12 @@ impl Turn<'_> {
                 self.submitted.insert(id.into());
                 continue;
             }
-            self.submit(id, text(&message, "text"), &message["attachments"])
+            // ACP streams updates by session, with no request ID on a chunk.
+            // An overlapping prompt would make receipt and error attribution ambiguous.
+            if matches!(self.transport, Transport::Acp(_)) && !self.unanswered.is_empty() {
+                continue;
+            }
+            self.submit(id, text(&message, "text"), &message["attachments"], errors)
                 .await?;
         }
         Ok(())
@@ -676,6 +915,35 @@ impl Turn<'_> {
 
     fn item_id(&self, index: i64) -> String {
         format!("agy-{}-{index}", self.nonce)
+    }
+
+    async fn finish_interrupted_acp_prompt(&mut self, stopped: bool) -> Result<()> {
+        let Transport::Acp(session) = &mut self.transport else {
+            return Ok(());
+        };
+        let Some(prompt) = session.finish_interrupted_prompt().await else {
+            return Ok(());
+        };
+        if let Some((index, answer)) = prompt.answer {
+            // Replace the interim preview with the complete partial answer.
+            if let Some((_, text)) = self.items.get_mut(&index) {
+                text.clear();
+            }
+            self.on_step(&json!({
+                "step_type": "agent_response",
+                "step_index": index,
+                "state": "DONE",
+                "text_delta": answer,
+            }))
+            .await?;
+        }
+        for step in prompt.cancelled_tools {
+            let index = step["step_index"].as_i64().unwrap_or(-1);
+            if stopped || self.started.contains(&index) {
+                self.on_step(&step).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn on_step(&mut self, step: &Value) -> Result<()> {
@@ -694,6 +962,16 @@ impl Turn<'_> {
         }
         self.replayable = false;
         if self.finished.contains(&index) {
+            if matches!(self.transport, Transport::Acp(_))
+                && matches!(text(step, "step_type"), "file_change" | "tool")
+                && let Some(item) = step_item(&self.item_id(index), step, "")
+            {
+                emit(
+                    &self.events,
+                    json!({ "type": "item.updated", "item": item }),
+                )
+                .await?;
+            }
             return Ok(());
         }
         let id = self.item_id(index);
@@ -702,26 +980,53 @@ impl Turn<'_> {
             .entry(index)
             .or_insert_with(|| (id.clone(), String::new()));
         entry.1.push_str(text(step, "text_delta"));
-        if entry.1.len() > 8_000_000 {
+        if entry.1.len() > ANSWER_LIMIT {
             return Err(Error::bad_gateway(
                 "Antigravity response exceeded the supported limit.",
             ));
         }
-        let content = entry.1.clone();
-        let Some(item) = step_item(&id, step, &content) else {
-            return Ok(());
-        };
         let done = matches!(
             text(step, "state"),
             "DONE" | "ERROR" | "CANCELED" | "CANCELLED"
         );
+        let acp_answer =
+            matches!(self.transport, Transport::Acp(_)) && step["step_type"] == "agent_response";
+        let acp_preview = acp_answer && !done;
+        if acp_preview
+            && self.started.contains(&index)
+            && self
+                .acp_snapshot_at
+                .is_some_and(|last| last.elapsed() < ACP_SNAPSHOT_INTERVAL)
+        {
+            return Ok(());
+        }
+        let content = if acp_answer && done {
+            entry.1.trim_end()
+        } else {
+            &entry.1
+        };
+        let Some(item) = step_item(&id, step, content) else {
+            return Ok(());
+        };
+        if acp_preview {
+            // These are cumulative snapshots. Reserve the complete answer for
+            // terminal publication without forwarding every intermediate copy.
+            let bytes = serde_json::to_vec(&item)?.len() + 64;
+            let previews = self.acp_snapshot_bytes + bytes;
+            let final_bound = bytes + 6 * (ANSWER_LIMIT - content.len());
+            if previews > ACP_SNAPSHOT_BUDGET || previews + final_bound > ACP_ANSWER_LOG_BUDGET {
+                return Ok(());
+            }
+            self.acp_snapshot_bytes = previews;
+            self.acp_snapshot_at = Some(Instant::now());
+        }
         if step["step_type"] == "agent_response" && content.is_empty() && done {
             // A response step that only carried tool calls has nothing to show.
             self.finished.insert(index);
             return Ok(());
         }
         let started = self.started.insert(index);
-        if started {
+        if started && !(acp_answer && done) {
             emit(
                 &self.events,
                 json!({ "type": "item.started", "item": item }),
@@ -750,7 +1055,7 @@ impl Turn<'_> {
 
     /// Recovery resubmits the execution input. Require a refusal before any
     /// native work or steering, since the original action could have succeeded.
-    fn recovery(&self, confirmed: bool) -> failure::Recovery {
+    fn recovery(&self, refused_before_response: bool, outcome_known: bool) -> failure::Recovery {
         let initial = text(&self.plan["execution"], "messageId");
         let mut extra = self
             .receipt
@@ -758,10 +1063,10 @@ impl Turn<'_> {
             .iter()
             .filter(|submitted| *submitted != initial)
             .peekable();
-        if extra.peek().is_none() && confirmed && self.replayable {
+        if outcome_known && refused_before_response && self.replayable && extra.peek().is_none() {
             return failure::Recovery::Automatic;
         }
-        if (self.paid_retry && !confirmed)
+        if (self.paid_retry && !outcome_known)
             || extra.any(|id| !self.receipt.operational_notices.contains(id))
         {
             return failure::Recovery::FollowUp;
@@ -774,11 +1079,15 @@ impl Turn<'_> {
         native: Option<&Value>,
         message: &str,
         correlated: bool,
-        confirmed: bool,
+        refusal: Refusal<'_>,
     ) -> Result<T> {
-        let mut error = failure::normalize(native, message, correlated, self.recovery(confirmed));
+        let confirmed = matches!(refusal, Refusal::BeforeResponse(_));
+        let native_stop = matches!(refusal, Refusal::NativeStop(_));
+        let outcome_known = correlated && !matches!(refusal, Refusal::Unknown);
+        let recovery = self.recovery(confirmed, outcome_known);
+        let mut error = failure::normalize(native, message, correlated, recovery);
         if self.paid_retry {
-            if confirmed && text(&error, "code") != "antigravity_error" {
+            if outcome_known && (native_stop || text(&error, "code") != "antigravity_error") {
                 error["providerOutcomeConfirmed"] = true.into();
             } else {
                 failure::require_fresh_input(&mut error);
@@ -786,6 +1095,30 @@ impl Turn<'_> {
         }
         if error["code"] == "usage_limit_reached" || error["accountQuotaExhausted"] == true {
             error["refusalId"] = crate::config::id().into();
+        }
+        if native_stop && error["code"] == "antigravity_error" {
+            error["message"] = message.into();
+        }
+        if matches!(self.transport, Transport::Acp(_)) {
+            let submission_id = match refusal {
+                Refusal::NativeStop(id) | Refusal::Terminal(id) | Refusal::BeforeResponse(id) => {
+                    Some(id)
+                }
+                Refusal::Unknown => None,
+            };
+            if correlated
+                && let Some(submission_id) = submission_id
+                && (native_stop || text(&error, "code") != "antigravity_error")
+                && error["requiresFreshInput"] != true
+            {
+                self.receipt.acp_refusal = Some(AcpRefusal {
+                    submission_id: submission_id.into(),
+                    before_work: confirmed && self.replayable,
+                });
+                self.receipt.save(&self.receipt_path).await?;
+            } else {
+                failure::require_fresh_input(&mut error);
+            }
         }
         failure::report(&self.events, error).await
     }
@@ -796,6 +1129,7 @@ impl Turn<'_> {
         result: &Value,
         stderr_error: Option<&Value>,
         diagnostic_complete: bool,
+        acknowledged: bool,
     ) -> Result<bool> {
         let correlated = self.unanswered.len() == 1;
         let Some(id) = self.unanswered.pop_front() else {
@@ -806,19 +1140,35 @@ impl Turn<'_> {
         let token_expired = self.google
             && text(result, "status") != "SUCCESS"
             && expired_token(stderr_error.filter(|_| correlated), text(result, "error"));
-        let renew = token_expired && !self.paid_retry;
-        // A turn that never reached its user step was still consumed by this result,
-        // unless it failed before reaching the model: a renewed launch sends it again.
+        let acp = matches!(self.transport, Transport::Acp(_));
+        let renew = token_expired && !self.paid_retry && (diagnostic_complete || !acp);
+        // ACP can persist a prompt before streaming any output. Renew from
+        // saved history only when Cairn saw the input reach the native turn.
+        if renew
+            && acp
+            && !self.receipt.operational_notices.contains(&id)
+            && self.unconfirmed.contains(&id)
+        {
+            return self
+                .report_failure(
+                    stderr_error,
+                    text(result, "error"),
+                    correlated,
+                    Refusal::Unknown,
+                )
+                .await;
+        }
         if let Some(position) = self.unconfirmed.iter().position(|pending| *pending == id) {
             self.unconfirmed.remove(position);
-            if renew {
-                self.resend.push(id.clone());
-            } else {
+            if !renew && acknowledged {
                 self.deliver(&id).await?;
+            } else if renew && !acp {
+                // Stream-json acknowledges the native user step before answering.
+                self.resend.push(id.clone());
             }
         }
         match text(result, "status") {
-            "SUCCESS" => {}
+            "SUCCESS" => self.replayable = false,
             "WAITING" => {
                 return Err(Error::bad_gateway(
                     "Antigravity stopped to wait for an approval Cairn cannot give. Working files were preserved.",
@@ -829,16 +1179,22 @@ impl Turn<'_> {
                 return Ok(false);
             }
             _ => {
+                let refusal = if result["status"] == "ERROR"
+                    && diagnostic_complete
+                    && !token_expired
+                {
+                    if text(result, "response").trim().is_empty() {
+                        Refusal::BeforeResponse(&id)
+                    } else {
+                        Refusal::Terminal(&id)
+                    }
+                } else if acp && acknowledged && !token_expired && result["resumeHistory"] == true {
+                    Refusal::NativeStop(&id)
+                } else {
+                    Refusal::Unknown
+                };
                 return self
-                    .report_failure(
-                        stderr_error,
-                        text(result, "error"),
-                        correlated,
-                        result["status"] == "ERROR"
-                            && text(result, "response").trim().is_empty()
-                            && diagnostic_complete
-                            && !token_expired,
-                    )
+                    .report_failure(stderr_error, text(result, "error"), correlated, refusal)
                     .await;
             }
         }
@@ -846,17 +1202,8 @@ impl Turn<'_> {
             return Ok(false);
         }
         self.receipt.answer = text(result, "response").trim_end().to_owned();
-        self.receipt.items = self
-            .last_answer
-            .as_ref()
-            .map(|id| {
-                vec![json!({
-                    "id": id,
-                    "type": "agent_message",
-                    "text": self.receipt.answer,
-                })]
-            })
-            .unwrap_or_default();
+        self.receipt.answer_item_id.clone_from(&self.last_answer);
+        self.receipt.items.clear();
         self.receipt.save(&self.receipt_path).await?;
         Ok(true)
     }
@@ -866,7 +1213,13 @@ impl Turn<'_> {
         self.receipt.complete = true;
         self.receipt.completed_attempt = self.plan["attemptId"].as_str().map(str::to_owned);
         self.receipt.save(&self.receipt_path).await?;
-        self.receipt.replay(self.plan, &self.events).await
+        if matches!(self.transport, Transport::Acp(_)) {
+            // ACP has already emitted the final answer and deliveries live.
+            self.receipt.write_answer(self.plan).await?;
+            emit(&self.events, json!({ "type": "turn.completed" })).await
+        } else {
+            self.receipt.replay(self.plan, &self.events).await
+        }
     }
 }
 
@@ -876,16 +1229,49 @@ pub async fn run(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let retry_authorized = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default() > 0
-        && plan["antigravityRetryAuthorized"] == true;
-    let mut submitted = false;
-    let result = tokio::select! {
-        result = execute(config, plan, events, cancel.clone(), retry_authorized, &mut submitted) => result,
-        () = cancel.cancelled() => Err(Error::bad_gateway(STOPPED)),
+    let retry = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default() > 0;
+    let retry_authorized = retry && plan["antigravityRetryAuthorized"] == true;
+    // The manager can restore an initial input with no earlier submission.
+    // An unsettled receipt for a steer or a repeated initial send is ambiguous.
+    let recovering_previous_input = plan["antigravityInputNeverStarted"] != true
+        && (retry
+            || plan["execution"]["recovery"] == true
+            || plan["antigravityManualResume"] == true);
+    let mut stop = StopEvidence::default();
+    let attempt = plan["attemptId"].clone();
+    let message = plan["execution"]["messageId"].clone();
+    let result = {
+        let execution = execute(
+            config,
+            plan,
+            events.clone(),
+            cancel.clone(),
+            retry_authorized,
+            &mut stop,
+        );
+        tokio::pin!(execution);
+        tokio::select! {
+            biased;
+            result = &mut execution => result,
+            () = cancel.cancelled() => {
+                let _ = tokio::time::timeout(Duration::from_millis(1200), &mut execution).await;
+                Err(Error::bad_gateway(STOPPED))
+            }
+        }
     };
+    if cancel.is_cancelled() {
+        let event = json!({
+            "type": "antigravity.stop_disposition",
+            "attemptId": attempt,
+            "messageId": message,
+            "requiresFreshInput": stop.requires_fresh_input(recovering_previous_input),
+            "inputNeverStarted": !stop.submitted,
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(100), emit(&events, event)).await;
+    }
     result.map_err(|mut error| {
         if retry_authorized
-            && !submitted
+            && !stop.submitted
             && !matches!(
                 error.code.as_deref(),
                 Some(super::CLI_UNAVAILABLE_CODE | super::SESSION_UNAVAILABLE_CODE)
@@ -924,7 +1310,7 @@ async fn execute(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
     retry_authorized: bool,
-    submitted: &mut bool,
+    stop: &mut StopEvidence,
 ) -> Result<()> {
     if plan["sandbox"] != "yolo" && plan["planning"] != true {
         return Err(Error::bad(
@@ -935,7 +1321,20 @@ async fn execute(
     let receipt_path = Path::new(text(&plan, "output")).with_extension("antigravity-receipt.json");
     let paid_retry_attempt = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default();
     let recovering = plan["execution"]["recovery"] == true || paid_retry_attempt > 0;
-    let saved = Receipt::read(&receipt_path, initial).await;
+    let mut saved = Receipt::read(&receipt_path, initial).await;
+    let prepared_input = saved.as_ref().is_some_and(|receipt| {
+        receipt.submissions.is_empty()
+            && receipt
+                .prepared_session
+                .as_deref()
+                .is_some_and(|session| plan["sessionId"] == session)
+    });
+    // A prior headless receipt and the run's explicit native restrictions
+    // distinguish a legacy recovery from a possible ACP send without a receipt.
+    let ambiguous_receipt = saved.as_ref().is_none_or(|receipt| {
+        receipt.submissions.is_empty()
+            && !(receipt.previous_turn_headless && requires_headless(&plan))
+    });
     if !retry_authorized
         && let Some(receipt) = saved.as_ref().filter(|receipt| {
             receipt.complete
@@ -959,8 +1358,98 @@ async fn execute(
         }
         return report_uncertain_retry(&events).await;
     }
+    let manual_resume = plan["antigravityManualResume"] == true;
+    let input_never_started = plan["antigravityInputNeverStarted"] == true;
+    if input_never_started
+        && let Some(receipt) = &mut saved
+        && receipt.pending_acp_admission.as_deref() == Some(initial)
+    {
+        // Stop can prove the prompt never reached the transport even when
+        // cancellation interrupted the rollback of its local admission marker.
+        receipt.pending_acp_admission = None;
+        if receipt.submissions.last().is_some_and(|id| id == initial) {
+            receipt.submissions.pop();
+        }
+    }
+
+    let unproven_recovery =
+        recovering && !manual_resume && !retry_authorized && !input_never_started;
+    let headless_receipt = saved.as_ref().is_some_and(|receipt| {
+        !receipt.last_submission_acp.unwrap_or(receipt.acp) && !receipt.submissions.is_empty()
+    });
+    let restricted_headless = requires_headless(&plan)
+        && headless_receipt
+        && saved.as_ref().is_some_and(|receipt| !receipt.acp);
+    if unproven_recovery && (prepared_input || (headless_receipt && !restricted_headless)) {
+        // Local hints can choose the payload and transport of an authorized
+        // Resume. They cannot establish that an automatic resend is safe.
+        if text(&plan, "sessionId").is_empty() {
+            return report_unconfirmed_acp(&events).await;
+        }
+        return failure::report(
+            &events,
+            json!({
+                "code": "antigravity_resume_required",
+                "message": "Cairn could not confirm what happened in the interrupted Antigravity turn. Resume the conversation to continue.",
+            }),
+        )
+        .await;
+    }
+    // Finish an interrupted headless turn with its original transport even
+    // when the new node now has an ACP-capable agy.
+    let continue_headless =
+        !input_never_started && (recovering || manual_resume) && headless_receipt;
+    if let Some(receipt) = saved.as_ref().filter(|receipt| {
+        manual_resume
+            && receipt.acp
+            && (receipt
+                .pending_acp_admission
+                .as_ref()
+                .is_some_and(|id| !receipt.operational_notices.contains(id))
+                || receipt.submissions.iter().any(|id| {
+                    id != initial
+                        && !receipt.delivered.contains(id)
+                        && !receipt.operational_notices.contains(id)
+                }))
+    }) {
+        // Stop can requeue a message that agy accepted before it streamed an
+        // acknowledgement. The saved conversation cannot settle that delivery.
+        receipt.replay_deliveries(&events).await?;
+        return report_unconfirmed_acp(&events).await;
+    }
+    let continue_saved_session = manual_resume
+        && !input_never_started
+        && !prepared_input
+        && !saved
+            .as_ref()
+            .and_then(|receipt| receipt.acp_refusal.as_ref())
+            .is_some_and(|refusal| refusal.before_work && refusal.submission_id == initial);
+    if let Some(receipt) = saved.as_ref().filter(|receipt| {
+        receipt.acp
+            && !retry_authorized
+            && !manual_resume
+            && !input_never_started
+            && !receipt.submissions.is_empty()
+    }) {
+        // The adapter receipt alone cannot authorize another prompt. A terminal
+        // refusal may have reached disk before the manager observed its event.
+        receipt.replay_deliveries(&events).await?;
+        if receipt.acp_refusal.is_some() {
+            return failure::report(
+                &events,
+                json!({
+                    "code": "antigravity_acp_refusal_confirmed",
+                    "message": "Antigravity refused the last request. Resume the conversation to continue.",
+                }),
+            )
+            .await;
+        }
+        return report_unconfirmed_acp(&events).await;
+    }
     let mut replayable = retry_authorized
+        || input_never_started
         || (!recovering
+            && !manual_resume
             && saved
                 .as_ref()
                 .is_none_or(|receipt| receipt.submissions.is_empty()));
@@ -969,11 +1458,6 @@ async fn execute(
     } else {
         Mode::Turn
     };
-    if mode == Mode::Plan
-        && let Some(path) = super::repository_commands(Path::new(text(&plan, "cwd")))
-    {
-        return Err(super::repository_commands_refusal(&path));
-    }
     let mut receipt = saved.unwrap_or_else(|| Receipt {
         message_id: initial.into(),
         ..Receipt::default()
@@ -981,25 +1465,43 @@ async fn execute(
     let mut conversation = match plan["sessionId"].as_str().filter(|id| !id.is_empty()) {
         Some(id) => match conversation_id(id) {
             Ok(id) => id.to_owned(),
-            Err(_) if retry_authorized => return Err(unavailable_session()),
+            Err(_) if retry_authorized || manual_resume => return Err(unavailable_session()),
             Err(error) => return Err(error),
         },
-        None if retry_authorized => return Err(unavailable_session()),
+        None if retry_authorized || manual_resume => return Err(unavailable_session()),
         None => String::new(),
     };
+    if (!recovering || input_never_started)
+        && !manual_resume
+        && !conversation.is_empty()
+        && receipt.submissions.is_empty()
+    {
+        // The saved session is already visible to the manager. Record that
+        // this new input is unsent before resolving credentials or any CLI setup.
+        receipt.prepared_session = Some(conversation.clone());
+        receipt.save(&receipt_path).await?;
+    }
+    if mode == Mode::Plan
+        && let Some(path) = super::repository_commands(Path::new(text(&plan, "cwd")))
+    {
+        return Err(super::repository_commands_refusal(&path));
+    }
     let mut message = crate::chats::execution_text(&plan);
     if mode == Mode::Plan {
         message = format!(
             "Shell commands, file changes and subagents are unavailable during this plan turn; read and search files instead.\n\n{message}"
         );
     }
-    if plan["execution"]["recovery"] == true {
+    if plan["execution"]["recovery"] == true && !prepared_input && !input_never_started {
         message = format!(
             "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
         );
     }
     let mut attachments = plan["execution"]["attachments"].clone();
     for renewal in 0.. {
+        if cancel.is_cancelled() {
+            return Err(Error::bad_gateway(STOPPED));
+        }
         let (state, credentials) = credentials(config).await?;
         // A plan turn runs in a fresh native HOME with only its conversation.
         let home = if mode == Mode::Plan {
@@ -1012,67 +1514,100 @@ async fn execute(
         // Credential files never stay on an execution node's disk after this launch.
         let _files = CredentialFiles(home.clone());
         super::prepare_native_home(config, &home, Some(&credentials)).await?;
-        configure(&home, &plan, &policy(&plan, mode)).await?;
-        let mut launch = args(&plan, &credentials, mode)?;
-        if !conversation.is_empty() {
-            launch.extend(["--conversation".into(), conversation.clone()]);
+        let (mut child, use_acp) = launch(
+            config,
+            &home,
+            &plan,
+            &credentials,
+            mode,
+            &conversation,
+            continue_headless,
+        )
+        .await?;
+        let mut group = Group::of(&child);
+        if unproven_recovery && (use_acp || ambiguous_receipt) {
+            // An absent or older local receipt does not prove that the manager's
+            // interrupted input never reached Antigravity.
+            group.stop();
+            let _ = child.wait().await;
+            return report_unconfirmed_acp(&events).await;
         }
-        launch.push("-p=".into());
-        let cwd = PathBuf::from(text(&plan, "cwd"));
-        let mut child = tokio::select! {
-            result = spawn(config, &home, &cwd, &launch, &credentials) => result?,
-            () = cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
-        };
-        let group = Group::of(&child);
-        let stdin = child.stdin.take().unwrap();
-        // A line read is not cancellation safe: a separate task keeps partial lines
-        // while the turn's loop also polls the inbox and timers.
-        let (line_tx, mut lines) = mpsc::channel::<Result<String>>(64);
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let reader = tokio::spawn(async move {
-            loop {
-                let line = read_line(&mut stdout).await.transpose();
-                let Some(line) = line else { break };
-                let failed = line.is_err();
-                if line_tx.send(line).await.is_err() || failed {
-                    break;
-                }
+        if renewal == 0 && (use_acp || receipt.acp || ambiguous_receipt) && continue_saved_session {
+            if !receipt.delivered.contains(initial) {
+                group.stop();
+                let _ = child.wait().await;
+                return report_unconfirmed_acp(&events).await;
             }
-        });
+            message = RESUME_SAVED_ACP.into();
+            attachments = json!([]);
+        }
         let stderr = child.stderr.take().unwrap();
         // AGY_ERROR reports a terminal failure. Read in submission order so a
         // queued message's failure cannot overwrite the preceding result.
         let (error_tx, mut error_rx) = mpsc::channel::<ProviderDiagnostic>(8);
-        let drain = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            loop {
-                let line = match read_line(&mut reader).await {
-                    Ok(Some(line)) => line,
-                    Ok(None) => break,
-                    Err(_) => {
-                        let _ = error_tx.send(Err(())).await;
+        let worker_stderr = Arc::new(acp::WorkerStderr::default());
+        let drain = tokio::spawn(drain_provider_stderr(
+            stderr,
+            use_acp.then(|| worker_stderr.clone()),
+            error_tx,
+        ));
+        // Keep partial lines even as the execution polls its inbox and timers.
+        let (line_tx, mut lines) = mpsc::channel::<Result<String>>(64);
+        let (transport, reader) = if use_acp {
+            let opened = acp::Session::open(
+                &mut child,
+                &plan,
+                &credentials,
+                mode,
+                &conversation,
+                worker_stderr,
+            )
+            .await;
+            let session = match opened {
+                Ok(session) => session,
+                Err(error) => {
+                    group.stop();
+                    let _ = child.wait().await;
+                    drain.abort();
+                    if mode == Mode::Plan {
+                        let _ = tokio::fs::remove_dir_all(&home).await;
+                    }
+                    return Err(error);
+                }
+            };
+            receipt.acp = true;
+            (Transport::Acp(Box::new(session)), None)
+        } else {
+            let stdin = child.stdin.take().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let reader = tokio::spawn(async move {
+                let mut stdout = BufReader::new(stdout);
+                while let Some(line) = read_line(&mut stdout).await.transpose() {
+                    let failed = line.is_err();
+                    if line_tx.send(line).await.is_err() || failed {
                         break;
                     }
-                };
-                let line = line.trim_start();
-                if line.starts_with("AGY_ERROR:")
-                    && error_tx
-                        .send(parse_agy_error(line).ok_or(()))
-                        .await
-                        .is_err()
-                {
-                    break;
                 }
-            }
-        });
+            });
+            (Transport::Headless(stdin), Some(reader))
+        };
         let mut turn = Turn {
             plan: &plan,
+            cancel: &cancel,
             events: events.clone(),
-            stdin,
-            submitted: receipt.delivered.iter().cloned().collect(),
+            transport,
+            submitted: receipt
+                .delivered
+                .iter()
+                .chain(receipt.admitted_acp_notices.iter())
+                .cloned()
+                .collect(),
             replayable,
             paid_retry: retry_authorized,
             submission_started: false,
+            stop,
+            acp_snapshot_at: None,
+            acp_snapshot_bytes: 0,
             receipt: std::mem::take(&mut receipt),
             receipt_path: receipt_path.clone(),
             unconfirmed: VecDeque::new(),
@@ -1091,25 +1626,53 @@ async fn execute(
         };
         // Messages acknowledged before an interruption are already in the native history.
         let submission = async {
-            if retry_authorized {
+            if let Transport::Acp(session) = &turn.transport {
+                let init = json!({ "conversation_id": session.id });
+                if turn.receipt.submissions.is_empty()
+                    && turn.receipt.prepared_session.as_deref() != Some(session.id.as_str())
+                {
+                    // The session is visible for Resume only after this receipt
+                    // proves the initial prompt has not been dispatched.
+                    turn.receipt.prepared_session = Some(session.id.clone());
+                    turn.receipt.save(&turn.receipt_path).await?;
+                }
+                turn.initialize(&init).await?;
+            } else if retry_authorized {
                 await_paid_init(&mut turn, &mut lines, &mut error_rx).await?;
             }
-            turn.submit(initial, &message, &attachments).await
+            if cancel.is_cancelled() {
+                return Err(Error::bad_gateway(STOPPED));
+            }
+            turn.submit(initial, &message, &attachments, &mut error_rx)
+                .await
         }
         .await;
-        *submitted |= turn.submission_started;
         let outcome = match submission {
+            Ok(()) if use_acp => drive_acp(&mut turn, &mut error_rx, &cancel).await,
             Ok(()) => drive(&mut turn, &mut child, &mut lines, &mut error_rx, &cancel).await,
             Err(error) => Err(error),
         };
+        if outcome.is_err() {
+            // Invalid frames and output errors can interrupt a pending prompt.
+            // Keep the original error if forwarding the final activity also fails.
+            let _ = turn.finish_interrupted_acp_prompt(false).await;
+        }
         let outcome = match outcome {
             Err(error)
                 if retry_authorized
-                    && *submitted
+                    && turn.stop.submitted
                     && !cancel.is_cancelled()
                     && error.code.is_none() =>
             {
                 report_uncertain_retry(&events).await
+            }
+            Err(error)
+                if use_acp
+                    && turn.submission_started
+                    && !cancel.is_cancelled()
+                    && error.code.is_none() =>
+            {
+                report_unconfirmed_acp(&events).await
             }
             outcome => outcome,
         };
@@ -1119,7 +1682,9 @@ async fn execute(
         conversation = std::mem::take(&mut turn.conversation);
         let resend = std::mem::take(&mut turn.resend);
         let Turn {
-            stdin, mut group, ..
+            transport,
+            mut group,
+            ..
         } = turn;
         if !matches!(outcome, Ok(Outcome::Complete)) || cancel.is_cancelled() {
             // Stop the tree while `agy` is still the parent of its commands.
@@ -1128,7 +1693,7 @@ async fn execute(
             group.refresh();
         }
         // stdin is closed: `agy` exits after its last turn.
-        drop(stdin);
+        drop(transport);
         if tokio::time::timeout(Duration::from_secs(30), child.wait())
             .await
             .is_err()
@@ -1142,14 +1707,22 @@ async fn execute(
             let _ = tokio::fs::remove_dir_all(&home).await;
         }
         drain.abort();
-        reader.abort();
+        if let Some(reader) = reader {
+            reader.abort();
+        }
         match outcome? {
             Outcome::Complete => return Ok(()),
             Outcome::Renew if renewal < RENEWALS && !conversation.is_empty() => {
                 // The first message reaches the model with its own text when the
                 // failed launch never recorded it; later ones come back from the inbox.
                 if !resend.iter().any(|id| id == initial) {
-                    message = RENEWED.into();
+                    message = if use_acp {
+                        format!(
+                            "Your access was renewed after an expired token. {RESUME_SAVED_ACP}"
+                        )
+                    } else {
+                        RENEWED.into()
+                    };
                     attachments = json!([]);
                 }
             }
@@ -1161,6 +1734,18 @@ async fn execute(
         }
     }
     unreachable!("the renewal loop returns")
+}
+
+async fn report_unconfirmed_acp<T>(events: &mpsc::Sender<Value>) -> Result<T> {
+    failure::report(
+        events,
+        json!({
+            "code": "antigravity_acp_unconfirmed",
+            "message": "Cairn could not confirm what happened in the interrupted Antigravity turn. Send a new message to continue.",
+            "requiresFreshInput": true,
+        }),
+    )
+    .await
 }
 
 async fn report_uncertain_retry<T>(events: &mpsc::Sender<Value>) -> Result<T> {
@@ -1175,7 +1760,7 @@ async fn report_uncertain_retry<T>(events: &mpsc::Sender<Value>) -> Result<T> {
     .await
 }
 
-fn unavailable_session() -> Error {
+pub(super) fn unavailable_session() -> Error {
     Error::coded(
         409,
         super::SESSION_UNAVAILABLE_CODE,
@@ -1209,8 +1794,7 @@ async fn await_paid_init(
             }
             return turn.initialize(&event).await;
         }
-        let (error, _) = receive_provider_error(errors).await;
-        if let Some(error) = error {
+        if let Some(error) = receive_provider_error(errors).await.error {
             if session_not_found(&error, &turn.conversation) {
                 return Err(unavailable_session());
             }
@@ -1226,27 +1810,236 @@ async fn await_paid_init(
         .map_err(|_| Error::unavailable("Antigravity timed out confirming the saved session."))?
 }
 
-type ProviderDiagnostic = std::result::Result<Value, ()>;
+pub(super) type ProviderDiagnostic = std::result::Result<Value, ()>;
 
-async fn receive_provider_error(
-    errors: &mut mpsc::Receiver<ProviderDiagnostic>,
-) -> (Option<Value>, bool) {
+#[derive(Default)]
+pub(super) struct DiagnosticRead {
+    error: Option<Value>,
+    damaged: bool,
+    timed_out: bool,
+}
+
+pub(super) async fn drain_provider_stderr(
+    stderr: tokio::process::ChildStderr,
+    capture: Option<Arc<acp::WorkerStderr>>,
+    errors: mpsc::Sender<ProviderDiagnostic>,
+) {
+    let mut reader = BufReader::new(stderr);
+    loop {
+        let line = match read_line_bytes(&mut reader).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(_) => {
+                let _ = errors.send(Err(())).await;
+                break;
+            }
+        };
+        if let Some(capture) = &capture {
+            capture.record(&line);
+        }
+        let line = line_text(&line);
+        let line = line.trim_start();
+        if line.starts_with("AGY_ERROR:")
+            && errors.send(parse_agy_error(line).ok_or(())).await.is_err()
+        {
+            break;
+        }
+    }
+}
+
+impl DiagnosticRead {
+    fn verified_error(&self) -> Option<&Value> {
+        self.error.as_ref().filter(|_| !self.damaged)
+    }
+}
+
+async fn receive_provider_error(errors: &mut mpsc::Receiver<ProviderDiagnostic>) -> DiagnosticRead {
     // A result may precede its separate stderr frame. A terminal frame is
     // optional and inherited pipes can stay open, so bound the wait.
-    let mut complete = true;
+    let mut damaged = false;
     let diagnostic = tokio::time::timeout(Duration::from_secs(1), async {
         while let Some(diagnostic) = errors.recv().await {
             match diagnostic {
                 Ok(error) => return Some(error),
-                Err(()) => complete = false,
+                Err(()) => damaged = true,
             }
         }
         None
     })
     .await;
-    match diagnostic {
-        Ok(error) => (error, complete),
-        Err(_) => (None, false),
+    DiagnosticRead {
+        timed_out: diagnostic.is_err(),
+        error: diagnostic.ok().flatten(),
+        damaged,
+    }
+}
+
+async fn receive_acp_diagnostics(
+    errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+    wait: Duration,
+) -> DiagnosticRead {
+    let mut result = DiagnosticRead::default();
+    // ACP has one prompt in flight. Inspect the bounded stderr window even
+    // after a valid record so a later damaged or second record vetoes replay.
+    let _ = tokio::time::timeout(wait, async {
+        while let Some(diagnostic) = errors.recv().await {
+            match diagnostic {
+                Ok(error)
+                    if result.error.is_none() && failure::well_formed_acp_diagnostic(&error) =>
+                {
+                    result.error = Some(error);
+                }
+                _ => result.damaged = true,
+            }
+        }
+    })
+    .await;
+    result
+}
+
+pub(super) async fn apply_acp_stderr(
+    result: &mut Value,
+    errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+) -> DiagnosticRead {
+    // An empty end_turn can be agy's only ACP reply to a provider error.
+    let wait = if result["status"] == "ERROR" || text(result, "response").is_empty() {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(50)
+    };
+    let structured = receive_acp_diagnostics(errors, wait).await;
+    if structured.error.is_some() || structured.damaged {
+        result["status"] = "ERROR".into();
+    }
+    structured
+}
+
+async fn drive_acp(
+    turn: &mut Turn<'_>,
+    errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+    cancel: &CancellationToken,
+) -> Result<Outcome> {
+    let mut timer = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        let Transport::Acp(session) = &mut turn.transport else {
+            unreachable!("ACP was selected for this launch");
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let mut drain = acp::CancellationDrain::default();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    session.cancel(&mut drain),
+                )
+                .await;
+
+                if drain.admitted
+                    && let Some(id) = turn.unconfirmed.pop_front()
+                {
+                    turn.deliver(&id).await?;
+                }
+                for step in drain.steps {
+                    turn.on_step(&step).await?;
+                }
+                for (index, overflow) in drain.overflow_steps {
+                    if !overflow.compact || !turn.finished.contains(&index) {
+                        turn.on_step(&overflow.step).await?;
+                    }
+                }
+                for (_, step, _) in drain.overflow_files {
+                    turn.on_step(&step).await?;
+                }
+                turn.finish_interrupted_acp_prompt(true).await?;
+                return Err(Error::bad_gateway(STOPPED));
+            }
+            _ = timer.tick() => {
+                turn.group.refresh();
+                turn.poll_inbox(errors).await?;
+                turn.sides.settle().await?;
+            }
+            message = session.receive() => {
+                let Some(message) = message? else {
+                    turn.finish_interrupted_acp_prompt(false).await?;
+                    let diagnostic = receive_acp_diagnostics(errors, Duration::from_secs(1)).await;
+                    return turn
+                        .report_failure(diagnostic.verified_error(), "", true, Refusal::Unknown)
+                        .await;
+                };
+
+                if session.admits_before_diagnostics(&message)
+                    && let Some(id) = turn.unconfirmed.pop_front()
+                {
+                    turn.deliver(&id).await?;
+                }
+
+                let Transport::Acp(session) = &mut turn.transport else {
+                    unreachable!("ACP was selected for this launch");
+                };
+                let events = session.events(message).await?;
+                for event in events {
+                    match event {
+                        acp::Event::Step(step) => {
+                            // Unlike stream-json, ACP has no live user_input step.
+                            // The first streamed step confirms the prompt was consumed.
+                            if let Some(id) = turn.unconfirmed.pop_front() {
+                                turn.deliver(&id).await?;
+                            }
+                            turn.on_step(&step).await?;
+                        }
+                        acp::Event::Result {
+                            mut result,
+                            diagnostic,
+                            acknowledged,
+                        } => {
+                            let structured = apply_acp_stderr(&mut result, errors).await;
+                            // A structured diagnostic must substantiate the refusal
+                            // on its own unless stderr also verified the ACP warning.
+                            let native_error = structured.verified_error();
+                            let verified_structured = native_error.is_some_and(|error| {
+                                failure::confirms_provider_failure(error)
+                                    || expired_token(Some(error), "")
+                            });
+                            let warning = match &diagnostic {
+                                Some(acp::NativeWarning::Complete(warning)) => {
+                                    Some(json!({ "short_error": warning }))
+                                }
+                                _ => None,
+                            };
+                            let warning = warning
+                                .as_ref()
+                                .filter(|error| failure::well_formed_acp_diagnostic(error));
+                            let damaged_warning = diagnostic.is_some() && warning.is_none();
+                            if damaged_warning {
+                                result["error"] = Value::Null;
+                            }
+                            if structured.damaged || damaged_warning {
+                                result["resumeHistory"] = false.into();
+                            }
+
+                            let complete = !structured.damaged
+                                && !damaged_warning
+                                && (verified_structured || warning.is_some());
+                            let error = native_error.or(warning);
+                            let finished = turn
+                                .on_result(&result, error, complete, acknowledged || complete)
+                                .await?;
+
+                            if turn.renew {
+                                return Ok(Outcome::Renew);
+                            }
+                            if finished {
+                                turn.poll_inbox(errors).await?;
+                                if turn.unanswered.is_empty() {
+                                    turn.complete().await?;
+                                    return Ok(Outcome::Complete);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1264,7 +2057,7 @@ async fn drive(
             () = cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
             _ = timer.tick() => {
                 turn.group.refresh();
-                turn.poll_inbox().await?;
+                turn.poll_inbox(errors).await?;
                 turn.sides.settle().await?;
             }
             line = lines.recv() => {
@@ -1283,16 +2076,16 @@ async fn drive(
                     };
                     turn.group.exited();
                     if first_error.is_none() {
-                        first_error = receive_provider_error(errors).await.0;
+                        first_error = receive_provider_error(errors).await.error;
                     }
                     return match &first_error {
                         Some(error) if session_not_found(error, &turn.conversation) => Err(unavailable_session()),
                         Some(error) => {
-                            turn.report_failure(Some(error), "", turn.unanswered.len() <= 1, false).await
+                            turn.report_failure(Some(error), "", turn.unanswered.len() <= 1, Refusal::Unknown).await
                         }
                         None if turn.paid_retry => report_uncertain_retry(&turn.events).await,
-                        None if matches!(turn.recovery(false), failure::Recovery::FollowUp) => {
-                            turn.report_failure(None, "", false, false).await
+                        None if matches!(turn.recovery(false, false), failure::Recovery::FollowUp) => {
+                            turn.report_failure(None, "", false, Refusal::Unknown).await
                         }
                         None => Err(Error::bad_gateway(format!("Antigravity stopped unexpectedly ({status})."))),
                     };
@@ -1305,14 +2098,20 @@ async fn drive(
                     "init" => turn.initialize(&event).await?,
                     "step_update" => turn.on_step(&event["step_update"]).await?,
                     "result" => {
-                        let (error, diagnostic_complete) = if event["result"]["status"] == "ERROR" {
+                        let diagnostic = if event["result"]["status"] == "ERROR" {
                             receive_provider_error(errors).await
                         } else {
-                            (None, true)
+                            DiagnosticRead::default()
                         };
                         // A delayed diagnostic may prohibit replay or require a longer wait.
-                        if turn.on_result(&event["result"], error.as_ref(), stdout_complete && diagnostic_complete).await? {
-                            turn.poll_inbox().await?;
+                        let complete = stdout_complete
+                            && !diagnostic.damaged
+                            && !diagnostic.timed_out;
+                        if turn
+                            .on_result(&event["result"], diagnostic.error.as_ref(), complete, true)
+                            .await?
+                        {
+                            turn.poll_inbox(errors).await?;
                             if turn.unanswered.is_empty() {
                                 turn.complete().await?;
                                 return Ok(Outcome::Complete);
@@ -1332,6 +2131,42 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_with_an_unsettled_acp_receipt_only_restores_a_new_initial_input() {
+        let mut stop = StopEvidence {
+            saving_acp_admission: true,
+            ..StopEvidence::default()
+        };
+        assert!(!stop.requires_fresh_input(false));
+        assert!(stop.requires_fresh_input(true));
+
+        stop.submitted = true;
+        assert!(stop.requires_fresh_input(false));
+        stop.saving_acp_admission = false;
+        assert!(!stop.requires_fresh_input(true));
+
+        stop.unconfirmed = true;
+        assert!(stop.requires_fresh_input(false));
+    }
+
+    #[tokio::test]
+    async fn stop_during_prompt_preparation_prevents_dispatch() {
+        let cancel = CancellationToken::new();
+        let (started, preparation_started) = tokio::sync::oneshot::channel();
+        let preparing = async {
+            started.send(()).unwrap();
+            std::future::pending::<Result<()>>().await
+        };
+        let stop = async {
+            preparation_started.await.unwrap();
+            cancel.cancel();
+        };
+
+        let (result, ()) = tokio::join!(prepare_before_stop(&cancel, preparing), stop);
+
+        assert_eq!(result.unwrap_err().message, STOPPED);
+    }
 
     #[test]
     fn tool_steps_become_conversation_items() {
@@ -1416,9 +2251,11 @@ mod tests {
     #[test]
     fn only_an_expired_access_token_is_renewed() {
         let reported = parse_agy_error(
-            r#"AGY_ERROR: {"short_error":"request failed: oauth2: token expired and refresh token is not set"}"#,
-        );
-        assert!(expired_token(reported.as_ref(), ""));
+            r#"AGY_ERROR: {"error_code":0,"short_error":"request failed: oauth2: token expired and refresh token is not set"}"#,
+        )
+        .unwrap();
+        assert!(failure::well_formed_acp_diagnostic(&reported));
+        assert!(expired_token(Some(&reported), ""));
         assert!(expired_token(
             None,
             "oauth2: token expired and refresh token is not set"

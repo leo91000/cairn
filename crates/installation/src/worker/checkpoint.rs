@@ -37,6 +37,14 @@ pub(crate) struct AntigravityProbeRetry {
     pub started: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AntigravityManualResume {
+    pub(crate) message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) attempt_id: Option<String>,
+}
+
 /// Restart state persisted once in `run_checkpoints`, serialized from this type.
 ///
 /// Unconverted chat/node boundaries still serialize these named fields. Nullable
@@ -79,6 +87,9 @@ pub struct RunCheckpoint {
     /// probe failure. It needs the prepared environment and no provider session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_probe_retry: Option<AntigravityProbeRetry>,
+    /// One explicit Resume of this Antigravity input, consumed before launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_manual_resume: Option<AntigravityManualResume>,
     /// Small durable row, loaded separately from the retained workspace.
     #[serde(skip)]
     pub progress: Option<super::progress::Progress>,
@@ -137,6 +148,9 @@ pub struct RunCheckpoint {
     /// A terminated Antigravity turn with steering can only continue with a new input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_fresh_input_for: Option<String>,
+    /// Attempt whose adapter reported its input disposition on Stop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_stop_observed_for: Option<String>,
     /// This automatic retry was admitted and may have submitted its turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_paid_turn: Option<String>,
@@ -311,6 +325,39 @@ impl Settled {
 }
 
 impl RunCheckpoint {
+    pub(crate) fn manual_antigravity_resume_pending(&self, message_id: &str) -> bool {
+        self.antigravity_manual_resume
+            .as_ref()
+            .is_some_and(|resume| resume.message_id == message_id && resume.attempt_id.is_none())
+    }
+
+    pub(crate) fn bind_manual_antigravity_resume(
+        &mut self,
+        message_id: &str,
+        attempt: &str,
+    ) -> bool {
+        let Some(resume) = self.antigravity_manual_resume.as_mut() else {
+            return false;
+        };
+        if resume.message_id != message_id || resume.attempt_id.is_some() {
+            return false;
+        }
+        resume.attempt_id = Some(attempt.to_owned());
+        true
+    }
+
+    pub(crate) fn restore_rejected_manual_antigravity_resume(&mut self) {
+        if self.start_rejected == Some(true)
+            && let Some(progress) = self.progress.as_ref()
+            && progress.runner_id.as_deref() == self.runner_id()
+            && let Some(resume) = self.antigravity_manual_resume.as_mut()
+            && resume.attempt_id.as_deref() == Some(progress.execution_id.as_str())
+            && progress.turn_id.as_deref() == Some(resume.message_id.as_str())
+        {
+            resume.attempt_id = None;
+        }
+    }
+
     pub fn reserve_observation(&mut self, attempt: &str) -> bool {
         if self.runner_id() != Some(attempt)
             || self.terminal_code.is_some()
@@ -495,6 +542,41 @@ impl RunCheckpoint {
         self.launched == Some(true)
     }
 
+    pub(super) fn antigravity_turn_never_started(&self, message: &str) -> bool {
+        // An absent checkpoint is not affirmative evidence of a rejected launch.
+        self.launched_turn
+            .as_deref()
+            .map_or(self.launched == Some(false), |turn| turn != message)
+    }
+
+    pub(super) fn authorize_antigravity_input(
+        &self,
+        plan: &mut Value,
+        has_saved_session: bool,
+    ) -> Result<()> {
+        let execution = &plan["execution"];
+        let message = execution["messageId"].as_str();
+        let manual_resume =
+            message.is_some_and(|message| self.manual_antigravity_resume_pending(message));
+        if manual_resume && !has_saved_session {
+            return Err(crate::error::Error::coded(
+                409,
+                crate::antigravity::SESSION_UNAVAILABLE_CODE,
+                "The saved Antigravity conversation is unavailable.",
+            ));
+        }
+
+        let input_never_started = (execution["recovery"] == true || manual_resume)
+            && message.is_some_and(|message| self.antigravity_turn_never_started(message));
+        if manual_resume {
+            plan["antigravityManualResume"] = true.into();
+        }
+        if input_never_started {
+            plan["antigravityInputNeverStarted"] = true.into();
+        }
+        Ok(())
+    }
+
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
         self.antigravity_probe_failed = None;
         let probe_retry = self
@@ -541,6 +623,79 @@ impl RunCheckpoint {
 
     pub(crate) fn antigravity_replay_refused_for(&self, run: &Value) -> bool {
         self.antigravity_replay_refused(antigravity_execution_id(run))
+    }
+
+    pub(super) fn fence_unobserved_antigravity_stop(&mut self, turn: Option<&str>) -> bool {
+        let Some(turn) = turn else {
+            return false;
+        };
+        // A matching Resume cannot release the supervisor's start gate
+        // until its authorization is bound, even after progress is published.
+        if self.antigravity_controller_turn.is_none()
+            || self.launched_turn.as_deref() != Some(turn)
+            || self.start_rejected == Some(true)
+            || self.manual_antigravity_resume_pending(turn)
+            || self.completed()
+            || self.antigravity_fresh_input_for.as_deref() == Some(turn)
+            || self.progress.as_ref().is_some_and(|progress| {
+                self.antigravity_stop_observed_for.as_deref()
+                    == Some(progress.execution_id.as_str())
+            })
+        {
+            return false;
+        }
+        self.antigravity_fresh_input_for = Some(turn.into());
+        true
+    }
+
+    pub(super) fn reject_unstarted_antigravity_launch(
+        &mut self,
+        execution: &str,
+        previously_launched: bool,
+    ) -> bool {
+        if self
+            .progress
+            .as_ref()
+            .is_none_or(|progress| progress.execution_id != execution)
+        {
+            return false;
+        }
+        self.start_rejected = Some(true);
+        self.launched = Some(previously_launched);
+        self.launched_turn = self.launched_turn_before.take();
+        true
+    }
+
+    pub(super) fn restore_unstarted_antigravity_stop(
+        &mut self,
+        db: &Db<'_>,
+        run_id: &str,
+        execution: &str,
+        previously_launched: bool,
+    ) -> Result<()> {
+        let turn = self.launched_turn.clone();
+        if self.reject_unstarted_antigravity_launch(execution, previously_launched)
+            && turn.is_some()
+            && self.antigravity_paid_turn == turn
+        {
+            // The automatic attempt remains spent. Its exact no-send proof
+            // restores only the owner's ability to Resume a saved session.
+            self.antigravity_paid_turn = None;
+            if !self.antigravity_replay_refused(turn.as_deref())
+                && db
+                    .run_state(run_id)?
+                    .is_some_and(|run| run.session_id.is_some())
+            {
+                db.change_run(
+                    run_id,
+                    crate::runs::RunChanges {
+                        resume_available: Some(true),
+                        ..Default::default()
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn antigravity_replay_refused_in(db: &Db<'_>, run: &Value) -> Result<bool> {
@@ -1656,6 +1811,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn antigravity_no_start_requires_manager_evidence_for_the_current_input() {
+        let mut checkpoint = RunCheckpoint::default();
+        assert!(!checkpoint.antigravity_turn_never_started("input"));
+        checkpoint.record_launch(Some("prior".into()));
+        assert!(checkpoint.antigravity_turn_never_started("input"));
+        assert!(!checkpoint.antigravity_turn_never_started("prior"));
+        checkpoint.record_launch(Some("input".into()));
+        assert!(!checkpoint.antigravity_turn_never_started("input"));
+
+        checkpoint.launched = Some(false);
+        checkpoint.launched_turn = checkpoint.launched_turn_before.take();
+        assert!(checkpoint.antigravity_turn_never_started("input"));
+    }
+
+    #[test]
     fn round_trips_named_checkpoint_fields_and_preserves_null_versus_absent() {
         let stored = json!({
             "launched": true,
@@ -2137,5 +2307,84 @@ mod tests {
         checkpoint.account_pause("attempt", 30_000);
         assert_eq!(checkpoint.deadline(), None);
         assert!(!checkpoint.expired());
+    }
+
+    #[test]
+    fn manual_antigravity_resume_can_prove_input_unsent_before_recovery_is_recorded() {
+        let mut saved = RunCheckpoint {
+            launched: Some(true),
+            launched_turn: Some("previous".into()),
+            antigravity_manual_resume: Some(AntigravityManualResume {
+                message_id: "message".into(),
+                attempt_id: None,
+            }),
+            ..Default::default()
+        };
+        let plan = |message| serde_json::json!({ "execution": { "messageId": message, "recovery": false } });
+
+        let mut manual = plan("message");
+        saved
+            .authorize_antigravity_input(&mut manual, true)
+            .unwrap();
+        assert_eq!(manual["antigravityManualResume"], true);
+        assert_eq!(manual["antigravityInputNeverStarted"], true);
+        let error = saved
+            .authorize_antigravity_input(&mut plan("message"), false)
+            .unwrap_err();
+        assert_eq!(
+            error.code.as_deref(),
+            Some(crate::antigravity::SESSION_UNAVAILABLE_CODE)
+        );
+
+        let mut other = plan("other");
+        saved.authorize_antigravity_input(&mut other, true).unwrap();
+        assert!(other["antigravityManualResume"].is_null());
+        assert!(other["antigravityInputNeverStarted"].is_null());
+
+        saved.launched_turn = Some("message".into());
+        let mut started = plan("message");
+        saved
+            .authorize_antigravity_input(&mut started, true)
+            .unwrap();
+        assert_eq!(started["antigravityManualResume"], true);
+        assert!(started["antigravityInputNeverStarted"].is_null());
+    }
+
+    #[test]
+    fn manual_antigravity_resume_requires_a_matching_no_start_proof_to_rearm() {
+        let progress = |attempt: &str| {
+            super::super::progress::Progress::launched(
+                attempt.into(),
+                Some("runner".into()),
+                None,
+                Some("message".into()),
+                0,
+            )
+        };
+        let mut saved = RunCheckpoint {
+            antigravity_manual_resume: Some(AntigravityManualResume {
+                message_id: "message".into(),
+                attempt_id: None,
+            }),
+            runner_id: Some(Some("runner".into())),
+            ..Default::default()
+        };
+        assert!(saved.manual_antigravity_resume_pending("message"));
+        assert!(!saved.bind_manual_antigravity_resume("another-message", "attempt"));
+        assert!(saved.bind_manual_antigravity_resume("message", "attempt"));
+        assert!(!saved.bind_manual_antigravity_resume("message", "another-attempt"));
+
+        saved.progress = Some(progress("attempt"));
+        saved.restore_rejected_manual_antigravity_resume();
+        assert!(!saved.manual_antigravity_resume_pending("message"));
+
+        saved.start_rejected = Some(true);
+        saved.progress = Some(progress("another-attempt"));
+        saved.restore_rejected_manual_antigravity_resume();
+        assert!(!saved.manual_antigravity_resume_pending("message"));
+
+        saved.progress = Some(progress("attempt"));
+        saved.restore_rejected_manual_antigravity_resume();
+        assert!(saved.manual_antigravity_resume_pending("message"));
     }
 }

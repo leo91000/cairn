@@ -27,6 +27,10 @@ impl Execution<'_> {
         launch: &mut Launch,
     ) -> Result<()> {
         use crate::background_jobs::protocol::{Event, Request};
+        let antigravity = self.provider == Provider::Antigravity;
+        if antigravity && self.cancel.is_cancelled() {
+            return Err(Error::conflict("Execution stopped before launch."));
+        }
         let saved = self.checkpoint.snapshot().await;
         let held = saved
             .held_environment
@@ -58,26 +62,45 @@ impl Execution<'_> {
         let turn = launched_turn(self.run);
         self.checkpoint
             .update(|c| {
-                c.launched_turn_before = c.launched_turn.take();
-                c.launched_turn = turn;
+                c.record_launch(turn);
             })
             .await?;
         if paid_retry {
             self.mark_paid_retry_started().await?;
         }
-        match super::super::held::request(
-            self.s,
-            self.run,
-            &Request::ResumeTurn {
-                request_id: format!("turn-{}", self.turn),
-                turn_id: self.turn.clone(),
-                plan,
-            },
-        )
-        .await?
-        {
-            Event::Accepted { .. } => {}
-            Event::Refused { message, .. } => {
+        let request_id = format!("turn-{}", self.turn);
+        let request = Request::ResumeTurn {
+            request_id: request_id.clone(),
+            turn_id: self.turn.clone(),
+            plan,
+        };
+        let response = if antigravity {
+            let mut attempted = false;
+            let response = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => None,
+                result = super::super::held::request_tracking_dispatch(
+                    self.s, self.run, &request, &mut attempted,
+                ) => Some(result),
+            };
+            match response {
+                Some(Ok(event)) => Some(event),
+                Some(Err(_)) if self.cancel.is_cancelled() => None,
+                Some(Err(error)) => return Err(error),
+                None if attempted => None,
+                None => Some(Event::Refused {
+                    request_id,
+                    message: "Execution stopped before launch.".into(),
+                }),
+            }
+        } else {
+            Some(super::super::held::request(self.s, self.run, &request).await?)
+        };
+        match response {
+            // Once the request may have left the manager, a read-only relay
+            // can still collect that turn during Stop without launching one.
+            None | Some(Event::Accepted { .. }) => {}
+            Some(Event::Refused { message, .. }) => {
                 let id = self.id.clone();
                 let has_session = self.run["sessionId"].is_string();
                 self.checkpoint
@@ -214,6 +237,11 @@ impl Execution<'_> {
         )?;
         chat["runId"] = self.id.clone().into();
         chat["attemptId"] = self.attempt_id.clone().into();
+        if self.provider == Provider::Antigravity {
+            self.checkpoint
+                .read(|saved| saved.authorize_antigravity_input(&mut chat, resume.is_some()))
+                .await?;
+        }
         if chat["antigravityRetryAuthorized"] == false
             && chat["antigravityRetryAttempt"].is_number()
         {
@@ -573,6 +601,7 @@ impl Execution<'_> {
         launch: Launch,
         log_total: &mut usize,
         paid_retry: bool,
+        manual_antigravity_resume: bool,
     ) -> Result<Exit> {
         let attempt = output::Attempt {
             previously_launched: self.checkpoint.read(RunCheckpoint::launched).await,
@@ -588,10 +617,49 @@ impl Execution<'_> {
             Provider::Antigravity => (None, controller_turn.cloned()),
             _ => (None, None),
         };
+        let retained_stop = if self.retained
+            && let Some(turn) = antigravity_turn.as_deref()
+        {
+            crate::validation::uuid(turn)?;
+            let runner = launch
+                .args
+                .get(1)
+                .ok_or_else(|| Error::conflict("Missing retained runner identity."))?;
+            let url = workspace
+                .env
+                .get("RUNNER_URL")
+                .ok_or_else(|| Error::conflict("Missing retained runner URL."))?;
+            let token = workspace
+                .env
+                .get("RUNNER_TOKEN")
+                .ok_or_else(|| Error::conflict("Missing retained runner credential."))?;
+            Some(
+                self.s
+                    .http
+                    .delete(format!("{url}/runs/{runner}?turn={turn}"))
+                    .bearer_auth(token),
+            )
+        } else {
+            None
+        };
         workspace.authorization.recheck().await?;
         let mut relay_env = workspace.env.clone();
         relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
         relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
+        relay_env.remove(crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV);
+        relay_env.remove(crate::runner::RETAINED_ANTIGRAVITY_RELAY_ENV);
+        if retained_stop.is_some() {
+            relay_env.insert(
+                crate::runner::RETAINED_ANTIGRAVITY_RELAY_ENV.into(),
+                "1".into(),
+            );
+        }
+        if self.provider == Provider::Antigravity && workspace.isolated() {
+            relay_env.insert(
+                crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV.into(),
+                "1".into(),
+            );
+        }
         if codex_turn.is_some() {
             relay_env.insert(crate::runner::MANAGED_CODEX_RUN_ENV.into(), self.id.clone());
             relay_env.insert(
@@ -626,7 +694,9 @@ impl Execution<'_> {
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
                     c.codex_close_lease_until = None;
-                    c.record_launch(launched_turn.clone());
+                    if !self.retained {
+                        c.record_launch(launched_turn.clone());
+                    }
                     c.start_rejected = Some(false);
                     c.native_preparation_refused_at = None;
                     c.output_interrupted = None;
@@ -649,12 +719,14 @@ impl Execution<'_> {
                 },
             )
             .await?;
-        if self.stopping() {
+        if self.stopping() && !(retained_stop.is_some() && self.cancel.is_cancelled()) {
             child.stop().await;
+            self.record_unstarted_relay(attempt).await?;
             return Err(Error::conflict("Execution stopped before launch."));
         }
         if let Err(error) = workspace.authorization.recheck().await {
             child.stop().await;
+            self.record_unstarted_relay(attempt).await?;
             return Err(error);
         }
         let stdout = child.child.stdout.take().unwrap();
@@ -676,6 +748,22 @@ impl Execution<'_> {
             }
         }));
         let start = async {
+            if manual_antigravity_resume {
+                let message = text(&self.run["chatExecution"], "messageId");
+                let mut bound = false;
+                self.checkpoint
+                    .update_and_publish_if(
+                        |saved| {
+                            bound = saved.bind_manual_antigravity_resume(message, &self.attempt_id);
+                            bound
+                        },
+                        |_| Ok(()),
+                    )
+                    .await?;
+                if !bound {
+                    return Err(Error::conflict("Antigravity Resume authorization changed."));
+                }
+            }
             if paid_retry && !self.retained {
                 self.mark_paid_retry_started().await?;
             }
@@ -694,6 +782,7 @@ impl Execution<'_> {
             log_total,
             attempt,
             observed.then_some(reports),
+            retained_stop,
         ))
         .instrument(span)
         .await;
@@ -703,6 +792,25 @@ impl Execution<'_> {
         }
         close_output_readers(out, err, result.is_err()).await;
         result
+    }
+
+    async fn record_unstarted_relay(&self, attempt: output::Attempt) -> Result<()> {
+        // A retained turn can already be running remotely before the local
+        // supervisor receives its start signal for the relay.
+        if attempt.antigravity_adapter && !self.retained {
+            self.checkpoint
+                .update_and_publish_if(
+                    |saved| {
+                        saved.reject_unstarted_antigravity_launch(
+                            &self.attempt_id,
+                            attempt.previously_launched,
+                        )
+                    },
+                    |_| Ok(()),
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn mark_paid_retry_started(&self) -> Result<()> {
@@ -775,6 +883,7 @@ impl Execution<'_> {
         log_total: &mut usize,
         attempt: output::Attempt,
         mut reports: Option<output::Reports>,
+        mut retained_stop: Option<reqwest::RequestBuilder>,
     ) -> Result<Exit> {
         let s = self.s;
         let cancel = self.cancel;
@@ -794,7 +903,40 @@ impl Execution<'_> {
             tokio::select! {
                 () = cancel.cancelled(), if running => {
                     self.revoke_output_scope();
-                    child.stop().await;
+                    if attempt.antigravity_adapter {
+                        // Keep the worker's bounded output channel open while
+                        // the relay drains the controller's last frames.
+                        let stop = async {
+                            if let Some(request) = retained_stop.take() {
+                                // The retained provider may already be running.
+                                // Cancel it here while the read-only relay starts
+                                // and collects the exact turn's final frames.
+                                let result = tokio::time::timeout(crate::runner::ANTIGRAVITY_STOP_DRAIN, async {
+                                    tokio::join!(request.send(), child.child.wait())
+                                }).await;
+                                if matches!(result, Ok((_, Ok(_)))) {
+                                    return;
+                                }
+                            }
+                            child.stop().await;
+                        };
+                        tokio::pin!(stop);
+                        loop {
+                            tokio::select! {
+                                () = &mut stop => break,
+                                event = events.recv(), if open => match event {
+                                    Some(output) => {
+                                        exit.exhausted |= self.record_relay_output(
+                                            &output, attempt, log_total, &mut activity,
+                                        ).await?;
+                                    }
+                                    None => open = false,
+                                },
+                            }
+                        }
+                    } else {
+                        child.stop().await;
+                    }
                     exit.code = Some(STOPPED);
                 }
                 () = s.shutdown.cancelled(), if running => {
@@ -1195,6 +1337,19 @@ impl Execution<'_> {
                     status
                 };
                 patch.status = Some(status);
+                if status == RunStatus::Cancelled
+                    && let Some(mut saved) = RunCheckpoint::load_in(db, &id)?
+                    && saved.fence_unobserved_antigravity_stop(
+                        super::super::checkpoint::antigravity_execution_id(&current),
+                    )
+                {
+                    saved.store_in(db, &id)?;
+                    let message =
+                        format!("Run stopped. {}", crate::antigravity::FRESH_INPUT_MESSAGE);
+                    patch.resume_available = Some(false);
+                    patch.summary = Some(message.clone());
+                    patch.error = Some(Some(message));
+                }
                 if status == RunStatus::Succeeded {
                     crate::chats::keep_reply_after_compaction(&current, &mut patch)?;
                 }

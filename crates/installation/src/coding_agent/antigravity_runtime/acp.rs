@@ -1,0 +1,1261 @@
+use super::{GEMINI, GOOGLE_CLOUD, hook::Mode, turn};
+use crate::{
+    attachments,
+    coding_agent::acp::{Client, Message, PreparedRequest, RequestResult, SESSION_ID_MISMATCH},
+    error::{Error, Result},
+    rpc::jsonrpc::{self, ErrorObject},
+    validation::text,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use regex::bytes::Regex;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Component, Path},
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
+use tokio::{
+    process::{Child, ChildStdin},
+    sync::Notify,
+};
+
+const EXECUTOR_WARNING: &str = "\n⚠ agent executor error: ";
+// agy 1.5.21 limits the raw worker record, including its header and newline.
+const WORKER_RECORD_LIMIT: usize = 15_000;
+const MAX_TOOL_STATE_BYTES: usize = 32 * 1024 * 1024;
+
+static WORKER_LOG_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^[IWEF][0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+ +[0-9]+ ([^:\s]+):[0-9]+\] ",
+    )
+    .expect("valid Antigravity worker log header")
+});
+
+pub(super) fn args(mode: Mode) -> Vec<String> {
+    let mut args: Vec<_> = [
+        "acp",
+        "--process-per-session",
+        "--disable-telemetry",
+        "--log-file",
+        "/dev/stderr",
+    ]
+    .map(str::to_owned)
+    .into();
+    if mode != Mode::Side {
+        // The native hook enforces the Plan allowlist even when agy skips its
+        // own consent prompts. Cairn's MCP endpoint also enforces turn scope.
+        args.push("--dangerously-skip-permissions".into());
+    }
+    args
+}
+
+pub(super) enum Event {
+    Step(Value),
+    Result {
+        result: Value,
+        diagnostic: Option<NativeWarning>,
+        acknowledged: bool,
+    },
+}
+
+pub(super) enum NativeWarning {
+    Complete(String),
+    Incomplete,
+}
+
+#[derive(Default)]
+pub(super) struct CancellationDrain {
+    pub admitted: bool,
+    pub steps: Vec<Value>,
+    pub overflow_steps: HashMap<i64, OverflowStep>,
+    pub overflow_files: VecDeque<(i64, Value, usize)>,
+    bytes: usize,
+    file_bytes: usize,
+}
+
+pub(super) struct InterruptedPrompt {
+    pub answer: Option<(i64, String)>,
+    pub cancelled_tools: Vec<Value>,
+}
+
+pub(super) struct OverflowStep {
+    pub step: Value,
+    pub compact: bool,
+}
+
+impl CancellationDrain {
+    fn record_step(&mut self, mut step: Value) {
+        self.admitted = true;
+        let kind = text(&step, "step_type");
+        if matches!(kind, "agent_response" | "checkpoint") {
+            // Prompt.answer already contains answer chunks. Checkpoints only
+            // establish admission and have no visible activity.
+            return;
+        }
+        let index = step["step_index"].as_i64();
+        let terminal_tool =
+            kind == "tool" && matches!(text(&step, "state"), "DONE" | "ERROR" | "CANCELLED");
+        let file_change = kind == "file_change";
+        let bytes = step.to_string().len();
+        if file_change
+            && let Some(index) = index
+            && let Some(position) = self
+                .overflow_files
+                .iter()
+                .position(|(id, _, _)| *id == index)
+        {
+            let (_, _, old_size) = self.overflow_files.remove(position).unwrap();
+            self.file_bytes -= old_size;
+        }
+        if self.steps.len() < 256 && self.bytes + bytes <= 8 * 1024 * 1024 {
+            if let Some(index) = index {
+                self.overflow_steps.remove(&index);
+            }
+            self.steps.push(step);
+            self.bytes += bytes;
+        } else if file_change
+            && let Some(index) = index
+            && bytes <= MAX_TOOL_STATE_BYTES
+        {
+            // File projections contain paths only. Keep the latest full path
+            // set per item and evict old projections only at the aggregate cap.
+            while self.file_bytes + bytes > MAX_TOOL_STATE_BYTES {
+                let (_, _, old_size) = self.overflow_files.pop_front().unwrap();
+                self.file_bytes -= old_size;
+            }
+            self.overflow_files.push_back((index, step, bytes));
+            self.file_bytes += bytes;
+        } else if terminal_tool && let Some(index) = index {
+            // Keep one bounded terminal tool snapshot per item.
+            let compact = bytes > 2048;
+            if compact {
+                compact_stop_tool(&mut step);
+            }
+            self.overflow_steps
+                .insert(index, OverflowStep { step, compact });
+        }
+    }
+}
+
+fn compact_stop_tool(step: &mut Value) {
+    if step["tool_name"].to_string().len() > 256 {
+        step["tool_name"] = "Antigravity tool".into();
+    }
+    let info = &mut step["tool_info"];
+    if info["parameters"].to_string().len() > 1024 {
+        info["parameters"] = json!({});
+    }
+    info["output"] = Value::Null;
+    info["error"] = Value::Null;
+}
+
+/// Translates Antigravity's ACP events into native steps for the same Cairn
+/// receipt, delivery and provider-diagnostic handling as the headless adapter.
+pub(super) struct Session {
+    client: Client<ChildStdin>,
+    pub id: String,
+    pending: Option<Prompt>,
+    next_step: i64,
+    stderr: Arc<WorkerStderr>,
+}
+
+/// The subprocess stderr pipe corroborates native warnings rendered into ACP
+/// text. Workload files and uncorroborated model output carry no authority.
+#[derive(Default)]
+pub(super) struct WorkerStderr {
+    capture: Mutex<StderrLines>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct StderrLines {
+    lines: VecDeque<Vec<u8>>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct WorkerErrorCount {
+    complete: usize,
+    capped: usize,
+}
+
+type WorkerErrors = HashMap<Vec<u8>, WorkerErrorCount>;
+
+impl WorkerStderr {
+    pub fn record(&self, line: &[u8]) {
+        const LIMIT: usize = 128 * 1024;
+        if line.trim_ascii_start().starts_with(b"AGY_ERROR:") {
+            return;
+        }
+        let size = line.len();
+        let mut capture = self.capture.lock().unwrap();
+        while capture.bytes.saturating_add(size) > LIMIT {
+            let Some(discarded) = capture.lines.pop_front() else {
+                return;
+            };
+            capture.bytes -= discarded.len();
+        }
+        capture.lines.push_back(line.to_vec());
+        capture.bytes += size;
+        self.changed.notify_one();
+    }
+
+    fn reset(&self) {
+        *self.capture.lock().unwrap() = StderrLines::default();
+    }
+
+    fn errors(&self) -> WorkerErrors {
+        let log: Vec<u8> = self
+            .capture
+            .lock()
+            .unwrap()
+            .lines
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let mut errors = HashMap::new();
+        collect_worker_errors(&log, &mut errors);
+        errors
+    }
+
+    async fn executor_errors(&self, text: &[DeferredText], wait: Duration) -> WorkerErrors {
+        let mut expected = HashMap::<&str, usize>::new();
+        for chunk in text {
+            if let DeferredText::Warning(delta) = chunk
+                && let Some(warning) = executor_warning(delta)
+            {
+                *expected.entry(warning).or_default() += 1;
+            }
+        }
+        // The two subprocess pipes are drained independently. A reply can
+        // arrive just before the corresponding stderr records are read.
+        tokio::time::timeout(wait, async {
+            loop {
+                let changed = self.changed.notified();
+                let errors = self.errors();
+                if expected.iter().all(|(warning, count)| {
+                    errors
+                        .get(warning.as_bytes())
+                        .is_some_and(|seen| seen.complete + seen.capped >= *count)
+                }) {
+                    return errors;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| self.errors())
+    }
+}
+
+struct Prompt {
+    id: u64,
+    answer: String,
+    answer_step: i64,
+    tools: HashMap<String, ToolCall>,
+    active_tool_bytes: usize,
+    terminal_tool_bytes: usize,
+    deferred_text: Vec<DeferredText>,
+    deferred_bytes: usize,
+}
+
+impl Prompt {
+    fn settle_tools(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.tools)
+            .into_values()
+            .filter_map(|mut tool| {
+                if matches!(
+                    text(&tool.fields, "status"),
+                    "completed" | "failed" | "cancelled"
+                ) {
+                    return None;
+                }
+                tool.fields["status"] = "cancelled".into();
+                Some(tool_step(tool.index, &tool.fields))
+            })
+            .collect()
+    }
+}
+
+struct ToolCall {
+    index: i64,
+    fields: Value,
+    bytes: usize,
+    retained_details: bool,
+    file_changes: Option<[u8; 32]>,
+}
+
+enum DeferredText {
+    Literal(String),
+    Warning(String),
+}
+
+impl Session {
+    pub async fn open(
+        child: &mut Child,
+        plan: &Value,
+        credentials: &Value,
+        mode: Mode,
+        previous: &str,
+        stderr: Arc<WorkerStderr>,
+    ) -> Result<Self> {
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::bad_gateway("Missing Antigravity input pipe."))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::bad_gateway("Missing Antigravity output pipe."))?;
+        let mut client = Client::new(stdin, stdout, |method, params| async move {
+            reject_request(&method, &params)
+        });
+        client.initialize(&json!({})).await?;
+        // A consumer lease is already written to the private native HOME.
+        // Calling authenticate for it would start a fresh browser sign-in.
+        let auth_method = match text(credentials, "kind") {
+            GEMINI => Some("gemini-api-key"),
+            GOOGLE_CLOUD => Some("agent-platform"),
+            _ => None,
+        };
+        if let Some(method) = auth_method {
+            client
+                .call("authenticate", json!({ "methodId": method }))
+                .await?;
+        }
+        let cwd = Path::new(text(plan, "cwd"));
+        let session = client
+            // The private native MCP configuration preserves enabledTools as well
+            // as headers. ACP's MCP server descriptors carry connection details.
+            // Cairn already has the conversation history.
+            .open(cwd, (!previous.is_empty()).then_some(previous), json!([]), |_| {})
+            .await
+            .map_err(|error| match error.code.as_deref() {
+                Some("acp_-32000") => Error::conflict(
+                    "Antigravity could not use this account. Reconnect it or update its credentials in Connections.",
+                ),
+                Some("acp_-32002" | SESSION_ID_MISMATCH) if !previous.is_empty() => turn::unavailable_session(),
+                _ => error,
+            })?;
+        let id = turn::conversation_id(text(&session, "sessionId"))?.to_owned();
+        let model = text(plan, "antigravityModel");
+        if !super::valid_slug(model) {
+            return Err(Error::bad("Choose an Antigravity model."));
+        }
+        let model_unavailable = || {
+            Error::conflict(
+                "The Antigravity ACP session does not offer the requested model or reasoning level.",
+            )
+        };
+        if let Some(models) = session["models"]["availableModels"].as_array()
+            && !models.is_empty()
+            && !models.iter().any(|entry| entry["modelId"] == model)
+        {
+            return Err(model_unavailable());
+        }
+        if model != text(&session["models"], "currentModelId") {
+            client
+                .call(
+                    "session/set_model",
+                    json!({ "sessionId": id, "modelId": model }),
+                )
+                .await
+                .map_err(|_| model_unavailable())?;
+        }
+        let mode = if mode == Mode::Plan {
+            "plan"
+        } else {
+            "default"
+        };
+        if mode != text(&session["modes"], "currentModeId") {
+            client
+                .call(
+                    "session/set_mode",
+                    json!({ "sessionId": id, "modeId": mode }),
+                )
+                .await?;
+        }
+        Ok(Self {
+            client,
+            id,
+            pending: None,
+            next_step: 0,
+            stderr,
+        })
+    }
+
+    pub async fn prepare_prompt(
+        &mut self,
+        body: &str,
+        attachments: &Value,
+        inbox: &Path,
+    ) -> Result<PreparedRequest> {
+        if self.pending.is_some() {
+            return Err(Error::conflict(
+                "Antigravity already has an active ACP prompt.",
+            ));
+        }
+        let input = attachments::input(body, attachments, inbox);
+        let mut prompt = Vec::new();
+        for part in input.as_array().into_iter().flatten() {
+            if part["type"] == "text" {
+                let mut value = text(part, "text").to_owned();
+                if prompt.is_empty() && value.trim_start().starts_with('/') {
+                    // ACP accepts native slash commands. Cairn chat messages
+                    // remain user text, including in protected plan turns.
+                    value = format!("User message:\n{value}");
+                }
+                if !value.is_empty() {
+                    prompt.push(json!({ "type": "text", "text": value }));
+                }
+            }
+        }
+        if self.client.accepts_images() {
+            let mut remaining = attachments::MAX_FILE;
+            for attachment in attachments.as_array().into_iter().flatten() {
+                if let Some((image, size)) = image_block(attachment, inbox, remaining).await {
+                    remaining -= size;
+                    prompt.push(image);
+                }
+            }
+        }
+        if prompt.is_empty() {
+            return Err(Error::bad("Give Antigravity a message or attachment."));
+        }
+        self.client.prepare_prompt(&self.id, prompt)
+    }
+
+    pub async fn dispatch(&mut self, prompt: PreparedRequest) -> Result<()> {
+        self.stderr.reset();
+        let id = self.client.dispatch(prompt).await?;
+        self.next_step += 1;
+        self.pending = Some(Prompt {
+            id,
+            answer: String::new(),
+            answer_step: self.next_step,
+            tools: HashMap::new(),
+            active_tool_bytes: 0,
+            terminal_tool_bytes: 0,
+            deferred_text: Vec::new(),
+            deferred_bytes: 0,
+        });
+        Ok(())
+    }
+
+    pub async fn cancel(&mut self, drain: &mut CancellationDrain) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let prompt_id = pending.id;
+        let mut writable = self.client.cancel(&self.id).await.is_ok();
+        // Let agy commit its interrupted session before the owner stops it.
+        // Its stdout can still contain replies after it closes stdin.
+        while let Ok(Some(message)) = self.client.receive().await {
+            match message {
+                Message::Reply { id, result } if id == prompt_id => {
+                    // This proof is independent of stderr and survives a slow
+                    // or missing diagnostic record.
+                    if let Ok(result) = result
+                        && let Ok((_, _, acknowledged)) = prompt_stop(&result)
+                    {
+                        drain.admitted |= acknowledged;
+                    }
+                    return;
+                }
+                Message::Request { id, method, params } if writable => {
+                    let reply = if method == "session/request_permission" {
+                        let result = Ok(json!({ "outcome": { "outcome": "cancelled" } }));
+                        self.client.reply(id, result).await
+                    } else {
+                        self.client.respond(id, method, params).await
+                    };
+                    writable = reply.is_ok();
+                }
+                Message::Request { .. } => {}
+                message => {
+                    let Ok(events) = self.events(message).await else {
+                        return;
+                    };
+                    for event in events {
+                        if let Event::Step(step) = event {
+                            drain.record_step(step);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn finish_interrupted_prompt(&mut self) -> Option<InterruptedPrompt> {
+        let mut prompt = self.pending.take()?;
+        let (delta, _) = self
+            .flush_deferred_text(&mut prompt, Duration::from_millis(100))
+            .await;
+        prompt.answer.push_str(&delta);
+        let cancelled_tools = prompt.settle_tools();
+        let answer = (!prompt.answer.is_empty()).then_some((prompt.answer_step, prompt.answer));
+        Some(InterruptedPrompt {
+            answer,
+            cancelled_tools,
+        })
+    }
+
+    async fn flush_deferred_text(
+        &mut self,
+        prompt: &mut Prompt,
+        wait: Duration,
+    ) -> (String, Option<NativeWarning>) {
+        if prompt.deferred_text.is_empty() {
+            return (String::new(), None);
+        }
+        let mut errors = self
+            .stderr
+            .executor_errors(&prompt.deferred_text, wait)
+            .await;
+        let mut refusal = None;
+        // A terminal warning follows model text. One observed log record
+        // corroborates one chunk, even for identical text.
+        for chunk in prompt.deferred_text.iter_mut().rev() {
+            if let DeferredText::Warning(delta) = chunk
+                && let Some(warning) = executor_warning(delta)
+                && let Some(matched) = take_worker_warning(&mut errors, warning)
+            {
+                refusal = Some(match refusal {
+                    None => matched,
+                    Some(_) => NativeWarning::Incomplete,
+                });
+                delta.clear();
+            }
+        }
+        let text = std::mem::take(&mut prompt.deferred_text)
+            .into_iter()
+            .map(|chunk| match chunk {
+                DeferredText::Literal(delta) | DeferredText::Warning(delta) => delta,
+            })
+            .collect();
+        (text, refusal)
+    }
+
+    pub async fn receive(&mut self) -> Result<Option<Message>> {
+        self.client.receive().await
+    }
+
+    pub fn admits_before_diagnostics(&self, message: &Message) -> bool {
+        let Message::Reply {
+            id,
+            result: Ok(result),
+        } = message
+        else {
+            return false;
+        };
+        self.pending.as_ref().is_some_and(|prompt| prompt.id == *id)
+            && explicit_terminal_stop(result)
+    }
+
+    pub async fn events(&mut self, message: Message) -> Result<Vec<Event>> {
+        match message {
+            Message::Request { id, method, params } => {
+                self.client.respond(id, method, params).await?;
+            }
+            Message::Update {
+                session_id,
+                mut update,
+                metadata,
+            } if session_id == self.id => {
+                drop(metadata);
+                let Some(prompt) = &mut self.pending else {
+                    return Ok(Vec::new());
+                };
+                let step = match text(&update, "sessionUpdate") {
+                    "agent_message_chunk" => {
+                        let content = &update["content"];
+                        let kind = content["type"]
+                            .as_str()
+                            .filter(|kind| !kind.is_empty())
+                            .ok_or_else(|| {
+                                Error::bad_gateway(
+                                    "Antigravity returned an invalid ACP message chunk.",
+                                )
+                            })?;
+                        if kind != "text" {
+                            // Cairn renders text here, but any returned content
+                            // establishes activity before a terminal refusal.
+                            return Ok(vec![Event::Step(json!({ "step_type": "checkpoint" }))]);
+                        }
+                        let delta = content["text"].as_str().ok_or_else(|| {
+                            Error::bad_gateway("Antigravity returned an invalid ACP text chunk.")
+                        })?;
+                        if delta.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        if prompt
+                            .answer
+                            .len()
+                            .saturating_add(prompt.deferred_bytes)
+                            .saturating_add(delta.len())
+                            > turn::ANSWER_LIMIT
+                        {
+                            return Err(Error::bad_gateway(
+                                "Antigravity response exceeded the supported limit.",
+                            ));
+                        }
+                        let warning = executor_warning(delta).is_some();
+                        if !prompt.deferred_text.is_empty() || warning {
+                            // Keep succeeding text in order until the worker
+                            // log can distinguish answer text from a refusal.
+                            prompt.deferred_bytes += delta.len();
+                            if warning {
+                                prompt
+                                    .deferred_text
+                                    .push(DeferredText::Warning(delta.into()));
+                            } else if let Some(DeferredText::Literal(previous)) =
+                                prompt.deferred_text.last_mut()
+                            {
+                                previous.push_str(delta);
+                            } else {
+                                prompt
+                                    .deferred_text
+                                    .push(DeferredText::Literal(delta.into()));
+                            }
+                            return if warning {
+                                Ok(Vec::new())
+                            } else {
+                                // Literal text proves admission even while its
+                                // display waits behind a possible diagnostic.
+                                Ok(vec![Event::Step(json!({ "step_type": "checkpoint" }))])
+                            };
+                        }
+                        prompt.answer.push_str(delta);
+                        answer_step(prompt.answer_step, "ACTIVE", delta)
+                    }
+                    "tool_call" | "tool_call_update" => {
+                        let id = text(&update, "toolCallId");
+                        if id.is_empty() || id.len() > 256 {
+                            return Err(Error::bad_gateway(
+                                "Antigravity returned an invalid tool call ID.",
+                            ));
+                        }
+                        if prompt.tools.len() >= 16_384 && !prompt.tools.contains_key(id) {
+                            return Err(Error::bad_gateway(
+                                "Antigravity returned too many tool calls.",
+                            ));
+                        }
+                        let tool = prompt.tools.entry(id.into()).or_insert_with(|| {
+                            self.next_step += 1;
+                            ToolCall {
+                                index: self.next_step,
+                                fields: json!({}),
+                                bytes: 0,
+                                retained_details: true,
+                                file_changes: None,
+                            }
+                        });
+                        let call = &mut tool.fields;
+                        let was_terminal =
+                            matches!(text(call, "status"), "completed" | "failed" | "cancelled");
+                        if was_terminal {
+                            update["status"] = call["status"].clone();
+                            if !updates_tool_activity(&update) || !tool.retained_details {
+                                // Keep the last complete projection when there is
+                                // not enough retained state to merge a sparse update.
+                                if update["kind"].is_null() && call["kind"] == "delete" {
+                                    update["kind"] = "delete".into();
+                                }
+                                return Ok(file_changes(
+                                    tool.index,
+                                    &update,
+                                    &mut tool.file_changes,
+                                )
+                                .into_iter()
+                                .map(Event::Step)
+                                .collect());
+                            }
+                            prompt.terminal_tool_bytes -= tool.bytes;
+                        } else {
+                            prompt.active_tool_bytes -= tool.bytes;
+                        }
+                        for (name, value) in update.as_object().into_iter().flatten() {
+                            if !value.is_null() {
+                                call[name] = value.clone();
+                            }
+                        }
+                        let terminal =
+                            matches!(text(call, "status"), "completed" | "failed" | "cancelled");
+                        if !terminal {
+                            tool.bytes = call.to_string().len();
+                            prompt.active_tool_bytes += tool.bytes;
+                            if prompt.active_tool_bytes > MAX_TOOL_STATE_BYTES {
+                                return Err(Error::bad_gateway(
+                                    "Antigravity returned too much active tool data.",
+                                ));
+                            }
+                        }
+
+                        let step = tool_step(tool.index, call);
+                        let changes = if !was_terminal || update["content"].is_array() {
+                            file_changes(tool.index, call, &mut tool.file_changes)
+                        } else {
+                            None
+                        };
+                        if terminal {
+                            let metadata = completed_tool_metadata(call, &step);
+                            let bytes = metadata.to_string().len();
+                            tool.retained_details =
+                                prompt.terminal_tool_bytes + bytes <= MAX_TOOL_STATE_BYTES;
+                            if tool.retained_details {
+                                *call = metadata;
+                                tool.bytes = bytes;
+                                prompt.terminal_tool_bytes += bytes;
+                            } else {
+                                let kind = if call["kind"] == "delete" {
+                                    "delete"
+                                } else {
+                                    ""
+                                };
+                                *call = json!({ "status": call["status"].take(), "kind": kind });
+                                tool.bytes = 0;
+                            }
+                        }
+                        return Ok(std::iter::once(step)
+                            .chain(changes)
+                            .map(Event::Step)
+                            .collect());
+                    }
+                    // A thought is evidence of execution but is not user output.
+                    "agent_thought_chunk" => json!({ "step_type": "checkpoint" }),
+                    _ => return Ok(Vec::new()),
+                };
+                return Ok(vec![Event::Step(step)]);
+            }
+            Message::Reply { id, result } => {
+                if self.pending.as_ref().is_none_or(|prompt| prompt.id != id) {
+                    return Err(Error::bad_gateway(
+                        "Antigravity returned an unexpected ACP response.",
+                    ));
+                }
+                if let Err(error) = &result {
+                    match error.code {
+                        -32002
+                            if error
+                                .data
+                                .as_ref()
+                                .and_then(|data| data["sessionId"].as_str())
+                                .is_none_or(|session| session == self.id) =>
+                        {
+                            return Err(turn::unavailable_session());
+                        }
+                        -32600 | -32601 | -32602 | -32000 | -32002 => {
+                            return Err(Error::bad_gateway(
+                                "Antigravity rejected the ACP prompt request.",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let (status, error, acknowledged) = match &result {
+                    Ok(result) => prompt_stop(result)?,
+                    // JSON-RPC error messages are not native provider diagnostics.
+                    Err(_) => ("ERROR", "", false),
+                };
+                let explicit_stop = result.as_ref().is_ok_and(explicit_terminal_stop);
+                // Keep the pending tool state available if validating the reply fails.
+                let mut prompt = self.pending.take().unwrap();
+                let (delta, refusal) = self
+                    .flush_deferred_text(&mut prompt, Duration::from_secs(1))
+                    .await;
+                let mut events = Vec::new();
+                if !delta.is_empty() {
+                    prompt.answer.push_str(&delta);
+                    events.push(Event::Step(answer_step(
+                        prompt.answer_step,
+                        "ACTIVE",
+                        &delta,
+                    )));
+                }
+                let (status, error) = match &refusal {
+                    Some(NativeWarning::Complete(warning)) => ("ERROR", warning.as_str()),
+                    Some(NativeWarning::Incomplete) => ("ERROR", ""),
+                    None => (status, error),
+                };
+                let finished = answer_step(prompt.answer_step, "DONE", "");
+                let result = json!({
+                    "status": status,
+                    "response": prompt.answer,
+                    "error": error,
+                    "resumeHistory": explicit_stop && refusal.is_none(),
+                });
+                if !prompt.answer.is_empty() {
+                    events.push(Event::Step(finished));
+                }
+                events.extend(prompt.settle_tools().into_iter().map(Event::Step));
+                events.push(Event::Result {
+                    result,
+                    diagnostic: refusal,
+                    acknowledged,
+                });
+                return Ok(events);
+            }
+            Message::Notification { method, params } => drop((method, params)),
+            Message::Update { .. } => {}
+        }
+        Ok(Vec::new())
+    }
+}
+
+fn prompt_stop(result: &Value) -> Result<(&'static str, &'static str, bool)> {
+    let outcome = match result["stopReason"].as_str() {
+        Some("end_turn") => ("SUCCESS", "", true),
+        Some("max_tokens") => ("ERROR", "Antigravity reached its output limit.", true),
+        Some("cancelled") => ("ERROR", "Antigravity cancelled this prompt.", false),
+        Some("max_turn_requests" | "refusal") => (
+            "ERROR",
+            "Antigravity stopped before completing the prompt.",
+            true,
+        ),
+        _ => {
+            return Err(Error::bad_gateway(
+                "Antigravity returned an invalid ACP prompt result.",
+            ));
+        }
+    };
+    Ok(outcome)
+}
+
+fn explicit_terminal_stop(result: &Value) -> bool {
+    matches!(
+        result["stopReason"].as_str(),
+        Some("max_tokens" | "max_turn_requests" | "refusal")
+    )
+}
+
+fn executor_warning(delta: &str) -> Option<&str> {
+    delta.strip_prefix(EXECUTOR_WARNING)?.strip_suffix('\n')
+}
+
+fn reject_request(method: &str, params: &Value) -> RequestResult {
+    if method != "session/request_permission" {
+        return Err(ErrorObject {
+            code: jsonrpc::METHOD_NOT_FOUND,
+            message: "Method not supported by this client.".into(),
+            data: None,
+        });
+    }
+
+    let options = params["options"].as_array();
+    let rejected = ["reject_once", "reject_always"]
+        .into_iter()
+        .find_map(|kind| {
+            options.into_iter().flatten().find_map(|option| {
+                (option["kind"] == kind)
+                    .then(|| option["optionId"].as_str())
+                    .flatten()
+            })
+        });
+    if let Some(option) = rejected {
+        return Ok(json!({ "outcome": { "outcome": "selected", "optionId": option } }));
+    }
+    Err(ErrorObject {
+        code: -32602,
+        message: "The permission request has no reject option.".into(),
+        data: None,
+    })
+}
+
+fn collect_worker_errors(log: &[u8], errors: &mut WorkerErrors) {
+    let mut headers = WORKER_LOG_HEADER.captures_iter(log).peekable();
+    while let Some(header) = headers.next() {
+        let frame = header.get(0).expect("log header capture");
+        let next = headers
+            .peek()
+            .and_then(|next| next.get(0))
+            .map_or(log.len(), |next| next.start());
+        if frame.as_bytes().starts_with(b"E")
+            && &header[1] == b"errorreport.go"
+            && let Some(warning) = log[frame.end()..next]
+                .strip_suffix(b"\n")
+                .and_then(|record| record.strip_prefix(b"agent executor error: "))
+        {
+            let capped = next - frame.start() == WORKER_RECORD_LIMIT;
+            let warning = warning.strip_suffix(b"\r").unwrap_or(warning);
+            if capped {
+                errors.entry(warning.to_vec()).or_default().capped += 1;
+            } else {
+                let warning = String::from_utf8_lossy(warning).into_owned().into_bytes();
+                errors.entry(warning).or_default().complete += 1;
+            }
+        }
+    }
+}
+
+fn take_worker_warning(errors: &mut WorkerErrors, warning: &str) -> Option<NativeWarning> {
+    let bytes = warning.as_bytes();
+    if let Some(count) = errors.get_mut(bytes) {
+        if count.complete > 0 {
+            count.complete -= 1;
+            return Some(NativeWarning::Complete(warning.to_owned()));
+        }
+        if count.capped > 0 {
+            count.capped -= 1;
+            return Some(NativeWarning::Incomplete);
+        }
+    }
+    // A cap can bisect a UTF-8 character, so compare the original prefix bytes.
+    for (prefix, count) in errors {
+        if count.capped > 0 && prefix.len() < bytes.len() && bytes.starts_with(prefix) {
+            count.capped -= 1;
+            return Some(NativeWarning::Incomplete);
+        }
+    }
+    None
+}
+
+/// Keep the existing file reference for images that cannot fit inline. Only
+/// verified staged uploads can be read by the runner for inline submission.
+async fn image_block(attachment: &Value, inbox: &Path, remaining: usize) -> Option<(Value, usize)> {
+    let id = text(attachment, "id");
+    let mime = text(attachment, "mediaType");
+    if attachment["kind"] != "image" || !mime.starts_with("image/") || remaining == 0 {
+        return None;
+    }
+    crate::validation::uuid(id).ok()?;
+    let path = inbox
+        .join("attachments")
+        .join(id)
+        .join(attachments::filename(text(attachment, "name")));
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+        .ok()?;
+    if !file.metadata().await.ok()?.is_file() {
+        return None;
+    }
+    let bytes = crate::process::read_bounded(file, remaining).await.ok()?;
+    if hex::encode(Sha256::digest(&bytes)) != text(attachment, "digest") {
+        return None;
+    }
+    Some((
+        json!({
+            "type": "image",
+            "mimeType": mime,
+            "data": STANDARD.encode(&bytes),
+        }),
+        bytes.len(),
+    ))
+}
+
+fn answer_step(index: i64, state: &str, delta: &str) -> Value {
+    json!({
+        "step_type": "agent_response",
+        "step_index": index,
+        "state": state,
+        "text_delta": delta,
+    })
+}
+
+fn native_file_tool(call: &Value, name: &str) -> bool {
+    // agy also uses the ACP search kind for its non-file web search tool.
+    !matches!(name, "call_mcp_tool" | "run_command" | "search_web")
+        && (matches!(
+            text(call, "kind"),
+            "read" | "edit" | "delete" | "move" | "search"
+        ) || matches!(
+            name,
+            "read_file" | "view_file" | "write_file" | "replace_file_content"
+        ))
+}
+
+fn updates_tool_activity(update: &Value) -> bool {
+    [
+        "title",
+        "name",
+        "kind",
+        "args",
+        "rawInput",
+        "rawOutput",
+        "locations",
+    ]
+    .into_iter()
+    .any(|name| !update[name].is_null())
+        || update["content"].as_array().is_some_and(|content| {
+            content.is_empty() || content.iter().any(|item| item["type"] != "diff")
+        })
+}
+
+fn completed_tool_metadata(call: &Value, step: &Value) -> Value {
+    // Keep fields needed for sparse updates within the prompt's terminal budget.
+    // Keep `locations` distinct from native parameters so it can be replaced.
+    let tool_name = text(step, "tool_name");
+    let file_tool = native_file_tool(call, tool_name);
+    let retain_paths = |parameters: &Value| {
+        let mut paths = path_parameters(parameters);
+        if tool_name == "write_file" {
+            // Sparse diff updates need both the create-only defaults and the
+            // explicit overwrite/append vetoes. Do not retain arbitrary values.
+            for flag in ["Overwrite", "Append"] {
+                if let Some(value) = parameters.get(flag).filter(|value| !value.is_null()) {
+                    paths[flag] = value.as_bool().unwrap_or(true).into();
+                }
+            }
+        }
+        paths
+    };
+    let mut retained = serde_json::Map::new();
+    for name in [
+        "status",
+        "name",
+        "kind",
+        "title",
+        "args",
+        "rawInput",
+        "rawOutput",
+        "content",
+        "locations",
+    ] {
+        let value = match name {
+            "args" if file_tool && call[name].is_object() => retain_paths(&call[name]),
+            "rawInput" if file_tool && call[name]["parameters"].is_object() => {
+                json!({ "parameters": retain_paths(&call[name]["parameters"]) })
+            }
+            "rawInput" if file_tool && call[name].is_object() => retain_paths(&call[name]),
+            "rawOutput" if file_tool => step["tool_info"]["error"]["message"].clone(),
+            "content" if file_tool => continue,
+            "content" if call[name].is_array() => Value::Array(
+                call[name]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["type"] != "diff")
+                    .cloned()
+                    .collect(),
+            ),
+            _ => call[name].clone(),
+        };
+        if !value.is_null() {
+            retained.insert(name.into(), value);
+        }
+    }
+    retained.into()
+}
+
+fn path_parameters(parameters: &Value) -> Value {
+    parameters
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, value)| {
+            matches!(
+                name.as_str(),
+                "Path" | "path" | "FilePath" | "SourcePath" | "DestinationPath"
+            ) && value.is_string()
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<serde_json::Map<String, Value>>()
+        .into()
+}
+
+fn native_parameters(call: &Value) -> &Value {
+    let input = &call["rawInput"];
+    call.get("args")
+        .or_else(|| input.get("parameters"))
+        .unwrap_or(input)
+}
+
+fn creates_without_overwrite(parameters: &Value) -> bool {
+    (parameters["Overwrite"].is_null() || parameters["Overwrite"] == false)
+        && (parameters["Append"].is_null() || parameters["Append"] == false)
+}
+
+fn same_native_path(left: &str, right: &str) -> bool {
+    Path::new(left)
+        .components()
+        .filter(|component| *component != Component::CurDir)
+        .eq(Path::new(right)
+            .components()
+            .filter(|component| *component != Component::CurDir))
+}
+
+fn tool_step(index: i64, call: &Value) -> Value {
+    let input = &call["rawInput"];
+    let name = match text(call, "name") {
+        "" if !text(input, "ServerName").is_empty() => "call_mcp_tool",
+        "" if call["kind"] == "execute" => "run_command",
+        "" => text(call, "title"),
+        name => name,
+    };
+    let parameters = native_parameters(call);
+    let file_tool = native_file_tool(call, name);
+    let mut parameters = if file_tool {
+        path_parameters(parameters)
+    } else if parameters.is_object() {
+        parameters.clone()
+    } else {
+        json!({})
+    };
+    if file_tool {
+        // Native file tools expose full bodies and diffs through ACP. Keep
+        // the paths in activity and leave the contents in native history.
+        if parameters
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+            && let Some(path) = call["locations"][0]["path"].as_str()
+        {
+            parameters["Path"] = path.into();
+        }
+    }
+    if name == "run_command" && parameters.get("CommandLine").is_none() {
+        parameters["CommandLine"] = text(call, "title").into();
+    }
+    let mut output = if file_tool {
+        Some(Value::Null)
+    } else if name == "run_command" {
+        call["rawOutput"]
+            .get("output")
+            .cloned()
+            .or_else(|| call["rawOutput"].as_str().map(Value::from))
+    } else {
+        call.get("rawOutput").cloned()
+    }
+    .unwrap_or_else(|| {
+        call["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["content"]["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into()
+    });
+    let state = match text(call, "status") {
+        "completed" => "DONE",
+        "failed" => "ERROR",
+        "cancelled" => "CANCELLED",
+        _ => "ACTIVE",
+    };
+    let error = if state == "CANCELLED" {
+        let message = "Antigravity ended this tool before confirming its result.";
+        if name == "run_command" {
+            output = match output.as_str().filter(|output| !output.is_empty()) {
+                Some(output) => format!("{output}\n\n{message}").into(),
+                None => message.into(),
+            };
+        }
+        json!({ "message": message })
+    } else if state != "ERROR" {
+        Value::Null
+    } else if file_tool {
+        // The native failure string explains rejected parameters and I/O errors.
+        // The worker redacts it before saving the activity.
+        let guidance = call["rawOutput"].as_str().unwrap_or_default();
+        let guidance = if guidance.len() <= 2048 {
+            guidance
+        } else {
+            "Antigravity reported a file tool error."
+        };
+        json!({ "message": guidance })
+    } else {
+        json!({ "message": output.as_str().unwrap_or_default() })
+    };
+    json!({
+        "step_type": "tool",
+        "step_index": index,
+        "state": state,
+        "tool_name": name,
+        "tool_info": {
+            "parameters": parameters,
+            "output": output,
+            "error": error,
+        },
+    })
+}
+
+fn file_changes(index: i64, call: &Value, previous: &mut Option<[u8; 32]>) -> Option<Value> {
+    if call["status"] != "completed" {
+        return None;
+    }
+    let parameters = native_parameters(call);
+    let changes = call["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|content| {
+            let path = text(content, "path");
+            if content["type"] != "diff" || path.is_empty() {
+                return None;
+            }
+            let kind = if call["kind"] == "delete" {
+                "delete"
+            } else if call["name"] == "write_file"
+                && content["oldText"].is_null()
+                && creates_without_overwrite(parameters)
+                && parameters["Path"]
+                    .as_str()
+                    .is_some_and(|target| !target.is_empty() && same_native_path(target, path))
+            {
+                "add"
+            } else {
+                // agy can omit oldText both for a new file and an empty file.
+                "update"
+            };
+            Some(json!({ "path": path, "kind": kind }))
+        })
+        .collect::<Vec<_>>();
+    if changes.is_empty() && previous.is_none() {
+        return None;
+    }
+    let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&changes).ok()?).into();
+    if *previous == Some(fingerprint) {
+        return None;
+    }
+    *previous = Some(fingerprint);
+    Some(json!({
+        "step_type": "file_change",
+        // ACP tool calls also have their own item. Keep this ID stable on
+        // repeated notifications without consuming another native step index.
+        "step_index": -index,
+        "state": "DONE",
+        "changes": changes,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_capped_raw_native_prefix_matches_even_when_it_splits_utf8() {
+        let header = b"E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ";
+        let cap = WORKER_RECORD_LIMIT - header.len() - 1;
+        let warning = format!("{}é remaining details", "x".repeat(cap - 1));
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&warning.as_bytes()[..cap]);
+        bytes.push(b'\n');
+        assert!(std::str::from_utf8(&bytes).is_err());
+
+        let mut errors = WorkerErrors::new();
+        collect_worker_errors(&bytes, &mut errors);
+        assert!(take_worker_warning(&mut errors, &format!("z{warning}")).is_none());
+        assert!(matches!(
+            take_worker_warning(&mut errors, &warning),
+            Some(NativeWarning::Incomplete)
+        ));
+        assert!(take_worker_warning(&mut errors, &warning).is_none());
+    }
+
+    #[test]
+    fn an_exact_match_to_a_capped_record_is_still_incomplete() {
+        let header = "E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ";
+        let warning = "x".repeat(WORKER_RECORD_LIMIT - header.len() - 1);
+        let bytes = format!("{header}{warning}\n");
+        let mut errors = WorkerErrors::new();
+        collect_worker_errors(bytes.as_bytes(), &mut errors);
+
+        assert!(matches!(
+            take_worker_warning(&mut errors, &warning),
+            Some(NativeWarning::Incomplete)
+        ));
+    }
+}

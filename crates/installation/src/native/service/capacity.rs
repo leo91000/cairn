@@ -745,6 +745,14 @@ impl Controller {
     }
 
     pub(super) async fn stop_attempt(&self, id: &str) -> Result<()> {
+        self.stop_attempt_turn(id, None).await
+    }
+
+    pub(super) async fn stop_attempt_turn(&self, id: &str, turn: Option<&str>) -> Result<()> {
+        use crate::background_jobs::controller::{
+            STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, record_unregistered_turn,
+        };
+
         uuid(id)?;
         // Publish cancellation before waiting for an admission that may itself
         // be waiting for storage. Its waiter observes this durable marker.
@@ -760,6 +768,34 @@ impl Controller {
             return Err(Error::unavailable(
                 "Could not persist the native stop marker.",
             ));
+        }
+        // A dropped request may interrupt the drain, but must still stop the
+        // owned unit through its existing attempt cancellation token.
+        let (_stop_on_drop, unregistered) = {
+            let active = self.active.lock().await;
+            let stop = active
+                .get(id)
+                .map(|attempt| attempt.stop.clone().drop_guard());
+            let unregistered = stop.is_none()
+                && ["run", "active", "exit", "log"]
+                    .into_iter()
+                    .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)));
+            (stop, unregistered)
+        };
+        if !self.stop.is_cancelled() {
+            let control = self.environments.lock().await.get(id).cloned();
+            let path = self.file(id, UNSTARTED_TURN_FILE);
+            if let Some(control) = control {
+                control
+                    .drain_antigravity_stop_to(
+                        &path,
+                        &self.file(id, STOPPED_TURN_RECEIPT_FILE),
+                        turn,
+                    )
+                    .await;
+            } else if unregistered && let Ok(plan) = self.plan(id).await {
+                record_unregistered_turn(&path, &plan, turn).await;
+            }
         }
         {
             let _admission = self.admission.lock().await;

@@ -11,9 +11,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub(super) const MAX_REQUEST: usize = 256 * 1024;
+pub(super) const GRACEFUL_PROVIDER_STOP: &[u8] = b"g";
 const LOG_LIMIT: usize = 16 * 1024;
 const MAX_PROCESSES: usize = 4096;
 const TERMINATION_GRACE: Duration = Duration::from_secs(2);
+const PROVIDER_STOP_GRACE: Duration = Duration::from_millis(1300);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -266,6 +268,8 @@ fn supervise(
     let mut root_status = None;
     let mut terminating = None;
     let mut stopped = false;
+    let mut graceful_provider_stop = false;
+    let mut wrapper_signalled = false;
     let mut timed_out = false;
     loop {
         for stream in &mut output {
@@ -273,7 +277,12 @@ fn supervise(
         }
         let mut command = [0; 32];
         match control.read(&mut command) {
-            Ok(0) | Ok(_) => stopped = true,
+            Ok(size) => {
+                if provider && !stopped && &command[..size] == GRACEFUL_PROVIDER_STOP {
+                    graceful_provider_stop = true;
+                }
+                stopped = true;
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) => stopped = true,
         }
@@ -329,7 +338,19 @@ fn supervise(
             } else {
                 libc::SIGKILL
             };
-            for process in known.values() {
+            // Give the wrapper time to cancel the native protocol before
+            // signalling its descendants. An expired deadline bypasses this.
+            let wrapper_only = graceful_provider_stop
+                && !timed_out
+                && root_status.is_none()
+                && since.elapsed() < PROVIDER_STOP_GRACE;
+            for (pid, process) in &known {
+                if wrapper_only {
+                    if *pid != root || wrapper_signalled {
+                        continue;
+                    }
+                    wrapper_signalled = true;
+                }
                 if let Err(error) = signal_child(process, signal) {
                     // A child with a different UID can deny signals even just after
                     // exiting. Give it the normal grace period and let waitpid reap
@@ -348,7 +369,13 @@ fn supervise(
             }
         }
         let mut poll = libc::pollfd {
-            fd: control.as_raw_fd(),
+            // The graceful request already closed this half of the socket.
+            // Polling that EOF would spin until the wrapper or deadline wins.
+            fd: if graceful_provider_stop {
+                -1
+            } else {
+                control.as_raw_fd()
+            },
             events: libc::POLLIN,
             revents: 0,
         };

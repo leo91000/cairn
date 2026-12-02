@@ -66,6 +66,8 @@ const REASONS: &[&str] = &[
     "RATE_LIMIT_EXCEEDED",
 ];
 
+const DIAGNOSTIC_TEXT_LIMIT: usize = 16_384;
+
 static TEXT_REASON: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?-u:\b)reason(?:"\s*:\s*"|:\s*)(QUOTA_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|PREFILL_QUEUE_OVERLOADED|RATE_LIMIT_EXCEEDED)(?-u:\b)"#).unwrap()
 });
@@ -125,8 +127,8 @@ fn provider_error_id(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
-fn split_diagnostic(source: &str) -> (&str, Option<Value>) {
-    let mut end = source.len().min(16_384);
+fn split_diagnostic(source: &str, strict: bool) -> (&str, serde_json::Result<Option<Value>>) {
+    let mut end = source.len().min(DIAGNOSTIC_TEXT_LIMIT);
     while !source.is_char_boundary(end) {
         end -= 1;
     }
@@ -135,14 +137,18 @@ fn split_diagnostic(source: &str) -> (&str, Option<Value>) {
         .find('{')
         .filter(|_| !source.contains(", Details: ["))
     else {
-        return (source, None);
+        return (source, Ok(None));
     };
     let (prefix, json) = source.split_at(start);
     // agy can prefix the Google JSON object with its transport status.
-    let body = serde_json::Deserializer::from_str(json)
-        .into_iter::<Value>()
-        .next()
-        .and_then(std::result::Result::ok);
+    let body = if strict {
+        serde_json::from_str(json).map(Some)
+    } else {
+        serde_json::Deserializer::from_str(json)
+            .into_iter::<Value>()
+            .next()
+            .transpose()
+    };
     (prefix, body)
 }
 
@@ -162,9 +168,12 @@ fn transport_details(text: &str) -> Option<(u64, &str)> {
 
 enum TextDetail<'a> {
     Inline(&'a str),
-    ErrorInfo { reason: &'a str, metadata: &'a str },
+    ErrorInfo {
+        reason: &'a str,
+        metadata: Option<&'a str>,
+    },
     RetryInfo(&'a str),
-    QuotaFailure(&'a str),
+    QuotaFailure(Option<&'a str>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -224,13 +233,8 @@ impl<'a> TextDetail<'a> {
     fn delay(&self, key: &str) -> Option<i64> {
         let fields = match (self, key) {
             (Self::RetryInfo(delay), "retryDelay") => return delay_ms(delay),
-            (Self::Inline(fields), _)
-            | (
-                Self::ErrorInfo {
-                    metadata: fields, ..
-                },
-                "quotaResetDelay",
-            ) => fields,
+            (Self::Inline(fields), _) => *fields,
+            (Self::ErrorInfo { metadata, .. }, "quotaResetDelay") => metadata.unwrap_or_default(),
             _ => return None,
         };
         TEXT_DELAY
@@ -242,10 +246,8 @@ impl<'a> TextDetail<'a> {
 
     fn quota_reset(&self) -> Option<i64> {
         let fields = match self {
-            Self::Inline(fields)
-            | Self::ErrorInfo {
-                metadata: fields, ..
-            } => fields,
+            Self::Inline(fields) => *fields,
+            Self::ErrorInfo { metadata, .. } => metadata.unwrap_or_default(),
             Self::RetryInfo(_) | Self::QuotaFailure(_) => return None,
         };
         RESET_TIME
@@ -254,7 +256,7 @@ impl<'a> TextDetail<'a> {
     }
 
     fn gemini_quota(&self) -> Option<GeminiQuota> {
-        let Self::QuotaFailure(mut rest) = *self else {
+        let Self::QuotaFailure(Some(mut rest)) = *self else {
             return None;
         };
         let mut quota = None;
@@ -278,28 +280,28 @@ impl<'a> TextDetail<'a> {
     }
 }
 
-fn legacy_fields(text: &str) -> Vec<TextDetail<'_>> {
+fn legacy_fields(text: &str) -> Option<Vec<TextDetail<'_>>> {
     if text.starts_with("reason:") || text.starts_with("Resource has been exhausted. reason:") {
-        return vec![TextDetail::Inline(text)];
+        return Some(vec![TextDetail::Inline(text)]);
     }
-    let Some((prefix, details)) = text.trim_end().rsplit_once(", Details: [") else {
-        return Vec::new();
+    let Some((_, tail)) = text.trim_end().rsplit_once(", Status: RESOURCE_EXHAUSTED") else {
+        return Some(Vec::new());
     };
-    if !prefix.ends_with(", Status: RESOURCE_EXHAUSTED") {
-        return Vec::new();
-    }
-    let Some(mut rest) = details.strip_suffix(']') else {
-        return Vec::new();
+    let Some(tail) = tail.strip_prefix(',').map(str::trim_start) else {
+        return Some(Vec::new());
     };
+    let Some(details) = tail.strip_prefix("Details:") else {
+        // A report cut in the details header cannot rule out retry metadata.
+        return (!"Details:".starts_with(tail)).then_some(Vec::new());
+    };
+    let mut rest = details.trim_start().strip_prefix('[')?.strip_suffix(']')?;
     // agy 1.5 renders Google RPC details using Go map notation. Parse full
     // top-level entries so the message and unrelated maps cannot supply fields.
     let mut recognized = Vec::new();
     while let Some((entry, tail)) = take_go_map(rest) {
         rest = tail;
-        if let Some((kind, fields)) = entry
-            .strip_prefix("@type:type.googleapis.com/google.rpc.")
-            .and_then(|entry| entry.split_once(' '))
-        {
+        if let Some(entry) = entry.strip_prefix("@type:type.googleapis.com/google.rpc.") {
+            let (kind, fields) = entry.split_once(' ').unwrap_or((entry, ""));
             match kind {
                 "ErrorInfo" => {
                     // fmt prints the map's keys in order. The top-level reason
@@ -307,44 +309,47 @@ fn legacy_fields(text: &str) -> Vec<TextDetail<'_>> {
                     let (fields, reason) = fields
                         .strip_prefix("reason:")
                         .map(|reason| ("", reason))
-                        .or_else(|| fields.rsplit_once(" reason:"))
-                        .filter(|(_, reason)| REASONS.contains(reason))
-                        .unwrap_or((fields, ""));
+                        .or_else(|| fields.rsplit_once(" reason:"))?;
                     let metadata = fields
-                        .split_once("metadata:map[")
-                        .and_then(|(_, metadata)| metadata.strip_suffix(']'))
-                        .unwrap_or_default();
+                        .strip_prefix("metadata:")
+                        .or_else(|| fields.split_once(" metadata:").map(|(_, encoded)| encoded))
+                        .map_or(Some(""), |encoded| {
+                            let (metadata, rest) = take_go_map(encoded)?;
+                            rest.is_empty().then_some(metadata)
+                        });
                     recognized.push(TextDetail::ErrorInfo { reason, metadata });
                 }
                 "RetryInfo" => {
-                    if let Some(delay) = fields.strip_prefix("retryDelay:") {
-                        recognized.push(TextDetail::RetryInfo(delay));
-                    }
+                    let delay = fields.strip_prefix("retryDelay:").unwrap_or_default();
+                    recognized.push(TextDetail::RetryInfo(delay));
                 }
                 "QuotaFailure" => {
-                    if let Some(violations) = fields
+                    let violations = fields
                         .strip_prefix("violations:[")
-                        .and_then(|list| list.strip_suffix(']'))
-                    {
-                        recognized.push(TextDetail::QuotaFailure(violations));
-                    }
+                        .and_then(|list| list.strip_suffix(']'));
+                    recognized.push(TextDetail::QuotaFailure(violations));
                 }
                 _ => {}
             }
         }
     }
-    if !rest.is_empty() {
-        return Vec::new();
-    }
-    recognized
+    rest.is_empty().then_some(recognized)
 }
 
 fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
     let [(short, short_body), (result, result_body)] =
-        [text(value, "short_error"), message].map(split_diagnostic);
+        [text(value, "short_error"), message].map(|report| split_diagnostic(report, false));
     let texts = [short, result];
-    let legacy: Vec<_> = texts.into_iter().flat_map(legacy_fields).collect();
-    let payloads = [Some(value), short_body.as_ref(), result_body.as_ref()];
+    let legacy: Vec<_> = texts
+        .into_iter()
+        .filter_map(legacy_fields)
+        .flatten()
+        .collect();
+    let payloads = [
+        Some(value),
+        short_body.as_ref().ok().and_then(Option::as_ref),
+        result_body.as_ref().ok().and_then(Option::as_ref),
+    ];
     let fields = || {
         payloads
             .into_iter()
@@ -374,9 +379,12 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
         })
         .chain(legacy.iter().filter_map(TextDetail::gemini_quota))
         .max();
-    let code = value["error_code"]
-        .as_u64()
-        .or_else(|| fields().find_map(|body| body["code"].as_u64()))
+    let code = fields()
+        .find_map(|body| {
+            body["error_code"]
+                .as_u64()
+                .or_else(|| body["code"].as_u64())
+        })
         .or_else(|| {
             texts
                 .iter()
@@ -392,8 +400,9 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
         )
         .find(|status| !status.is_empty())
         .unwrap_or_default();
-    let candidates = [text(value, "reason"), status]
-        .into_iter()
+    let candidates = fields()
+        .map(|body| text(body, "reason"))
+        .chain(std::iter::once(status))
         .chain(error_info().map(|detail| text(detail, "reason")))
         .chain(legacy.iter().filter_map(TextDetail::reason))
         .filter(|reason| REASONS.contains(reason));
@@ -440,7 +449,9 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
                 || lower.starts_with("error 429:")
                 || lower.contains("error 429, message:")
         });
-    let retryable = value["retryable"].as_bool();
+    let retryable = fields()
+        .filter_map(|body| body["retryable"].as_bool())
+        .reduce(|first, second| first && second);
     let (kind, message) = if limited {
         match reason {
             Some("QUOTA_EXHAUSTED") => ("usage_limit_reached", QUOTA_MESSAGE),
@@ -478,7 +489,8 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
     };
 
     let quota_values = |key| {
-        std::iter::once(text(value, key))
+        fields()
+            .map(move |body| text(body, key))
             .chain(error_info().map(move |detail| text(&detail["metadata"], key)))
     };
     let deadline_delay = |key, values: Vec<&str>| {
@@ -490,7 +502,8 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
     };
     let retry_after_ms = deadline_delay(
         "retryDelay",
-        std::iter::once(text(value, "retryDelay"))
+        fields()
+            .map(|body| text(body, "retryDelay"))
             .chain(retry_info().map(|detail| text(detail, "retryDelay")))
             .collect(),
     );
@@ -532,7 +545,7 @@ fn diagnostic(value: &Value, message: &str, at: i64) -> Value {
         "providerCode": code,
         "providerReason": reason,
         "retryable": retryable,
-        "providerErrorId": provider_error_id(text(value, "error_id"))
+        "providerErrorId": fields().find_map(|body| provider_error_id(text(body, "error_id")))
     })
 }
 
@@ -569,6 +582,134 @@ pub(super) fn normalize(
         require_fresh_input(&mut error);
     }
     error
+}
+
+pub(super) fn well_formed_acp_diagnostic(value: &Value) -> bool {
+    let report = text(value, "short_error");
+    if report.len() > DIAGNOSTIC_TEXT_LIMIT {
+        return false;
+    }
+    let (text, embedded) = split_diagnostic(report, true);
+    well_formed_error_payload(value)
+        && embedded.is_ok_and(|embedded| embedded.as_ref().is_none_or(well_formed_error_payload))
+        && legacy_fields(text).is_some_and(|details| {
+            details.iter().all(|detail| match detail {
+                TextDetail::RetryInfo(delay) => delay_ms(delay).is_some(),
+                TextDetail::ErrorInfo { metadata, .. } => metadata.is_some(),
+                TextDetail::Inline(fields) if fields.contains("retryDelay:") => {
+                    detail.delay("retryDelay").is_some()
+                }
+                TextDetail::QuotaFailure(violations) => {
+                    violations.is_some_and(well_formed_go_violations)
+                }
+                _ => true,
+            })
+        })
+}
+
+fn well_formed_error_payload(value: &Value) -> bool {
+    if !value.is_object() || !well_formed_error_fields(value) {
+        return false;
+    }
+    match value.get("error") {
+        Some(error) => has_error_fields(error) && well_formed_error_fields(error),
+        None => has_error_fields(value),
+    }
+}
+
+const ERROR_TEXT_FIELDS: [&str; 7] = [
+    "short_error",
+    "message",
+    "status",
+    "reason",
+    "quotaResetDelay",
+    "quotaResetTimeStamp",
+    "error_id",
+];
+
+const ERROR_CODE_FIELDS: [&str; 2] = ["error_code", "code"];
+
+fn has_error_fields(value: &Value) -> bool {
+    ERROR_TEXT_FIELDS
+        .into_iter()
+        .chain(ERROR_CODE_FIELDS)
+        .chain(["retryable", "retryDelay", "details"])
+        .any(|key| {
+            value.get(key).is_some_and(|field| match field {
+                Value::String(text) => !text.trim().is_empty(),
+                Value::Array(values) => !values.is_empty(),
+                _ => !field.is_null(),
+            })
+        })
+}
+
+fn well_formed_error_fields(value: &Value) -> bool {
+    let optional = |key, valid: fn(&Value) -> bool| value.get(key).is_none_or(valid);
+    ERROR_TEXT_FIELDS
+        .into_iter()
+        .all(|key| optional(key, Value::is_string))
+        && ERROR_CODE_FIELDS
+            .into_iter()
+            .all(|key| optional(key, |code| code.as_u64().is_some_and(|code| code <= 599)))
+        && optional("retryable", Value::is_boolean)
+        && optional("retryDelay", |delay| {
+            delay.as_str().and_then(delay_ms).is_some()
+        })
+        && optional("details", |details| {
+            details.as_array().is_some_and(|details| {
+                details.iter().all(|detail| match detail["@type"].as_str() {
+                    Some("type.googleapis.com/google.rpc.RetryInfo") => {
+                        detail["retryDelay"].as_str().and_then(delay_ms).is_some()
+                    }
+                    Some("type.googleapis.com/google.rpc.ErrorInfo") => {
+                        detail["reason"].is_string()
+                            && detail.get("metadata").is_none_or(|metadata| {
+                                metadata
+                                    .as_object()
+                                    .is_some_and(|fields| fields.values().all(Value::is_string))
+                            })
+                    }
+                    Some("type.googleapis.com/google.rpc.QuotaFailure") => {
+                        detail["violations"].as_array().is_some_and(|violations| {
+                            violations.iter().all(well_formed_quota_violation)
+                        })
+                    }
+                    Some(_) => true,
+                    None => false,
+                })
+            })
+        })
+}
+
+fn well_formed_quota_violation(violation: &Value) -> bool {
+    violation.is_object()
+        && ["quotaId", "quotaMetric"]
+            .into_iter()
+            .all(|field| violation.get(field).is_none_or(Value::is_string))
+        && violation.get("quotaValue").is_none_or(|value| {
+            value.as_i64().is_some()
+                || value
+                    .as_str()
+                    .is_some_and(|number| number.parse::<i64>().is_ok())
+        })
+}
+
+fn well_formed_go_violations(mut rest: &str) -> bool {
+    while let Some((entry, tail)) = take_go_map(rest) {
+        for field in entry.split_ascii_whitespace() {
+            if let Some(value) = field.strip_prefix("quotaValue:")
+                && value.parse::<i64>().is_err()
+            {
+                return false;
+            }
+        }
+        rest = tail;
+    }
+    rest.is_empty()
+}
+
+pub(super) fn confirms_provider_failure(value: &Value) -> bool {
+    diagnostic(value, "", now())["code"] != "antigravity_error"
 }
 
 pub(super) fn require_fresh_input(error: &mut Value) {
@@ -760,6 +901,59 @@ mod tests {
             }],
         });
         assert_eq!(diagnostic(&native, "", 1000)["code"], REFUSED);
+    }
+
+    #[test]
+    fn acp_diagnostic_validation_requires_the_reported_go_map_retry_delay() {
+        let report = |retry: &str| {
+            json!({
+                "short_error": format!("Error 429, Message: Busy, Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo reason:MODEL_CAPACITY_EXHAUSTED] map[@type:type.googleapis.com/google.rpc.RetryInfo{retry}]]"),
+            })
+        };
+        assert!(well_formed_acp_diagnostic(&report(" retryDelay:42s")));
+        for retry in ["", " retryDelay:unknown", " retryDelay:[42s]"] {
+            assert!(!well_formed_acp_diagnostic(&report(retry)), "{retry}");
+        }
+    }
+
+    #[test]
+    fn acp_diagnostic_validation_rejects_malformed_quota_violations_in_both_formats() {
+        let report = |violation: Value| {
+            json!({
+                "error_code": 429,
+                "reason": "MODEL_CAPACITY_EXHAUSTED",
+                "details": [{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [violation] }],
+            })
+        };
+        assert!(well_formed_acp_diagnostic(&report(
+            json!({ "quotaMetric": "example", "quotaValue": "0" })
+        )));
+        for violation in [
+            json!(false),
+            json!({ "quotaValue": [] }),
+            json!({ "quotaMetric": 10 }),
+        ] {
+            assert!(!well_formed_acp_diagnostic(&report(violation)));
+        }
+
+        let go_report = |details: &str| {
+            json!({
+                "short_error": format!("Error 429, Message: Busy, Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.QuotaFailure {details}]]"),
+            })
+        };
+        assert!(well_formed_acp_diagnostic(&go_report(
+            "violations:[map[quotaId:per-minute quotaValue:0]]"
+        )));
+        for details in [
+            "violations:[false]",
+            "violations:[map[quotaValue:[]]]",
+            "invalid:true",
+        ] {
+            assert!(
+                !well_formed_acp_diagnostic(&go_report(details)),
+                "{details}"
+            );
+        }
     }
 
     #[test]

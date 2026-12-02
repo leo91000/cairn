@@ -1418,10 +1418,25 @@ fn finish_recovery_in(
     }
     let checkpoint = published.as_ref().or(checkpoint);
     if current.cancel_requested_at.is_some() {
+        let mut requires_fresh_input = false;
+        if let Some(mut saved) = checkpoint.cloned() {
+            // Stop can survive a manager restart while its relay disposition
+            // does not. Settle that uncertainty before exposing Resume.
+            if saved.fence_unobserved_antigravity_stop(turn) {
+                saved.store_in(db, id)?;
+            }
+            requires_fresh_input = saved.antigravity_replay_refused(turn);
+        }
         let completed_at = (current.status == RunStatus::Succeeded && current.recovery_pending)
             .then_some(current.finished_at)
             .flatten();
-        cancel_recovery(db, id, current, cleanup_finished_at.or(completed_at))?;
+        cancel_recovery(
+            db,
+            id,
+            current,
+            cleanup_finished_at.or(completed_at),
+            requires_fresh_input,
+        )?;
         return Ok(false);
     }
     if let Some(checkpoint) = checkpoint {
@@ -1588,11 +1603,20 @@ fn finish_recovery_in(
 
 /// Settles a recovering run whose cancellation was requested. One waiting for an automatic
 /// retry shows the stop in its conversation; a wait's own card already shows its cancellation.
-fn cancel_recovery(db: &Db<'_>, id: &str, run: &RunState, finished_at: Option<i64>) -> Result<()> {
+fn cancel_recovery(
+    db: &Db<'_>,
+    id: &str,
+    run: &RunState,
+    finished_at: Option<i64>,
+    requires_fresh_input: bool,
+) -> Result<()> {
     db.change_run(
         id,
         crate::runs::RunChanges {
             status: Some(RunStatus::Cancelled),
+            resume_available: requires_fresh_input.then_some(false),
+            summary: requires_fresh_input
+                .then(|| "Run stopped. Send a new message to continue.".into()),
             finished_at: Some(Some(finished_at.unwrap_or_else(now))),
             account_wait_reason: Some(None),
             recovery_pending: Some(false),

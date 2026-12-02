@@ -191,6 +191,10 @@ async fn serve_jobs_controller(
                 state.start(plan).await;
                 Event::Accepted { request_id }
             }
+            JobRequest::CancelTurn { request_id, .. } => Event::Refused {
+                request_id,
+                message: "The fixture does not run Antigravity turns.".into(),
+            },
             JobRequest::Close { request_id } => {
                 if let Some(hold) = &state.hold_close {
                     state.close_started.notify_one();

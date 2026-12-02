@@ -1,11 +1,11 @@
 //! JSON-RPC frames written by the stdio sessions, the MCP client and the MCP server.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: &str = "2.0";
 pub const METHOD_NOT_FOUND: i64 = -32601;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ErrorObject {
     pub code: i64,
     pub message: String,

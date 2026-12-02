@@ -1,6 +1,7 @@
-//! Google's Antigravity CLI (`agy`) through its headless stream-json mode, as of 1.5.14.
+//! Google's Antigravity CLI (`agy`) through ACP or the older headless protocol.
 //! Native state follows `HOME`, so `agy` alone runs with the run's private state as
 //! HOME; shell commands it starts get the shell's HOME back through `BASH_ENV`.
+mod acp;
 mod failure;
 
 pub(crate) use failure::{
@@ -37,6 +38,8 @@ use tokio::sync::Mutex;
 /// The oldest release whose stream-json protocol and hooks this adapter relies on.
 /// Each image build installs the release Google's manifests name (scripts/release/cli-updates.mjs).
 pub const MINIMUM: &str = "1.5.14";
+
+const ACP_MINIMUM: [u64; 3] = [1, 5, 21];
 
 /// Account kinds, as saved in an account's model provider.
 pub const GEMINI: &str = "gemini";
@@ -221,7 +224,7 @@ pub const PREFLIGHT_FAILED_CODE: &str = "cairn_antigravity_preflight_failed";
 
 pub const SESSION_UNAVAILABLE_CODE: &str = "cairn_antigravity_session_unavailable";
 
-pub(crate) async fn check_version(config: &Config, env: &Environment) -> Result<()> {
+pub(crate) async fn check_version(config: &Config, env: &Environment) -> Result<[u64; 3]> {
     let output = bounded_output(
         command(&config.antigravity_bin, &["--version".into()], env, None),
         Duration::from_secs(30),
@@ -229,14 +232,16 @@ pub(crate) async fn check_version(config: &Config, env: &Environment) -> Result<
     )
     .await
     .map_err(|_| Error::coded(503, CLI_UNAVAILABLE_CODE, CLI_UNAVAILABLE))?;
-    if !output.success || !supported_version(&output.stdout) {
+    let version =
+        release(&output.stdout).filter(|_| output.success && supported_version(&output.stdout));
+    let Some(version) = version else {
         return Err(Error::coded(
             503,
             CLI_UNAVAILABLE_CODE,
             format!("This Antigravity CLI release is not supported. Install {MINIMUM} or later."),
         ));
-    }
-    Ok(())
+    };
+    Ok(version)
 }
 
 /// Splits a model's display name into its family and reasoning level:
