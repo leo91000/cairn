@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { IconName } from '../icons'
-import { computed, inject } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, inject, nextTick } from 'vue'
+import { useRoute } from 'vue-router'
 import { ownerPage, state } from '../api'
 import {
   Activity,
@@ -17,7 +17,7 @@ import {
 } from '../icons'
 import { installationKey } from '../installation-context'
 import { plainLinkActivation } from '../navigation-focus'
-import { integrationPaths, settingsKeyboardNavigation } from '../settings-paths'
+import { focusSettingsDestinationKey, integrationPaths, settingsKeyboardDestination } from '../settings-paths'
 import Icon from './Icon.vue'
 
 // Everything that equips the agents and configures Cairn, in one place: the settings sidebar on
@@ -25,7 +25,7 @@ import Icon from './Icon.vue'
 // since their dock only holds the Fil, Rules and Settings.
 const props = withDefaults(defineProps<{ variant?: 'sidebar' | 'page', disabled?: boolean }>(), { variant: 'sidebar', disabled: false })
 const route = useRoute()
-const router = useRouter()
+const focusDestination = inject(focusSettingsDestinationKey)
 const installation = inject(installationKey, null)
 const navigationDisabled = computed(() => props.disabled || Boolean(installation?.current.value?.disabled))
 const recoveryOnly = computed(() => Boolean(state.installationUpdateRequired || state.protocolError || installation?.current.value?.updateRequired))
@@ -94,19 +94,19 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
     return
   }
 
-  const enteringIntegration = item.matches === integrationPaths
-  const focusDestination = event.detail === 0 && plainLinkActivation(event)
-    && (enteringIntegration || (props.variant === 'page' && !item.to.startsWith('/settings')))
-  if (focusDestination)
-    settingsKeyboardNavigation.add(router)
+  const keyboard = event.detail === 0 && plainLinkActivation(event)
+    && (props.variant === 'sidebar' || !item.to.startsWith('/settings/'))
+  const destination = keyboard ? settingsKeyboardDestination(item.to, route.path) : item.to
+  if (keyboard && destination === route.path) {
+    event.preventDefault()
+    focusDestination?.()
+    return
+  }
 
-  try {
-    await navigate(event)
-  }
-  finally {
-    if (focusDestination)
-      settingsKeyboardNavigation.delete(router)
-  }
+  await navigate(event)
+  await nextTick()
+  if (keyboard && route.path === destination)
+    focusDestination?.()
 }
 </script>
 

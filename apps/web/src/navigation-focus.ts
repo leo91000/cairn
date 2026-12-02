@@ -26,14 +26,12 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
 
   watchPostEffect((onCleanup) => {
     const list = sectionList.value
+    const document = list?.ownerDocument
+    if (!list || !document)
+      return
+
     const back = compactReturn.value
-    if (!list || !back)
-      return
-
     const id = section.value
-    if (!id)
-      return
-
     let focused = document.activeElement
     const rememberFocus = (event: FocusEvent) => {
       focused = event.target as Element
@@ -48,15 +46,18 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     const observer = new ResizeObserver(() => {
       if (!focused || focused.getClientRects().length)
         return
-      if (focused === back) {
-        focusAndReveal(sectionControl(list, id)) || focusAndReveal(sectionHeading.value)
+      if (focused === back && id) {
+        focusAndReveal(sectionControl(list, id)) || focusAndReveal(editorHeading.value)
       }
       else if (list.contains(focused)) {
-        focusAndReveal(back) || focusAndReveal(sectionHeading.value)
+        if (focusAndReveal(back) || (!id && focusAndReveal(sectionControl(list, 'overview'))))
+          return
+        focusAndReveal(editorHeading.value)
       }
     })
     observer.observe(list)
-    observer.observe(back)
+    if (back)
+      observer.observe(back)
     document.addEventListener('focusin', rememberFocus)
     document.addEventListener('focusout', clearFocus)
     onCleanup(() => {

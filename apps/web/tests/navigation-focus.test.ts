@@ -11,6 +11,7 @@ import {
   ref,
 } from 'vue'
 import { focusAndReveal, plainLinkActivation, useEditorSectionReturn } from '../src/navigation-focus'
+import { settingsKeyboardDestination } from '../src/settings-paths'
 
 function focusTarget(visible = true, disabled = false) {
   const focus = vi.fn()
@@ -102,6 +103,53 @@ it('respects cancelled or modified link activations', () => {
   expect(plainLinkActivation({ ...event, shiftKey: true })).toBe(false)
 })
 
+it('keeps the active Integrations tab when choosing a keyboard destination', () => {
+  for (const path of ['/connections', '/plugins', '/mcps'])
+    expect(settingsKeyboardDestination('/connections', path)).toBe(path)
+
+  expect(settingsKeyboardDestination('/connections', '/settings')).toBe('/connections')
+  expect(settingsKeyboardDestination('/connections', '/mcps/connection-id')).toBe('/connections')
+  expect(settingsKeyboardDestination('/agents', '/agents')).toBe('/agents')
+  expect(settingsKeyboardDestination('/nodes', '/plugins')).toBe('/nodes')
+})
+
+it('focuses the editor heading when a layout change hides an Overview navigation control', async () => {
+  const control = focusTarget()
+  const overview = focusTarget(false)
+  const heading = focusTarget()
+  const layoutChanged = Promise.withResolvers<ResizeObserverCallback>()
+  vi.stubGlobal('CSS', { escape: (value: string) => value })
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: ResizeObserverCallback) {
+      layoutChanged.resolve(callback)
+    }
+
+    observe = vi.fn()
+    disconnect = vi.fn()
+  })
+  const scope = effectScope()
+  const { sectionList, editorHeading } = scope.run(() => useEditorSectionReturn(ref()))!
+  try {
+    sectionList.value = {
+      contains: (element: HTMLElement) => element === control.element,
+      ownerDocument: Object.assign(new EventTarget(), { activeElement: control.element }),
+      querySelector: (selector: string) => selector === '[data-editor-section="overview"]' ? overview.element : null,
+    } as unknown as HTMLElement
+    editorHeading.value = heading.element
+    await nextTick()
+    const resize = await layoutChanged.promise
+
+    resize([], {} as ResizeObserver)
+    expect(heading.focus).not.toHaveBeenCalled()
+    control.getClientRects.mockReturnValue([])
+    resize([], {} as ResizeObserver)
+    expect(heading.focus).toHaveBeenCalledOnce()
+  }
+  finally {
+    scope.stop()
+  }
+})
+
 it('restores focus to a visible counterpart when the editor layout hides the original control', async () => {
   const activeSection = focusTarget()
   const back = focusTarget(false)
@@ -116,13 +164,13 @@ it('restores focus to a visible counterpart when the editor layout hides the ori
     disconnect = vi.fn()
   })
   const documentEvents = new EventTarget()
-  vi.stubGlobal('document', Object.assign(documentEvents, { activeElement: activeSection.element }))
   const scope = effectScope()
   const { sectionList, compactReturn } = scope.run(() => useEditorSectionReturn(ref('server')))!
   try {
     sectionList.value = {
       contains: (element: HTMLElement) => element === activeSection.element,
       querySelector: () => activeSection.element,
+      ownerDocument: Object.assign(documentEvents, { activeElement: activeSection.element }),
     } as unknown as HTMLElement
     compactReturn.value = back.element as HTMLAnchorElement
     await nextTick()

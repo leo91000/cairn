@@ -73,6 +73,89 @@ isolatedWorkspaceTest('E on the Rules link never acknowledges a previously focus
   expect(requests).toHaveLength(1)
 })
 
+isolatedWorkspaceTest('E on workspace Search leaves an opening conversation unread', async ({ page, workspace }) => {
+  await workspace.api('/api/chats')
+  const { chat, run } = await startConversation(workspace, 'Unread while opening', 'Draft the release notes.')
+  await expect.poll(() => workspace.service.store.run(run.id)?.status, { timeout: 30000 }).toBe('succeeded')
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+
+  const stream = `**/api/chats/${chat.slug}/stream*`
+  const started = Promise.withResolvers<void>()
+  const held = Promise.withResolvers<void>()
+  await page.route(stream, async (route) => {
+    started.resolve()
+    await held.promise
+    await route.continue()
+  })
+  const readRequests: string[] = []
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/api/reads'))
+      readRequests.push(request.url())
+  })
+
+  try {
+    const row = filList(page).locator(`[data-fil-key="chat:${chat.id}"]`)
+    await expect(row).toHaveAttribute('data-unread', '')
+    await row.getByRole('button', { name: /^Open “/ }).click()
+    await expect(page).toHaveURL(workspacePath(`/chats/${chat.slug}`))
+    await started.promise
+
+    const search = page.getByRole('button', { name: 'Search workspace', exact: true })
+    await search.focus()
+    await expect(search).toBeFocused()
+    await page.keyboard.press('e')
+    await expect(row).toHaveAttribute('data-unread', '')
+    expect(await unreadOf(workspace, chat.id)).toBe(true)
+    expect(readRequests).toHaveLength(0)
+
+    await page.getByRole('main').focus()
+    await page.keyboard.press('e')
+    await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
+    expect(readRequests).toHaveLength(1)
+  }
+  finally {
+    held.resolve()
+  }
+})
+
+isolatedWorkspaceTest('a live update keeps the focused Unread row visible in a short Fil', async ({ page, workspace }) => {
+  test.setTimeout(90000)
+  await workspace.api('/api/chats')
+  const agent = workspace.service.agent({ name: 'Fil focus fixture' })
+  const { chat, run } = await startConversation(workspace, 'Keep this result in view', 'Draft the release notes.', agent.id)
+  await expect.poll(() => workspace.service.store.run(run.id)?.status, { timeout: 30000 }).toBe('succeeded')
+  await page.setViewportSize({ width: 720, height: 320 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+
+  const unread = filList(page).getByRole('region', { name: 'Unread', exact: true })
+  await expect(unread.locator('[data-fil-key]')).toHaveCount(1)
+  const open = unread.locator(`[data-fil-key="chat:${chat.id}"]`).getByRole('button', { name: /^Open “/ })
+  await open.focus()
+  await expect(open).toBeFocused()
+  await expect(open).toBeInViewport({ ratio: 1 })
+
+  const attention: string[] = []
+  for (let index = 1; index <= 8; index++) {
+    const result = await startConversation(workspace, `Attention ${index}`, 'Check the release. fixture:fail', agent.id)
+    attention.push(result.run.id)
+  }
+
+  await expect.poll(() => attention.every(id => workspace.service.store.run(id)?.status === 'failed'), { timeout: 30000 }).toBe(true)
+  await expect(filList(page).getByRole('region', { name: 'Needs you', exact: true }).locator('[data-fil-key]')).toHaveCount(8)
+  await expect(open).toBeFocused()
+  await expect.poll(() => open.evaluate((button) => {
+    const row = button.getBoundingClientRect()
+    const scroller = button.closest('[data-fil-scroller]')!
+    const bounds = scroller.getBoundingClientRect()
+    return row.top >= bounds.top && row.bottom <= bounds.bottom
+  })).toBe(true)
+})
+
 test('Fil sections acknowledge results and errors on desktop and phone', async ({ page, workspace }, testInfo) => {
   test.setTimeout(150000)
   const { chat, notes } = await seed(workspace)

@@ -1153,6 +1153,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             class="flex min-h-10 items-center rounded-lg px-3.5 text-sm font-semibold @max-[660px]:hidden"
             :class="!section ? 'bg-soft text-accent' : 'text-muted hover:bg-hover hover:text-ink'"
             :aria-current="!section ? 'page' : undefined"
+            data-editor-section="overview"
           >
             Overview
           </RouterLink>

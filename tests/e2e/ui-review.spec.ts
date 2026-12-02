@@ -1,16 +1,70 @@
 import { execFileSync } from 'node:child_process'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
+import { limits, seedCodexAccount } from './accounts'
 import {
   signIn as authenticateWorkspace,
   expect,
   expectSingleScroll,
   initializeRepository,
+  isolatedWorkspaceTest,
   test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
 import { showWholeFil } from './navigation'
+
+isolatedWorkspaceTest('workspace lists keep their content and actions inside the pane at 1100px', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1100, height: 844 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, 'Laptop layout run')
+  await seedCodexAccount(workspace, 'Laptop account', limits())
+  await workspace.api('/api/mcps', 'POST', {
+    name: 'Laptop tools',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+
+  await page.goto(workspacePath('/runs'))
+  await authenticateWorkspace(page)
+  const main = page.getByRole('main')
+  const assertFits = async () => {
+    await expect.poll(() => main.evaluate(pane => pane.scrollWidth - pane.clientWidth)).toBe(0)
+    await expectSingleScroll(page)
+  }
+
+  const run = page.getByRole('row').filter({ hasText: 'Laptop layout run' })
+  const cells = run.getByRole('cell')
+  await expect(cells).toHaveCount(6)
+  for (const cell of await cells.all())
+    await expect(cell).toBeInViewport({ ratio: 1 })
+  await expect(run.getByRole('link', { name: 'View Laptop layout run' })).toBeInViewport({ ratio: 1 })
+  await assertFits()
+
+  await page.goto(workspacePath('/plugins'))
+  const installed = page.getByRole('region', { name: 'Installed' })
+  await expect(installed.getByText('Built-in').first()).toBeInViewport({ ratio: 1 })
+  await expect(installed.getByText('Set up', { exact: true }).first()).toBeInViewport({ ratio: 1 })
+  await assertFits()
+
+  const tabs = page.getByRole('navigation', { name: 'Integrations', exact: true })
+  await tabs.getByRole('link', { name: 'Connections', exact: true }).click()
+  const account = main.getByRole('button', { name: /^Laptop account,/ })
+  await expect(account).toBeInViewport({ ratio: 1 })
+  await assertFits()
+
+  await tabs.getByRole('link', { name: 'MCPs', exact: true }).click()
+  const mcp = main.locator('.mcp-row').filter({ hasText: 'Laptop tools' })
+  await expect(mcp.getByRole('link', { name: 'Laptop tools', exact: true })).toBeInViewport({ ratio: 1 })
+  await expect(mcp.getByRole('button', { name: 'Test', exact: true }).filter({ visible: true })).toBeInViewport({ ratio: 1 })
+  await assertFits()
+
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
+  const project = main.locator('.resource-card').filter({ hasText: 'Design system' })
+  await expect(project.getByRole('link', { name: 'Start chat' })).toBeInViewport({ ratio: 1 })
+  await assertFits()
+})
 
 test('reviews the open workspace layout and compact chat controls across themes and sizes', async ({ page, workspace }, testInfo) => {
   test.setTimeout(90000)
@@ -111,7 +165,7 @@ test('keeps projects compact and agent summaries readable with several resources
     await expect(page.locator('.resource-card')).toHaveCount(4)
     for (const colorScheme of ['dark', 'light'] as const) {
       await page.emulateMedia({ colorScheme })
-      for (const width of [1440, 390, 320]) {
+      for (const width of [1440, 1100, 390, 320]) {
         await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 })
         await expectSingleScroll(page)
         if (width === 1440 && resource === 'projects') {

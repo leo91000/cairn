@@ -45,11 +45,20 @@ test('MCP section navigation keeps keyboard focus when resizing', async ({ page,
     url: 'https://example.com/mcp',
     auth: 'none',
   })
-  await page.goto(workspacePath(`/mcps/${connection.id}?section=server`))
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
   await authenticateWorkspace(page)
   const sections = page.getByRole('navigation', { name: 'MCP sections' })
   const activeSection = sections.getByRole('button', { name: /^Server/ })
-  await sections.getByRole('button', { name: 'Overview', exact: true }).focus()
+  const overview = sections.getByRole('button', { name: 'Overview', exact: true })
+  await overview.focus()
+  await expect(overview).toBeFocused()
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(overview).toBeHidden()
+  await expect(page.getByRole('heading', { name: connection.name, level: 1, exact: true })).toBeFocused()
+
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await activeSection.click()
+  await overview.focus()
   await page.keyboard.press('Tab')
   await expect(activeSection).toBeFocused()
 
@@ -516,6 +525,9 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await expect(row).toHaveAttribute('data-health', 'connected')
     await expect(row).toContainText('1 of 2')
     await page.screenshot({ path: testInfo.outputPath('dark-1440-list.png'), animations: 'disabled' })
+    await page.setViewportSize({ width: 1100, height: 844 })
+    await expect(row.getByText('1/2 tools', { exact: true })).toBeInViewport({ ratio: 1 })
+    await expect(row.getByText(/^\d+ agents?$/).filter({ visible: true })).toBeInViewport({ ratio: 1 })
     // Narrow desktops switch to compact rows so connection names keep readable width beside the sidebar.
     await page.setViewportSize({ width: 920, height: 900 })
     const nameBox = await row.getByRole('link', { name: 'Design workspace', exact: true }).boundingBox()

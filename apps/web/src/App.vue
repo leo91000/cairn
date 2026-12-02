@@ -63,7 +63,7 @@ import { installationKey } from './installation-context'
 import { focusAndReveal, plainLinkActivation } from './navigation-focus'
 import { localReads } from './reads'
 import { scheduledTimestamp } from './schedule-time'
-import { integrationPage, settingsKeyboardNavigation, settingsPage } from './settings-paths'
+import { focusSettingsDestinationKey, integrationPage, settingsPage } from './settings-paths'
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filViews } from './signal'
 import { workspaceActionsKey } from './workspace-actions'
@@ -196,9 +196,18 @@ function focusPageHeading() {
   return false
 }
 
+provide(focusSettingsDestinationKey, () => {
+  if (integrationSection.value && focusAndReveal(mainScroller.value?.querySelector<HTMLElement>('.integration-tabs [aria-current="page"]')))
+    return
+
+  if (!focusPageHeading())
+    focusMain()
+})
+
 async function followWorkspacePage(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>, path: string) {
   const keyboard = event.detail === 0 && plainLinkActivation(event)
   await navigate(event)
+  await nextTick()
   if (keyboard && route.path === path && !focusPageHeading())
     focusMain()
 }
@@ -303,21 +312,10 @@ watch(() => [state.installationRole, route.path], () => {
 
 const filPage = computed(() => route.path === '/')
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
-watch(() => route.path, async (nextPath, previousPath) => {
-  const focusDestination = settingsKeyboardNavigation.delete(router)
-
+watch(() => route.path, async () => {
   await nextTick()
   if (!filWorkspace.value)
     mainScroller.value?.scrollTo(0, 0)
-
-  if (focusDestination && integrationSection.value) {
-    focusAndReveal(mainScroller.value?.querySelector<HTMLElement>('.integration-tabs [aria-current="page"]'))
-  }
-  else if (focusDestination && previousPath === '/settings' && nextPath !== '/settings' && !nextPath.startsWith('/settings/')) {
-    const active = document.activeElement
-    if (!active || active === document.body || active === document.documentElement)
-      focusPageHeading()
-  }
 }, { flush: 'post' })
 const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value || route.path.startsWith('/runs') ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.

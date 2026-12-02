@@ -15,6 +15,7 @@ import { state } from '../api'
 import { waitLeft } from '../chat-wait'
 import { restoreConversation } from '../dismissals'
 import {
+  canReadOpenConversation,
   collapsedFilSections,
   filFilter,
   filFocusedControl,
@@ -25,6 +26,7 @@ import {
   filSearchOpen,
   filSearchSelection,
   openFilSnooze,
+  revealFilFocus,
   setFilSectionCollapsed,
   toggleFilSection,
 } from '../fil-view'
@@ -293,6 +295,9 @@ function readShortcut(event: KeyboardEvent) {
   const row = props.active && listScroller.value?.contains(target)
     ? target.closest<HTMLElement>('[data-fil-key]')
     : undefined
+  if (!row && !canReadOpenConversation(target))
+    return
+
   const openMenu = document.querySelector('[popover]:popover-open')
   if (openMenu && !(row?.contains(openMenu) && openMenu.contains(target)))
     return
@@ -461,8 +466,14 @@ watch(sections, async () => {
       return
     const previousIndex = [...list.querySelectorAll<HTMLElement>('[data-fil-key]')].indexOf(row)
     await nextTick()
-    if (document.activeElement && list.contains(document.activeElement))
+    if (document.activeElement && list.contains(document.activeElement)) {
+      const scroller = activeScroller()
+      // An open popover is outside the scrolling layout; reveal its row instead.
+      if (document.activeElement === active && scroller)
+        revealFilFocus(active.closest('[popover]:popover-open') ? row : active, scroller)
       return
+    }
+
     const nextRow = list.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(key)}"]`)
     if (nextRow) {
       const selector = control === 'more'

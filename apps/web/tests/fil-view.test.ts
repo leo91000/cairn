@@ -43,6 +43,46 @@ describe('fil-view', () => {
     vi.resetModules()
   })
 
+  it('scopes the open-conversation shortcut to the main pane or document focus', async () => {
+    const { canReadOpenConversation } = await import('../src/fil-view')
+    const target = (inMain = false, inDialog = false) => ({
+      closest: (selector: string) => selector === 'main' ? inMain : inDialog,
+      ownerDocument: document,
+    }) as unknown as HTMLElement
+    vi.stubGlobal('document', {})
+    Object.assign(document, { body: target(), documentElement: target() })
+
+    expect(canReadOpenConversation(document.body)).toBe(true)
+    expect(canReadOpenConversation(document.documentElement)).toBe(true)
+    expect(canReadOpenConversation(target(true))).toBe(true)
+    expect(canReadOpenConversation(target(true, true))).toBe(false)
+    expect(canReadOpenConversation(target())).toBe(false)
+  })
+
+  it('reveals retained Fil focus only when it crosses the padded scroll viewport', async () => {
+    const { revealFilFocus } = await import('../src/fil-view')
+    const scroller = {
+      clientTop: 1,
+      clientHeight: 200,
+      getBoundingClientRect: () => ({ top: 100 }),
+    } as HTMLElement
+    const scrollIntoView = vi.fn()
+    const getBoundingClientRect = vi.fn(() => ({ top: 120, bottom: 220 }))
+    const target = { getBoundingClientRect, scrollIntoView } as unknown as HTMLElement
+    vi.stubGlobal('getComputedStyle', () => ({ scrollPaddingTop: '16px', scrollPaddingBottom: '48px' }))
+
+    revealFilFocus(target, scroller)
+    expect(scrollIntoView).not.toHaveBeenCalled()
+
+    getBoundingClientRect.mockReturnValue({ top: 112, bottom: 150 })
+    revealFilFocus(target, scroller)
+    getBoundingClientRect.mockReturnValue({ top: 240, bottom: 290 })
+    revealFilFocus(target, scroller)
+    getBoundingClientRect.mockReturnValue({ top: 652, bottom: 700 })
+    revealFilFocus(target, scroller)
+    expect(scrollIntoView.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ block: 'nearest' }]))
+  })
+
   it('describes the reconnect status with or without a rendered preview', async () => {
     installBrowserStub()
     const { filRowDescription } = await import('../src/fil-view')

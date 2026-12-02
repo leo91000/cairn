@@ -15,6 +15,23 @@ export function filRowDescription(rowId: string, item: FilItem, nested: boolean,
   ].filter(Boolean).join(' ')
 }
 
+export function canReadOpenConversation(target: HTMLElement) {
+  const { body, documentElement } = target.ownerDocument
+  return target === body || target === documentElement
+    || Boolean(target.closest('main') && !target.closest('dialog, [role="dialog"]'))
+}
+
+export function revealFilFocus(target: HTMLElement, scroller: HTMLElement) {
+  const row = target.getBoundingClientRect()
+  const { scrollPaddingTop, scrollPaddingBottom } = getComputedStyle(scroller)
+  const top = scroller.getBoundingClientRect().top + scroller.clientTop
+  const visibleTop = top + (Number.parseFloat(scrollPaddingTop) || 0)
+  const visibleBottom = top + scroller.clientHeight - (Number.parseFloat(scrollPaddingBottom) || 0)
+
+  if (row.top < visibleTop || row.bottom > visibleBottom)
+    target.scrollIntoView({ block: 'nearest' })
+}
+
 const legacyStorageKey = 'cairn.fil.collapsed'
 const sectionKeyPrefix = 'cairn.fil.collapsed.'
 const sectionKeys: FilSectionKey[] = ['needs', 'unread', 'running', 'waiting', 'recent']

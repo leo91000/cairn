@@ -1,13 +1,17 @@
+import type { InjectionKey } from 'vue'
 import type { Router } from 'vue-router'
 
 /** Restore focus when the phone section list remounts after Back to settings. */
 export const pendingPhoneSectionFocus = new WeakMap<Router, string>()
 
-/** Transfer focus on keyboard entry to a Settings destination. */
-export const settingsKeyboardNavigation = new WeakSet<Router>()
+export const focusSettingsDestinationKey: InjectionKey<() => void> = Symbol('focus Settings destination')
 
 /** Connections, plugins and MCP servers share one Integrations entry and its tabs. */
 export const integrationPaths = ['/connections', '/plugins', '/mcps']
+
+export function settingsKeyboardDestination(path: string, currentPath: string) {
+  return path === '/connections' && integrationPaths.includes(currentPath) ? currentPath : path
+}
 
 /** Pages that open the Settings mode: what equips the agents, then installation and account settings. */
 const settingsPaths = ['/agents', '/projects', '/skills', ...integrationPaths, '/nodes', '/settings']

@@ -542,6 +542,41 @@ for (const width of [390, 1440]) {
   })
 }
 
+test('keyboard activation of an already open sidebar destination moves focus into the page', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  const settings = page.getByRole('navigation', { name: 'Settings sections' })
+  const entry = settings.getByRole('link', { name: 'Integrations', exact: true })
+  const tabs = page.getByRole('navigation', { name: 'Integrations', exact: true })
+
+  for (const label of ['Connections', 'Plugins', 'MCPs']) {
+    const tab = tabs.getByRole('link', { name: label, exact: true })
+    if (label !== 'Connections')
+      await tab.click()
+    await expect(tab).toHaveAttribute('aria-current', 'page')
+    await entry.press('Enter')
+    await expect(tab).toHaveAttribute('aria-current', 'page')
+    await expect(tab).toBeFocused()
+  }
+
+  const agents = settings.getByRole('link', { name: 'Agents', exact: true })
+  await agents.click()
+  await expect(agents).toHaveAttribute('aria-current', 'page')
+  await agents.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Agents', level: 1, exact: true })).toBeFocused()
+
+  await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+  const navigation = page.getByRole('navigation', { name: 'Workspace navigation' })
+  for (const [label, heading] of [['Rules', 'Rules'], ['Runs', 'Run history']] as const) {
+    const link = navigation.getByRole('link', { name: label, exact: true })
+    await link.click()
+    await expect(link).toHaveAttribute('aria-current', 'page')
+    await link.press('Enter')
+    await expect(page.getByRole('heading', { name: heading, level: 1, exact: true })).toBeFocused()
+  }
+})
+
 test('resizing bare settings across 640 px keeps the account panel mounted', async ({ page }) => {
   await page.setViewportSize({ width: 920, height: 800 })
   await page.goto(workspacePath('/settings'))

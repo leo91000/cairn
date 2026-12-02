@@ -27,6 +27,15 @@ Sur le web mobile, ouvrir une section de réglages ramène l’affichage en haut
 place le focus sur le bouton de retour quand le lien d’origine disparaît. Le
 retour au clavier depuis une section compacte de l’éditeur d’agents ou de MCP
 replace le focus sur cette section dans la liste.
+Sur le web, le raccourci **E** agit sur la ligne du Fil qui a le focus ou sur
+la conversation ouverte quand le focus se trouve dans son contenu. Les mises à
+jour du Fil gardent la ligne focalisée à l’écran. Quand un aperçu d’éditeur
+d’agent ou de MCP devient compact, son titre prend le focus si le contrôle
+focalisé disparaît. Réactiver une destination au clavier dans la barre latérale
+place le focus dans la page, sur l’onglet actif pour **Integrations**. La liste
+des machines affiche les colonnes d’utilisation et d’agents si la largeur de
+la liste le permet. Android présente ces actions et données dans ses écrans
+natifs.
 Le retour depuis les réglages du compte sur Beacon conserve la conversation et
 transfère ses brouillons entre origines. Quand le stockage de session est plein,
 l’historique du navigateur conserve la destination de retour après rechargement.

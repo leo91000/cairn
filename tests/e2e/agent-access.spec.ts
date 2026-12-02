@@ -67,11 +67,20 @@ isolatedWorkspaceTest('the Agent save bar leaves focused fields visible at short
 isolatedWorkspaceTest('Agent section navigation keeps keyboard focus when resizing', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 800 })
   const agent = workspace.service.agent({ name: 'Resize focus agent' })
-  await page.goto(workspacePath(`/agents/${agent.id}?section=identity`))
+  await page.goto(workspacePath(`/agents/${agent.id}`))
   await authenticateWorkspace(page)
   const sections = page.getByRole('navigation', { name: 'Agent sections' })
   const activeSection = sections.getByRole('link', { name: /^Identity & instructions/ })
-  await sections.getByRole('link', { name: 'Overview', exact: true }).focus()
+  const overview = sections.getByRole('link', { name: 'Overview', exact: true })
+  await overview.focus()
+  await expect(overview).toBeFocused()
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(overview).toBeHidden()
+  await expect(page.getByRole('heading', { name: agent.name, level: 1, exact: true })).toBeFocused()
+
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await activeSection.click()
+  await overview.focus()
   await page.keyboard.press('Tab')
   await expect(activeSection).toBeFocused()
 
