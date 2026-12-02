@@ -295,10 +295,15 @@ fn unique_root_session(result: &Value, cwd: &str) -> Result<Option<String>> {
             .ok_or_else(invalid)?;
         if directory == cwd && thread["parentThreadId"].is_null() {
             if matching.is_some() {
-                return Ok(None);
+                return Err(Error::bad(
+                    "Multiple Codex sessions match the saved workspace.",
+                ));
             }
             matching = Some(id);
         }
+    }
+    if matching.is_none() && !result["nextCursor"].is_null() {
+        return Err(Error::bad("The Codex session search is incomplete."));
     }
     Ok(matching.map(str::to_owned))
 }
@@ -315,6 +320,18 @@ mod tests {
         );
         assert!(unique_root_session(&json!({"data": [{}]}), "/fixture").is_err());
         assert!(unique_root_session(&json!({}), "/fixture").is_err());
+        assert!(
+            unique_root_session(&json!({"data": [], "nextCursor": "next"}), "/fixture").is_err()
+        );
+        assert!(
+            unique_root_session(
+                &json!({"data": [
+                    {"id": "first", "cwd": "/fixture"}, {"id": "second", "cwd": "/fixture"},
+                ]}),
+                "/fixture"
+            )
+            .is_err()
+        );
         assert_eq!(
             unique_root_session(
                 &json!({"data": [{"id": "saved", "cwd": "/fixture"}]}),
