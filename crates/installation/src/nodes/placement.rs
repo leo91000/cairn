@@ -2221,6 +2221,14 @@ pub(crate) fn release_unclaimed(db: &Db<'_>, run: Option<&str>) -> Result<()> {
 }
 
 pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
+    release_with_start_fence(db, attempt, false)
+}
+
+pub(crate) fn release_with_start_fence(
+    db: &Db<'_>,
+    attempt: &str,
+    native_start_fenced: bool,
+) -> Result<()> {
     let Some(mut record) = db.attempt(attempt)? else {
         return Ok(());
     };
@@ -2232,14 +2240,18 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     record.released = true;
     record.released_at = Some(released_at);
     super::disk_capacity::note_reservation_release(db, &record.node_id)?;
-    // Materialization was pessimistically recorded before contacting the
-    // controller. A positive preflight rejection never replaces an old disk.
-    if rejected.is_some() {
+    // A positive rejection or exact start fence rules out replacing the old
+    // disk. The receipt concerns this attempt's volume, independent of input
+    // that an earlier attempt may already have delivered.
+    let returned_provisional = rejected.is_some()
+        || (native_start_fenced
+            && record.role == AttemptRole::Execution
+            && record.disk_materialized);
+    if returned_provisional {
         record.disk_materialized = false;
     }
     db.save_attempt(&record)?;
     super::disk_capacity::release_stage(db, attempt)?;
-    let returned_provisional = rejected.is_some();
     if let Some(checkpoint) =
         rejected.filter(|checkpoint| checkpoint["retainedWorkspaceRefused"] != true)
     {

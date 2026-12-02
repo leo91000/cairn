@@ -479,7 +479,7 @@ async fn fence_attempt_authorized(
                                 saved.pending_native_cleanup = Some(pending);
                                 saved.process = None;
                                 saved.store_in(db, &id)?;
-                                release_fenced_attempt(db, &id, &attempt)?;
+                                release_fenced_attempt(db, &id, &attempt, false)?;
                                 // A following turn can retain the fence as workspace evidence.
                                 // Its launch or cancellation still belongs to ordinary recovery.
                                 let disposition = if settles_completed_turn {
@@ -544,27 +544,35 @@ async fn fence_attempt_authorized(
                 if confirmed_native_flush {
                     saved.native_flushed_attempt = expected.clone();
                 }
-                if confirmed_unstarted {
+                if confirmed_unstarted
+                    && let Some(attempt) = &expected
+                    && saved.retained_native_start_attempt.as_ref() == Some(attempt)
+                {
                     saved.record_fenced_native_start();
                 }
                 saved.store_in(db, &id)?;
             }
             if let Some(attempt) = release {
-                release_fenced_attempt(db, &id, &attempt)?;
+                release_fenced_attempt(db, &id, &attempt, confirmed_unstarted)?;
             }
             Ok(FenceDisposition::Fenced)
         })
         .await
 }
 
-fn release_fenced_attempt(db: &crate::store::Db<'_>, run: &str, attempt: &str) -> Result<()> {
+fn release_fenced_attempt(
+    db: &crate::store::Db<'_>,
+    run: &str,
+    attempt: &str,
+    confirmed_unstarted: bool,
+) -> Result<()> {
     crate::worker::jobs::unknown(
         db,
         run,
         attempt,
         "Background supervision ended before job completion was confirmed.",
     )?;
-    crate::nodes::placement::release_in(db, attempt)
+    crate::nodes::placement::release_with_start_fence(db, attempt, confirmed_unstarted)
 }
 
 /// Fences the last execution of a detached environment. Its checkpoint has been reset,
@@ -584,20 +592,26 @@ pub(crate) async fn fence_retired(
     };
     let owned = s.store.attempt(attempt).await?;
     // A released attempt was confirmed stopped before its capacity was returned.
-    if isolated && owned.is_some_and(|owned| crate::nodes::is_active_attempt(&owned)) {
-        let runner_url = crate::nodes::transport::url_for_node(s, node);
-        fence_runner(
-            s,
-            &runner_url,
-            attempt,
-            &crate::authorization::Authorization::default(),
-            StopReceiptPolicy::default(),
-        )
-        .await?;
-    }
+    let confirmed_unstarted =
+        if isolated && owned.is_some_and(|owned| crate::nodes::is_active_attempt(&owned)) {
+            let runner_url = crate::nodes::transport::url_for_node(s, node);
+            let result = fence_runner(
+                s,
+                &runner_url,
+                attempt,
+                &crate::authorization::Authorization::default(),
+                StopReceiptPolicy::default(),
+            )
+            .await?;
+            matches!(result, FencedCleanup::UnstartedNative)
+        } else {
+            false
+        };
     let attempt = attempt.to_owned();
     s.store
-        .transaction(move |db| crate::nodes::placement::release_in(db, &attempt))
+        .transaction(move |db| {
+            crate::nodes::placement::release_with_start_fence(db, &attempt, confirmed_unstarted)
+        })
         .await
 }
 
@@ -1000,11 +1014,19 @@ mod tests {
         native_stop_receipt_required("queued", None, NativeStop::PriorOrdinary).await;
     }
 
+    #[tokio::test]
+    async fn an_ordinary_native_start_fence_returns_provisional_disk_without_resetting_launch() {
+        native_stop_receipt_required("queued", None, NativeStop::OrdinaryUnstarted).await;
+        native_stop_receipt_required("queued", None, NativeStop::PriorOrdinaryUnstarted).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum NativeStop {
         Unstarted,
         Materialized,
         PriorOrdinary,
+        OrdinaryUnstarted,
+        PriorOrdinaryUnstarted,
     }
 
     async fn native_stop_receipt_required(
@@ -1061,10 +1083,15 @@ mod tests {
         let service = Service::new(config).await.unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
+        let prior_disk = crate::config::id();
+        let ordinary_unstarted = matches!(
+            stop,
+            NativeStop::OrdinaryUnstarted | NativeStop::PriorOrdinaryUnstarted
+        );
         let (run, saved) = service
             .store
             .transaction({
-                let attempt = attempt.clone();
+                let (attempt, prior_disk) = (attempt.clone(), prior_disk.clone());
                 move |db| {
                     let id = crate::config::id();
                     let node = crate::nodes::LOCAL_NODE_ID;
@@ -1080,7 +1107,19 @@ mod tests {
                         "id": attempt, "runId": id, "nodeId": node,
                         "leaseRequired": true, "diskMaterialized": true,
                         "released": stop == NativeStop::PriorOrdinary,
+                        "additionalDiskMiB": if ordinary_unstarted { 64 } else { 0 },
                     }))?;
+                    if ordinary_unstarted {
+                        db.put_attempt_fixture(&json!({
+                            "id": prior_disk, "runId": id, "nodeId": node,
+                            "diskMaterialized": true, "released": true,
+                        }))?;
+                        db.put("node-volumes", &json!({
+                            "id": format!("{id}:{node}"), "runId": id, "nodeId": node,
+                            "diskMiB": 128, "materialized": true, "materializedBy": prior_disk,
+                            "activeDiskMiB": 64,
+                        }))?;
+                    }
                     let required_attempt = if stop == NativeStop::PriorOrdinary {
                         attempt.clone()
                     } else {
@@ -1095,9 +1134,9 @@ mod tests {
                         "terminalCode": crate::runner::CONTROLLER_FAILED,
                         "lastError": "Native cleanup: fixture provisional cleanup",
                         "finalizationFailureAttempt": attempt,
-                        "requiredNativeWorkspaceNode": node,
-                        "requiredNativeWorkspaceAttempt": required_attempt,
-                        "retainedNativeStartAttempt": (stop != NativeStop::PriorOrdinary).then_some(&attempt),
+                        "requiredNativeWorkspaceNode": (stop != NativeStop::OrdinaryUnstarted).then_some(node),
+                        "requiredNativeWorkspaceAttempt": (stop != NativeStop::OrdinaryUnstarted).then_some(required_attempt),
+                        "retainedNativeStartAttempt": matches!(stop, NativeStop::Unstarted | NativeStop::Materialized).then_some(&attempt),
                     }))?;
                     saved.store_in(db, &id)?;
                     Ok((run, saved))
@@ -1110,7 +1149,7 @@ mod tests {
             tokio::time::Instant::now() - Duration::from_secs(60),
         );
         assert!(node_lease_expired(&service, &attempt).await.unwrap());
-        if stop != NativeStop::PriorOrdinary {
+        if matches!(stop, NativeStop::Unstarted | NativeStop::Materialized) {
             for stage in 0..8 {
                 response_stage.store(stage, Ordering::Release);
                 let pending = fence_attempt(&service, &run, Some(&saved)).await;
@@ -1121,7 +1160,9 @@ mod tests {
         }
 
         let terminal_stage = match stop {
-            NativeStop::Unstarted => 9,
+            NativeStop::Unstarted
+            | NativeStop::OrdinaryUnstarted
+            | NativeStop::PriorOrdinaryUnstarted => 9,
             NativeStop::Materialized => 8,
             NativeStop::PriorOrdinary => 5,
         };
@@ -1132,7 +1173,24 @@ mod tests {
         ));
         let released = service.store.attempt(&attempt).await.unwrap().unwrap();
         assert!(released.released);
-        assert_eq!(released.disk_materialized, stop != NativeStop::Unstarted);
+        assert_eq!(
+            released.disk_materialized,
+            stop != NativeStop::Unstarted && !ordinary_unstarted,
+        );
+        if ordinary_unstarted {
+            let volume_key = format!("{}:{}", text(&run, "id"), crate::nodes::LOCAL_NODE_ID);
+            service
+                .store
+                .read(move |db| {
+                    assert!(db.attempt(&prior_disk)?.unwrap().disk_materialized);
+                    let volume = db.get("node-volumes", &volume_key)?.unwrap();
+                    assert_eq!(volume["materializedBy"], prior_disk);
+                    assert_eq!(volume["diskMiB"], 64);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
         let checkpoint = RunCheckpoint::load(&service.store, text(&run, "id"))
             .await
             .unwrap()
