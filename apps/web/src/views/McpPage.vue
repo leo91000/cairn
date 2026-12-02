@@ -85,6 +85,7 @@ import {
   fixLabel,
   fixSection,
   groupTools,
+  isSlackMcpEndpoint,
   MAX_PICKED_TOOLS,
   oauthSettingsRequired,
   toolEffect,
@@ -1142,7 +1143,7 @@ const accountState = computed(() => {
                 @toggle="oauthSettingsOpen = ($event.target as HTMLDetailsElement).open"
               >
                 <summary class="cursor-pointer text-[13px] font-semibold text-muted">
-                  OAuth client and scopes <span class="font-normal text-subtle">· automatic when empty</span>
+                  OAuth client and scopes <span class="font-normal text-subtle">· {{ isSlackMcpEndpoint(draft.url) ? 'Slack scopes required' : 'automatic when supported' }}</span>
                 </summary>
                 <div class="mt-3 grid gap-4">
                   <div class="grid gap-1">
@@ -1155,7 +1156,7 @@ const accountState = computed(() => {
                     autocomplete="new-password"
                     :placeholder="connection.hasClientSecret && !endpointChanged ? 'Saved · leave blank to keep' : 'Only if your provider requires it'"
                   ></label>
-                  <label>Scopes<input v-model="draft.scopes" placeholder="Optional, separated by spaces"></label>
+                  <label>Scopes<input v-model="draft.scopes" placeholder="Space-separated scopes approved for your app"></label>
                   <label v-if="callbackUrl">Callback URL
                     <span class="copy-field flex items-center rounded-lg border border-line pr-1.25"><input readonly :value="callbackUrl"><button
                       type="button"

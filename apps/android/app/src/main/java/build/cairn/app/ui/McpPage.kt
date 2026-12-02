@@ -1104,10 +1104,10 @@ private fun SignInSection(
             }
             if (dirty) Note("Enregistrez d’abord vos modifications.")
         }
-        Text(
-            "Client OAuth et scopes · automatiques si vides",
-            style = MaterialTheme.typography.titleSmall,
-        )
+        val scopesHint =
+            if (isSlackMcpEndpoint(draft.url)) "scopes Slack requis"
+            else "automatiques si pris en charge"
+        Text("Client OAuth et scopes · $scopesHint", style = MaterialTheme.typography.titleSmall)
         Field(
             "Identifiant du client (facultatif)",
             draft.clientId,
@@ -1140,7 +1140,7 @@ private fun SignInSection(
                 Text("Conserver le secret enregistré")
             }
         Field(
-            "Scopes (facultatifs, séparés par des espaces)",
+            "Scopes approuvés, séparés par des espaces",
             draft.scopes,
             { change(draft.copy(scopes = it)) },
             enabled = !busy,

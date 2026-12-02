@@ -1583,6 +1583,32 @@ test('the OAuth client-metadata refusal leads to the registered client settings'
   await expect(page.getByText(reason)).toBeVisible()
 })
 
+test('missing Slack scopes direct sign-in to the OAuth settings', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const name = 'Slack scopes needed'
+  const created = await workspace.api('/api/mcps', 'POST', {
+    name,
+    url: 'https://mcp.slack.com/mcp',
+    auth: 'oauth',
+    clientId: 'fixture-slack-client',
+  })
+  const reason = 'Enter the Slack user scopes approved for your app under OAuth settings.'
+  await page.route(/\/api\/mcps$/, async (route) => {
+    const response = await route.fetch()
+    const data = await response.json()
+    const item = data.mcps.find((mcp: { id: string }) => mcp.id === created.id)
+    Object.assign(item, { state: 'error', error: reason })
+    return route.fulfill({ response, json: data })
+  })
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  const row = page.locator('[data-health="error"]').filter({ hasText: name })
+  await expect(row).toContainText(reason)
+  await row.getByRole('button', { name: 'OAuth settings', exact: true }).click()
+  await expect(page.getByText('Slack scopes required', { exact: false })).toBeVisible()
+  await expect(page.getByLabel('Scopes', { exact: true })).toBeVisible()
+})
+
 test('an upgrade does not replay a legacy creation with a lost response', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   let oldManager = true

@@ -1529,9 +1529,12 @@ internal fun McpAddSheet(
                         if (auth == "bearer")
                             SecretField("Jeton d’API", token, enabled = editable) { token = it }
                         if (auth == "oauth") {
+                            val scopesHint =
+                                if (isSlackMcpEndpoint(single.url)) "scopes Slack requis"
+                                else "automatiques si pris en charge"
                             TextButton(onClick = { oauthDetails = !oauthDetails }) {
                                 Text(
-                                    "Client OAuth et scopes · automatique ${if (oauthDetails) "▴" else "▾"}"
+                                    "Client OAuth et scopes · $scopesHint ${if (oauthDetails) "▴" else "▾"}"
                                 )
                             }
                             if (oauthDetails) {
@@ -1564,7 +1567,7 @@ internal fun McpAddSheet(
                                         Text("Continuer sans secret")
                                     }
                                 Field(
-                                    "Scopes (facultatifs, séparés par des espaces)",
+                                    "Scopes approuvés, séparés par des espaces",
                                     scopes,
                                     { scopes = it },
                                     enabled = editable,

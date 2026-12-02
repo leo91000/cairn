@@ -1702,6 +1702,28 @@ abstract class McpJourneyCases {
         }
 
     @Test
+    fun missingSlackScopesOpenOAuthSettings() =
+        journey(
+            "mcps",
+            mcps =
+                listOf(
+                    linear.copy(
+                        url = "https://mcp.slack.com/mcp",
+                        state = "error",
+                        error =
+                            "Enter the Slack user scopes approved for your app under OAuth settings.",
+                    )
+                ),
+        ) { fixture, _ ->
+            waitForText("Saisissez les scopes utilisateur approuvés", substring = true)
+            click("Réglages OAuth")
+            waitForText("scopes Slack requis", substring = true)
+            waitForText("Scopes approuvés, séparés par des espaces")
+            compose.onNodeWithText("Se connecter").assertIsNotEnabled()
+            assertTrue(fixture.bodies("POST /mcps/${linear.id}/connect").isEmpty())
+        }
+
+    @Test
     fun returningToAnUncertainUrlRequiresCheckingTheList() {
         val first = "https://interrupted.example.test/first"
         val second = "https://interrupted.example.test/second"
