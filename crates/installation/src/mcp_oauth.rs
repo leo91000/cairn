@@ -909,12 +909,13 @@ fn is_slack_oauth(server: &McpServer, discovery: &OAuthDiscovery) -> bool {
 
 fn validate_tokens(server: &McpServer, discovery: &OAuthDiscovery, tokens: &Value) -> Result<()> {
     let token_type = text(tokens, "token_type");
-    // Slack's user-token exchange labels a bearer credential with its user token class.
-    let slack_user_token = token_type == "user"
-        && tokens["ok"] == true
-        && discovery.server("token_endpoint") == SLACK_TOKEN_ENDPOINT
+    let slack_exchange = discovery.server("token_endpoint") == SLACK_TOKEN_ENDPOINT
         && is_slack_oauth(server, discovery);
+    // Slack's user-token exchange labels a bearer credential with its user token class.
+    let slack_user_token = slack_exchange && token_type == "user" && tokens["ok"] == true;
+    let slack_failed = slack_exchange && tokens.get("ok").is_some_and(|ok| ok != true);
     if text(tokens, "access_token").is_empty()
+        || slack_failed
         || !(token_type.eq_ignore_ascii_case("bearer") || slack_user_token)
     {
         return Err(Error::unauthorized("OAuth returned invalid credentials."));

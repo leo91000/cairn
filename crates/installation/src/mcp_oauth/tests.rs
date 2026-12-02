@@ -147,6 +147,10 @@ fn slack_user_tokens_are_accepted_only_from_the_official_slack_flow() {
     let mut invalid = user.clone();
     invalid["ok"] = false.into();
     assert!(validate_tokens(&server, &discovery, &invalid).is_err());
+    invalid["token_type"] = "Bearer".into();
+    assert!(validate_tokens(&server, &discovery, &invalid).is_err());
+    let bearer = json!({ "access_token": "fixture-bearer", "token_type": "Bearer" });
+    assert!(validate_tokens(&server, &discovery, &bearer).is_ok());
     invalid = user.clone();
     invalid["expires_in"] = (-1).into();
     assert!(validate_tokens(&server, &discovery, &invalid).is_err());
@@ -176,7 +180,6 @@ fn slack_user_tokens_are_accepted_only_from_the_official_slack_flow() {
         discovery.authorization_server_url = issuer.into();
         discovery.authorization_server_metadata["token_endpoint"] = token_endpoint.into();
         assert!(validate_tokens(&server, &discovery, &user).is_err());
-        let bearer = json!({ "access_token": "fixture-bearer", "token_type": "Bearer" });
         assert!(validate_tokens(&server, &discovery, &bearer).is_ok());
     }
 }
