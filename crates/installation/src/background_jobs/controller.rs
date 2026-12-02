@@ -25,6 +25,12 @@ pub struct TurnReceipt {
     pub log_end: u64,
 }
 
+pub(crate) enum TurnStart {
+    Preparing,
+    WaitingForProvider,
+    Started(u64),
+}
+
 #[derive(Default, Clone)]
 pub struct Control {
     state: Arc<Mutex<State>>,
@@ -379,19 +385,25 @@ impl Control {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(offset) = self.read_start_offset(turn).await? {
+            if let TurnStart::Started(offset) = self.read_turn_start(turn).await? {
                 return Ok(offset);
             }
             changed.await;
         }
     }
 
-    pub(crate) async fn read_start_offset(&self, turn: &str) -> Result<Option<u64>> {
+    pub(crate) async fn read_turn_start(&self, turn: &str) -> Result<TurnStart> {
         let state = self.state.lock().await;
         if let Some(error) = &state.failure {
             return Err(error.clone());
         }
-        Ok(state.starts.get(turn).copied())
+        if let Some(offset) = state.starts.get(turn) {
+            return Ok(TurnStart::Started(*offset));
+        }
+        if state.generation.is_none() {
+            return Ok(TurnStart::Preparing);
+        }
+        Ok(TurnStart::WaitingForProvider)
     }
 
     pub async fn fail(&self, message: String) {

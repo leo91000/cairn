@@ -1,4 +1,16 @@
 use super::*;
+use crate::background_jobs::controller::TurnStart;
+
+fn native_preparation_pending() -> Response {
+    (
+        axum::http::StatusCode::ACCEPTED,
+        Json(json!({
+            "pending": true,
+            (crate::runner::NATIVE_PREPARATION_PENDING): true,
+        })),
+    )
+        .into_response()
+}
 
 pub(super) async fn input(request: Request, limit: usize) -> Result<Value> {
     let bytes = axum::body::to_bytes(request.into_body(), limit)
@@ -466,14 +478,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             let control = controller.environments.lock().await.get(*id).cloned();
             let Some(control) = control else {
                 if preparing {
-                    return Ok((
-                        axum::http::StatusCode::ACCEPTED,
-                        Json(json!({
-                            "pending": true,
-                            (crate::runner::NATIVE_PREPARATION_PENDING): true,
-                        })),
-                    )
-                        .into_response());
+                    return Ok(native_preparation_pending());
                 }
                 return Err(
                     crate::background_jobs::controller::turn_receipt_unavailable(
@@ -482,16 +487,17 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 );
             };
             if start {
-                // Native preparation and provider startup have separate
-                // deadlines. Publish readiness without waiting for the provider.
-                if let Some(offset) = control.read_start_offset(turn).await? {
-                    json!({ "offset": offset })
-                } else {
-                    return Ok((
-                        axum::http::StatusCode::ACCEPTED,
-                        Json(json!({ "pending": true })),
-                    )
-                        .into_response());
+                // The authenticated environment attaches after the control is published.
+                match control.read_turn_start(turn).await? {
+                    TurnStart::Preparing => return Ok(native_preparation_pending()),
+                    TurnStart::WaitingForProvider => {
+                        return Ok((
+                            axum::http::StatusCode::ACCEPTED,
+                            Json(json!({ "pending": true })),
+                        )
+                            .into_response());
+                    }
+                    TurnStart::Started(offset) => json!({ "offset": offset }),
                 }
             } else {
                 match tokio::time::timeout(Duration::from_secs(20), control.wait(turn)).await {
