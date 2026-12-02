@@ -507,10 +507,15 @@ onBeforeUnmount(() => {
             class="mx-auto w-full max-w-5xl flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]"
           >
             <span class="inline-flex items-center gap-2 text-xs" :class="dirty ? 'text-accent' : 'text-muted'"><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
-            <div class="flex items-center gap-2">
-              <UiButton :disabled="busy || checking || !dirty" @click="load">
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <UiButton class="max-w-full whitespace-normal" :disabled="busy || checking || !dirty" @click="load">
                 Discard
-              </UiButton><UiButton variant="primary" :disabled="!dirty || busy || checking || !!validation || !!fieldError" @click="save">
+              </UiButton><UiButton
+                class="max-w-full whitespace-normal"
+                variant="primary"
+                :disabled="!dirty || busy || checking || !!validation || !!fieldError"
+                @click="save"
+              >
                 {{ busy ? 'Saving…' : 'Save configuration' }}
               </UiButton>
             </div>

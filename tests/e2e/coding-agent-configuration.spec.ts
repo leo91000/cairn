@@ -266,6 +266,18 @@ test('the same focused save action stays reachable when a short window puts it i
   await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
   await expect(button).toBeFocused()
   await expectUncovered(button)
+
+  const actions = [button, mainContent.getByRole('button', { name: 'Discard', exact: true })]
+  for (const width of [240, 200]) {
+    await page.setViewportSize({ width, height: 640 })
+    for (const action of actions) {
+      await expect.poll(() => action.evaluate((element) => {
+        const { left, right } = element.getBoundingClientRect()
+        return left >= 0 && right <= document.documentElement.clientWidth
+      })).toBe(true)
+      await expectUncovered(action)
+    }
+  }
 })
 
 test('pressing the exposed part of a setting reset at the scroll edge activates it', async ({ page, workspace }) => {
