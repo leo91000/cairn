@@ -579,10 +579,9 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
 /// A stopped run still offers a retry or session resume from its own work.
 pub(crate) fn has_saved_work_resume(db: &Db<'_>, run: &Value, state: &RunState) -> Result<bool> {
     let checkpoint = RunCheckpoint::load_in(db, &state.id)?;
-    if checkpoint
-        .as_ref()
-        .is_some_and(|saved| saved.antigravity_replay_refused_for(run))
-    {
+    if checkpoint.as_ref().is_some_and(|saved| {
+        saved.antigravity_replay_refused_for(run) || saved.retained_codex_replay_refused(run)
+    }) {
         return Ok(false);
     }
     let paths = resume_paths(run, state, checkpoint.as_ref());
@@ -641,6 +640,14 @@ pub(crate) fn requeue(
         .is_some_and(|saved| saved.antigravity_replay_refused_for(&run))
     {
         return Err(Error::conflict(crate::antigravity::FRESH_INPUT_MESSAGE));
+    }
+    if checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.retained_codex_replay_refused(&run))
+    {
+        return Err(Error::conflict(
+            crate::conversation_lifecycle::UNCONFIRMED_RETAINED_INPUT,
+        ));
     }
     let resume = resume_paths(&run, &state, checkpoint.as_ref());
     let antigravity_retry = resume

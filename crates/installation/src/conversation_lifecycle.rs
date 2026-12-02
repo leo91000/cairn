@@ -891,6 +891,9 @@ fn retained_session_restart(db: &Db<'_>, run: &Value) -> Result<Option<SessionRe
 
 // Persisted when a native controller interruption left no confirmed session.
 // An explicit restart still requires verified retained workspace evidence.
+pub(crate) const UNCONFIRMED_RETAINED_INPUT: &str =
+    "The saved Codex session is unavailable. Send a new message to continue.";
+
 const NATIVE_SESSION_UNCONFIRMED: &str = "Native controller interrupted execution. Working files were preserved, but no resumable agent session was confirmed.";
 
 fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {

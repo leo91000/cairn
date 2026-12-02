@@ -177,8 +177,7 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
 /// starts the next turn. A turn message held behind the pause is replayed first, as a
 /// recovery, so the agent that may have it is told to check what it already did.
 pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
-    if turn_returned(db, text(run, "id"))? || RunCheckpoint::antigravity_replay_refused_in(db, run)?
-    {
+    if turn_returned(db, text(run, "id"))? || replay_refused(db, run)? {
         return Ok(true);
     }
     let turn = run["chatExecution"]["messageId"].as_str();
@@ -190,6 +189,11 @@ pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bo
             && Some(message.id.as_str()) != turn
     });
     Ok(written_since && !turn_held(db, chat_id, run)?)
+}
+
+fn replay_refused(db: &Db<'_>, run: &Value) -> Result<bool> {
+    Ok(RunCheckpoint::retained_codex_replay_refused_in(db, run)?
+        || RunCheckpoint::antigravity_replay_refused_in(db, run)?)
 }
 
 /// The stopped turn still holds a message: its own, steering or an answer it claimed, even
@@ -232,7 +236,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let turn = execution["messageId"].as_str();
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
-    let replay_refused = RunCheckpoint::antigravity_replay_refused_in(db, run)?;
+    let replay_refused = replay_refused(db, run)?;
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
@@ -283,9 +287,24 @@ pub(super) fn settled_key(run: &Value) -> String {
 }
 
 pub(crate) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
-    Ok(db
-        .kv(&settled_key(run))?
-        .is_some_and(|ended| ended == run["finishedAt"]))
+    if db.kv(&settled_key(run))?.as_ref() != Some(&run["finishedAt"]) {
+        return Ok(false);
+    }
+    // A prior settlement may have held input whose guarded startup outcome
+    // is now unconfirmed. Return it before unpausing or selecting more work.
+    if RunCheckpoint::retained_codex_replay_refused_in(db, run)?
+        && let Some(chat) = db.conversation_for_run(text(run, "id"))?
+        && let Some(message) = run["chatExecution"]["messageId"].as_str()
+        && find_message(db, &chat.id, message)?.is_some_and(|message| {
+            matches!(
+                message.status,
+                MessageStatus::Queued | MessageStatus::Sending
+            )
+        })
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Returns a person's unsent messages to them instead of replaying them, and holds the rest
@@ -469,6 +488,13 @@ pub(super) fn continue_run(
     };
     if checkpoint.antigravity_replay_refused(Some(&execution.message_id)) {
         return Err(Error::conflict(crate::antigravity::FRESH_INPUT_MESSAGE));
+    }
+    if run["chatExecution"]["messageId"].as_str() == Some(execution.message_id.as_str())
+        && checkpoint.retained_codex_replay_refused(run)
+    {
+        return Err(Error::conflict(
+            crate::conversation_lifecycle::UNCONFIRMED_RETAINED_INPUT,
+        ));
     }
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_state == Some(EnvironmentState::Expired)

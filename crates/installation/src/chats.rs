@@ -1262,6 +1262,9 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     let updated_at = now();
     if !paused && let Some(run_id) = &chat.run_id {
         let releases_queue = if let Some(run) = db.run(run_id)? {
+            if RunCheckpoint::retained_codex_replay_refused_in(db, &run)? {
+                settle_turn(db, id, &run)?;
+            }
             let held_offer = db.retained_plugin_offer_pause(id, &run)? == Some(true);
             let awaiting_inventory =
                 crate::conversation_lifecycle::resume_queued_plugin_inventory(db, id, &run)?;

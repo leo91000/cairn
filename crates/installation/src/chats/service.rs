@@ -107,7 +107,7 @@ impl Service {
         let id = id.to_owned();
         let result = self
             .store
-            .write(move |db| pause_in(db, &id, paused))
+            .transaction(move |db| pause_in(db, &id, paused))
             .await?;
         self.worker.notify();
         Ok(result)

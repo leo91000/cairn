@@ -907,6 +907,90 @@ async fn antigravity_follow_up_refusal_keeps_the_queue_available_without_replay(
 }
 
 #[tokio::test]
+async fn resume_releases_later_input_without_replaying_an_unconfirmed_retained_codex_turn() {
+    use crate::conversation_writers::{EntryWriter, record_message};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(
+                &json!({
+                    "id": "run", "taskId": "chat", "trigger": "chat", "status": "failed",
+                    "startedAt": 1, "finishedAt": 900, "executionBackend": "native",
+                    "nodeId": "native-node",
+                    "chatExecution": {
+                        "messageId": "initial", "text": "Initial", "attachments": [],
+                        "context": "Previous conversation"
+                    },
+                    "snapshot": {"agent": {"provider": "codex"}},
+                }),
+                None,
+            )?;
+            let saved = json!({
+                "launched": true,
+                "launchedTurn": "initial",
+                "startRejected": false,
+                "requiredNativeWorkspaceNode": "native-node",
+                "requiredNativeWorkspaceAttempt": crate::config::id(),
+                "prepared": { "backend": "native", "isolated": true },
+            });
+            db.save_checkpoint_boundary("run", &saved)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": "agent", "paused": true,
+            }))?;
+            db.put_message(&json!({
+                "id": "initial", "chatId": "chat", "text": "Initial", "status": "queued",
+                "createdAt": 50,
+            }))?;
+            record_message(db, "chat", "initial", &EntryWriter::Person("alice".into()))?;
+            db.put_message(&json!({
+                "id": "later", "chatId": "chat", "text": "Next", "status": "queued",
+                "createdAt": 950,
+            }))?;
+            // The previous settlement had held the original input behind the pause.
+            db.set(&settled_key(&run), &run["finishedAt"], None)?;
+
+            assert!(skips_replay(db, "chat", &run)?);
+            let state = db.run_state("run")?.unwrap();
+            assert!(!crate::worker::control::has_saved_work_resume(
+                db, &run, &state
+            )?);
+            let error =
+                crate::worker::control::requeue(db, "run", None, None, None, None).unwrap_err();
+            assert_eq!(
+                error.message,
+                crate::conversation_lifecycle::UNCONFIRMED_RETAINED_INPUT
+            );
+            let chat = conversation(db, "chat")?;
+            let execution = serde_json::from_value(run["chatExecution"].clone())?;
+            let error = super::continue_run(db, &chat, &run, &run, execution, None).unwrap_err();
+            assert_eq!(
+                error.message,
+                crate::conversation_lifecycle::UNCONFIRMED_RETAINED_INPUT
+            );
+
+            pause_in(db, "chat", false)?;
+            assert!(!conversation(db, "chat")?.paused);
+            assert_eq!(
+                find_message(db, "chat", "initial")?.unwrap().status,
+                MessageStatus::Cancelled
+            );
+            assert!(db.kv(&returned_key("initial"))?.is_some());
+            assert_eq!(next_queued(db, "chat")?.unwrap()["id"], "later");
+            assert!(settled(db, &run)?);
+
+            let mut positive_refusal = saved;
+            positive_refusal["startRejected"] = true.into();
+            db.save_checkpoint_boundary("run", &positive_refusal)?;
+            assert!(!RunCheckpoint::retained_codex_replay_refused_in(db, &run)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn an_unknown_paid_retry_cannot_switch_engines_while_waiting_for_an_account() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();

@@ -626,6 +626,34 @@ impl RunCheckpoint {
         self.provider_failed == Some(true)
     }
 
+    fn is_stopped_retained_codex_run(run: &Value) -> bool {
+        matches!(
+            RunStatus::of(run),
+            Some(RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled)
+        ) && run["snapshot"]["agent"]["provider"] == "codex"
+            && run["executionBackend"] == "native"
+            && run["sessionId"].is_null()
+    }
+
+    pub(crate) fn retained_codex_replay_refused(&self, run: &Value) -> bool {
+        Self::is_stopped_retained_codex_run(run)
+            && self.required_native_workspace_node.is_some()
+            && self.required_native_workspace_attempt.is_some()
+            && self.launched()
+            && self.start_rejected != Some(true)
+            && run["chatExecution"]["messageId"]
+                .as_str()
+                .is_some_and(|message| self.launched_turn.as_deref() == Some(message))
+    }
+
+    pub(crate) fn retained_codex_replay_refused_in(db: &Db<'_>, run: &Value) -> Result<bool> {
+        if !Self::is_stopped_retained_codex_run(run) {
+            return Ok(false);
+        }
+        let id = crate::validation::text(run, "id");
+        Ok(Self::load_in(db, id)?.is_some_and(|saved| saved.retained_codex_replay_refused(run)))
+    }
+
     pub(crate) fn antigravity_replay_refused(&self, turn: Option<&str>) -> bool {
         turn.is_some_and(|id| {
             self.antigravity_fresh_input_for.as_deref() == Some(id)
