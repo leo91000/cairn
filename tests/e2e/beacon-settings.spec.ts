@@ -544,6 +544,8 @@ test('resizing bare settings across 640 px keeps the account panel mounted', asy
   await page.keyboard.press('Enter')
   const backToCairn = sidebar(page).getByRole('link', { name: 'Back to Cairn', exact: true })
   await expect(backToCairn).toBeFocused()
+  // The account panel reloads sign-in methods and temporarily disables navigation.
+  await expect(backToCairn).toBeEnabled()
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(workspacePath('/'))
   await expect(page.getByRole('heading', { name: 'Pick up where your agents are.', exact: true, level: 1 })).toBeFocused()
