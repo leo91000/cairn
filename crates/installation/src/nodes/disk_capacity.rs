@@ -1321,6 +1321,10 @@ pub(crate) fn retained_inventory_resolution(
         || pressure.retained_busy_since.is_some()
         || pressure.retained_workspace_inventory_truncated
         || pressure.unverified_retained_workspaces.contains(id)
+        // A node's wall clock can put an older scan after the manager's
+        // finish time. Require the scan to follow the node's release ack.
+        || !pressure.allowance_release_is_current()
+        || db.run_attempts(id)?.iter().any(super::is_active_attempt)
         || !super::storage::inventory_follows_storage_probe(db, run, Some(&pressure.stamp))?
     {
         return Ok(None);
@@ -2678,6 +2682,73 @@ mod tests {
             }
             Ok(())
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_retained_inventory_follows_the_attempt_release_acknowledgement() {
+        use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (node_id, run_id, attempt) = (
+                    crate::config::id(),
+                    crate::config::id(),
+                    crate::config::id(),
+                );
+                let finished_at = now() - 25_000;
+                let run = json!({ "id": run_id, "finishedAt": finished_at, "nodeId": node_id });
+                let mut node = json!({
+                    "id": node_id,
+                    "runtimeId": super::super::component_runtime(),
+                    "capabilities": { "backend": "native" },
+                });
+                db.put_node_fixture(&node)?;
+                let put_attempt = |id: &str| {
+                    db.put_attempt_fixture(&json!({
+                        "id": id, "runId": run_id, "nodeId": node_id,
+                        "leaseExpiresAt": now() + 60_000,
+                        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 1024 },
+                    }))
+                };
+                put_attempt(&attempt)?;
+                super::super::placement::release_in(db, &attempt)?;
+                let stamp = |boot_ms| PoolStamp {
+                    boot_id: "node".into(),
+                    boot_ms,
+                };
+                let report_empty = |node: &mut Value, boot_ms, ack: Option<AllowanceReleaseAck>| {
+                    report(
+                        db,
+                        node,
+                        &json!({
+                            "protocol": 1, "capturedAt": finished_at + 2_000,
+                            "usedBytes": 1, "freeBytes": 4096, "ownedBytes": {}, "requests": [],
+                            "stamp": stamp(boot_ms), "retainedWorkspaceAttempts": {},
+                            "allowanceReleaseAck": ack,
+                        }),
+                    )
+                };
+                // A sample taken before completion can appear newer on an ahead node.
+                report_empty(&mut node, 1, None)?;
+                assert!(retained_inventory_resolution(db, &node, &run)?.is_none());
+
+                let ack = AllowanceReleaseAck {
+                    epoch: allowance_release_epoch(db, &node_id)?.unwrap(),
+                    seen_at: stamp(2),
+                };
+                report_empty(&mut node, 1, Some(ack.clone()))?;
+                assert!(retained_inventory_resolution(db, &node, &run)?.is_none());
+                report_empty(&mut node, 3, Some(ack))?;
+                assert!(retained_inventory_resolution(db, &node, &run)?.is_some());
+
+                put_attempt(&crate::config::id())?;
+                assert!(retained_inventory_resolution(db, &node, &run)?.is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
