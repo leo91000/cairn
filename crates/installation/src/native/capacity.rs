@@ -779,14 +779,13 @@ fn retained_credits(
     };
     let mount_points = super::workspace::mount_points().ok();
     let mounts = mount_points.as_deref().filter(|_| active_only);
-    let entries = match std::fs::read_dir(state.join("native")) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Some(inventory));
-        }
+    let control_namespace = state.join("native");
+    let entries = match std::fs::read_dir(&control_namespace) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    for entry in entries {
+    for entry in entries.into_iter().flatten() {
         let entry = entry?;
         let run = entry.file_name().to_string_lossy().into_owned();
         if inventory.credits.len() >= RETAINED_REPORT_LIMIT {
@@ -797,10 +796,10 @@ fn retained_credits(
             inventory.workspace_inventory_truncated = true;
             break;
         }
-        if !entry.file_type()?.is_dir() || crate::validation::uuid(&run).is_err() {
+        if crate::validation::uuid(&run).is_err() {
             continue;
         }
-        if active.contains(&run) {
+        if !entry.file_type()?.is_dir() || active.contains(&run) {
             inventory.mark_unverified(run);
             continue;
         }
@@ -935,7 +934,55 @@ fn retained_credits(
         };
         inventory.credits.insert(run, owned);
     }
+    mark_orphaned_backing(state, &control_namespace, active, &mut inventory)?;
     Ok(Some(inventory))
+}
+
+fn mark_orphaned_backing(
+    state: &Path,
+    control_namespace: &Path,
+    active: &HashSet<String>,
+    inventory: &mut RetainedInventory,
+) -> Result<()> {
+    // The logical disk namespace includes pointers to claimed physical disks.
+    // Backing without a control entry must still pass the physical fresh check.
+    for root in [super::workspace::data_root(state), state.join("disks")] {
+        if inventory.workspace_inventory_truncated {
+            return Ok(());
+        }
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            if inventory.workspace_inventory_truncated {
+                return Ok(());
+            }
+            let entry = entry?;
+            let run = entry.file_name().to_string_lossy().into_owned();
+            if crate::validation::uuid(&run).is_err() || inventory.unverified.contains(&run) {
+                continue;
+            }
+
+            let control = control_namespace.join(&run);
+            match control.symlink_metadata() {
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            if entry.file_type()?.is_dir()
+                && !active.contains(&run)
+                && let Ok(saved) = crate::storage::environment::directory(state, &run)
+                && let Ok(workload) = super::workspace::workload(state, &run)
+                && super::directory::require_fresh(&saved, &control, &workload).is_ok()
+            {
+                continue;
+            }
+            inventory.mark_unverified(run);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -974,6 +1021,51 @@ mod tests {
         assert_eq!(inventory.unverified, unverified);
         assert!(inventory.workspace_attempts.is_empty());
         assert!(!inventory.workspace_inventory_truncated);
+    }
+
+    #[test]
+    fn retained_inventory_marks_aliases_and_orphaned_backing_unverified() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let workload_only = crate::config::id();
+        let journal_only = crate::config::id();
+        let empty = crate::config::id();
+        let alias = crate::config::id();
+        let workload = super::super::workspace::workload(state, &workload_only).unwrap();
+        std::fs::create_dir_all(workload.join("data/home")).unwrap();
+        std::fs::write(workload.join("data/home/preserved"), b"fixture").unwrap();
+        let journal = crate::storage::environment::directory(state, &journal_only)
+            .unwrap()
+            .join("lazy");
+        std::fs::create_dir_all(&journal).unwrap();
+        std::fs::write(journal.join("journal-v2.sqlite"), b"fixture").unwrap();
+        std::fs::create_dir_all(
+            super::super::workspace::workload(state, &empty)
+                .unwrap()
+                .join("data"),
+        )
+        .unwrap();
+
+        let sample = || {
+            let inventory = retained_credits(state, &HashSet::new(), true)
+                .unwrap()
+                .unwrap();
+            assert!(inventory.workspace_attempts.is_empty());
+            assert!(!inventory.workspace_inventory_truncated);
+            inventory.unverified
+        };
+        let without_control_namespace = sample();
+        let control = state.join("native");
+        std::fs::create_dir(&control).unwrap();
+        std::os::unix::fs::symlink(&workload, control.join(&alias)).unwrap();
+        let with_malformed_control = sample();
+
+        let orphaned = HashSet::from([workload_only, journal_only]);
+        let with_alias = orphaned.iter().cloned().chain([alias]).collect();
+        assert_eq!(
+            (without_control_namespace, with_malformed_control),
+            (orphaned, with_alias)
+        );
     }
 
     #[test]
