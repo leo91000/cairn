@@ -762,6 +762,15 @@ fn retained_credits(
     active: &HashSet<String>,
     active_only: bool,
 ) -> Result<Option<RetainedInventory>> {
+    retained_credits_with_mounts(state, active, active_only, super::workspace::mount_points)
+}
+
+fn retained_credits_with_mounts(
+    state: &Path,
+    active: &HashSet<String>,
+    active_only: bool,
+    load_mount_points: impl FnOnce() -> Result<Vec<PathBuf>>,
+) -> Result<Option<RetainedInventory>> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let mut inventory = RetainedInventory::default();
     // Diagnostic ownership follows storage -> workspace ordering without
@@ -777,7 +786,7 @@ fn retained_credits(
         Err(error) if error.status == 409 => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mount_points = super::workspace::mount_points().ok();
+    let mount_points = load_mount_points().ok();
     let mounts = mount_points.as_deref().filter(|_| active_only);
     let control_namespace = state.join("native");
     let entries = match std::fs::read_dir(&control_namespace) {
@@ -833,10 +842,13 @@ fn retained_credits(
             } else {
                 inventory.mark_unverified(run.clone());
             }
-        } else if super::workspace::workload(state, &run)
-            .and_then(|workload| super::directory::require_fresh(&environment, &root, &workload))
-            .is_err()
-        {
+        } else if !fresh_unmounted_workspace(
+            state,
+            &run,
+            &environment,
+            &root,
+            mount_points.as_deref(),
+        ) {
             // Legacy or ambiguous backing cannot prove that the workspace is absent.
             inventory.mark_unverified(run.clone());
         }
@@ -934,14 +946,40 @@ fn retained_credits(
         };
         inventory.credits.insert(run, owned);
     }
-    mark_orphaned_backing(state, &control_namespace, active, &mut inventory)?;
+    mark_orphaned_backing(
+        state,
+        &control_namespace,
+        active,
+        mount_points.as_deref(),
+        &mut inventory,
+    )?;
+    // Without a complete mount inventory this scan cannot certify absence.
+    inventory.workspace_inventory_truncated |= mount_points.is_none();
     Ok(Some(inventory))
+}
+
+fn fresh_unmounted_workspace(
+    state: &Path,
+    run: &str,
+    saved: &Path,
+    control: &Path,
+    mount_points: Option<&[PathBuf]>,
+) -> bool {
+    mount_points.is_some_and(|mounts| {
+        super::workspace::workload(state, run)
+            .and_then(|workload| {
+                super::workspace::require_no_mounts_in(&workload, mounts)?;
+                super::directory::require_fresh(saved, control, &workload)
+            })
+            .is_ok()
+    })
 }
 
 fn mark_orphaned_backing(
     state: &Path,
     control_namespace: &Path,
     active: &HashSet<String>,
+    mount_points: Option<&[PathBuf]>,
     inventory: &mut RetainedInventory,
 ) -> Result<()> {
     // The logical disk namespace includes pointers to claimed physical disks.
@@ -974,8 +1012,7 @@ fn mark_orphaned_backing(
             if entry.file_type()?.is_dir()
                 && !active.contains(&run)
                 && let Ok(saved) = crate::storage::environment::directory(state, &run)
-                && let Ok(workload) = super::workspace::workload(state, &run)
-                && super::directory::require_fresh(&saved, &control, &workload).is_ok()
+                && fresh_unmounted_workspace(state, &run, &saved, &control, mount_points)
             {
                 continue;
             }
@@ -1065,6 +1102,50 @@ mod tests {
         assert_eq!(
             (without_control_namespace, with_malformed_control),
             (orphaned, with_alias)
+        );
+    }
+
+    #[test]
+    fn retained_inventory_requires_mount_evidence_before_reporting_absence() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let mounted_orphan = crate::config::id();
+        let mounted_controlled = crate::config::id();
+        let empty = crate::config::id();
+        for run in [&mounted_orphan, &mounted_controlled, &empty] {
+            std::fs::create_dir_all(
+                super::super::workspace::workload(state, run)
+                    .unwrap()
+                    .join("data"),
+            )
+            .unwrap();
+        }
+        let control = super::super::workspace::directory(state, &mounted_controlled).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        let mount_points = vec![
+            super::super::workspace::workload(state, &mounted_orphan)
+                .unwrap()
+                .join("data"),
+            super::super::workspace::workload(state, &mounted_controlled).unwrap(),
+        ];
+
+        let sampled =
+            retained_credits_with_mounts(state, &HashSet::new(), true, || Ok(mount_points))
+                .unwrap()
+                .unwrap();
+        let unavailable = retained_credits_with_mounts(state, &HashSet::new(), true, || {
+            Err(Error::unavailable("Fixture mount inventory unavailable."))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(sampled.workspace_attempts.is_empty());
+        assert!(!sampled.workspace_inventory_truncated);
+        assert_eq!(
+            (
+                sampled.unverified,
+                unavailable.workspace_inventory_truncated
+            ),
+            (HashSet::from([mounted_orphan, mounted_controlled]), true),
         );
     }
 
