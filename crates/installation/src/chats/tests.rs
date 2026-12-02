@@ -1010,7 +1010,11 @@ async fn resume_releases_later_input_without_replaying_an_unconfirmed_retained_c
 async fn initial_native_codex_session_failure_settles_claimed_input_before_confirmation() {
     use crate::conversation_writers::{EntryWriter, record_message};
 
-    for initial_status in ["sending", "delivered"] {
+    for (initial_status, legacy_settled, current_settled) in [
+        ("sending", false, false),
+        ("delivered", true, false),
+        ("delivered", false, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
@@ -1032,14 +1036,17 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                 db.save_conversation_boundary(&json!({
                     "id": "chat", "runId": "run", "agentId": "agent", "paused": false,
                 }))?;
-                for (id, status, created_at) in [
-                    ("initial", initial_status, 50),
-                    ("steering", "sending", 60),
-                    ("unclaimed", "queued", 65),
+                let claimed_status = if legacy_settled || current_settled { "queued" } else { "sending" };
+                let unclaimed_mode = if current_settled { "steer" } else { "queue" };
+                for (id, mode, status, created_at) in [
+                    ("initial", "queue", initial_status, 50),
+                    ("steering", "steer", claimed_status, 60),
+                    ("unclaimed", unclaimed_mode, "queued", 65),
+                    ("later_steering", "steer", "queued", 901),
                 ] {
                     db.put_message(&json!({
                         "id": id, "chatId": "chat", "text": id, "status": status,
-                        "createdAt": created_at,
+                        "mode": mode, "createdAt": created_at,
                     }))?;
                     record_message(db, "chat", id, &EntryWriter::Person("alice".into()))?;
                 }
@@ -1050,11 +1057,18 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                 }))?)?;
                 db.put_message(&json!({
                     "id": "answer", "chatId": "chat", "questionId": "question",
-                    "text": "Claimed reply", "mode": "steer", "status": "sending", "createdAt": 70,
+                    "text": "Claimed reply", "mode": "steer", "status": claimed_status, "createdAt": 70,
                 }))?;
-                if initial_status == "delivered" {
-                    // Startup uncertainty can be discovered after an earlier settlement.
+                if legacy_settled {
+                    // The former settlement requeued previously Sending input.
                     db.set(&settled_key(&run), &run["finishedAt"], None)?;
+                }
+                if current_settled {
+                    db.set(
+                        &settled_key(&run),
+                        &json!({"finishedAt": run["finishedAt"], "requeuedClaims": ["steering", "answer"]}),
+                        None,
+                    )?;
                 }
                 settle_turn(db, "chat", &run)?;
                 let status = |id| Ok::<_, Error>(find_message(db, "chat", id)?.unwrap().status);
@@ -1073,6 +1087,7 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                     },
                 );
                 assert_eq!(status("unclaimed")?, MessageStatus::Queued);
+                assert_eq!(status("later_steering")?, MessageStatus::Queued);
                 assert!(settled(db, &run)?);
                 assert!(conversation(db, "chat")?.paused);
                 assert!(next_queued(db, "chat")?.is_none());

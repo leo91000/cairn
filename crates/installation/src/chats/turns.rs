@@ -239,6 +239,16 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let retained_unconfirmed = RunCheckpoint::retained_codex_replay_refused_in(db, run)?;
     let replay_refused =
         retained_unconfirmed || RunCheckpoint::antigravity_replay_refused_in(db, run)?;
+    let settlement = if retained_unconfirmed {
+        db.kv(&settled_key(run))?
+    } else {
+        None
+    };
+    let legacy_settlement = settlement.as_ref() == Some(&run["finishedAt"]);
+    let recorded_claims = settlement
+        .as_ref()
+        .filter(|value| value.get("finishedAt") == Some(&run["finishedAt"]))
+        .and_then(|value| value["requeuedClaims"].as_array());
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
@@ -249,14 +259,23 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         if !pending {
             continue;
         }
-        if retained_unconfirmed && !own && message.status == MessageStatus::Queued {
+        // Historical settlement discarded claim provenance. Only steering
+        // eligible before that settlement could have been requeued in it.
+        let formerly_claimed = recorded_claims
+            .is_some_and(|ids| ids.iter().any(|id| id == message.id.as_str()))
+            || (legacy_settlement
+                && message.status == MessageStatus::Queued
+                && message.created_at <= ended_at
+                && steering_requested(db, &message)?);
+        let claimed = message.status == MessageStatus::Sending || formerly_claimed;
+        if retained_unconfirmed && !own && !claimed {
             // A replacement session needs new input. Keep work that was never
             // claimed safely queued behind the pause, regardless of timestamp.
             unsent.held.push(message);
             continue;
         }
         // Steering or an answer the stopping turn claimed after Stop belongs to it too.
-        if message.created_at > ended_at && !own && message.status != MessageStatus::Sending {
+        if message.created_at > ended_at && !own && !claimed {
             continue;
         }
         if operation {
@@ -267,7 +286,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         }
         // The turn's own message, and steering being sent to it, reached the agent only if a
         // process launched for this turn.
-        let uncertain = if own || message.status == MessageStatus::Sending {
+        let uncertain = if own || claimed {
             if received.is_none() {
                 received = Some(!never_received(db, run)?);
             }
@@ -296,26 +315,19 @@ pub(super) fn settled_key(run: &Value) -> String {
 }
 
 pub(crate) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
-    if db.kv(&settled_key(run))?.as_ref() != Some(&run["finishedAt"]) {
+    let Some(settlement) = db.kv(&settled_key(run))? else {
+        return Ok(false);
+    };
+    if settlement != run["finishedAt"] && settlement.get("finishedAt") != Some(&run["finishedAt"]) {
         return Ok(false);
     }
     // Recheck the disposition if startup uncertainty was learned after
-    // settlement. Steering can still be sending after the turn's own input
-    // has been acknowledged.
+    // settlement. The turn's own input may already have been acknowledged.
     if RunCheckpoint::retained_codex_replay_refused_in(db, run)?
         && let Some(chat) = db.conversation_for_run(text(run, "id"))?
-        && db
-            .0
-            .prepare_cached(
-                "SELECT 1 FROM chat_messages WHERE chat_id=?1
-                 AND (status='sending' OR (id=?2 AND status='queued'))",
-            )?
-            .exists(rusqlite::params![
-                chat.id,
-                run["chatExecution"]["messageId"].as_str()
-            ])?
     {
-        return Ok(false);
+        let unsent = unsent(db, &chat.id, run)?;
+        return Ok(unsent.returning.is_empty() && unsent.cancelled.is_empty());
     }
     Ok(true)
 }
@@ -334,20 +346,26 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
     {
         return Ok(());
     }
-    db.set(&settled_key(&run), &run["finishedAt"], None)?;
     let turn = run["chatExecution"]["messageId"].as_str();
     let unsent = unsent(db, chat_id, &run)?;
     // A cancellation already paused the conversation when it was requested.
     let held = !unsent.held.is_empty();
     let ended_at = turn_end(db, &run)?;
+    let mut requeued_claims = Vec::new();
     for mut message in unsent.held {
         // A message claimed after Stop stays claimed: the turn holds it, so resuming replays
         // the turn first and delivers it again.
         if message.status == MessageStatus::Sending && message.created_at <= ended_at {
             message.status = MessageStatus::Queued;
             db.save_message(&message)?;
+            requeued_claims.push(message.id.clone());
         }
     }
+    db.set(
+        &settled_key(&run),
+        &json!({"finishedAt": run["finishedAt"], "requeuedClaims": requeued_claims}),
+        None,
+    )?;
     if held && !conversation(db, chat_id)?.paused {
         pause_in(db, chat_id, true)?;
     }

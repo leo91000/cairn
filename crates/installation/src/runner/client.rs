@@ -476,22 +476,20 @@ impl Controller {
                             None => tokio::time::sleep(delay).await,
                         }
                     }
-                    let observation = self.observe_turn_start(url, native, retained);
-                    match drain {
-                        Some(stop) if stop.is_cancelled() => {
-                            tokio::time::timeout(ANTIGRAVITY_STOP_READ_TIMEOUT, observation)
-                                .await
-                                .unwrap_or(Ok(TurnStart::Unavailable))
+                    let observation = self.observe_turn_start(url, native);
+                    if retained || drain.is_some_and(CancellationToken::is_cancelled) {
+                        tokio::time::timeout(ANTIGRAVITY_STOP_READ_TIMEOUT, observation)
+                            .await
+                            .unwrap_or(Ok(TurnStart::Unavailable))
+                    } else if let Some(stop) = drain {
+                        // Stop can publish a receipt while the outstanding GET is stalled.
+                        tokio::select! {
+                            biased;
+                            () = stop.cancelled() => Ok(TurnStart::Unavailable),
+                            result = observation => result,
                         }
-                        Some(stop) => {
-                            // Stop can publish a receipt while the current response body is stalled.
-                            tokio::select! {
-                                biased;
-                                () = stop.cancelled() => Ok(TurnStart::Unavailable),
-                                result = observation => result,
-                            }
-                        }
-                        None => observation.await,
+                    } else {
+                        observation.await
                     }
                 })
                 .await?
@@ -532,12 +530,7 @@ impl Controller {
         }
     }
 
-    async fn observe_turn_start(
-        &self,
-        url: &str,
-        native: bool,
-        retained: bool,
-    ) -> Result<TurnStart> {
+    async fn observe_turn_start(&self, url: &str, native: bool) -> Result<TurnStart> {
         let response = match self
             .http
             .get(url)
@@ -582,19 +575,15 @@ impl Controller {
         let stream = response
             .bytes_stream()
             .map(|result| result.map_err(std::io::Error::other));
-        let read_body = crate::process::read_bounded(
+        let body = crate::process::read_bounded(
             tokio_util::io::StreamReader::new(stream),
             ERROR_BODY_LIMIT,
-        );
-        let body = if retained {
-            match tokio::time::timeout(ANTIGRAVITY_STOP_READ_TIMEOUT, read_body).await {
-                Ok(body) => body,
-                Err(_) => return Ok(TurnStart::Unavailable),
-            }
-        } else {
-            read_body.await
-        };
+        )
+        .await;
         if status == StatusCode::CONFLICT {
+            if native && body.is_err() {
+                return Ok(TurnStart::Unavailable);
+            }
             let error: Value = serde_json::from_slice(&body?).unwrap_or_default();
             if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
                 return Ok(TurnStart::Unstarted);
@@ -2287,6 +2276,28 @@ mod physical_result_tests {
             stalled_body: true,
             terminal_before_receipt: true,
             retained_relay: true,
+            ..Default::default()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn retained_stop_observation_reconnects_when_response_headers_stall() {
+        observe_native_antigravity_stop(StopReceiptFixture {
+            stalled_headers: true,
+            terminal_before_receipt: true,
+            retained_relay: true,
+            ..Default::default()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn retained_stop_observation_retries_a_truncated_receipt() {
+        observe_native_antigravity_stop(StopReceiptFixture {
+            truncated_receipt: true,
+            retained_relay: true,
+            ..Default::default()
         })
         .await;
     }
@@ -2294,8 +2305,10 @@ mod physical_result_tests {
     #[derive(Clone, Copy, Default)]
     struct StopReceiptFixture {
         stalled_body: bool,
+        stalled_headers: bool,
         terminal_before_receipt: bool,
         retained_relay: bool,
+        truncated_receipt: bool,
     }
 
     async fn observe_native_antigravity_stop(fixture: StopReceiptFixture) {
@@ -2306,6 +2319,7 @@ mod physical_result_tests {
         let pending = Arc::new(Notify::new());
         let fence_at = Arc::new(Mutex::new(None));
         let observed = Arc::new(AtomicBool::new(false));
+        let truncate_first_receipt = Arc::new(AtomicBool::new(fixture.truncated_receipt));
         let stopping = fence_at.clone();
         let app = Router::new()
             .route(
@@ -2323,6 +2337,26 @@ mod physical_result_tests {
                     move || async move {
                         let fenced_at = *fence_at.lock().unwrap();
                         if fenced_at.is_some_and(|at| Instant::now() >= at) {
+                            if truncate_first_receipt.swap(false, Ordering::Relaxed) {
+                                let body = Body::from_stream(futures_util::stream::unfold(
+                                    false,
+                                    |partial_sent| async move {
+                                        if partial_sent {
+                                            tokio::time::sleep(Duration::from_millis(10)).await;
+                                            Some((
+                                                Err(std::io::Error::other("Fixture interrupted")),
+                                                true,
+                                            ))
+                                        } else {
+                                            Some((
+                                                Ok(axum::body::Bytes::from_static(b"{\"code\":")),
+                                                true,
+                                            ))
+                                        }
+                                    },
+                                ));
+                                return (StatusCode::CONFLICT, body).into_response();
+                            }
                             observed.store(true, Ordering::Relaxed);
                             return (
                                 StatusCode::CONFLICT,
@@ -2338,6 +2372,9 @@ mod physical_result_tests {
                                 .into_response();
                         }
                         pending.notify_one();
+                        if fixture.stalled_headers {
+                            return std::future::pending().await;
+                        }
                         if fixture.stalled_body {
                             let body = Body::from_stream(futures_util::stream::pending::<
                                 std::result::Result<Vec<u8>, std::io::Error>,

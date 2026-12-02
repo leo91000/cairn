@@ -162,25 +162,56 @@ async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
     Ok(())
 }
 
+async fn registered_retained_source(
+    data: &Path,
+    marker: &Path,
+    run: &str,
+    attempt: &str,
+) -> Result<Option<String>> {
+    let source =
+        match read_attempt_evidence(&marker.with_extension("retained-source"), 36, false).await? {
+            Some(bytes) => Some(String::from_utf8(bytes).map_err(Error::internal)?),
+            None => {
+                let plan = read_native_plan(data, attempt).await?;
+                if plan["id"] != attempt || plan["runId"] != run {
+                    return Err(Error::conflict("Invalid native recovery plan."));
+                }
+                match plan.get("requireRetainedWorkspaceAttempt") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(source)) => Some(source.clone()),
+                    Some(_) => return Err(Error::conflict("Invalid native retained source.")),
+                }
+            }
+        };
+    if let Some(source) = source.as_deref() {
+        uuid(source)?;
+        if source == attempt {
+            return Err(Error::conflict("Invalid native retained source."));
+        }
+    }
+    Ok(source)
+}
+
 impl Controller {
     pub(super) async fn record_cleanup_pending(&self, id: &str, message: &str) -> Result<()> {
         record_pending(&self.state, id, message).await
     }
 
     pub(super) async fn retained_start_fence_pending(&self, id: &str) -> bool {
-        if matches!(self.file(id, "active").try_exists(), Ok(false)) {
-            return false;
-        }
-        let Ok(plan) = read_native_plan(&self.data, id).await else {
+        let marker = self.file(id, "active");
+        let Ok(run) = tokio::fs::read_to_string(&marker).await else {
             return false;
         };
-        if !plan["requireRetainedWorkspaceAttempt"].is_string() {
+        if !matches!(
+            registered_retained_source(&self.data, &marker, &run, id).await,
+            Ok(Some(_))
+        ) {
             return false;
         }
 
         // Cold recovery can stop a guarded candidate before it records its
         // generation. If it did record the generation, report cleanup normally.
-        !workspace::directory(&self.state, text(&plan, "runId"))
+        !workspace::directory(&self.state, &run)
             .is_ok_and(|root| workspace::attempt_marker(&root, "attempt").as_deref() == Some(id))
     }
 
@@ -363,6 +394,7 @@ pub(super) struct RecoveryWork {
     pub disk: Option<storage::environment::Lease>,
     pub fenced: Option<Vec<(String, PathBuf)>>,
     pub fenced_before_generation: std::collections::HashSet<String>,
+    pub preserve_generation: bool,
     pub progress: Arc<Mutex<RecoveryProgress>>,
 }
 
@@ -513,11 +545,26 @@ impl super::super::cleanup::Work for RecoveryWork {
             tokio::task::spawn_blocking(move || storage::ublk::cleanup_native_run(&state, &run))
                 .await
                 .map_err(Error::internal)??;
-            for (attempt, _) in self.fenced.as_ref().unwrap() {
-                if let Ok(plan) = read_native_plan(&self.data, attempt).await
-                    && fenced_before_recording_generation(&self.state, &self.run, attempt, &plan)
-                {
-                    self.fenced_before_generation.insert(attempt.clone());
+            let root = workspace::directory(&self.state, &self.run)?;
+            for (attempt, marker) in self.fenced.as_ref().unwrap() {
+                match registered_retained_source(&self.data, marker, &self.run, attempt).await {
+                    Ok(Some(required))
+                        if workspace::retained_attempt_unchanged(&root, &required, attempt) =>
+                    {
+                        self.fenced_before_generation.insert(attempt.clone());
+                        self.preserve_generation = true;
+                    }
+                    Ok(Some(_))
+                        if workspace::attempt_marker(&root, "attempt").as_deref()
+                            != Some(attempt.as_str()) =>
+                    {
+                        self.preserve_generation = true;
+                    }
+                    Err(_) => {
+                        // A lost import or damaged receipt cannot confer ownership of the workspace.
+                        self.preserve_generation = true;
+                    }
+                    Ok(_) => {}
                 }
             }
             self.retired = true;
@@ -526,12 +573,7 @@ impl super::super::cleanup::Work for RecoveryWork {
         // recovering the logical journal through its normal ownership API.
         drop(self.disk.take());
         drop(self.owner.take());
-        // A guarded pre-generation attempt does not own the recovered
-        // directory, even when it triggered cleanup for the whole run.
-        let attempt_to_record = self
-            .fenced_before_generation
-            .is_empty()
-            .then_some(self.attempt.as_str());
+        let attempt_to_record = (!self.preserve_generation).then_some(self.attempt.as_str());
         block::recover_completed(&self.state, &self.run, attempt_to_record).await?;
         super::super::suspension::recover(&self.state, &self.attempt).await?;
         match tokio::fs::remove_file(self.state.join("native-preparations").join(&self.attempt))
@@ -645,6 +687,7 @@ mod tests {
             disk: None,
             fenced: Some(vec![(attempt.clone(), marker.clone())]),
             fenced_before_generation: std::collections::HashSet::new(),
+            preserve_generation: false,
             progress: progress.clone(),
         };
         work.progress.lock().await.attempts = work.fenced.clone();
@@ -673,6 +716,7 @@ mod tests {
             disk: None,
             fenced: None,
             fenced_before_generation: std::collections::HashSet::new(),
+            preserve_generation: false,
             progress: Arc::default(),
         };
         work.pending("unsafe before fence").await.unwrap();
@@ -880,6 +924,11 @@ mod tests {
 
     #[tokio::test]
     async fn cold_guarded_cleanup_preserves_the_previous_directory_generation() {
+        cold_cleanup_with_lost_plan(true).await;
+        cold_cleanup_with_lost_plan(false).await;
+    }
+
+    async fn cold_cleanup_with_lost_plan(has_durable_source: bool) {
         let (_root, controller) = super::super::tests::fixture().await;
         let (run, source, prior, attempt) = (
             crate::config::id(),
@@ -890,6 +939,23 @@ mod tests {
         let root =
             guarded_direct_cleanup_fixture(&controller, &run, &source, &prior, &attempt).await;
         let marker = controller.file(&attempt, "active");
+        // A crash can keep durable node metadata and lose the staged plan.
+        controller
+            .record_active_attempt(
+                &attempt,
+                &run,
+                has_durable_source.then_some(source.as_str()),
+            )
+            .await
+            .unwrap();
+        tokio::fs::remove_file(
+            controller
+                .data
+                .join("runner-plans")
+                .join(format!("{attempt}.json")),
+        )
+        .await
+        .unwrap();
         let mut work = RecoveryWork {
             data: controller.data.clone(),
             state: controller.state.clone(),
@@ -903,11 +969,19 @@ mod tests {
             disk: None,
             fenced: Some(vec![(attempt.clone(), marker.clone())]),
             fenced_before_generation: std::collections::HashSet::new(),
+            preserve_generation: false,
             progress: Arc::default(),
         };
+        assert_eq!(
+            controller.retained_start_fence_pending(&attempt).await,
+            has_durable_source
+        );
         work.run().await.unwrap();
         let receipt = controller.stopped_result(&attempt).await;
-        assert_eq!(receipt["NativeStartFenced"]["attemptId"], attempt);
+        assert_eq!(
+            receipt["NativeStartFenced"]["attemptId"].as_str(),
+            has_durable_source.then_some(attempt.as_str())
+        );
         assert_eq!(
             workspace::attempt_marker(&root, "attempt").as_deref(),
             Some(prior.as_str())

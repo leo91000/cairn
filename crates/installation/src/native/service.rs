@@ -525,6 +525,20 @@ impl Controller {
         self.state.join(format!("{id}.{extension}"))
     }
 
+    async fn record_active_attempt(
+        &self,
+        id: &str,
+        run: &str,
+        retained_source: Option<&str>,
+    ) -> Result<()> {
+        if let Some(source) = retained_source {
+            // The import area and controller state may be on different filesystems.
+            atomic_write(&self.file(id, "retained-source"), source.as_bytes()).await?;
+        }
+        // Recovery can establish ownership from this marker, so publish it last.
+        atomic_write(&self.file(id, "active"), run.as_bytes()).await
+    }
+
     async fn plan(&self, id: &str) -> Result<Value> {
         let plan = Plan::new(read_native_plan(&self.data, id).await?);
         let guest_data = guest_data(plan.as_value(), &self.data);
@@ -833,8 +847,8 @@ impl Controller {
         let live_access = Arc::new(Mutex::new(()));
         atomic_write(&self.file(id, "run"), text(&plan, "runId").as_bytes()).await?;
         atomic_write(&self.file(id, "log"), b"").await?;
-        // Recovery can establish ownership from this marker, so publish it last.
-        atomic_write(&self.file(id, "active"), text(&plan, "runId").as_bytes()).await?;
+        self.record_active_attempt(id, run, plan["requireRetainedWorkspaceAttempt"].as_str())
+            .await?;
         if plan["environmentProtocol"] == 1 {
             if plan["chat"]["provider"] == "antigravity" {
                 tokio::fs::File::open(&self.state).await?.sync_all().await?;
@@ -2283,6 +2297,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
                         disk: None,
                         fenced: None,
                         fenced_before_generation: std::collections::HashSet::new(),
+                        preserve_generation: false,
                         progress: progress.clone(),
                     };
                     match recovery_cleanup.start(&recovery_state, &run, &attempt, work) {
