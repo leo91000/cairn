@@ -121,6 +121,7 @@ watch(() => [state.installationRole, route.path], () => {
 
 const configurationActions = computed(() => route.meta.configurationActions === true)
 const main = ref<HTMLElement>()
+const touchScrollThreshold = 8
 let actionTouch: {
   id: number
   x: number
@@ -130,6 +131,7 @@ let actionTouch: {
   scrolling: boolean
 } | undefined
 let actionFlickFrame = 0
+let stoppingTouch: Touch | undefined
 
 // Keep scrolling available from the reserved action row as well as the editor.
 function scrollFromConfigurationWheel(event: WheelEvent) {
@@ -146,18 +148,19 @@ function scrollFromConfigurationWheel(event: WheelEvent) {
 
 function scrollFromConfigurationKey(event: KeyboardEvent) {
   const scroller = main.value
-  if (!scroller || event.shiftKey)
+  if (!scroller)
     return
 
   const arrow = event.key === 'ArrowUp' || event.key === 'ArrowDown'
   const boundary = event.key === 'Home' || event.key === 'End'
 
-  // WebKit's focused buttons use a line step for Alt or Meta with a vertical arrow.
+  // WebKit uses line steps for modified vertical arrows. Chromium uses Alt for a page step.
   const webkit = navigator.vendor === 'Apple Computer, Inc.'
-  const unsupportedModifier = (event.ctrlKey && !boundary)
-    || (event.altKey && !arrow)
-    || (event.metaKey && (!webkit || !arrow || event.altKey))
-  if (unsupportedModifier || (boundary && webkit))
+  const modifiers = [event.altKey, event.ctrlKey, event.metaKey, event.shiftKey].filter(Boolean).length
+  const navigates = arrow
+    ? webkit || !(event.ctrlKey || event.metaKey || event.shiftKey)
+    : !(event.altKey || event.metaKey || event.shiftKey || (event.ctrlKey && (!boundary || webkit)))
+  if (modifiers > 1 || !navigates)
     return
 
   const page = scroller.clientHeight * 0.9
@@ -202,7 +205,7 @@ function moveConfigurationSwipe(event: TouchEvent) {
   if (!actionTouch.scrolling) {
     const horizontal = Math.abs(actionTouch.x - touch.clientX)
     const vertical = Math.abs(deltaY)
-    if (Math.max(horizontal, vertical) < 8)
+    if (Math.max(horizontal, vertical) < touchScrollThreshold)
       return
     if (horizontal > vertical) {
       actionTouch = undefined
@@ -269,7 +272,19 @@ function stopConfigurationFlick() {
 }
 
 function touchConfigurationScrollport(event: TouchEvent) {
-  if (stopConfigurationFlick() && event.touches.length === 1)
+  const wasFlicking = stopConfigurationFlick()
+  stoppingTouch = wasFlicking && event.touches.length === 1 ? event.touches[0] : undefined
+}
+
+function finishConfigurationScrollportTouch(event: TouchEvent) {
+  const start = stoppingTouch
+  stoppingTouch = undefined
+  if (!start || event.type === 'touchcancel' || !event.cancelable)
+    return
+
+  const end = Array.from(event.changedTouches).find(touch => touch.identifier === start.identifier)
+  // Cancel the tap on release so a drag that starts by stopping a flick can still scroll natively.
+  if (end && Math.max(Math.abs(end.clientX - start.clientX), Math.abs(end.clientY - start.clientY)) < touchScrollThreshold)
     event.preventDefault()
 }
 
@@ -492,7 +507,9 @@ function openShortcuts() {
     </nav>
     <div
       :class="configurationActions ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'contents'"
-      @touchstart.capture="touchConfigurationScrollport"
+      @touchstart.capture.passive="touchConfigurationScrollport"
+      @touchend.capture="finishConfigurationScrollportTouch"
+      @touchcancel.capture="finishConfigurationScrollportTouch"
     >
       <main
         ref="main"

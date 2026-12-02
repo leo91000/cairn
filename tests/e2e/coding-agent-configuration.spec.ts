@@ -1,3 +1,4 @@
+import type { Locator } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import {
   createAgent,
@@ -330,19 +331,21 @@ isolatedWorkspaceTest.describe('desktop configuration actions', () => {
       await expect.poll(scrollTop).toBeGreaterThan(500)
 
       await button.focus()
-      for (const key of ['PageDown', 'ArrowDown', 'Alt+ArrowDown', ...(browserName === 'webkit' ? ['Meta+ArrowDown'] : [])]) {
+      const downKeys = ['PageDown', 'ArrowDown', 'Alt+ArrowDown']
+      if (browserName === 'webkit')
+        downKeys.push('Meta+ArrowDown', 'Control+ArrowDown', 'Shift+ArrowDown')
+      for (const key of downKeys) {
         await scrollToMiddle()
         await page.keyboard.press(key)
         await expect.poll(scrollTop).toBeGreaterThan(500)
         await expect(button).toBeFocused()
       }
 
-      if (browserName === 'chromium') {
-        await page.keyboard.press('Control+Home')
-        await expect.poll(scrollTop).toBe(0)
-        await page.keyboard.press('Control+End')
-        await expect.poll(scrollTop).toBeGreaterThan(500)
-      }
+      const boundaryModifier = browserName === 'chromium' ? 'Control+' : ''
+      await page.keyboard.press(`${boundaryModifier}Home`)
+      await expect.poll(scrollTop).toBe(0)
+      await page.keyboard.press(`${boundaryModifier}End`)
+      await expect.poll(scrollTop).toBeGreaterThan(500)
 
       await scrollToMiddle()
       await page.keyboard.press(browserName === 'chromium' ? 'Meta+ArrowDown' : 'Control+Home')
@@ -358,31 +361,39 @@ isolatedWorkspaceTest.describe('touch configuration actions', () => {
   isolatedWorkspaceTest.use({ viewport: { width: 360, height: 640 }, isMobile: true, hasTouch: true })
   isolatedWorkspaceTest.skip(({ browserName }) => browserName !== 'chromium', 'Native swipe injection uses Chromium CDP.')
 
-  isolatedWorkspaceTest('a tap that stops a flick leaves configuration actions inactive', async ({ page, workspace }) => {
+  isolatedWorkspaceTest('a touch can stop a flick or continue into a drag without activating an action', async ({ page, workspace }) => {
     await save(workspace, 'model_context_window = 200000\n')
     await page.goto(workspacePath('/settings/coding-agents/codex'))
     const field = page.getByLabel('Context window', { exact: true })
     const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
     const scroller = page.locator('main')
+    const scrollTop = () => scroller.evaluate(element => element.scrollTop)
     const input = await page.context().newCDPSession(page)
+    const start = 500
+    const flick = 144
+
+    async function swipe(x: number, y: number, distance: number) {
+      await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+      for (let offset = 18; offset <= distance; offset += 18)
+        await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - offset }] })
+      await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    }
+
+    async function startFlick(button: Locator) {
+      await scroller.evaluate((element, value) => element.scrollTo(0, value), start)
+      const bounds = (await button.boundingBox())!
+      const x = bounds.x + bounds.width / 2
+      const y = bounds.y + bounds.height / 2
+      await swipe(x, y, flick)
+      await page.waitForFunction(value => document.querySelector('main')!.scrollTop > value, start + flick + 10)
+      return { x, y }
+    }
 
     for (const name of ['Discard', 'Save configuration']) {
       await field.fill('1000000')
       const button = actions.getByRole('button', { name, exact: true })
       await expect(button).toBeEnabled()
-      const start = 500
-      const flick = 144
-      await scroller.evaluate((element, value) => element.scrollTo(0, value), start)
-      const bounds = (await button.boundingBox())!
-      const x = bounds.x + bounds.width / 2
-      const y = bounds.y + bounds.height / 2
-
-      await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
-      for (let distance = 18; distance <= flick; distance += 18)
-        await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - distance }] })
-      await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-      await page.waitForFunction(value => document.querySelector('main')!.scrollTop > value, start + flick + 10)
-
+      const { x, y } = await startFlick(button)
       await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
       await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
       await expect(button).toBeEnabled()
@@ -393,5 +404,12 @@ isolatedWorkspaceTest.describe('touch configuration actions', () => {
       await expect(actions).toContainText('All changes saved')
       await expect(field).toHaveValue(name === 'Discard' ? '200000' : '1000000')
     }
+
+    await field.fill('1100000')
+    await startFlick(actions.getByRole('button', { name: 'Discard', exact: true }))
+    const midway = await scrollTop()
+    await swipe(340, 440, 108)
+    await expect.poll(scrollTop).toBeGreaterThan(midway + 60)
+    await expect(field).toHaveValue('1100000')
   })
 })
