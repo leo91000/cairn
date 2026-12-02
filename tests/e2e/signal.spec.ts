@@ -341,6 +341,7 @@ isolatedWorkspaceTest('Back to Cairn reveals keyboard focus and preserves pointe
 
   await settings.press('Enter')
   await expect(back).toBeFocused()
+  await expect(back).toBeEnabled()
   await page.keyboard.press('Enter')
   await expect(row).toBeFocused()
   await expect(row).toBeInViewport({ ratio: 1 })
