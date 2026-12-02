@@ -927,7 +927,10 @@ describe('parallel CI coverage', () => {
     expect(tests['timeout-minutes']).toBe(`\${{ matrix.test-timeout-minutes || 10 }}`)
     const groups = job.strategy.matrix.include
     const overrides = groups.filter(group => Object.hasOwn(group, 'test-timeout-minutes'))
-    expect(overrides.map(group => [group.group, group['test-timeout-minutes']])).toEqual([['journeys-1', 14]])
+    expect(overrides.map(group => [group.group, group['test-timeout-minutes']])).toEqual([
+      ['journeys-1', 14],
+      ['webkit-1', 14],
+    ])
     const executionMinutes = Math.max(...groups.map(group => group['test-timeout-minutes'] ?? 10))
 
     // Run 41079506538 reached its first test after this preparation interval.
