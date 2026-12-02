@@ -271,18 +271,22 @@ fn plugin_replay_allowed(chat: &Value) -> bool {
         && chat["environmentState"].is_null()
 }
 
-fn require_plugin_replay(db: &Db<'_>, chat_id: &str) -> Result<()> {
+fn replay_unavailable() -> Error {
+    Error::coded(
+        409,
+        REPLAY_NOT_APPLICABLE,
+        "This conversation is awaiting new input.",
+    )
+}
+
+fn require_plugin_replay(db: &Db<'_>, chat_id: &str) -> Result<Value> {
     let chat = db
         .conversation_boundary(chat_id)?
         .ok_or_else(|| Error::not_found("Conversation no longer exists."))?;
     if plugin_replay_allowed(&chat) {
-        return Ok(());
+        return Ok(chat);
     }
-    Err(Error::coded(
-        409,
-        REPLAY_NOT_APPLICABLE,
-        "This conversation is awaiting new input.",
-    ))
+    Err(replay_unavailable())
 }
 
 /// Hourly counters to increment when the submission is accepted.
@@ -519,7 +523,19 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                 .resume_authorized(s, run_id, move |db| {
                     admit(db, &expected, &event)?;
                     crate::native::policy::authorize_run_in(db, &resumed, &origin)?;
-                    require_plugin_replay(db, &replay_chat)
+                    let current_chat = require_plugin_replay(db, &replay_chat)?;
+                    let current = db.run(&resumed)?;
+                    if current_chat["runId"] != resumed
+                        || current.is_none_or(|current| {
+                            current["status"] != run["status"]
+                                || current["finishedAt"] != run["finishedAt"]
+                                || current["chatExecution"]["messageId"]
+                                    != run["chatExecution"]["messageId"]
+                        })
+                    {
+                        return Err(replay_unavailable());
+                    }
+                    Ok(())
                 })
                 .await
                 && error.code.as_deref() != Some(REPLAY_NOT_APPLICABLE)

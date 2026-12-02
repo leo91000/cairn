@@ -293,6 +293,12 @@ impl Execution<'_> {
             .update_and_publish(
                 |c| {
                     c.bind_paid_admission(&runner, &state);
+                    if c.required_native_workspace_node.is_some() {
+                        // Until the runner can contact the controller, staging
+                        // cannot publish a replacement workspace generation.
+                        c.start_rejected = Some(true);
+                        c.retained_workspace_refused = Some(true);
+                    }
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
                     c.codex_close_lease_until = None;
@@ -615,6 +621,18 @@ impl Execution<'_> {
                 crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV.into(),
                 self.s.config.data_dir.to_string_lossy().into_owned(),
             );
+        }
+        if self
+            .checkpoint
+            .read(|saved| saved.retained_workspace_refused == Some(true))
+            .await
+        {
+            self.checkpoint
+                .update(|saved| {
+                    saved.retained_workspace_refused = None;
+                    saved.start_rejected = None;
+                })
+                .await?;
         }
         let mut child =
             Supervised::spawn(&launch.binary, &launch.args, &relay_env, workspace.cwd()).await?;

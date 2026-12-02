@@ -165,16 +165,17 @@ impl Worker {
         authorize.recheck().await?;
         let active = self.active.lock().await;
         authorize.recheck().await?;
-        if active.contains_key(id) {
-            return Err(Error::conflict(
-                "Wait for this run to finish stopping before resuming.",
-            ));
-        }
+        let still_active = active.contains_key(id);
         let id = id.to_owned();
         let result = s
             .store
             .transaction(move |db| {
                 authorize.authorize(db)?;
+                if still_active {
+                    return Err(Error::conflict(
+                        "Wait for this run to finish stopping before resuming.",
+                    ));
+                }
                 requeue(
                     db,
                     &id,
