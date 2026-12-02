@@ -355,6 +355,14 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await expect(connectionState(page)).toHaveText('Connected')
     expect(provider.exchanges).toBe(1)
 
+    // The provider requires a document navigation. Use workspace links from here
+    // so the journey doesn't interrupt unrelated background requests with reloads.
+    const documentTimeOrigin = await page.evaluate(() => performance.timeOrigin)
+    const atelierSections = page.getByRole('navigation', { name: 'Atelier sections' })
+    const backToMcps = page.getByRole('link', { name: 'Back to MCPs', exact: true })
+    const designWorkspace = page.getByRole('link', { name: 'Design workspace', exact: true })
+    const mcpSections = page.getByRole('navigation', { name: 'MCP sections' })
+
     await page.getByRole('button', { name: /^Tools/ }).click()
     const resetWorkspace = page.locator('.mcp-tool').filter({ hasText: 'Reset workspace' }).getByRole('checkbox')
     await resetWorkspace.uncheck()
@@ -382,7 +390,8 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
       }
     }
 
-    await page.goto(workspacePath('/agents'))
+    await backToMcps.click()
+    await atelierSections.getByRole('link', { name: 'Agents', exact: true }).click()
     await page.getByRole('link', { name: 'New agent', exact: true }).click()
     await page.getByLabel('Name', { exact: true }).fill('MCP reader')
     await openAgentSection(page, 'MCP & tools')
@@ -398,24 +407,40 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     expect(reader.access.mcpTools).toEqual({ [reader.access.mcps[0]]: ['echo'] })
 
     // The connection lists the agents that reach it and links to their access.
-    await page.goto(workspacePath(`/mcps/${id}?section=agents`))
+    await page.getByRole('link', { name: 'Back to agents', exact: true }).click()
+    await atelierSections.getByRole('link', { name: 'MCPs', exact: true }).click()
+    await designWorkspace.click()
+    await mcpSections.getByRole('button', { name: /^Agents/ }).click()
+    await expect(page).toHaveURL(new RegExp(`/mcps/${id}\\?section=agents$`))
     const reach = page.getByRole('region', { name: 'Agents', exact: true })
     await expect(reach.getByText('MCP reader', { exact: true })).toBeVisible()
     await expect(reach.getByText('1 of 1 tool', { exact: true })).toBeVisible()
     await expect(reach.getByRole('link', { name: 'Edit access for MCP reader', exact: true })).toHaveAttribute('href', new RegExp(`/agents/${agentId}\\?section=mcps$`))
     await page.screenshot({ path: testInfo.outputPath('dark-mobile-agents.png'), fullPage: true, animations: 'disabled' })
 
+    // Load the Agents deep link in a fresh tab without reloading the active journey.
+    const linkedPage = await page.context().newPage()
+    try {
+      linkedPage.on('pageerror', error => errors.push(error.message))
+      await linkedPage.setViewportSize({ width: 390, height: 844 })
+      await linkedPage.goto(page.url())
+      await expect(linkedPage.getByRole('region', { name: 'Agents', exact: true }).getByText('MCP reader', { exact: true })).toBeVisible()
+    }
+    finally {
+      await linkedPage.close()
+    }
+
     await page.getByRole('link', { name: 'Overview', exact: true }).click()
     await workspace.api(`/api/agents/${agentId}`, 'PUT', {
       ...reader,
       access: { ...reader.access, mcps: [], mcpTools: {} },
     })
-    await page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Agents/ }).click()
+    await mcpSections.getByRole('button', { name: /^Agents/ }).click()
     await expect(reach.getByText('MCP reader', { exact: true })).toHaveCount(0)
 
     // The list shows it ready, with its tools and agents.
     await page.setViewportSize({ width: 1440, height: 1000 })
-    await page.goto(workspacePath('/mcps'))
+    await backToMcps.click()
     const row = page.locator('.mcp-row').filter({ hasText: 'Design workspace' })
     await expect(row).toHaveAttribute('data-health', 'connected')
     await expect(row).toContainText('1 of 2')
@@ -424,12 +449,15 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     // A pasted command keeps its variables and opens on its own page once added.
     await page.setViewportSize({ width: 390, height: 844 })
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+    const commandInput = dialog.getByLabel('Server URL, command or JSON config')
     // Variables of an earlier command line go away with it.
-    await dialog.getByLabel('Server URL, command or JSON config').fill('OLD_TOKEN=synthetic npx other-mcp')
+    await commandInput.fill('OLD_TOKEN=synthetic npx other-mcp')
     await expect(dialog.getByLabel('Variable 1 name')).toHaveValue('OLD_TOKEN')
-    await dialog.getByLabel('Server URL, command or JSON config').fill('pnpm dlx example-mcp-server')
+    await commandInput.fill('pnpm dlx example-mcp-server')
     await expect(dialog.getByLabel('Variable 1 name')).toHaveCount(0)
     await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('Example')
+    // Run the failing connection test with an offline command.
+    await commandInput.fill('printf %s example-mcp-server')
     await dialog.getByLabel('Name', { exact: true }).fill('Local tooling')
     await dialog.getByRole('button', { name: 'Add variable' }).click()
     await dialog.getByLabel('Variable 1 name').fill('API_TOKEN')
@@ -437,11 +465,12 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await page.screenshot({ path: testInfo.outputPath('dark-mobile-command-editor.png'), animations: 'disabled' })
     await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Local tooling', exact: true, level: 1 })).toBeVisible()
+    await expect(connectionState(page)).toHaveText('Connection error')
     const local = (await workspace.api('/api/mcps')).find((item: { name: string }) => item.name === 'Local tooling')
     expect(local).toMatchObject({
       transport: 'stdio',
-      command: 'pnpm',
-      args: ['dlx', 'example-mcp-server'],
+      command: 'printf',
+      args: ['%s', 'example-mcp-server'],
       envKeys: ['API_TOKEN'],
     })
 
@@ -458,7 +487,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     expect((await workspace.api('/api/mcps')).find((item: { name: string }) => item.name === 'Local tooling').envKeys).toEqual(['API_TOKEN'])
 
     // A failing connection comes first, with its reason and the action that fixes it.
-    await page.goto(workspacePath('/mcps'))
+    await backToMcps.click()
     await expect(page.locator('.mcp-row').filter({ hasText: 'Local tooling' })).not.toHaveAttribute('data-health', 'connected')
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 1440 ? 1000 : 844 })
@@ -467,7 +496,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     }
 
     // The open actions menu floats above the header instead of squeezing the name.
-    await page.goto(workspacePath(`/mcps/${id}`))
+    await designWorkspace.click()
     const heading = page.getByRole('heading', { name: 'Design workspace', exact: true, level: 1 })
     const closedHeading = await heading.boundingBox()
     await page.getByRole('button', { name: 'Actions for Design workspace' }).click()
@@ -478,6 +507,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await page.getByRole('menuitem', { name: 'Remove credentials', exact: true }).click()
     await dialog.getByRole('button', { name: 'Remove credentials', exact: true }).click()
     await expect(connectionState(page)).toHaveText('Sign in required')
+    expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentTimeOrigin)
     expect(errors).toEqual([])
   }
   finally { await provider.close() }
