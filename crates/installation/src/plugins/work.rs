@@ -1311,6 +1311,7 @@ mod tests {
         SchedulerRequiredWorkspaceAfterEmptyInventory,
         SchedulerInputAfterEmptyInventory,
         SchedulerEmptyInventoryInvalidatedDuringLaunch,
+        SchedulerEmptyInventoryInvalidatedBeforeSelection,
         SchedulerResumeAfterExpiredInventory,
         SchedulerOlderInputWithEmptyInventory,
     }
@@ -1403,6 +1404,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduler_holds_input_when_inventory_is_invalidated_before_selection() {
+        assert_inventory_wait(InventoryTiming::SchedulerEmptyInventoryInvalidatedBeforeSelection)
+            .await;
+    }
+
+    #[tokio::test]
     async fn scheduler_rechecks_empty_inventory_after_an_explicit_resume() {
         assert_inventory_wait(InventoryTiming::SchedulerResumeAfterExpiredInventory).await;
     }
@@ -1431,10 +1438,13 @@ mod tests {
         let older_input = timing == InventoryTiming::SchedulerOlderInputWithEmptyInventory;
         let invalidated_during_launch =
             timing == InventoryTiming::SchedulerEmptyInventoryInvalidatedDuringLaunch;
+        let invalidated_before_selection =
+            timing == InventoryTiming::SchedulerEmptyInventoryInvalidatedBeforeSelection;
         let submitted_after_scan = timing == InventoryTiming::SchedulerInputAfterEmptyInventory
             || older_input
             || workspace_refused
-            || invalidated_during_launch;
+            || invalidated_during_launch
+            || invalidated_before_selection;
         let scheduler_resume = timing == InventoryTiming::SchedulerResumeAfterExpiredInventory;
         let scheduler_settlement = timing == InventoryTiming::SchedulerAfterSettlement
             || explicitly_paused
@@ -1500,6 +1510,13 @@ mod tests {
                         cairn_contracts::MessageStatus::Delivered
                     };
                     db.save_message(&message)?;
+                    if invalidated_before_selection {
+                        let stopped = db.run(&run)?.unwrap();
+                        db.set(&format!("turn-settled:{run}"), &stopped["finishedAt"], None)?;
+                        db.set(&format!("turn-retained-inbox-cleanup:{run}"), &json!({
+                            "finishedAt": stopped["finishedAt"], "messageId": initial, "cleared": true,
+                        }), None)?;
+                    }
                     if submitted_after_scan {
                         let mut node = db.node_boundary(&node)?.unwrap();
                         let report = json!({
@@ -1532,6 +1549,48 @@ mod tests {
                 })
                 .await
                 .unwrap();
+        }
+        if invalidated_before_selection {
+            service
+                .store
+                .transaction({
+                    let (run, node) = (run.clone(), node.clone());
+                    move |db| {
+                        let observed_at = now();
+                        db.update_run_boundary(&run, &json!({ "storage": {
+                        "availability": "unavailable", "availabilityObservedAt": observed_at,
+                    }}))?;
+                        db.set(
+                            &crate::nodes::storage::missing_native_journal_key(&run),
+                            &json!({
+                                "nodeId": node, "observedAt": observed_at,
+                                "stamp": { "bootId": "fixture", "bootMs": 2 },
+                            }),
+                            None,
+                        )?;
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap();
+            tokio::fs::create_dir_all(&service.config.home)
+                .await
+                .unwrap();
+            service.chat_tick(&active).await.unwrap();
+            service
+                .store
+                .transaction(move |db| {
+                    assert_eq!(db.run_state(&run)?.unwrap().status, RunStatus::Failed);
+                    assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                    let key = format!("plugin-retained-inventory:{chat}");
+                    assert_eq!(db.kv(&key)?.unwrap()["messageIds"], json!([&older]));
+                    crate::chats::pause_in(db, &chat, false)?;
+                    assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            return;
         }
         if older_input {
             service

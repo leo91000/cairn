@@ -2780,7 +2780,8 @@ mod tests {
             .transaction(|db| {
                 let (node_id, run_id, owner, rejected) = (id(), id(), id(), id());
                 let mut node = json!({
-                    "id": node_id, "capabilities": { "backend": "native" },
+                    "id": node_id, "runtimeId": crate::nodes::component_runtime(),
+                    "capabilities": { "backend": "native" },
                 });
                 db.put_node_fixture(&node)?;
                 db.add_run_fixture(

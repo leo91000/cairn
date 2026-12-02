@@ -67,6 +67,18 @@ async fn incompatible_node_heartbeat_invalidates_retained_inventory() {
             record_heartbeat(db, key, &matching, None, &expected, None)??;
             verify_inventory(true)?;
 
+            // After a manager upgrade this stored report precedes the first heartbeat.
+            let mut old_node = db.node_boundary(&node_id)?.unwrap();
+            old_node["runtimeId"] = "preceding-controller-version".into();
+            assert!(
+                disk_capacity::retained_workspace_attempt(
+                    db,
+                    &old_node,
+                    &db.run(&retained_run)?.unwrap(),
+                )?
+                .is_none()
+            );
+
             let incompatible = json!({"runtimeId": "incompatible-controller", "nodeProtocol": 2});
             assert!(matches!(
                 record_heartbeat(db, "node-token:wrong", &incompatible, None, &expected, None),

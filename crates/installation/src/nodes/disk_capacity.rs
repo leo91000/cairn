@@ -1334,7 +1334,7 @@ pub(crate) fn retained_workspace_attempt(
     node: &Value,
     run: &Value,
 ) -> Result<Option<String>> {
-    if node["revoked"] == true {
+    if node["revoked"] == true || node["runtimeId"] != super::component_runtime() {
         return Ok(None);
     }
     let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);

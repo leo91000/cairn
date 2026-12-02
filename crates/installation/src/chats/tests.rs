@@ -1950,7 +1950,10 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 )?;
 
                 let attempt = crate::config::id();
-                let mut node = json!({ "id": node_id, "capabilities": { "backend": "native" } });
+                let mut node = json!({
+                    "id": node_id, "runtimeId": crate::nodes::component_runtime(),
+                    "capabilities": { "backend": "native" },
+                });
                 db.put_node_fixture(&node)?;
                 db.put_attempt_fixture(&json!({
                     "id": attempt, "runId": "run", "nodeId": node_id, "createdAt": 8,
@@ -2290,7 +2293,8 @@ async fn fresh_codex_session_requires_current_directory_workspace_evidence() {
             let node_id = crate::config::id();
             let run_id = crate::config::id();
             db.put_node_fixture(&json!({
-                "id": node_id, "capabilities": { "backend": "native" },
+                "id": node_id, "runtimeId": crate::nodes::component_runtime(),
+                "capabilities": { "backend": "native" },
             }))?;
             let run = db.add_run_fixture(
                 &json!({

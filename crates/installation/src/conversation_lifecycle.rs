@@ -1007,7 +1007,7 @@ fn queued_plugin_admission_without_wait(
     message_id: &str,
     starting_turn: bool,
 ) -> Result<QueuedPluginInventory> {
-    use QueuedPluginInventory::{Ready, WorkspaceAbsent};
+    use QueuedPluginInventory::{Hold, Ready, WorkspaceAbsent};
 
     let Some(run_id) = chat.run_id.as_deref() else {
         return Ok(Ready);
@@ -1037,9 +1037,20 @@ fn queued_plugin_admission_without_wait(
     }
     // A plugin can submit after the scan, and Resume removes an expired wait.
     // Admission still needs affirmative absence for the same failed turn.
-    if let Some(RetainedInventoryResolution::WorkspaceAbsent { captured_at, stamp }) =
-        retained_session_inventory_resolution(db, chat, &run)?
-    {
+    let Some(resolution) = retained_session_inventory_resolution(db, chat, &run)? else {
+        if db.retained_plugin_offer_pause(&chat.id, &run)? == Some(false) {
+            // Resume or new human input explicitly released this exact queue.
+            return Ok(Ready);
+        }
+        if retained_session_restart(db, &run)?.is_some() {
+            pause_for_retained_plugin_offer(db, chat, &run)?;
+        } else {
+            // A complete scan at submission may be gone before first selection.
+            record_queued_plugin_inventory_wait(db, &chat.id, &run, message_id)?;
+        }
+        return Ok(Hold);
+    };
+    if let RetainedInventoryResolution::WorkspaceAbsent { captured_at, stamp } = resolution {
         // A proven start refusal can keep a required workspace held even
         // when there is no uncertainty about delivery of the old input.
         let replay_refused =
@@ -1066,6 +1077,12 @@ fn queued_plugin_admission_without_wait(
     Ok(Ready)
 }
 
+fn pause_for_retained_plugin_offer(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<()> {
+    crate::chats::pause_in(db, &chat.id, true)?;
+    db.set_retained_plugin_offer_pause(&chat.id, run, true)?;
+    clear_queued_plugin_inventory_wait(db, &chat.id)
+}
+
 /// Keep the stopped turn intact until the inventory wait settles. A verified
 /// workspace turns the temporary wait into the ordinary explicit restart pause.
 pub(crate) fn queued_plugin_inventory_admission(
@@ -1080,19 +1097,17 @@ pub(crate) fn queued_plugin_inventory_admission(
         return queued_plugin_admission_without_wait(db, chat, message_id, starting_turn);
     };
     let tracked = wait.message_ids.iter().any(|id| id == message_id);
-    // Starting any queued entry advances the turn that owns this wait.
-    if !tracked && !wait.has_pending_messages(db, &chat.id)? {
-        return Ok(Ready);
+    let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
+    if !run.as_ref().is_some_and(|run| wait.matches(run))
+        || !tracked && !wait.has_pending_messages(db, &chat.id)?
+    {
+        clear_queued_plugin_inventory_wait(db, &chat.id)?;
+        return queued_plugin_admission_without_wait(db, chat, message_id, starting_turn);
     }
     let mut admission = Ready;
-    let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
-    if let Some(run) =
-        active_session_restart_run(chat, run.as_ref()).filter(|run| wait.matches(run))
-    {
+    if let Some(run) = active_session_restart_run(chat, run.as_ref()) {
         if retained_session_restart(db, run)?.is_some() {
-            crate::chats::pause_in(db, &chat.id, true)?;
-            db.set_retained_plugin_offer_pause(&chat.id, run, true)?;
-            clear_queued_plugin_inventory_wait(db, &chat.id)?;
+            pause_for_retained_plugin_offer(db, chat, run)?;
             return Ok(Hold);
         }
         let resolution = retained_session_inventory_resolution(db, chat, run)?;
