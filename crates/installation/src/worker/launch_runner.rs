@@ -27,6 +27,10 @@ impl Execution<'_> {
         launch: &mut Launch,
     ) -> Result<()> {
         use crate::background_jobs::protocol::{Event, Request};
+        let antigravity = self.provider == Provider::Antigravity;
+        if antigravity && self.cancel.is_cancelled() {
+            return Err(Error::conflict("Execution stopped before launch."));
+        }
         let saved = self.checkpoint.snapshot().await;
         let held = saved
             .held_environment
@@ -64,19 +68,41 @@ impl Execution<'_> {
         if paid_retry {
             self.mark_paid_retry_started().await?;
         }
-        match super::super::held::request(
-            self.s,
-            self.run,
-            &Request::ResumeTurn {
-                request_id: format!("turn-{}", self.turn),
-                turn_id: self.turn.clone(),
-                plan,
-            },
-        )
-        .await?
-        {
-            Event::Accepted { .. } => {}
-            Event::Refused { message, .. } => {
+        let request_id = format!("turn-{}", self.turn);
+        let request = Request::ResumeTurn {
+            request_id: request_id.clone(),
+            turn_id: self.turn.clone(),
+            plan,
+        };
+        let dispatch = super::super::held::request(self.s, self.run, &request);
+        let response = if antigravity {
+            let mut attempted = false;
+            let response = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => None,
+                result = async {
+                    attempted = true;
+                    dispatch.await
+                } => Some(result),
+            };
+            match response {
+                Some(Ok(event)) => Some(event),
+                Some(Err(_)) if self.cancel.is_cancelled() => None,
+                Some(Err(error)) => return Err(error),
+                None if attempted => None,
+                None => Some(Event::Refused {
+                    request_id,
+                    message: "Execution stopped before launch.".into(),
+                }),
+            }
+        } else {
+            Some(dispatch.await?)
+        };
+        match response {
+            // Once the request may have left the manager, a read-only relay
+            // can still collect that turn during Stop without launching one.
+            None | Some(Event::Accepted { .. }) => {}
+            Some(Event::Refused { message, .. }) => {
                 let id = self.id.clone();
                 let has_session = self.run["sessionId"].is_string();
                 self.checkpoint
@@ -609,11 +635,40 @@ impl Execution<'_> {
             Provider::Antigravity => (None, controller_turn.cloned()),
             _ => (None, None),
         };
+        let retained_stop = if self.retained && antigravity_turn.is_some() {
+            let runner = launch
+                .args
+                .get(1)
+                .ok_or_else(|| Error::conflict("Missing retained runner identity."))?;
+            let url = workspace
+                .env
+                .get("RUNNER_URL")
+                .ok_or_else(|| Error::conflict("Missing retained runner URL."))?;
+            let token = workspace
+                .env
+                .get("RUNNER_TOKEN")
+                .ok_or_else(|| Error::conflict("Missing retained runner credential."))?;
+            Some(
+                self.s
+                    .http
+                    .delete(format!("{url}/runs/{runner}"))
+                    .bearer_auth(token),
+            )
+        } else {
+            None
+        };
         workspace.authorization.recheck().await?;
         let mut relay_env = workspace.env.clone();
         relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
         relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
         relay_env.remove(crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV);
+        relay_env.remove(crate::runner::RETAINED_ANTIGRAVITY_RELAY_ENV);
+        if retained_stop.is_some() {
+            relay_env.insert(
+                crate::runner::RETAINED_ANTIGRAVITY_RELAY_ENV.into(),
+                "1".into(),
+            );
+        }
         if self.provider == Provider::Antigravity && workspace.isolated() {
             relay_env.insert(
                 crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV.into(),
@@ -679,7 +734,7 @@ impl Execution<'_> {
                 },
             )
             .await?;
-        if self.stopping() {
+        if self.stopping() && !(retained_stop.is_some() && self.cancel.is_cancelled()) {
             child.stop().await;
             self.record_unstarted_relay(attempt).await?;
             return Err(Error::conflict("Execution stopped before launch."));
@@ -742,6 +797,7 @@ impl Execution<'_> {
             log_total,
             attempt,
             observed.then_some(reports),
+            retained_stop,
         ))
         .instrument(span)
         .await;
@@ -842,6 +898,7 @@ impl Execution<'_> {
         log_total: &mut usize,
         attempt: output::Attempt,
         mut reports: Option<output::Reports>,
+        mut retained_stop: Option<reqwest::RequestBuilder>,
     ) -> Result<Exit> {
         let s = self.s;
         let cancel = self.cancel;
@@ -864,7 +921,20 @@ impl Execution<'_> {
                     if attempt.antigravity_adapter {
                         // Keep the worker's bounded output channel open while
                         // the relay drains the controller's last frames.
-                        let stop = child.stop();
+                        let stop = async {
+                            if let Some(request) = retained_stop.take() {
+                                // The retained provider may already be running.
+                                // Cancel it here while the read-only relay starts
+                                // and collects the exact turn's final frames.
+                                let result = tokio::time::timeout(crate::runner::ANTIGRAVITY_STOP_DRAIN, async {
+                                    tokio::join!(request.send(), child.child.wait())
+                                }).await;
+                                if matches!(result, Ok((_, Ok(_)))) {
+                                    return;
+                                }
+                            }
+                            child.stop().await;
+                        };
                         tokio::pin!(stop);
                         loop {
                             tokio::select! {

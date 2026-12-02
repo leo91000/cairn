@@ -2086,103 +2086,135 @@ async fn managed_antigravity_stop_relays_late_activity_from_the_same_turn() {
     use futures_util::{StreamExt, stream};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let stopped = CancellationToken::new();
-    let stop_request = stopped.clone();
-    let stop_logs = stopped.clone();
-    let attempt = uuid::Uuid::new_v4().to_string();
-    let turn = uuid::Uuid::new_v4().to_string();
-    let receipt = json!({
-        "attemptId": attempt, "turnId": turn, "generation": "fixture",
-        "code": 143, "logStart": 0, "logEnd": 2,
-    });
-    let frame = |offset, event: Value| {
-        let data = STANDARD.encode(format!("{event}\n"));
-        format!(
-            "{}\n",
-            json!({
-                "type": "log", "offset": offset,
-                "event": { "type": "output", "stderr": false, "data": data },
-            })
-        )
-        .into_bytes()
-    };
-    let initial = frame(1, json!({ "type": "thread.started" }));
-    let late = frame(
-        2,
-        json!({ "type": "chat.delivered", "messageId": "initial" }),
-    );
-    let app = Router::new()
-        .route(
-            "/runs/{attempt}",
-            post(|| async { StatusCode::OK }).delete(move || async move {
-                stop_request.cancel();
-                StatusCode::OK
-            }),
-        )
-        .route(
-            "/runs/{attempt}/turn/{turn}/start",
-            get(|| async { Json(json!({ "offset": 0 })) }),
-        )
-        .route(
-            "/runs/{attempt}/turn/{turn}",
-            get(move || async move {
-                stopped.cancelled().await;
-                Json(receipt)
-            }),
-        )
-        .route(
-            "/runs/{attempt}/logs",
-            get(move || async move {
-                Body::from_stream(
-                    stream::once(async move { Ok::<_, std::io::Error>(initial) }).chain(
-                        stream::once(async move {
-                            stop_logs.cancelled().await;
-                            Ok(late)
-                        }),
-                    ),
-                )
-            }),
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for retained in [false, true] {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let stopped = CancellationToken::new();
+        let stop_request = stopped.clone();
+        let stop_logs = stopped.clone();
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let turn = uuid::Uuid::new_v4().to_string();
+        let receipt = json!({
+            "attemptId": attempt, "turnId": turn, "generation": "fixture",
+            "code": 143, "logStart": 0, "logEnd": 2,
+        });
+        let frame = |offset, event: Value| {
+            let data = STANDARD.encode(format!("{event}\n"));
+            format!(
+                "{}\n",
+                json!({
+                    "type": "log", "offset": offset,
+                    "event": { "type": "output", "stderr": false, "data": data },
+                })
+            )
+            .into_bytes()
+        };
+        let initial = frame(1, json!({ "type": "thread.started" }));
+        let late = frame(
+            2,
+            json!({ "type": "chat.delivered", "messageId": "initial" }),
         );
-    let (url, server) = common::serve_locally(app).await;
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
-        .args(["runner-client", &attempt])
-        .env("RUNNER_URL", url)
-        .env("RUNNER_TOKEN", "synthetic-stop-relay-token")
-        .env("CAIRN_PROVIDER_TURN", turn)
-        .env("CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN", "1")
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        let app = Router::new()
+            .route(
+                "/runs/{attempt}",
+                post({
+                    let posts = posts.clone();
+                    move || async move {
+                        posts.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::OK
+                    }
+                })
+                .delete(move || async move {
+                    stop_request.cancel();
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/runs/{attempt}/turn/{turn}/start",
+                get(|| async { Json(json!({ "offset": 0 })) }),
+            )
+            .route(
+                "/runs/{attempt}/turn/{turn}",
+                get(move || async move {
+                    stopped.cancelled().await;
+                    Json(receipt)
+                }),
+            )
+            .route(
+                "/runs/{attempt}/logs",
+                get(move || async move {
+                    Body::from_stream(
+                        stream::once(async move { Ok::<_, std::io::Error>(initial) }).chain(
+                            stream::once(async move {
+                                stop_logs.cancelled().await;
+                                Ok(late)
+                            }),
+                        ),
+                    )
+                }),
+            );
+        let (url, server) = common::serve_locally(app).await;
+        let mut relay = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"));
+        if retained {
+            relay.env("CAIRN_RETAINED_ANTIGRAVITY_RELAY", "1");
+        }
+        let mut child = relay
+            .args(["runner-client", &attempt])
+            .env("RUNNER_URL", &url)
+            .env("RUNNER_TOKEN", "synthetic-stop-relay-token")
+            .env("CAIRN_PROVIDER_TURN", turn)
+            .env("CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN", "1")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
 
-    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
-    let first = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&first).unwrap()["type"],
-        "thread.started"
-    );
-    let pid = i32::try_from(child.id().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        let first = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&first).unwrap()["type"],
+            "thread.started"
+        );
+        if retained {
+            reqwest::Client::new()
+                .delete(format!("{url}/runs/{attempt}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        } else {
+            let pid = i32::try_from(child.id().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        }
 
-    let tail = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&tail).unwrap()["messageId"],
-        "initial"
-    );
-    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(exit.code(), Some(143));
-    server.abort();
+        let tail = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&tail).unwrap()["messageId"],
+            "initial"
+        );
+        let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if retained {
+            cairn_installation::runner::CONTROLLER_INTERRUPTED
+        } else {
+            143
+        };
+        assert_eq!(exit.code(), Some(expected));
+        assert_eq!(posts.load(Ordering::Relaxed), usize::from(!retained));
+        server.abort();
+    }
 }
 
 #[tokio::test]

@@ -811,7 +811,16 @@ impl Execution<'_> {
                     Error::conflict("Retained environment has no resumable provider session.")
                 });
         }
-        if !self.checkpoint.read(RunCheckpoint::launched).await {
+        let message = text(&self.run["chatExecution"], "messageId");
+        let has_saved_session = self.run["sessionId"].is_string();
+        if !self
+            .checkpoint
+            .read(|saved| {
+                saved.launched()
+                    || (has_saved_session && saved.manual_antigravity_resume_pending(message))
+            })
+            .await
+        {
             return Ok(None);
         }
         let (pending_startup, unconfirmed_antigravity_start) = self

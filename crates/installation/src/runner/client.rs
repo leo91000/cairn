@@ -43,8 +43,9 @@ pub(crate) const CODEX_CLOSE_WAIT_QUERY: &str = "observe=codex-close";
 pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
 pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
 pub(crate) const MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV: &str = "CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN";
+pub(crate) const RETAINED_ANTIGRAVITY_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAVITY_RELAY";
 // Stay inside the supervisor's two-second child grace period.
-const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
+pub(crate) const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
 
 struct Controller {
     http: reqwest::Client,
@@ -1068,7 +1069,15 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         token,
     };
     let turn = std::env::var("CAIRN_PROVIDER_TURN").ok();
-    let result = if std::env::var_os(MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV).is_some() {
+    let result = if std::env::var_os(RETAINED_ANTIGRAVITY_RELAY_ENV).is_some() {
+        let turn = turn
+            .as_deref()
+            .ok_or_else(|| Error::bad("Missing retained Antigravity turn."))?;
+        tokio::select! {
+            () = stop.cancelled() => Ok(STOPPED),
+            result = controller.observe_turn(turn) => result,
+        }
+    } else if std::env::var_os(MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV).is_some() {
         controller.run_antigravity(turn.as_deref(), &stop).await
     } else {
         let result = tokio::select! {
