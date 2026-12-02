@@ -246,7 +246,7 @@ async function main() {
         }
 
         const thread = JSON.parse(readFileSync(conversation, 'utf8'))
-        result = request.method === 'thread/read' ? { thread } : { data: [thread] }
+        result = request.method === 'thread/read' ? { thread } : { data: [thread], nextCursor: null }
       }
 
       if (request.method === 'initialize') {

@@ -684,7 +684,7 @@ pub(crate) fn has_retained_session_restart(
     Ok(retained_session_restart(db, run)?.is_some())
 }
 
-/// Reply polling can wait briefly for the first conclusive inventory.
+/// Queued work can wait briefly for the first conclusive inventory.
 pub(crate) fn retained_session_verification_pending(
     db: &Db<'_>,
     chat: &Conversation,

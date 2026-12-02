@@ -287,7 +287,10 @@ async fn find_session(rpc: &mut Session, run: &Value, cwd: &Path) -> Result<Opti
     if let Some(id) = run["sessionId"].as_str().filter(|id| !id.is_empty()) {
         let params = json!({ "threadId": id, "includeTurns": false });
         let result = rpc.request("thread/read", params).await?;
-        return Ok((result["thread"]["id"] == id).then(|| id.to_owned()));
+        if result["thread"]["id"] != id {
+            return Err(Error::bad("Codex did not return the saved session."));
+        }
+        return Ok(Some(id.to_owned()));
     }
     let directory = cwd.to_string_lossy();
     let lookup = async {
@@ -343,8 +346,8 @@ impl RootSessionSearch {
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .ok_or_else(invalid)?;
-            let parent = &thread["parentThreadId"];
-            if !parent.is_null() && !parent.is_string() {
+            let parent = thread.get("parentThreadId").ok_or_else(invalid)?;
+            if !parent.is_null() && parent.as_str().is_none_or(str::is_empty) {
                 return Err(invalid());
             }
             if cwd == directory && parent.is_null() {
@@ -356,7 +359,8 @@ impl RootSessionSearch {
                 self.matching = Some(id.to_owned());
             }
         }
-        let cursor = &result["nextCursor"];
+        let invalid_cursor = || Error::bad("Invalid Codex session search pagination.");
+        let cursor = result.get("nextCursor").ok_or_else(invalid_cursor)?;
         if cursor.is_null() {
             return Ok(SessionSearchPage::Complete(self.matching.take()));
         }
@@ -365,7 +369,7 @@ impl RootSessionSearch {
             .filter(|value| !value.is_empty())
             .filter(|_| self.cursors.fresh(cursor));
         next.map(|cursor| SessionSearchPage::Continue(cursor.to_owned()))
-            .ok_or_else(|| Error::bad("Invalid Codex session search pagination."))
+            .ok_or_else(invalid_cursor)
     }
 }
 
@@ -375,8 +379,8 @@ mod tests {
 
     #[test]
     fn decoded_thread_list_distinguishes_no_match_from_an_unknown_lookup() {
-        let empty = json!({"data":[]});
-        let root = json!({"id":"saved", "cwd":"/fixture"});
+        let empty = json!({"data":[], "nextCursor":null});
+        let root = json!({"id":"saved", "cwd":"/fixture", "parentThreadId":null});
         let child = json!({"id":"child", "cwd":"/fixture", "parentThreadId":"saved"});
         assert_eq!(
             RootSessionSearch::new()
@@ -393,7 +397,7 @@ mod tests {
         );
         assert_eq!(
             search
-                .read_page(&json!({"data":[child]}), "/fixture")
+                .read_page(&json!({"data":[child], "nextCursor":null}), "/fixture")
                 .unwrap(),
             SessionSearchPage::Complete(Some("saved".into()))
         );
@@ -403,7 +407,7 @@ mod tests {
         assert!(
             search
                 .read_page(
-                    &json!({"data":[{"id":"other", "cwd":"/fixture"}]}),
+                    &json!({"data":[{"id":"other", "cwd":"/fixture", "parentThreadId":null}], "nextCursor":null}),
                     "/fixture"
                 )
                 .is_err()
@@ -415,11 +419,14 @@ mod tests {
         assert!(search.read_page(&empty_page, "/fixture").is_err());
         for malformed in [
             json!({}),
-            json!({"data":[{}]}),
+            json!({"data":[]}),
+            json!({"data":[{}], "nextCursor":null}),
+            json!({"data":[{"id":"incomplete", "cwd":"/fixture"}], "nextCursor":null}),
+            json!({"data":[{"id":"incomplete", "cwd":"/fixture", "parentThreadId":""}], "nextCursor":null}),
             json!({"data":[], "nextCursor":true}),
             json!({"data":[
                 {"id":"invalid", "cwd":"/fixture", "parentThreadId":false},
-            ]}),
+            ], "nextCursor":null}),
         ] {
             assert!(
                 RootSessionSearch::new()

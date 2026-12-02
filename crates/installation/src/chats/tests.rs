@@ -211,7 +211,7 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
         settle_turn(db, "chat", &db.run("run")?.unwrap())?;
         assert!(db.messages("chat")?.iter().all(|message| message["status"] == "queued"));
         assert!(!conversation(db, "chat")?.paused);
-        let first = next_queued(db, "chat")?.unwrap();
+        let first = next_queued(db, "chat", None)?.unwrap();
         let mut next = db.run("run")?.unwrap();
         next["status"] = "running".into();
         next["chatExecution"]["messageId"] = first["id"].clone();
@@ -1415,6 +1415,8 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     "status": "queued",
                     "createdAt": 1,
                 }))?;
+                assert!(!conversation(db, "chat")?.paused);
+                assert!(next_queued(db, "chat", Some(&run))?.is_none());
                 db.put_message(&json!({
                     "id": "unsent", "chatId": "chat", "text": "Unsent follow-up",
                     "status": "queued", "createdAt": 2,
@@ -1465,7 +1467,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 let restart = crate::conversation_lifecycle::request_new_session(db, "chat")?;
                 assert_eq!(restart["paused"], true);
                 assert_eq!(restart["sessionRestartRequested"], true);
-                assert!(next_queued(db, "chat")?.is_none());
+                assert!(next_queued(db, "chat", Some(&run))?.is_none());
                 let confirmed = db.run("run")?.unwrap();
                 assert_eq!(confirmed["freshSessionWorkspaceAttempt"], attempt);
                 launch_turn(
@@ -1509,7 +1511,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                             .unwrap_err()
                             .is_conflict()
                     );
-                    assert!(next_queued(db, "chat")?.is_none());
+                    assert!(next_queued(db, "chat", None)?.is_none());
                     let expired = db.run("run")?.unwrap();
                     launch_turn(db, "chat", Some(&expired), answer, expired.clone())?;
                     assert_eq!(db.run("run")?.unwrap()["status"], "failed");
@@ -1559,7 +1561,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     )?);
                     assert!(conversation(db, "chat")?.paused);
                     assert!(db.retired_restart_paused("run")?);
-                    assert!(next_queued(db, "chat")?.is_none());
+                    assert!(next_queued(db, "chat", None)?.is_none());
                 }
                 Ok(())
             })

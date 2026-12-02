@@ -306,12 +306,16 @@ enum HeldTurn {
     None,
     Replay,
     Pause,
+    AwaitingInventory,
 }
 
 fn held_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<HeldTurn> {
     let chat = crate::chats::conversation(db, chat_id)?;
     if crate::conversation_lifecycle::has_retained_session_restart(db, &chat, Some(run))? {
         return Ok(HeldTurn::Pause);
+    }
+    if crate::conversation_lifecycle::retained_session_verification_pending(db, &chat, run)? {
+        return Ok(HeldTurn::AwaitingInventory);
     }
     let run_id = text(run, "id");
     let message_held =
@@ -828,11 +832,10 @@ fn restart_holds_delivery(db: &Db<'_>, chat: &Value, run: Option<&Value>) -> Res
         return Ok(false);
     };
     let chat_id = text(chat, "id");
-    if held_turn(db, chat_id, run)? == HeldTurn::Pause {
-        return Ok(true);
-    }
-    let chat = crate::chats::conversation(db, chat_id)?;
-    crate::conversation_lifecycle::retained_session_verification_pending(db, &chat, run)
+    Ok(matches!(
+        held_turn(db, chat_id, run)?,
+        HeldTurn::Pause | HeldTurn::AwaitingInventory
+    ))
 }
 
 /// How long an account wait lasts before a failed turn answers the person.
@@ -1188,9 +1191,9 @@ mod tests {
     #[tokio::test]
     async fn plugin_messages_respect_a_restart_or_retirement_pause() {
         let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::common::config(root.path()))
-            .await
-            .unwrap();
+        let config = crate::common::config(root.path());
+        std::fs::create_dir(&config.home).unwrap();
+        let service = Service::new(config).await.unwrap();
         let mut connection = Connection::draft(&id(), "fixture", json!({}), Vec::new());
         let settings = serde_json::from_value(json!({
             "name": "Fixture agent", "provider": "codex",
@@ -1238,17 +1241,19 @@ mod tests {
         let run_id = id();
         let node_id = id();
         let (chat, run) = (chat_id.clone(), run_id.clone());
+        let agent_id = context.connection.agent_id.clone();
         service
             .store
             .transaction(move |db| {
                 db.put_node_fixture(&json!({
                     "id": node_id, "capabilities": { "backend": "native" },
                 }))?;
+                let agent = db.agent_snapshot(&agent_id)?.unwrap();
                 db.add_run_fixture(
                     &json!({
                         "id": run, "taskId": chat, "status": "failed", "trigger": "chat",
                         "nodeId": node_id, "executionBackend": "native",
-                        "snapshot": {"agent": {"provider": "codex"}},
+                        "snapshot": {"agent": agent},
                         "createdAt": 1, "finishedAt": 1,
                     }),
                     None,
@@ -1545,7 +1550,7 @@ mod tests {
                         error: Some(Some(
                             crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE.to_owned(),
                         )),
-                        finished_at: Some(Some(now())),
+                        finished_at: Some(Some(now() - 1_000)),
                         ..Default::default()
                     },
                 )?;
@@ -1574,31 +1579,71 @@ mod tests {
             false
         );
         let message = text(&receipt, "messageId").to_owned();
+        service
+            .chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        service
+            .chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            service.store.run(&run_id).await.unwrap()["error"],
+            crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+        );
+        assert_eq!(
+            service.conversation_boundary(&queue_chat).await.unwrap()["paused"],
+            false
+        );
         let connection = context.connection.clone();
+        let (chat, run, pending_message) = (queue_chat.clone(), run_id.clone(), message.clone());
         service
             .store
             .transaction(move |db| {
                 db.change_run(
-                    &run_id,
+                    &run,
                     crate::runs::RunChanges {
                         finished_at: Some(Some(now() - 60_000)),
                         ..Default::default()
                     },
                 )?;
-                let run = db.run(&run_id)?.unwrap();
-                let chat = db.conversation(&queue_chat)?.unwrap();
+                let run = db.run(&run)?.unwrap();
+                let chat = db.conversation(&chat)?.unwrap();
                 assert!(!chat.paused);
                 assert!(
                     !crate::conversation_lifecycle::retained_session_verification_pending(
                         db, &chat, &run
                     )?
                 );
-                let delivery = db.plugin_delivery(&message)?.unwrap();
+                assert!(
+                    !crate::conversation_lifecycle::has_retained_session_restart(
+                        db,
+                        &chat,
+                        Some(&run)
+                    )?
+                );
+                let delivery = db.plugin_delivery(&pending_message)?.unwrap();
                 assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
                 Ok(())
             })
             .await
             .unwrap();
+        service
+            .chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        service
+            .chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let launched = service.store.run(&run_id).await.unwrap();
+        let chat = service.chat_detail(&queue_chat).await.unwrap();
+        assert_eq!(
+            launched["status"], "queued",
+            "preparation error: {}",
+            chat["error"]
+        );
+        assert_eq!(launched["chatExecution"]["messageId"], message);
         service.shutdown.cancel();
     }
 }
