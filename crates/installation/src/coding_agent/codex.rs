@@ -155,6 +155,9 @@ impl ExecutionAdapter for Codex {
             // The manager's staged home cannot establish what the node's home contains.
             return Err(unverified());
         }
+        let mode_restart_without_session = saved_id.is_none()
+            && run["nativeModeInterruption"].is_string()
+            && crate::native::policy::native(&run["snapshot"]["agent"]);
         let result = async {
             let mut rpc = Session::codex(&s.config, home, &[], None).await?;
             let result = find_session(&mut rpc, run, cwd).await;
@@ -165,8 +168,13 @@ impl ExecutionAdapter for Codex {
         match result {
             Ok(Some(id)) => Ok(id),
             Ok(None) => Err(Error::conflict(super::SAVED_CODEX_SESSION_UNAVAILABLE)),
-            // A transient app-server failure can retry the ordinary session lookup.
-            Err(error) if crate::run_retry::startup_failure(&error).is_some() => Err(error),
+            // A mode-change recovery without a prior ID needs a conclusive lookup.
+            Err(error)
+                if !mode_restart_without_session
+                    && crate::run_retry::startup_failure(&error).is_some() =>
+            {
+                Err(error)
+            }
             Err(_) => Err(unverified()),
         }
     }
