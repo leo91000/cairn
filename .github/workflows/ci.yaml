@@ -1,37 +1,59 @@
-name: Native APT mirror probe (validation only)
+name: Native APT West mirror comparison (validation only)
 on:
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full candidate commit SHA
+        type: string
+        required: true
 permissions:
   contents: read
 jobs:
-  package-transfer:
+  node-checks:
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+        env:
+          POSTGRES_USER: cairn
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: cairn_beacon_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U cairn -d cairn_beacon_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [base, candidate]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 14
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CAIRN_BEACON_TEST_DATABASE_URL: postgres://cairn:test-only@localhost:5432/cairn_beacon_test
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          ref: 665719335cb6b1a2a67d4460cbffdf77ddc3fac2
+          ref: ${{ matrix.source == 'base' && '665719335cb6b1a2a67d4460cbffdf77ddc3fac2' || inputs.candidate }}
           persist-credentials: false
-      - name: Record public Ubuntu mirror configuration
+      - uses: ./.github/actions/setup-pnpm
+        with:
+          cache: true
+      - run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy && rustup default 1.97.1
+      - name: Restore the West EC2 mirror ordering for this comparison
+        env:
+          CHECKOUT_SHA: ${{ matrix.source == 'base' && '665719335cb6b1a2a67d4460cbffdf77ddc3fac2' || inputs.candidate }}
         run: |
-          test "$(git rev-parse HEAD)" = 665719335cb6b1a2a67d4460cbffdf77ddc3fac2
-          printf 'ImageOS=%s ImageVersion=%s\n' "$ImageOS" "$ImageVersion"
-          apt-get --version | head -1
-          apt-config dump | awk '/^Acquire::Retries /'
-          awk '/^URIs:|^Suites:|^Signed-By:/' /etc/apt/sources.list.d/ubuntu.sources
-          awk '/^https?:\/\/([a-z0-9.-]+\.)?ubuntu\.com\/ubuntu\/?([[:space:]]|$)/' /etc/apt/apt-mirrors.txt
-      - name: Compare bytes and time for libclang archive bodies
-        shell: bash
-        run: |
-          set -euo pipefail
-          filename=$(apt-cache show libclang-18-dev | awk '/^Filename:/ && !printed {print $2; printed=1}')
-          test -n "$filename"
-          for uri in http://us-west-2.ec2.archive.ubuntu.com/ubuntu https://us-west-2.ec2.archive.ubuntu.com/ubuntu http://azure.archive.ubuntu.com/ubuntu https://azure.archive.ubuntu.com/ubuntu; do
-            (
-              code=0
-              printf 'route=%s package=%s\n' "$uri" "$filename"
-              curl --disable --connect-timeout 5 --max-time 50 --silent --show-error --output /dev/null --write-out "route=$uri status=%{response_code} bytes=%{size_download} first_byte_s=%{time_starttransfer} elapsed_s=%{time_total}\n" "$uri/$filename" || code=$?
-              printf 'route=%s curl_exit=%s\n' "$uri" "$code"
-            ) &
-          done
-          wait
+          [[ "$CHECKOUT_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$CHECKOUT_SHA"
+          test "$(awk '/^URIs: mirror\+file:\/etc\/apt\/apt-mirrors.txt$/ {count++} END {print count}' /etc/apt/sources.list.d/ubuntu.sources)" = 2
+          printf '%s\tpriority:%s\n' \
+            http://us-west-2.ec2.archive.ubuntu.com/ubuntu/ 1 \
+            https://archive.ubuntu.com/ubuntu/ 2 \
+            https://security.ubuntu.com/ubuntu/ 3 | sudo -n tee /etc/apt/apt-mirrors.txt
+      - name: Install native test dependencies
+        timeout-minutes: 10
+        run: node scripts/ci/install-native-ci-dependencies.mjs
+      - name: Record the resulting mirror ordering
+        if: always()
+        run: awk '/^https?:\/\/([a-z0-9.-]+\.)?ubuntu\.com\/ubuntu\/?([[:space:]]|$)/' /etc/apt/apt-mirrors.txt
