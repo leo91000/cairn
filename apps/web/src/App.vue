@@ -567,9 +567,8 @@ function openShortcuts() {
           'flex overflow-hidden': filWorkspace,
           'page-chat': route.path.startsWith('/chats'),
           'page-default': !filPage && !route.path.startsWith('/chats'),
-          // Let the browser anchor the raw text while it is being read.
-          // Focused editing keeps the form control or active line visible during resize.
-          '[&:not(:has(textarea[wrap=off]:not(:focus)))]:[overflow-anchor:none]': configurationActions,
+          // The configuration editor keeps a visible focused control in view during resize.
+          '[&[data-configuration-visible-focus]:focus-within]:[overflow-anchor:none]': configurationActions,
           // These editors own the spacing around their sticky save bar.
           'page-flush': route.path.startsWith('/agents/') || (route.path.startsWith('/mcps/') && route.path !== '/mcps/callback') || route.path.startsWith('/settings/coding-agents/'),
         }"

@@ -434,12 +434,14 @@ function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
       nativeEditor = nativeEditorViewport(scrollport, focused)
   }
 
+  // A clipped edge can leave the focused control usable before the resize.
+  const visibleFocus = focused && editorFocusVisible(scrollport, focused, 'center') ? focused : undefined
+  scrollport.toggleAttribute('data-configuration-visible-focus', visibleFocus !== undefined)
   editorViewport = {
     width,
     height,
     scrollTop: scrollport.scrollTop,
-    // A clipped edge can leave the focused control usable before the resize.
-    visibleFocus: focused && editorFocusVisible(scrollport, focused, 'center') ? focused : undefined,
+    visibleFocus,
     nativeEditor,
   }
 }
@@ -541,6 +543,7 @@ onBeforeUnmount(() => {
   clearTimeout(timer)
   takeInlineFocusScroll()
   editorFocusObserver?.abort()
+  editor.value?.closest('.page')?.removeAttribute('data-configuration-visible-focus')
   layoutObserver?.disconnect()
   enoughRoom?.removeEventListener('change', updateActionsLayout)
   window.removeEventListener('keydown', shortcut)

@@ -453,6 +453,51 @@ test('a slightly clipped focused setting stays in view after resizing', async ({
   await expectUncovered(field)
 })
 
+for (const [name, focusOffscreen] of [
+  ['with no control focused', false],
+  ['with an offscreen control focused', true],
+] as const) {
+  test(`narrowing the configuration keeps the reading position in view ${name}`, async ({ page, workspace }) => {
+    await page.setViewportSize({ width: 360, height: 640 })
+    await save(workspace, 'model_context_window = 200000\n')
+    await page.goto(workspacePath('/settings/coding-agents/codex'))
+    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+    await page.evaluate(async () => {
+      await document.fonts.ready
+    })
+    const focused = focusOffscreen ? page.getByRole('button', { name: 'Settings', exact: true }) : page.locator('body')
+    if (focusOffscreen) {
+      await focused.focus()
+    }
+    else {
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement)
+          document.activeElement.blur()
+      })
+    }
+
+    const field = page.getByLabel(focusOffscreen ? 'Web search' : 'Automatic compaction threshold', { exact: true })
+    await field.evaluate(async (control) => {
+      const scrollport = control.closest('.page')!
+      const bounds = control.getBoundingClientRect()
+      const scrolled = new Promise<void>((resolve) => {
+        scrollport.addEventListener('scroll', () => resolve(), { once: true })
+      })
+      scrollport.scrollTop += bounds.top + bounds.height / 2 - 265
+      await scrolled
+    })
+    await expect(focused).toBeFocused()
+    if (focusOffscreen)
+      await expect(focused).not.toBeInViewport()
+    await expectUncovered(field)
+
+    await page.setViewportSize({ width: 200, height: 640 })
+    await expect(focused).toBeFocused()
+    await expectUncovered(field)
+  })
+}
+
 test('a focused setting survives scroll anchoring when the editor narrows', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 640 })
   await save(workspace, 'model_context_window = 200000\n')
