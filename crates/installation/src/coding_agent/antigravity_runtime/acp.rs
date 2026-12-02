@@ -958,7 +958,8 @@ fn answer_step(index: i64, state: &str, delta: &str) -> Value {
 }
 
 fn native_file_tool(call: &Value, name: &str) -> bool {
-    !matches!(name, "call_mcp_tool" | "run_command")
+    // agy also uses the ACP search kind for its non-file web search tool.
+    !matches!(name, "call_mcp_tool" | "run_command" | "search_web")
         && (matches!(
             text(call, "kind"),
             "read" | "edit" | "delete" | "move" | "search"

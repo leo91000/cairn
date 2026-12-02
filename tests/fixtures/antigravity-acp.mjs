@@ -183,6 +183,34 @@ async function main() {
           })
           update({
             sessionUpdate: 'tool_call',
+            toolCallId: 'file-search',
+            kind: 'search',
+            name: 'grep_search',
+            args: { Path: 'read.txt', Query: 'private-file-search-query' },
+            status: 'pending',
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'file-search',
+            status: 'completed',
+            rawOutput: 'private-file-search-result',
+          })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'web-search',
+            kind: 'search',
+            name: 'search_web',
+            args: { query: 'example query' },
+            status: 'pending',
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'web-search',
+            status: 'completed',
+            rawOutput: 'Example web result',
+          })
+          update({
+            sessionUpdate: 'tool_call',
             toolCallId: 'write',
             kind: 'edit',
             name: 'write_file',

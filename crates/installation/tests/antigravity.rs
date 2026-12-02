@@ -1757,7 +1757,11 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
         assert!(!event.contains("private-"));
     }
     let tools = completed(&events, "mcp_tool_call");
-    for (name, path) in [("read_file", "read.txt"), ("write_file", "write.txt")] {
+    for (name, path) in [
+        ("read_file", "read.txt"),
+        ("write_file", "write.txt"),
+        ("grep_search", "read.txt"),
+    ] {
         let tool = tools
             .iter()
             .find(|tool| tool["tool"] == name && tool["status"] == "completed")
@@ -1765,6 +1769,12 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
         assert_eq!(tool["arguments"], json!({ "Path": path }));
         assert!(tool["result"].is_null());
     }
+    let web_search = tools
+        .iter()
+        .find(|tool| tool["tool"] == "search_web")
+        .unwrap();
+    assert_eq!(web_search["arguments"], json!({ "query": "example query" }));
+    assert_eq!(web_search["result"], "Example web result");
     let failed = tools
         .iter()
         .find(|tool| tool["arguments"]["Path"] == "missing.txt")
