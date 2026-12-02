@@ -28,7 +28,12 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
     let path = request.uri().path().to_owned();
     let method = request.method().as_str().to_owned();
     if path == "/health" && method == "GET" {
-        return Ok(Json(controller.health().await).into_response());
+        let health = if request.uri().query() == Some("nativeCapacity=1") {
+            controller.heartbeat_health().await
+        } else {
+            controller.health().await
+        };
+        return Ok(Json(health).into_response());
     }
 
     // This read-only endpoint is local to the root-private controller socket.

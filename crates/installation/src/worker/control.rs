@@ -786,7 +786,12 @@ pub(crate) fn requeue(
         finished_at: Some(None),
         account_wait_reason: Some(wait_reason.map(str::to_owned)),
         retry: Some(None),
-        boundary: Some(serde_json::json!({"outcome": null})),
+        boundary: Some(json!({
+            "outcome": null,
+            (crate::nodes::disk_capacity::MEASUREMENT_ADMISSION): {
+                "generation": crate::config::id(),
+            },
+        })),
         ..Default::default()
     };
     if let Some((mut message, mut execution)) = antigravity_retry {
