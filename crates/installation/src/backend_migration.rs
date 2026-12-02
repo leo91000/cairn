@@ -731,6 +731,8 @@ mod tests {
             .chat_tick(&std::collections::HashSet::new())
             .await
             .unwrap();
+        let inbox_cleanup = service.worker.run_preparation_lock("run").await;
+        drop(inbox_cleanup.lock().await);
         assert_eq!(tokio::fs::read(inbox).await.unwrap(), b"[]");
     }
 
