@@ -170,7 +170,11 @@ impl Controller {
         {
             // A new fence must not report that the verified close is still pending.
             tracing::debug!(attempt = id, "Ignoring superseded native cleanup receipt");
-            return json!({ "NativeCleanupRetired": { "attemptId": id } });
+            let mut closed = json!({ "NativeCleanupRetired": { "attemptId": id } });
+            if result["NativeStartFenced"]["attemptId"] == id {
+                closed["NativeStartFenced"] = result["NativeStartFenced"].take();
+            }
+            return closed;
         }
         if result["PhysicalFinalized"] == true
             && result["FinalizationFailed"] != true
@@ -297,6 +301,7 @@ impl Controller {
 }
 
 pub(super) struct RecoveryWork {
+    pub data: PathBuf,
     pub state: PathBuf,
     pub run: String,
     pub attempt: String,
@@ -305,6 +310,7 @@ pub(super) struct RecoveryWork {
     pub owner: Option<crate::file_lock::Guard>,
     pub disk: Option<storage::environment::Lease>,
     pub fenced: Option<Vec<(String, PathBuf)>>,
+    pub fenced_before_generation: std::collections::HashSet<String>,
     pub progress: Arc<Mutex<RecoveryProgress>>,
 }
 
@@ -455,6 +461,13 @@ impl super::super::cleanup::Work for RecoveryWork {
             tokio::task::spawn_blocking(move || storage::ublk::cleanup_native_run(&state, &run))
                 .await
                 .map_err(Error::internal)??;
+            for (attempt, _) in self.fenced.as_ref().unwrap() {
+                if let Ok(plan) = read_native_plan(&self.data, attempt).await
+                    && fenced_before_recording_generation(&self.state, &self.run, attempt, &plan)
+                {
+                    self.fenced_before_generation.insert(attempt.clone());
+                }
+            }
             self.retired = true;
         }
         // Release physical locks only after verified kernel retirement, before
@@ -475,7 +488,13 @@ impl super::super::cleanup::Work for RecoveryWork {
         let mut progress = self.progress.lock().await;
         for (attempt, path) in self.fenced.as_ref().unwrap() {
             super::super::suspension::recover(&self.state, attempt).await?;
-            preserve_interrupted_exit(path).await?;
+            preserve_interrupted_exit(
+                path,
+                self.fenced_before_generation
+                    .contains(attempt)
+                    .then_some(attempt.as_str()),
+            )
+            .await?;
             match tokio::fs::remove_file(self.state.join("native-preparations").join(attempt)).await
             {
                 Ok(()) => {}
@@ -522,7 +541,7 @@ mod tests {
         let attempt = crate::config::id();
         let active = root.path().join(format!("{attempt}.active"));
         std::fs::write(&active, &run).unwrap();
-        preserve_interrupted_exit(&active).await.unwrap();
+        preserve_interrupted_exit(&active, None).await.unwrap();
         let progress = Arc::new(Mutex::new(RecoveryProgress {
             attempts: Some(vec![(attempt.clone(), active)]),
             complete: false,
@@ -558,6 +577,7 @@ mod tests {
         std::fs::write(&marker, b"run").unwrap();
         let progress = Arc::new(Mutex::new(RecoveryProgress::default()));
         let mut work = RecoveryWork {
+            data: root.path().into(),
             state: root.path().into(),
             run: crate::config::id(),
             attempt: attempt.clone(),
@@ -566,12 +586,13 @@ mod tests {
             owner: None,
             disk: None,
             fenced: Some(vec![(attempt.clone(), marker.clone())]),
+            fenced_before_generation: std::collections::HashSet::new(),
             progress: progress.clone(),
         };
         work.progress.lock().await.attempts = work.fenced.clone();
         work.pending("ordinary recovery").await.unwrap();
         assert!(!root.path().join(format!("{attempt}.exit")).exists());
-        preserve_interrupted_exit(&marker).await.unwrap();
+        preserve_interrupted_exit(&marker, None).await.unwrap();
         progress.lock().await.complete = true;
         assert_eq!(
             std::fs::read_to_string(root.path().join(format!("{attempt}.exit"))).unwrap(),
@@ -584,6 +605,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let attempt = crate::config::id();
         let mut work = RecoveryWork {
+            data: root.path().into(),
             state: root.path().into(),
             run: crate::config::id(),
             attempt: attempt.clone(),
@@ -592,6 +614,7 @@ mod tests {
             owner: None,
             disk: None,
             fenced: None,
+            fenced_before_generation: std::collections::HashSet::new(),
             progress: Arc::default(),
         };
         work.pending("unsafe before fence").await.unwrap();

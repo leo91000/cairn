@@ -345,7 +345,7 @@ pub(crate) async fn output_limit_completion(attempt: &str) -> crate::runner::Con
     assert_eq!(tokio::fs::metadata(log).await.unwrap().len(), MAX_LOG + 1);
     atomic_write(
         &controller.file(attempt, "exit"),
-        exit_record(code, false, controller.terminal_reason(attempt).await).as_bytes(),
+        exit_record(code, false, controller.terminal_reason(attempt).await, None).as_bytes(),
     )
     .await
     .unwrap();
@@ -2244,7 +2244,7 @@ async fn failed_native_flush_survives_read_only_final_write_after_cleanup() {
     let (_fixture, controller) = fixture().await;
     let attempt = crate::config::id();
     let (code, failed) = completion_status(1, block::Completion::FailedFlush);
-    let record = exit_record(code, failed, None);
+    let record = exit_record(code, failed, None, None);
     controller.active.lock().await.insert(
         attempt.clone(),
         Attempt {
@@ -2265,7 +2265,7 @@ async fn failed_native_flush_survives_read_only_final_write_after_cleanup() {
         .unwrap();
     let marker = controller.file(&attempt, "active");
     atomic_write(&marker, b"run").await.unwrap();
-    preserve_interrupted_exit(&marker).await.unwrap();
+    preserve_interrupted_exit(&marker, None).await.unwrap();
     let response = handler(
         State(controller.clone()),
         request(&format!("/runs/{attempt}/wait"), &json!({})),
@@ -2339,7 +2339,7 @@ async fn failed_native_flush_survives_read_only_final_write_after_cleanup() {
     }
     let (code, failed) = completion_status(1, block::Completion::Flushed);
     assert_eq!(
-        serde_json::from_str::<Value>(&exit_record(code, failed, None)).unwrap(),
+        serde_json::from_str::<Value>(&exit_record(code, failed, None, None)).unwrap(),
         json!({ "StatusCode": 1, "PhysicalFinalized": true })
     );
 }
@@ -3392,6 +3392,48 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
         .await
         .unwrap();
     assert_eq!(controller.stopped_result(&attempt).await, json!({}));
+
+    let owner =
+        crate::file_lock::exclusive(&root.join("owner.lock"), "Fixture owns workspace").unwrap();
+    assert!(fenced_before_recording_generation(
+        &controller.state,
+        &run,
+        &attempt,
+        &plan
+    ));
+    let recovered_plan = read_native_plan(&controller.data, &attempt).await.unwrap();
+    assert!(fenced_before_recording_generation(
+        &controller.state,
+        &run,
+        &attempt,
+        &recovered_plan
+    ));
+    let normal_exit: Value =
+        serde_json::from_str(&exit_record(143, false, None, Some(&attempt))).unwrap();
+    assert_eq!(normal_exit["NativeStartFenced"]["attemptId"], attempt);
+    preserve_interrupted_exit(&controller.file(&attempt, "active"), Some(&attempt))
+        .await
+        .unwrap();
+    tokio::fs::remove_file(controller.file(&attempt, "active"))
+        .await
+        .unwrap();
+    let recovered = controller.stopped_result(&attempt).await;
+    assert_eq!(
+        recovered["StatusCode"],
+        crate::runner::CONTROLLER_INTERRUPTED
+    );
+    assert_eq!(recovered["NativeStartFenced"]["attemptId"], attempt);
+
+    workspace::record_attempt(&root, &attempt, Some(source))
+        .await
+        .unwrap();
+    assert!(!fenced_before_recording_generation(
+        &controller.state,
+        &run,
+        &attempt,
+        &plan
+    ));
+    drop(owner);
 }
 
 #[tokio::test]

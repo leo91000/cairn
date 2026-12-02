@@ -298,6 +298,7 @@ fn exit_record(
     code: i32,
     finalization_failed: bool,
     terminal_reason: Option<crate::runner::TerminalReason>,
+    start_fenced: Option<&str>,
 ) -> String {
     if finalization_failed {
         return json!({ "StatusCode": code, "FinalizationFailed": true }).to_string();
@@ -310,19 +311,62 @@ fn exit_record(
     {
         record["TerminalReason"] = json!(reason);
     }
+    if let Some(attempt) = start_fenced {
+        record["NativeStartFenced"] = json!({ "attemptId": attempt });
+    }
     record.to_string()
 }
 
-async fn preserve_interrupted_exit(marker: &std::path::Path) -> Result<()> {
+async fn preserve_interrupted_exit(
+    marker: &std::path::Path,
+    start_fenced: Option<&str>,
+) -> Result<()> {
     let exit = marker.with_extension("exit");
-    if !exit.exists() {
-        atomic_write(
-            &exit,
-            crate::runner::CONTROLLER_INTERRUPTED.to_string().as_bytes(),
-        )
-        .await?;
+    let previous = match tokio::fs::read(&exit).await {
+        Ok(_) if start_fenced.is_none() => return Ok(()),
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Some(json!(crate::runner::CONTROLLER_INTERRUPTED))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let Some(mut record) = previous else {
+        return Ok(());
+    };
+    if let Some(attempt) = start_fenced {
+        if record.is_number() {
+            record = json!({ "StatusCode": record });
+        }
+        if !record.is_object() {
+            return Ok(());
+        }
+        record["NativeStartFenced"] = json!({ "attemptId": attempt });
     }
+    atomic_write(&exit, record.to_string().as_bytes()).await?;
     Ok(())
+}
+
+async fn read_native_plan(data: &Path, id: &str) -> Result<Value> {
+    uuid(id)?;
+    let file = tokio::fs::File::open(data.join("runner-plans").join(format!("{id}.json"))).await?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PLAN + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > MAX_PLAN {
+        return Err(Error::bad("Native plan exceeds limit."));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+// The caller holds workspace ownership after fencing the attempt.
+fn fenced_before_recording_generation(state: &Path, run: &str, id: &str, plan: &Value) -> bool {
+    let Some(required) = plan["requireRetainedWorkspaceAttempt"].as_str() else {
+        return false;
+    };
+    required != id
+        && plan["id"] == id
+        && plan["runId"] == run
+        && workspace::directory(state, run)
+            .is_ok_and(|root| workspace::current_attempt_is(&root, required))
 }
 
 #[derive(Clone)]
@@ -486,15 +530,7 @@ impl Controller {
     }
 
     async fn plan(&self, id: &str) -> Result<Value> {
-        uuid(id)?;
-        let file = tokio::fs::File::open(self.data.join("runner-plans").join(format!("{id}.json")))
-            .await?;
-        let mut bytes = Vec::new();
-        file.take(MAX_PLAN + 1).read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 > MAX_PLAN {
-            return Err(Error::bad("Native plan exceeds limit."));
-        }
-        let plan = Plan::new(serde_json::from_slice(&bytes)?);
+        let plan = Plan::new(read_native_plan(&self.data, id).await?);
         let guest_data = guest_data(plan.as_value(), &self.data);
         let mut checked = plan.as_value().clone();
         for import in checked["imports"]
@@ -1007,7 +1043,18 @@ impl Controller {
             // The active marker must survive until suspension accounting is
             // finalized, so recovery can close it after any controller crash.
             let terminal_reason = controller.terminal_reason(&id).await;
-            let exit = exit_record(code, finalization_failed, terminal_reason);
+            let start_fenced = fenced_before_recording_generation(
+                &controller.state,
+                text(&plan, "runId"),
+                &id,
+                &plan,
+            );
+            let exit = exit_record(
+                code,
+                finalization_failed,
+                terminal_reason,
+                start_fenced.then_some(id.as_str()),
+            );
             let exit_path = controller.file(&id, "exit");
             let mut retry_delay = Duration::from_secs(1);
             loop {
@@ -2191,6 +2238,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         super::cleanup::quarantine(&state, run, attempt)?;
     }
     let recovery_state = state.clone();
+    let recovery_data = data.clone();
     let recovery_cleanup = cleanup.clone();
     std::thread::Builder::new()
         .name("native-storage-recovery".into())
@@ -2209,6 +2257,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
                 for (run, attempt) in pending {
                     let progress = Arc::new(Mutex::new(cleanup::RecoveryProgress::default()));
                     let work = cleanup::RecoveryWork {
+                        data: recovery_data.clone(),
                         state: recovery_state.clone(),
                         run: run.clone(),
                         attempt: attempt.clone(),
@@ -2217,6 +2266,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
                         owner: None,
                         disk: None,
                         fenced: None,
+                        fenced_before_generation: std::collections::HashSet::new(),
                         progress: progress.clone(),
                     };
                     match recovery_cleanup.start(&recovery_state, &run, &attempt, work) {

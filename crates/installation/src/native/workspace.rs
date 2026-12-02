@@ -51,6 +51,10 @@ pub(super) fn retained_attempt_unchanged(root: &Path, required: &str, candidate:
         && require_attempt(root, required).is_ok()
 }
 
+pub(super) fn current_attempt_is(root: &Path, expected: &str) -> bool {
+    attempt_marker(root, "attempt").as_deref() == Some(expected)
+}
+
 pub(super) async fn record_attempt(
     root: &Path,
     attempt: &str,
