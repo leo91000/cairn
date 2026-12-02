@@ -1037,7 +1037,22 @@ fn authorization_url(
         ("state", nonce),
         ("resource", discovery.resource()),
     ]);
-    let scope = if server.scopes.is_empty() {
+    let scope = if discovery.server("authorization_endpoint") == SLACK_AUTHORIZATION_ENDPOINT
+        && is_slack_oauth(server, discovery)
+    {
+        let scope = server
+            .scopes
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|scope| !scope.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if scope.is_empty() {
+            return Err(Error::bad(
+                "Enter the Slack user scopes approved for your app under OAuth settings.",
+            ));
+        }
+        scope
+    } else if server.scopes.is_empty() {
         discovery.resource_metadata["scopes_supported"]
             .as_array()
             .into_iter()
@@ -1049,17 +1064,6 @@ fn authorization_url(
         server.scopes.clone()
     };
     if !scope.is_empty() {
-        let scope = if discovery.server("authorization_endpoint") == SLACK_AUTHORIZATION_ENDPOINT
-            && is_slack_oauth(server, discovery)
-        {
-            scope
-                .split(|c: char| c == ',' || c.is_ascii_whitespace())
-                .filter(|scope| !scope.is_empty())
-                .collect::<Vec<_>>()
-                .join(",")
-        } else {
-            scope
-        };
         url.query_pairs_mut().append_pair("scope", &scope);
     }
     Ok(url)

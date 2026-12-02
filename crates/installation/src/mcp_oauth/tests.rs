@@ -15,7 +15,10 @@ fn slack_oauth_fixture() -> (McpServer, OAuthDiscovery) {
     let discovery = OAuthDiscovery {
         authorization_server_url: "https://mcp.slack.com".into(),
         resource_metadata_url: "https://mcp.slack.com/.well-known/oauth-protected-resource".into(),
-        resource_metadata: json!({ "resource": "https://mcp.slack.com" }),
+        resource_metadata: json!({
+            "resource": "https://mcp.slack.com",
+            "scopes_supported": ["search:read.private", "chat:write"],
+        }),
         authorization_server_metadata: json!({
             "authorization_endpoint": "https://slack.com/oauth/v2_user/authorize",
             "token_endpoint": "https://slack.com/api/oauth.v2.user.access",
@@ -66,6 +69,26 @@ fn slack_oauth_uses_the_advertised_resource_and_slack_scope_format() {
     assert_eq!(query["scope"], "search:read.public,channels:history");
     assert_eq!(query["code_challenge_method"], "S256");
     assert_eq!(query["redirect_uri"], redirect);
+
+    for scopes in ["", " , "] {
+        let slack_without_scopes = McpServer {
+            scopes: scopes.into(),
+            ..server.clone()
+        };
+        let error = authorization_url(
+            &slack_without_scopes,
+            &discovery,
+            &client,
+            "verifier",
+            "state",
+            redirect,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "Enter the Slack user scopes approved for your app under OAuth settings."
+        );
+    }
 
     let other_server = McpServer {
         url: "https://elsewhere.example/mcp".into(),
