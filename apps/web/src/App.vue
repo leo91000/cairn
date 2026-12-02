@@ -131,7 +131,7 @@ let actionTouch: {
   scrolling: boolean
 } | undefined
 let actionFlickFrame = 0
-let stoppingTouch: Touch | undefined
+let stoppingTouch: number | undefined
 
 // Keep scrolling available from the reserved action row as well as the editor.
 function scrollFromConfigurationWheel(event: WheelEvent) {
@@ -148,37 +148,52 @@ function scrollFromConfigurationWheel(event: WheelEvent) {
 
 function scrollFromConfigurationKey(event: KeyboardEvent) {
   const scroller = main.value
-  if (!scroller)
+  if (!scroller || event.defaultPrevented)
     return
 
-  const arrow = event.key === 'ArrowUp' || event.key === 'ArrowDown'
-  const boundary = event.key === 'Home' || event.key === 'End'
+  const {
+    key,
+    altKey,
+    ctrlKey,
+    metaKey,
+    shiftKey,
+  } = event
+  const arrow = key === 'ArrowUp' || key === 'ArrowDown'
+  const page = key === 'PageUp' || key === 'PageDown'
+  const boundary = key === 'Home' || key === 'End'
+  if (!arrow && !page && !boundary)
+    return
 
-  // WebKit uses line steps for modified vertical arrows. Chromium uses Alt for a page step.
   const webkit = navigator.vendor === 'Apple Computer, Inc.'
-  const modifiers = [event.altKey, event.ctrlKey, event.metaKey, event.shiftKey].filter(Boolean).length
-  const navigates = arrow
-    ? webkit || !(event.ctrlKey || event.metaKey || event.shiftKey)
-    : !(event.altKey || event.metaKey || event.shiftKey || (event.ctrlKey && (!boundary || webkit)))
-  if (modifiers > 1 || !navigates)
-    return
-
-  const page = scroller.clientHeight * 0.9
+  const chromium = navigator.vendor === 'Google Inc.'
+  const firefox = navigator.vendor === ''
+  const backwards = key === 'ArrowUp' || key === 'PageUp' || key === 'Home'
+  const edge = backwards ? scroller.scrollTop : scroller.scrollHeight
+  const viewport = scroller.clientHeight * 0.9
   const line = webkit ? 75 : 40
-  const arrowStep = event.altKey && !webkit ? page : line
-  const distances: Record<string, number> = {
-    ArrowUp: -arrowStep,
-    ArrowDown: arrowStep,
-    PageUp: -page,
-    PageDown: page,
-    Home: -scroller.scrollTop,
-    End: scroller.scrollHeight,
+  let distance = arrow ? line : page ? viewport : edge
+
+  if (altKey || ctrlKey || metaKey || shiftKey) {
+    // Keep the focused button's scroll shortcuts when it is outside the scrollport.
+    if (webkit && arrow) {
+      if (modifier === '⌘' && metaKey)
+        distance = edge
+      else if (modifier === '⌘' && altKey)
+        distance = viewport
+    }
+    else if (chromium && arrow && altKey && !ctrlKey && !metaKey && !shiftKey) {
+      distance = viewport
+    }
+    else if (ctrlKey && !altKey && !metaKey && !shiftKey && ((firefox && arrow) || ((chromium || firefox) && boundary))) {
+      distance = edge
+    }
+    else if (!(firefox && page && shiftKey && !altKey && !ctrlKey && !metaKey)) {
+      return
+    }
   }
-  if (!Object.hasOwn(distances, event.key))
-    return
 
   event.preventDefault()
-  scroller.scrollBy(0, distances[event.key]!)
+  scroller.scrollBy(0, backwards ? -distance : distance)
 }
 
 function beginConfigurationSwipe(event: TouchEvent) {
@@ -273,18 +288,23 @@ function stopConfigurationFlick() {
 
 function touchConfigurationScrollport(event: TouchEvent) {
   const wasFlicking = stopConfigurationFlick()
-  stoppingTouch = wasFlicking && event.touches.length === 1 ? event.touches[0] : undefined
+  stoppingTouch = wasFlicking && event.touches.length === 1 ? event.touches[0]?.identifier : undefined
+}
+
+function handOffConfigurationTouch(event: PointerEvent) {
+  // The browser has taken over a native pan or otherwise cancelled this pointer.
+  if (event.pointerType === 'touch' && event.isPrimary)
+    stoppingTouch = undefined
 }
 
 function finishConfigurationScrollportTouch(event: TouchEvent) {
-  const start = stoppingTouch
+  const identifier = stoppingTouch
   stoppingTouch = undefined
-  if (!start || event.type === 'touchcancel' || !event.cancelable)
+  if (identifier === undefined || event.type === 'touchcancel' || !event.cancelable)
     return
 
-  const end = Array.from(event.changedTouches).find(touch => touch.identifier === start.identifier)
-  // Cancel the tap on release so a drag that starts by stopping a flick can still scroll natively.
-  if (end && Math.max(Math.abs(end.clientX - start.clientX), Math.abs(end.clientY - start.clientY)) < touchScrollThreshold)
+  // Suppress a stopping tap on release, including drift the browser still considers a tap.
+  if (Array.from(event.changedTouches).some(touch => touch.identifier === identifier))
     event.preventDefault()
 }
 
@@ -505,13 +525,16 @@ function openShortcuts() {
         </button>
       </div>
     </nav>
-    <div
+    <component
+      :is="configurationActions ? 'main' : 'div'"
       :class="configurationActions ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'contents'"
       @touchstart.capture.passive="touchConfigurationScrollport"
       @touchend.capture="finishConfigurationScrollportTouch"
       @touchcancel.capture="finishConfigurationScrollportTouch"
+      @pointercancel.capture="handOffConfigurationTouch"
     >
-      <main
+      <component
+        :is="configurationActions ? 'div' : 'main'"
         ref="main"
         class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
         :class="{
@@ -575,7 +598,7 @@ function openShortcuts() {
             </template>
           </component>
         </RouterView>
-      </main>
+      </component>
       <div
         v-if="configurationActions"
         id="coding-configuration-actions"
@@ -587,7 +610,7 @@ function openShortcuts() {
         @touchend="endConfigurationSwipe"
         @touchcancel="endConfigurationSwipe"
       />
-    </div>
+    </component>
     <nav v-if="!reading" class="dock fixed bottom-[max(14px,env(safe-area-inset-bottom))] left-1/2 z-30 hidden -translate-x-1/2 items-center gap-1 rounded-full border border-line bg-surface/90 p-1.5 shadow-lift backdrop-blur-md phone:flex" aria-label="Quick navigation">
       <span v-if="place >= 0" class="dock-pill absolute left-1.5 top-1.5 h-13 w-19 rounded-full bg-hover" :style="{ transform: `translateX(${place * 80}px)` }" />
       <RouterLink
