@@ -1,4 +1,5 @@
 use super::*;
+use crate::conversation_lifecycle::{QueuedPluginInventory, queued_plugin_inventory_admission};
 
 pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result<()> {
     let Some(mut chat) = db.conversation_for_run(run_id)? else {
@@ -122,12 +123,9 @@ pub(crate) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
     }) else {
         return Ok(None);
     };
-    if crate::conversation_lifecycle::queued_plugin_input_waits_for_inventory(
-        db,
-        &chat,
-        &message.id,
-        false,
-    )? {
+    if queued_plugin_inventory_admission(db, &chat, &message.id, false)?
+        == QueuedPluginInventory::Hold
+    {
         return Ok(None);
     }
     Ok(Some(serde_json::to_value(message)?))
@@ -363,8 +361,21 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
     let turn = run["chatExecution"]["messageId"].as_str();
     let unsent = unsent(db, chat_id, &run)?;
     // A cancellation already paused the conversation when it was requested.
-    let held = !unsent.held.is_empty();
     let ended_at = turn_end(db, &run)?;
+    if !unsent.held.is_empty() {
+        let chat = conversation(db, chat_id)?;
+        if !chat.paused
+            && !crate::conversation_lifecycle::apply_queued_plugin_inventory_pause(
+                db,
+                &chat,
+                &run,
+                ended_at,
+                &unsent.held,
+            )?
+        {
+            pause_in(db, chat_id, true)?;
+        }
+    }
     let mut requeued_claims = Vec::new();
     for mut message in unsent.held {
         // A message claimed after Stop stays claimed: the turn holds it, so resuming replays
@@ -381,9 +392,6 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
         &json!({"finishedAt": run["finishedAt"], "requeuedClaims": requeued_claims}),
         None,
     )?;
-    if held && !conversation(db, chat_id)?.paused {
-        pause_in(db, chat_id, true)?;
-    }
     for mut message in unsent.cancelled {
         message.status = MessageStatus::Cancelled;
         db.save_message(&message)?;
@@ -559,6 +567,7 @@ pub(super) fn continue_run(
     snapshot: &Value,
     mut execution: ChatExecution,
     wakeup_id: Option<&str>,
+    empty_plugin_inventory: bool,
 ) -> Result<()> {
     require_workspace_not_cleaned(run)?;
     let agent = &snapshot["snapshot"]["agent"];
@@ -633,11 +642,18 @@ pub(super) fn continue_run(
                 previous != execution.message_id
                     && checkpoint.antigravity_replay_refused(Some(previous))
             });
+    let new_input_without_retained_workspace = empty_plugin_inventory
+        && provider == Provider::Codex
+        && required_node.is_none()
+        && checkpoint.required_native_workspace_attempt.is_none()
+        && run["chatExecution"]["messageId"].as_str() != Some(execution.message_id.as_str())
+        && checkpoint.retained_codex_replay_refused(run);
     let restart_requested = expired
         || retired_shared_checkout
         || fresh_environment_without_session
         || unfinished_handoff
         || new_input_without_antigravity_session
+        || new_input_without_retained_workspace
         || chat.session_restart_requested
         || checkpoint.fresh_session == Some(true);
     if let Some(node) = &required_node
@@ -655,7 +671,9 @@ pub(super) fn continue_run(
         checkpoint.node_id = Some(Some(node.clone()));
     }
     if provider != Provider::of_run(run)? || restart_requested {
-        if !expired
+        if new_input_without_retained_workspace {
+            checkpoint.workspace_initialized = Some(false);
+        } else if !expired
             && !retired_shared_checkout
             && (run["sessionId"].is_string()
                 || new_input_without_antigravity_session
@@ -686,7 +704,7 @@ pub(super) fn continue_run(
         )?;
         let status = if expired {
             "Starting a fresh environment using the preserved conversation history".to_owned()
-        } else if retired_shared_checkout {
+        } else if retired_shared_checkout || new_input_without_retained_workspace {
             "Starting a new isolated workspace using the conversation history".to_owned()
         } else {
             format!(
@@ -852,14 +870,12 @@ pub(super) fn launch_turn(
             return Ok(());
         }
     }
-    if !waking
-        && crate::conversation_lifecycle::queued_plugin_input_waits_for_inventory(
-            db,
-            &chat,
-            text(&message, "id"),
-            true,
-        )?
-    {
+    let inventory = if waking {
+        QueuedPluginInventory::Ready
+    } else {
+        queued_plugin_inventory_admission(db, &chat, text(&message, "id"), true)?
+    };
+    if inventory == QueuedPluginInventory::Hold {
         return Ok(());
     }
     let run = current;
@@ -908,6 +924,7 @@ pub(super) fn launch_turn(
             &snapshot,
             execution,
             message["wakeup"]["id"].as_str(),
+            inventory == QueuedPluginInventory::WorkspaceAbsent,
         )?;
         text(&run, "id").to_owned()
     } else {

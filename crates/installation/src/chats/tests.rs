@@ -84,7 +84,15 @@ fn continue_run(
     snapshot: &Value,
     execution: ChatExecution,
 ) -> Result<()> {
-    super::continue_run(db, &fixture_chat(chat), run, snapshot, execution, None)
+    super::continue_run(
+        db,
+        &fixture_chat(chat),
+        run,
+        snapshot,
+        execution,
+        None,
+        false,
+    )
 }
 
 #[tokio::test]
@@ -965,7 +973,8 @@ async fn resume_releases_later_input_without_replaying_an_unconfirmed_retained_c
             );
             let chat = conversation(db, "chat")?;
             let execution = serde_json::from_value(run["chatExecution"].clone())?;
-            let error = super::continue_run(db, &chat, &run, &run, execution, None).unwrap_err();
+            let error =
+                super::continue_run(db, &chat, &run, &run, execution, None, false).unwrap_err();
             assert_eq!(
                 error.message,
                 crate::conversation_lifecycle::UNCONFIRMED_RETAINED_INPUT

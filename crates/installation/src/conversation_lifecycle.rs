@@ -694,22 +694,30 @@ pub(crate) fn retained_session_verification_pending(
     Ok(retained_session_inventory_resolution(db, chat, run)?.is_none())
 }
 
+#[derive(Clone, Copy)]
+enum RetainedInventoryResolution {
+    Unneeded,
+    WorkspaceAbsent(i64),
+}
+
 fn retained_session_inventory_resolution(
     db: &Db<'_>,
     chat: &Conversation,
     run: &Value,
-) -> Result<Option<i64>> {
+) -> Result<Option<RetainedInventoryResolution>> {
+    use RetainedInventoryResolution::*;
+
     let Some(run) = active_session_restart_run(chat, Some(run)) else {
-        return Ok(Some(now()));
+        return Ok(Some(Unneeded));
     };
     if !retained_codex_restart_candidate(db, run)? || run["storage"]["waitingFor"] == "integrity" {
-        return Ok(Some(now()));
+        return Ok(Some(Unneeded));
     }
     let Some(node) = db.node_boundary(crate::nodes::owner_node(run))? else {
-        return Ok(Some(now()));
+        return Ok(Some(Unneeded));
     };
     if node["revoked"] == true {
-        return Ok(Some(now()));
+        return Ok(Some(Unneeded));
     }
     if crate::nodes::disk_capacity::retained_inventory_pending(
         db,
@@ -720,7 +728,9 @@ fn retained_session_inventory_resolution(
     )? {
         return Ok(None);
     }
-    Ok(node["diskCapacity"]["capturedAt"].as_i64())
+    Ok(node["diskCapacity"]["capturedAt"]
+        .as_i64()
+        .map(WorkspaceAbsent))
 }
 
 // Allow several native heartbeats after the first queued request arrives.
@@ -910,23 +920,60 @@ pub(crate) fn continue_plugin_queue_with_new_input(db: &Db<'_>, chat: &Conversat
     db.set_retained_plugin_offer_pause(&chat.id, run, false)
 }
 
+/// A pending inventory check can hold newly queued plugin input across settlement.
+pub(crate) fn apply_queued_plugin_inventory_pause(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+    ended_at: i64,
+    messages: &[Message],
+) -> Result<bool> {
+    let Some(first) = messages.first() else {
+        return Ok(false);
+    };
+    let Some(wait) = pending_plugin_inventory(db, &chat.id)?.filter(|wait| wait.matches(run))
+    else {
+        return Ok(false);
+    };
+    if !messages.iter().all(|message| {
+        message.status == MessageStatus::Queued
+            && message.created_at > ended_at
+            && wait.message_ids.contains(&message.id)
+    }) {
+        return Ok(false);
+    }
+    Ok(
+        queued_plugin_inventory_admission(db, chat, &first.id, false)?
+            != QueuedPluginInventory::Ready,
+    )
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum QueuedPluginInventory {
+    Hold,
+    Ready,
+    WorkspaceAbsent,
+}
+
 /// Keep the stopped turn intact until the inventory wait settles. A verified
 /// workspace turns the temporary wait into the ordinary explicit restart pause.
-pub(crate) fn queued_plugin_input_waits_for_inventory(
+pub(crate) fn queued_plugin_inventory_admission(
     db: &Db<'_>,
     chat: &Conversation,
     message_id: &str,
     starting_turn: bool,
-) -> Result<bool> {
+) -> Result<QueuedPluginInventory> {
+    use QueuedPluginInventory::*;
+
     let Some(mut wait) = pending_plugin_inventory(db, &chat.id)? else {
-        return Ok(false);
+        return Ok(Ready);
     };
+    let tracked = wait.message_ids.iter().any(|id| id == message_id);
     // Starting any queued entry advances the turn that owns this wait.
-    if !wait.message_ids.iter().any(|id| id == message_id)
-        && !wait.has_pending_messages(db, &chat.id)?
-    {
-        return Ok(false);
+    if !tracked && !wait.has_pending_messages(db, &chat.id)? {
+        return Ok(Ready);
     }
+    let mut admission = Ready;
     let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
     if let Some(run) =
         active_session_restart_run(chat, run.as_ref()).filter(|run| wait.matches(run))
@@ -935,7 +982,7 @@ pub(crate) fn queued_plugin_input_waits_for_inventory(
             crate::chats::pause_in(db, &chat.id, true)?;
             db.set_retained_plugin_offer_pause(&chat.id, run, true)?;
             clear_queued_plugin_inventory_wait(db, &chat.id)?;
-            return Ok(true);
+            return Ok(Hold);
         }
         let resolution = retained_session_inventory_resolution(db, chat, run)?;
         if (resolution.is_none() || !wait.resolved_for_current_storage(run))
@@ -949,19 +996,30 @@ pub(crate) fn queued_plugin_input_waits_for_inventory(
                 // Publish a missed timeout before considering the late result.
                 crate::chats::pause_in(db, &chat.id, true)?;
             }
-            return Ok(true);
+            return Ok(Hold);
         }
         if !starting_turn && wait.resolved_inventory_at.is_none() {
             // Carry the timely decision through snapshot preparation. The
             // launch transaction still checks that inventory is conclusive.
-            wait.resolved_inventory_at = resolution;
+            wait.resolved_inventory_at = resolution.map(|resolution| match resolution {
+                RetainedInventoryResolution::Unneeded => now(),
+                RetainedInventoryResolution::WorkspaceAbsent(sampled_at) => sampled_at,
+            });
             save_pending_plugin_inventory(db, &chat.id, &wait)?;
+        }
+        if tracked
+            && matches!(
+                resolution,
+                Some(RetainedInventoryResolution::WorkspaceAbsent(_))
+            )
+        {
+            admission = WorkspaceAbsent;
         }
     }
     if starting_turn {
         clear_queued_plugin_inventory_wait(db, &chat.id)?;
     }
-    Ok(false)
+    Ok(admission)
 }
 
 enum SessionRestart {

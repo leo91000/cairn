@@ -1242,6 +1242,7 @@ pub async fn finish(s: &Service, delivery: &Delivery, status: &'static str) -> R
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
+    use crate::run_status::RunStatus;
     use crate::{common::attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 
     async fn plugin_queue_fixture(service: &Service) -> (Context, Value) {
@@ -1303,6 +1304,9 @@ mod tests {
         RetirementAfterMissedTimeout,
         ResolvedBeforeTimeout,
         RetirementAfterTimelyResolution,
+        SchedulerAfterSettlement,
+        SchedulerExplicitlyPaused,
+        SchedulerWithExpiredInventory,
     }
 
     #[tokio::test]
@@ -1360,6 +1364,17 @@ mod tests {
         assert_inventory_wait(InventoryTiming::RetirementAfterTimelyResolution).await;
     }
 
+    #[tokio::test]
+    async fn scheduler_accepts_timely_inventory_after_settling_the_failed_turn() {
+        assert_inventory_wait(InventoryTiming::SchedulerAfterSettlement).await;
+    }
+
+    #[tokio::test]
+    async fn scheduler_preserves_explicit_and_expired_inventory_pauses() {
+        assert_inventory_wait(InventoryTiming::SchedulerExplicitlyPaused).await;
+        assert_inventory_wait(InventoryTiming::SchedulerWithExpiredInventory).await;
+    }
+
     async fn assert_inventory_wait(timing: InventoryTiming) {
         let root = tempfile::tempdir().unwrap();
         let service = Service::new(crate::common::config(root.path()))
@@ -1370,6 +1385,11 @@ mod tests {
         let chat = text(&first, "chatId").to_owned();
         let initial = text(&first, "messageId").to_owned();
         let replay_after_timeout = timing == InventoryTiming::PluginReplayAfterMissedTimeout;
+        let explicitly_paused = timing == InventoryTiming::SchedulerExplicitlyPaused;
+        let scheduler_expired = timing == InventoryTiming::SchedulerWithExpiredInventory;
+        let scheduler_settlement = timing == InventoryTiming::SchedulerAfterSettlement
+            || explicitly_paused
+            || scheduler_expired;
         let earlier = if timing == InventoryTiming::RetirementAfterMissedTimeout {
             context.event["payload"]["id"] = json!("before-the-turn-failed");
             let queued = submit(&service, &context, &args).await.unwrap();
@@ -1399,6 +1419,12 @@ mod tests {
                         }),
                         None,
                     )?;
+                    if scheduler_settlement {
+                        db.save_checkpoint_boundary(&run, &json!({
+                            "launched": true, "launchedTurn": initial, "startRejected": false,
+                            "workspaceInitialized": true,
+                        }))?;
+                    }
                     let mut row = db.conversation_boundary(&chat)?.unwrap();
                     row["runId"] = json!(run);
                     db.save_conversation_boundary(&row)?;
@@ -1419,6 +1445,16 @@ mod tests {
         let older = submit(&service, &context, &args).await.unwrap();
         let older = text(&older, "messageId").to_owned();
         let queue_head = earlier.unwrap_or_else(|| older.clone());
+        let active = std::collections::HashSet::new();
+        if scheduler_settlement {
+            tokio::fs::create_dir_all(&service.config.home)
+                .await
+                .unwrap();
+            if explicitly_paused {
+                service.chat_pause(&chat, true).await.unwrap();
+            }
+            service.chat_tick(&active).await.unwrap();
+        }
         let timely = matches!(
             timing,
             InventoryTiming::ResolvedBeforeTimeout
@@ -1427,11 +1463,14 @@ mod tests {
                 | InventoryTiming::InventoryPredatesStorageLoss
                 | InventoryTiming::ConflictingRetainedOwner
                 | InventoryTiming::TimelyResolutionPredatesStorageLoss
+                | InventoryTiming::SchedulerAfterSettlement
+                | InventoryTiming::SchedulerExplicitlyPaused
+                | InventoryTiming::SchedulerWithExpiredInventory
         );
         service
             .store
             .transaction({
-                let (chat, older) = (chat.clone(), older.clone());
+                let (chat, older, run) = (chat.clone(), older.clone(), run.clone());
                 move |db| {
                     let key = format!("plugin-retained-inventory:{chat}");
                     let expire_wait = |db: &Db<'_>| -> Result<()> {
@@ -1442,14 +1481,17 @@ mod tests {
                     if timing == InventoryTiming::RetirementAfterMissedTimeout {
                         assert!(crate::chats::next_queued(db, &chat)?.is_none());
                     }
-                    if !timely {
+                    if !timely || scheduler_expired {
                         expire_wait(db)?;
                     }
                     let scheduler_observed_timeout = timing == InventoryTiming::TimeoutObserved;
                     if scheduler_observed_timeout {
                         assert!(crate::chats::next_queued(db, &chat)?.is_none());
                     }
-                    assert_eq!(db.conversation(&chat)?.unwrap().paused, scheduler_observed_timeout);
+                    assert_eq!(
+                        db.conversation(&chat)?.unwrap().paused,
+                        scheduler_observed_timeout || explicitly_paused,
+                    );
 
                     let retire = |db: &Db<'_>| -> Result<()> {
                         let expiration = crate::environment_expiration::Expiration::new(
@@ -1541,6 +1583,11 @@ mod tests {
                     assert!(!crate::conversation_lifecycle::retained_session_verification_pending(
                         db, &conversation, &run
                     )?);
+                    if scheduler_settlement {
+                        assert!(crate::chats::settled(db, &run)?);
+                        assert_eq!(db.run_state(text(&run, "id"))?.unwrap().status, RunStatus::Failed);
+                        return Ok(());
+                    }
                     if replay_after_timeout {
                         assert!(crate::chats::turn_held(db, &chat, &run)?);
                         assert!(held_turn(db, &chat, &run)? == HeldTurn::Pause);
@@ -1586,9 +1633,12 @@ mod tests {
                             assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
                             return Ok(());
                         }
-                        assert!(!crate::conversation_lifecycle::queued_plugin_input_waits_for_inventory(
-                            db, &conversation, &older, true,
-                        )?);
+                        assert!(!matches!(
+                            crate::conversation_lifecycle::queued_plugin_inventory_admission(
+                                db, &conversation, &older, true,
+                            )?,
+                            crate::conversation_lifecycle::QueuedPluginInventory::Hold,
+                        ));
                         assert!(db.kv(&key)?.is_none());
                     } else {
                         assert!(crate::chats::next_queued(db, &chat)?.is_none());
@@ -1600,6 +1650,35 @@ mod tests {
             .await
             .unwrap();
 
+        if scheduler_settlement {
+            service.chat_tick(&active).await.unwrap();
+            service
+                .store
+                .read(move |db| {
+                    let run = db.run(&run)?.unwrap();
+                    if explicitly_paused || scheduler_expired {
+                        assert_eq!(run["status"], RunStatus::Failed);
+                        assert!(db.conversation(&chat)?.unwrap().paused);
+                        return Ok(());
+                    }
+                    assert_eq!(run["status"], RunStatus::Queued);
+                    assert_eq!(run["chatExecution"]["messageId"], older);
+                    assert!(!db.conversation(&chat)?.unwrap().paused);
+                    let checkpoint =
+                        crate::worker::checkpoint::RunCheckpoint::load_in(db, text(&run, "id"))?
+                            .unwrap();
+                    assert!(
+                        !checkpoint.launched(),
+                        "new input needs a fresh provider launch"
+                    );
+                    assert_eq!(checkpoint.workspace_initialized, Some(false));
+                    assert!(run["chatExecution"]["context"].is_string());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            return;
+        }
         if timely {
             return;
         }

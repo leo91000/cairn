@@ -557,6 +557,7 @@ async fn advance(
                 &snapshot,
                 execution,
                 None,
+                false,
             )?;
             crate::conversation_writers::record_relaunch(db, run_id, text(&chat, "id"))?;
             db.change_run(
