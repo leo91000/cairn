@@ -156,7 +156,7 @@ impl Controller {
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     && matches!(self.file(id, "stopped").try_exists(), Ok(true))
-                    && self.unstarted_retained_plan(id).await =>
+                    && self.retained_admission_unpublished(id).await =>
             {
                 return json!({ "NativeStartFenced": { "attemptId": id } });
             }
@@ -184,6 +184,36 @@ impl Controller {
             result["NativeCleanupRetired"] = json!({ "attemptId": id });
         }
         result
+    }
+
+    async fn retained_admission_unpublished(&self, id: &str) -> bool {
+        // A guarded admission keeps its durable active or exit record once published.
+        if !matches!(self.file(id, "active").try_exists(), Ok(false)) {
+            return false;
+        }
+        let Ok(plan) = self.plan(id).await else {
+            return false;
+        };
+        let Some(required) = plan["requireRetainedWorkspaceAttempt"].as_str() else {
+            return false;
+        };
+        let run = text(&plan, "runId");
+        match tokio::fs::read_to_string(self.file(id, "run")).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(owner) if owner == run => {
+                let Ok(root) = workspace::directory(&self.state, run) else {
+                    return false;
+                };
+                let Ok(_owner) = crate::file_lock::exclusive(
+                    &root.join("owner.lock"),
+                    "Native workspace is active.",
+                ) else {
+                    return false;
+                };
+                workspace::retained_attempt_unchanged(&root, required, id)
+            }
+            _ => false,
+        }
     }
 
     pub(super) async fn reconcile_wait_result(&self, id: &str, mut result: Value) -> Value {

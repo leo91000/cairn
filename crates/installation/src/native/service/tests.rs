@@ -3380,6 +3380,18 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
         .await
         .unwrap();
     assert_eq!(controller.stopped_result(&attempt).await, json!({}));
+    let source = plan["requireRetainedWorkspaceAttempt"].as_str().unwrap();
+    workspace::record_attempt(&root, source, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        controller.stopped_result(&attempt).await["NativeStartFenced"]["attemptId"],
+        attempt
+    );
+    atomic_write(&controller.file(&attempt, "active"), run.as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(controller.stopped_result(&attempt).await, json!({}));
 }
 
 #[tokio::test]

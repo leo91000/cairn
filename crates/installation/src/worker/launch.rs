@@ -166,7 +166,9 @@ async fn saved_session(
                 && allow_fresh_native_session
                 && crate::native::policy::native(&run["snapshot"]["agent"])
                 && run["nativeModeInterruption"].is_string()
-                && text(run, "sessionId").is_empty() =>
+                && text(run, "sessionId").is_empty()
+                && (error.message == crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+                    || Provider::of_run(run)? != Provider::Codex) =>
         {
             Ok(None)
         }
@@ -825,7 +827,7 @@ impl Execution<'_> {
         if !self.checkpoint.read(RunCheckpoint::launched).await {
             return Ok(None);
         }
-        let (pending_startup, unconfirmed_antigravity_start) = self
+        let (pending_startup, unconfirmed_antigravity_start, uncertain_retained_codex_start) = self
             .checkpoint
             .read(|saved| {
                 let pending_startup = saved.retries_antigravity_without_session(
@@ -835,10 +837,20 @@ impl Execution<'_> {
                     .as_ref()
                     .and_then(Option::as_ref)
                     .is_some_and(|cause| cause.startup);
-                (pending_startup, saved.antigravity_start_unconfirmed())
+                let uncertain_retained_codex_start = self.provider == Provider::Codex
+                    && saved.required_native_workspace_node.is_some();
+                (
+                    pending_startup,
+                    saved.antigravity_start_unconfirmed(),
+                    uncertain_retained_codex_start,
+                )
             })
             .await;
-        if !self.run["sessionId"].is_string() && pending_startup && !unconfirmed_antigravity_start {
+        // A retained launch may have contacted Codex without recording its session.
+        // A definitive pre-contact refusal rolls back the launch above.
+        let can_start_without_session =
+            !unconfirmed_antigravity_start && !uncertain_retained_codex_start;
+        if !self.run["sessionId"].is_string() && pending_startup && can_start_without_session {
             // The adapter confirmed no new turn was submitted; preserve the same
             // prepared workspace and start the same turn without a session.
             return Ok(None);
@@ -848,7 +860,7 @@ impl Execution<'_> {
             self.run,
             &workspace.state_home,
             workspace.cwd(),
-            !unconfirmed_antigravity_start,
+            can_start_without_session,
         )
         .await
         {

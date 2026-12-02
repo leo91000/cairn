@@ -45,6 +45,12 @@ pub(super) fn require_attempt(root: &Path, required: &str) -> Result<()> {
     ))
 }
 
+/// Read under workspace ownership after fencing the candidate attempt.
+pub(super) fn retained_attempt_unchanged(root: &Path, required: &str, candidate: &str) -> bool {
+    attempt_marker(root, "attempt").is_some_and(|current| current != candidate)
+        && require_attempt(root, required).is_ok()
+}
+
 pub(super) async fn record_attempt(
     root: &Path,
     attempt: &str,

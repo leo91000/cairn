@@ -1257,8 +1257,17 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     if chat.last_activity_at.is_none() {
         chat.last_activity_at = Some(chat.updated_at);
     }
+    let updated_at = now();
+    if chat.paused
+        && !paused
+        && let Some(run_id) = &chat.run_id
+        && RunCheckpoint::load_in(db, run_id)?
+            .is_some_and(|saved| saved.required_native_workspace_node.is_some())
+    {
+        db.restart_plugin_delivery_window(id, updated_at)?;
+    }
     chat.paused = paused;
-    chat.updated_at = now();
+    chat.updated_at = updated_at;
     let saved = serde_json::to_value(db.save_conversation(&chat)?)?;
     // A rule that cancels pauses again after this; any other pause or resumption
     // takes the conversation back from the rule's cancellation.

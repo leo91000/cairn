@@ -212,20 +212,20 @@ fn compacting(plan: &Value) -> bool {
 }
 
 /// Protects against a server that keeps answering with cursors it already gave.
-struct Cursors {
+pub(super) struct Cursors {
     seen: HashSet<String>,
     limit: usize,
 }
 
 impl Cursors {
-    fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             seen: HashSet::new(),
             limit,
         }
     }
 
-    fn fresh(&mut self, cursor: &Value) -> bool {
+    pub(super) fn fresh(&mut self, cursor: &Value) -> bool {
         self.seen.insert(cursor.to_string()) && self.seen.len() <= self.limit
     }
 }

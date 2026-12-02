@@ -238,7 +238,10 @@ async function main() {
       const conversation = path.join(process.env.CODEX_HOME, 'fixture-conversation.json')
       if (request.method === 'thread/read' || request.method === 'thread/list') {
         if (!existsSync(conversation)) {
-          process.stdout.write(`${JSON.stringify({ id: request.id, error: { code: -32000, message: 'Session missing' } })}\n`)
+          const response = request.method === 'thread/list'
+            ? { result: { data: [], nextCursor: null } }
+            : { error: { code: -32000, message: 'Session missing' } }
+          process.stdout.write(`${JSON.stringify({ id: request.id, ...response })}\n`)
           continue
         }
 

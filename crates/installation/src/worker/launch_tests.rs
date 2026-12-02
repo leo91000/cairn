@@ -1388,6 +1388,8 @@ async fn an_unrecorded_antigravity_session_durably_requires_new_input() {
 
 #[tokio::test]
 async fn mode_restart_before_first_session_preserves_available_sessions_and_other_recovery_rules() {
+    use crate::run_fixture::DbRunFixture;
+
     let root = tempfile::tempdir().unwrap();
     let s = Service::new(crate::config::Config {
         data_dir: root.path().join("data"),
@@ -1411,6 +1413,41 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
     })
     .await
     .unwrap();
+    let codex_run = json!({
+        "isolated": true, "nativeModeInterruption": crate::config::id(),
+        "snapshot": { "agent": { "provider": "codex", "access": { "backend": "native" } } },
+    });
+    let lookup_failure = root.path().join("fixture-startup-failures.json");
+    for method in ["initialize", "thread/list"] {
+        std::fs::write(
+            &lookup_failure,
+            json!({"method": method, "remaining": 1}).to_string(),
+        )
+        .unwrap();
+        let error = saved_session(&s, &codex_run, root.path(), root.path(), true)
+            .await
+            .unwrap_err();
+        assert!(error.is_conflict(), "{method}");
+        assert!(
+            crate::run_retry::startup_failure(&error).is_none(),
+            "{method}"
+        );
+        assert_ne!(
+            error.message,
+            crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+        );
+    }
+    let malformed = root.path().join("fixture-conversation.json");
+    std::fs::write(&malformed, "{}").unwrap();
+    let error = saved_session(&s, &codex_run, root.path(), root.path(), true)
+        .await
+        .unwrap_err();
+    assert!(error.is_conflict());
+    assert_ne!(
+        error.message,
+        crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+    );
+    std::fs::remove_file(malformed).unwrap();
     for provider in ["codex", "claude", "opencode"] {
         let mut run = json!({
             "isolated": true, "nativeModeInterruption": crate::config::id(),
@@ -1462,5 +1499,102 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
         saved_session(&s, &run, root.path(), root.path(), false)
             .await
             .is_err()
+    );
+
+    let id = crate::config::id();
+    let mut retained_run = codex_run;
+    retained_run["id"] = json!(id);
+    retained_run["taskId"] = json!(id);
+    retained_run["status"] = "running".into();
+    retained_run["executionBackend"] = "native".into();
+    retained_run["nodeId"] = crate::config::id().into();
+
+    // An empty manager-side home cannot establish anything about the node's copy.
+    let error = saved_session(&s, &retained_run, root.path(), root.path(), true)
+        .await
+        .unwrap_err();
+    assert!(error.is_conflict());
+    assert_ne!(
+        error.message,
+        crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+    );
+    retained_run["sessionId"] = "saved-on-node".into();
+    assert_eq!(
+        saved_session(&s, &retained_run, root.path(), root.path(), true)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("saved-on-node")
+    );
+    retained_run["sessionId"] = Value::Null;
+    let mut run = s
+        .store
+        .transaction(move |db| db.add_run_fixture(&retained_run, None))
+        .await
+        .unwrap();
+    assert!(run["nativeModeInterruption"].is_string());
+    let workspace = Workspace {
+        prepared: json!({ "cwd": root.path() }),
+        state_home: root.path().into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            &s,
+            Authority::for_execution(&run),
+            &RunCredentials::default(),
+        ),
+    };
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.record_launch(Some("retained-turn".into()));
+    saved.required_native_workspace_node = Some(crate::config::id());
+    saved.required_native_workspace_attempt = Some(crate::config::id());
+    saved.retry_cause = Some(Some(crate::run_retry::Cause {
+        kind: crate::run_retry::FailureKind::Connection,
+        message: "Earlier lookup disconnected".into(),
+        startup: true,
+    }));
+    let checkpoint = Checkpoint::new(s.store.clone(), id.clone(), saved);
+    let cancel = CancellationToken::new();
+    let sensitive = History::default();
+    let execution = Execution {
+        s: &s,
+        id,
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &sensitive,
+        observation: None,
+        provider: Provider::Codex,
+        directory: root.path().join("run"),
+        attempt_id: String::new(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    let error = execution.resume_session(&workspace).await.unwrap_err();
+    assert!(error.is_conflict());
+    assert_ne!(
+        error.message,
+        crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+    );
+    checkpoint
+        .update(|saved| {
+            saved.start_rejected = Some(true);
+            saved.launched = Some(false);
+            saved.launched_turn = None;
+            saved.retry_cause = None;
+        })
+        .await
+        .unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap()
+            .is_none()
     );
 }

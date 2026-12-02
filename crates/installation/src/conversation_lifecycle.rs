@@ -673,8 +673,7 @@ pub(crate) fn can_request_new_session(
     Ok(session_restart(db, chat, run)?.is_some())
 }
 
-// Plugin input and replies can wait briefly for verification while a failed turn settles.
-pub(crate) fn waits_for_retained_session(
+pub(crate) fn has_retained_session_restart(
     db: &Db<'_>,
     chat: &Conversation,
     run: Option<&Value>,
@@ -682,9 +681,18 @@ pub(crate) fn waits_for_retained_session(
     let Some(run) = active_session_restart_run(chat, run) else {
         return Ok(false);
     };
-    if retained_session_restart(db, run)?.is_some() {
-        return Ok(true);
-    }
+    Ok(retained_session_restart(db, run)?.is_some())
+}
+
+/// Reply polling can wait briefly for the first conclusive inventory.
+pub(crate) fn retained_session_verification_pending(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+) -> Result<bool> {
+    let Some(run) = active_session_restart_run(chat, Some(run)) else {
+        return Ok(false);
+    };
     if !retained_codex_restart_candidate(db, run)? || run["storage"]["waitingFor"] == "integrity" {
         return Ok(false);
     }

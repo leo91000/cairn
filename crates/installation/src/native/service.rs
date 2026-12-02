@@ -794,8 +794,9 @@ impl Controller {
         let stop = self.stop.child_token();
         let live_access = Arc::new(Mutex::new(()));
         atomic_write(&self.file(id, "run"), text(&plan, "runId").as_bytes()).await?;
-        atomic_write(&self.file(id, "active"), text(&plan, "runId").as_bytes()).await?;
         atomic_write(&self.file(id, "log"), b"").await?;
+        // Recovery can establish ownership from this marker, so publish it last.
+        atomic_write(&self.file(id, "active"), text(&plan, "runId").as_bytes()).await?;
         self.active.lock().await.insert(
             id.into(),
             Attempt {
@@ -1007,17 +1008,23 @@ impl Controller {
             // finalized, so recovery can close it after any controller crash.
             let terminal_reason = controller.terminal_reason(&id).await;
             let exit = exit_record(code, finalization_failed, terminal_reason);
+            let exit_path = controller.file(&id, "exit");
             let mut retry_delay = Duration::from_secs(1);
             loop {
-                match crate::runner::write_final_result(
-                    &controller.file(&id, "exit"),
-                    exit.as_bytes(),
-                    finalization_failed,
-                )
-                .await
-                {
+                let written = if requires_retained {
+                    // This receipt takes over from the durable active marker.
+                    atomic_write(&exit_path, exit.as_bytes()).await
+                } else {
+                    crate::runner::write_final_result(
+                        &exit_path,
+                        exit.as_bytes(),
+                        finalization_failed,
+                    )
+                    .await
+                };
+                match written {
                     Ok(()) => break,
-                    Err(error) if finalization_failed => {
+                    Err(error) if finalization_failed || requires_retained => {
                         tracing::error!(attempt = id, %error, "Native completion must be saved before releasing the attempt");
                         tokio::time::sleep(retry_delay).await;
                         retry_delay = (retry_delay * 2).min(Duration::from_secs(30));

@@ -310,23 +310,29 @@ enum HeldTurn {
 
 fn held_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<HeldTurn> {
     let chat = crate::chats::conversation(db, chat_id)?;
-    if crate::conversation_lifecycle::waits_for_retained_session(db, &chat, Some(run))? {
+    if crate::conversation_lifecycle::has_retained_session_restart(db, &chat, Some(run))? {
         return Ok(HeldTurn::Pause);
     }
     let run_id = text(run, "id");
-    if !crate::chats::turn_held(db, chat_id, run)? || crate::chats::turn_returned(db, run_id)? {
-        return Ok(HeldTurn::None);
-    }
-    let checkpoint = crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?;
-    if checkpoint.is_some_and(|saved| saved.required_native_workspace_node.is_some())
-        && let Some(state) = db.run_state(run_id)?
+    let message_held =
+        crate::chats::turn_held(db, chat_id, run)? && !crate::chats::turn_returned(db, run_id)?;
+    if (chat.paused || message_held)
+        && let Some(state) = db
+            .run_state(run_id)?
+            .filter(|state| state.status.is_resumable())
+        && crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?
+            .is_some_and(|saved| saved.required_native_workspace_node.is_some())
         && !crate::worker::control::has_saved_work_resume(db, run, &state)?
     {
         // A retained restart may have reached the engine without saving a session.
-        // Store later input without sending the earlier turn again.
+        // Keep later input held until the person explicitly resumes the queue.
         return Ok(HeldTurn::Pause);
     }
-    Ok(HeldTurn::Replay)
+    Ok(if message_held {
+        HeldTurn::Replay
+    } else {
+        HeldTurn::None
+    })
 }
 
 /// Hourly counters to increment when the submission is accepted.
@@ -821,7 +827,12 @@ fn restart_holds_delivery(db: &Db<'_>, chat: &Value, run: Option<&Value>) -> Res
     }) else {
         return Ok(false);
     };
-    Ok(held_turn(db, text(chat, "id"), run)? == HeldTurn::Pause)
+    let chat_id = text(chat, "id");
+    if held_turn(db, chat_id, run)? == HeldTurn::Pause {
+        return Ok(true);
+    }
+    let chat = crate::chats::conversation(db, chat_id)?;
+    crate::conversation_lifecycle::retained_session_verification_pending(db, &chat, run)
 }
 
 /// How long an account wait lasts before a failed turn answers the person.
@@ -1459,6 +1470,8 @@ mod tests {
         let followup = submit(&service, &context, &args).await.unwrap();
         let followup_message = text(&followup, "messageId").to_owned();
         let overdue = followup_message.clone();
+        let queue_chat = chat_id.clone();
+        let uncertain_message = held_message.clone();
         let connection = context.connection.clone();
         service
             .store
@@ -1482,6 +1495,110 @@ mod tests {
                 .await
                 .unwrap()
         );
+
+        let (chat, followup, prior_run) = (queue_chat.clone(), overdue.clone(), run_id.clone());
+        let connection = context.connection.clone();
+        service
+            .store
+            .transaction(move |db| {
+                crate::chats::edit(db, &chat, &uncertain_message, None)?;
+                let run = db.run(&prior_run)?.unwrap();
+                assert!(crate::chats::skips_replay(db, &chat, &run)?);
+                let delivery = db.plugin_delivery(&followup)?.unwrap();
+                assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                db.0.execute(
+                    "UPDATE plugin_deliveries SET created_at=0 WHERE id=?",
+                    [&followup],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let cutoff = now() - 86_400_000;
+        assert!(!finish_expired(&service, &overdue, cutoff).await.unwrap());
+
+        let (chat, followup) = (queue_chat.clone(), overdue.clone());
+        service
+            .store
+            .transaction(move |db| {
+                let chat = crate::chats::pause_in(db, &chat, false)?;
+                assert_eq!(chat["paused"], false);
+                assert!(db.plugin_delivery(&followup)?.unwrap().created_at >= cutoff);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!finish_expired(&service, &overdue, cutoff).await.unwrap());
+
+        let (chat, run) = (queue_chat.clone(), run_id.clone());
+        service
+            .store
+            .transaction(move |db| {
+                db.0.execute(
+                    "UPDATE chat_messages SET status='delivered' WHERE chat_id=? AND status='queued'",
+                    [&chat],
+                )?;
+                crate::worker::checkpoint::RunCheckpoint::default().store_in(db, &run)?;
+                db.change_run(
+                    &run,
+                    crate::runs::RunChanges {
+                        error: Some(Some(
+                            crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE.to_owned(),
+                        )),
+                        finished_at: Some(Some(now())),
+                        ..Default::default()
+                    },
+                )?;
+                let run = db.run(&run)?.unwrap();
+                let mut node = db.node_boundary(text(&run, "nodeId"))?.unwrap();
+                crate::nodes::disk_capacity::report(db, &mut node, &json!({
+                    "protocol": 1, "capturedAt": now(),
+                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                    "stamp": { "bootId": "fixture", "bootMs": 2 },
+                    "retainedWorkspaceAttempts": {},
+                }))?;
+                db.put_node_fixture(&node)?;
+                let chat = db.conversation(&chat)?.unwrap();
+                assert!(crate::conversation_lifecycle::retained_session_verification_pending(
+                    db, &chat, &run
+                )?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        context.event["payload"]["id"] = json!("while-awaiting-retained-inventory");
+        let receipt = submit(&service, &context, &args).await.unwrap();
+        assert_eq!(receipt["chatId"], queue_chat);
+        assert_eq!(
+            service.conversation_boundary(&queue_chat).await.unwrap()["paused"],
+            false
+        );
+        let message = text(&receipt, "messageId").to_owned();
+        let connection = context.connection.clone();
+        service
+            .store
+            .transaction(move |db| {
+                db.change_run(
+                    &run_id,
+                    crate::runs::RunChanges {
+                        finished_at: Some(Some(now() - 60_000)),
+                        ..Default::default()
+                    },
+                )?;
+                let run = db.run(&run_id)?.unwrap();
+                let chat = db.conversation(&queue_chat)?.unwrap();
+                assert!(!chat.paused);
+                assert!(
+                    !crate::conversation_lifecycle::retained_session_verification_pending(
+                        db, &chat, &run
+                    )?
+                );
+                let delivery = db.plugin_delivery(&message)?.unwrap();
+                assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                Ok(())
+            })
+            .await
+            .unwrap();
         service.shutdown.cancel();
     }
 }
