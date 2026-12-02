@@ -1305,7 +1305,11 @@ pub(super) async fn action_locked(directory: &Path, delete: bool) -> Result<Vec<
 /// A controller crash loses kernel page cache just as killing a guest does.
 /// After all owned processes are fenced, seal the recovered durable journal
 /// prefix so a final request cannot accidentally acknowledge an older turn.
-pub async fn recover_completed(state: &Path, run: &str, attempt: &str) -> Result<()> {
+pub async fn recover_completed(
+    state: &Path,
+    run: &str,
+    attempt_to_record: Option<&str>,
+) -> Result<()> {
     let root = workspace::directory(state, run)?;
     if !root.join("block-initialized").exists() || !exists(state, run).await? {
         return Ok(());
@@ -1313,7 +1317,9 @@ pub async fn recover_completed(state: &Path, run: &str, attempt: &str) -> Result
     let lease = environment::lock(state, run, "Native journal recovery is still owned.").await?;
     let volume = storage::runtime::load(&lease.directory).await?;
     volume.seal_completed().await?;
-    atomic_write(&root.join("attempt"), attempt.as_bytes()).await?;
+    if let Some(attempt) = attempt_to_record {
+        atomic_write(&root.join("attempt"), attempt.as_bytes()).await?;
+    }
     Ok(())
 }
 

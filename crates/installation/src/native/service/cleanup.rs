@@ -43,6 +43,12 @@ impl super::super::cleanup::Work for CloseWork {
         }
         self.storage_close.drain().await?;
         super::super::identity::Mapped::recover(&self.state, &self.attempt, &self.run)?;
+        let start_fenced = self.mounted.is_none()
+            && self.retained_source.as_deref().is_some_and(|required| {
+                workspace::directory(&self.state, &self.run).is_ok_and(|root| {
+                    workspace::retained_attempt_unchanged(&root, required, &self.attempt)
+                })
+            });
         if !self.exported {
             let root = workspace::directory(&self.state, &self.run)?;
             let output = block::view(&self.state, &self.run)
@@ -74,7 +80,8 @@ impl super::super::cleanup::Work for CloseWork {
                     })
                     .await?
             } else {
-                block::recover_completed(&self.state, &self.run, &self.attempt).await?;
+                let attempt_to_record = (!start_fenced).then_some(self.attempt.as_str());
+                block::recover_completed(&self.state, &self.run, attempt_to_record).await?;
                 block::Completion::Aborted
             });
         }
@@ -99,11 +106,7 @@ impl super::super::cleanup::Work for CloseWork {
         // can disappear. Otherwise restart may select an obsolete active file.
         self.suspension.finish().await?;
         let active = self.state.join(format!("{}.active", self.attempt));
-        if let Some(required) = &self.retained_source
-            && workspace::directory(&self.state, &self.run).is_ok_and(|root| {
-                workspace::retained_attempt_unchanged(&root, required, &self.attempt)
-            })
-        {
+        if start_fenced {
             preserve_interrupted_exit(&active, Some(&self.attempt)).await?;
         }
         if active.with_extension("exit").try_exists()? {
@@ -130,12 +133,16 @@ impl super::super::cleanup::Work for CloseWork {
     }
 }
 
+pub(super) async fn start_fence_recorded(path: &Path, id: &str) -> bool {
+    tokio::fs::read(path).await.is_ok_and(|bytes| {
+        serde_json::from_slice::<Value>(&bytes)
+            .is_ok_and(|value| value["NativeStartFenced"]["attemptId"] == id)
+    })
+}
+
 async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
     let path = state.join(format!("{id}.exit"));
-    if let Ok(bytes) = tokio::fs::read(&path).await
-        && serde_json::from_slice::<Value>(&bytes)
-            .is_ok_and(|value| value["NativeStartFenced"]["attemptId"] == id)
-    {
+    if start_fence_recorded(&path, id).await {
         return Ok(());
     }
     let diagnostic: String = message
@@ -519,7 +526,13 @@ impl super::super::cleanup::Work for RecoveryWork {
         // recovering the logical journal through its normal ownership API.
         drop(self.disk.take());
         drop(self.owner.take());
-        block::recover_completed(&self.state, &self.run, &self.attempt).await?;
+        // A guarded pre-generation attempt does not own the recovered
+        // directory, even when it triggered cleanup for the whole run.
+        let attempt_to_record = self
+            .fenced_before_generation
+            .is_empty()
+            .then_some(self.attempt.as_str());
+        block::recover_completed(&self.state, &self.run, attempt_to_record).await?;
         super::super::suspension::recover(&self.state, &self.attempt).await?;
         match tokio::fs::remove_file(self.state.join("native-preparations").join(&self.attempt))
             .await
@@ -745,24 +758,27 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn delayed_guarded_close_replaces_provisional_wait_with_the_unstarted_fence() {
-        let (_root, controller) = super::super::tests::fixture().await;
-        let (run, source, prior, attempt) = (
-            crate::config::id(),
-            crate::config::id(),
-            crate::config::id(),
-            crate::config::id(),
-        );
-        let root = workspace::directory(&controller.state, &run).unwrap();
+    async fn guarded_direct_cleanup_fixture(
+        controller: &Controller,
+        run: &str,
+        source: &str,
+        prior: &str,
+        attempt: &str,
+    ) -> PathBuf {
+        let root = workspace::directory(&controller.state, run).unwrap();
         private_dir(&root).await.unwrap();
-        workspace::record_attempt(&root, &prior, Some(&source))
+        workspace::record_attempt(&root, prior, Some(source))
             .await
             .unwrap();
-        let owner = Arc::new(
-            crate::file_lock::exclusive(&root.join("owner.lock"), "Fixture owns workspace")
-                .unwrap(),
-        );
+        let directory = storage::environment::directory(&controller.state, run).unwrap();
+        private_dir(&directory).await.unwrap();
+        atomic_write(
+            &directory.join("directory.json"),
+            &serde_json::to_vec(&block::format(&Value::Null)).unwrap(),
+        )
+        .await
+        .unwrap();
+        private_dir(&root.join("docker-runtime")).await.unwrap();
         let plans = controller.data.join("runner-plans");
         private_dir(&plans).await.unwrap();
         atomic_write(
@@ -776,9 +792,27 @@ mod tests {
         )
         .await
         .unwrap();
-        atomic_write(&controller.file(&attempt, "active"), run.as_bytes())
+        atomic_write(&controller.file(attempt, "active"), run.as_bytes())
             .await
             .unwrap();
+        root
+    }
+
+    #[tokio::test]
+    async fn delayed_guarded_close_replaces_provisional_wait_with_the_unstarted_fence() {
+        let (_root, controller) = super::super::tests::fixture().await;
+        let (run, source, prior, attempt) = (
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+        );
+        let root =
+            guarded_direct_cleanup_fixture(&controller, &run, &source, &prior, &attempt).await;
+        let owner = Arc::new(
+            crate::file_lock::exclusive(&root.join("owner.lock"), "Fixture owns workspace")
+                .unwrap(),
+        );
         controller
             .record_cleanup_pending(&attempt, "fixture provisional cleanup")
             .await
@@ -816,9 +850,14 @@ mod tests {
             run,
             attempt: attempt.clone(),
             retained_source: Some(source),
-            completion: Some(block::Completion::Aborted),
+            completion: None,
         };
         work.run().await.unwrap();
+        assert_eq!(
+            workspace::attempt_marker(&root, "attempt").as_deref(),
+            Some(prior.as_str())
+        );
+        assert!(!root.join("docker-runtime").exists());
         assert!(!controller.file(&attempt, "active").exists());
         controller
             .record_cleanup_pending(&attempt, "racing close observer")
@@ -837,6 +876,48 @@ mod tests {
         assert_eq!(result["StatusCode"], crate::runner::CONTROLLER_INTERRUPTED);
         assert!(result["NativeCleanup"].is_null());
         assert!(result["FinalizationFailed"].is_null());
+    }
+
+    #[tokio::test]
+    async fn cold_guarded_cleanup_preserves_the_previous_directory_generation() {
+        let (_root, controller) = super::super::tests::fixture().await;
+        let (run, source, prior, attempt) = (
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+        );
+        let root =
+            guarded_direct_cleanup_fixture(&controller, &run, &source, &prior, &attempt).await;
+        let marker = controller.file(&attempt, "active");
+        let mut work = RecoveryWork {
+            data: controller.data.clone(),
+            state: controller.state.clone(),
+            run,
+            attempt: attempt.clone(),
+            // The test owns no systemd workload or kernel mount. Exercise the
+            // real directory recovery after those external fences are complete.
+            unmounted: true,
+            retired: false,
+            owner: None,
+            disk: None,
+            fenced: Some(vec![(attempt.clone(), marker.clone())]),
+            fenced_before_generation: std::collections::HashSet::new(),
+            progress: Arc::default(),
+        };
+        work.run().await.unwrap();
+        let receipt = controller.stopped_result(&attempt).await;
+        assert_eq!(receipt["NativeStartFenced"]["attemptId"], attempt);
+        assert_eq!(
+            workspace::attempt_marker(&root, "attempt").as_deref(),
+            Some(prior.as_str())
+        );
+        assert_eq!(
+            workspace::attempt_marker(&root, workspace::RETAINED_SESSION_SOURCE).as_deref(),
+            Some(source.as_str())
+        );
+        assert!(!root.join("docker-runtime").exists());
+        assert!(!marker.exists());
     }
 
     #[tokio::test]

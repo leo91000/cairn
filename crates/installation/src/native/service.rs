@@ -1062,17 +1062,13 @@ impl Controller {
             // The active marker must survive until suspension accounting is
             // finalized, so recovery can close it after any controller crash.
             let terminal_reason = controller.terminal_reason(&id).await;
-            let start_fenced = fenced_before_recording_generation(
-                &controller.state,
-                text(&plan, "runId"),
-                &id,
-                &plan,
-            );
+            let exit_path = controller.file(&id, "exit");
+            let start_fenced =
+                requires_retained && cleanup::start_fence_recorded(&exit_path, &id).await;
             // The close worker has already published the guarded fence under
             // the execution lock, including when completion raced its observer.
             if !start_fenced {
                 let exit = exit_record(code, finalization_failed, terminal_reason, None);
-                let exit_path = controller.file(&id, "exit");
                 let mut retry_delay = Duration::from_secs(1);
                 loop {
                     let written = if requires_retained {

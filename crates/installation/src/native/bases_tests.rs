@@ -1091,17 +1091,24 @@ async fn kernel_prepared_base_admission_and_recovery() {
             .spawn()
             .unwrap();
         assert!(
-            super::directory::recover_completed(&state, &run, &attempt)
+            super::directory::recover_completed(&state, &run, Some(&attempt))
                 .await
                 .is_err()
         );
         assert!(control.join("tmp/legacy-interrupted-output").is_file());
         consumer.kill().await.unwrap();
         consumer.wait().await.unwrap();
-        super::directory::recover_completed(&state, &run, &attempt)
+        super::directory::recover_completed(&state, &run, None)
             .await
             .unwrap();
-        super::directory::recover_completed(&state, &run, &attempt)
+        assert_eq!(
+            super::workspace::attempt_marker(&control, "attempt").as_deref(),
+            Some(attempt.as_str())
+        );
+        super::directory::recover_completed(&state, &run, Some(&attempt))
+            .await
+            .unwrap();
+        super::directory::recover_completed(&state, &run, Some(&attempt))
             .await
             .unwrap();
         assert!(!workload.join("tmp").exists());
