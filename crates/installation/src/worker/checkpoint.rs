@@ -639,14 +639,21 @@ impl RunCheckpoint {
     }
 
     pub(crate) fn retained_codex_replay_refused(&self, run: &Value) -> bool {
+        let confirmed_workspace = run["freshSessionWorkspaceNode"].is_string()
+            && run["freshSessionWorkspaceAttempt"].is_string();
+        let guarded_workspace = self.required_native_workspace_node.is_some()
+            && self.required_native_workspace_attempt.is_some();
         Self::is_stopped_retained_codex_run(run)
-            && self.required_native_workspace_node.is_some()
-            && self.required_native_workspace_attempt.is_some()
+            && (confirmed_workspace || guarded_workspace)
             && self.launched()
             && self.start_rejected != Some(true)
             && run["chatExecution"]["messageId"]
                 .as_str()
-                .is_some_and(|message| self.launched_turn.as_deref() == Some(message))
+                .is_some_and(|message| {
+                    self.launched_turn
+                        .as_deref()
+                        .is_none_or(|launched| launched == message)
+                })
     }
 
     pub(crate) fn retained_codex_replay_refused_in(db: &Db<'_>, run: &Value) -> Result<bool> {

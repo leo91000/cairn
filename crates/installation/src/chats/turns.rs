@@ -236,7 +236,9 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let turn = execution["messageId"].as_str();
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
-    let replay_refused = replay_refused(db, run)?;
+    let retained_unconfirmed = RunCheckpoint::retained_codex_replay_refused_in(db, run)?;
+    let replay_refused =
+        retained_unconfirmed || RunCheckpoint::antigravity_replay_refused_in(db, run)?;
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
@@ -244,10 +246,17 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
             MessageStatus::Queued | MessageStatus::Sending
         );
         let own = !operation && Some(message.id.as_str()) == turn;
+        if !pending {
+            continue;
+        }
+        if retained_unconfirmed && !own && message.status == MessageStatus::Queued {
+            // A replacement session needs new input. Keep work that was never
+            // claimed safely queued behind the pause, regardless of timestamp.
+            unsent.held.push(message);
+            continue;
+        }
         // Steering or an answer the stopping turn claimed after Stop belongs to it too.
-        if !pending
-            || (message.created_at > ended_at && !own && message.status != MessageStatus::Sending)
-        {
+        if message.created_at > ended_at && !own && message.status != MessageStatus::Sending {
             continue;
         }
         if operation {
@@ -363,6 +372,17 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
         db.set(&returned_key(&message.id), &author.into(), None)?;
         message.status = MessageStatus::Cancelled;
         db.save_message(&message)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn settle_unconfirmed_retained_input(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+) -> Result<()> {
+    if RunCheckpoint::retained_codex_replay_refused_in(db, run)? {
+        settle_turn(db, chat_id, run)?;
     }
     Ok(())
 }

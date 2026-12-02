@@ -708,6 +708,9 @@ pub(crate) fn retained_session_verification_pending(
     )
 }
 
+// Allow several native heartbeats after the first queued request arrives.
+const RETAINED_PLUGIN_INVENTORY_WAIT_MS: i64 = 60_000;
+
 fn queued_plugin_inventory_key(chat_id: &str) -> String {
     format!("plugin-retained-inventory:{chat_id}")
 }
@@ -717,6 +720,8 @@ fn queued_plugin_inventory_key(chat_id: &str) -> String {
 struct PendingPluginInventory {
     run_id: String,
     finished_at: Option<i64>,
+    #[serde(default)]
+    deadline_at: i64,
     message_ids: Vec<String>,
 }
 
@@ -738,9 +743,12 @@ pub(crate) fn record_queued_plugin_inventory_wait(
     chat_id: &str,
     run: &Value,
     message_id: &str,
-) -> Result<()> {
+) -> Result<bool> {
+    let time = now();
+    let mut deadline_at = time.saturating_add(RETAINED_PLUGIN_INVENTORY_WAIT_MS);
     let mut message_ids = Vec::new();
     if let Some(wait) = pending_plugin_inventory(db, chat_id)?.filter(|wait| wait.matches(run)) {
+        deadline_at = wait.deadline_at;
         for id in wait.message_ids {
             if id != message_id
                 && db
@@ -760,13 +768,42 @@ pub(crate) fn record_queued_plugin_inventory_wait(
     let wait = PendingPluginInventory {
         run_id: text(run, "id").to_owned(),
         finished_at: run["finishedAt"].as_i64(),
+        deadline_at,
         message_ids,
     };
     db.set(
         &queued_plugin_inventory_key(chat_id),
         &serde_json::to_value(wait)?,
         None,
-    )
+    )?;
+    Ok(deadline_at <= time)
+}
+
+pub(crate) fn queued_plugin_inventory_deadline(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+    message_id: &str,
+) -> Result<Option<i64>> {
+    Ok(pending_plugin_inventory(db, chat_id)?
+        .filter(|wait| wait.matches(run) && wait.message_ids.iter().any(|id| id == message_id))
+        .map(|wait| wait.deadline_at))
+}
+
+pub(crate) fn queued_plugin_inventory_wait_open(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+    message_id: &str,
+) -> Result<bool> {
+    let time = now();
+    if let Some(deadline) = queued_plugin_inventory_deadline(db, chat_id, run, message_id)? {
+        return Ok(deadline > time);
+    }
+    // A reply admitted before the failure has no inventory wait record yet.
+    Ok(run["finishedAt"].as_i64().is_some_and(|at| {
+        (0..RETAINED_PLUGIN_INVENTORY_WAIT_MS).contains(&time.saturating_sub(at))
+    }))
 }
 
 pub(crate) fn clear_queued_plugin_inventory_wait(db: &Db<'_>, chat_id: &str) -> Result<()> {
@@ -810,6 +847,11 @@ pub(crate) fn queued_plugin_input_waits_for_inventory(
             return Ok(true);
         }
         if retained_session_verification_pending(db, chat, run)? {
+            if wait.deadline_at <= now() && !chat.paused {
+                // Keep the queued input visible for an explicit decision.
+                // An unavailable controller cannot authorize a recovery.
+                crate::chats::pause_in(db, &chat.id, true)?;
+            }
             return Ok(true);
         }
     }
@@ -911,17 +953,15 @@ fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {
         return Ok(false);
     }
     let error = run["error"].as_str();
-    let mode_change_unverified = run["nativeModeInterruption"].is_string()
-        && error == Some(crate::coding_agent::SAVED_CODEX_SESSION_UNVERIFIED);
     if run["status"] == RunStatus::Failed
-        && (mode_change_unverified
-            || matches!(
-                error,
-                Some(
-                    crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
-                        | NATIVE_SESSION_UNCONFIRMED
-                )
-            ))
+        && matches!(
+            error,
+            Some(
+                crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+                    | crate::coding_agent::SAVED_CODEX_SESSION_UNVERIFIED
+                    | NATIVE_SESSION_UNCONFIRMED
+            )
+        )
     {
         return Ok(true);
     }
@@ -972,9 +1012,13 @@ pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
     chat.session_restart_requested = true;
     chat.wakeup = None;
     chat.paused = true;
-    let saved = serde_json::to_value(db.save_conversation(&chat)?)?;
+    let saved = db.save_conversation(&chat)?;
+    if required_node.is_some() {
+        let confirmed = required(db.run(text(&run, "id"))?, "Run not found")?;
+        crate::chats::settle_unconfirmed_retained_input(db, id, &confirmed)?;
+    }
     // A person asked for a new session: rules wait until they resume it.
-    Ok(saved)
+    Ok(serde_json::to_value(saved)?)
 }
 
 impl Service {

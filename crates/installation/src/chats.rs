@@ -1193,7 +1193,8 @@ mod turns;
 pub(crate) use turns::next_queued;
 use turns::*;
 pub(crate) use turns::{
-    returned_key, select_agent, settled, skips_replay, turn_held, turn_returned,
+    returned_key, select_agent, settle_unconfirmed_retained_input, settled, skips_replay,
+    turn_held, turn_returned,
 };
 
 pub(crate) fn create_as(
@@ -1262,9 +1263,7 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     let updated_at = now();
     if !paused && let Some(run_id) = &chat.run_id {
         let releases_queue = if let Some(run) = db.run(run_id)? {
-            if RunCheckpoint::retained_codex_replay_refused_in(db, &run)? {
-                settle_turn(db, id, &run)?;
-            }
+            settle_unconfirmed_retained_input(db, id, &run)?;
             let held_offer = db.retained_plugin_offer_pause(id, &run)? == Some(true);
             let awaiting_inventory =
                 crate::conversation_lifecycle::resume_queued_plugin_inventory(db, id, &run)?;

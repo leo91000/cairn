@@ -634,21 +634,23 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                     .is_some_and(crate::run_status::RunStatus::is_resumable)
             {
                 let held = held_turn(db, &chat_id, &run)?;
-                match held {
+                let inventory_expired = match held {
                     HeldTurn::VerifiedOffer => {
                         db.set_retained_plugin_offer_pause(&chat_id, &run, true)?;
                         crate::conversation_lifecycle::clear_queued_plugin_inventory_wait(
                             db, &chat_id,
                         )?;
+                        false
                     }
                     HeldTurn::AwaitingInventory => {
                         crate::conversation_lifecycle::record_queued_plugin_inventory_wait(
                             db, &chat_id, &run, &message_id,
-                        )?;
+                        )?
                     }
-                    _ => {}
-                }
-                let paused_while_waiting = held == HeldTurn::AwaitingInventory && chat["paused"] == true;
+                    _ => false,
+                };
+                let paused_while_waiting =
+                    held == HeldTurn::AwaitingInventory && (chat["paused"] == true || inventory_expired);
                 held.pauses_queue() || paused_while_waiting
             } else {
                 false
@@ -848,7 +850,12 @@ fn delivery_message_pending(db: &Db<'_>, delivery: &Delivery) -> Result<bool> {
         .exists(rusqlite::params![delivery.chat_id, delivery.id])?)
 }
 
-fn restart_holds_delivery(db: &Db<'_>, chat: &Value, run: Option<&Value>) -> Result<bool> {
+fn restart_holds_delivery(
+    db: &Db<'_>,
+    chat: &Value,
+    run: Option<&Value>,
+    message_id: &str,
+) -> Result<bool> {
     if restart_holds_plugin_queue(db, chat)? {
         return Ok(true);
     }
@@ -861,7 +868,11 @@ fn restart_holds_delivery(db: &Db<'_>, chat: &Value, run: Option<&Value>) -> Res
     };
     let chat_id = text(chat, "id");
     let held = held_turn(db, chat_id, run)?;
-    Ok(held.pauses_queue() || held == HeldTurn::AwaitingInventory)
+    Ok(held.pauses_queue()
+        || (held == HeldTurn::AwaitingInventory
+            && crate::conversation_lifecycle::queued_plugin_inventory_wait_open(
+                db, chat_id, run, message_id,
+            )?))
 }
 
 /// How long an account wait lasts before a failed turn answers the person.
@@ -887,11 +898,24 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     ).optional()?;
     let Some(delivered) = delivered else {
         let run = db.run(&run_id)?;
-        let awaiting_turn = chat["paused"] != true
+        let recorded_inventory_wait = run
+            .as_ref()
+            .map(|run| {
+                crate::conversation_lifecycle::queued_plugin_inventory_deadline(
+                    db,
+                    &delivery.chat_id,
+                    run,
+                    &delivery.id,
+                )
+            })
+            .transpose()?
+            .flatten()
+            .is_some();
+        let awaiting_turn = (chat["paused"] != true || recorded_inventory_wait)
             && run
                 .as_ref()
                 .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
-        if (awaiting_turn || restart_holds_delivery(db, &chat, run.as_ref())?)
+        if (awaiting_turn || restart_holds_delivery(db, &chat, run.as_ref(), &delivery.id)?)
             && delivery_message_pending(db, delivery)?
         {
             return Ok(Turn::Waiting);
@@ -1178,7 +1202,7 @@ pub(super) async fn finish_expired(s: &Service, id: &str, cutoff: i64) -> Result
                 && delivery_message_pending(db, &delivery)?
             {
                 let run = db.run(text(&chat, "runId"))?;
-                if restart_holds_delivery(db, &chat, run.as_ref())? {
+                if restart_holds_delivery(db, &chat, run.as_ref(), &delivery.id)? {
                     return Ok(false);
                 }
             }
@@ -1776,6 +1800,76 @@ mod tests {
                         message
                     );
                     db.0.execute_batch("ROLLBACK TO without_reply; RELEASE without_reply")?;
+
+                    db.0.execute_batch("SAVEPOINT legacy_inventory")?;
+                    let run = db.run(&run_id)?.unwrap();
+                    let mut node = db.node_boundary(text(&run, "nodeId"))?.unwrap();
+                    db.change_run(
+                        &run_id,
+                        crate::runs::RunChanges {
+                            finished_at: Some(Some(now() - 120_000)),
+                            ..Default::default()
+                        },
+                    )?;
+                    let run = db.run(&run_id)?.unwrap();
+                    crate::nodes::disk_capacity::report(
+                        db,
+                        &mut node,
+                        &json!({
+                            "protocol": 1, "capturedAt": now(),
+                            "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                        }),
+                    )?;
+                    db.put_node_fixture(&node)?;
+                    let key = format!("plugin-retained-inventory:{queue_chat}");
+                    let mut wait = json!({
+                        "runId": run_id, "finishedAt": run["finishedAt"], "messageIds": [message],
+                        "deadlineAt": now() + 30_000,
+                    });
+                    db.set(&key, &wait, None)?;
+                    let chat = db.conversation(&queue_chat)?.unwrap();
+                    assert!(
+                        crate::conversation_lifecycle::retained_session_verification_pending(
+                            db, &chat, &run
+                        )?
+                    );
+                    let delivery = db.plugin_delivery(&message)?.unwrap();
+                    assert!(restart_holds_delivery(
+                        db,
+                        &serde_json::to_value(&chat)?,
+                        Some(&run),
+                        &message
+                    )?);
+                    assert!(crate::chats::next_queued(db, &queue_chat)?.is_none());
+                    assert!(!db.conversation(&queue_chat)?.unwrap().paused);
+
+                    wait["deadlineAt"] = (now() - 1).into();
+                    db.set(&key, &wait, None)?;
+                    assert!(
+                        crate::conversation_lifecycle::record_queued_plugin_inventory_wait(
+                            db,
+                            &queue_chat,
+                            &run,
+                            &message,
+                        )?
+                    );
+                    assert!(crate::chats::next_queued(db, &queue_chat)?.is_none());
+                    let paused = db.conversation(&queue_chat)?.unwrap();
+                    assert!(paused.paused);
+                    assert_eq!(
+                        db.conversation_message(&queue_chat, &message)?
+                            .unwrap()
+                            .status,
+                        cairn_contracts::MessageStatus::Queued
+                    );
+                    assert!(!restart_holds_delivery(
+                        db,
+                        &serde_json::to_value(paused)?,
+                        Some(&run),
+                        &message
+                    )?);
+                    assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                    db.0.execute_batch("ROLLBACK TO legacy_inventory; RELEASE legacy_inventory")?;
 
                     db.0.execute_batch("SAVEPOINT verified_inventory")?;
                     let run = db.run(&run_id)?.unwrap();

@@ -937,19 +937,20 @@ async fn resume_releases_later_input_without_replaying_an_unconfirmed_retained_c
             });
             db.save_checkpoint_boundary("run", &saved)?;
             db.save_conversation_boundary(&json!({
-                "id": "chat", "runId": "run", "agentId": "agent", "paused": true,
+                "id": "chat", "runId": "run", "agentId": "agent", "paused": false,
             }))?;
-            db.put_message(&json!({
-                "id": "initial", "chatId": "chat", "text": "Initial", "status": "queued",
-                "createdAt": 50,
-            }))?;
-            record_message(db, "chat", "initial", &EntryWriter::Person("alice".into()))?;
-            db.put_message(&json!({
-                "id": "later", "chatId": "chat", "text": "Next", "status": "queued",
-                "createdAt": 950,
-            }))?;
-            // The previous settlement had held the original input behind the pause.
-            db.set(&settled_key(&run), &run["finishedAt"], None)?;
+            for (id, status, created_at) in [
+                ("initial", "sending", 50),
+                ("steering", "sending", 60),
+                ("queued-before-stop", "queued", 85),
+                ("queued-after-stop", "queued", 950),
+            ] {
+                db.put_message(&json!({
+                    "id": id, "chatId": "chat", "text": id, "status": status,
+                    "createdAt": created_at,
+                }))?;
+                record_message(db, "chat", id, &EntryWriter::Person("alice".into()))?;
+            }
 
             assert!(skips_replay(db, "chat", &run)?);
             let state = db.run_state("run")?.unwrap();
@@ -970,14 +971,29 @@ async fn resume_releases_later_input_without_replaying_an_unconfirmed_retained_c
                 crate::conversation_lifecycle::UNCONFIRMED_RETAINED_INPUT
             );
 
+            settle_turn(db, "chat", &run)?;
+            assert!(conversation(db, "chat")?.paused);
+            assert!(next_queued(db, "chat")?.is_none());
+            for id in ["initial", "steering"] {
+                assert_eq!(
+                    find_message(db, "chat", id)?.unwrap().status,
+                    MessageStatus::Cancelled
+                );
+                assert_eq!(db.kv(&returned_key(id))?, Some(json!("alice")));
+            }
+            for id in ["queued-before-stop", "queued-after-stop"] {
+                assert_eq!(
+                    find_message(db, "chat", id)?.unwrap().status,
+                    MessageStatus::Queued
+                );
+                assert!(db.kv(&returned_key(id))?.is_none());
+            }
             pause_in(db, "chat", false)?;
             assert!(!conversation(db, "chat")?.paused);
             assert_eq!(
-                find_message(db, "chat", "initial")?.unwrap().status,
-                MessageStatus::Cancelled
+                next_queued(db, "chat")?.unwrap()["id"],
+                "queued-before-stop"
             );
-            assert!(db.kv(&returned_key("initial"))?.is_some());
-            assert_eq!(next_queued(db, "chat")?.unwrap()["id"], "later");
             assert!(settled(db, &run)?);
 
             let mut positive_refusal = saved;
@@ -1446,6 +1462,11 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
             crate::coding_agent::SAVED_CODEX_SESSION_UNVERIFIED,
             true,
         ),
+        (
+            None,
+            crate::coding_agent::SAVED_CODEX_SESSION_UNVERIFIED,
+            false,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
@@ -1465,6 +1486,10 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                         "environmentExpiredAt": (error == missing).then_some(7),
                         "retiredSharedCheckout": error == missing,
                         "nativeModeInterruption": mode_changed.then(crate::config::id),
+                        "chatExecution": {
+                            "messageId": "earlier", "text": "Earlier conversation input",
+                            "attachments": [],
+                        },
                         "storage": { "mode": "native", "storage": "local-directory-v1" },
                         "snapshot": { "agent": { "provider": "codex" } },
                     }),
@@ -1479,7 +1504,7 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 db.save_checkpoint_boundary(
                     "run",
                     &json!({
-                        "launched": true, "prepared": prepared,
+                        "launched": true, "launchedTurn": "earlier", "prepared": prepared,
                     }),
                 )?;
 
@@ -1503,21 +1528,22 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 )?;
                 db.put_node_fixture(&node)?;
                 let chat = conversation(db, "chat")?;
-                if mode_changed {
-                    let mut unrelated = run.clone();
-                    unrelated["nativeModeInterruption"] = Value::Null;
-                    assert!(!crate::conversation_lifecycle::can_request_new_session(
-                        db,
-                        &chat,
-                        Some(&unrelated)
-                    )?);
-                }
                 assert!(crate::conversation_lifecycle::can_request_new_session(
                     db,
                     &chat,
                     Some(&run)
                 )?);
                 assert!(conversation_view(db, chat.clone())?.can_request_new_session);
+                db.put_message(&json!({
+                    "id": "earlier", "chatId": "chat", "text": "Earlier conversation input",
+                    "status": "sending", "createdAt": 0,
+                }))?;
+                crate::conversation_writers::record_message(
+                    db,
+                    "chat",
+                    "earlier",
+                    &crate::conversation_writers::EntryWriter::Person("alice".into()),
+                )?;
                 let message = db.put_message(&json!({
                     "id": "next",
                     "chatId": "chat",
@@ -1546,6 +1572,10 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 )?);
                 settle_turn(db, "chat", &run)?;
                 assert_eq!(db.kv(&returned_key("unsent"))?, Some(json!("alice")));
+                assert_eq!(
+                    find_message(db, "chat", "earlier")?.unwrap().status,
+                    MessageStatus::Queued
+                );
                 let mut interrupted = run.clone();
                 interrupted["error"] = "The start connection was interrupted.".into();
                 assert!(!crate::conversation_lifecycle::can_request_new_session(
@@ -1566,6 +1596,38 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     Some(&interrupted)
                 )?);
                 db.save_checkpoint_boundary("run", &original)?;
+                if error.starts_with("Native controller interrupted") {
+                    db.0.execute_batch("SAVEPOINT ordinary_followup")?;
+                    pause_in(db, "chat", false)?;
+                    launch_turn(db, "chat", Some(&run), message.clone(), run.clone())?;
+                    let followup = db.run("run")?.unwrap();
+                    assert_eq!(followup["status"], "queued");
+                    assert_eq!(followup["chatExecution"]["messageId"], "next");
+                    db.change_run(
+                        "run",
+                        crate::runs::RunChanges {
+                            status: Some(RunStatus::Failed),
+                            recovery_pending: Some(false),
+                            finished_at: Some(Some(25)),
+                            error: Some(Some(
+                                crate::coding_agent::SAVED_CODEX_SESSION_UNVERIFIED.into(),
+                            )),
+                            ..Default::default()
+                        },
+                    )?;
+                    let failed = db.run("run")?.unwrap();
+                    assert!(failed["nativeModeInterruption"].is_null());
+                    settle_turn(db, "chat", &failed)?;
+                    let chat = conversation(db, "chat")?;
+                    assert!(conversation_view(db, chat)?.can_request_new_session);
+                    let restart = crate::conversation_lifecycle::request_new_session(db, "chat")?;
+                    assert_eq!(restart["sessionRestartRequested"], true);
+                    assert_eq!(
+                        db.run("run")?.unwrap()["freshSessionWorkspaceAttempt"],
+                        attempt
+                    );
+                    db.0.execute_batch("ROLLBACK TO ordinary_followup; RELEASE ordinary_followup")?;
+                }
                 db.event(
                     "run",
                     &EventKind::ChatUser,
@@ -1578,6 +1640,11 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 assert!(next_queued(db, "chat")?.is_none());
                 let confirmed = db.run("run")?.unwrap();
                 assert_eq!(confirmed["freshSessionWorkspaceAttempt"], attempt);
+                assert_eq!(
+                    find_message(db, "chat", "earlier")?.unwrap().status,
+                    MessageStatus::Cancelled
+                );
+                assert_eq!(db.kv(&returned_key("earlier"))?, Some(json!("alice")));
                 launch_turn(
                     db,
                     "chat",
