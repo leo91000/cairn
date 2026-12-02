@@ -82,8 +82,15 @@ fn monitored_runs(db: &mut Db<'_>) -> Result<Vec<Value>> {
         runs.iter().map(|run| text(run, "id").to_owned()).collect();
     for run in db.json_rows(
         "SELECT data FROM run_views WHERE json_extract(boundary,'$.storage.mode') IN ('on-demand','native')
-         AND json_extract(boundary,'$.storage.dirtyBytes')>0", [],
+         AND (json_extract(boundary,'$.storage.dirtyBytes')>0
+              OR (trigger='chat' AND json_extract(boundary,'$.storage.mode')='native'
+                  AND json_extract(boundary,'$.storage.availability')='unavailable'))", [],
     )? {
+        if run["storage"]["dirtyBytes"].as_u64().unwrap_or_default() == 0
+            && !missing_native_journal_needs_probe(db, &run)?
+        {
+            continue;
+        }
         if seen.insert(text(&run, "id").to_owned()) {
             runs.push(run);
         }
@@ -185,9 +192,71 @@ fn record_missing_native_journal(
         return Ok(());
     }
 
+    let stamp_key = missing_native_journal_key(id);
+    if let Ok(stamp) = serde_json::from_value::<super::disk_capacity::PoolStamp>(
+        status["availabilityStamp"].clone(),
+    ) {
+        db.set(
+            &stamp_key,
+            &json!({ "nodeId": node, "observedAt": observed_at, "stamp": stamp }),
+            None,
+        )?;
+    } else {
+        db.delete(&stamp_key)?;
+    }
     let storage = storage_with_missing_native_journal(&current["storage"], status, observed_at);
     db.update_run_boundary(id, &json!({ "storage": storage }))?;
     Ok(())
+}
+
+pub(crate) fn missing_native_journal_key(run: &str) -> String {
+    format!("native-storage-unavailable:{run}")
+}
+
+fn missing_native_journal_stamp(
+    db: &Db<'_>,
+    run: &Value,
+) -> Result<Option<super::disk_capacity::PoolStamp>> {
+    Ok(db
+        .kv(&missing_native_journal_key(text(run, "id")))?
+        .filter(|record| {
+            record["nodeId"] == super::owner_node(run)
+                && record["observedAt"].is_i64()
+                && record["observedAt"] == run["storage"]["availabilityObservedAt"]
+        })
+        .and_then(|record| serde_json::from_value(record["stamp"].clone()).ok()))
+}
+
+pub(crate) fn inventory_follows_storage_probe(
+    db: &Db<'_>,
+    run: &Value,
+    inventory: Option<&super::disk_capacity::PoolStamp>,
+) -> Result<bool> {
+    if run["storage"]["availability"] != "unavailable" {
+        return Ok(true);
+    }
+    let Some(probe) = missing_native_journal_stamp(db, run)? else {
+        return Ok(false);
+    };
+    // Both observations must be ordered on the same controller boot.
+    Ok(inventory.is_some_and(|stamp| stamp.after(&probe) == Some(true)))
+}
+
+fn missing_native_journal_needs_probe(db: &Db<'_>, run: &Value) -> Result<bool> {
+    let Some(node) = db.node_boundary(super::owner_node(run))? else {
+        return Ok(false);
+    };
+    if node["revoked"] == true || node["runtimeId"] != super::component_runtime() {
+        return Ok(false);
+    }
+    let Some(inventory) = super::disk_capacity::observation(&node) else {
+        return Ok(false);
+    };
+    let Some(inventory) = super::disk_capacity::pressure_sample(db, &node, &inventory)? else {
+        return Ok(false);
+    };
+    Ok(missing_native_journal_stamp(db, run)?
+        .is_none_or(|probe| inventory.stamp.after(&probe).is_none()))
 }
 
 fn storage_with_missing_native_journal(current: &Value, status: &Value, observed_at: i64) -> Value {
@@ -207,6 +276,7 @@ fn record_status(db: &Db<'_>, id: &str, node: &str, status: &Value) -> Result<()
     if super::owner_node(&current) != node {
         return Ok(());
     }
+    db.delete(&missing_native_journal_key(id))?;
     db.update_run_boundary(id, &json!({ "storage": status }))?;
     record_volume(db, id, node, status)?;
     Ok(())

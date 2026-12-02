@@ -2337,6 +2337,23 @@ async fn fresh_codex_session_requires_current_directory_workspace_evidence() {
             unavailable["storage"]["availabilityObservedAt"] = (captured_at + 1).into();
             assert!(!eligible(&unavailable)?);
             unavailable["storage"]["availabilityObservedAt"] = (captured_at - 1).into();
+            assert!(!eligible(&unavailable)?);
+            let unavailable_key = crate::nodes::storage::missing_native_journal_key(&run_id);
+            db.set(&unavailable_key, &json!({
+                "nodeId": node_id, "observedAt": captured_at - 1,
+                "stamp": { "bootId": "node", "bootMs": 4 },
+            }), None)?;
+            // The inventory's wall clock is ahead, but it predates the probe.
+            assert!(!eligible(&unavailable)?);
+            db.set(&unavailable_key, &json!({
+                "nodeId": node_id, "observedAt": captured_at - 1,
+                "stamp": { "bootId": "previous-boot", "bootMs": 2 },
+            }), None)?;
+            assert!(!eligible(&unavailable)?);
+            db.set(&unavailable_key, &json!({
+                "nodeId": node_id, "observedAt": captured_at - 1,
+                "stamp": { "bootId": "node", "bootMs": 2 },
+            }), None)?;
             assert!(eligible(&unavailable)?);
             db.update_run_boundary(&run_id, &json!({ "storage": unavailable["storage"] }))?;
             let restart = crate::conversation_lifecycle::request_new_session(db, "chat")?;

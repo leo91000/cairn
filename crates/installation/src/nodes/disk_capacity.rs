@@ -1098,63 +1098,65 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
 /// A recent failure can precede its final capacity observation. An older
 /// failure can also outlive a controller version or the first reconnect
 /// heartbeat, which does not include stamped inventory.
-pub(crate) fn retained_inventory_pending(
+pub(crate) fn retained_inventory_resolution(
     db: &Db<'_>,
     node: &Value,
-    run: &str,
-    finished_at: Option<i64>,
-    unavailable_at: Option<i64>,
-) -> Result<bool> {
-    if node["revoked"] == true {
-        return Ok(false);
-    }
-    if finished_at.is_some_and(|at| now().saturating_sub(at) < 2 * super::HEARTBEAT_INTERVAL_MS) {
-        return Ok(true);
-    }
-    if node["runtimeId"] != super::component_runtime() {
-        return Ok(true);
+    run: &Value,
+) -> Result<Option<(i64, PoolStamp)>> {
+    let finished_at = run["finishedAt"].as_i64();
+    if node["revoked"] == true
+        || finished_at.is_some_and(|at| now().saturating_sub(at) < 2 * super::HEARTBEAT_INTERVAL_MS)
+        || node["runtimeId"] != super::component_runtime()
+    {
+        return Ok(None);
     }
     let Some(sample) = observation(node) else {
-        return Ok(true);
+        return Ok(None);
     };
-    if finished_at.is_some_and(|at| sample.captured_at < at)
-        || unavailable_at.is_some_and(|at| sample.captured_at <= at)
-    {
-        return Ok(true);
+    if finished_at.is_some_and(|at| sample.captured_at < at) {
+        return Ok(None);
     }
-    Ok(pressure_sample(db, node, &sample)?.is_none_or(|sample| {
-        // A positive owner report needs separate corroboration. A conflicting
-        // generation cannot establish that this run's workspace is absent.
-        sample
-            .retained_workspace_attempts
-            .as_ref()
-            .is_none_or(|inventory| inventory.contains_key(run))
-            || sample.retained_busy_since.is_some()
-            || sample.retained_workspace_inventory_truncated
-            || sample.unverified_retained_workspaces.contains(run)
-    }))
+    let Some(pressure) = pressure_sample(db, node, &sample)? else {
+        return Ok(None);
+    };
+    let id = text(run, "id");
+    // A positive owner report needs separate corroboration. A conflicting
+    // generation cannot establish that this run's workspace is absent.
+    if pressure
+        .retained_workspace_attempts
+        .as_ref()
+        .is_none_or(|inventory| inventory.contains_key(id))
+        || pressure.retained_busy_since.is_some()
+        || pressure.retained_workspace_inventory_truncated
+        || pressure.unverified_retained_workspaces.contains(id)
+        || !super::storage::inventory_follows_storage_probe(db, run, Some(&pressure.stamp))?
+    {
+        return Ok(None);
+    }
+    Ok(Some((sample.captured_at, pressure.stamp)))
 }
 
 /// Match a retained workspace observation to the released execution that owns it.
 pub(crate) fn retained_workspace_attempt(
     db: &Db<'_>,
     node: &Value,
-    run: &str,
-    environment_since: i64,
-    unavailable_at: Option<i64>,
+    run: &Value,
 ) -> Result<Option<String>> {
     if node["revoked"] == true {
         return Ok(None);
     }
-    let Some(sample) = observation(node).filter(|sample| {
-        sample.captured_at >= environment_since
-            && unavailable_at.is_none_or(|at| sample.captured_at > at)
-    }) else {
+    let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
+    let Some(sample) = observation(node).filter(|sample| sample.captured_at >= environment_since)
+    else {
         return Ok(None);
     };
     let Some(pressure) = pressure_sample(db, node, &sample)? else {
         return Ok(None);
     };
+    if !super::storage::inventory_follows_storage_probe(db, run, Some(&pressure.stamp))? {
+        return Ok(None);
+    }
+    let run = text(run, "id");
     let Some(attempt) = pressure
         .retained_workspace_attempts
         .as_ref()
@@ -2204,11 +2206,21 @@ mod tests {
                     });
                     report(db, &mut node, &heartbeat_report(&body))?;
                     assert_eq!(
-                        retained_inventory_pending(db, &node, &run, finished_at, None)?,
+                        retained_inventory_resolution(
+                            db,
+                            &node,
+                            &json!({ "id": run, "finishedAt": finished_at }),
+                        )?
+                        .is_none(),
                         expected_for_run
                     );
                     assert_eq!(
-                        retained_inventory_pending(db, &node, &unrelated, finished_at, None)?,
+                        retained_inventory_resolution(
+                            db,
+                            &node,
+                            &json!({ "id": unrelated, "finishedAt": finished_at }),
+                        )?
+                        .is_none(),
                         expected_for_other
                     );
                 }

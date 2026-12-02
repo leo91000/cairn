@@ -4,6 +4,7 @@ use crate::{
     chats::{MessageStatus, Question, QuestionStatus},
     config::now,
     error::{Error, Result, required},
+    nodes::disk_capacity::PoolStamp,
     run_status::RunStatus,
     service::Service,
     store::Db,
@@ -694,10 +695,9 @@ pub(crate) fn retained_session_verification_pending(
     Ok(retained_session_inventory_resolution(db, chat, run)?.is_none())
 }
 
-#[derive(Clone, Copy)]
 enum RetainedInventoryResolution {
     Unneeded,
-    WorkspaceAbsent(i64),
+    WorkspaceAbsent { captured_at: i64, stamp: PoolStamp },
 }
 
 fn retained_session_inventory_resolution(
@@ -719,18 +719,10 @@ fn retained_session_inventory_resolution(
     if node["revoked"] == true {
         return Ok(Some(Unneeded));
     }
-    if crate::nodes::disk_capacity::retained_inventory_pending(
-        db,
-        &node,
-        text(run, "id"),
-        run["finishedAt"].as_i64(),
-        storage_unavailable_at(&run["storage"]),
-    )? {
-        return Ok(None);
-    }
-    Ok(node["diskCapacity"]["capturedAt"]
-        .as_i64()
-        .map(WorkspaceAbsent))
+    Ok(
+        crate::nodes::disk_capacity::retained_inventory_resolution(db, &node, run)?
+            .map(|(captured_at, stamp)| WorkspaceAbsent { captured_at, stamp }),
+    )
 }
 
 // Allow several native heartbeats after the first queued request arrives.
@@ -749,6 +741,8 @@ struct PendingPluginInventory {
     deadline_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_inventory_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_inventory_stamp: Option<PoolStamp>,
     message_ids: Vec<String>,
 }
 
@@ -757,10 +751,26 @@ impl PendingPluginInventory {
         run["id"] == self.run_id && run["finishedAt"].as_i64() == self.finished_at
     }
 
-    fn resolved_for_current_storage(&self, run: &Value) -> bool {
-        self.resolved_inventory_at.is_some_and(|resolved| {
-            storage_unavailable_at(&run["storage"]).is_none_or(|unavailable| resolved > unavailable)
-        })
+    fn resolved_for_current_storage(
+        &self,
+        db: &Db<'_>,
+        run: &Value,
+        current: Option<&RetainedInventoryResolution>,
+    ) -> Result<bool> {
+        if self.resolved_inventory_at.is_none() {
+            return Ok(false);
+        }
+        match current {
+            Some(RetainedInventoryResolution::Unneeded) => Ok(true),
+            Some(RetainedInventoryResolution::WorkspaceAbsent { .. }) => {
+                crate::nodes::storage::inventory_follows_storage_probe(
+                    db,
+                    run,
+                    self.resolved_inventory_stamp.as_ref(),
+                )
+            }
+            None => Ok(false),
+        }
     }
 
     fn has_pending_messages(&self, db: &Db<'_>, chat_id: &str) -> Result<bool> {
@@ -828,6 +838,7 @@ pub(crate) fn record_queued_plugin_inventory_wait(
         finished_at: run["finishedAt"].as_i64(),
         deadline_at,
         resolved_inventory_at: None,
+        resolved_inventory_stamp: None,
         message_ids,
     };
     save_pending_plugin_inventory(db, chat_id, &wait)?;
@@ -873,8 +884,9 @@ pub(crate) fn queued_plugin_inventory_pause(
     };
     // Keep an existing pause or a wait whose timely evidence was lost.
     if !chat.paused
-        && wait.resolved_for_current_storage(run)
-        && !retained_session_verification_pending(db, chat, run)?
+        && wait.resolved_inventory_at.is_some()
+        && let Some(current) = retained_session_inventory_resolution(db, chat, run)?
+        && wait.resolved_for_current_storage(db, run, Some(&current))?
     {
         return Ok(false);
     }
@@ -985,9 +997,10 @@ pub(crate) fn queued_plugin_inventory_admission(
             return Ok(Hold);
         }
         let resolution = retained_session_inventory_resolution(db, chat, run)?;
-        if (resolution.is_none() || !wait.resolved_for_current_storage(run))
+        if !wait.resolved_for_current_storage(db, run, resolution.as_ref())?
             && wait.resolved_inventory_at.take().is_some()
         {
+            wait.resolved_inventory_stamp = None;
             save_pending_plugin_inventory(db, &chat.id, &wait)?;
         }
         let expired = wait.resolved_inventory_at.is_none() && wait.deadline_at <= now();
@@ -1001,15 +1014,21 @@ pub(crate) fn queued_plugin_inventory_admission(
         if !starting_turn && wait.resolved_inventory_at.is_none() {
             // Carry the timely decision through snapshot preparation. The
             // launch transaction still checks that inventory is conclusive.
-            wait.resolved_inventory_at = resolution.map(|resolution| match resolution {
-                RetainedInventoryResolution::Unneeded => now(),
-                RetainedInventoryResolution::WorkspaceAbsent(sampled_at) => sampled_at,
-            });
+            match resolution.as_ref() {
+                Some(RetainedInventoryResolution::Unneeded) => {
+                    wait.resolved_inventory_at = Some(now());
+                }
+                Some(RetainedInventoryResolution::WorkspaceAbsent { captured_at, stamp }) => {
+                    wait.resolved_inventory_at = Some(*captured_at);
+                    wait.resolved_inventory_stamp = Some(stamp.clone());
+                }
+                None => {}
+            }
             save_pending_plugin_inventory(db, &chat.id, &wait)?;
         }
         if matches!(
             resolution,
-            Some(RetainedInventoryResolution::WorkspaceAbsent(_))
+            Some(RetainedInventoryResolution::WorkspaceAbsent { .. })
         ) {
             let required_workspace = run["freshSessionWorkspaceNode"].is_string()
                 || run["freshSessionWorkspaceAttempt"].is_string()
@@ -1082,26 +1101,11 @@ fn retained_session_restart(db: &Db<'_>, run: &Value) -> Result<Option<SessionRe
     let Some(node) = db.node_boundary(node_id)? else {
         return Ok(None);
     };
-    let attempt = crate::nodes::disk_capacity::retained_workspace_attempt(
-        db,
-        &node,
-        text(run, "id"),
-        run["environmentExpiredAt"].as_i64().unwrap_or(0),
-        storage_unavailable_at(storage),
-    )?;
+    let attempt = crate::nodes::disk_capacity::retained_workspace_attempt(db, &node, run)?;
     Ok(attempt.map(|attempt| SessionRestart::Retained {
         node: node_id.to_owned(),
         attempt,
     }))
-}
-
-fn storage_unavailable_at(storage: &Value) -> Option<i64> {
-    // Only a newer workspace observation can supersede a missing journal.
-    (storage["availability"] == "unavailable").then(|| {
-        storage["availabilityObservedAt"]
-            .as_i64()
-            .unwrap_or(i64::MAX)
-    })
 }
 
 // Persisted when a native controller interruption left no confirmed session.

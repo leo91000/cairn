@@ -555,6 +555,7 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
         format!("turn-settled:{run}"),
         format!("turn-retained-inbox-cleanup:{run}"),
         format!("turn-requeued-claims:{run}"),
+        crate::nodes::storage::missing_native_journal_key(run),
         format!("environment-control-failure:{run}"),
         format!("chat-error:{cid}"),
     ]

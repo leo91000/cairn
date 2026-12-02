@@ -333,6 +333,11 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         ("POST", ["disks", run, "storage-status"]) => {
             uuid(run)?;
             let mut status = block::status(&controller.state, run).await?;
+            if status["availability"] == "unavailable"
+                && let Some(stamp) = crate::nodes::disk_capacity::PoolStamp::capture()
+            {
+                status["availabilityStamp"] = serde_json::to_value(stamp)?;
+            }
             if let Some(mounted) = controller.mounted.lock().await.get(*run) {
                 status["paused"] = mounted.volume.paused().into();
                 status["waitingFor"] = mounted.volume.cpu_pause_reason()?.into();

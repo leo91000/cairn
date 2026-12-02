@@ -2784,7 +2784,9 @@ mod tests {
                 )?;
                 assert_eq!(
                     super::super::disk_capacity::retained_workspace_attempt(
-                        db, &node, &run_id, 0, None,
+                        db,
+                        &node,
+                        &db.run(&run_id)?.unwrap(),
                     )?
                     .as_deref(),
                     Some(owner.as_str())
