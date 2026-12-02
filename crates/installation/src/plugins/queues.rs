@@ -219,7 +219,19 @@ impl Db<'_> {
     }
 
     pub fn save_plugin_delivery(&self, value: &Delivery) -> Result<()> {
-        self.0.execute("INSERT INTO plugin_deliveries(id,instance_id,revision,chat_id,thread,user_id,reply,state,asked,question_retry_at,progress_at,attempts,created_at,next_attempt_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id,revision=excluded.revision,chat_id=excluded.chat_id,thread=excluded.thread,user_id=excluded.user_id,reply=excluded.reply,state=excluded.state,asked=excluded.asked,question_retry_at=excluded.question_retry_at,progress_at=excluded.progress_at,attempts=excluded.attempts,created_at=excluded.created_at,next_attempt_at=excluded.next_attempt_at",params![value.id,value.instance_id,value.revision,value.chat_id,value.thread,value.user_id,serde_json::to_string(&value.reply)?,serde_json::to_string(&value.state)?,serde_json::to_string(&value.asked)?,serde_json::to_string(&value.question_retry_at)?,value.progress_at,value.attempts,value.created_at,value.next_attempt_at])?;
+        self.0.execute("INSERT INTO plugin_deliveries(id,instance_id,revision,chat_id,thread,user_id,reply,state,asked,question_retry_at,progress_at,attempts,created_at,next_attempt_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id,revision=excluded.revision,chat_id=excluded.chat_id,thread=excluded.thread,user_id=excluded.user_id,reply=excluded.reply,state=excluded.state,asked=excluded.asked,question_retry_at=excluded.question_retry_at,progress_at=excluded.progress_at,attempts=excluded.attempts,created_at=MAX(plugin_deliveries.created_at,excluded.created_at),next_attempt_at=excluded.next_attempt_at",params![value.id,value.instance_id,value.revision,value.chat_id,value.thread,value.user_id,serde_json::to_string(&value.reply)?,serde_json::to_string(&value.state)?,serde_json::to_string(&value.asked)?,serde_json::to_string(&value.question_retry_at)?,value.progress_at,value.attempts,value.created_at,value.next_attempt_at])?;
+        Ok(())
+    }
+
+    /// Beginning a confirmed restart opens a new reply window for its held input.
+    pub(crate) fn restart_plugin_delivery_window(&self, chat: &str, now: i64) -> Result<()> {
+        self.0.execute(
+            "UPDATE plugin_deliveries SET created_at=MAX(created_at,?2)
+             WHERE chat_id=?1 AND id IN (
+                 SELECT id FROM chat_messages WHERE chat_id=?1 AND status IN ('queued','sending')
+             )",
+            params![chat, now],
+        )?;
         Ok(())
     }
 

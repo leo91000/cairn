@@ -768,6 +768,16 @@ enum Turn {
     },
 }
 
+fn delivery_message_pending(db: &Db<'_>, delivery: &Delivery) -> Result<bool> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT 1 FROM chat_messages
+             WHERE chat_id=? AND id=? AND status IN ('queued','sending')",
+        )?
+        .exists(rusqlite::params![delivery.chat_id, delivery.id])?)
+}
+
 /// How long an account wait lasts before a failed turn answers the person.
 const ACCOUNT_WAIT_REPLY_MS: i64 = 2 * 60_000;
 
@@ -795,13 +805,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             .as_ref()
             .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
         if (awaiting_turn || restart_holds_plugin_queue(db, &chat)?)
-            && db
-                .0
-                .prepare_cached(
-                    "SELECT 1 FROM chat_messages
-                 WHERE chat_id=? AND id=? AND status IN ('queued','sending')",
-                )?
-                .exists(rusqlite::params![delivery.chat_id, delivery.id])?
+            && delivery_message_pending(db, delivery)?
         {
             return Ok(Turn::Waiting);
         }
@@ -1070,6 +1074,32 @@ pub async fn questions(
         .await
 }
 
+/// Expire only after checking the current queue and reply window in the writer.
+/// The user may have resumed and renewed the window since the poll read it.
+pub(super) async fn finish_expired(s: &Service, id: &str, cutoff: i64) -> Result<bool> {
+    let id = id.to_owned();
+    s.store
+        .transaction(move |db| {
+            let Some(delivery) = db.plugin_delivery(&id)? else {
+                return Ok(true);
+            };
+            if delivery.created_at >= cutoff {
+                return Ok(false);
+            }
+            if let Some(chat) = db.conversation_boundary(&delivery.chat_id)?
+                && crate::conversation_lifecycle::is_active(&chat)
+                && restart_holds_plugin_queue(db, &chat)?
+                && delivery_message_pending(db, &delivery)?
+            {
+                return Ok(false);
+            }
+            db.remove_plugin_delivery(&id)?;
+            db.finish_plugin_activity(&id, cairn_contracts::PluginActivityStatus::Failed)?;
+            Ok(true)
+        })
+        .await
+}
+
 /// Removes a delivery and records how its exchange ended.
 pub async fn finish(s: &Service, delivery: &Delivery, status: &'static str) -> Result<()> {
     let id = delivery.id.clone();
@@ -1209,6 +1239,7 @@ mod tests {
             let chat = service.conversation_boundary(&chat_id).await.unwrap();
             assert_eq!(chat["paused"], stays_paused);
             let message = text(&receipt, "messageId").to_owned();
+            let saved_message = message.clone();
             let connection = context.connection.clone();
             let run = run_id.clone();
             service
@@ -1230,6 +1261,37 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            let cutoff = now() + 60_000;
+            assert_eq!(
+                finish_expired(&service, &saved_message, cutoff)
+                    .await
+                    .unwrap(),
+                !stays_paused
+            );
+            if stays_paused {
+                let (message, chat, run) = (saved_message.clone(), chat_id.clone(), run_id.clone());
+                service
+                    .store
+                    .transaction(move |db| {
+                        let from_poll = db.plugin_delivery(&message)?.unwrap();
+                        db.restart_plugin_delivery_window(&chat, cutoff)?;
+                        let mut row = db.conversation_boundary(&chat)?.unwrap();
+                        row["sessionRestartRequested"] = json!(false);
+                        row["environmentState"] = Value::Null;
+                        db.save_conversation_boundary(&row)?;
+                        db.update_run_boundary(&run, &json!({"retiredRestartPaused": null}))?;
+                        db.save_plugin_delivery(&from_poll)?;
+                        assert_eq!(db.plugin_delivery(&message)?.unwrap().created_at, cutoff);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    !finish_expired(&service, &saved_message, cutoff)
+                        .await
+                        .unwrap()
+                );
+            }
         }
         service.shutdown.cancel();
     }

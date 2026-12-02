@@ -351,6 +351,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     "initialized",
                     "resources.json",
                     "attempt",
+                    workspace::RETAINED_SESSION_SOURCE,
                     "runtime.json",
                     "block-initialized",
                     "file-owner.json",

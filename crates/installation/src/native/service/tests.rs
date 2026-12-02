@@ -3504,6 +3504,11 @@ async fn identified_native_retirement_preserves_a_shared_manager_namespace() {
     tokio::fs::write(old.join("data/old.txt"), b"old disk")
         .await
         .unwrap();
+    let source_attempt = crate::config::id();
+    workspace::record_attempt(&old, &crate::config::id(), Some(&source_attempt))
+        .await
+        .unwrap();
+    let source = old.join(workspace::RETAINED_SESSION_SOURCE);
     let manager = controller.data.join("runs").join(&run);
     private_dir(&manager).await.unwrap();
     tokio::fs::write(
@@ -3524,6 +3529,7 @@ async fn identified_native_retirement_preserves_a_shared_manager_namespace() {
         409
     );
     assert!(old.join("data/old.txt").exists());
+    assert!(source.exists());
     route(
         controller,
         request(&path, &json!({ "retirementId":crate::config::id() })),
@@ -3531,6 +3537,7 @@ async fn identified_native_retirement_preserves_a_shared_manager_namespace() {
     .await
     .unwrap();
     assert!(!old.join("data").exists());
+    assert!(!source.exists());
     assert_eq!(
         tokio::fs::read(manager.join("new.txt")).await.unwrap(),
         b"new remote environment"

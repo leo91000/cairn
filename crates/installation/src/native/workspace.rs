@@ -17,7 +17,7 @@ pub fn directory(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-const RETAINED_SESSION_SOURCE: &str = "retained-session-source";
+pub(super) const RETAINED_SESSION_SOURCE: &str = "retained-session-source";
 
 fn attempt_marker(root: &Path, name: &str) -> Option<String> {
     let path = root.join(name);

@@ -261,8 +261,12 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
         }
     }
     for mut delivery in s.store.plugin_deliveries(&connection.id, now()).await? {
-        if delivery.revision != connection.revision || now() - delivery.created_at > 86_400_000 {
+        if delivery.revision != connection.revision {
             work::finish(s, &delivery, "failed").await?;
+            continue;
+        }
+        let cutoff = now() - 86_400_000;
+        if delivery.created_at < cutoff && work::finish_expired(s, &delivery.id, cutoff).await? {
             continue;
         }
         // Connection-wide revocation still ends the session. A person revoked or a

@@ -656,7 +656,13 @@ impl Execution<'_> {
         relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
         relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
         relay_env.remove(crate::runner::MANAGED_NATIVE_RUN_ENV);
-        if workspace.prepared["backend"] == "native" && controller_turn.is_some() {
+        let retained_before_contact = self
+            .checkpoint
+            .read(|saved| saved.retained_workspace_refused == Some(true))
+            .await;
+        if workspace.prepared["backend"] == "native"
+            && (controller_turn.is_some() || retained_before_contact)
+        {
             relay_env.insert(crate::runner::MANAGED_NATIVE_RUN_ENV.into(), "1".into());
         }
         if codex_turn.is_some() {
@@ -666,10 +672,6 @@ impl Execution<'_> {
                 self.s.config.data_dir.to_string_lossy().into_owned(),
             );
         }
-        let retained_before_contact = self
-            .checkpoint
-            .read(|saved| saved.retained_workspace_refused == Some(true))
-            .await;
         let mut child =
             Supervised::spawn(&launch.binary, &launch.args, &relay_env, workspace.cwd()).await?;
         let identity = recovery::process_identity(child.child.id().unwrap()).await?;

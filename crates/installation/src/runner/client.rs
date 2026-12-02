@@ -109,7 +109,11 @@ fn startup_rejection(
 }
 
 impl Controller {
-    async fn start(&self) -> Result<()> {
+    async fn start(
+        &self,
+        managed_native: bool,
+        events: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> Result<()> {
         let mut response = self
             .http
             .post(&self.url)
@@ -121,15 +125,20 @@ impl Controller {
         if !response.status().is_success() {
             let status = response.status();
             let mut body = Vec::new();
-            while let Ok(Some(chunk)) = response.chunk().await {
-                if body.len() + chunk.len() > ERROR_BODY_LIMIT {
-                    body.clear();
-                    break;
+            let complete = loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) if body.len() + chunk.len() <= ERROR_BODY_LIMIT => {
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break true,
+                    _ => break false,
                 }
-                body.extend_from_slice(&chunk);
-            }
-
-            let error = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+            };
+            let error: Value = if complete {
+                serde_json::from_slice(&body).unwrap_or_default()
+            } else {
+                Value::Null
+            };
             let reason = error["error"].as_str();
             let native_refusal = native_preparation_refused(status, reason, error["code"].as_str());
             let retained_refusal = status == StatusCode::CONFLICT
@@ -137,19 +146,19 @@ impl Controller {
             let (message, capacity_rejection) = startup_rejection(status, reason, native_refusal);
             let message = run_output::redact(&message, std::slice::from_ref(&self.token));
 
-            // Only an explicit rejection proves that the native agent never started.
-            // Transport failures deliberately leave the launch outcome uncertain.
-            let event = json!({
-                "type": "runner.start_rejected",
-                "message": message,
-                "capacityRejection": capacity_rejection,
-                "nativePreparationRefusal": native_refusal,
-                "retainedWorkspaceRefusal": retained_refusal,
-            });
-
-            let mut stdout = tokio::io::stdout();
-            stdout.write_all(format!("{event}\n").as_bytes()).await?;
-            stdout.flush().await?;
+            // A relay can lose the response after the native controller accepted
+            // the start. Only a canonical native refusal can undo possible contact.
+            if !managed_native || native_refusal || retained_refusal {
+                let event = json!({
+                    "type": "runner.start_rejected",
+                    "message": message,
+                    "capacityRejection": capacity_rejection,
+                    "nativePreparationRefusal": native_refusal,
+                    "retainedWorkspaceRefusal": retained_refusal,
+                });
+                events.write_all(format!("{event}\n").as_bytes()).await?;
+                events.flush().await?;
+            }
             return Err(Error::unavailable(message));
         }
         Ok(())
@@ -188,11 +197,11 @@ impl Controller {
     }
 
     async fn run(&self) -> Result<i32> {
+        let managed_native = std::env::var(MANAGED_NATIVE_RUN_ENV).is_ok_and(|value| value == "1");
         if let Ok(turn) = std::env::var("CAIRN_PROVIDER_TURN") {
-            let native = std::env::var(MANAGED_NATIVE_RUN_ENV).is_ok_and(|value| value == "1");
-            return self.run_turn(&turn, native).await;
+            return self.run_turn(&turn, managed_native).await;
         }
-        self.start().await?;
+        self.start(managed_native, &mut tokio::io::stdout()).await?;
         let output = self.output();
         let (output, status) = collect_completion(output, self.wait()).await;
         if let Err(error) = output {
@@ -229,7 +238,7 @@ impl Controller {
 
     async fn run_turn(&self, turn: &str, native: bool) -> Result<i32> {
         uuid(turn)?;
-        self.start().await?;
+        self.start(native, &mut tokio::io::stdout()).await?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
         let offset = self.wait_for_turn_start(&start_url, native).await?;
         // Keep collecting output while completion is pending. A provider can
@@ -1633,6 +1642,72 @@ mod physical_result_tests {
     }
 
     #[tokio::test]
+    async fn native_start_rejection_requires_definite_controller_evidence() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new()
+            .route(
+                "/uncertain",
+                post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "VM controller unavailable") }),
+            )
+            .route(
+                "/capacity",
+                post(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "error": crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/retained",
+                post(|| async {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "code": crate::native::RETAINED_WORKSPACE_UNAVAILABLE,
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        for (path, native, expected) in [
+            ("uncertain", true, None),
+            ("uncertain", false, Some((false, false))),
+            ("capacity", true, Some((true, false))),
+            ("retained", true, Some((false, true))),
+        ] {
+            let controller = Controller {
+                http: reqwest::Client::new(),
+                url: format!("http://{address}/{path}"),
+                token: "fixture".into(),
+            };
+            let mut events = Vec::new();
+            assert!(
+                controller
+                    .start(native, &mut events)
+                    .await
+                    .unwrap_err()
+                    .is_unavailable()
+            );
+            if let Some((capacity, retained)) = expected {
+                let event: Value = serde_json::from_slice(&events).unwrap();
+                assert_eq!(event["type"], "runner.start_rejected");
+                assert_eq!(event["nativePreparationRefusal"], capacity);
+                assert_eq!(event["retainedWorkspaceRefusal"], retained);
+            } else {
+                assert!(events.is_empty());
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn provider_turn_start_transport_timeout_is_a_controller_interruption() {
         use axum::{Router, routing::get, routing::post};
         use std::sync::Arc;
@@ -1747,7 +1822,10 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
 
-        controller.start().await.unwrap();
+        controller
+            .start(false, &mut tokio::io::sink())
+            .await
+            .unwrap();
         let url = format!("{}/turn/{}/start", controller.url, crate::config::id());
         let result = tokio::time::timeout(
             Duration::from_secs(5),

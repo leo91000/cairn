@@ -467,6 +467,9 @@ pub(super) fn continue_run(
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_state == Some(EnvironmentState::Expired)
         || run["environmentState"] == "expired";
+    if chat.session_restart_requested || (expired && run["retiredRestartPaused"] == true) {
+        db.restart_plugin_delivery_window(&chat.id, now())?;
+    }
     let confirmed_node = run["freshSessionWorkspaceNode"]
         .as_str()
         .filter(|_| chat.session_restart_requested);
