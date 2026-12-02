@@ -1269,9 +1269,22 @@ mod tests {
         service
             .store
             .transaction(move |db| {
-                db.put_node_fixture(&json!({
-                    "id": node_id, "capabilities": { "backend": "native" },
-                }))?;
+                let mut node = json!({
+                    "id": node_id, "runtimeId": crate::nodes::component_runtime(),
+                    "capabilities": { "backend": "native" },
+                });
+                db.put_node_fixture(&node)?;
+                crate::nodes::disk_capacity::report(
+                    db,
+                    &mut node,
+                    &json!({
+                        "protocol": 1, "capturedAt": now(),
+                        "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                        "stamp": { "bootId": "fixture", "bootMs": 0 },
+                        "retainedWorkspaceAttempts": {},
+                    }),
+                )?;
+                db.put_node_fixture(&node)?;
                 db.add_run_fixture(
                     &json!({
                         "id": run, "taskId": chat, "status": "failed", "trigger": "chat",

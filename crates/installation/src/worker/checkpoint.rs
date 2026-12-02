@@ -1136,18 +1136,25 @@ impl RunCheckpoint {
             .is_some_and(|id| self.provider_retry_reservation.as_deref() == Some(id))
     }
 
-    pub(super) fn has_confirmed_startup_retry(&self) -> bool {
+    pub(super) fn has_confirmed_startup_retry(
+        &self,
+        cause: Option<&crate::run_retry::Cause>,
+    ) -> bool {
         let Some(attempt) = self.runner_id() else {
             return false;
         };
+        let Some(cause) = cause.filter(|cause| {
+            cause.startup && self.retry_cause.as_ref().and_then(Option::as_ref) == Some(*cause)
+        }) else {
+            return false;
+        };
+        // Fixed-native session lookup runs before the next controller attempt is
+        // bound. Its reservation still belongs to the confirmed prior attempt.
         self.confirmed_startup_retry_attempt.as_deref() == Some(attempt)
-            && self.pending_paid_admission.as_ref().is_some_and(|paid| {
-                paid.attempt == attempt
-                    && paid.provider_cause.as_ref().is_some_and(|cause| {
-                        cause.startup
-                            && self.retry_cause.as_ref().and_then(Option::as_ref) == Some(cause)
-                    })
-            })
+            && (self.has_provider_retry_reservation()
+                || self.pending_paid_admission.as_ref().is_some_and(|paid| {
+                    paid.attempt == attempt && paid.provider_cause.as_ref() == Some(cause)
+                }))
     }
 
     pub fn has_controller_recovery_reservation(&self) -> bool {

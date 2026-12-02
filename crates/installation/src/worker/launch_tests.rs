@@ -1615,9 +1615,20 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
             running.status = RunStatus::Running;
             running.retry.as_mut().unwrap().next_attempt_at = None;
             saved.provider_failed = None;
-            saved.bind_paid_admission("retry-attempt", &running);
             Ok(running)
         })
+        .await
+        .unwrap();
+    execution.run["retry"] = serde_json::to_value(&running_retry.retry).unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    checkpoint
+        .update(|saved| saved.bind_paid_admission("retry-attempt", &running_retry))
         .await
         .unwrap();
     assert!(
