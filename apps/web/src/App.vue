@@ -120,6 +120,89 @@ watch(() => [state.installationRole, route.path], () => {
 }, { immediate: true })
 
 const configurationActions = computed(() => route.meta.configurationActions === true)
+const main = ref<HTMLElement>()
+let actionTouch: {
+  id: number
+  x: number
+  y: number
+  scrolling: boolean
+} | undefined
+
+// Keep scrolling available from the reserved action row as well as the editor.
+function scrollFromConfigurationWheel(event: WheelEvent) {
+  const scroller = main.value
+  if (!scroller || !event.deltaY || event.ctrlKey || event.shiftKey)
+    return
+
+  const distance = event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+    ? scroller.clientHeight
+    : event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 : 1
+  event.preventDefault()
+  scroller.scrollBy(0, event.deltaY * distance)
+}
+
+function scrollFromConfigurationKey(event: KeyboardEvent) {
+  const scroller = main.value
+  if (!scroller || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+    return
+
+  const page = scroller.clientHeight * 0.9
+  const distances: Record<string, number> = {
+    ArrowUp: -40,
+    ArrowDown: 40,
+    PageUp: -page,
+    PageDown: page,
+    Home: -scroller.scrollTop,
+    End: scroller.scrollHeight,
+  }
+  if (!Object.hasOwn(distances, event.key))
+    return
+
+  event.preventDefault()
+  scroller.scrollBy(0, distances[event.key]!)
+}
+
+function beginConfigurationSwipe(event: TouchEvent) {
+  const touch = event.touches.length === 1 ? event.touches[0] : undefined
+  actionTouch = touch
+    ? {
+        id: touch.identifier,
+        x: touch.clientX,
+        y: touch.clientY,
+        scrolling: false,
+      }
+    : undefined
+}
+
+function moveConfigurationSwipe(event: TouchEvent) {
+  const scroller = main.value
+  const touch = event.touches.length === 1 ? event.touches[0] : undefined
+  if (!scroller || !actionTouch || !touch || touch.identifier !== actionTouch.id || !event.cancelable)
+    return
+
+  const deltaY = actionTouch.y - touch.clientY
+  if (!actionTouch.scrolling) {
+    const horizontal = Math.abs(actionTouch.x - touch.clientX)
+    const vertical = Math.abs(deltaY)
+    if (Math.max(horizontal, vertical) < 8)
+      return
+    if (horizontal > vertical) {
+      actionTouch = undefined
+      return
+    }
+
+    actionTouch.scrolling = true
+  }
+
+  event.preventDefault()
+  scroller.scrollBy(0, deltaY)
+  actionTouch.y = touch.clientY
+}
+
+function endConfigurationSwipe() {
+  actionTouch = undefined
+}
+
 const filPage = computed(() => route.path === '/')
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
 const place = computed(() => filPage.value || route.path.startsWith('/chats') ? 0 : route.path.startsWith('/rules') ? 1 : atelierPaths.some(path => route.path.startsWith(path)) ? 2 : -1)
@@ -338,6 +421,7 @@ function openShortcuts() {
     </nav>
     <div :class="configurationActions ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'contents'">
       <main
+        ref="main"
         class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
         :class="{
           'page-fil': filPage,
@@ -401,7 +485,17 @@ function openShortcuts() {
           </component>
         </RouterView>
       </main>
-      <div v-if="configurationActions" id="coding-configuration-actions" class="mx-auto w-full max-w-340 shrink-0 px-9 tablet:px-6 phone:px-3" />
+      <div
+        v-if="configurationActions"
+        id="coding-configuration-actions"
+        class="mx-auto w-full max-w-340 shrink-0 px-9 tablet:px-6 phone:px-3"
+        @wheel="scrollFromConfigurationWheel"
+        @keydown="scrollFromConfigurationKey"
+        @touchstart.passive="beginConfigurationSwipe"
+        @touchmove="moveConfigurationSwipe"
+        @touchend="endConfigurationSwipe"
+        @touchcancel="endConfigurationSwipe"
+      />
     </div>
     <nav v-if="!reading" class="dock fixed bottom-[max(14px,env(safe-area-inset-bottom))] left-1/2 z-30 hidden -translate-x-1/2 items-center gap-1 rounded-full border border-line bg-surface/90 p-1.5 shadow-lift backdrop-blur-md phone:flex" aria-label="Quick navigation">
       <span v-if="place >= 0" class="dock-pill absolute left-1.5 top-1.5 h-13 w-19 rounded-full bg-hover" :style="{ transform: `translateX(${place * 80}px)` }" />

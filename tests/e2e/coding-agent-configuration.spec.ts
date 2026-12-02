@@ -5,6 +5,7 @@ import {
   expectSingleScroll,
   expectUncovered,
   grantFullAccess,
+  isolatedWorkspaceTest,
   openAgentSection,
   signIn,
   test,
@@ -290,4 +291,76 @@ test('pressing the exposed part of a setting reset at the scroll edge activates 
   expect(await reset.evaluate((element, { x, y }) => element.contains(document.elementFromPoint(x, y)), point)).toBe(true)
   await page.mouse.up()
   await expect(field).toHaveValue('')
+})
+
+isolatedWorkspaceTest.describe('desktop configuration actions', () => {
+  isolatedWorkspaceTest.use({ viewport: { width: 900, height: 720 }, isMobile: false, hasTouch: false })
+
+  isolatedWorkspaceTest('wheel and navigation keys scroll the editor from the save row', async ({ page, workspace }) => {
+    await save(workspace, 'model_context_window = 200000\n')
+    const agent = await workspace.api('/api/agents', 'POST', {
+      name: 'Configuration navigation',
+      provider: 'codex',
+      model: '',
+      reasoning: '',
+    })
+
+    for (const [path, value] of [
+      ['/settings/coding-agents/codex', '1000000'],
+      [`/agents/${agent.id}/configuration/codex`, '900000'],
+    ] as const) {
+      await page.goto(workspacePath(path))
+      await page.getByLabel('Context window', { exact: true }).fill(value)
+      const button = page.getByRole('button', { name: 'Save configuration', exact: true })
+      await expect(button).toBeEnabled()
+      const scroller = page.locator('main')
+      const scrollTop = () => scroller.evaluate(element => element.scrollTop)
+      const scrollToMiddle = () => scroller.evaluate(element => element.scrollTo(0, 500))
+
+      await scrollToMiddle()
+      await button.hover()
+      await page.mouse.wheel(0, 164)
+      await expect.poll(scrollTop).toBeGreaterThan(500)
+
+      await button.focus()
+      for (const key of ['PageDown', 'ArrowDown']) {
+        await scrollToMiddle()
+        await page.keyboard.press(key)
+        await expect.poll(scrollTop).toBeGreaterThan(500)
+        await expect(button).toBeFocused()
+      }
+
+      await page.keyboard.press('Enter')
+      await expect(page.getByText('All changes saved', { exact: true })).toBeVisible()
+    }
+  })
+})
+
+isolatedWorkspaceTest.describe('touch configuration actions', () => {
+  isolatedWorkspaceTest.use({ viewport: { width: 360, height: 640 }, isMobile: true, hasTouch: true })
+  isolatedWorkspaceTest.skip(({ browserName }) => browserName !== 'chromium', 'Native swipe injection uses Chromium CDP.')
+
+  isolatedWorkspaceTest('a swipe beginning on Save scrolls without activating it', async ({ page, workspace }) => {
+    await save(workspace, 'model_context_window = 200000\n')
+    await page.goto(workspacePath('/settings/coding-agents/codex'))
+    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    const button = page.getByRole('button', { name: 'Save configuration', exact: true })
+    await expect(button).toBeEnabled()
+    const scroller = page.locator('main')
+    await scroller.evaluate(element => element.scrollTo(0, 500))
+    const bounds = (await button.boundingBox())!
+    const x = bounds.x + bounds.width / 2
+    const y = bounds.y + bounds.height / 2
+    const input = await page.context().newCDPSession(page)
+
+    await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+    for (let distance = 15; distance <= 120; distance += 15)
+      await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - distance }] })
+    await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+
+    await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(500)
+    await expect(button).toBeEnabled()
+    await button.tap()
+    await expect(page.getByText('All changes saved', { exact: true })).toBeVisible()
+  })
 })
