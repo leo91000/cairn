@@ -1,4 +1,4 @@
-"""Unprivileged checks of native exit records and retained health observations."""
+"""Unprivileged checks of native exit records and health observations."""
 import ast
 import http.client
 import http.server
@@ -274,6 +274,30 @@ class RunningLocalStorageTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'Timed out waiting for native runtime evidence'):
                 runtime.running_local_storage(api, 'run')
         api.assert_called_once_with('/disks/run/storage-status')
+
+
+class ReadyControllerHealthTest(unittest.TestCase):
+    def test_waits_for_the_first_fresh_native_mode_snapshot_after_restart(self):
+        pending = dict(backend='native', status='ok', telemetryAgeMs=0, nativeMode=dict(status='pending'))
+        observations = [
+            dict(backend='native', status='degraded', telemetryAgeMs=None),
+            dict(backend='native', status='degraded', telemetryAgeMs=None),
+            dict(backend='native', status='degraded', nativeMode=dict(status='applied')),
+            dict(backend='native', status='ok', nativeMode={}),
+            pending,
+        ]
+        api = Mock(side_effect=observations)
+        with patch.object(runtime.time, 'sleep'):
+            snapshot = runtime.ready_controller_health(api)
+        self.assertIs(snapshot, pending)
+        self.assertEqual(snapshot['nativeMode']['status'], 'pending')
+        self.assertEqual(api.call_args_list, [call('/health', method='GET')] * len(observations))
+
+    def test_returns_first_complete_snapshot_even_if_its_mode_is_unexpected(self):
+        applied = dict(backend='native', status='ok', nativeMode=dict(status='applied'))
+        api = Mock(return_value=applied)
+        self.assertIs(runtime.ready_controller_health(api), applied)
+        api.assert_called_once_with('/health', method='GET')
 
 
 class RetainedHealthTest(unittest.TestCase):
