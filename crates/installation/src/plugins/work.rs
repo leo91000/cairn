@@ -1291,6 +1291,7 @@ mod tests {
     enum InventoryTiming {
         TimeoutObserved,
         TimeoutMissed,
+        HumanInputAfterMissedTimeout,
         ResolvedBeforeTimeout,
     }
 
@@ -1302,6 +1303,11 @@ mod tests {
     #[tokio::test]
     async fn late_inventory_cannot_release_a_wait_when_the_scheduler_missed_the_deadline() {
         assert_inventory_wait(InventoryTiming::TimeoutMissed).await;
+    }
+
+    #[tokio::test]
+    async fn human_input_preserves_a_missed_plugin_inventory_timeout() {
+        assert_inventory_wait(InventoryTiming::HumanInputAfterMissedTimeout).await;
     }
 
     #[tokio::test]
@@ -1387,6 +1393,16 @@ mod tests {
                         db, &conversation, &run
                     )?);
                     assert!(!crate::chats::turn_held(db, &chat, &run)?);
+                    if timing == InventoryTiming::HumanInputAfterMissedTimeout {
+                        let human = crate::chats::send_as_in(
+                            db,
+                            &chat,
+                            json!({ "id": id(), "text": "Continue from here" }),
+                            &crate::native::policy::Origin::Human("fixture-account".into()),
+                        )?;
+                        assert_eq!(human["status"], "queued");
+                        assert!(db.conversation(&chat)?.unwrap().paused);
+                    }
                     if timely {
                         assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
                         expire_wait(db)?;

@@ -867,6 +867,12 @@ pub(crate) fn continue_plugin_queue_with_new_input(db: &Db<'_>, chat: &Conversat
     if chat.environment_state.is_some() || crate::chats::turn_held(db, &chat.id, run)? {
         return Ok(());
     }
+    if !wait.resolved_before_deadline && queued_plugin_inventory_pause(db, &chat.id, run)? {
+        // Sending during a missed timeout must preserve the same pause as a
+        // scheduler that already observed it.
+        crate::chats::pause_in(db, &chat.id, true)?;
+        return Ok(());
+    }
 
     clear_queued_plugin_inventory_wait(db, &chat.id)?;
     db.set_retained_plugin_offer_pause(&chat.id, run, false)
