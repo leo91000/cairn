@@ -336,8 +336,11 @@ describe('native CI dependency setup', () => {
     'https://azure.archive.ubuntu.com',
   )
   const eastRunnerMirrors = westRunnerMirrors.replace('us-west-2', 'us-east-1')
+  const westMirrorWithoutPriority = 'http://us-west-2.ec2.archive.ubuntu.com/ubuntu\r\n'
+  const azureMirrorWithoutPriority = 'https://azure.archive.ubuntu.com/ubuntu\r\n'
   it.each([
     ['github-hosted', 'native', westRunnerMirrors, azureRunnerMirrors],
+    ['github-hosted', 'native', westMirrorWithoutPriority, azureMirrorWithoutPriority],
     ['github-hosted', 'native', eastRunnerMirrors, eastRunnerMirrors],
     ['github-hosted', 'android-network', westRunnerMirrors, westRunnerMirrors],
     ['self-hosted', 'native', westRunnerMirrors, westRunnerMirrors],

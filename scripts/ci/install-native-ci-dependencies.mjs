@@ -68,7 +68,7 @@ setsid bash -c '
   exec 3>&- 4<&-
   # Use Azure HTTPS for the stalled West EC2 route. Keep the runner mirror
   # priorities and signed source definitions under the owned update deadline.
-  mirror_pattern="^https?://us-west-2\.ec2\.archive\.ubuntu\.com/ubuntu(/?)([[:blank:]]|\r?$)"
+  mirror_pattern="^https?://us-west-2\.ec2\.archive\.ubuntu\.com/ubuntu(/?)([[:space:]]|$)"
   if [ -n "$mirror_list" ] && [ -f "$mirror_list" ] && grep -Eq "$mirror_pattern" -- "$mirror_list"; then
     sed -E -i -e "s~$mirror_pattern~https://azure.archive.ubuntu.com/ubuntu\1\2~" -- "$mirror_list" || exit $?
   fi
