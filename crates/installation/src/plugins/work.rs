@@ -1287,8 +1287,29 @@ mod tests {
         (context, args)
     }
 
+    #[derive(PartialEq, Eq)]
+    enum InventoryTiming {
+        TimeoutObserved,
+        TimeoutMissed,
+        ResolvedBeforeTimeout,
+    }
+
     #[tokio::test]
     async fn later_plugin_input_preserves_an_expired_inventory_pause() {
+        assert_inventory_wait(InventoryTiming::TimeoutObserved).await;
+    }
+
+    #[tokio::test]
+    async fn late_inventory_cannot_release_a_wait_when_the_scheduler_missed_the_deadline() {
+        assert_inventory_wait(InventoryTiming::TimeoutMissed).await;
+    }
+
+    #[tokio::test]
+    async fn timely_inventory_allows_prepared_input_to_launch_after_the_deadline() {
+        assert_inventory_wait(InventoryTiming::ResolvedBeforeTimeout).await;
+    }
+
+    async fn assert_inventory_wait(timing: InventoryTiming) {
         let root = tempfile::tempdir().unwrap();
         let service = Service::new(crate::common::config(root.path()))
             .await
@@ -1332,17 +1353,26 @@ mod tests {
         context.event["payload"]["id"] = json!("while-inventory-unavailable");
         let older = submit(&service, &context, &args).await.unwrap();
         let older = text(&older, "messageId").to_owned();
+        let timely = timing == InventoryTiming::ResolvedBeforeTimeout;
         service
             .store
             .transaction({
-                let chat = chat.clone();
+                let (chat, older) = (chat.clone(), older.clone());
                 move |db| {
                     let key = format!("plugin-retained-inventory:{chat}");
-                    let mut wait = db.kv(&key)?.unwrap();
-                    wait["deadlineAt"] = json!(0);
-                    db.set(&key, &wait, None)?;
-                    assert!(crate::chats::next_queued(db, &chat)?.is_none());
-                    assert!(db.conversation(&chat)?.unwrap().paused);
+                    let expire_wait = |db: &Db<'_>| -> Result<()> {
+                        let mut wait = db.kv(&key)?.unwrap();
+                        wait["deadlineAt"] = json!(now() - 1_000);
+                        db.set(&key, &wait, None)
+                    };
+                    if !timely {
+                        expire_wait(db)?;
+                    }
+                    let scheduler_observed_timeout = timing == InventoryTiming::TimeoutObserved;
+                    if scheduler_observed_timeout {
+                        assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                    }
+                    assert_eq!(db.conversation(&chat)?.unwrap().paused, scheduler_observed_timeout);
 
                     let mut node = db.node_boundary(&node)?.unwrap();
                     crate::nodes::disk_capacity::report(db, &mut node, &json!({
@@ -1357,12 +1387,26 @@ mod tests {
                         db, &conversation, &run
                     )?);
                     assert!(!crate::chats::turn_held(db, &chat, &run)?);
+                    if timely {
+                        assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
+                        expire_wait(db)?;
+                        assert!(!crate::conversation_lifecycle::queued_plugin_input_waits_for_inventory(
+                            db, &conversation, &older, true,
+                        )?);
+                        assert!(db.kv(&key)?.is_none());
+                    } else {
+                        assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                        assert!(db.conversation(&chat)?.unwrap().paused);
+                    }
                     Ok(())
                 }
             })
             .await
             .unwrap();
 
+        if timely {
+            return;
+        }
         context.event["payload"]["id"] = json!("after-inventory-timeout");
         let later = submit(&service, &context, &args).await.unwrap();
         assert_eq!(later["chatId"], chat);

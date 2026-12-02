@@ -722,6 +722,8 @@ struct PendingPluginInventory {
     finished_at: Option<i64>,
     #[serde(default)]
     deadline_at: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resolved_before_deadline: bool,
     message_ids: Vec<String>,
 }
 
@@ -736,6 +738,18 @@ fn pending_plugin_inventory(db: &Db<'_>, chat_id: &str) -> Result<Option<Pending
         .map(serde_json::from_value)
         .transpose()
         .map_err(Into::into)
+}
+
+fn save_pending_plugin_inventory(
+    db: &Db<'_>,
+    chat_id: &str,
+    wait: &PendingPluginInventory,
+) -> Result<()> {
+    db.set(
+        &queued_plugin_inventory_key(chat_id),
+        &serde_json::to_value(wait)?,
+        None,
+    )
 }
 
 pub(crate) fn record_queued_plugin_inventory_wait(
@@ -769,13 +783,10 @@ pub(crate) fn record_queued_plugin_inventory_wait(
         run_id: text(run, "id").to_owned(),
         finished_at: run["finishedAt"].as_i64(),
         deadline_at,
+        resolved_before_deadline: false,
         message_ids,
     };
-    db.set(
-        &queued_plugin_inventory_key(chat_id),
-        &serde_json::to_value(wait)?,
-        None,
-    )?;
+    save_pending_plugin_inventory(db, chat_id, &wait)?;
     Ok(deadline_at <= time)
 }
 
@@ -869,7 +880,7 @@ pub(crate) fn queued_plugin_input_waits_for_inventory(
     message_id: &str,
     starting_turn: bool,
 ) -> Result<bool> {
-    let Some(wait) = pending_plugin_inventory(db, &chat.id)? else {
+    let Some(mut wait) = pending_plugin_inventory(db, &chat.id)? else {
         return Ok(false);
     };
     if !wait.message_ids.iter().any(|id| id == message_id) {
@@ -885,17 +896,26 @@ pub(crate) fn queued_plugin_input_waits_for_inventory(
             clear_queued_plugin_inventory_wait(db, &chat.id)?;
             return Ok(true);
         }
-        if retained_session_verification_pending(db, chat, run)? {
-            if wait.deadline_at <= now() && !chat.paused {
-                // Keep the queued input visible for an explicit decision.
-                // An unavailable controller cannot authorize a recovery.
+        let pending = retained_session_verification_pending(db, chat, run)?;
+        if pending && wait.resolved_before_deadline {
+            wait.resolved_before_deadline = false;
+            save_pending_plugin_inventory(db, &chat.id, &wait)?;
+        }
+        let expired = !wait.resolved_before_deadline && wait.deadline_at <= now();
+        if expired || pending {
+            if expired && !chat.paused {
+                // Publish a missed timeout before considering the late result.
                 crate::chats::pause_in(db, &chat.id, true)?;
             }
             return Ok(true);
         }
+        if !starting_turn && !wait.resolved_before_deadline {
+            // Carry the timely decision through snapshot preparation. The
+            // launch transaction still checks that inventory is conclusive.
+            wait.resolved_before_deadline = true;
+            save_pending_plugin_inventory(db, &chat.id, &wait)?;
+        }
     }
-    // Keep an expired observation through snapshot preparation. A report that
-    // arrives before the launch transaction can still resolve the wait.
     if starting_turn {
         clear_queued_plugin_inventory_wait(db, &chat.id)?;
     }
