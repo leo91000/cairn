@@ -977,6 +977,28 @@ pub(crate) enum QueuedPluginInventory {
     WorkspaceAbsent,
 }
 
+fn requires_retained_workspace(db: &Db<'_>, run: &Value) -> Result<bool> {
+    Ok(run["freshSessionWorkspaceNode"].is_string()
+        || run["freshSessionWorkspaceAttempt"].is_string()
+        || crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "id"))?.is_some_and(
+            |checkpoint| {
+                checkpoint.required_native_workspace_node.is_some()
+                    || checkpoint.required_native_workspace_attempt.is_some()
+            },
+        ))
+}
+
+pub(crate) fn required_retained_workspace_absent(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+) -> Result<bool> {
+    Ok(matches!(
+        retained_session_inventory_resolution(db, chat, run)?,
+        Some(RetainedInventoryResolution::WorkspaceAbsent { .. })
+    ) && requires_retained_workspace(db, run)?)
+}
+
 fn absent_workspace_admission(
     db: &Db<'_>,
     chat: &Conversation,
@@ -985,15 +1007,7 @@ fn absent_workspace_admission(
 ) -> Result<QueuedPluginInventory> {
     use QueuedPluginInventory::*;
 
-    let required_workspace = run["freshSessionWorkspaceNode"].is_string()
-        || run["freshSessionWorkspaceAttempt"].is_string()
-        || crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "id"))?.is_some_and(
-            |checkpoint| {
-                checkpoint.required_native_workspace_node.is_some()
-                    || checkpoint.required_native_workspace_attempt.is_some()
-            },
-        );
-    if required_workspace {
+    if requires_retained_workspace(db, run)? {
         // A verified absence cannot release an explicit requirement.
         crate::chats::pause_in(db, &chat.id, true)?;
         return Ok(Hold);

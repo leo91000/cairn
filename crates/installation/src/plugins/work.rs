@@ -339,6 +339,11 @@ fn held_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<HeldTurn> {
     let run_id = text(run, "id");
     let message_held =
         crate::chats::turn_held(db, chat_id, run)? && !crate::chats::turn_returned(db, run_id)?;
+    if message_held
+        && crate::conversation_lifecycle::required_retained_workspace_absent(db, &chat, run)?
+    {
+        return Ok(HeldTurn::Pause);
+    }
     if (chat.paused || message_held)
         && let Some(state) = db
             .run_state(run_id)?
@@ -1429,6 +1434,92 @@ mod tests {
     #[tokio::test]
     async fn scheduler_holds_input_written_before_the_failed_turn_finished() {
         assert_inventory_wait(InventoryTiming::SchedulerOlderInputWithEmptyInventory).await;
+    }
+
+    #[tokio::test]
+    async fn plugin_retry_holds_when_the_required_native_workspace_is_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let (mut context, args) = plugin_queue_fixture(&service).await;
+        let first = submit(&service, &context, &args).await.unwrap();
+        let chat = text(&first, "chatId").to_owned();
+        let initial = text(&first, "messageId").to_owned();
+        let (run, node, source, refused) = (id(), id(), id(), id());
+        service.store.transaction({
+            let (chat, initial, run) = (chat.clone(), initial.clone(), run.clone());
+            let source = source.clone();
+            move |db| {
+                db.put_node_fixture(&json!({
+                    "id": node, "runtimeId": crate::nodes::component_runtime(),
+                    "capabilities": { "backend": "native" },
+                }))?;
+                let failure_time = now() - 120_000;
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": chat, "status": "failed", "trigger": "chat",
+                    "startedAt": failure_time - 1_000, "finishedAt": failure_time,
+                    "executionBackend": "native", "nodeId": node,
+                    "error": "The original native workspace generation has changed.",
+                    "snapshot": {"agent": {"provider": "codex"}},
+                    "chatExecution": {"messageId": initial},
+                }), None)?;
+                db.save_checkpoint_boundary(&run, &json!({
+                    "runnerId": refused, "launched": true, "launchedTurn": initial,
+                    "startRejected": true, "retainedWorkspaceRefused": true,
+                    "requiredNativeWorkspaceNode": node, "requiredNativeWorkspaceAttempt": source,
+                    "confirmedRetainedStartup": { "attemptId": id(), "messageId": initial, "workspaceAttempt": source },
+                }))?;
+                db.0.execute(
+                    "UPDATE chat_messages SET created_at=? WHERE id=? AND chat_id=?",
+                    rusqlite::params![failure_time - 2_000, initial, chat],
+                )?;
+                let queued = db.conversation_message(&chat, &initial)?.unwrap();
+                let digest = crate::conversation_writers::entry_digest(&queued)?;
+                db.update_run_boundary(&run, &json!({ "chatMessageDigest": digest }))?;
+                let mut row = db.conversation_boundary(&chat)?.unwrap();
+                row["runId"] = json!(run);
+                db.save_conversation_boundary(&row)?;
+                let mut node = db.node_boundary(&node)?.unwrap();
+                crate::nodes::disk_capacity::report(db, &mut node, &json!({
+                    "protocol": 1, "capturedAt": now(),
+                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                    "stamp": {"bootId": "fixture", "bootMs": 5},
+                    "retainedWorkspaceAttempts": {},
+                }))?;
+                db.put_node_fixture(&node)?;
+                let ended = db.run(&run)?.unwrap();
+                assert!(crate::nodes::disk_capacity::retained_inventory_resolution(db, &node, &ended)?.is_some());
+                assert!(crate::chats::turn_held(db, &chat, &ended)?);
+                assert!(crate::worker::control::has_saved_work_resume(db, &ended, &db.run_state(&run)?.unwrap())?);
+                Ok(())
+            }
+        }).await.unwrap();
+        context.event["payload"]["id"] = json!("follow-up-after-absent-workspace");
+        let next = submit(&service, &context, &args).await.unwrap();
+        assert_eq!(next["chatId"], chat);
+        service
+            .store
+            .read(move |db| {
+                assert_eq!(db.run_state(&run)?.unwrap().status, RunStatus::Failed);
+                let checkpoint =
+                    crate::worker::checkpoint::RunCheckpoint::load_in(db, &run)?.unwrap();
+                assert_eq!(checkpoint.required_native_workspace_attempt, Some(source));
+                assert!(db.conversation(&chat)?.unwrap().paused);
+                assert_eq!(
+                    db.conversation_message(&chat, &initial)?.unwrap().status,
+                    cairn_contracts::MessageStatus::Queued
+                );
+                assert_eq!(
+                    db.conversation_message(&chat, text(&next, "messageId"))?
+                        .unwrap()
+                        .status,
+                    cairn_contracts::MessageStatus::Queued
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     async fn assert_inventory_wait(timing: InventoryTiming) {
