@@ -48,14 +48,16 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
     let path = request.uri().path().to_owned();
     let method = request.method().as_str().to_owned();
     if path == "/health" && method == "GET" {
+        if request.uri().query() == Some(crate::native::HEALTH_NATIVE_CAPACITY_QUERY) {
+            return Ok(Json(controller.heartbeat_health().await).into_response());
+        }
         let mut health = controller.health().await;
-        if request.uri().query() != Some(crate::native::HEALTH_WORKSPACE_INVENTORY_QUERY)
-            && let Some(capacity) = health
-                .get_mut("nativeDiskCapacity")
-                .and_then(Value::as_object_mut)
+        if let Some(capacity) = health
+            .get_mut("nativeDiskCapacity")
+            .and_then(Value::as_object_mut)
         {
-            // Installed host probes decode at most 64 KiB. Only an opted-in
-            // reader needs the potentially large retained owner inventory.
+            // Legacy host probes decode at most 64 KiB. Only a negotiated
+            // heartbeat needs the potentially large retained owner inventory.
             for key in [
                 "retainedWorkspaceAttempts",
                 "unverifiedRetainedWorkspaces",

@@ -25,6 +25,7 @@ pub(super) const CODEX_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const CODEX_CLOSE_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_STOP_WAIT_REASON: &str = "Waiting for the previous VM to stop.";
 const CONTROLLER_CAPACITY_RETRY_MS: i64 = 30_000;
+const MEASUREMENT_RETRY_MS: i64 = 1_000; // One worker scheduling tick.
 
 /// Executes a run, records how it ended and releases what it held once its
 /// process is confirmed stopped.
@@ -509,6 +510,13 @@ async fn record_failure_for_revision(
     let summary = run_output::redact(&error.message, sensitive);
     let unavailable = error.is_unavailable();
     let capacity = crate::nodes::placement::is_no_capacity(error);
+    let capacity_retry_ms = if error.code.as_deref()
+        == Some(crate::nodes::placement::RECLAMATION_MEASUREMENT_PENDING)
+    {
+        MEASUREMENT_RETRY_MS
+    } else {
+        CONTROLLER_CAPACITY_RETRY_MS
+    };
     let cancel = cancel.clone();
     let shutdown = s.shutdown.clone();
     let capacity_detail = error.message.clone();
@@ -550,7 +558,7 @@ async fn record_failure_for_revision(
                         saved.pending_paid_admission = Some(paid);
                     }
                 }
-                saved.capacity_retry_at = Some(now() + CONTROLLER_CAPACITY_RETRY_MS);
+                saved.capacity_retry_at = Some(now() + capacity_retry_ms);
                 // Capacity can fail before the first reservation. An
                 // isolated plan alone owns no runner to fence.
                 let before_first_attempt = capacity && saved.before_first_attempt(db, &run)?;

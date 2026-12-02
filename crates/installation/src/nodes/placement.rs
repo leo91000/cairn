@@ -969,6 +969,7 @@ impl Snapshot {
 
 /// Starts every message for a conversation no authorized node can take now.
 pub const NO_CAPACITY: &str = "No authorized node";
+pub(crate) const RECLAMATION_MEASUREMENT_PENDING: &str = "native_reclamation_measurement_pending";
 
 /// Whether `error` means the conversation only has to wait for a node to have room.
 pub fn is_no_capacity(error: &Error) -> bool {
@@ -1139,6 +1140,7 @@ impl PreparationCapacity {
 enum Pressure {
     InspectPreparation,
     Waiting(String),
+    Measuring(String),
     Reclaim {
         node: String,
         name: String,
@@ -1149,16 +1151,21 @@ enum Pressure {
 impl Pressure {
     fn wait(&self) -> Error {
         let node = match self {
-            Self::Waiting(name) | Self::Reclaim { name, .. } => name,
+            Self::Waiting(name) | Self::Measuring(name) | Self::Reclaim { name, .. } => name,
             Self::InspectPreparation => {
                 return Error::unavailable(format!(
                     "{NO_CAPACITY} can take this work before its preparation is measured."
                 ));
             }
         };
-        Error::unavailable(format!(
+        let message = format!(
             "{NO_CAPACITY} can take this work while {node} measures or reclaims inactive environments."
-        ))
+        );
+        if matches!(self, Self::Measuring(_)) {
+            Error::coded(503, RECLAMATION_MEASUREMENT_PENDING, message)
+        } else {
+            Error::unavailable(message)
+        }
     }
 }
 
@@ -1487,8 +1494,17 @@ impl Snapshot {
                     .get(request.run_id())
                     .is_some_and(|bytes| *bytes >= needed)
             {
-                if super::disk_capacity::wait_for_measurement(db, id)? {
-                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                // Refreshing this proof must leave the victim prefix requested
+                // if a previous resume measurement could not cover admission.
+                if super::disk_capacity::wait_for_measurement(
+                    db,
+                    id,
+                    request.run_id(),
+                    true,
+                    &[request.run_id()],
+                    1,
+                )? {
+                    return Ok(Some(Pressure::Measuring(text(node, "name").to_owned())));
                 }
                 continue;
             }
@@ -1558,6 +1574,7 @@ impl Snapshot {
             let required_prefix = peak_needed.max(reclaim_shortfall);
 
             let mut victims = Vec::new();
+            let mut measurement_candidates = Vec::new();
             let mut measured = 0u64;
             let mut possible = 0u64;
             let mut oldest_unmeasured = None;
@@ -1603,6 +1620,7 @@ impl Snapshot {
                 });
                 if let Some(proof) = proof {
                     let bytes = proof.bytes.min(*retained);
+                    measurement_candidates.push((item.clone(), bytes));
                     if bytes > 0 {
                         measured = measured.saturating_add(bytes);
                         victims.push((item, bytes));
@@ -1610,6 +1628,17 @@ impl Snapshot {
                 } else if (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
                     && attempts().any(released)
                 {
+                    let estimate = pressure.measurement_estimates.get(run).filter(|proof| {
+                        super::disk_capacity::matches_retained_generation(
+                            attempts(),
+                            id,
+                            &proof.attempt_id,
+                        )
+                    });
+                    measurement_candidates.push((
+                        item.clone(),
+                        estimate.map_or(*retained, |proof| proof.bytes.min(*retained)),
+                    ));
                     possible = possible.saturating_add(*retained);
                     oldest_unmeasured =
                         Some(oldest_unmeasured.map_or_else(
@@ -1643,10 +1672,30 @@ impl Snapshot {
                 .as_ref()
                 .is_some_and(|unknown| prefix_end.is_none_or(|end| unknown < end))
             {
-                if measured.saturating_add(possible) >= required_prefix
-                    && super::disk_capacity::wait_for_measurement(db, id)?
-                {
-                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                if measured.saturating_add(possible) >= required_prefix {
+                    measurement_candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                    let mut remaining = required_prefix;
+                    let mut needed = 0;
+                    let runs: Vec<_> = measurement_candidates
+                        .iter()
+                        .map(|((_, run), bytes)| {
+                            if remaining > 0 {
+                                needed += 1;
+                                remaining = remaining.saturating_sub(*bytes);
+                            }
+                            run.as_str()
+                        })
+                        .collect();
+                    if super::disk_capacity::wait_for_measurement(
+                        db,
+                        id,
+                        request.run_id(),
+                        false,
+                        &runs,
+                        needed,
+                    )? {
+                        return Ok(Some(Pressure::Measuring(text(node, "name").to_owned())));
+                    }
                 }
                 continue;
             }
@@ -1810,7 +1859,7 @@ pub async fn check(s: &Service, run: &Value) -> Result<()> {
         })
         .await?;
     match pressure {
-        Some(wait @ Pressure::Waiting(_)) => Err(wait.wait()),
+        Some(wait @ (Pressure::Waiting(_) | Pressure::Measuring(_))) => Err(wait.wait()),
         Some(Pressure::Reclaim { .. } | Pressure::InspectPreparation) => Ok(()),
         None => ready,
     }
@@ -3120,6 +3169,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_automatic_target_withdraws_its_hint_without_restarting_measurement() {
+        use super::super::disk_capacity::{
+            MEASUREMENT_ADMISSION, request_extended_report, wait_for_measurement,
+        };
+        use crate::config::id;
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let queued = id();
+                let unavailable = id();
+                let another = id();
+                let oldest = id();
+                db.add_run_fixture(
+                    &json!({"id": queued, "taskId": id(), "status": "queued"}),
+                    None,
+                )?;
+                db.update_run_placement(
+                    &queued,
+                    super::super::run_placement::PlacementChanges {
+                        target_node_id: Some(Some(unavailable.clone())),
+                        ..Default::default()
+                    },
+                )?;
+                let candidates = [oldest.as_str()];
+                assert!(wait_for_measurement(
+                    db,
+                    &unavailable,
+                    &queued,
+                    false,
+                    &candidates,
+                    1
+                )?);
+                assert_eq!(
+                    request_extended_report(db, &unavailable)?["reclaimableMeasurementRuns"],
+                    json!([oldest])
+                );
+                let mut admission = db.run(&queued)?.unwrap()[MEASUREMENT_ADMISSION].clone();
+                admission["waitUntil"] = 0.into();
+                db.update_run_boundary(&queued, &json!({(MEASUREMENT_ADMISSION): admission}))?;
+                let run = db.run(&queued)?.unwrap();
+                let automatic = without_stale_target(db, &run)?.unwrap();
+                assert!(automatic["targetNodeId"].is_null());
+                assert_eq!(
+                    request_extended_report(db, &unavailable)?["reclaimableMeasurementRuns"],
+                    json!([])
+                );
+                assert!(!wait_for_measurement(
+                    db,
+                    &another,
+                    &queued,
+                    false,
+                    &candidates,
+                    1
+                )?);
+                assert_eq!(db.run(&queued)?.unwrap()[MEASUREMENT_ADMISSION], admission);
+                assert_eq!(
+                    request_extended_report(db, &another)?["reclaimableMeasurementRuns"],
+                    json!([oldest])
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn newer_telemetry_during_cleanup_honors_the_original_fallback_deadline() {
         cleanup_fallback_until_measured(true).await;
     }
@@ -3327,8 +3443,11 @@ mod tests {
                     "createdAt": stamp - 10, "releasedAt": stamp - 5,
                 }))?;
                 let run = json!({
-                    "id": queued, "resources": {"diskMiB":40 * 1024}, "snapshot": {"agent": {"access": {"backend": "native"}}},
+                    "id": queued, "taskId": id(), "status": "queued",
+                    "resources": {"diskMiB":40 * 1024}, "snapshot": {"agent": {"access": {"backend": "native"}}},
                 });
+                db.add_run_fixture(&run, None)?;
+                let run = db.run(&queued)?.unwrap();
                 let mut snapshot = Snapshot {
                     access: json!({"backend": "native", "nodes": [&primary, &fallback, &higher_priority]}),
                     priorities: vec![json!(primary), json!(fallback)],
@@ -3361,6 +3480,98 @@ mod tests {
                 let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
                 let ready = snapshot.select(db, &request, true)?;
                 assert_eq!(ready.node["id"], fallback);
+                db.0.execute_batch("SAVEPOINT prioritized_measurement")?;
+                let original_capacity = snapshot.nodes[0]["diskCapacity"].clone();
+                let mut partial = measured.clone();
+                partial.stamp = Some(pressure_sample.stamp.clone());
+                partial.staging = Some(staging);
+                partial.measuring_reclaimable = true;
+                partial.reclaimable.insert(busy.clone(), pressure_sample.reclaimable[&busy].clone());
+                publish(&mut snapshot.nodes[0], &mut partial)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Measuring(primary.clone())),
+                );
+                let reply = super::super::disk_capacity::request_extended_report(db, &primary)?;
+                assert_eq!(reply["reclaimableMeasurementRuns"], json!([oldest, newer]));
+                let measurement_key = format!("native-capacity-measurements:{primary}");
+                db.remove("native-capacity-measurements", &measurement_key)?;
+
+                // A proof for the newer workspace cannot replace the unknown oldest one.
+                let mut partial = measured.clone();
+                partial.free_bytes = 30 * 1024 * MIB;
+                partial.stamp = Some(pressure_sample.stamp.clone());
+                partial.staging = Some(staging);
+                partial.can_measure_reclaimable = true;
+                partial.reclaimable.insert(newer.clone(), pressure_sample.reclaimable[&newer].clone());
+                publish(&mut snapshot.nodes[0], &mut partial)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Measuring(primary.clone())),
+                );
+                let reply = super::super::disk_capacity::request_extended_report(db, &primary)?;
+                assert_eq!(reply["reclaimableMeasurementRuns"], json!([oldest]));
+                let deadline = db.run(&queued)?.unwrap()[super::super::disk_capacity::MEASUREMENT_ADMISSION]["waitUntil"].clone();
+
+                // When the first measurement falls short, expand the prefix within the same wait.
+                let mut partial = measured.clone();
+                partial.free_bytes = 30 * 1024 * MIB;
+                partial.stamp = Some(pressure_sample.stamp.clone());
+                partial.staging = Some(staging);
+                partial.can_measure_reclaimable = true;
+                let mut footprint = pressure_sample.reclaimable[&oldest].clone();
+                footprint.bytes = 1024 * MIB;
+                partial.reclaimable.insert(oldest.clone(), footprint);
+                publish(&mut snapshot.nodes[0], &mut partial)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Measuring(primary.clone())),
+                );
+                assert_eq!(db.run(&queued)?.unwrap()[super::super::disk_capacity::MEASUREMENT_ADMISSION]["waitUntil"], deadline);
+                let reply = super::super::disk_capacity::request_extended_report(db, &primary)?;
+                assert_eq!(reply["reclaimableMeasurementRuns"], json!([oldest, newer]));
+                // Alternating fresh proofs still extend the scan past both small footprints.
+                let extra = id();
+                let activity = stamp - crate::conversation_lifecycle::DAY;
+                db.add_run_fixture(&json!({
+                    "id": extra, "taskId": id(), "trigger": "chat", "status": "succeeded",
+                    "createdAt": activity, "finishedAt": activity, "nodeId": primary,
+                }), None)?;
+                db.update_run_placement(
+                    &extra,
+                    super::super::run_placement::PlacementChanges {
+                        node_id: Some(Some(primary.clone())),
+                        ..Default::default()
+                    },
+                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": id(), "runId": extra, "lastActivityAt": activity,
+                }))?;
+                db.put_attempt_fixture(&json!({
+                    "id": id(), "runId": extra, "nodeId": primary,
+                    "released": true, "diskMaterialized": true, "createdAt": activity,
+                }))?;
+                snapshot.attempts = db.attempts()?;
+                let mut partial = measured.clone();
+                partial.free_bytes = 30 * 1024 * MIB;
+                partial.stamp = Some(pressure_sample.stamp.clone());
+                partial.staging = Some(staging);
+                partial.can_measure_reclaimable = true;
+                partial.retained_bytes.insert(extra.clone(), 20 * 1024 * MIB);
+                let mut footprint = pressure_sample.reclaimable[&newer].clone();
+                footprint.bytes = 1024 * MIB;
+                partial.reclaimable.insert(newer.clone(), footprint);
+                publish(&mut snapshot.nodes[0], &mut partial)?;
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Measuring(primary.clone())),
+                    "aged estimates guide scanning but cannot claim a victim",
+                );
+                let reply = super::super::disk_capacity::request_extended_report(db, &primary)?;
+                assert_eq!(reply["reclaimableMeasurementRuns"], json!([oldest, newer, extra]));
+                db.0.execute_batch("ROLLBACK TO prioritized_measurement; RELEASE prioritized_measurement")?;
+                snapshot.nodes[0]["diskCapacity"] = original_capacity;
+                snapshot.attempts = db.attempts()?;
                 db.0.execute_batch("SAVEPOINT initial_capacity_handshake")?;
                 let report_key = format!("native-capacity-samples:{primary}");
                 db.remove("native-capacity-samples", &report_key)?;
@@ -3895,7 +4106,7 @@ mod tests {
                 publish(&mut snapshot.nodes[0], &mut shared_sample)?;
                 assert_eq!(
                     snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone())),
+                    Some(Pressure::Measuring(primary.clone())),
                     "the unknown footprint is inside the measured peak prefix",
                 );
 
@@ -4051,7 +4262,7 @@ mod tests {
                 publish(&mut reporting, &mut observation)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone()))
+                    Some(Pressure::Measuring(primary.clone()))
                 );
                 observation.stamp = Some(pressure_sample.stamp.clone());
                 observation.staging = Some(staging);
@@ -4127,7 +4338,7 @@ mod tests {
                 publish(&mut node, &mut result)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone()))
+                    Some(Pressure::Measuring(primary.clone()))
                 );
                 let policy = db.conversation_retention()?;
                 db.save_conversation_retention(&cairn_contracts::ConversationRetention {
@@ -4150,7 +4361,7 @@ mod tests {
                 publish(&mut node, &mut result)?;
                 assert_eq!(
                     snapshot.pressure(db, &resume, true, None, &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone()))
+                    Some(Pressure::Measuring(primary.clone()))
                 );
                 db.save_conversation_retention(&policy)?;
                 result.reflink_pool = false;
