@@ -52,6 +52,9 @@ pub(crate) const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
 const ANTIGRAVITY_STOP_POLL: Duration = Duration::from_millis(50);
 const ANTIGRAVITY_STOP_READ_TIMEOUT: Duration = Duration::from_millis(200);
 
+const NATIVE_TURN_START_TERMINAL: &str =
+    "Native environment stopped before the provider turn started.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StartupMode {
     Ordinary,
@@ -70,8 +73,15 @@ struct AntigravityDrain<'a> {
     stop: &'a CancellationToken,
 }
 
+enum AntigravityStopObservation<'a> {
+    Ordinary,
+    Drain(&'a CancellationToken),
+    Retained,
+}
+
 enum TurnStart {
     Unavailable,
+    Terminal,
     NativePreparation,
     ProviderPending,
     Started(u64),
@@ -293,22 +303,27 @@ impl Controller {
         if let Some(drain) = drain {
             drain.started.store(true, Ordering::Relaxed);
         }
-        self.observe_turn(turn, mode, drain.map(|drain| drain.stop))
-            .await
+        let stop = drain.map_or(AntigravityStopObservation::Ordinary, |drain| {
+            AntigravityStopObservation::Drain(drain.stop)
+        });
+        self.observe_turn(turn, mode, stop).await
     }
 
     async fn observe_turn(
         &self,
         turn: &str,
         mode: StartupMode,
-        drain: Option<&CancellationToken>,
+        stop: AntigravityStopObservation<'_>,
     ) -> Result<i32> {
         uuid(turn)?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
         let native = mode != StartupMode::Ordinary;
-        let offset = self
-            .wait_for_turn_start(&start_url, native, drain.filter(|_| native))
-            .await?;
+        let stop = if native {
+            stop
+        } else {
+            AntigravityStopObservation::Ordinary
+        };
+        let offset = self.wait_for_turn_start(&start_url, native, stop).await?;
         let Some(offset) = offset else {
             let event = json!({
                 "type": "antigravity.controller_unstarted",
@@ -419,14 +434,24 @@ impl Controller {
         &self,
         url: &str,
         native: bool,
-        drain: Option<&CancellationToken>,
+        stop: AntigravityStopObservation<'_>,
     ) -> Result<Option<u64>> {
+        let (drain, retained) = match stop {
+            AntigravityStopObservation::Ordinary => (None, false),
+            AntigravityStopObservation::Drain(stop) => (Some(stop), false),
+            AntigravityStopObservation::Retained => (None, true),
+        };
         let started_at = Instant::now();
         let mut deadline = started_at + TURN_START_TIMEOUT;
+        let mut terminal_until = None;
         let mut phase = TurnStartPhase::Unconfirmed;
         let mut delay = Duration::ZERO;
         loop {
+            let observation_deadline = deadline.min(terminal_until.unwrap_or(deadline));
             let timed_out = || {
+                if terminal_until == Some(observation_deadline) {
+                    return Error::unavailable(NATIVE_TURN_START_TERMINAL);
+                }
                 Error::unavailable(match phase {
                     TurnStartPhase::NativePreparation => {
                         "Native environment did not become ready before the preparation deadline."
@@ -434,45 +459,55 @@ impl Controller {
                     _ => "Provider turn did not start before the preparation deadline.",
                 })
             };
-            let (observed_at, observation) = observe_turn_start_until(deadline, async {
-                if !delay.is_zero() {
+            let (observed_at, observation) =
+                observe_turn_start_until(observation_deadline, async {
+                    if !delay.is_zero() {
+                        match drain {
+                            Some(stop) if stop.is_cancelled() => {
+                                tokio::time::sleep(delay.min(ANTIGRAVITY_STOP_POLL)).await;
+                            }
+                            Some(stop) => {
+                                // Wake for Stop without spending the normal poll interval on its drain.
+                                tokio::select! {
+                                    () = stop.cancelled() => {}
+                                    () = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            None => tokio::time::sleep(delay).await,
+                        }
+                    }
+                    let observation = self.observe_turn_start(url, native, retained);
                     match drain {
                         Some(stop) if stop.is_cancelled() => {
-                            tokio::time::sleep(delay.min(ANTIGRAVITY_STOP_POLL)).await;
+                            tokio::time::timeout(ANTIGRAVITY_STOP_READ_TIMEOUT, observation)
+                                .await
+                                .unwrap_or(Ok(TurnStart::Unavailable))
                         }
                         Some(stop) => {
-                            // Wake for Stop without spending the normal poll interval on its drain.
+                            // Stop can publish a receipt while the current response body is stalled.
                             tokio::select! {
-                                () = stop.cancelled() => {}
-                                () = tokio::time::sleep(delay) => {}
+                                biased;
+                                () = stop.cancelled() => Ok(TurnStart::Unavailable),
+                                result = observation => result,
                             }
                         }
-                        None => tokio::time::sleep(delay).await,
+                        None => observation.await,
                     }
-                }
-                let observation = self.observe_turn_start(url, phase, native);
-                match drain {
-                    Some(stop) if stop.is_cancelled() => {
-                        tokio::time::timeout(ANTIGRAVITY_STOP_READ_TIMEOUT, observation)
-                            .await
-                            .unwrap_or(Ok(TurnStart::Unavailable))
-                    }
-                    Some(stop) => {
-                        // Stop can publish a receipt while the current response body is stalled.
-                        tokio::select! {
-                            biased;
-                            () = stop.cancelled() => Ok(TurnStart::Unavailable),
-                            result = observation => result,
-                        }
-                    }
-                    None => observation.await,
-                }
-            })
-            .await?
-            .ok_or_else(timed_out)?;
+                })
+                .await?
+                .ok_or_else(timed_out)?;
             match observation {
                 TurnStart::Started(offset) => return Ok(Some(offset)),
                 TurnStart::Unstarted => return Ok(None),
+                TurnStart::Terminal if retained => {
+                    terminal_until.get_or_insert(observed_at + ANTIGRAVITY_STOP_DRAIN);
+                }
+                TurnStart::Terminal
+                    if !matches!(phase, TurnStartPhase::Unconfirmed)
+                        && !drain.is_some_and(CancellationToken::is_cancelled) =>
+                {
+                    return Err(Error::unavailable(NATIVE_TURN_START_TERMINAL));
+                }
                 TurnStart::NativePreparation if !matches!(phase, TurnStartPhase::Provider) => {
                     phase = TurnStartPhase::NativePreparation;
                     deadline = (observed_at + TURN_START_TIMEOUT)
@@ -484,9 +519,12 @@ impl Controller {
                     }
                     phase = TurnStartPhase::Provider;
                 }
-                TurnStart::NativePreparation | TurnStart::Unavailable => {}
+                TurnStart::NativePreparation | TurnStart::Terminal | TurnStart::Unavailable => {}
             }
-            delay = if native && !matches!(phase, TurnStartPhase::Unconfirmed) {
+            delay = if retained {
+                // The manager stops retained turns without a local relay cancellation.
+                ANTIGRAVITY_STOP_POLL
+            } else if native && !matches!(phase, TurnStartPhase::Unconfirmed) {
                 Duration::from_secs(1)
             } else {
                 Duration::from_millis(250)
@@ -497,8 +535,8 @@ impl Controller {
     async fn observe_turn_start(
         &self,
         url: &str,
-        phase: TurnStartPhase,
         native: bool,
+        retained: bool,
     ) -> Result<TurnStart> {
         let response = match self
             .http
@@ -544,11 +582,18 @@ impl Controller {
         let stream = response
             .bytes_stream()
             .map(|result| result.map_err(std::io::Error::other));
-        let body = crate::process::read_bounded(
+        let read_body = crate::process::read_bounded(
             tokio_util::io::StreamReader::new(stream),
             ERROR_BODY_LIMIT,
-        )
-        .await;
+        );
+        let body = if retained {
+            match tokio::time::timeout(ANTIGRAVITY_STOP_READ_TIMEOUT, read_body).await {
+                Ok(body) => body,
+                Err(_) => return Ok(TurnStart::Unavailable),
+            }
+        } else {
+            read_body.await
+        };
         if status == StatusCode::CONFLICT {
             let error: Value = serde_json::from_slice(&body?).unwrap_or_default();
             if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
@@ -567,14 +612,8 @@ impl Controller {
                 status,
                 code.as_ref().and_then(|failure| failure["code"].as_str()),
             ) {
-                // Older controllers use this code while native preparation is
-                // still in progress. A planned backend only authorizes retries.
-                (StatusCode::SERVICE_UNAVAILABLE, Some(TURN_RECEIPT_TERMINAL))
-                    if !matches!(phase, TurnStartPhase::Unconfirmed) =>
-                {
-                    return Err(Error::unavailable(
-                        "Native environment stopped before the provider turn started.",
-                    ));
+                (StatusCode::SERVICE_UNAVAILABLE, Some(TURN_RECEIPT_TERMINAL)) => {
+                    return Ok(TurnStart::Terminal);
                 }
                 (StatusCode::BAD_GATEWAY, Some(CONTROL_INTERRUPTED | INVALID_CONTROL_FRAME)) => {
                     return Err(Error::unavailable(
@@ -1310,7 +1349,7 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
             .ok_or_else(|| Error::bad("Missing retained Antigravity turn."))?;
         tokio::select! {
             () = stop.cancelled() => Ok(STOPPED),
-            result = controller.observe_turn(turn, mode, None) => result,
+            result = controller.observe_turn(turn, mode, AntigravityStopObservation::Retained) => result,
         }
     } else if std::env::var_os(MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV).is_some() {
         controller
@@ -1375,7 +1414,7 @@ impl Controller {
                 // The controller may have registered the attempt before the
                 // POST reply. Observe that turn without continuing the POST.
                 let _ = tokio::join!(
-                    self.observe_turn(turn, mode, Some(stop)),
+                    self.observe_turn(turn, mode, AntigravityStopObservation::Drain(stop)),
                     self.stop(Some(turn))
                 );
             } else {
@@ -2050,7 +2089,7 @@ mod physical_result_tests {
         let url = format!("{}/turn/{}/start", controller.url, crate::config::id());
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            controller.wait_for_turn_start(&url, continued, None),
+            controller.wait_for_turn_start(&url, continued, AntigravityStopObservation::Ordinary),
         )
         .await
         .unwrap();
@@ -2096,7 +2135,11 @@ mod physical_result_tests {
         };
         let offset = tokio::time::timeout(
             Duration::from_secs(3),
-            controller.wait_for_turn_start(&format!("http://{address}/start"), false, None),
+            controller.wait_for_turn_start(
+                &format!("http://{address}/start"),
+                false,
+                AntigravityStopObservation::Ordinary,
+            ),
         )
         .await
         .unwrap()
@@ -2181,7 +2224,11 @@ mod physical_result_tests {
         };
         let offset = tokio::time::timeout(
             Duration::from_secs(12),
-            controller.wait_for_turn_start(&format!("http://{address}/start"), true, None),
+            controller.wait_for_turn_start(
+                &format!("http://{address}/start"),
+                true,
+                AntigravityStopObservation::Ordinary,
+            ),
         )
         .await
         .unwrap()
@@ -2211,11 +2258,47 @@ mod physical_result_tests {
 
     #[tokio::test]
     async fn native_antigravity_drain_observes_a_delayed_unstarted_receipt() {
-        native_antigravity_drain_with_pending_body(false).await;
-        native_antigravity_drain_with_pending_body(true).await;
+        observe_native_antigravity_stop(StopReceiptFixture::default()).await;
+        observe_native_antigravity_stop(StopReceiptFixture {
+            stalled_body: true,
+            ..Default::default()
+        })
+        .await;
     }
 
-    async fn native_antigravity_drain_with_pending_body(stalled_body: bool) {
+    #[tokio::test]
+    async fn native_antigravity_drain_survives_terminal_reply_before_stopped_receipt() {
+        observe_native_antigravity_stop(StopReceiptFixture {
+            terminal_before_receipt: true,
+            ..Default::default()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn retained_native_antigravity_relay_observes_stop_without_a_local_signal() {
+        observe_native_antigravity_stop(StopReceiptFixture {
+            terminal_before_receipt: true,
+            retained_relay: true,
+            ..Default::default()
+        })
+        .await;
+        observe_native_antigravity_stop(StopReceiptFixture {
+            stalled_body: true,
+            terminal_before_receipt: true,
+            retained_relay: true,
+        })
+        .await;
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct StopReceiptFixture {
+        stalled_body: bool,
+        terminal_before_receipt: bool,
+        retained_relay: bool,
+    }
+
+    async fn observe_native_antigravity_stop(fixture: StopReceiptFixture) {
         use axum::{Json, Router, body::Body, response::IntoResponse, routing::get, routing::post};
         use std::sync::{Arc, Mutex};
         use tokio::sync::Notify;
@@ -2238,11 +2321,8 @@ mod physical_result_tests {
                     let pending = pending.clone();
                     let observed = observed.clone();
                     move || async move {
-                        if fence_at
-                            .lock()
-                            .unwrap()
-                            .is_some_and(|at| Instant::now() >= at)
-                        {
+                        let fenced_at = *fence_at.lock().unwrap();
+                        if fenced_at.is_some_and(|at| Instant::now() >= at) {
                             observed.store(true, Ordering::Relaxed);
                             return (
                                 StatusCode::CONFLICT,
@@ -2250,8 +2330,15 @@ mod physical_result_tests {
                             )
                                 .into_response();
                         }
+                        if fixture.terminal_before_receipt && fenced_at.is_some() {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({ "code": TURN_RECEIPT_TERMINAL })),
+                            )
+                                .into_response();
+                        }
                         pending.notify_one();
-                        if stalled_body {
+                        if fixture.stalled_body {
                             let body = Body::from_stream(futures_util::stream::pending::<
                                 std::result::Result<Vec<u8>, std::io::Error>,
                             >());
@@ -2275,14 +2362,36 @@ mod physical_result_tests {
         };
         let turn = crate::config::id();
         let stop = CancellationToken::new();
-        let (result, ()) = tokio::join!(
-            controller.run_antigravity(Some(&turn), StartupMode::Native, &stop),
-            async {
-                pending.notified().await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        let relay = async {
+            if fixture.retained_relay {
+                controller
+                    .observe_turn(
+                        &turn,
+                        StartupMode::Native,
+                        AntigravityStopObservation::Retained,
+                    )
+                    .await
+            } else {
+                controller
+                    .run_antigravity(Some(&turn), StartupMode::Native, &stop)
+                    .await
+            }
+        };
+        let stop_turn = async {
+            pending.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if fixture.retained_relay {
+                controller.stop(Some(&turn)).await;
+            } else {
                 stop.cancel();
             }
-        );
+        };
+        let (result, ()) =
+            tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN + Duration::from_millis(100), async {
+                tokio::join!(relay, stop_turn)
+            })
+            .await
+            .expect("The relay must observe the receipt within the manager's drain");
         server.abort();
         assert_eq!(result.unwrap(), STOPPED);
         assert!(observed.load(Ordering::Relaxed));
@@ -2469,7 +2578,11 @@ mod physical_result_tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(8),
-            controller.wait_for_turn_start(&format!("http://{address}/start"), true, None),
+            controller.wait_for_turn_start(
+                &format!("http://{address}/start"),
+                true,
+                AntigravityStopObservation::Ordinary,
+            ),
         )
         .await;
         server.abort();
