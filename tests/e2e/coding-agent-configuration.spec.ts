@@ -1,4 +1,3 @@
-import type { Locator } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import {
   createAgent,
@@ -13,21 +12,6 @@ import {
 } from './fixtures'
 
 const read = (workspace: Workspace, provider = 'codex', agentId: string | null = null) => workspace.api('/api/settings/coding-agents/read', 'POST', { provider, agentId })
-
-async function expectFieldAboveSaveBar(field: Locator) {
-  await expectUncovered(field)
-  await expect.poll(() => field.evaluate((element) => {
-    const scroller = element.closest('main')!
-    const viewport = window.visualViewport
-    const scrollport = scroller.getBoundingClientRect()
-    const footer = scroller.querySelector('footer')!.getBoundingClientRect()
-    const bounds = element.getBoundingClientRect()
-    const top = Math.max(scrollport.top, viewport?.offsetTop ?? scrollport.top)
-    const bottom = Math.min(scrollport.bottom, footer.top, viewport ? viewport.offsetTop + viewport.height : scrollport.bottom)
-    return Math.min(bounds.top - top, bottom - bounds.bottom)
-  })).toBeGreaterThanOrEqual(0)
-}
-
 test.beforeEach(async ({ page, workspace }) => {
   await page.goto(workspace.url)
   await signIn(page)
@@ -118,55 +102,22 @@ test('native form and text share comments and advanced options across save and r
   await page.goto(workspacePath('/settings/coding-agents/codex'))
   await expect(page.getByRole('heading', { name: 'Codex configuration', exact: true })).toBeVisible()
   const context = page.getByLabel('Context window', { exact: true })
-  const saveButton = page.getByRole('button', { name: 'Save configuration', exact: true })
   await expect(context).toHaveValue('200000')
   await context.fill('1000000')
   await expectUncovered(context)
-  await expect(saveButton).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
   await test.info().attach('native-form', { body: await page.screenshot({ fullPage: true }), contentType: 'image/png' })
   await page.setViewportSize({ width: 360, height: 640 })
   await page.keyboard.press('Tab')
   await context.fill('1000000')
   await expectUncovered(context)
+  // Reproduce the mobile field position that was covered before the save row.
   await context.evaluate((field) => {
     const scroller = field.closest('main')!
-    field.blur()
-    // Reproduce a browser leaving the field directly behind the sticky save bar.
-    scroller.scrollTop += field.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom
-    field.focus({ preventScroll: true })
+    scroller.scrollTop += field.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom + 1
   })
   await expect(context).toBeFocused()
-  await expectFieldAboveSaveBar(context)
-  const resized = await context.evaluateHandle((field) => {
-    const scroller = field.closest('main')!
-    const previousHeight = scroller.clientHeight
-    const placed = new Promise<void>((resolve) => {
-      const observer = new ResizeObserver(() => {
-        if (scroller.clientHeight === previousHeight)
-          return
-        observer.disconnect()
-        // Replay the old scroll placement after the viewport changes with focus retained.
-        scroller.scrollTop += field.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom
-        resolve()
-      })
-      observer.observe(scroller)
-    })
-    return { placed }
-  })
-  await page.setViewportSize({ width: 360, height: 632 })
-  await resized.evaluate(({ placed }) => placed)
-  await resized.dispose()
-  await expect(context).toBeFocused()
-  await expectFieldAboveSaveBar(context)
-  await page.setViewportSize({ width: 360, height: 100 })
-  await expect(context).toBeFocused()
-  await expectFieldAboveSaveBar(context)
-  await context.press('ArrowUp')
-  await expect(context).toHaveValue('1000001')
-  await context.press('ArrowDown')
-  await expect(context).toHaveValue('1000000')
-  await saveButton.scrollIntoViewIfNeeded()
-  await expectUncovered(saveButton)
+  await expectUncovered(context)
   if (viewport)
     await page.setViewportSize(viewport)
   await page.getByRole('button', { name: 'config.toml', exact: true }).click()
@@ -175,97 +126,15 @@ test('native form and text share comments and advanced options across save and r
   await expect(raw).toHaveValue(/# Context preference/)
   await expect(raw).toHaveValue(/# keep this note/)
   await expect(raw).toHaveValue(/project_doc_max_bytes = 32768/)
-  await saveButton.click()
+  await page.getByRole('button', { name: 'Save configuration', exact: true }).click()
   await expect(page.getByText('All changes saved', { exact: true })).toBeVisible()
   await page.reload()
   await page.getByRole('button', { name: 'config.toml', exact: true }).click()
   await expect(raw).toHaveValue(/model_context_window = 1000000/)
   await expect(raw).toHaveValue(/# keep this note/)
-  await expectUncovered(saveButton)
+  await expectUncovered(page.getByRole('button', { name: 'Save configuration', exact: true }))
   await expectSingleScroll(page)
   await test.info().attach('native-editor', { body: await page.screenshot({ fullPage: true }), contentType: 'image/png' })
-})
-
-test('a visual viewport resize reveals a focused form field', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 360, height: 640 })
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const context = page.getByLabel('Context window', { exact: true })
-  await context.fill('1000000')
-  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-  await expect(context).toBeFocused()
-
-  const layoutHeight = await context.evaluate((field) => {
-    const viewport = window.visualViewport!
-    const scroller = field.closest('main')!
-    // Model an on-screen keyboard that shrinks only the visual viewport.
-    const visualHeight = 370
-    const visualBottom = viewport.offsetTop + visualHeight
-    scroller.scrollTop += field.getBoundingClientRect().bottom - visualBottom - 25
-    Object.defineProperty(viewport, 'height', { configurable: true, value: visualHeight })
-    viewport.dispatchEvent(new Event('resize'))
-    return scroller.clientHeight
-  })
-
-  await expectFieldAboveSaveBar(context)
-  await expect(context).toBeFocused()
-  expect(await context.evaluate(field => field.closest('main')!.clientHeight)).toBe(layoutHeight)
-})
-
-test('resizing keeps the scroll position after scrolling a focused field behind the save bar', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 360, height: 640 })
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const context = page.getByLabel('Context window', { exact: true })
-  await context.fill('1000000')
-  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-  await expectFieldAboveSaveBar(context)
-
-  const { scrollTop, covered } = await context.evaluate(async (field) => {
-    const scroller = field.closest('main')!
-    const footer = scroller.querySelector('footer')!
-    scroller.scrollTop += field.getBoundingClientRect().top - footer.getBoundingClientRect().top - 4
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-    return {
-      scrollTop: scroller.scrollTop,
-      covered: field.getBoundingClientRect().top >= footer.getBoundingClientRect().top,
-    }
-  })
-  expect(covered).toBe(true)
-  await page.setViewportSize({ width: 360, height: 632 })
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-  await expect(context).toBeFocused()
-  expect(await context.evaluate(field => field.closest('main')!.scrollTop)).toBe(scrollTop)
-})
-
-test('a focused setting stays visible when the form reflows in either direction', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 1040, height: 740 })
-  await save(workspace, 'tool_output_token_limit = 1000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const field = page.getByLabel('Tool output limit', { exact: true })
-  await field.fill('2000')
-  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-  await field.evaluate(async (element) => {
-    const scroller = element.closest('main')!
-    const footer = scroller.querySelector('footer')!
-    scroller.scrollTop += element.getBoundingClientRect().bottom - footer.getBoundingClientRect().top + 9
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-  })
-  await expectFieldAboveSaveBar(field)
-
-  await page.setViewportSize({ width: 320, height: 410 })
-  await expect(field).toBeFocused()
-  await expectFieldAboveSaveBar(field)
-  await field.evaluate(async (element) => {
-    const scroller = element.closest('main')!
-    scroller.scrollTop += element.getBoundingClientRect().top - 100
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-  })
-  await expectFieldAboveSaveBar(field)
-
-  await page.setViewportSize({ width: 1040, height: 740 })
-  await expect(field).toBeFocused()
-  await expectFieldAboveSaveBar(field)
 })
 
 test('agent customizations reset to live installation values without pinning unrelated settings', async ({ page, workspace }) => {
@@ -296,26 +165,14 @@ test('agent customizations reset to live installation values without pinning unr
 })
 
 test('invalid fields remain editable and unsaved text survives a cancelled navigation', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 360, height: 640 })
   await save(workspace, '')
   await page.goto(workspacePath('/settings/coding-agents/codex'))
   const context = page.getByLabel('Context window', { exact: true })
-  const saveButton = page.getByRole('button', { name: 'Save configuration', exact: true })
-  await context.fill('1000000')
-  await expect(saveButton).toBeEnabled()
-  await context.evaluate((field) => {
-    const scroller = field.closest('main')!
-    const footer = scroller.querySelector('footer')!
-    scroller.scrollTop += field.getBoundingClientRect().bottom - footer.getBoundingClientRect().top + 9
-  })
-  await expectFieldAboveSaveBar(context)
   await context.fill('0')
   await expect(page.getByRole('alert')).toContainText('positive whole number')
   await expect(context).toBeEnabled()
-  await expect(context).toBeFocused()
-  await expectFieldAboveSaveBar(context)
   await context.fill('1000000')
-  await expect(saveButton).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
   await page.getByRole('link', { name: 'Back to installation settings', exact: true }).click()
   await page.getByRole('button', { name: 'Keep editing', exact: true }).click()
   await expect(context).toHaveValue('1000000')
@@ -323,9 +180,9 @@ test('invalid fields remain editable and unsaved text survives a cancelled navig
   const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
   await raw.fill('model_context_window = [')
   await expect(page.getByRole('alert')).toContainText('Invalid TOML')
-  await expect(saveButton).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeDisabled()
   await raw.fill('model_context_window = 900000\n')
-  await saveButton.click()
+  await page.getByRole('button', { name: 'Save configuration', exact: true }).click()
   await expect(page.getByText('All changes saved', { exact: true })).toBeVisible()
 })
 
@@ -384,4 +241,53 @@ test('an existing conversation displays and launches the changed defaults on its
     const current = await workspace.api(`/api/chats/${chat.id}`)
     return { model: current.run?.snapshot.agent.model, document: current.run?.snapshot.nativeConfiguration?.document }
   }).toEqual({ model: 'fixture-deep', document: expect.stringContaining('model_context_window = 1000000') })
+})
+
+test('the same focused save action stays reachable when a short window puts it in the form scroll', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const field = page.getByLabel('Context window', { exact: true })
+  await field.fill('1000000')
+  const button = page.getByRole('button', { name: 'Save configuration', exact: true })
+  await expect(button).toBeEnabled()
+  await button.focus()
+  await expect(button).toBeFocused()
+  expect(await button.evaluate(element => element.closest('main') === null)).toBe(true)
+  await page.setViewportSize({ width: 360, height: 100 })
+  await expect.poll(() => button.evaluate(element => element.closest('main') !== null)).toBe(true)
+  await expect(button).toBeFocused()
+  await expectUncovered(button)
+  await page.setViewportSize({ width: 360, height: 640 })
+  await expect.poll(() => button.evaluate(element => element.closest('main') === null)).toBe(true)
+  await expect(button).toBeFocused()
+  await expectUncovered(button)
+})
+
+test('pressing the exposed part of a setting reset at the scroll edge activates it', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
+  const field = page.getByLabel('Context window', { exact: true })
+  const reset = field.locator('..').getByRole('button', { name: 'Use engine default', exact: true })
+  await expect(reset).toBeEnabled()
+  const point = await reset.evaluate(async (element) => {
+    const scroller = element.closest('main')!
+    const before = element.getBoundingClientRect()
+    scroller.scrollTop += before.top + before.height / 2 - scroller.getBoundingClientRect().bottom + 4
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    const bounds = element.getBoundingClientRect()
+    return { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2, clipped: bounds.bottom > scroller.getBoundingClientRect().bottom }
+  })
+  expect(point.clipped).toBe(true)
+  expect(await reset.evaluate((element, { x, y }) => element.contains(document.elementFromPoint(x, y)), point)).toBe(true)
+  await page.mouse.move(point.x, point.y)
+  await page.mouse.down()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await reset.evaluate((element, { x, y }) => element.contains(document.elementFromPoint(x, y)), point)).toBe(true)
+  await page.mouse.up()
+  await expect(field).toHaveValue('')
 })

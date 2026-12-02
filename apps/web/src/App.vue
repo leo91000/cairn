@@ -119,6 +119,7 @@ watch(() => [state.installationRole, route.path], () => {
     void router.replace('/atelier')
 }, { immediate: true })
 
+const configurationActions = computed(() => route.meta.configurationActions === true)
 const filPage = computed(() => route.path === '/')
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
 const place = computed(() => filPage.value || route.path.startsWith('/chats') ? 0 : route.path.startsWith('/rules') ? 1 : atelierPaths.some(path => route.path.startsWith(path)) ? 2 : -1)
@@ -335,70 +336,73 @@ function openShortcuts() {
         </button>
       </div>
     </nav>
-    <main
-      class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
-      :class="{
-        'page-fil': filPage,
-        'page-tasks': route.path === '/rules',
-        'page-run': /^\/runs\/./.test(route.path),
-        'flex overflow-hidden': filWorkspace,
-        'page-chat': route.path.startsWith('/chats'),
-        'page-default': !filPage && !route.path.startsWith('/chats'),
-        // These editors own the spacing around their sticky save bar.
-        'page-flush': route.path.startsWith('/agents/') || (route.path.startsWith('/mcps/') && route.path !== '/mcps/callback') || route.path.startsWith('/settings/coding-agents/'),
-      }"
-    >
-      <!-- Keep the Fil's filter, scroll and selection while its reading pane changes. -->
-      <aside
-        v-if="filWorkspace"
-        class="w-88 shrink-0 border-r border-line bg-inset tablet:w-full tablet:border-0 tablet:bg-transparent"
-        :class="{ 'tablet:hidden': reading }"
-        aria-label="Fil"
+    <div :class="configurationActions ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'contents'">
+      <main
+        class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
+        :class="{
+          'page-fil': filPage,
+          'page-tasks': route.path === '/rules',
+          'page-run': /^\/runs\/./.test(route.path),
+          'flex overflow-hidden': filWorkspace,
+          'page-chat': route.path.startsWith('/chats'),
+          'page-default': !filPage && !route.path.startsWith('/chats'),
+          // These editors own the spacing around their sticky save bar.
+          'page-flush': route.path.startsWith('/agents/') || (route.path.startsWith('/mcps/') && route.path !== '/mcps/callback') || route.path.startsWith('/settings/coding-agents/'),
+        }"
       >
-        <FilColumn
-          :chats="chats"
-          :selected="selectedChatId"
-        />
-      </aside>
-      <nav v-if="atelierSection || atelierOverview" class="atelier-sections -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Atelier sections">
-        <RouterLink
-          to="/atelier"
-          class="press grid size-9 shrink-0 place-items-center rounded-full transition-colors"
-          :class="atelierOverview ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
-          :aria-current="atelierOverview ? 'page' : undefined"
-          aria-label="Atelier overview"
+        <!-- Keep the Fil's filter, scroll and selection while its reading pane changes. -->
+        <aside
+          v-if="filWorkspace"
+          class="w-88 shrink-0 border-r border-line bg-inset tablet:w-full tablet:border-0 tablet:bg-transparent"
+          :class="{ 'tablet:hidden': reading }"
+          aria-label="Fil"
         >
-          <Icon :name="Layers" :size="17" />
-        </RouterLink>
-        <RouterLink
-          v-for="item in atelierSections"
-          :key="item.to"
-          :to="item.to"
-          class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors"
-          :class="item === atelierSection ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
-          :aria-current="item === atelierSection ? 'page' : undefined"
-        >
-          {{ item.label }}
-        </RouterLink>
-      </nav>
-      <!-- Chats and the Fil stay mounted between what they open so switching swaps content in place. -->
-      <RouterView v-if="state.installationRole === 'owner' || !ownerPage(route.path)" v-slot="{ Component }">
-        <component :is="Component" ref="conversationView" :key="route.path.startsWith('/chats/') ? '/chats' : filPage ? '/' : route.path">
-          <template #account>
-            <slot name="settings-account" />
-          </template>
-          <template #installation>
-            <slot name="settings-installation" />
-          </template>
-          <template v-if="$slots['settings-installation-heading']" #installation-heading>
-            <slot name="settings-installation-heading" />
-          </template>
-          <template #sensitive>
-            <slot name="settings-sensitive" />
-          </template>
-        </component>
-      </RouterView>
-    </main>
+          <FilColumn
+            :chats="chats"
+            :selected="selectedChatId"
+          />
+        </aside>
+        <nav v-if="atelierSection || atelierOverview" class="atelier-sections -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Atelier sections">
+          <RouterLink
+            to="/atelier"
+            class="press grid size-9 shrink-0 place-items-center rounded-full transition-colors"
+            :class="atelierOverview ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
+            :aria-current="atelierOverview ? 'page' : undefined"
+            aria-label="Atelier overview"
+          >
+            <Icon :name="Layers" :size="17" />
+          </RouterLink>
+          <RouterLink
+            v-for="item in atelierSections"
+            :key="item.to"
+            :to="item.to"
+            class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors"
+            :class="item === atelierSection ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
+            :aria-current="item === atelierSection ? 'page' : undefined"
+          >
+            {{ item.label }}
+          </RouterLink>
+        </nav>
+        <!-- Chats and the Fil stay mounted between what they open so switching swaps content in place. -->
+        <RouterView v-if="state.installationRole === 'owner' || !ownerPage(route.path)" v-slot="{ Component }">
+          <component :is="Component" ref="conversationView" :key="route.path.startsWith('/chats/') ? '/chats' : filPage ? '/' : route.path">
+            <template #account>
+              <slot name="settings-account" />
+            </template>
+            <template #installation>
+              <slot name="settings-installation" />
+            </template>
+            <template v-if="$slots['settings-installation-heading']" #installation-heading>
+              <slot name="settings-installation-heading" />
+            </template>
+            <template #sensitive>
+              <slot name="settings-sensitive" />
+            </template>
+          </component>
+        </RouterView>
+      </main>
+      <div v-if="configurationActions" id="coding-configuration-actions" class="mx-auto w-full max-w-340 shrink-0 px-9 tablet:px-6 phone:px-3" />
+    </div>
     <nav v-if="!reading" class="dock fixed bottom-[max(14px,env(safe-area-inset-bottom))] left-1/2 z-30 hidden -translate-x-1/2 items-center gap-1 rounded-full border border-line bg-surface/90 p-1.5 shadow-lift backdrop-blur-md phone:flex" aria-label="Quick navigation">
       <span v-if="place >= 0" class="dock-pill absolute left-1.5 top-1.5 h-13 w-19 rounded-full bg-hover" :style="{ transform: `translateX(${place * 80}px)` }" />
       <RouterLink

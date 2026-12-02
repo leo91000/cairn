@@ -4,6 +4,7 @@ import type { CodingAgentConfiguration } from '../../../../packages/contracts/ge
 import type { CodingAgentSetting } from '../../../../packages/contracts/generated/typescript/CodingAgentSetting'
 import {
   computed,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -54,21 +55,13 @@ const inheritedResets = ref(new Set<string>())
 const conflict = ref(false)
 const search = ref('')
 const leaving = ref(false)
-const editor = ref<HTMLElement>()
 const saveBar = ref<HTMLElement>()
-const stickSaveBar = ref(true)
+const actionsBesideScroll = ref(false)
+let enoughRoom: MediaQueryList | undefined
 let leave: ((value: boolean) => void) | undefined
 let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let replacing = false
-let layoutObserver: ResizeObserver | undefined
-let scrollContainer: HTMLElement | null = null
-let revealFrame: number | undefined
-let previousLayout = ''
-let previousFocus: Element | null = null
-let focusWasVisible = false
-let focusMoved = false
-let layoutChanged = false
 const dirty = computed(() => document.value !== saved.value || !!fieldError.value || Object.keys(fieldDrafts.value).length > 0 || inheritedResets.value.size > 0)
 const back = computed(() => agentId.value ? `/agents/${agentId.value}?section=model` : '/settings/installation')
 const backLabel = computed(() => agentId.value ? 'Back to agent' : 'Back to installation settings')
@@ -292,100 +285,43 @@ function confirmNavigation() {
   })
 }
 
-function revealFocusedControl(event?: Event) {
-  if (event?.type === 'focusin')
-    focusMoved = true
-  if (event?.type !== 'scroll')
-    layoutChanged = true
-  if (revealFrame !== undefined)
-    return
-  revealFrame = requestAnimationFrame(() => {
-    revealFrame = undefined
-    const newFocus = focusMoved
-    const updateLayout = layoutChanged
-    focusMoved = false
-    layoutChanged = false
-    const panel = editor.value
-    const bar = saveBar.value
-    const scroller = scrollContainer
-    if (!scroller || !panel || !bar)
-      return
-
-    const scrollport = scroller.getBoundingClientRect()
-    const barBounds = bar.getBoundingClientRect()
-    const viewport = window.visualViewport
-    const visibleTop = Math.max(scrollport.top, viewport?.offsetTop ?? scrollport.top)
-    const visibleBottom = viewport ? viewport.offsetTop + viewport.height : scrollport.bottom
-    const layout = [scrollport.top, scrollport.width, scrollport.height, panel.offsetHeight, barBounds.height, visibleTop, visibleBottom].join(',')
-    // A scroll event can arrive before ResizeObserver for the same layout change.
-    if (!updateLayout && layout !== previousLayout)
-      return
-    previousLayout = layout
-
-    // Keep room for an input and its focus ring in very short windows.
-    stickSaveBar.value = scrollport.height >= barBounds.height + 64
-
-    const focused = panel.ownerDocument.activeElement
-    const reveal = newFocus || (updateLayout && focused === previousFocus && focusWasVisible)
-    previousFocus = focused
-    focusWasVisible = false
-    if (!focused || !panel.contains(focused) || bar.contains(focused))
-      return
-
-    const barTop = Math.min(barBounds.top, scrollport.bottom - barBounds.height)
-    const visibleFieldBottom = Math.min(visibleBottom, stickSaveBar.value ? barTop : scrollport.bottom)
-    const fieldTopWithClearance = visibleTop + 8
-    const fieldBottomWithClearance = visibleFieldBottom - 8
-    const availableHeight = fieldBottomWithClearance - fieldTopWithClearance
-    if (availableHeight <= 0)
-      return
-
-    if (reveal) {
-      const bounds = focused.getBoundingClientRect()
-      const fittingHeight = Math.min(bounds.height, availableHeight)
-      const desiredTop = Math.min(Math.max(fieldTopWithClearance, bounds.top), fieldBottomWithClearance - fittingHeight)
-      if (desiredTop !== bounds.top)
-        scroller.scrollTop += bounds.top - desiredTop
-    }
-
-    // An ordinary scroll records visibility without pulling the reader back.
-    const bounds = focused.getBoundingClientRect()
-    const focusPoint = bounds.top + Math.min(bounds.height, availableHeight) / 2
-    focusWasVisible = focusPoint >= visibleTop && focusPoint < visibleFieldBottom
-  })
-}
-
 onBeforeRouteLeave(confirmNavigation)
 onBeforeRouteUpdate(confirmNavigation)
 watch(() => [provider.value, agentId.value], load, { immediate: true })
+
+function updateActionsLayout() {
+  const beside = enoughRoom?.matches === true
+  if (beside === actionsBesideScroll.value)
+    return
+
+  const previouslyFocused = saveBar.value?.ownerDocument.activeElement
+  actionsBesideScroll.value = beside
+  if (previouslyFocused instanceof HTMLElement && saveBar.value?.contains(previouslyFocused)) {
+    void nextTick(() => {
+      if (saveBar.value?.contains(previouslyFocused) && previouslyFocused.ownerDocument.activeElement === previouslyFocused.ownerDocument.body)
+        previouslyFocused.focus()
+    })
+  }
+}
+
 onMounted(() => {
+  enoughRoom = window.matchMedia('(min-height: 12rem)')
+  updateActionsLayout()
+  enoughRoom.addEventListener('change', updateActionsLayout)
   window.addEventListener('keydown', shortcut)
   window.addEventListener('beforeunload', beforeUnload)
-  window.visualViewport?.addEventListener('resize', revealFocusedControl)
-  const panel = editor.value
-  scrollContainer = panel?.closest('main') ?? null
-  if (panel && scrollContainer) {
-    scrollContainer.addEventListener('scroll', revealFocusedControl, { passive: true })
-    layoutObserver = new ResizeObserver(() => revealFocusedControl())
-    layoutObserver.observe(scrollContainer)
-    layoutObserver.observe(panel)
-  }
 })
 onBeforeUnmount(() => {
   ++generation
   clearTimeout(timer)
-  layoutObserver?.disconnect()
-  scrollContainer?.removeEventListener('scroll', revealFocusedControl)
-  if (revealFrame !== undefined)
-    cancelAnimationFrame(revealFrame)
-  window.visualViewport?.removeEventListener('resize', revealFocusedControl)
+  enoughRoom?.removeEventListener('change', updateActionsLayout)
   window.removeEventListener('keydown', shortcut)
   window.removeEventListener('beforeunload', beforeUnload)
 })
 </script>
 
 <template>
-  <div ref="editor" class="mx-auto w-full max-w-5xl pb-24" @focusin="revealFocusedControl">
+  <div class="mx-auto w-full max-w-5xl pb-24">
     <RouterLink :to="back" class="mb-7 inline-flex min-h-11 items-center gap-2 text-sm text-muted hover:text-ink">
       <Icon :name="ArrowLeft" :size="16" />{{ backLabel }}
     </RouterLink>
@@ -563,16 +499,18 @@ onBeforeUnmount(() => {
             {{ notice }}
           </p>
         </div>
-        <footer ref="saveBar" class="bottom-0 z-10 mt-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]" :class="{ sticky: stickSaveBar }">
-          <span class="inline-flex items-center gap-2 text-xs" :class="dirty ? 'text-accent' : 'text-muted'"><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
-          <div class="flex items-center gap-2">
-            <UiButton :disabled="busy || checking || !dirty" @click="load">
-              Discard
-            </UiButton><UiButton variant="primary" :disabled="!dirty || busy || checking || !!validation || !!fieldError" @click="save">
-              {{ busy ? 'Saving…' : 'Save configuration' }}
-            </UiButton>
-          </div>
-        </footer>
+        <Teleport defer to="#coding-configuration-actions" :disabled="!actionsBesideScroll">
+          <footer ref="saveBar" class="mx-auto w-full max-w-5xl flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]">
+            <span class="inline-flex items-center gap-2 text-xs" :class="dirty ? 'text-accent' : 'text-muted'"><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
+            <div class="flex items-center gap-2">
+              <UiButton :disabled="busy || checking || !dirty" @click="load">
+                Discard
+              </UiButton><UiButton variant="primary" :disabled="!dirty || busy || checking || !!validation || !!fieldError" @click="save">
+                {{ busy ? 'Saving…' : 'Save configuration' }}
+              </UiButton>
+            </div>
+          </footer>
+        </Teleport>
       </template>
     </template>
     <Modal v-if="leaving" title="Discard configuration changes?" @close="answerLeave(false)">

@@ -529,9 +529,8 @@ credentials or transport. Unsupported native plugins and OpenCode automatic
 compaction are refused before saving. Settings are frozen per message, including
 existing conversations, and retained across retries; native process restarts keep
 the saved session and workspace. Android uses native fields and French form labels;
-web offers keyboard save and a resizable native text editor. The web editor keeps
-focused controls visible above its save bar as the form or visual viewport changes.
-Its save actions scroll with the form in very short windows.
+web offers keyboard save and a resizable native text editor. The web save actions
+occupy a row below the editor scroll area and scroll with the form in very short windows.
 
 Performance diagnostics: web now matches Android's default-on, account-bound,
 foreground-only upload, opt-out, local refresh/reset/copy and native sharing where
