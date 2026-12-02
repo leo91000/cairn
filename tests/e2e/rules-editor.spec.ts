@@ -7,6 +7,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectNewConversationFocusHandoff } from './navigation'
 import {
   nullableOptionsRulesFixture,
   referencedToolRulesFixture,
@@ -466,6 +467,15 @@ test('formula conditions insert a variable at the caret and keep surrounding exp
   await page.getByRole('button', { name: 'Save version', exact: true }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).definition.steps[0].condition.expression).toBe('payload.count > payload.count && true')
+})
+
+test('New conversation returns focus to an unsaved Rule field or opens the composer', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 844 })
+  await page.goto(workspacePath('/rules/new'))
+  await signIn(page)
+  const name = page.getByRole('textbox', { name: 'Rule name', exact: true })
+  await name.fill('Unsaved rule')
+  await expectNewConversationFocusHandoff(page, name)
 })
 
 test('discarding a new Rule draft continues the keyboard navigation', async ({ page }) => {

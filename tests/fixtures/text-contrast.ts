@@ -20,20 +20,33 @@ export async function renderedTextContrast(label: Locator) {
     const canvas = document.createElement('canvas')
     canvas.width = canvas.height = 1
     const pixel = canvas.getContext('2d')!
-    const colors: string[] = []
-    for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement)
-      colors.unshift(getComputedStyle(ancestor).backgroundColor)
-
     const paint = (color: string) => {
       pixel.fillStyle = color
       pixel.fillRect(0, 0, 1, 1)
     }
 
-    colors.forEach(paint)
-    const background = Array.from(pixel.getImageData(0, 0, 1, 1).data)
-    paint(getComputedStyle(element).color)
-    const foreground = Array.from(pixel.getImageData(0, 0, 1, 1).data)
-    return { background, foreground }
+    function renderedPixel(text?: string) {
+      pixel.clearRect(0, 0, 1, 1)
+      pixel.globalCompositeOperation = 'source-over'
+      if (text)
+        paint(text)
+
+      for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement) {
+        const style = getComputedStyle(ancestor)
+        pixel.globalCompositeOperation = 'destination-over'
+        paint(style.backgroundColor)
+
+        if (style.opacity !== '1') {
+          // Opacity applies to the whole painted group, including its background.
+          pixel.globalCompositeOperation = 'destination-in'
+          paint(`rgba(0, 0, 0, ${style.opacity})`)
+        }
+      }
+
+      return Array.from(pixel.getImageData(0, 0, 1, 1).data)
+    }
+
+    return { background: renderedPixel(), foreground: renderedPixel(getComputedStyle(element).color) }
   })
   return textContrast(foreground, background)
 }

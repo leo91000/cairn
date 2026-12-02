@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { join } from 'node:path'
+import { renderedTextContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -38,6 +39,20 @@ connection.rollback()
   finally {
     holder.stdin.end()
     await closed
+  }
+})
+
+test('wide Run history column headers meet AA contrast in both themes', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/runs'))
+  await authenticateWorkspace(page)
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    for (const name of ['Task', 'Outcome', 'Started', 'Duration', 'Trigger']) {
+      const header = page.getByRole('columnheader', { name, exact: true })
+      await expect(header).toBeVisible()
+      await expect.poll(() => renderedTextContrast(header), { message: `${name} column in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+    }
   }
 })
 
@@ -172,6 +187,58 @@ test('the Fil search toggle closes an empty focused search', async ({ page }) =>
 
 test.describe('hover previews', () => {
   test.use({ hasTouch: false })
+
+  test('a narrow Fil preview leaves the focused row clear of pointer hits', async ({ page, workspace }) => {
+    await page.setViewportSize({ width: 320, height: 600 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await useRelayForHttpMocks(page)
+    const seed = await workspace.api('/api/chats', 'POST', {})
+    const now = Date.now()
+    const title = 'Narrow Fil preview'
+    const chats = Array.from({ length: 14 }, (_, index) => ({
+      ...seed,
+      id: randomUUID(),
+      title: index === 8 ? title : `Unread result ${index}`,
+      status: 'succeeded',
+      unread: true,
+      finishedAt: now - index * 1000,
+      updatedAt: now - index * 1000,
+      preview: index === 8 ? Array.from({ length: 6 }, (_, line) => `Line ${line + 1} of the result`).join('\n') : null,
+    }))
+    await page.route('**/api/chats/stream?**', route => route.fulfill({
+      contentType: 'text/event-stream',
+      body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
+        events: [],
+        state: {
+          run: null,
+          chat: null,
+          chats,
+          artifacts: [],
+        },
+        reset: true,
+        more: false,
+      })}\n\n`,
+    }))
+    await signIn(page)
+    const trigger = filList(page).getByRole('button', { name: `Open “${title}”`, exact: true })
+    await expect(trigger).toBeVisible()
+    await page.evaluate(() => document.fonts.ready)
+    await trigger.evaluate((button) => {
+      const list = button.closest('[aria-label="Conversations"]')!
+      list.scrollTop += button.getBoundingClientRect().top - 393
+    })
+    await expect.poll(async () => Math.abs((await trigger.boundingBox())!.y - 393)).toBeLessThan(3)
+    await trigger.focus()
+    await expect(trigger).toBeFocused()
+
+    await page.waitForTimeout(425)
+    const preview = page.getByRole('tooltip')
+    await expect(preview).toBeVisible()
+    const bounds = (await trigger.boundingBox())!
+    const tip = (await preview.boundingBox())!
+    expect(tip.y + tip.height <= bounds.y || tip.y >= bounds.y + bounds.height).toBe(true)
+    await expectUncovered(trigger)
+  })
 
   test('a result preview stays hovered and Escape dismisses visible and pending previews', async ({ page, workspace }) => {
     await useRelayForHttpMocks(page)

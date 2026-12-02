@@ -4,6 +4,7 @@ import {
   it,
   vi,
 } from 'vitest'
+import { phoneSettingsFocusParam, phoneSettingsReturnSection } from '../src/settings-paths'
 
 async function location(origin: string, current: string, enabled = true) {
   vi.resetModules()
@@ -13,6 +14,13 @@ async function location(origin: string, current: string, enabled = true) {
 }
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('accepts a single Account focus target on the Settings return URL', () => {
+  expect(phoneSettingsReturnSection('/settings', `?${phoneSettingsFocusParam}=account`)).toBe('account')
+  expect(phoneSettingsReturnSection('/settings/installations', `?${phoneSettingsFocusParam}=account`)).toBeUndefined()
+  expect(phoneSettingsReturnSection('/settings', `?${phoneSettingsFocusParam}=installation`)).toBeUndefined()
+  expect(phoneSettingsReturnSection('/settings', `?${phoneSettingsFocusParam}=account&${phoneSettingsFocusParam}=account`)).toBeUndefined()
+})
 
 it('uses a subdomain and preserves a deep path, query and fragment', async () => {
   const links = await location('https://cairn.test', 'https://quiet-cedar-1234abcd.cairn.test/chats/bright-otter')

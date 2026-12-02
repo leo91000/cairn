@@ -299,7 +299,40 @@ test('a member can deep-link to Settings without exposing owner controls or requ
   expect(ownerRequests).toEqual([])
 })
 
-test('the installation picker offers adding an installation after the options, also from the keyboard', async ({ page }) => {
+test('the installation picker and Connection sheet preserve focus across 640 px', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await addInstallationOption(page)
+  const sidebarPicker = sidebar(page).getByRole('combobox', { name: 'Current installation', exact: true })
+  const wideConnection = sidebar(page).getByRole('button', { name: /^Connection: / })
+  const phoneConnection = page.getByRole('main').getByRole('group', { name: 'Installation', exact: true }).locator('button[aria-haspopup="dialog"]')
+  const connection = page.getByRole('dialog', { name: 'Connection', exact: true })
+  const close = connection.getByRole('button', { name: 'Close dialog', exact: true })
+
+  await sidebarPicker.focus()
+  await expect(sidebarPicker).toBeFocused()
+  await page.setViewportSize({ width: 640, height: 844 })
+  await expect(phoneConnection).toBeFocused()
+  await page.setViewportSize({ width: 641, height: 844 })
+  await expect(sidebarPicker).toBeFocused()
+
+  await wideConnection.press('Enter')
+  await expect(close).toBeFocused()
+  await page.setViewportSize({ width: 640, height: 844 })
+  await expect(close).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(connection).toBeHidden()
+  await expect(phoneConnection).toBeFocused()
+
+  await phoneConnection.press('Enter')
+  await expect(close).toBeFocused()
+  await page.setViewportSize({ width: 641, height: 844 })
+  await expect(close).toBeFocused()
+  await close.press('Enter')
+  await expect(connection).toBeHidden()
+  await expect(wideConnection).toBeFocused()
+})
+
+async function addInstallationOption(page: import('@playwright/test').Page) {
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/'))
   await signIn(page)
@@ -316,6 +349,10 @@ test('the installation picker offers adding an installation after the options, a
     await route.fulfill({ json: session })
   })
   await page.reload()
+}
+
+test('the installation picker offers adding an installation after the options, also from the keyboard', async ({ page }) => {
+  await addInstallationOption(page)
   const connectionButton = sidebar(page).getByRole('button', { name: /^Connection: / })
   await expect(connectionButton).toBeVisible()
   expect((await connectionButton.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(24)

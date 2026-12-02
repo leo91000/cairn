@@ -1,5 +1,37 @@
-import type { Page } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 import { expect } from '@playwright/test'
+
+export async function expectNewConversationFocusHandoff(page: Page, field: Locator) {
+  const editor = page.url()
+  await expect(field).toBeFocused()
+  const discard = page.getByRole('dialog', { name: /^Discard/ })
+
+  async function openNewConversation() {
+    await page.keyboard.press('Control+k')
+    const palette = page.getByRole('dialog', { name: 'Search and commands' })
+    await palette.getByRole('combobox').fill('new conversation')
+    await expect(palette.getByRole('option', { selected: true })).toContainText('New conversation')
+    await page.keyboard.press('Enter')
+    await expect(discard).toBeVisible()
+  }
+
+  await openNewConversation()
+  await page.keyboard.press('Escape')
+  await expect(discard).toBeHidden()
+  await expect(page).toHaveURL(editor)
+  await expect(field).toBeFocused()
+
+  await openNewConversation()
+  await discard.getByRole('button', { name: 'Keep editing', exact: true }).press('Enter')
+  await expect(discard).toBeHidden()
+  await expect(page).toHaveURL(editor)
+  await expect(field).toBeFocused()
+
+  await openNewConversation()
+  await discard.getByRole('button', { name: 'Discard changes', exact: true }).press('Enter')
+  await expect(page).toHaveURL(/\/chats$/)
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
+}
 
 /** The Fil's list: in the sidebar on wide screens, the home screen on phones. */
 export function filList(page: Page) {

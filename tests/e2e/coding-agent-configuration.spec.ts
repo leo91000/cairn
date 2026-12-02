@@ -10,12 +10,19 @@ import {
   test,
   workspacePath,
 } from './fixtures'
-import { openSettings } from './navigation'
+import { expectNewConversationFocusHandoff, openSettings } from './navigation'
 
 const read = (workspace: Workspace, provider = 'codex', agentId: string | null = null) => workspace.api('/api/settings/coding-agents/read', 'POST', { provider, agentId })
 test.beforeEach(async ({ page }) => {
   await page.goto(workspacePath('/'))
   await signIn(page)
+})
+
+test('New conversation returns focus to an unsaved coding-agent field or opens the composer', async ({ page }) => {
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const context = page.getByLabel('Context window', { exact: true })
+  await context.fill('124000')
+  await expectNewConversationFocusHandoff(page, context)
 })
 
 test('configuration labels and inputs fit beside the sidebar at 641 px', async ({ page }) => {

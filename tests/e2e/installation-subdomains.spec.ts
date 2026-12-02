@@ -206,6 +206,26 @@ test('installation subdomains preserve browser drafts and canonical account acce
     expect(new URL(page.url()).origin).toBe(origin)
     await page.getByRole('button', { name: 'Back to installation', exact: true }).click()
     await expect(page).toHaveURL(phoneConversationUrl)
+
+    await page.addInitScript(() => {
+      if (location.pathname !== '/settings' || innerWidth > 420)
+        return
+      const set = Storage.prototype.setItem
+      Storage.prototype.setItem = function (key, value) {
+        if (this === sessionStorage)
+          throw new DOMException('Storage full', 'QuotaExceededError')
+        return set.call(this, key, value)
+      }
+    })
+    await page.goto(`${hostedOrigin}/settings`)
+    const account = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Account', exact: true })
+    await account.press('Enter')
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page).toHaveURL(url => url.origin === origin)
+    await page.getByRole('button', { name: 'Back to settings', exact: true }).press('Enter')
+    await expect(page).toHaveURL(`${hostedOrigin}/settings`)
+    await expect(account).toBeFocused()
+
     await page.setViewportSize(desktopViewport)
 
     if (browserName === 'webkit') {

@@ -10,7 +10,6 @@ import { ChevronDown, Search } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
 import { workspaceActionsKey } from '../workspace-actions'
 import AccountMenu from './AccountMenu.vue'
-import ConnectionSheet from './ConnectionSheet.vue'
 import Icon from './Icon.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
@@ -20,7 +19,6 @@ const props = withDefaults(defineProps<{ sidebar?: boolean }>(), { sidebar: fals
 const installation = inject(installationKey, null)
 const workspaceActions = inject(workspaceActionsKey, undefined)
 const current = computed(() => installation?.current.value ?? null)
-const connectionOpen = ref(false)
 const trigger = ref<HTMLButtonElement>()
 const id = useId()
 // With several installations the sidebar switches in place; the status line still opens the sheet.
@@ -58,6 +56,7 @@ function select(next: string) {
         hide-label
         variant="ghost"
         action-label="Add an installation"
+        responsive-nav="installation-connection"
         class="installation-select -ml-2"
         @update:model-value="select"
         @action="installation?.add()"
@@ -67,10 +66,10 @@ function select(next: string) {
         type="button"
         class="flex min-h-6 min-w-0 items-center gap-1.5 rounded-md text-left text-xs text-muted hover:text-ink"
         aria-haspopup="dialog"
-        :aria-expanded="connectionOpen"
+        :aria-expanded="workspaceActions?.connectionOpen.value"
         :aria-label="`Connection: ${current.status} · ${routeLabel(state.transportRoute)}`"
         data-responsive-nav="installation-connection"
-        @click="connectionOpen = true"
+        @click="workspaceActions?.openConnection(trigger)"
       >
         <span class="size-1.5 shrink-0 rounded-full" :class="connectionTone(current, state.transportRoute)" />
         <span class="truncate" :class="current.updateRequired ? 'text-warning' : ''">{{ current.status }}</span>
@@ -85,12 +84,12 @@ function select(next: string) {
       type="button"
       class="flex min-h-11 min-w-0 flex-1 flex-col items-start justify-center rounded-lg text-left"
       aria-haspopup="dialog"
-      :aria-expanded="connectionOpen"
+      :aria-expanded="workspaceActions?.connectionOpen.value"
       :aria-labelledby="`${id}-name`"
       :aria-describedby="`${id}-status`"
       data-responsive-nav="installation-connection"
       :title="`${current.name} · ${current.status} · ${routeLabel(state.transportRoute)}`"
-      @click="connectionOpen = true"
+      @click="workspaceActions?.openConnection(trigger)"
     >
       <span class="flex max-w-full min-w-0 items-center gap-1 font-heading font-bold leading-tight text-ink" :class="sidebar ? 'text-[14px]' : 'text-[15px]'">
         <span :id="`${id}-name`" class="truncate">{{ current.name }}</span><Icon :name="ChevronDown" :size="15" class="shrink-0 text-muted" />
@@ -128,6 +127,5 @@ function select(next: string) {
       @settings="installation?.accountSettings()"
       @sign-out="installation?.signOut()"
     />
-    <ConnectionSheet v-if="connectionOpen" :return-focus="trigger" @close="connectionOpen = false" />
   </div>
 </template>

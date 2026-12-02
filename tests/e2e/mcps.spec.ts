@@ -12,12 +12,28 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectNewConversationFocusHandoff } from './navigation'
 
 function connectionState(page: Page) {
   return page.getByTestId('mcp-state')
 }
 
 test.describe.configure({ mode: 'parallel' })
+
+test('New conversation returns focus to an unsaved MCP field or opens the composer', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Original keyboard MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}?section=server`))
+  await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved keyboard MCP')
+  await expectNewConversationFocusHandoff(page, name)
+})
 
 test('cancelling keyboard palette navigation returns to the edited MCP field', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 920, height: 844 })
@@ -107,7 +123,7 @@ test('MCP Overview section headings meet AA contrast in both themes', async ({ p
   }
 })
 
-test('compact MCP health and last-checked labels meet AA contrast in both themes', async ({ page, workspace }) => {
+test('compact MCP health, last-checked labels and tool identifiers meet AA contrast in both themes', async ({ page, workspace }) => {
   const provider = await mcpProvider()
   try {
     const connection = await workspace.api('/api/mcps', 'POST', {
@@ -145,6 +161,15 @@ test('compact MCP health and last-checked labels meet AA contrast in both themes
           await expect.poll(() => renderedTextContrast(label), { message: `${colorScheme} contrast${hover ? ' on hover' : ''}` }).toBeGreaterThanOrEqual(4.5)
         }
       }
+    }
+
+    await page.goto(workspacePath(`/mcps/${connection.id}?section=tools`))
+    await expect(page.getByText('Echo message', { exact: true })).toBeVisible()
+    const identifier = page.locator('.mcp-tool code').filter({ hasText: /^echo$/ })
+    await expect(identifier).toBeVisible()
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme })
+      await expect.poll(() => renderedTextContrast(identifier), { message: `MCP tool identifier in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
     }
   }
   finally {
@@ -687,6 +712,8 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await dialog.getByLabel('Server URL, command or JSON config').fill('pnpm dlx example-mcp-server')
     await expect(dialog.getByLabel('Variable 1 name')).toHaveCount(0)
     await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('Example')
+    // Exercise command detection above and save a local command whose probe exits immediately.
+    await dialog.getByLabel('Server URL, command or JSON config').fill('printf local fixture')
     await dialog.getByLabel('Name', { exact: true }).fill('Local tooling')
     await dialog.getByRole('button', { name: 'Add variable' }).click()
     await dialog.getByLabel('Variable 1 name').fill('API_TOKEN')
@@ -697,8 +724,8 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     const local = (await workspace.api('/api/mcps')).find((item: { name: string }) => item.name === 'Local tooling')
     expect(local).toMatchObject({
       transport: 'stdio',
-      command: 'pnpm',
-      args: ['dlx', 'example-mcp-server'],
+      command: 'printf',
+      args: ['local', 'fixture'],
       envKeys: ['API_TOKEN'],
     })
 

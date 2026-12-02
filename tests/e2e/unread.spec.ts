@@ -73,7 +73,7 @@ isolatedWorkspaceTest('E on the Rules link never acknowledges a previously focus
   expect(requests).toHaveLength(1)
 })
 
-isolatedWorkspaceTest('E on workspace Search leaves an opening conversation unread', async ({ page, workspace }) => {
+isolatedWorkspaceTest('E on workspace Search or blank sidebar space leaves an opening conversation unread', async ({ page, workspace }) => {
   await workspace.api('/api/chats')
   const { chat, run } = await startConversation(workspace, 'Unread while opening', 'Draft the release notes.')
   await expect.poll(() => workspace.service.store.run(run.id)?.status, { timeout: 30000 }).toBe('succeeded')
@@ -111,7 +111,17 @@ isolatedWorkspaceTest('E on workspace Search leaves an opening conversation unre
     expect(await unreadOf(workspace, chat.id)).toBe(true)
     expect(readRequests).toHaveLength(0)
 
-    await page.getByRole('main').focus()
+    // The blank area between the sidebar's controls and its border focuses the body.
+    await page.getByRole('complementary', { name: 'Sidebar', exact: true }).click({ position: { x: 268, y: 620 } })
+    await expect(page.locator('body')).toBeFocused()
+    await page.keyboard.press('e')
+    await expect(row).toHaveAttribute('data-unread', '')
+    expect(await unreadOf(workspace, chat.id)).toBe(true)
+    expect(readRequests).toHaveLength(0)
+
+    await page.getByRole('main').click({ position: { x: 20, y: 410 } })
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    await expect(page.locator('body')).toBeFocused()
     await page.keyboard.press('e')
     await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
     expect(readRequests).toHaveLength(1)

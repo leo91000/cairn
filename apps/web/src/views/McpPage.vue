@@ -1163,7 +1163,7 @@ const accountState = computed(() => {
                   @toggle="oauthSettingsOpen = ($event.target as HTMLDetailsElement).open"
                 >
                   <summary class="cursor-pointer text-[13px] font-semibold text-muted">
-                    OAuth client and scopes <span class="font-normal text-subtle">· automatic when empty</span>
+                    OAuth client and scopes <span class="font-normal text-muted">· automatic when empty</span>
                   </summary>
                   <div class="mt-3 grid gap-4">
                     <div class="grid gap-1">
@@ -1313,7 +1313,7 @@ const accountState = computed(() => {
                     <span class="min-w-0">
                       <span class="flex min-w-0 flex-wrap items-baseline gap-x-2">
                         <strong class="text-[13px]">{{ tool.title || tool.name }}</strong>
-                        <code v-if="tool.title" class="truncate text-2xs text-subtle">{{ tool.name }}</code>
+                        <code v-if="tool.title" class="truncate text-2xs text-muted">{{ tool.name }}</code>
                       </span>
                       <span class="mt-0.5 block wrap-anywhere text-xs leading-relaxed text-muted">{{ tool.description || 'No description provided.' }}</span>
                     </span>

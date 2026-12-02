@@ -11,7 +11,7 @@
   --dark-control-border: #3a3a47;
   --dark-text: #f3f2f7;
   --dark-muted: #9d9bab;
-  --dark-subtle: #9898a5;
+  --dark-subtle: #9c9ca9;
   --dark-accent: #8db8e8;
   --dark-danger: #ff7b5e;
   --dark-warn: #dfc38e;
@@ -55,7 +55,7 @@
   /* Android's surfaceVariant: resting tonal containers such as the agent's action summary. */
   --color-variant: light-dark(#ece9e1, #22222b);
   --color-control: light-dark(#cfc9bb, var(--dark-control-border));
-  --color-subtle: light-dark(#8a8694, var(--dark-subtle));
+  --color-subtle: light-dark(#686473, var(--dark-subtle));
   --color-brand: light-dark(#14365a, #8db8e8);
   --color-on-brand: light-dark(#ffffff, #0f0f14);
   --color-brand-hover: light-dark(#204b78, #a4c9ee);
@@ -63,8 +63,9 @@
   /* Filled primary buttons: the pale dark-theme brand reads as disabled on a dark surface. */
   --color-primary: light-dark(#14365a, #2f6ec7);
   --color-on-primary: #ffffff;
-  --color-primary-hover: light-dark(#204b78, #3a7bd5);
+  --color-primary-hover: light-dark(#204b78, #3674cc);
   --color-danger: light-dark(#b53d22, var(--dark-danger));
+  --color-on-danger: light-dark(#fff, var(--dark-canvas));
   --color-danger-surface: light-dark(#fbe6df, var(--dark-danger-surface));
   --color-warning: light-dark(#66501c, #ffdf88);
   --color-warning-surface: light-dark(#fff0b5, #403722);

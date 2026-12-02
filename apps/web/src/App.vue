@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { NavigationFailure } from 'vue-router'
 import type { IconName } from './icons'
 import type Chats from './views/Chats.vue'
 import {
@@ -36,6 +37,7 @@ import {
 import { useChatList } from './chat-list'
 import AccountMenu from './components/AccountMenu.vue'
 import CommandPalette from './components/CommandPalette.vue'
+import ConnectionSheet from './components/ConnectionSheet.vue'
 import FilColumn from './components/FilColumn.vue'
 import Icon from './components/Icon.vue'
 import InstallationHeader from './components/InstallationHeader.vue'
@@ -79,7 +81,10 @@ import { scheduledTimestamp } from './schedule-time'
 import {
   focusSettingsDestinationKey,
   integrationPage,
+  pendingPhoneSectionFocus,
   phoneLayoutKey,
+  phoneSettingsFocusParam,
+  phoneSettingsReturnSection,
   settingsPage,
 } from './settings-paths'
 import { modifier, typingTarget } from './shortcuts'
@@ -93,22 +98,41 @@ const paletteOpen = ref(false)
 const shortcutsOpen = ref(false)
 const conversationView = ref<InstanceType<typeof Chats>>()
 const mainScroller = ref<HTMLElement>()
+const pointerOutsideConversation = ref(false)
+const connectionOpen = ref(false)
+let connectionOpener: HTMLButtonElement | undefined
 provide(workspaceActionsKey, {
   search: () => { paletteOpen.value = true },
+  connectionOpen,
+  openConnection: (opener) => {
+    connectionOpener = opener
+    connectionOpen.value = true
+  },
 })
+
+function connectionReturnFocus() {
+  if (connectionOpener?.getClientRects().length)
+    return connectionOpener
+
+  const controls = document.querySelectorAll<HTMLButtonElement>('button[data-responsive-nav="installation-connection"]')
+  return Array.from(controls).find(control => control.getClientRects().length) ?? mainScroller.value
+}
+
+async function closeConnection() {
+  // The dialog can receive Escape before the media query's change handler runs.
+  await onPhone()
+  connectionOpen.value = false
+}
+
+function trackConversationPointer(event: PointerEvent) {
+  pointerOutsideConversation.value = !(event.target instanceof Element && event.target.closest('main, [data-fil-key]'))
+}
 
 function newConversation(text?: string) {
   if (route.path.startsWith('/chats') && conversationView.value?.newConversation)
     return conversationView.value.newConversation(text)
 
   return router.push({ path: '/chats', query: text ? { draft: text } : undefined })
-}
-
-async function openTrash() {
-  if (!route.path.startsWith('/chats'))
-    await router.push('/chats')
-  await nextTick()
-  conversationView.value?.openTrash?.()
 }
 
 // One sidebar holds the whole navigation: the installation, new work, search, Rules, the run journal
@@ -128,12 +152,18 @@ const integrationSection = computed(() => integrationPage(route.path) && !route.
 const restoredWorkspacePath = consumeWorkspaceReturnPath() ?? storedWorkspacePath(state.accountId, state.installationId)
 const workspacePath = ref(restoredWorkspacePath && !settingsPage(new URL(restoredWorkspacePath, window.location.origin).pathname) ? restoredWorkspacePath : '/')
 const workspacePathPersisted = rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
+const returnedSection = phoneSettingsReturnSection(window.location.pathname, window.location.search)
+if (returnedSection)
+  pendingPhoneSectionFocus.set(router, returnedSection)
+
 void router.isReady().then(async () => {
-  if (workspaceReturnParam in route.query) {
+  const hasWorkspaceReturn = workspaceReturnParam in route.query
+  if (hasWorkspaceReturn || phoneSettingsFocusParam in route.query) {
     const query = { ...route.query }
     delete query[workspaceReturnParam]
+    delete query[phoneSettingsFocusParam]
     await router.replace({ path: route.path, query, hash: route.hash })
-    if (!workspacePathPersisted)
+    if (hasWorkspaceReturn && !workspacePathPersisted)
       rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
   }
 })
@@ -186,27 +216,41 @@ function focusDestination(path: string) {
 
 provide(focusSettingsDestinationKey, () => focusDestination(route.path))
 
-async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLElement | null) {
-  const destination = router.resolve(to)
+async function handOffNavigation(
+  navigate: () => Promise<NavigationFailure | void | undefined>,
+  keyboard: boolean,
+  opener?: HTMLElement | null,
+) {
   // Let the palette close before a route guard opens its discard dialog.
   if (keyboard)
     await nextTick()
-  const failure = await router.push(to)
+  const failure = await navigate()
   await nextTick()
-  if (!keyboard)
-    return
 
-  if (isNavigationFailure(failure, NavigationFailureType.aborted))
+  if (keyboard && isNavigationFailure(failure, NavigationFailureType.aborted))
     restoreUnclaimedFocus(document, opener)
-  else if (route.fullPath === destination.fullPath)
+
+  return !failure || isNavigationFailure(failure, NavigationFailureType.duplicated)
+}
+
+async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLElement | null) {
+  const destination = router.resolve(to)
+  if (await handOffNavigation(() => router.push(to), keyboard, opener) && keyboard && route.fullPath === destination.fullPath)
     focusDestination(route.path)
 }
 
-async function createFromPalette(text: string, keyboard: boolean) {
-  await newConversation(text)
-  await nextTick()
-  if (keyboard && route.path === '/chats')
+async function createFromPalette(text: string, keyboard: boolean, opener: HTMLElement | null) {
+  if (await handOffNavigation(() => newConversation(text), keyboard, opener) && keyboard && route.path === '/chats')
     focusDestination(route.path)
+}
+
+async function openTrash(keyboard: boolean, opener: HTMLElement | null) {
+  const navigate = () => route.path.startsWith('/chats') ? Promise.resolve() : router.push('/chats')
+  if (await handOffNavigation(navigate, keyboard, opener) && route.path.startsWith('/chats')) {
+    if (keyboard)
+      focusDestination(route.path)
+    conversationView.value?.openTrash?.()
+  }
 }
 
 async function followWorkspacePage(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>, path: string) {
@@ -385,6 +429,7 @@ function visible() {
 onMounted(async () => {
   phoneQuery.addEventListener('change', onPhone)
   document.addEventListener('keydown', key)
+  document.addEventListener('pointerdown', trackConversationPointer, true)
   document.addEventListener('visibilitychange', visible)
   usableTimer = window.setInterval(visible, USABLE_REFRESH_MS)
 
@@ -401,12 +446,16 @@ onBeforeUnmount(() => {
   layoutFocus.stop()
   phoneQuery.removeEventListener('change', onPhone)
   document.removeEventListener('keydown', key)
+  document.removeEventListener('pointerdown', trackConversationPointer, true)
   document.removeEventListener('visibilitychange', visible)
   window.clearInterval(usableTimer)
 })
 
 watch(() => route.fullPath, () => {
   paletteOpen.value = false
+})
+watch(() => route.path, () => {
+  connectionOpen.value = false
 })
 
 // Global shortcuts: ⌘K anywhere; single keys only outside fields and dialogs. G starts a chord.
@@ -614,6 +663,7 @@ function submitSnooze() {
             embedded
             :chats="chats"
             :selected="selectedChatId"
+            :pointer-outside-conversation="pointerOutsideConversation"
           />
         </div>
       </template>
@@ -722,6 +772,7 @@ function submitSnooze() {
         <FilColumn
           :chats="chats"
           :selected="selectedChatId"
+          :pointer-outside-conversation="pointerOutsideConversation"
           :active="!reading"
         />
       </aside>
@@ -839,6 +890,7 @@ function submitSnooze() {
     @trash="openTrash"
   />
   <ShortcutSheet v-if="shortcutsOpen" @close="shortcutsOpen = false" />
+  <ConnectionSheet v-if="connectionOpen" :return-focus="connectionReturnFocus" @close="closeConnection" />
   <Modal
     v-if="filSnoozing"
     title="Snooze conversation"

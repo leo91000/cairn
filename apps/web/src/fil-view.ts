@@ -19,10 +19,33 @@ export function keepFilFilterOpen(query: string, group: HTMLElement, next: Event
   return Boolean(query) || (next instanceof Node && group.contains(next))
 }
 
-export function canReadOpenConversation(target: HTMLElement) {
+export function canReadOpenConversation(target: HTMLElement, pointerOutsideConversation: boolean) {
   const { body, documentElement } = target.ownerDocument
-  return target === body || target === documentElement
-    || Boolean(target.closest('main') && !target.closest('dialog, [role="dialog"]'))
+  if (target === body || target === documentElement)
+    return !pointerOutsideConversation
+
+  return Boolean(target.closest('main') && !target.closest('dialog, [role="dialog"]'))
+}
+
+export function filPreviewPlacement(row: Pick<DOMRect, 'top' | 'right' | 'bottom'>, width: number, height: number) {
+  const margin = 8
+  const gap = 4
+  const above = row.top - margin - gap
+  const below = height - row.bottom - margin - gap
+  const maxHeight = Math.max(above, below)
+  if (maxHeight < 120 || row.bottom <= 0 || row.top >= height)
+    return undefined
+
+  const cardWidth = Math.min(320, width - 2 * margin)
+  const beside = row.right + 12 + cardWidth <= width - margin
+  const left = beside ? row.right + 12 : Math.max(margin, Math.min(row.right, width - margin) - cardWidth)
+  const vertical = above > below ? { bottom: height - row.top + gap } : { top: row.bottom + gap }
+  return {
+    left,
+    width: cardWidth,
+    maxHeight,
+    ...vertical,
+  }
 }
 
 export function revealFilFocus(target: HTMLElement, scroller: HTMLElement) {

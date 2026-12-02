@@ -21,7 +21,13 @@ import {
   redirect,
   state,
 } from '../api'
-import { accountSettingsUrl, beaconOrigin, installationHost } from '../beacon-location'
+import {
+  accountSettingsUrl,
+  beaconOrigin,
+  centralAccount,
+  installationHost,
+  installationSubdomains,
+} from '../beacon-location'
 import AccountConfirmation from '../components/AccountConfirmation.vue'
 import ChatPlanSettings from '../components/ChatPlanSettings.vue'
 import ConversationRetentionSettings from '../components/ConversationRetentionSettings.vue'
@@ -39,7 +45,7 @@ import {
   Plus,
 } from '../icons'
 import { installationKey } from '../installation-context'
-import { pendingPhoneSectionFocus, phoneLayoutKey } from '../settings-paths'
+import { pendingPhoneSectionFocus, phoneLayoutKey, phoneSettingsFocusParam } from '../settings-paths'
 import { iconButton } from '../ui'
 
 const route = useRoute()
@@ -116,6 +122,12 @@ watch(installationSettingsAvailable, (available) => {
 
 // Return to the section list this screen was opened from; a deep link has no such entry.
 function backToSettings() {
+  if (installationSubdomains && centralAccount && phone.value && section.value === 'account') {
+    // The router carries this one-shot focus target into the installation's new document.
+    void router.push({ path: '/settings', query: { [phoneSettingsFocusParam]: 'account' } })
+    return
+  }
+
   pendingPhoneSectionFocus.set(router, section.value)
   if (router.options.history.state.back === '/settings')
     router.back()

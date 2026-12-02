@@ -44,8 +44,8 @@ const emit = defineEmits<{
   close: []
   shortcuts: []
   navigate: [to: string, keyboard: boolean, opener: HTMLElement | null]
-  create: [text: string, keyboard: boolean]
-  trash: []
+  create: [text: string, keyboard: boolean, opener: HTMLElement | null]
+  trash: [keyboard: boolean, opener: HTMLElement | null]
 }>()
 const dialog = ref<HTMLDialogElement>()
 const input = ref<HTMLInputElement>()
@@ -62,7 +62,7 @@ type Command = {
   avatar?: { name: string, key: string }
   keys?: string[]
   keywords?: string
-} & ({ to: string } | { create: string } | { run: () => void })
+} & ({ to: string } | { create: string } | { trash: true } | { run: () => void })
 
 const commands = computed<Command[]>(() => {
   const items: Command[] = [
@@ -80,7 +80,7 @@ const commands = computed<Command[]>(() => {
       label: 'Conversation trash',
       icon: Trash2,
       keywords: 'deleted conversations restore recovery',
-      run: () => emit('trash'),
+      trash: true,
     },
     {
       id: 'fil',
@@ -337,12 +337,14 @@ onMounted(() => {
 })
 
 function run(command: Command, keyboard = false) {
-  handOffFocus = keyboard && ('to' in command || 'create' in command)
+  handOffFocus = keyboard && !('run' in command)
   emit('close')
   if ('to' in command)
     emit('navigate', command.to, keyboard, previous)
   else if ('create' in command)
-    emit('create', command.create, keyboard)
+    emit('create', command.create, keyboard, previous)
+  else if ('trash' in command)
+    emit('trash', keyboard, previous)
   else
     command.run()
 }

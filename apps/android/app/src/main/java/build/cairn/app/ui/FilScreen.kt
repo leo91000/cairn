@@ -889,7 +889,7 @@ private fun StatusMark(item: FeedItem) {
 }
 
 @Composable
-private fun FeedRow(
+internal fun FeedRow(
     item: FeedItem,
     onClick: () -> Unit,
     onDelete: (() -> Unit)? = null,
@@ -903,13 +903,22 @@ private fun FeedRow(
     val haptics = LocalHapticFeedback.current
     // Where the text below the title starts: after the unread dot, the avatar and its gap.
     val inset = if (nested) 42.dp else 50.dp
+    val requesterLabel = item.requester?.let { "Délégué par ${it.title}" }
     SwipeToTrashRow(enabled = onDelete != null, onTrash = { onDelete?.invoke() }) { swipe ->
         Surface(
             color = Color.Transparent,
             modifier =
                 swipe
                     .fillMaxWidth()
-                    .semantics { if (item.finished) stateDescription = item.statusLabel }
+                    .semantics {
+                        val descriptions =
+                            listOfNotNull(
+                                item.statusLabel.takeIf { item.finished },
+                                requesterLabel.takeIf { nested },
+                            )
+                        if (descriptions.isNotEmpty())
+                            stateDescription = descriptions.joinToString(". ")
+                    }
                     .combinedClickable(
                         onClick = onClick,
                         onLongClickLabel = onPeek?.let { "Aperçu" },
@@ -1050,9 +1059,9 @@ private fun FeedRow(
                         )
                     }
                     if (!nested)
-                        item.requester?.let {
+                        requesterLabel?.let {
                             Text(
-                                "↳ Délégué par ${it.title}",
+                                "↳ $it",
                                 Modifier.padding(start = inset).testTag("fil-requester"),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -52,11 +52,31 @@ describe('fil-view', () => {
     vi.stubGlobal('document', {})
     Object.assign(document, { body: target(), documentElement: target() })
 
-    expect(canReadOpenConversation(document.body)).toBe(true)
-    expect(canReadOpenConversation(document.documentElement)).toBe(true)
-    expect(canReadOpenConversation(target(true))).toBe(true)
-    expect(canReadOpenConversation(target(true, true))).toBe(false)
-    expect(canReadOpenConversation(target())).toBe(false)
+    expect(canReadOpenConversation(document.body, false)).toBe(true)
+    expect(canReadOpenConversation(document.documentElement, false)).toBe(true)
+    expect(canReadOpenConversation(document.body, true)).toBe(false)
+    expect(canReadOpenConversation(document.documentElement, true)).toBe(false)
+    expect(canReadOpenConversation(target(true), true)).toBe(true)
+    expect(canReadOpenConversation(target(true, true), false)).toBe(false)
+    expect(canReadOpenConversation(target(), false)).toBe(false)
+  })
+
+  it('places a Fil preview on the side with more room and clamps it to the viewport', async () => {
+    const { filPreviewPlacement } = await import('../src/fil-view')
+
+    expect(filPreviewPlacement({ top: 393, bottom: 446, right: 308 }, 320, 600)).toEqual({
+      bottom: 211,
+      left: 8,
+      maxHeight: 381,
+      width: 304,
+    })
+    expect(filPreviewPlacement({ top: 72, bottom: 128, right: 252 }, 1024, 600)).toEqual({
+      top: 132,
+      left: 264,
+      maxHeight: 460,
+      width: 320,
+    })
+    expect(filPreviewPlacement({ top: 96, bottom: 166, right: 308 }, 320, 240)).toBeUndefined()
   })
 
   it('reveals retained Fil focus only when it crosses the padded scroll viewport', async () => {

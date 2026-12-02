@@ -19,6 +19,7 @@ import {
   collapsedFilSections,
   filFilter,
   filFocusedControl,
+  filPreviewPlacement,
   filRowDescription,
   filScrollAnchor,
   filScrollTop,
@@ -73,6 +74,7 @@ const props = withDefaults(defineProps<{
   selected?: string | null
   embedded?: boolean
   active?: boolean
+  pointerOutsideConversation: boolean
 }>(), { selected: null, embedded: false, active: true })
 const router = useRouter()
 const filter = filFilter
@@ -111,14 +113,20 @@ const sections = computed(() => filSections(fil.value).map((section) => {
 }).filter(section => !query.value || section.rows.length))
 const flat = computed(() => sections.value.flatMap(section => section.rows.map(row => row.item)))
 
-// A finished result's opening, beside the Fil: reading it there neither opens nor reads the work.
-const peeked = ref<{ item: FilItem, top: number, left: number } | null>(null)
+// Previewing a result leaves its read mark untouched.
+const peeked = ref<{ item: FilItem, placement: NonNullable<ReturnType<typeof filPreviewPlacement>> } | null>(null)
 const peekCard = ref<HTMLElement>()
 let peekTarget: HTMLElement | undefined
 let peekTimer: ReturnType<typeof setTimeout> | undefined
 let hidePeekTimer: ReturnType<typeof setTimeout> | undefined
 const hoverable = typeof matchMedia === 'function' && matchMedia('(hover: hover)').matches
 onBeforeUnmount(unpeek)
+
+function positionPeek(item: FilItem) {
+  const row = peekTarget?.closest('article')?.getBoundingClientRect()
+  const placement = row && filPreviewPlacement(row, innerWidth, innerHeight)
+  peeked.value = placement ? { item, placement } : null
+}
 
 function peek(item: FilItem, event: Event) {
   const target = event.currentTarget as HTMLElement
@@ -133,17 +141,12 @@ function peek(item: FilItem, event: Event) {
 
   clearTimeout(peekTimer)
   keepPeek()
+  if (peekTarget !== target)
+    peeked.value = null
   peekTarget = target
-  const row = peekTarget.closest('article')!.getBoundingClientRect()
-  const width = 320
-  const beside = row.right + 12 + width <= innerWidth - 8
   peekTimer = setTimeout(() => {
     peekTimer = undefined
-    peeked.value = {
-      item,
-      left: beside ? row.right + 12 : Math.max(8, row.right - width),
-      top: Math.max(8, Math.min(beside ? row.top : row.bottom + 4, innerHeight - 240)),
-    }
+    positionPeek(item)
   }, 350)
 }
 
@@ -305,7 +308,7 @@ function readShortcut(event: KeyboardEvent) {
   const row = props.active && listScroller.value?.contains(target)
     ? target.closest<HTMLElement>('[data-fil-key]')
     : undefined
-  if (!row && !canReadOpenConversation(target))
+  if (!row && !canReadOpenConversation(target, props.pointerOutsideConversation))
     return
 
   const openMenu = document.querySelector('[popover]:popover-open')
@@ -541,10 +544,18 @@ watch(sections, async () => {
   focusFilElement(fallbackRow ?? (searching.value ? filterInput.value : filterToggle.value))
 }, { flush: 'pre' })
 
-// Folding or removing the previewed row (including via another tab's storage update) dismisses its preview.
+// A live update can move the trigger without scrolling. Keep the card clear of its new bounds.
 watch(sections, () => {
-  if ((peekTimer || peeked.value) && !peekTarget?.isConnected)
+  if ((peekTimer || peeked.value) && !peekTarget?.isConnected) {
     unpeek()
+  }
+  else if (peeked.value) {
+    const item = flat.value.find(item => item.key === peeked.value?.item.key)
+    if (item?.preview)
+      positionPeek(item)
+    else
+      unpeek()
+  }
 }, { flush: 'post' })
 
 let unmounting = false
@@ -624,6 +635,7 @@ onMounted(async () => {
 
   restoreScroll()
   document.addEventListener('keydown', key)
+  window.addEventListener('resize', unpeek)
   if (!props.active) {
     filSearchFocused.value = false
     filSearchSelection.value = null
@@ -700,6 +712,7 @@ onBeforeUnmount(() => {
   if (filterInput.value && document.activeElement === filterInput.value)
     captureFilterSelection()
   document.removeEventListener('keydown', key)
+  window.removeEventListener('resize', unpeek)
 })
 </script>
 
@@ -973,15 +986,21 @@ onBeforeUnmount(() => {
       <Transition
         enter-active-class="transition duration-150 ease-out motion-reduce:transition-none"
         enter-from-class="opacity-0 -translate-x-1"
-        leave-active-class="transition duration-100 ease-in motion-reduce:transition-none"
+        leave-active-class="pointer-events-none transition duration-100 ease-in motion-reduce:transition-none"
         leave-to-class="opacity-0"
       >
         <div
           v-if="peeked"
           ref="peekCard"
           role="tooltip"
-          class="fixed z-40 w-80 rounded-xl border border-line bg-raised p-3.5 shadow-[0_12px_32px_#0000002e]"
-          :style="{ top: `${peeked.top}px`, left: `${peeked.left}px` }"
+          class="fixed z-40 overflow-hidden rounded-xl border border-line bg-raised p-3.5 shadow-[0_12px_32px_#0000002e] [&>*]:pointer-events-none"
+          :style="{
+            left: `${peeked.placement.left}px`,
+            width: `${peeked.placement.width}px`,
+            maxHeight: `${peeked.placement.maxHeight}px`,
+            top: peeked.placement.top === undefined ? undefined : `${peeked.placement.top}px`,
+            bottom: peeked.placement.bottom === undefined ? undefined : `${peeked.placement.bottom}px`,
+          }"
           @mouseenter="keepPeek"
           @mouseleave="leavePeek"
         >

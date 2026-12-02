@@ -16,9 +16,19 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectNewConversationFocusHandoff } from './navigation'
 import { withSettledRoutes } from './route-lifecycle'
 
 const MAIN_AGENT_ID = '00000000-0000-4000-8000-000000000001'
+
+isolatedWorkspaceTest('New conversation returns focus to an unsaved Agent field or opens the composer', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 844 })
+  await page.goto(workspacePath('/agents/new?section=identity'))
+  await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved agent name')
+  await expectNewConversationFocusHandoff(page, name)
+})
 
 isolatedWorkspaceTest('keyboard palette navigation restores or hands off focus after an Agent discard prompt', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 844 })

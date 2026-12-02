@@ -10,7 +10,8 @@ globale pour tout marquer comme lu (y compris les éléments non lus de
 **Besoin de vous**), et la section **À lire** propose une action dédiée aux
 résultats terminés, en réutilisant les marques de lecture du compte. Une
 conversation déléguée reste sous la conversation qui
-l’a lancée lorsque les deux figurent dans la même section. La recherche du Fil
+l’a lancée lorsque les deux figurent dans la même section. Le lecteur d’écran
+annonce le demandeur sur les lignes imbriquées sur les deux plateformes. La recherche du Fil
 trouve aussi les conversations des sections repliées. Le balayage entre
 conversations suit l’ordre affiché des sections et du regroupement par demandeur.
 Sur Android, il conserve cet ordre lorsque la lecture d’un résultat le déplace
@@ -18,7 +19,8 @@ dans le Fil. Sur le web, la ligne du Fil qui a le focus reste visible quand la
 fenêtre devient moins haute ou quand on active **Back to Cairn** au clavier.
 Au pointeur, ce retour conserve la position de défilement. Le bouton d’ouverture
 annonce le statut de la conversation, y compris le compte à reconnecter, et le
-texte de l’aperçu quand il est affiché.
+texte de l’aperçu quand il est affiché. L’aperçu s’affiche au-dessus ou en dessous
+de la ligne sur le web. Sur Android, un appui prolongé ouvre sa fiche.
 
 **Atelier** devient **Réglages**, avec les groupes **Espace de travail**,
 **Activité** et **Installation et compte**. Les destinations existantes
@@ -28,17 +30,23 @@ place le focus sur le bouton de retour quand le lien d’origine disparaît. Le
 retour au clavier depuis une section compacte de l’éditeur d’agents ou de MCP
 replace le focus sur cette section dans la liste.
 Sur le web, le raccourci **E** agit sur la ligne du Fil qui a le focus ou sur
-la conversation ouverte quand le focus se trouve dans son contenu. Les mises à
-jour du Fil gardent la ligne focalisée à l’écran. Quand un aperçu d’éditeur
+la conversation ouverte quand le focus se trouve dans son contenu. Cliquer dans
+la barre latérale hors d’une ligne quitte la conversation pour ce raccourci.
+Les mises à jour du Fil gardent la ligne focalisée à l’écran. Quand un aperçu d’éditeur
 d’agent ou de MCP devient compact, son titre prend le focus si le contrôle
 focalisé disparaît. Réactiver une destination au clavier dans la barre latérale
 place le focus dans la page, sur l’onglet actif pour **Integrations**. La liste
 des machines affiche les colonnes d’utilisation et d’agents si la largeur de
 la liste le permet. Android présente ces actions et données dans ses écrans
 natifs.
-Le retour depuis les réglages du compte sur Beacon conserve la conversation et
+Sur le web mobile, **Back to settings** depuis Beacon rend le focus à
+**Account** après le retour sur le domaine de l’installation. Le retour depuis
+les réglages du compte sur Beacon conserve la conversation et
 transfère ses brouillons entre origines. Quand le stockage de session est plein,
 l’historique du navigateur conserve la destination de retour après rechargement.
+Sur le web, la fiche **Connection** reste ouverte au changement de largeur et
+rend le focus au contrôle visible. Annuler une nouvelle conversation lancée
+depuis la palette rend le focus au champ en cours d’édition.
 
 Le web passe à une barre latérale unique, n’affiche plus de barre supérieure
 permanente (elle reste affichée en secours lorsqu’une mise à jour d’installation

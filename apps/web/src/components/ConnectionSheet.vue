@@ -15,7 +15,7 @@ defineProps<{
   run?: Run | null
   agent?: string
   project?: string | null
-  returnFocus?: HTMLElement
+  returnFocus?: HTMLElement | (() => HTMLElement | undefined)
 }>()
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()

@@ -38,6 +38,7 @@ const props = withDefaults(defineProps<{
   variant?: 'default' | 'ghost'
   hideLabel?: boolean
   actionLabel?: string
+  responsiveNav?: string
 }>(), { placeholder: 'Select an option', emptyText: 'No options available' })
 const emit = defineEmits<{ action: [] }>()
 const model = defineModel<string>({ default: '' })
@@ -287,6 +288,7 @@ onBeforeUnmount(() => {
         :aria-required="required"
         :aria-invalid="invalid || undefined"
         :aria-describedby="invalid ? `${id}-error` : undefined"
+        :data-responsive-nav="responsiveNav"
         :disabled="disabled"
         :placeholder="open ? searchPlaceholder || `Search ${label.toLowerCase()}…` : placeholder"
         autocomplete="off"

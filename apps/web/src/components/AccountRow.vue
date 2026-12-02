@@ -104,7 +104,7 @@ const note = computed(() => {
         <span class="block truncate text-xs text-muted">{{ account.email ?? account.modelProviderName ?? 'Not signed in' }}<template v-if="account.plan"> · {{ account.plan }}</template></span>
       </span>
     </span>
-    <span v-if="windows.length" class="grid gap-[7px] @max-[740px]:order-last @max-[740px]:col-span-2 @max-[740px]:grid-cols-2 @max-[740px]:gap-2" :class="{ 'opacity-55': paused }">
+    <span v-if="windows.length" class="grid gap-[7px] @max-[740px]:order-last @max-[740px]:col-span-2 @max-[740px]:grid-cols-2 @max-[740px]:gap-2">
       <span v-if="geminiLabel" class="text-[11.5px] text-muted @max-[740px]:col-span-2">{{ geminiLabel }}</span>
       <span
         v-for="window in windows"
