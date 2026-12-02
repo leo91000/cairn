@@ -119,7 +119,13 @@ use `https://mcp.slack.com/mcp`. In an internal or Marketplace-published Slack
 app, turn on **Slack Model Context Protocol (MCP) Server** under **Agents**.
 Under **OAuth & Permissions**, add the user scopes you need and register
 Cairn's callback URL. Obtain workspace approval if required. Enter the app's
-Client ID, Client Secret, and the same user scopes in Cairn before signing in.
+Client ID and the same user scopes in Cairn before signing in. Enter the Client
+Secret if the Slack client requires confidential authentication.
+
+Cairn uses S256 PKCE for Slack sign-in. If Slack reports `pkce_not_allowed`,
+use an app that allows PKCE. Enabling PKCE marks the app as a public OAuth client
+and requires Slack Support to undo. Check the impact on an existing app before
+changing this setting. [Slack PKCE setup](https://docs.slack.dev/authentication/using-pkce/#enabling-pkce)
 
 OAuth uses PKCE, a ten-minute, single-use state bound to the signed-in Cairn account, issuer validation, and refresh tokens when supplied by the provider.
 Concurrent calls share serialized refresh handling. Reconnect starts fresh
