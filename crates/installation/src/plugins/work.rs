@@ -1296,6 +1296,7 @@ mod tests {
         TimeoutObserved,
         TimeoutMissed,
         HumanInputAfterMissedTimeout,
+        HumanReleaseBeforeFirstSettlement,
         LegacyInventory,
         InventoryPredatesStorageLoss,
         ConflictingRetainedOwner,
@@ -1329,6 +1330,11 @@ mod tests {
     #[tokio::test]
     async fn human_input_preserves_a_missed_plugin_inventory_timeout() {
         assert_inventory_wait(InventoryTiming::HumanInputAfterMissedTimeout).await;
+    }
+
+    #[tokio::test]
+    async fn chat_tick_preserves_human_queue_release_before_settlement() {
+        assert_inventory_wait(InventoryTiming::HumanReleaseBeforeFirstSettlement).await;
     }
 
     #[tokio::test]
@@ -1446,7 +1452,10 @@ mod tests {
             || invalidated_during_launch
             || invalidated_before_selection;
         let scheduler_resume = timing == InventoryTiming::SchedulerResumeAfterExpiredInventory;
+        let human_release_before_settlement =
+            timing == InventoryTiming::HumanReleaseBeforeFirstSettlement;
         let scheduler_settlement = timing == InventoryTiming::SchedulerAfterSettlement
+            || human_release_before_settlement
             || explicitly_paused
             || scheduler_expired
             || required_workspace
@@ -1539,6 +1548,60 @@ mod tests {
         let older = text(&older, "messageId").to_owned();
         let queue_head = earlier.unwrap_or_else(|| older.clone());
         let active = std::collections::HashSet::new();
+        if human_release_before_settlement {
+            service
+                .store
+                .transaction({
+                    let (chat, run) = (chat.clone(), run.clone());
+                    move |db| {
+                        assert!(db.kv(&format!("turn-settled:{run}"))?.is_none());
+                        assert!(
+                            db.kv(&format!("plugin-retained-inventory:{chat}"))?
+                                .is_some()
+                        );
+                        let stopped = db.run(&run)?.unwrap();
+                        assert!(!crate::chats::turn_held(db, &chat, &stopped)?);
+                        let human = crate::chats::send_as_in(
+                            db,
+                            &chat,
+                            json!({ "id": id(), "text": "Continue from here" }),
+                            &crate::native::policy::Origin::Human("fixture-account".into()),
+                        )?;
+                        assert_eq!(human["status"], "queued");
+                        assert!(
+                            db.kv(&format!("plugin-retained-inventory:{chat}"))?
+                                .is_none()
+                        );
+                        assert_eq!(
+                            db.retained_plugin_offer_pause(&chat, &stopped)?,
+                            Some(false)
+                        );
+                        assert!(!db.conversation(&chat)?.unwrap().paused);
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap();
+            tokio::fs::create_dir_all(&service.config.home)
+                .await
+                .unwrap();
+            service.chat_tick(&active).await.unwrap();
+            service
+                .store
+                .transaction(move |db| {
+                    let stopped = db.run(&run)?.unwrap();
+                    assert_eq!(
+                        db.kv(&format!("turn-settled:{run}"))?.as_ref(),
+                        Some(&stopped["finishedAt"]),
+                    );
+                    assert!(!db.conversation(&chat)?.unwrap().paused);
+                    assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            return;
+        }
         if submitted_after_scan {
             let key = format!("plugin-retained-inventory:{chat}");
             service

@@ -960,10 +960,10 @@ pub(crate) fn apply_queued_plugin_inventory_pause(
     }) {
         return Ok(false);
     }
-    Ok(
-        queued_plugin_inventory_admission(db, chat, &first.id, false)?
-            != QueuedPluginInventory::Ready,
-    )
+    let admission = queued_plugin_inventory_admission(db, chat, &first.id, false)?;
+    // Settlement may run after a person already released this exact queue.
+    Ok(admission != QueuedPluginInventory::Ready
+        || db.retained_plugin_offer_pause(&chat.id, run)? == Some(false))
 }
 
 #[derive(PartialEq, Eq)]
