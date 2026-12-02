@@ -1035,6 +1035,7 @@ mod tests {
         }))
         .unwrap();
         let agent = crate::agents::new_agent(settings, None);
+        connection.name = "Fixture connection".into();
         connection.agent_id = agent.id.to_string();
         connection.granted_access = Some(agent.settings.access.clone());
         connection.enabled = true;
@@ -1046,6 +1047,7 @@ mod tests {
             .store
             .transaction(move |db| {
                 db.save_agent(&agent)?;
+                db.save_plugin_version("fixture", "1.0.0", &"0".repeat(64))?;
                 db.save_plugin_instance(&saved)
             })
             .await
