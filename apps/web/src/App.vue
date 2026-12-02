@@ -137,14 +137,16 @@ let stoppingTouch: number | undefined
 // Keep scrolling available from the reserved action row as well as the editor.
 function scrollFromConfigurationWheel(event: WheelEvent) {
   const scroller = main.value
-  if (!scroller || !event.deltaY || event.ctrlKey || event.shiftKey)
+  if (!scroller || event.ctrlKey || (!event.deltaX && !event.deltaY))
     return
 
-  const distance = event.deltaMode === WheelEvent.DOM_DELTA_PAGE
-    ? scroller.clientHeight
-    : event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 : 1
+  const page = event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+  const distance = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 : 1
   event.preventDefault()
-  scroller.scrollBy(0, event.deltaY * distance)
+  scroller.scrollBy(
+    event.deltaX * (page ? scroller.clientWidth : distance),
+    event.deltaY * (page ? scroller.clientHeight : distance),
+  )
 }
 
 function scrollFromConfigurationKey(event: KeyboardEvent) {

@@ -652,7 +652,7 @@ onBeforeUnmount(() => {
         <p class="mb-1 text-2xs font-semibold uppercase tracking-widest text-muted">
           {{ agentId ? current?.agentName || 'Agent configuration' : 'Installation defaults' }}
         </p>
-        <h1 class="text-2xl font-heading">
+        <h1 class="text-2xl font-heading [overflow-wrap:anywhere]">
           {{ providers[provider]?.label }} configuration
         </h1>
         <p class="mt-2 max-w-2xl text-sm leading-relaxed text-muted">
@@ -805,7 +805,7 @@ onBeforeUnmount(() => {
           <p class="mt-3 leading-relaxed text-muted">
             These settings remain controlled by Cairn. Credentials and temporary run tokens are never shown in this editor.
           </p>
-          <dl class="mt-4 grid gap-3">
+          <dl class="mt-4 grid grid-cols-1 gap-3 [overflow-wrap:anywhere]">
             <div v-for="item in current.managed" :key="item.path">
               <dt class="font-mono text-2xs">
                 {{ item.path }}

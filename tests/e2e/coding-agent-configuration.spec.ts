@@ -812,6 +812,28 @@ test('a focused setting stays visible when a detached action row wraps', async (
   await expectUncovered(field)
 })
 
+test('narrow settings and managed fields fit the editor width', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 240, height: 640 })
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  await page.getByLabel('Context window', { exact: true }).fill('1000000')
+  const button = page.getByRole('button', { name: 'Save configuration', exact: true })
+  await expect(button).toBeEnabled()
+  await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
+  const managed = page.getByText('Managed by Cairn', { exact: true })
+  const scroller = page.getByRole('main').locator('.page')
+  const overflow = () => scroller.evaluate(element => element.scrollWidth - element.clientWidth)
+
+  for (const width of [240, 200]) {
+    await page.setViewportSize({ width, height: 640 })
+    await expect.poll(overflow).toBe(0)
+    await managed.click()
+    await expect.poll(overflow).toBe(0)
+    await expectUncovered(button)
+    await managed.click()
+  }
+})
+
 test.describe('detached configuration keyboard actions', () => {
   test.use({ viewport: { width: 900, height: 720 }, isMobile: false, hasTouch: false })
 
@@ -888,16 +910,21 @@ test.describe('detached configuration keyboard actions', () => {
   })
 })
 
-isolatedWorkspaceTest('going back from configuration keeps the settings link in view', async ({ page }) => {
+isolatedWorkspaceTest('configuration navigation keeps the same scrollport mounted', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 640 })
   await page.goto(workspacePath('/settings/installation'))
   const link = page.getByRole('link', { name: 'Codex config.toml', exact: true })
   const scroller = page.locator('.page')
+  const scrollport = await scroller.elementHandle()
+  const sameScrollport = () => scroller.evaluate((element, original) => element === original, scrollport)
+
   await link.click()
   await expect(page.getByRole('heading', { name: 'Codex configuration', exact: true })).toBeVisible()
-  await scroller.evaluate(element => element.scrollTo(0, 500))
+  expect(await sameScrollport()).toBe(true)
+
   await page.goBack()
-  await expect(link).toBeInViewport()
+  await expect(link).toBeAttached()
+  expect(await sameScrollport()).toBe(true)
 })
 
 test('pressing the exposed part of a setting reset at the scroll edge activates it', async ({ page, workspace }) => {
@@ -990,6 +1017,18 @@ isolatedWorkspaceTest.describe('desktop configuration actions', () => {
       await button.hover()
       await page.mouse.wheel(0, 164)
       await expect.poll(scrollTop).toBeGreaterThan(500)
+
+      if (browserName === 'webkit') {
+        await scrollToMiddle()
+        await page.keyboard.down('Shift')
+        try {
+          await page.mouse.wheel(0, 164)
+          await expect.poll(scrollTop).toBeGreaterThan(500)
+        }
+        finally {
+          await page.keyboard.up('Shift')
+        }
+      }
 
       await button.focus()
       const downKeys = ['PageDown', 'ArrowDown']
