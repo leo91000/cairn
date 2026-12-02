@@ -1123,7 +1123,12 @@ pub(crate) fn retained_inventory_pending(
         return Ok(true);
     }
     Ok(pressure_sample(db, node, &sample)?.is_none_or(|sample| {
-        sample.retained_workspace_attempts.is_none()
+        // A positive owner report needs separate corroboration. A conflicting
+        // generation cannot establish that this run's workspace is absent.
+        sample
+            .retained_workspace_attempts
+            .as_ref()
+            .is_none_or(|inventory| inventory.contains_key(run))
             || sample.retained_busy_since.is_some()
             || sample.retained_workspace_inventory_truncated
             || sample.unverified_retained_workspaces.contains(run)

@@ -1297,6 +1297,7 @@ mod tests {
         HumanInputAfterMissedTimeout,
         LegacyInventory,
         InventoryPredatesStorageLoss,
+        ConflictingRetainedOwner,
         PluginReplayAfterMissedTimeout,
         RetirementAfterMissedTimeout,
         ResolvedBeforeTimeout,
@@ -1326,6 +1327,11 @@ mod tests {
     #[tokio::test]
     async fn a_newer_missing_journal_observation_keeps_inventory_pending() {
         assert_inventory_wait(InventoryTiming::InventoryPredatesStorageLoss).await;
+    }
+
+    #[tokio::test]
+    async fn conflicting_retained_owner_keeps_queued_input_waiting() {
+        assert_inventory_wait(InventoryTiming::ConflictingRetainedOwner).await;
     }
 
     #[tokio::test]
@@ -1413,6 +1419,7 @@ mod tests {
                 | InventoryTiming::RetirementAfterTimelyResolution
                 | InventoryTiming::LegacyInventory
                 | InventoryTiming::InventoryPredatesStorageLoss
+                | InventoryTiming::ConflictingRetainedOwner
         );
         service
             .store
@@ -1493,6 +1500,27 @@ mod tests {
                         assert!(crate::chats::next_queued(db, &chat)?.is_none());
                         report["stamp"]["bootMs"] = 2.into();
                         report["capturedAt"] = json!(now());
+                    }
+                    if timing == InventoryTiming::ConflictingRetainedOwner {
+                        let run_id = text(&run, "id");
+                        let reported = id();
+                        let newer = id();
+                        for (attempt, created_at) in [(&reported, 1), (&newer, 3)] {
+                            db.put_attempt_fixture(&json!({
+                                "id": attempt, "runId": run_id, "nodeId": node["id"],
+                                "released": true, "diskMaterialized": true, "createdAt": created_at,
+                                "releasedAt": created_at + 1,
+                            }))?;
+                        }
+                        report["retainedWorkspaceAttempts"] = json!({ (run_id): reported });
+                        crate::nodes::disk_capacity::report(db, &mut node, &report)?;
+                        db.put_node_fixture(&node)?;
+                        assert!(!crate::conversation_lifecycle::has_retained_session_restart(
+                            db, &conversation, Some(&run),
+                        )?);
+                        assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                        assert!(!db.conversation(&chat)?.unwrap().paused);
+                        report["stamp"]["bootMs"] = 2.into();
                     }
                     report["retainedWorkspaceAttempts"] = json!({});
                     crate::nodes::disk_capacity::report(db, &mut node, &report)?;
