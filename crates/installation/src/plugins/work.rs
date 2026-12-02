@@ -778,8 +778,8 @@ fn delivery_message_pending(db: &Db<'_>, delivery: &Delivery) -> Result<bool> {
         .exists(rusqlite::params![delivery.chat_id, delivery.id])?)
 }
 
-fn delivery_can_restart(db: &Db<'_>, delivery: &Delivery, run: Option<&Value>) -> Result<bool> {
-    let Some(run) = run.filter(|run| run["chatExecution"]["messageId"] == delivery.id) else {
+fn awaiting_retained_restart(db: &Db<'_>, run: Option<&Value>) -> Result<bool> {
+    let Some(run) = run else {
         return Ok(false);
     };
     crate::conversation_lifecycle::retained_codex_restart_candidate(db, run)
@@ -814,7 +814,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
                 .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
         if (awaiting_turn
             || restart_holds_plugin_queue(db, &chat)?
-            || delivery_can_restart(db, delivery, run.as_ref())?)
+            || awaiting_retained_restart(db, run.as_ref())?)
             && delivery_message_pending(db, delivery)?
         {
             return Ok(Turn::Waiting);
@@ -1102,7 +1102,7 @@ pub(super) async fn finish_expired(s: &Service, id: &str, cutoff: i64) -> Result
             {
                 let run = db.run(text(&chat, "runId"))?;
                 if restart_holds_plugin_queue(db, &chat)?
-                    || delivery_can_restart(db, &delivery, run.as_ref())?
+                    || awaiting_retained_restart(db, run.as_ref())?
                 {
                     return Ok(false);
                 }
@@ -1271,16 +1271,6 @@ mod tests {
                             turn(db, &connection, &delivery)?,
                             Turn::Stopped { failed: true }
                         ));
-                        row["paused"] = false.into();
-                        db.save_conversation_boundary(&row)?;
-                        db.update_run_boundary(
-                            &run,
-                            &json!({ "chatExecution": { "messageId": message } }),
-                        )?;
-                        assert!(matches!(
-                            turn(db, &connection, &delivery)?,
-                            Turn::Stopped { failed: true }
-                        ));
                         db.change_run(
                             &run,
                             crate::runs::RunChanges {
@@ -1291,6 +1281,11 @@ mod tests {
                             },
                         )?;
                         assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                        db.update_run_boundary(
+                            &run,
+                            &json!({ "chatExecution": { "messageId": message } }),
+                        )?;
+                        assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
                         db.change_run(
                             &run,
                             crate::runs::RunChanges {
@@ -1298,6 +1293,12 @@ mod tests {
                                 ..Default::default()
                             },
                         )?;
+                        assert!(matches!(
+                            turn(db, &connection, &delivery)?,
+                            Turn::Stopped { failed: true }
+                        ));
+                        row["paused"] = false.into();
+                        db.save_conversation_boundary(&row)?;
                     }
                     Ok(())
                 })
