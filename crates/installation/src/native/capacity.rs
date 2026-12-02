@@ -908,10 +908,10 @@ mod tests {
         let workspaces = workload.join("data/workspaces");
         let alias = workload.join("data/old-workspaces");
         std::fs::rename(&workspaces, &alias).unwrap();
-        assert!(!sample().workspace_attempts.contains_key(&run));
+        assert!(verify_tree().is_err());
 
         std::os::unix::fs::symlink(&alias, &workspaces).unwrap();
-        assert!(!sample().workspace_attempts.contains_key(&run));
+        assert!(verify_tree().is_err());
 
         std::fs::remove_file(workspaces).unwrap();
         std::fs::rename(alias, workload.join("data/workspaces")).unwrap();
@@ -919,7 +919,7 @@ mod tests {
         for path in ["data/home", "data/workspaces", "data/output"] {
             std::fs::create_dir_all(workload.join(path)).unwrap();
         }
-        assert!(!sample().workspace_attempts.contains_key(&run));
+        assert!(verify_tree().is_err());
     }
 
     #[tokio::test]

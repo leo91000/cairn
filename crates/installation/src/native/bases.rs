@@ -208,6 +208,15 @@ pub(super) fn require_retained_workspace(
     run: &str,
     mounts: &[PathBuf],
 ) -> Result<()> {
+    require_retained_workspace_with(state, run, mounts, super::quota::require_retained_owner)
+}
+
+pub(super) fn require_retained_workspace_with(
+    state: &Path,
+    run: &str,
+    mounts: &[PathBuf],
+    verify_owner: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     let directory = environment::directory(state, run)?;
     let root = workspace::directory(state, run)?;
     let missing = || Error::conflict("The original native workspace is unavailable.");
@@ -231,7 +240,7 @@ pub(super) fn require_retained_workspace(
             let workload = workspace::workload(state, run)?;
             workspace::require_no_mounts_in(&workload, mounts)?;
             super::directory::require_retained_tree(&workload)?;
-            return super::quota::require_retained_owner(&workload);
+            return verify_owner(&workload);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),

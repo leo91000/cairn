@@ -477,7 +477,7 @@ pub(super) fn require_retained_owner(workload: &Path) -> Result<()> {
         ));
     }
     let file = open(workload)?;
-    recorded_owner(workload, &file)
+    quota_owner(workload, &file)
         .map(|_| ())
         .map_err(|_| Error::conflict("The original native quota record is unavailable."))
 }
@@ -488,6 +488,11 @@ pub(super) fn write_retained_owner_fixture(workload: &Path) -> Result<()> {
     let owner = Ownership::bind(&parent, &open(workload)?, 1)?;
     std::fs::write(parent.join("quota-owner.json"), serde_json::to_vec(&owner)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn require_retained_owner_record_fixture(workload: &Path) -> Result<()> {
+    recorded_owner(workload, &open(workload)?).map(|_| ())
 }
 
 fn set_project(file: &File, project: u32) -> Result<()> {
