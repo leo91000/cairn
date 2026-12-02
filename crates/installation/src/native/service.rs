@@ -595,7 +595,7 @@ impl Controller {
         self.retire_environment(id, message).await;
     }
 
-    async fn retire_environment(&self, id: &str, message: String) {
+    async fn retire_environment(&self, id: &str, message: String) -> bool {
         let (environment, retain_guarded_turn) = {
             let mut environments = self.environments.lock().await;
             match environments.get(id) {
@@ -606,16 +606,19 @@ impl Controller {
             }
         };
         let Some(environment) = environment else {
-            return;
+            return true;
         };
-        if retain_guarded_turn {
-            // Until the last durable write attempt finishes, GET can still
-            // use the authenticated receipt from this exact Control.
-            environment.retire_guarded_turn(message).await;
-            self.environments.lock().await.remove(id);
-        } else {
+        if !retain_guarded_turn {
             environment.fail(message).await;
+            return true;
         }
+        // Keep the known receipt reachable after the workload is stopped if
+        // durable storage is temporarily unavailable. New work is refused.
+        if !environment.retire_guarded_turn(message).await {
+            return false;
+        }
+        self.environments.lock().await.remove(id);
+        true
     }
 
     fn bases(&self) -> super::bases::Bases {

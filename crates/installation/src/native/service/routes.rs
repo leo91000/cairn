@@ -228,6 +228,9 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         ("DELETE", ["runs", id]) => {
             let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
             controller.stop_attempt_turn(id, turn).await?;
+            let sealed = controller
+                .retire_environment(id, "Execution environment stopped.".into())
+                .await;
             let mut result = controller.stopped_result(id).await;
             if let Some(turn) = turn
                 && result["NativeStartMaterialized"]["attemptId"] == *id
@@ -235,6 +238,11 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 use crate::background_jobs::controller::{
                     STOPPED_TURN_RECEIPT_FILE, read_stopped_turn,
                 };
+                if !sealed {
+                    return Err(Error::unavailable(
+                        "Stopped provider turn evidence is not durable yet.",
+                    ));
+                }
                 let path = controller.file(id, STOPPED_TURN_RECEIPT_FILE);
                 let record = read_stopped_turn(&path, id, turn).await?;
                 result["NativeStartMaterialized"]["turnReceipt"] =

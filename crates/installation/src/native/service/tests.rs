@@ -1049,6 +1049,7 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
         json!({
             "offset": 23,
             (crate::runner::NATIVE_TURN_COMPLETED): true,
+            (crate::runner::NATIVE_PROVIDER_ELAPSED_MS): provider_elapsed,
         })
     );
     let response = read_turn("").await.unwrap();
@@ -1374,6 +1375,69 @@ async fn guarded_codex_receipt_is_observable_while_retirement_retries_persistenc
             (1, 23, 31)
         );
     }
+}
+
+#[tokio::test]
+async fn retired_native_control_keeps_known_receipt_until_its_directory_is_available() {
+    use crate::background_jobs::controller::read_stopped_turn;
+
+    let (_root, controller) = fixture().await;
+    let (attempt, turn) = (crate::config::id(), crate::config::id());
+    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
+    let parent = receipt_path.parent().unwrap();
+    let unavailable = parent.with_extension("unavailable");
+    let control = Control::for_native_plan(
+        json!({
+            "turnId": turn,
+            "requireRetainedWorkspaceAttempt": crate::config::id(),
+            "chat": {"provider": "codex"},
+        }),
+        receipt_path.clone(),
+    );
+    let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(stream);
+    control.attach(channel, crate::config::id()).await.unwrap();
+    control.begin(&turn, 23).await.unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
+
+    tokio::fs::rename(parent, &unavailable).await.unwrap();
+    control.finished(&attempt, &turn, 1, 31).await.unwrap();
+    assert!(
+        !controller
+            .retire_environment(&attempt, "Fixture fenced.".into())
+            .await
+    );
+    assert!(
+        read_stopped_turn(&receipt_path, &attempt, &turn)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(controller.environments.lock().await.contains_key(&attempt));
+
+    tokio::fs::rename(&unavailable, parent).await.unwrap();
+    assert!(
+        controller
+            .retire_environment(&attempt, "Fixture fence retried.".into())
+            .await
+    );
+    assert!(!controller.environments.lock().await.contains_key(&attempt));
+    let record = read_stopped_turn(&receipt_path, &attempt, &turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            record.receipt.code,
+            record.receipt.log_start,
+            record.receipt.log_end
+        ),
+        (1, 23, 31)
+    );
 }
 
 #[tokio::test]

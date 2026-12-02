@@ -58,6 +58,10 @@ pub(super) async fn erase_native_attempts(
             return Err(Error::conflict("A native attempt is still active."));
         }
         atomic_write(&controller.file(&id, "stopped"), b"1").await?;
+        let environment = controller.environments.lock().await.remove(&id);
+        if let Some(environment) = environment {
+            environment.discard_retired_guarded_receipt().await;
+        }
         for extension in [
             "active",
             "vm.json",

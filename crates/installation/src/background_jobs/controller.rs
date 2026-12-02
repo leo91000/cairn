@@ -235,6 +235,14 @@ impl State {
     fn guarded_codex_turn(&self) -> Option<&str> {
         self.canonical_plan.as_ref().and_then(guarded_codex_turn)
     }
+
+    fn guarded_stop_record(&self, turn: &str) -> Option<StoppedTurnRecord> {
+        let receipt = self.turns.get(turn).filter(|receipt| receipt.code == 1)?;
+        Some(StoppedTurnRecord {
+            receipt: receipt.clone(),
+            provider_elapsed_ms: self.starts.get(turn).and_then(|(_, elapsed)| *elapsed),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -393,7 +401,22 @@ impl Control {
         finished: &Path,
         expected: Option<&str>,
     ) {
-        if let Some(record) = self.guarded_codex_failure_for_stop(expected).await {
+        if let Some(guarded) = &self.guarded_receipt {
+            if expected.is_none_or(|expected| expected == guarded.turn) {
+                let mut state = self.state.lock().await;
+                self.seal_guarded_receipt(&mut state).await;
+            }
+            return;
+        }
+
+        let record = {
+            let state = self.state.lock().await;
+            state
+                .guarded_codex_turn()
+                .filter(|turn| expected.is_none_or(|expected| expected == *turn))
+                .and_then(|turn| state.guarded_stop_record(turn))
+        };
+        if let Some(record) = record {
             save_guarded_receipt(finished, &record).await;
             return;
         }
@@ -408,27 +431,20 @@ impl Control {
         }
     }
 
-    /// A disconnected manager's relay can retire a native attempt before
-    /// recovery reads its sealed failure. Keep the receipt for the exact turn
-    /// admitted with a retained-workspace guard.
-    async fn guarded_codex_failure_for_stop(
-        &self,
-        expected: Option<&str>,
-    ) -> Option<StoppedTurnRecord> {
-        let state = self.state.lock().await;
-        let turn = self
-            .guarded_receipt
-            .as_ref()
-            .map(|saved| saved.turn.as_str())
-            .or_else(|| state.guarded_codex_turn())?;
-        if expected.is_some_and(|expected| expected != turn) {
-            return None;
+    async fn seal_guarded_receipt(&self, state: &mut State) {
+        if let Some(guarded) = &self.guarded_receipt
+            && !state.guarded_receipt_saved
+            && let Some(record) = state.guarded_stop_record(&guarded.turn)
+        {
+            state.guarded_receipt_saved = save_guarded_receipt(&guarded.path, &record).await;
         }
-        let receipt = state.turns.get(turn).filter(|receipt| receipt.code == 1)?;
-        Some(StoppedTurnRecord {
-            receipt: receipt.clone(),
-            provider_elapsed_ms: state.starts.get(turn).and_then(|(_, elapsed)| *elapsed),
-        })
+    }
+
+    /// The caller has already fenced this exact attempt and is erasing its logs.
+    pub(crate) async fn discard_retired_guarded_receipt(&self) {
+        if let Some(guarded) = &self.guarded_receipt {
+            self.state.lock().await.turns.remove(&guarded.turn);
+        }
     }
 
     /// Keep the controller's output reader alive until it has sealed the
@@ -722,7 +738,7 @@ impl Control {
             .generation
             .clone()
             .ok_or_else(|| Error::conflict("Environment identity is missing."))?;
-        let (log_start, provider_elapsed_ms) = *state
+        let (log_start, _) = *state
             .starts
             .get(turn)
             .ok_or_else(|| Error::conflict("Turn completion without a start."))?;
@@ -743,19 +759,10 @@ impl Control {
             }
             return Ok(());
         }
-        if let Some(saved) = &self.guarded_receipt
-            && code == 1
-            && saved.turn == turn
-        {
-            // A lease can expire while the manager is offline. Try to make the
-            // exact receipt durable before publishing the authenticated result.
-            let record = StoppedTurnRecord {
-                receipt: receipt.clone(),
-                provider_elapsed_ms,
-            };
-            state.guarded_receipt_saved = save_guarded_receipt(&saved.path, &record).await;
-        }
         state.turns.insert(turn.into(), receipt);
+        // Keep the authenticated result in memory when the state filesystem
+        // cannot commit it. The exact fence retries before acknowledging it.
+        self.seal_guarded_receipt(&mut state).await;
         self.changed.notify_waiters();
         Ok(())
     }
@@ -847,9 +854,18 @@ impl Control {
         self.state.lock().await.stopping = true;
     }
 
-    pub(crate) async fn retire_guarded_turn(&self, message: String) {
+    pub(crate) async fn retire_guarded_turn(&self, message: String) -> bool {
         self.stop_accepting_work().await;
         self.fail(message).await;
+
+        let state = self.state.lock().await;
+        state.guarded_receipt_saved
+            || self.guarded_receipt.as_ref().is_none_or(|guarded| {
+                state
+                    .turns
+                    .get(&guarded.turn)
+                    .is_none_or(|receipt| receipt.code != 1)
+            })
     }
 
     #[cfg(test)]
@@ -862,22 +878,7 @@ impl Control {
         // blocking refresh still writes them. Keep physical teardown behind it.
         let _refresh = self.file_refresh.lock().await;
         let mut state = self.state.lock().await;
-        if let Some(saved) = &self.guarded_receipt
-            && !state.guarded_receipt_saved
-            && let Some(receipt) = state
-                .turns
-                .get(&saved.turn)
-                .filter(|receipt| receipt.code == 1)
-        {
-            let record = StoppedTurnRecord {
-                receipt: receipt.clone(),
-                provider_elapsed_ms: state
-                    .starts
-                    .get(&saved.turn)
-                    .and_then(|(_, elapsed)| *elapsed),
-            };
-            state.guarded_receipt_saved = save_guarded_receipt(&saved.path, &record).await;
-        }
+        self.seal_guarded_receipt(&mut state).await;
         if state.failure.as_ref().is_none_or(Error::is_unavailable) {
             state.failure = Some(error);
         }
