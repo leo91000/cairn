@@ -74,16 +74,14 @@ impl Execution<'_> {
             turn_id: self.turn.clone(),
             plan,
         };
-        let dispatch = super::super::held::request(self.s, self.run, &request);
         let response = if antigravity {
             let mut attempted = false;
             let response = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => None,
-                result = async {
-                    attempted = true;
-                    dispatch.await
-                } => Some(result),
+                result = super::super::held::request_tracking_dispatch(
+                    self.s, self.run, &request, &mut attempted,
+                ) => Some(result),
             };
             match response {
                 Some(Ok(event)) => Some(event),
@@ -96,7 +94,7 @@ impl Execution<'_> {
                 }),
             }
         } else {
-            Some(dispatch.await?)
+            Some(super::super::held::request(self.s, self.run, &request).await?)
         };
         match response {
             // Once the request may have left the manager, a read-only relay
@@ -635,7 +633,10 @@ impl Execution<'_> {
             Provider::Antigravity => (None, controller_turn.cloned()),
             _ => (None, None),
         };
-        let retained_stop = if self.retained && antigravity_turn.is_some() {
+        let retained_stop = if self.retained
+            && let Some(turn) = antigravity_turn.as_deref()
+        {
+            crate::validation::uuid(turn)?;
             let runner = launch
                 .args
                 .get(1)
@@ -651,7 +652,7 @@ impl Execution<'_> {
             Some(
                 self.s
                     .http
-                    .delete(format!("{url}/runs/{runner}"))
+                    .delete(format!("{url}/runs/{runner}?turn={turn}"))
                     .bearer_auth(token),
             )
         } else {

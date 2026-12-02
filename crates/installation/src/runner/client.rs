@@ -563,10 +563,14 @@ impl Controller {
         result
     }
 
-    async fn stop(&self) {
+    async fn stop(&self, turn: Option<&str>) {
+        let url = turn.filter(|turn| uuid(turn).is_ok()).map_or_else(
+            || self.url.clone(),
+            |turn| format!("{}?turn={turn}", self.url),
+        );
         let _ = self
             .http
-            .delete(&self.url)
+            .delete(url)
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(17))
             .send()
@@ -1085,7 +1089,7 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
             result = controller.run(turn.as_deref(), None) => result,
         };
         if stop.is_cancelled() && !preserve_codex_attempt(id).await {
-            controller.stop().await;
+            controller.stop(None).await;
         }
         result
     };
@@ -1111,7 +1115,7 @@ impl Controller {
                 () = stop.cancelled() => {
                     if started.load(Ordering::Relaxed) {
                         let _ = tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN, async {
-                            tokio::join!(&mut relay, self.stop())
+                            tokio::join!(&mut relay, self.stop(turn))
                         }).await;
                         Some(Ok(STOPPED))
                     } else {
@@ -1129,9 +1133,9 @@ impl Controller {
             if let Some(turn) = turn {
                 // The controller may have registered the attempt before the
                 // POST reply. Observe that turn without continuing the POST.
-                let _ = tokio::join!(self.observe_turn(turn), self.stop());
+                let _ = tokio::join!(self.observe_turn(turn), self.stop(Some(turn)));
             } else {
-                self.stop().await;
+                self.stop(None).await;
             }
         })
         .await;

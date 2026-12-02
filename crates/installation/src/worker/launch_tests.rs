@@ -148,111 +148,156 @@ fn explicit_session_restart_and_provider_switch_require_environment_fencing() {
 }
 
 #[tokio::test]
-async fn retained_antigravity_stop_keeps_a_relay_while_admission_reply_is_pending() {
+async fn retained_antigravity_stop_distinguishes_preparation_from_remote_dispatch() {
     use axum::{Router, routing::post};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
-    let root = tempfile::tempdir().unwrap();
-    let (original, mut run) = preparation_fixture(root.path()).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let requested = CancellationToken::new();
-    let app = Router::new().route(
-        "/runs/{attempt}/environment",
-        post({
-            let requested = requested.clone();
-            move || async move {
-                requested.cancel();
-                std::future::pending::<axum::http::StatusCode>().await
+    for hold_preparation in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (original, mut run) = preparation_fixture(root.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requested = CancellationToken::new();
+        let app = Router::new().route(
+            "/runs/{attempt}/environment",
+            post({
+                let requested = requested.clone();
+                move || async move {
+                    requested.cancel();
+                    std::future::pending::<axum::http::StatusCode>().await
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut service = (*original).clone();
+        service.config.runner_url = format!("http://{address}");
+        let service = Arc::new(service);
+        let secret_path = service.config.data_dir.join("runner-secret");
+        if hold_preparation {
+            if secret_path.exists() {
+                tokio::fs::remove_file(&secret_path).await.unwrap();
             }
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mut service = (*original).clone();
-    service.config.runner_url = format!("http://{address}");
-    let service = Arc::new(service);
-    let id = text(&run, "id").to_owned();
-    run["chatExecution"] = json!({ "messageId": "message" });
-    let runner = crate::config::id();
-    let turn = crate::config::id();
-    let mut saved = RunCheckpoint::fresh(None);
-    saved.runner_id = Some(Some(runner.clone()));
-    saved.record_launch(Some("previous-message".into()));
-    saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
-        attempt: runner.clone(),
-        generation: "generation".into(),
-        expires_at: now() + 60_000,
-    });
-    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-    checkpoint.persist().await.unwrap();
-    let plans = service.config.data_dir.join("runner-plans");
-    tokio::fs::create_dir_all(&plans).await.unwrap();
-    atomic_write(
-        &plans.join(format!("{runner}.json")),
-        b"{\"backend\":\"firecracker\"}",
-    )
-    .await
-    .unwrap();
-    let cancel = CancellationToken::new();
-    let sensitive = History::default();
-    let mut execution = Execution {
-        s: &service,
-        id,
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Antigravity,
-        directory: root.path().into(),
-        attempt_id: crate::config::id(),
-        reservation: None,
-        retained: true,
-        turn: turn.clone(),
-        output_probe: None,
-    };
-    let mut workspace = Workspace {
-        prepared: json!({ "isolated": true }),
-        state_home: root.path().into(),
-        env: Environment::new(),
-        mcp: json!({}),
-        authorization: crate::plugins::run_credentials::Authorization::new(
-            &service,
-            Authority::default(),
-            &RunCredentials::default(),
-        ),
-    };
-    let mut launch = Launch {
-        binary: String::new(),
-        args: Vec::new(),
-        prompt: String::new(),
-    };
-    let stop = async {
-        requested.cancelled().await;
-        cancel.cancel();
-    };
-
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(
-            execution.resume_environment(&mut workspace, json!({}), &mut launch),
-            stop
+            let pipe = std::ffi::CString::new(secret_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        }
+        let id = text(&run, "id").to_owned();
+        run["chatExecution"] = json!({ "messageId": "message" });
+        let runner = crate::config::id();
+        let turn = crate::config::id();
+        let mut saved = RunCheckpoint::fresh(None);
+        saved.runner_id = Some(Some(runner.clone()));
+        saved.record_launch(Some("previous-message".into()));
+        saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
+            attempt: runner.clone(),
+            generation: "generation".into(),
+            expires_at: now() + 60_000,
+        });
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        checkpoint.persist().await.unwrap();
+        let plans = service.config.data_dir.join("runner-plans");
+        tokio::fs::create_dir_all(&plans).await.unwrap();
+        atomic_write(
+            &plans.join(format!("{runner}.json")),
+            b"{\"backend\":\"firecracker\"}",
         )
-    })
-    .await
-    .unwrap();
+        .await
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let sensitive = History::default();
+        let mut execution = Execution {
+            s: &service,
+            id,
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut None,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &sensitive,
+            observation: None,
+            provider: Provider::Antigravity,
+            directory: root.path().into(),
+            attempt_id: crate::config::id(),
+            reservation: None,
+            retained: true,
+            turn: turn.clone(),
+            output_probe: None,
+        };
+        let mut workspace = Workspace {
+            prepared: json!({ "isolated": true }),
+            state_home: root.path().into(),
+            env: Environment::new(),
+            mcp: json!({}),
+            authorization: crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::default(),
+                &RunCredentials::default(),
+            ),
+        };
+        let mut launch = Launch {
+            binary: String::new(),
+            args: Vec::new(),
+            prompt: String::new(),
+        };
+        let stop = async {
+            let writer = if hold_preparation {
+                // Pair with the manager's local credential read without returning
+                // any bytes until its request future has been cancelled.
+                let writer = loop {
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&secret_path)
+                    {
+                        Ok(writer) => break writer,
+                        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(error) => panic!("could not observe local credential read: {error}"),
+                    }
+                };
+                Some(writer)
+            } else {
+                requested.cancelled().await;
+                None
+            };
+            cancel.cancel();
+            writer
+        };
 
-    result.unwrap();
-    assert_eq!(launch.args, ["runner-client", runner.as_str()]);
-    assert_eq!(workspace.env.get("CAIRN_PROVIDER_TURN"), Some(&turn));
-    let saved = checkpoint.snapshot().await;
-    assert_eq!(saved.launched_turn.as_deref(), Some("message"));
-    assert_eq!(
-        saved.launched_turn_before.as_deref(),
-        Some("previous-message")
-    );
-    server.abort();
+        let (result, writer) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                execution.resume_environment(&mut workspace, json!({}), &mut launch),
+                stop
+            )
+        })
+        .await
+        .unwrap();
+
+        drop(writer);
+        let saved = checkpoint.snapshot().await;
+        if hold_preparation {
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .contains("stopped before launch")
+            );
+            assert!(!requested.is_cancelled());
+            assert!(launch.args.is_empty());
+            assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
+        } else {
+            result.unwrap();
+            assert_eq!(launch.args, ["runner-client", runner.as_str()]);
+            assert_eq!(workspace.env.get("CAIRN_PROVIDER_TURN"), Some(&turn));
+            assert_eq!(saved.launched_turn.as_deref(), Some("message"));
+            assert_eq!(
+                saved.launched_turn_before.as_deref(),
+                Some("previous-message")
+            );
+        }
+        server.abort();
+    }
 }
 
 #[tokio::test]

@@ -349,7 +349,10 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
             Ok(Json(environment.request(request).await?).into_response())
         }
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
-            use crate::background_jobs::controller::{UNSTARTED_TURN_FILE, check_unstarted_turn};
+            use crate::background_jobs::controller::{
+                STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, check_unstarted_turn,
+                stopped_turn_receipt,
+            };
 
             crate::validation::uuid(turn)?;
             let starting = segments.last() == Some(&"start");
@@ -362,6 +365,19 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
             let Some(environment) = environment else {
                 if starting {
                     check_unstarted_turn(&broker.state_file(id, UNSTARTED_TURN_FILE), turn).await?;
+                }
+                if let Some(receipt) = stopped_turn_receipt(
+                    &broker.state_file(id, STOPPED_TURN_RECEIPT_FILE),
+                    id,
+                    turn,
+                )
+                .await
+                {
+                    return if starting {
+                        json_response(json!({ "offset": receipt.log_start }))
+                    } else {
+                        Ok(Json(receipt).into_response())
+                    };
                 }
                 return Err(turn_receipt_unavailable("Environment is not active."));
             };
@@ -401,7 +417,8 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
             Ok(Json(broker.open_project(id, project_id, import).await?).into_response())
         }
         ("DELETE", ["runs", id]) => {
-            broker.stop(id).await?;
+            let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
+            broker.stop_turn(id, turn).await?;
             // A confirmed flush failure belongs to this stop receipt. The
             // manager can settle it even if the relay drops before another read.
             let exit = match tokio::fs::read_to_string(broker.state_file(id, "exit")).await {

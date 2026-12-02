@@ -333,7 +333,13 @@ impl Broker {
     }
 
     pub async fn stop(&self, id: &str) -> Result<()> {
-        use crate::background_jobs::controller::{UNSTARTED_TURN_FILE, record_unregistered_turn};
+        self.stop_turn(id, None).await
+    }
+
+    pub(super) async fn stop_turn(&self, id: &str, turn: Option<&str>) -> Result<()> {
+        use crate::background_jobs::controller::{
+            STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, record_unregistered_turn,
+        };
 
         let written = tokio::time::timeout(
             Duration::from_secs(1),
@@ -366,9 +372,15 @@ impl Broker {
         if !self.stop.is_cancelled() {
             let path = self.state_file(id, UNSTARTED_TURN_FILE);
             if let Some((_stop_on_drop, environment)) = draining {
-                environment.drain_antigravity_stop_to(&path).await;
+                environment
+                    .drain_antigravity_stop_to(
+                        &path,
+                        &self.state_file(id, STOPPED_TURN_RECEIPT_FILE),
+                        turn,
+                    )
+                    .await;
             } else if unregistered && let Ok(plan) = self.load_plan(id).await {
-                record_unregistered_turn(&path, plan.as_value()).await;
+                record_unregistered_turn(&path, plan.as_value(), turn).await;
             }
         }
         let attempt = {
@@ -791,6 +803,50 @@ mod ownership_tests {
     }
 
     #[tokio::test]
+    async fn stopped_turn_boundaries_remain_available_after_vm_retirement() {
+        use crate::background_jobs::controller::{STOPPED_TURN_RECEIPT_FILE, TurnReceipt};
+
+        let root = tempfile::tempdir().unwrap();
+        let (broker, run) = pending_claim(root.path()).await;
+        let attempt = startup_plan(&broker, &run).await;
+        let turn = crate::config::id();
+        let receipt = TurnReceipt {
+            attempt_id: attempt.clone(),
+            generation: crate::config::id(),
+            turn_id: turn.clone(),
+            code: 143,
+            log_start: 64,
+            log_end: 128,
+        };
+        atomic_write(
+            &broker.state_file(&attempt, STOPPED_TURN_RECEIPT_FILE),
+            &serde_json::to_vec(&receipt).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(broker.active.lock().await.is_empty());
+
+        for (suffix, expected) in [
+            ("/start", json!({ "offset": 64 })),
+            ("", serde_json::to_value(&receipt).unwrap()),
+        ] {
+            let request = axum::extract::Request::builder()
+                .uri(format!("/runs/{attempt}/turn/{turn}{suffix}"))
+                .header("authorization", "Bearer fixture")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response =
+                super::super::routes::handler(axum::extract::State(broker.clone()), request)
+                    .await
+                    .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn stop_during_pending_vm_admission_keeps_an_exact_unstarted_receipt() {
         use crate::background_jobs::controller::ANTIGRAVITY_TURN_NOT_ADMITTED;
 
@@ -1209,11 +1265,12 @@ pub(super) async fn erase_attempt_content(
     }
     for attempt in attempts {
         remove_if_present(&broker.state_file(&attempt, "log")).await?;
-        remove_if_present(&broker.state_file(
-            &attempt,
+        for extension in [
             crate::background_jobs::controller::UNSTARTED_TURN_FILE,
-        ))
-        .await?;
+            crate::background_jobs::controller::STOPPED_TURN_RECEIPT_FILE,
+        ] {
+            remove_if_present(&broker.state_file(&attempt, extension)).await?;
+        }
     }
     // Keep every run-to-attempt identity until all associated log erasures are
     // durable. An error or restart must leave enough ownership to retry them.

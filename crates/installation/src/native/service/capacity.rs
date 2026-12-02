@@ -745,7 +745,13 @@ impl Controller {
     }
 
     pub(super) async fn stop_attempt(&self, id: &str) -> Result<()> {
-        use crate::background_jobs::controller::{UNSTARTED_TURN_FILE, record_unregistered_turn};
+        self.stop_attempt_turn(id, None).await
+    }
+
+    pub(super) async fn stop_attempt_turn(&self, id: &str, turn: Option<&str>) -> Result<()> {
+        use crate::background_jobs::controller::{
+            STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, record_unregistered_turn,
+        };
 
         uuid(id)?;
         // Publish cancellation before waiting for an admission that may itself
@@ -780,9 +786,15 @@ impl Controller {
             let control = self.environments.lock().await.get(id).cloned();
             let path = self.file(id, UNSTARTED_TURN_FILE);
             if let Some(control) = control {
-                control.drain_antigravity_stop_to(&path).await;
+                control
+                    .drain_antigravity_stop_to(
+                        &path,
+                        &self.file(id, STOPPED_TURN_RECEIPT_FILE),
+                        turn,
+                    )
+                    .await;
             } else if unregistered && let Ok(plan) = self.plan(id).await {
-                record_unregistered_turn(&path, &plan).await;
+                record_unregistered_turn(&path, &plan, turn).await;
             }
         }
         {
