@@ -672,11 +672,12 @@ impl Controller {
                     }
                     Some(value) if value[NATIVE_PROVIDER_READY] == true => {
                         if let Some(elapsed_ms) = value[NATIVE_PROVIDER_ELAPSED_MS].as_u64() {
-                            // Charge the transfer time against the remaining
-                            // budget on this host's monotonic clock.
+                            // The controller may sample after outbound relay
+                            // delay. Bound the window from receipt and check
+                            // the recorded age on a successful start.
                             let remaining = TURN_START_TIMEOUT
                                 .saturating_sub(Duration::from_millis(elapsed_ms));
-                            TurnStart::ProviderPending(Some(asked_at + remaining))
+                            TurnStart::ProviderPending(Some(Instant::now() + remaining))
                         } else {
                             TurnStart::Unavailable
                         }
@@ -2625,6 +2626,20 @@ mod physical_result_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn outbound_relay_delay_does_not_cut_a_timely_provider_start_short() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(175),
+            Duration::from_secs(145),
+            true,
+            StartupReplyDelay::ProviderObservation(Duration::from_secs(25)),
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(elapsed >= Duration::from_secs(176), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn legacy_native_pending_uses_the_original_bounded_start_window() {
         let (result, elapsed) = simulate_native_preparation(
             Some(Duration::from_secs(140)),
@@ -2692,6 +2707,7 @@ mod physical_result_tests {
     enum StartupReplyDelay {
         None,
         Preparation(Duration),
+        ProviderObservation(Duration),
         Admission {
             delay: Duration,
             hide_provider_pending: bool,
@@ -2733,9 +2749,16 @@ mod physical_result_tests {
             .route(
                 "/runs/{attempt}/turn/{turn}/start",
                 get(move |OriginalUri(uri): OriginalUri| async move {
-                    let now = tokio::time::Instant::now();
+                    let mut now = tokio::time::Instant::now();
                     if now < started_at + observations_after {
                         return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    if let StartupReplyDelay::ProviderObservation(delay) = reply_delay
+                        && now < started_at + observations_after + delay
+                    {
+                        // The relay delays delivery before the controller samples its own clock.
+                        tokio::time::sleep(delay).await;
+                        now = tokio::time::Instant::now();
                     }
                     if preparation.is_none() && now >= started_at + Duration::from_secs(10) {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
