@@ -487,6 +487,18 @@ test.describe('detached configuration keyboard actions', () => {
   })
 })
 
+isolatedWorkspaceTest('going back from configuration keeps the settings link in view', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await page.goto(workspacePath('/settings/installation'))
+  const link = page.getByRole('link', { name: 'Codex config.toml', exact: true })
+  const scroller = page.locator('.page')
+  await link.click()
+  await expect(page.getByRole('heading', { name: 'Codex configuration', exact: true })).toBeVisible()
+  await scroller.evaluate(element => element.scrollTo(0, 500))
+  await page.goBack()
+  await expect(link).toBeInViewport()
+})
+
 test('pressing the exposed part of a setting reset at the scroll edge activates it', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 640 })
   await save(workspace, 'model_context_window = 200000\n')
@@ -578,7 +590,23 @@ isolatedWorkspaceTest.describe('desktop configuration actions', () => {
       expect(await scrollTop()).toBe(500)
 
       await page.keyboard.press('Enter')
-      await expect(page.getByText('All changes saved', { exact: true })).toBeVisible()
+      const saved = actions.getByText('All changes saved', { exact: true })
+      await expect(saved).toBeVisible()
+
+      await scrollToMiddle()
+      await page.keyboard.press('PageDown')
+      await expect.poll(scrollTop).toBeGreaterThan(500)
+
+      await saved.click()
+      for (const key of ['PageDown', 'ArrowDown', 'Space', 'End']) {
+        await scrollToMiddle()
+        await page.keyboard.press(key)
+        await expect.poll(scrollTop).toBeGreaterThan(500)
+      }
+
+      await scrollToMiddle()
+      await page.keyboard.press('Shift+Space')
+      await expect.poll(scrollTop).toBeLessThan(500)
     }
   })
 })

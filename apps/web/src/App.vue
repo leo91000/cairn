@@ -539,16 +539,15 @@ function openShortcuts() {
         </button>
       </div>
     </nav>
-    <component
-      :is="configurationActions ? 'main' : 'div'"
-      :class="configurationActions ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'contents'"
+    <!-- Keep the scrollport mounted when entering or leaving a configuration route. -->
+    <main
+      class="flex min-h-0 min-w-0 flex-1 flex-col"
       @touchstart.capture.passive="touchConfigurationScrollport"
       @touchend.capture="finishConfigurationScrollportTouch"
       @touchcancel.capture="finishConfigurationScrollportTouch"
       @pointercancel.capture="handOffConfigurationTouch"
     >
-      <component
-        :is="configurationActions ? 'div' : 'main'"
+      <div
         ref="main"
         :tabindex="configurationActions ? -1 : undefined"
         class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
@@ -613,7 +612,7 @@ function openShortcuts() {
             </template>
           </component>
         </RouterView>
-      </component>
+      </div>
       <div
         v-if="configurationActions"
         id="coding-configuration-actions"
@@ -627,7 +626,7 @@ function openShortcuts() {
         @touchend="endConfigurationSwipe"
         @touchcancel="endConfigurationSwipe"
       />
-    </component>
+    </main>
     <nav v-if="!reading" class="dock fixed bottom-[max(14px,env(safe-area-inset-bottom))] left-1/2 z-30 hidden -translate-x-1/2 items-center gap-1 rounded-full border border-line bg-surface/90 p-1.5 shadow-lift backdrop-blur-md phone:flex" aria-label="Quick navigation">
       <span v-if="place >= 0" class="dock-pill absolute left-1.5 top-1.5 h-13 w-19 rounded-full bg-hover" :style="{ transform: `translateX(${place * 80}px)` }" />
       <RouterLink
