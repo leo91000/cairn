@@ -374,6 +374,48 @@ for (const width of [360, 200]) {
   })
 }
 
+for (const [width, compactHeight, fieldTop] of [[360, 150, null], [200, 190, 36]] as const) {
+  test(`a focused setting stays visible when the save row moves at ${width}px`, async ({ page, workspace }) => {
+    await page.setViewportSize({ width, height: compactHeight })
+    await save(workspace, 'model_context_window = 200000\n')
+    await page.goto(workspacePath('/settings/coding-agents/codex'))
+    const field = page.getByLabel('Context window', { exact: true })
+    const button = page.getByRole('button', { name: 'Save configuration', exact: true })
+    await field.fill('1000000')
+    await expect(button).toBeEnabled()
+    await page.evaluate(async () => {
+      await document.fonts.ready
+    })
+    await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
+    await field.focus()
+    await field.evaluate((element, top) => {
+      const scrollport = element.closest('.page')!
+      const bounds = element.getBoundingClientRect()
+      scrollport.scrollTop += top === null
+        ? bounds.bottom - scrollport.getBoundingClientRect().bottom + 2
+        : bounds.top - top
+    }, fieldTop)
+    await expectUncovered(field)
+
+    await page.setViewportSize({ width, height: 230 })
+    await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
+    await expect(field).toBeFocused()
+    await expectUncovered(field)
+
+    await page.setViewportSize({ width, height: compactHeight })
+    await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
+    const scrollport = page.getByRole('main').locator('.page')
+    await scrollport.evaluate((element) => {
+      element.scrollTop = 0
+    })
+    await expect.poll(() => field.evaluate(element => element.getBoundingClientRect().top)).toBeGreaterThan(compactHeight)
+    await page.setViewportSize({ width, height: 230 })
+    await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
+    await expect(field).toBeFocused()
+    await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBe(0)
+  })
+}
+
 test('pressing the exposed part of a setting reset at the scroll edge activates it', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 640 })
   await save(workspace, 'model_context_window = 200000\n')

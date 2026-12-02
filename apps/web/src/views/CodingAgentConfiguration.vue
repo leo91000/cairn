@@ -61,6 +61,7 @@ const actionsBesideScroll = ref(false)
 let enoughRoom: MediaQueryList | undefined
 let editorFrame: HTMLElement | null = null
 let layoutObserver: ResizeObserver | undefined
+let editorViewportHeight = 0
 let inlineFocusScroll: {
   group: HTMLElement
   before: number
@@ -320,14 +321,36 @@ function atScrollPosition(scrollport: Element, position: number) {
   return Math.abs(scrollport.scrollTop - Math.min(position, scrollport.scrollHeight - scrollport.clientHeight)) < 1
 }
 
+function keepEditorFocusVisible(scrollport?: Element | null) {
+  if (!scrollport)
+    return
+
+  const previousHeight = editorViewportHeight
+  const height = scrollport.clientHeight
+  editorViewportHeight = height
+  if (!actionsBesideScroll.value || height >= previousHeight)
+    return
+
+  const focused = scrollport.ownerDocument.activeElement
+  if (!(focused instanceof HTMLElement) || !scrollport.contains(focused) || saveBar.value?.contains(focused))
+    return
+
+  const top = scrollport.getBoundingClientRect().top + scrollport.clientTop
+  const bounds = focused.getBoundingClientRect()
+  // Keep a visible control in view when the reserved actions shrink the editor.
+  if (bounds.top >= top && bounds.bottom <= top + previousHeight && bounds.bottom > top + height)
+    focused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+}
+
 function updateActionsLayout() {
   const group = saveBar.value
+  const scrollport = editor.value?.closest('.page')
+  keepEditorFocusVisible(scrollport)
   const beside = actionsFit(group)
   if (beside === actionsBesideScroll.value)
     return
 
   const previouslyFocused = group?.ownerDocument.activeElement
-  const scrollport = editor.value?.closest('.page')
   const before = scrollport?.scrollTop
   const inlineScroll = takeInlineFocusScroll()
   actionsBesideScroll.value = beside
@@ -388,10 +411,13 @@ watch(saveBar, (bar, previous) => {
 
 onMounted(() => {
   editorFrame = editor.value?.closest('main') ?? null
+  const scrollport = editor.value?.closest('.page')
   enoughRoom = window.matchMedia('(min-height: 12rem)')
   layoutObserver = new ResizeObserver(updateActionsLayout)
   if (editorFrame)
     layoutObserver.observe(editorFrame)
+  if (scrollport)
+    layoutObserver.observe(scrollport)
   if (saveBar.value)
     layoutObserver.observe(saveBar.value)
   updateActionsLayout()
