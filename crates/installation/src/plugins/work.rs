@@ -648,7 +648,8 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                     }
                     _ => {}
                 }
-                held.pauses_queue()
+                let paused_while_waiting = held == HeldTurn::AwaitingInventory && chat["paused"] == true;
+                held.pauses_queue() || paused_while_waiting
             } else {
                 false
             };
@@ -1233,7 +1234,7 @@ mod tests {
         connection.enabled = true;
         connection.revision = id();
         connection.user_ids = vec!["fixture-person".into()];
-        connection.max_messages_per_hour = 12;
+        connection.max_messages_per_hour = 16;
         let saved = connection.clone();
         service
             .store
@@ -1692,6 +1693,40 @@ mod tests {
             false
         );
         let message = text(&receipt, "messageId").to_owned();
+        let paused_chat = queue_chat.clone();
+        service
+            .store
+            .transaction(move |db| {
+                db.put_message(&json!({
+                    "id": "older-held-input", "chatId": paused_chat,
+                    "createdAt": 1, "text": "Earlier input held behind a pause", "status": "queued",
+                }))?;
+                crate::chats::pause_in(db, &paused_chat, true)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        context.event["payload"]["id"] = json!("while-paused-and-awaiting-retained-inventory");
+        let paused_receipt = submit(&service, &context, &args).await.unwrap();
+        let paused_followup = text(&paused_receipt, "messageId").to_owned();
+        let paused_chat = queue_chat.clone();
+        service
+            .store
+            .transaction(move |db| {
+                assert!(crate::chats::next_queued(db, &paused_chat)?.is_none());
+                let mut row = db.conversation_boundary(&paused_chat)?.unwrap();
+                assert_eq!(row["paused"], true);
+                assert!(db.plugin_delivery(&paused_followup)?.is_some());
+                db.0.execute(
+                    "UPDATE chat_messages SET status='delivered' WHERE chat_id=? AND id IN (?, ?)",
+                    rusqlite::params![paused_chat, "older-held-input", paused_followup],
+                )?;
+                row["paused"] = false.into();
+                db.save_conversation_boundary(&row)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         let connection = context.connection.clone();
         let publish_inventory =
             |db: &Db<'_>, run_id: &str, stamp: u64, retained: bool| -> Result<()> {
