@@ -16,6 +16,7 @@ import { parse } from 'yaml'
 
 const root = new URL('../../', import.meta.url)
 const workflow = parse(readFileSync(new URL('.github/workflows/ci.yaml', root), 'utf8'))
+const storageWorkflow = parse(readFileSync(new URL('.github/workflows/ci-storage.yaml', root), 'utf8'))
 const realSudo = process.env.CAIRN_TEST_REAL_SUDO === '1'
 const setup = workflow.jobs.backend.steps.find(step => step.name === 'Install native test dependencies')
 const realSetsid = ['/usr/bin/setsid', '/bin/setsid'].find(candidate => existsSync(candidate))
@@ -33,6 +34,13 @@ const entryExpirySeconds = 0.15
 const admittedExpirySeconds = 0.45
 const startedFixtureSeconds = 0.75
 
+const westRunnerMirrors = [
+  'http://us-west-2.ec2.archive.ubuntu.com/ubuntu/\tpriority:1',
+  'https://archive.ubuntu.com/ubuntu/\tpriority:2',
+  'https://security.ubuntu.com/ubuntu/\tpriority:3',
+  '',
+].join('\n')
+
 async function executeSetup(fault = '', {
   profile = 'native',
   closeOutput = false,
@@ -47,16 +55,58 @@ async function executeSetup(fault = '', {
   workSeconds: faultWorkSeconds,
   interruptSignal,
   interruptPhase = 'descendant',
+  runnerEnvironment = '',
+  mirrors,
 } = {}) {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'cairn-native-dependencies-'))
   const history = path.join(directory, 'calls.jsonl')
   writeFileSync(history, '')
+  const mirrorList = path.join(directory, 'apt-mirrors.txt')
+  if (mirrors !== undefined)
+    writeFileSync(mirrorList, mirrors)
   const deadlinePhase = ['install', 'slow-update'].includes(fault) ? 'install' : 'update'
   const closedControlPath = path.join(directory, 'closed-control.sock')
   const closedControl = fault === 'closed-control' ? createServer(socket => socket.end()) : undefined
   if (closedControl)
     await new Promise(resolve => closedControl.listen(closedControlPath, resolve))
-  const recordSpawn = `import childProcess from 'node:child_process';import{syncBuiltinESMExports}from'node:module';import{appendFileSync}from'node:fs';if(['stalled-supervision','controller-crash'].includes(${JSON.stringify(fault)}))appendFileSync(${JSON.stringify(history)},JSON.stringify({phase:'controller',pid:process.pid})+'\\n');const original=childProcess.spawn;childProcess.spawn=function(command,...args){const child=original.call(this,command,...args);if(command==='apt-get')appendFileSync(${JSON.stringify(history)},JSON.stringify({phase:'apt-spawn',pid:process.pid})+'\\n');if(command==='timeout'&&args[0].includes('cairn-native-apt-owner'))appendFileSync(${JSON.stringify(history)},JSON.stringify({phase:'owner-limit',pid:process.pid,limit:args[0].find(value=>/^[0-9.]+s$/.test(value))})+'\\n');return child};const originalSync=childProcess.spawnSync;childProcess.spawnSync=function(command,...args){const result=originalSync.call(this,command,...args);if(${JSON.stringify(fault)}==='stalled-supervision'&&command==='/usr/bin/printf'&&args[0].some(value=>value.includes('event=apt-start')))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5000);return result};syncBuiltinESMExports();`
+  const recordSpawn = `
+import childProcess from 'node:child_process'
+import { appendFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+
+const fault = ${JSON.stringify(fault)}
+const record = call => appendFileSync(${JSON.stringify(history)}, JSON.stringify(call) + '\\n')
+if (['stalled-supervision', 'controller-crash'].includes(fault))
+  record({ phase: 'controller', pid: process.pid })
+
+const spawn = childProcess.spawn
+childProcess.spawn = function (command, args, ...options) {
+  const startsOwner = command === 'timeout' && args.includes('cairn-native-apt-owner')
+  if (startsOwner) {
+    // Redirect the production mirror path regardless of the runner settings
+    // under test. Even a regressed runner gate must never edit the host file.
+    const index = args.indexOf('/etc/apt/apt-mirrors.txt')
+    if (index !== -1)
+      args[index] = ${JSON.stringify(mirrorList)}
+  }
+
+  const child = spawn.call(this, command, args, ...options)
+  if (command === 'apt-get')
+    record({ phase: 'apt-spawn', pid: process.pid })
+  if (startsOwner && ${recordOwnerLimits})
+    record({ phase: 'owner-limit', pid: process.pid, limit: args.find(value => /^[0-9.]+s$/.test(value)) })
+  return child
+}
+
+const spawnSync = childProcess.spawnSync
+childProcess.spawnSync = function (command, args, ...options) {
+  const result = spawnSync.call(this, command, args, ...options)
+  if (fault === 'stalled-supervision' && command === '/usr/bin/printf' && args.some(value => value.includes('event=apt-start')))
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000)
+  return result
+}
+syncBuiltinESMExports()
+`
   const fixture = `#!${process.execPath}
 const { spawn, spawnSync } = require('node:child_process')
 const { appendFileSync, readFileSync } = require('node:fs')
@@ -75,6 +125,8 @@ if (phase === ${JSON.stringify(deadlinePhase)} && ${aptEntryDelayMs} > 0) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${aptEntryDelayMs})
 }
 appendFileSync(${JSON.stringify(history)}, JSON.stringify({ phase, pid: process.pid, uid: process.getuid(), args }) + '\\n')
+if (phase === 'update' && ${mirrors !== undefined})
+  appendFileSync(${JSON.stringify(history)}, JSON.stringify({phase: 'update-mirrors', contents: readFileSync(${JSON.stringify(mirrorList)}, 'utf8')}) + '\\n')
 if (phase !== 'entry' && ${aptStartupDelayMs} > 0)
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${aptStartupDelayMs})
 const fault = ${JSON.stringify(fault)}
@@ -84,9 +136,8 @@ if (phase === 'update' && fault === 'slow-update')
 if (phase === 'entry' && fault === 'delayed-entry') {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150)
   appendFileSync(${JSON.stringify(history)}, JSON.stringify({ phase: 'entry-resumed', pid: process.pid }) + '\\n')
-  args.splice(args.indexOf(process.execPath) + 1, 0, '--import', ${JSON.stringify(`data:text/javascript,${encodeURIComponent(recordSpawn)}`)})
 }
-if (phase === 'entry' && (['stalled-supervision', 'controller-crash'].includes(fault) || ${recordOwnerLimits}))
+if (phase === 'entry')
   args.splice(args.indexOf(process.execPath) + 1, 0, '--import', ${JSON.stringify(`data:text/javascript,${encodeURIComponent(recordSpawn)}`)})
 if (phase === 'entry' && ['closure-marker-failure', 'fail-update-without-closure'].includes(fault))
   appendFileSync(args.at(-1) + '.update.closed', 'not a closure receipt')
@@ -117,6 +168,15 @@ if (phase === fault) {
 `
   for (const name of ['sudo', 'apt-get'])
     writeFileSync(path.join(directory, name), fixture, { mode: 0o700 })
+  if (fault === 'mirror-stall') {
+    writeFileSync(path.join(directory, 'sed'), `#!${process.execPath}
+const { appendFileSync } = require('node:fs')
+process.on('SIGTERM', () => {})
+appendFileSync(${JSON.stringify(history)}, JSON.stringify({ phase: 'mirror-edit', pid: process.pid, uid: process.getuid() }) + '\\n')
+setInterval(() => {}, 1000)
+`, { mode: 0o700 })
+  }
+
   // Delays only the deadline phase's admission worker, before it reports APT's
   // process group to the privileged owner.
   if (admissionDelayMs > 0) {
@@ -159,7 +219,7 @@ exec ${realSetsid} "$@"
   const child = spawn(command, args, {
     cwd: root,
     detached: true,
-    env: { PATH: `${directory}${path.delimiter}${process.env.PATH}` },
+    env: { PATH: `${directory}${path.delimiter}${process.env.PATH}`, RUNNER_ENVIRONMENT: runnerEnvironment },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let output = ''
@@ -222,10 +282,8 @@ exec ${realSetsid} "$@"
     const result = await new Promise(resolve => child.on('close', (status, signal) => resolve({ status, signal })))
     const calls = readFileSync(history, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
     if (realSudo) {
-      for (const call of calls.filter(call => ['update', 'install', 'descendant'].includes(call.phase))) {
-        if (call.phase !== 'descendant')
-          expect(call.uid).toBe(0)
-      }
+      for (const call of calls.filter(call => ['update', 'install', 'mirror-edit'].includes(call.phase)))
+        expect(call.uid).toBe(0)
     }
 
     const controlDirectoriesRemaining = calls.filter(call => call.phase === 'entry')
@@ -273,6 +331,45 @@ exec ${realSetsid} "$@"
 }
 
 describe('native CI dependency setup', () => {
+  const azureRunnerMirrors = westRunnerMirrors.replace(
+    'http://us-west-2.ec2.archive.ubuntu.com',
+    'https://azure.archive.ubuntu.com',
+  )
+  const eastRunnerMirrors = westRunnerMirrors.replace('us-west-2', 'us-east-1')
+  const westMirrorWithoutPriority = 'http://us-west-2.ec2.archive.ubuntu.com/ubuntu\r\n'
+  const azureMirrorWithoutPriority = 'https://azure.archive.ubuntu.com/ubuntu\r\n'
+  it.each([
+    ['github-hosted', 'native', westRunnerMirrors, azureRunnerMirrors],
+    ['github-hosted', 'native', westMirrorWithoutPriority, azureMirrorWithoutPriority],
+    ['github-hosted', 'native', eastRunnerMirrors, eastRunnerMirrors],
+    ['github-hosted', 'android-network', westRunnerMirrors, westRunnerMirrors],
+    ['self-hosted', 'native', westRunnerMirrors, westRunnerMirrors],
+    ['', 'native', westRunnerMirrors, westRunnerMirrors],
+  ])('selects the mirror before APT reads it (%s %s)', async (runnerEnvironment, profile, mirrors, expected) => {
+    const result = await executeSetup('', { runnerEnvironment, profile, mirrors })
+    expect(result.status).toBe(0)
+    expect(result.calls.filter(call => call.phase === 'update-mirrors')).toEqual([
+      { phase: 'update-mirrors', contents: expected },
+    ])
+  })
+
+  it.each([undefined, 'SIGTERM'])('cleans a stalled privileged mirror edit before returning (%s)', async (interruptSignal) => {
+    const result = await executeSetup('mirror-stall', {
+      runnerEnvironment: 'github-hosted',
+      mirrors: westRunnerMirrors,
+      workSeconds: interruptSignal ? 5 : startedFixtureSeconds,
+      interruptSignal,
+      interruptPhase: 'mirror-edit',
+    })
+    expect(result.harnessKilled).toBe(false)
+    expect(result.calls.filter(call => call.phase === 'mirror-edit')).toHaveLength(1)
+    expect(result.signalSent).toBe(Boolean(interruptSignal))
+    expect(result.status).toBe(interruptSignal ? 143 : 124)
+    expect(result.calls.some(call => call.phase === 'update' || call.phase === 'install')).toBe(false)
+    expect(result.liveAtPublicExit).toEqual([])
+    expect(result.survivingFixturePids).toEqual([])
+  })
+
   it('installs the unchanged package set exactly once after a successful index refresh', async () => {
     const result = await executeSetup()
     expect(result.status).toBe(0)
@@ -599,8 +696,10 @@ describe('native CI dependency setup', () => {
   })
 
   it('uses the same bounded installer in all native dependency callers with the same package set', () => {
-    for (const name of ['rust-check', 'backend', 'cli-qualification', 'backend-migration-qualification', 'node-checks']) {
-      const step = workflow.jobs[name].steps.find(step => step.name === 'Install native test dependencies')
+    const steps = ['rust-check', 'backend', 'cli-qualification', 'backend-migration-qualification', 'node-checks']
+      .map(name => workflow.jobs[name].steps.find(step => step.name === 'Install native test dependencies'))
+    steps.push(storageWorkflow.jobs['storage-development'].steps.find(step => step.name === 'Install bounded native test dependencies'))
+    for (const step of steps) {
       expect(step.run).toBe('node scripts/ci/install-native-ci-dependencies.mjs')
       expect(step['timeout-minutes']).toBe(10)
     }

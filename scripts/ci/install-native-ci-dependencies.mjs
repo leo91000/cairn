@@ -36,7 +36,8 @@ controller_pid="$2"
 controller_started="$3"
 cancel_path="$4"
 closed_path="$5"
-shift 5
+mirror_list="$6"
+shift 6
 stopped=0
 trap 'stopped=124' ALRM
 trap 'stopped=130' INT
@@ -58,14 +59,21 @@ fi
 # package work, including if the controller disappears before registering it.
 setsid bash -c '
   cancel_path="$1"
-  shift
+  mirror_list="$2"
+  shift 2
   printf "%s\n" "$$" >&3 || exit 1
   IFS= read -r admission <&4 || exit 143
   [ "$admission" = START ] || exit 143
   [ ! -d "$cancel_path" ] || exit 143
   exec 3>&- 4<&-
+  # Use Azure HTTPS for the stalled West EC2 route. Keep the runner mirror
+  # priorities and signed source definitions under the owned update deadline.
+  mirror_pattern="^https?://us-west-2\.ec2\.archive\.ubuntu\.com/ubuntu(/?)([[:space:]]|$)"
+  if [ -n "$mirror_list" ] && [ -f "$mirror_list" ] && grep -Eq "$mirror_pattern" -- "$mirror_list"; then
+    sed -E -i -e "s~$mirror_pattern~https://azure.archive.ubuntu.com/ubuntu\1\2~" -- "$mirror_list" || exit $?
+  fi
   exec "$@"
-' cairn-native-apt-worker "$cancel_path" "$@" &
+' cairn-native-apt-worker "$cancel_path" "$mirror_list" "$@" &
 apt_pid=$!
 # The private cancellation marker is independent of Node's control socket and
 # sudo's signal relay. Polling schedules observation; the GNU work bound remains
@@ -162,12 +170,13 @@ async function waitForPhaseClosure(closedPath, deadline) {
   }
 }
 
-export async function runAptPhase(phase, seconds, cleanupGraceMs = 1000, profile = 'native', controlPath) {
+export async function runAptPhase(phase, seconds, cleanupGraceMs = 1000, profile = 'native', controlPath, hostedRunner = false) {
   if (!Object.hasOwn(phases, phase) || !Object.hasOwn(profiles, profile) || typeof controlPath !== 'string' || !controlPath)
     return 2
 
   const specification = phases[phase]
   const profileSpecification = profiles[profile]
+  const mirrorList = hostedRunner && profile === 'native' && phase === 'update' ? '/etc/apt/apt-mirrors.txt' : ''
   const maximumSeconds = profileSpecification.seconds[phase]
   const limitSeconds = seconds ?? maximumSeconds
   if (!Number.isFinite(limitSeconds) || limitSeconds <= 0 || limitSeconds > maximumSeconds
@@ -286,6 +295,7 @@ export async function runAptPhase(phase, seconds, cleanupGraceMs = 1000, profile
         controllerStarted,
         `${controlPath}.cancel`,
         `${controlPath}.${phase}.closed`,
+        mirrorList,
         'apt-get',
         ...args,
       ], { detached: true, stdio: ['ignore', 'inherit', 'inherit', 'pipe', 'pipe'] })
@@ -371,6 +381,7 @@ export async function runAptPhase(phase, seconds, cleanupGraceMs = 1000, profile
 
 export async function installNativeCiDependencies({
   profile = 'native',
+  hostedRunner = process.env.RUNNER_ENVIRONMENT === 'github-hosted',
   phaseSeconds = {},
   entryAllowanceSeconds = 30,
   killAfterSeconds = 5,
@@ -474,6 +485,7 @@ export async function installNativeCiDependencies({
         `${seconds}`,
         `${Math.min(1000, killAfterSeconds * 500)}`,
         profile,
+        hostedRunner ? 'hosted' : 'default',
         controlPath,
       ]
       const result = await new Promise((resolve) => {
@@ -527,8 +539,8 @@ if (import.meta.main) {
     process.exitCode = await installNativeCiDependencies()
   else if (args.length === 2 && args[0] === '--profile')
     process.exitCode = await installNativeCiDependencies({ profile: args[1] })
-  else if (args.length === 6 && args[0] === '--apt-phase')
-    process.exitCode = await runAptPhase(args[1], Number(args[2]), Number(args[3]), args[4], args[5])
+  else if (args.length === 7 && args[0] === '--apt-phase' && ['hosted', 'default'].includes(args[5]))
+    process.exitCode = await runAptPhase(args[1], Number(args[2]), Number(args[3]), args[4], args[6], args[5] === 'hosted')
   else
     process.exitCode = 2
 }

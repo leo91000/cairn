@@ -183,10 +183,11 @@ publish, promotion and deployment jobs are skipped.
 
 ### Bounded native dependency setup
 
-The five native test-dependency callers (`rust-check`, `backend`,
-`cli-qualification`, `backend-migration-qualification` and `node-checks`) use
+The six native test-dependency callers (`rust-check`, `backend`,
+`cli-qualification`, `backend-migration-qualification`, `node-checks` and
+`storage-development`) use
 `scripts/ci/install-native-ci-dependencies.mjs`. Its closed native profile preserves
-`libclang-dev age e2fsprogs fakeroot`; update/install have 120/360-second work
+`libclang-dev age e2fsprogs fakeroot xfsprogs`; update/install have 120/360-second work
 budgets, noninteractive sudo and bounded acquisition/lock waits. Phase markers
 contain fixed status fields, and owned process groups are cleaned before returning
 failure, timeout or interruption. The ten-minute step bound and existing job
@@ -206,6 +207,12 @@ the existing kill-after allowance clipped to the original outer phase budget.
 Missing or unreadable closure remains explicit unknown/non-green, retaining an
 original failure code and refusing the next phase. Neither side starts subsequent
 phases after failure.
+
+On GitHub-hosted runners the owned native update group replaces the West EC2
+Ubuntu mirror entry with Azure HTTPS before APT reads it. The West route has stalled
+during the `libclang-18-dev` package transfer even after a successful index
+update. The existing Ubuntu suites, signing keyring and fallback entries keep
+their configuration. The update phase's deadline and cancellation cover the edit.
 
 The helper retains a closed `android-network` profile (90/90 seconds), but the
 Android direct job uses the newer `prepare-network-tools.mjs` preflight instead;
