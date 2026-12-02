@@ -119,6 +119,215 @@ watch(() => [state.installationRole, route.path], () => {
     void router.replace('/atelier')
 }, { immediate: true })
 
+const configurationActions = computed(() => route.meta.configurationActions === true)
+const webkit = navigator.vendor === 'Apple Computer, Inc.'
+const main = ref<HTMLElement>()
+let configurationScrollAnchor: string | undefined
+const touchScrollThreshold = 8
+let actionTouch: {
+  id: number
+  x: number
+  y: number
+  time: number
+  velocity: number
+  scrolling: boolean
+} | undefined
+let actionFlickFrame = 0
+let stoppingTouch: number | undefined
+
+// Keep scrolling available from the reserved action row as well as the editor.
+function scrollFromConfigurationWheel(event: WheelEvent) {
+  const scroller = main.value
+  if (!scroller || event.ctrlKey || (!event.deltaX && !event.deltaY))
+    return
+
+  const shiftToHorizontal = event.shiftKey && !event.deltaX && !webkit
+  const horizontal = shiftToHorizontal ? event.deltaY : event.deltaX
+  const vertical = shiftToHorizontal ? 0 : event.deltaY
+  const page = event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+  const distance = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 : 1
+  event.preventDefault()
+  scroller.scrollBy(
+    horizontal * (page ? scroller.clientWidth : distance),
+    vertical * (page ? scroller.clientHeight : distance),
+  )
+}
+
+function scrollFromConfigurationKey(event: KeyboardEvent) {
+  const scroller = main.value
+  if (!scroller || event.defaultPrevented || event.isComposing)
+    return
+
+  const {
+    key,
+    altKey,
+    ctrlKey,
+    metaKey,
+    shiftKey,
+  } = event
+  const arrow = key === 'ArrowUp' || key === 'ArrowDown'
+  const space = key === ' ' && !(event.target instanceof HTMLButtonElement)
+  const page = key === 'PageUp' || key === 'PageDown' || space
+  const boundary = key === 'Home' || key === 'End'
+  if (!arrow && !page && !boundary)
+    return
+
+  const chromium = navigator.vendor === 'Google Inc.'
+  const firefox = navigator.vendor === ''
+  const firefoxOnMac = firefox && modifier === '⌘'
+  const backwards = key === 'ArrowUp' || key === 'PageUp' || key === 'Home' || (space && shiftKey)
+  const shiftPage = shiftKey && !altKey && !ctrlKey && !metaKey && (space || (firefox && page))
+  const edge = backwards ? scroller.scrollTop : scroller.scrollHeight
+  const viewport = scroller.clientHeight * 0.9
+  const line = webkit ? 75 : 40
+  let distance = arrow ? line : page ? viewport : edge
+
+  if (altKey || ctrlKey || metaKey || shiftKey) {
+    // Keep the focused button's scroll shortcuts when it is outside the scrollport.
+    if (webkit && arrow) {
+      if (modifier === '⌘' && metaKey)
+        distance = edge
+      else if (modifier === '⌘' && altKey)
+        distance = viewport
+    }
+    else if ((chromium || firefoxOnMac) && arrow && altKey && !ctrlKey && !metaKey && !shiftKey) {
+      distance = viewport
+    }
+    else if (firefoxOnMac && arrow && metaKey && !altKey && !ctrlKey && !shiftKey) {
+      distance = edge
+    }
+    else if (ctrlKey && !altKey && !metaKey && !shiftKey && ((firefox && !firefoxOnMac && (arrow || boundary)) || (chromium && boundary))) {
+      distance = edge
+    }
+    else if (!shiftPage) {
+      return
+    }
+  }
+
+  event.preventDefault()
+  scroller.scrollBy(0, backwards ? -distance : distance)
+}
+
+function recordConfigurationScrollAnchor(event: FocusEvent | PointerEvent) {
+  const target = event.target
+  if (!(target instanceof Element) || (event.type === 'focusin' && target === document.body))
+    return
+
+  // Keep the browser's Tab starting point in the detached row when focus falls to body.
+  configurationScrollAnchor = configurationActions.value && target.closest('#coding-configuration-actions')
+    ? route.fullPath
+    : undefined
+}
+
+function beginConfigurationSwipe(event: TouchEvent) {
+  const touch = event.touches.length === 1 ? event.touches[0] : undefined
+  actionTouch = touch
+    ? {
+        id: touch.identifier,
+        x: touch.clientX,
+        y: touch.clientY,
+        time: event.timeStamp,
+        velocity: 0,
+        scrolling: false,
+      }
+    : undefined
+}
+
+function moveConfigurationSwipe(event: TouchEvent) {
+  const scroller = main.value
+  const touch = event.touches.length === 1 ? event.touches[0] : undefined
+  if (!scroller || !actionTouch || !touch || touch.identifier !== actionTouch.id || !event.cancelable)
+    return
+
+  const deltaY = actionTouch.y - touch.clientY
+  const horizontal = Math.abs(actionTouch.x - touch.clientX)
+  const vertical = Math.abs(deltaY)
+  if (!actionTouch.scrolling && Math.max(horizontal, vertical) < touchScrollThreshold)
+    return
+
+  // Keep the gesture on the detached row while a curved swipe resolves into vertical scrolling.
+  event.preventDefault()
+  if (!actionTouch.scrolling && horizontal > vertical)
+    return
+
+  actionTouch.scrolling = true
+  scroller.scrollBy(0, deltaY)
+  actionTouch.velocity = deltaY / Math.max(1, event.timeStamp - actionTouch.time)
+  actionTouch.y = touch.clientY
+  actionTouch.time = event.timeStamp
+}
+
+function endConfigurationSwipe(event: TouchEvent) {
+  const action = actionTouch
+  actionTouch = undefined
+  const scroller = main.value
+  if (!scroller || !action?.scrolling || event.type === 'touchcancel' || event.timeStamp - action.time > 100)
+    return
+
+  // A fast release continues the flick. A finger that paused leaves the editor in place.
+  const distance = Math.min(scroller.clientHeight, Math.abs(action.velocity) * 120)
+  if (distance >= 24)
+    continueConfigurationFlick(scroller, Math.sign(action.velocity) * distance)
+}
+
+function continueConfigurationFlick(scroller: HTMLElement, distance: number) {
+  const start = scroller.scrollTop
+  const end = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, start + distance))
+  if (start === end)
+    return
+
+  const startedAt = performance.now()
+  const duration = Math.min(280, Math.max(150, Math.abs(end - start) * 2))
+  const configurationRoute = route.fullPath
+  let previousTop = start
+
+  function advance(now: number) {
+    actionFlickFrame = 0
+    if (main.value !== scroller || route.fullPath !== configurationRoute || scroller.scrollTop !== previousTop)
+      return
+
+    const progress = Math.max(0, Math.min(1, (now - startedAt) / duration))
+    const eased = 1 - (1 - progress) ** 3
+    scroller.scrollTop = start + (end - start) * eased
+    previousTop = scroller.scrollTop
+    if (progress < 1)
+      actionFlickFrame = requestAnimationFrame(advance)
+  }
+
+  actionFlickFrame = requestAnimationFrame(advance)
+}
+
+function stopConfigurationFlick() {
+  if (!actionFlickFrame)
+    return false
+
+  cancelAnimationFrame(actionFlickFrame)
+  actionFlickFrame = 0
+  return true
+}
+
+function touchConfigurationScrollport(event: TouchEvent) {
+  const wasFlicking = stopConfigurationFlick()
+  stoppingTouch = wasFlicking && event.touches.length === 1 ? event.touches[0]?.identifier : undefined
+}
+
+function handOffConfigurationTouch(event: PointerEvent) {
+  // The browser has taken over a native pan or otherwise cancelled this pointer.
+  if (event.pointerType === 'touch' && event.isPrimary)
+    stoppingTouch = undefined
+}
+
+function finishConfigurationScrollportTouch(event: TouchEvent) {
+  const identifier = stoppingTouch
+  stoppingTouch = undefined
+  if (identifier === undefined || event.type === 'touchcancel' || !event.cancelable)
+    return
+
+  // Suppress a stopping tap on release, including drift the browser still considers a tap.
+  if (Array.from(event.changedTouches).some(touch => touch.identifier === identifier))
+    event.preventDefault()
+}
+
 const filPage = computed(() => route.path === '/')
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
 const place = computed(() => filPage.value || route.path.startsWith('/chats') ? 0 : route.path.startsWith('/rules') ? 1 : atelierPaths.some(path => route.path.startsWith(path)) ? 2 : -1)
@@ -151,6 +360,8 @@ function visible() {
 
 onMounted(async () => {
   document.addEventListener('keydown', key)
+  document.addEventListener('focusin', recordConfigurationScrollAnchor)
+  document.addEventListener('pointerdown', recordConfigurationScrollAnchor, true)
   document.addEventListener('visibilitychange', visible)
   usableTimer = window.setInterval(visible, USABLE_REFRESH_MS)
 
@@ -164,12 +375,16 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  stopConfigurationFlick()
   document.removeEventListener('keydown', key)
+  document.removeEventListener('focusin', recordConfigurationScrollAnchor)
+  document.removeEventListener('pointerdown', recordConfigurationScrollAnchor, true)
   document.removeEventListener('visibilitychange', visible)
   window.clearInterval(usableTimer)
 })
 
 watch(() => route.fullPath, () => {
+  configurationScrollAnchor = undefined
   paletteOpen.value = false
 })
 
@@ -191,7 +406,11 @@ function key(event: KeyboardEvent) {
     return
   }
 
-  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || typingTarget(event.target) || document.querySelector('dialog[open]'))
+  const dialogOpen = !!document.querySelector('dialog[open]')
+  if (event.target === document.body && configurationScrollAnchor === route.fullPath && !dialogOpen)
+    scrollFromConfigurationKey(event)
+
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || typingTarget(event.target) || dialogOpen)
     return
   const letter = event.key.toLowerCase()
   if (chord && Date.now() - chord < 1200) {
@@ -335,69 +554,92 @@ function openShortcuts() {
         </button>
       </div>
     </nav>
+    <!-- Keep the scrollport mounted when entering or leaving a configuration route. -->
     <main
-      class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
-      :class="{
-        'page-fil': filPage,
-        'page-tasks': route.path === '/rules',
-        'page-run': /^\/runs\/./.test(route.path),
-        'flex overflow-hidden': filWorkspace,
-        'page-chat': route.path.startsWith('/chats'),
-        'page-default': !filPage && !route.path.startsWith('/chats'),
-        // These editors own the spacing around their sticky save bar.
-        'page-flush': route.path.startsWith('/agents/') || (route.path.startsWith('/mcps/') && route.path !== '/mcps/callback') || route.path.startsWith('/settings/coding-agents/'),
-      }"
+      class="flex min-h-0 min-w-0 flex-1 flex-col"
+      @touchstart.capture.passive="touchConfigurationScrollport"
+      @touchend.capture="finishConfigurationScrollportTouch"
+      @touchcancel.capture="finishConfigurationScrollportTouch"
+      @pointercancel.capture="handOffConfigurationTouch"
     >
-      <!-- Keep the Fil's filter, scroll and selection while its reading pane changes. -->
-      <aside
-        v-if="filWorkspace"
-        class="w-88 shrink-0 border-r border-line bg-inset tablet:w-full tablet:border-0 tablet:bg-transparent"
-        :class="{ 'tablet:hidden': reading }"
-        aria-label="Fil"
+      <div
+        ref="main"
+        class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
+        :class="{
+          'page-fil': filPage,
+          'page-tasks': route.path === '/rules',
+          'page-run': /^\/runs\/./.test(route.path),
+          'flex overflow-hidden': filWorkspace,
+          'page-chat': route.path.startsWith('/chats'),
+          'page-default': !filPage && !route.path.startsWith('/chats'),
+          // The configuration editor keeps a visible focused control in view during resize.
+          '[&[data-configuration-visible-focus]:focus-within]:[overflow-anchor:none]': configurationActions,
+          // These editors own the spacing around their sticky save bar.
+          'page-flush': route.path.startsWith('/agents/') || (route.path.startsWith('/mcps/') && route.path !== '/mcps/callback') || route.path.startsWith('/settings/coding-agents/'),
+        }"
       >
-        <FilColumn
-          :chats="chats"
-          :selected="selectedChatId"
-        />
-      </aside>
-      <nav v-if="atelierSection || atelierOverview" class="atelier-sections -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Atelier sections">
-        <RouterLink
-          to="/atelier"
-          class="press grid size-9 shrink-0 place-items-center rounded-full transition-colors"
-          :class="atelierOverview ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
-          :aria-current="atelierOverview ? 'page' : undefined"
-          aria-label="Atelier overview"
+        <!-- Keep the Fil's filter, scroll and selection while its reading pane changes. -->
+        <aside
+          v-if="filWorkspace"
+          class="w-88 shrink-0 border-r border-line bg-inset tablet:w-full tablet:border-0 tablet:bg-transparent"
+          :class="{ 'tablet:hidden': reading }"
+          aria-label="Fil"
         >
-          <Icon :name="Layers" :size="17" />
-        </RouterLink>
-        <RouterLink
-          v-for="item in atelierSections"
-          :key="item.to"
-          :to="item.to"
-          class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors"
-          :class="item === atelierSection ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
-          :aria-current="item === atelierSection ? 'page' : undefined"
-        >
-          {{ item.label }}
-        </RouterLink>
-      </nav>
-      <!-- Chats and the Fil stay mounted between what they open so switching swaps content in place. -->
-      <RouterView v-if="state.installationRole === 'owner' || !ownerPage(route.path)" v-slot="{ Component }">
-        <component :is="Component" ref="conversationView" :key="route.path.startsWith('/chats/') ? '/chats' : filPage ? '/' : route.path">
-          <template #account>
-            <slot name="settings-account" />
-          </template>
-          <template #installation>
-            <slot name="settings-installation" />
-          </template>
-          <template v-if="$slots['settings-installation-heading']" #installation-heading>
-            <slot name="settings-installation-heading" />
-          </template>
-          <template #sensitive>
-            <slot name="settings-sensitive" />
-          </template>
-        </component>
-      </RouterView>
+          <FilColumn
+            :chats="chats"
+            :selected="selectedChatId"
+          />
+        </aside>
+        <nav v-if="atelierSection || atelierOverview" class="atelier-sections -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Atelier sections">
+          <RouterLink
+            to="/atelier"
+            class="press grid size-9 shrink-0 place-items-center rounded-full transition-colors"
+            :class="atelierOverview ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
+            :aria-current="atelierOverview ? 'page' : undefined"
+            aria-label="Atelier overview"
+          >
+            <Icon :name="Layers" :size="17" />
+          </RouterLink>
+          <RouterLink
+            v-for="item in atelierSections"
+            :key="item.to"
+            :to="item.to"
+            class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors"
+            :class="item === atelierSection ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
+            :aria-current="item === atelierSection ? 'page' : undefined"
+          >
+            {{ item.label }}
+          </RouterLink>
+        </nav>
+        <!-- Chats and the Fil stay mounted between what they open so switching swaps content in place. -->
+        <RouterView v-if="state.installationRole === 'owner' || !ownerPage(route.path)" v-slot="{ Component }">
+          <component :is="Component" ref="conversationView" :key="route.path.startsWith('/chats/') ? '/chats' : filPage ? '/' : route.path">
+            <template #account>
+              <slot name="settings-account" />
+            </template>
+            <template #installation>
+              <slot name="settings-installation" />
+            </template>
+            <template v-if="$slots['settings-installation-heading']" #installation-heading>
+              <slot name="settings-installation-heading" />
+            </template>
+            <template #sensitive>
+              <slot name="settings-sensitive" />
+            </template>
+          </component>
+        </RouterView>
+      </div>
+      <div
+        v-if="configurationActions"
+        id="coding-configuration-actions"
+        class="mx-auto w-full max-w-340 shrink-0 px-9 tablet:px-6 phone:px-3"
+        @wheel="scrollFromConfigurationWheel"
+        @keydown="scrollFromConfigurationKey"
+        @touchstart.passive="beginConfigurationSwipe"
+        @touchmove="moveConfigurationSwipe"
+        @touchend="endConfigurationSwipe"
+        @touchcancel="endConfigurationSwipe"
+      />
     </main>
     <nav v-if="!reading" class="dock fixed bottom-[max(14px,env(safe-area-inset-bottom))] left-1/2 z-30 hidden -translate-x-1/2 items-center gap-1 rounded-full border border-line bg-surface/90 p-1.5 shadow-lift backdrop-blur-md phone:flex" aria-label="Quick navigation">
       <span v-if="place >= 0" class="dock-pill absolute left-1.5 top-1.5 h-13 w-19 rounded-full bg-hover" :style="{ transform: `translateX(${place * 80}px)` }" />
