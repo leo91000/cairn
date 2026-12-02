@@ -1135,12 +1135,10 @@ async fn retained_scheduler_persists_inbox_cleanup_after_write_failure() {
         .join("runs/run/chat-input/messages.json");
     // Make the first atomic replacement fail after the database settles.
     tokio::fs::create_dir_all(&inbox).await.unwrap();
-    assert!(
-        service
-            .chat_tick(&std::collections::HashSet::new())
-            .await
-            .is_err()
-    );
+    service
+        .chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
     service
         .store
         .read(|db| {

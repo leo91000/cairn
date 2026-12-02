@@ -200,7 +200,7 @@ impl Service {
                     .read(move |db| retained_inbox_cleanup_pending(db, &ended))
                     .await?;
                 if pending {
-                    self.clear_settled_turn_inbox(run).await?;
+                    self.reconcile_retained_turn_inbox(run).await?;
                     continue;
                 }
             }
@@ -215,12 +215,20 @@ impl Service {
                 if settling {
                     // The next tick dispatches what remains, unless a pause holds it.
                     let (chat_id, ended) = (id.clone(), run.clone());
-                    self.store
-                        .transaction(move |db| settle_turn(db, &chat_id, &ended))
+                    let inbox_cleanup_pending = self
+                        .store
+                        .transaction(move |db| {
+                            settle_turn(db, &chat_id, &ended)?;
+                            retained_inbox_cleanup_pending(db, &ended)
+                        })
                         .await?;
                     // No turn runs now: steering returned to its author must not wait in the
                     // inbox for the next turn's process.
-                    self.clear_settled_turn_inbox(run).await?;
+                    if inbox_cleanup_pending {
+                        self.reconcile_retained_turn_inbox(run).await?;
+                    } else {
+                        self.clear_settled_turn_inbox(run).await?;
+                    }
                     continue;
                 }
                 if chat.paused {
@@ -276,6 +284,22 @@ impl Service {
         Ok(())
     }
 
+    async fn reconcile_retained_turn_inbox(&self, run: &Value) -> Result<()> {
+        if let Err(error) = self.clear_settled_turn_inbox(run).await {
+            tracing::warn!(
+                run_id = text(run, "id"),
+                status = error.status,
+                "Retained inbox cleanup will be retried",
+            );
+            // Keep the cleanup record and allow other conversations to proceed.
+            return Ok(());
+        }
+        let ended = run.clone();
+        self.store
+            .transaction(move |db| finish_retained_inbox_cleanup(db, &ended))
+            .await
+    }
+
     /// Remove old steering before another turn can read the inbox.
     async fn clear_settled_turn_inbox(&self, run: &Value) -> Result<()> {
         let run_id = text(run, "id");
@@ -290,10 +314,7 @@ impl Service {
             // The empty inbox must survive a restart before the database releases the turn.
             crate::native::atomic_write(&directory.join("messages.json"), b"[]").await?;
         }
-        let ended = run.clone();
-        self.store
-            .transaction(move |db| finish_retained_inbox_cleanup(db, &ended))
-            .await
+        Ok(())
     }
 
     /// Conversations with a side question their reply may still receive.
