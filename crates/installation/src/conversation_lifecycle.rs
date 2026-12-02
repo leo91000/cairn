@@ -1025,6 +1025,20 @@ fn selects_another_provider(message: &Message) -> bool {
     Provider::parse(&message.provider).is_ok_and(|provider| provider != Provider::Codex)
 }
 
+fn queued_followup(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+    message_id: &str,
+) -> Result<Option<Message>> {
+    if run["chatExecution"]["messageId"].as_str() == Some(message_id) {
+        return Ok(None);
+    }
+    Ok(db
+        .conversation_message(&chat.id, message_id)?
+        .filter(|message| message.status == MessageStatus::Queued && message.question_id.is_none()))
+}
+
 fn queued_admission_without_wait(
     db: &Db<'_>,
     chat: &Conversation,
@@ -1047,16 +1061,10 @@ fn queued_admission_without_wait(
     let Some(run) = db.run(run_id)? else {
         return Ok(Ready);
     };
-    if run["chatExecution"]["messageId"].as_str() == Some(message_id) {
-        return Ok(Ready);
-    }
-    let Some(message) = db.conversation_message(&chat.id, message_id)? else {
+    let Some(message) = queued_followup(db, chat, &run, message_id)? else {
         return Ok(Ready);
     };
-    if message.status != MessageStatus::Queued
-        || message.question_id.is_some()
-        || (!plugin_conversation && selects_another_provider(&message))
-    {
+    if !plugin_conversation && selects_another_provider(&message) {
         return Ok(Ready);
     }
     let replay_refused = RunCheckpoint::retained_codex_replay_refused_in(db, &run)?;
@@ -1204,7 +1212,12 @@ pub(crate) fn queued_plugin_inventory_admission(
             resolution,
             Some(RetainedInventoryResolution::WorkspaceAbsent { .. })
         ) {
-            admission = absent_workspace_admission(db, chat, run, tracked)?;
+            // Inventory identifies the stopped workspace. An earlier FIFO input
+            // can use the refreshed proof even when a later input opened the wait.
+            let eligible = tracked
+                || (RunCheckpoint::retained_codex_replay_refused_in(db, run)?
+                    && queued_followup(db, chat, run, message_id)?.is_some());
+            admission = absent_workspace_admission(db, chat, run, eligible)?;
             if admission == Hold {
                 return Ok(Hold);
             }

@@ -1427,6 +1427,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renewed_inventory_applies_to_the_earliest_eligible_input() {
+        use cairn_contracts::MessageStatus;
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let (mut context, args) = plugin_queue_fixture(&service).await;
+        let original = submit(&service, &context, &args).await.unwrap();
+        let chat = text(&original, "chatId").to_owned();
+        let initial = text(&original, "messageId").to_owned();
+        let (run, node) = (id(), id());
+        let report_empty = |db: &Db<'_>, node: &mut Value, boot_ms| -> Result<()> {
+            crate::nodes::disk_capacity::report(
+                db,
+                node,
+                &json!({
+                    "protocol": 1, "capturedAt": now(),
+                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                    "stamp": {"bootId": "fixture", "bootMs": boot_ms},
+                    "retainedWorkspaceAttempts": {},
+                }),
+            )?;
+            db.put_node_fixture(node)?;
+            Ok(())
+        };
+        service
+            .store
+            .transaction({
+                let (chat, run, node) = (chat.clone(), run.clone(), node.clone());
+                move |db| {
+                    let mut runner = json!({
+                        "id": node, "runtimeId": crate::nodes::component_runtime(),
+                        "capabilities": {"backend": "native"},
+                    });
+                    db.put_node_fixture(&runner)?;
+                    let finished_at = now() - 120_000;
+                    db.add_run_fixture(
+                        &json!({
+                            "id": run, "taskId": chat, "status": "failed", "trigger": "chat",
+                            "finishedAt": finished_at, "executionBackend": "native", "nodeId": node,
+                            "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                            "snapshot": {"agent": {"provider": "codex"}},
+                            "chatExecution": {"messageId": initial},
+                        }),
+                        None,
+                    )?;
+                    db.save_checkpoint_boundary(
+                        &run,
+                        &json!({
+                            "launched": true, "launchedTurn": initial, "workspaceInitialized": true,
+                        }),
+                    )?;
+                    let mut conversation = db.conversation_boundary(&chat)?.unwrap();
+                    conversation["runId"] = json!(run);
+                    db.save_conversation_boundary(&conversation)?;
+                    let mut first = db.conversation_message(&chat, &initial)?.unwrap();
+                    first.status = MessageStatus::Delivered;
+                    db.save_message(&first)?;
+                    db.set(&format!("turn-settled:{run}"), &json!(finished_at), None)?;
+                    db.set(
+                        &format!("turn-retained-inbox-cleanup:{run}"),
+                        &json!({
+                            "finishedAt": finished_at, "messageId": initial, "cleared": true,
+                        }),
+                        None,
+                    )?;
+                    report_empty(db, &mut runner, 1)
+                }
+            })
+            .await
+            .unwrap();
+
+        context.event["payload"]["id"] = json!("older-input-with-empty-inventory");
+        let older = submit(&service, &context, &args).await.unwrap();
+        let older = text(&older, "messageId").to_owned();
+        service
+            .store
+            .transaction({
+                let (chat, node, older) = (chat.clone(), node.clone(), older.clone());
+                move |db| {
+                    assert!(
+                        db.kv(&format!("plugin-retained-inventory:{chat}"))?
+                            .is_none()
+                    );
+                    db.0.execute(
+                        "UPDATE chat_messages SET created_at=created_at-1000 WHERE id=? AND chat_id=?",
+                        rusqlite::params![older, chat],
+                    )?;
+                    let mut runner = db.node_boundary(&node)?.unwrap();
+                    runner["diskCapacity"] = Value::Null;
+                    db.put_node_fixture(&runner)?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        context.event["payload"]["id"] = json!("newer-input-while-inventory-unverified");
+        let newer = submit(&service, &context, &args).await.unwrap();
+        let newer = text(&newer, "messageId").to_owned();
+        service
+            .store
+            .transaction({
+                let (chat, node, newer) = (chat.clone(), node.clone(), newer.clone());
+                move |db| {
+                    let wait = db
+                        .kv(&format!("plugin-retained-inventory:{chat}"))?
+                        .unwrap();
+                    assert_eq!(wait["messageIds"], json!([newer]));
+                    assert!(wait["deadlineAt"].as_i64().unwrap() > now());
+                    let mut runner = db.node_boundary(&node)?.unwrap();
+                    report_empty(db, &mut runner, 2)
+                }
+            })
+            .await
+            .unwrap();
+
+        tokio::fs::create_dir_all(&service.config.home)
+            .await
+            .unwrap();
+        service
+            .chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        service
+            .store
+            .read(move |db| {
+                let resumed = db.run(&run)?.unwrap();
+                assert_eq!(resumed["status"], RunStatus::Queued);
+                assert_eq!(resumed["chatExecution"]["messageId"], older);
+                let saved = crate::worker::checkpoint::RunCheckpoint::load_in(db, &run)?.unwrap();
+                assert!(
+                    !saved.launched(),
+                    "the oldest eligible input needs a new session"
+                );
+                assert_eq!(saved.workspace_initialized, Some(false));
+                assert!(resumed["chatExecution"]["context"].is_string());
+                assert_eq!(
+                    db.conversation_message(&chat, &newer)?.unwrap().status,
+                    MessageStatus::Queued
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn launch_rechecks_the_empty_inventory_that_selected_a_new_plugin_message() {
         assert_inventory_wait(InventoryTiming::SchedulerEmptyInventoryInvalidatedDuringLaunch)
             .await;
