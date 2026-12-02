@@ -1243,6 +1243,29 @@ async fn retained_scheduler_persists_inbox_cleanup_after_write_failure() {
 }
 
 #[tokio::test]
+async fn repeated_native_resume_preserves_verified_inbox_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let service = retained_steering_fixture(root.path(), true).await;
+    service.chat_pause("chat", false).await.unwrap();
+    service
+        .chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    let assert_cleared = || {
+        service.store.read(|db| {
+            let run = db.run("run")?.unwrap();
+            assert!(settled(db, &run)?);
+            assert!(!retained_inbox_cleanup_pending(db, &run)?);
+            assert_eq!(next_queued(db, "chat")?.unwrap()["id"], "later");
+            Ok(())
+        })
+    };
+    assert_cleared().await.unwrap();
+    service.chat_pause("chat", false).await.unwrap();
+    assert_cleared().await.unwrap();
+}
+
+#[tokio::test]
 async fn legacy_retained_settlement_cleans_the_inbox_before_dispatch() {
     let root = tempfile::tempdir().unwrap();
     let service = retained_steering_fixture(root.path(), false).await;

@@ -351,24 +351,31 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
     {
         return Ok(());
     }
-    if RunCheckpoint::retained_codex_replay_refused_in(db, &run)? {
-        // SQLite settlement alone does not prove that the old inbox was cleared.
-        record_retained_inbox_cleanup(db, &run, false)?;
+    let replay_refused = RunCheckpoint::retained_codex_replay_refused_in(db, &run)?;
+    settle_loaded_turn(db, chat_id, &run, replay_refused)
+}
+
+fn settle_loaded_turn(db: &Db<'_>, chat_id: &str, run: &Value, replay_refused: bool) -> Result<()> {
+    let already_settled = settled(db, run)?;
+    if replay_refused && (!already_settled || retained_inbox_cleanup_pending(db, run)?) {
+        // Publish the exact cleanup record with settlement. A matching completed
+        // cleanup is still valid when the same turn has already settled.
+        record_retained_inbox_cleanup(db, run, false)?;
     }
-    if settled(db, &run)? {
+    if already_settled {
         return Ok(());
     }
     let turn = run["chatExecution"]["messageId"].as_str();
-    let unsent = unsent(db, chat_id, &run)?;
+    let unsent = unsent(db, chat_id, run)?;
     // A cancellation already paused the conversation when it was requested.
-    let ended_at = turn_end(db, &run)?;
+    let ended_at = turn_end(db, run)?;
     if !unsent.held.is_empty() {
         let chat = conversation(db, chat_id)?;
         if !chat.paused
             && !crate::conversation_lifecycle::apply_queued_plugin_inventory_pause(
                 db,
                 &chat,
-                &run,
+                run,
                 ended_at,
                 &unsent.held,
             )?
@@ -386,9 +393,9 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
             requeued_claims.push(message.id.clone());
         }
     }
-    db.set(&settled_key(&run), &run["finishedAt"], None)?;
+    db.set(&settled_key(run), &run["finishedAt"], None)?;
     db.set(
-        &requeued_claims_key(text(&run, "id")),
+        &requeued_claims_key(text(run, "id")),
         &json!({"finishedAt": run["finishedAt"], "requeuedClaims": requeued_claims}),
         None,
     )?;
@@ -409,7 +416,7 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
         // This turn cannot be replayed once its message went back to its author.
         if Some(message.id.as_str()) == turn {
             db.set(
-                &format!("turn-returned:{}", text(&run, "id")),
+                &format!("turn-returned:{}", text(run, "id")),
                 &message.id.clone().into(),
                 None,
             )?;
@@ -464,7 +471,7 @@ pub(crate) fn settle_unconfirmed_retained_input(
 ) -> Result<bool> {
     let replay_refused = RunCheckpoint::retained_codex_replay_refused_in(db, run)?;
     if replay_refused {
-        settle_turn(db, chat_id, run)?;
+        settle_loaded_turn(db, chat_id, run, replay_refused)?;
     }
     Ok(replay_refused)
 }

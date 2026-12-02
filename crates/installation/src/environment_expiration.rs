@@ -831,6 +831,16 @@ pub(crate) fn request_in(
     expiration: &Expiration,
     live: bool,
 ) -> Result<bool> {
+    request_from_environment(db, run_id, expiration, live, None)
+}
+
+fn request_from_environment(
+    db: &Db<'_>,
+    run_id: &str,
+    expiration: &Expiration,
+    live: bool,
+    source: Option<Value>,
+) -> Result<bool> {
     let run = crate::error::required(db.run(run_id)?, "Run not found")?;
     if db.get(PENDING, run_id)?.is_some() {
         return Err(Error::conflict(
@@ -901,7 +911,7 @@ pub(crate) fn request_in(
         && (expiration.continue_turn
             || run["trigger"] != "chat" && executing && !run["wakeup"].is_object());
     if !live {
-        detach_in(db, run_id, &expiration, expired_at)?;
+        detach_environment_in(db, run_id, &expiration, expired_at, source, false)?;
         return Ok(false);
     }
     let completing_chat = run["trigger"] == "chat"
@@ -934,7 +944,7 @@ pub(crate) fn request_in(
         run_id: run_id.to_owned(),
         expired_at,
         expiration: expiration.clone(),
-        environment: run,
+        environment: source.unwrap_or(run),
         cancelled: stopped,
     };
     db.change_run(
@@ -991,12 +1001,13 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
         &expiration,
         pending.expired_at,
         Some(pending.environment),
+        true,
     )
 }
 
 /// Releases the old environment from the run and queues its physical retirement.
 fn detach_in(db: &Db<'_>, run_id: &str, expiration: &Expiration, expired_at: i64) -> Result<()> {
-    detach_environment_in(db, run_id, expiration, expired_at, None)
+    detach_environment_in(db, run_id, expiration, expired_at, None, false)
 }
 
 fn detach_environment_in(
@@ -1005,8 +1016,8 @@ fn detach_environment_in(
     expiration: &Expiration,
     expired_at: i64,
     environment: Option<Value>,
+    stopped_live_worker: bool,
 ) -> Result<()> {
-    let stopped_live_worker = environment.is_some();
     db.remove(PENDING, run_id)?;
     let Some(mut run) = db.run(run_id)? else {
         return Ok(());
@@ -1264,12 +1275,18 @@ fn detach_environment_in(
     let settled = db.change_run(run_id, changes)?;
     if run["retiredRestartPaused"] == true
         && environment["sessionId"].is_null()
+        && run["sessionId"].is_null()
+        && environment["chatExecution"]["messageId"] == run["chatExecution"]["messageId"]
         && let Some(chat) = &mut chat
     {
-        // A guarded Codex turn may have received its input before the manager
-        // saved a session. Settle that input while the old launch proof exists.
+        // The destination may already be selected. Settle the stopped turn
+        // using the source backend, workspace and launch proof while they exist.
         let detached = crate::error::required(db.run(run_id)?, "Run not found")?;
-        crate::chats::settle_unconfirmed_retained_input(db, &chat.id, &detached)?;
+        let mut retired_turn = environment;
+        for field in ["status", "finishedAt", "cancelRequestedAt"] {
+            retired_turn[field] = detached[field].clone();
+        }
+        crate::chats::settle_unconfirmed_retained_input(db, &chat.id, &retired_turn)?;
         *chat = crate::error::required(db.conversation(&chat.id)?, "Conversation not found")?;
     }
     fresh.store_in(db, run_id)?;
@@ -1369,8 +1386,11 @@ impl Service {
         let interrupt = self
             .store
             .transaction(move |db| {
+                // The authorization callback can record the next backend. Its
+                // selection must not replace the identity of the retiring run.
+                let source = db.run(&owner)?;
                 authorize(db)?;
-                request_in(db, &owner, &expiration, live)
+                request_from_environment(db, &owner, &expiration, live, source)
             })
             .await?;
         if interrupt && let Some(cancel) = active.get(run) {
