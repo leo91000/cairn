@@ -684,7 +684,7 @@ pub(crate) fn has_retained_session_restart(
     Ok(retained_session_restart(db, run)?.is_some())
 }
 
-/// Queued work can wait briefly for the first conclusive inventory.
+/// Keep queued work pending until the owning node has reported usable inventory.
 pub(crate) fn retained_session_verification_pending(
     db: &Db<'_>,
     chat: &Conversation,

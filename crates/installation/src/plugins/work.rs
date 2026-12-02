@@ -329,7 +329,7 @@ fn held_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<HeldTurn> {
         && !crate::worker::control::has_saved_work_resume(db, run, &state)?
     {
         // A retained restart may have reached the engine without saving a session.
-        // Keep later input held until the person explicitly resumes the queue.
+        // Hold later input while possible delivery of the prior input remains unresolved.
         return Ok(HeldTurn::Pause);
     }
     Ok(if message_held {
@@ -1346,10 +1346,7 @@ mod tests {
                                 ..Default::default()
                             },
                         )?;
-                        assert!(matches!(
-                            turn(db, &connection, &delivery)?,
-                            Turn::Stopped { failed: true }
-                        ));
+                        assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
                         db.change_run(&run, crate::runs::RunChanges {
                             finished_at: Some(Some(now())),
                             ..Default::default()
@@ -1550,12 +1547,13 @@ mod tests {
                         error: Some(Some(
                             crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE.to_owned(),
                         )),
-                        finished_at: Some(Some(now() - 1_000)),
+                        finished_at: Some(Some(now() - 60_000)),
                         ..Default::default()
                     },
                 )?;
                 let run = db.run(&run)?.unwrap();
                 let mut node = db.node_boundary(text(&run, "nodeId"))?.unwrap();
+                node["runtimeId"] = "previous-fixture-runtime".into();
                 crate::nodes::disk_capacity::report(db, &mut node, &json!({
                     "protocol": 1, "capturedAt": now(),
                     "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
@@ -1600,15 +1598,28 @@ mod tests {
         service
             .store
             .transaction(move |db| {
-                db.change_run(
-                    &run,
-                    crate::runs::RunChanges {
-                        finished_at: Some(Some(now() - 60_000)),
-                        ..Default::default()
-                    },
-                )?;
                 let run = db.run(&run)?.unwrap();
                 let chat = db.conversation(&chat)?.unwrap();
+                let mut node = db.node_boundary(text(&run, "nodeId"))?.unwrap();
+                node["runtimeId"] = crate::nodes::component_runtime().into();
+                node["diskCapacity"] = Value::Null;
+                db.put_node_fixture(&node)?;
+                assert!(
+                    crate::conversation_lifecycle::retained_session_verification_pending(
+                        db, &chat, &run,
+                    )?
+                );
+                crate::nodes::disk_capacity::report(
+                    db,
+                    &mut node,
+                    &json!({
+                        "protocol": 1, "capturedAt": now(),
+                        "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                        "stamp": { "bootId": "fixture-next-runtime", "bootMs": 1 },
+                        "retainedWorkspaceAttempts": {},
+                    }),
+                )?;
+                db.put_node_fixture(&node)?;
                 assert!(!chat.paused);
                 assert!(
                     !crate::conversation_lifecycle::retained_session_verification_pending(

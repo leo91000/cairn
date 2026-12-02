@@ -69,6 +69,21 @@ enum TurnStartPhase {
     Provider,
 }
 
+async fn observe_turn_start_until(
+    deadline: Instant,
+    observation: impl Future<Output = Result<TurnStart>>,
+) -> Result<Option<(Instant, TurnStart)>> {
+    // Tokio polls the observation before the timer when both are ready.
+    let result = tokio::time::timeout_at(deadline, observation).await;
+    let observed_at = Instant::now();
+    match result {
+        Ok(result) if observed_at < deadline => {
+            result.map(|observation| Some((observed_at, observation)))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn native_preparation_refused(
     status: StatusCode,
     reason: Option<&str>,
@@ -364,27 +379,24 @@ impl Controller {
                     _ => "Provider turn did not start before the preparation deadline.",
                 })
             };
-            let observation = tokio::time::timeout_at(deadline, async {
+            let (observed_at, observation) = observe_turn_start_until(deadline, async {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
                 self.observe_turn_start(url, phase, native).await
             })
-            .await
-            .map_err(|_| timed_out())??;
-            if matches!(phase, TurnStartPhase::NativePreparation) && Instant::now() >= deadline {
-                return Err(timed_out());
-            }
+            .await?
+            .ok_or_else(timed_out)?;
             match observation {
                 TurnStart::Started(offset) => return Ok(offset),
                 TurnStart::NativePreparation if !matches!(phase, TurnStartPhase::Provider) => {
                     phase = TurnStartPhase::NativePreparation;
-                    deadline = (Instant::now() + TURN_START_TIMEOUT)
+                    deadline = (observed_at + TURN_START_TIMEOUT)
                         .min(started_at + NATIVE_PREPARATION_TIMEOUT);
                 }
                 TurnStart::ProviderPending => {
                     if native && !matches!(phase, TurnStartPhase::Provider) {
-                        deadline = Instant::now() + TURN_START_TIMEOUT;
+                        deadline = observed_at + TURN_START_TIMEOUT;
                     }
                     phase = TurnStartPhase::Provider;
                 }
@@ -1992,6 +2004,25 @@ mod physical_result_tests {
         .unwrap();
         server.await.unwrap();
         offset
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_start_observations_do_not_extend_an_elapsed_deadline() {
+        for reply in [
+            TurnStart::NativePreparation,
+            TurnStart::ProviderPending,
+            TurnStart::Started(17),
+        ] {
+            let deadline = Instant::now() + TURN_START_TIMEOUT;
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let observation =
+                observe_turn_start_until(deadline, async { Ok(receive.await.unwrap()) });
+            tokio::pin!(observation);
+            assert!(futures_util::poll!(&mut observation).is_pending());
+            tokio::time::advance(TURN_START_TIMEOUT + Duration::from_secs(1)).await;
+            assert!(send.send(reply).is_ok());
+            assert!(observation.await.unwrap().is_none());
+        }
     }
 
     #[tokio::test(start_paused = true)]
