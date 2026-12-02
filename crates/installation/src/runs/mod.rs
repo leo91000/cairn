@@ -403,6 +403,7 @@ impl Db<'_> {
                     'availabilityObservedAt',json_extract(boundary,'$.storage.availabilityObservedAt')
                 ),
                 'nodeId',placement_node_id, 'executionBackend',placement_execution_backend,
+                'nativeModeInterruption',placement_native_mode_interruption,
                 'suspendedByExclusive',json(placement_suspended_by_exclusive),
                 'restoredAt',json(boundary -> '$.restoredAt'),
                 'cancelRequestedAt',cancel_requested_at,

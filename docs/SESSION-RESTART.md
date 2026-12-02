@@ -13,6 +13,8 @@ choice. Older failures can use the recorded lookup failure or native controller
 interruption when Cairn saved no session ID. Earlier provider contact may be
 unknown, so restart requires explicit confirmation and current workspace evidence.
 Current builds mark incomplete or ambiguous lookups as unverified.
+After a recorded native node mode change, an unverified lookup can offer the same
+explicit restart once the node verifies the retained directory.
 Web, Android, public MCP and the installation tool share the same eligibility and
 confirmation.
 

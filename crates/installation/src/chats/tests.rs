@@ -1347,11 +1347,21 @@ async fn expired_chat_unpauses_without_replaying_a_retired_turn() {
 async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_failure() {
     use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 
-    for (retirement, controller_interrupted) in [
-        (None, false),
-        (Some(false), false),
-        (Some(true), false),
-        (None, true),
+    let missing = crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE;
+    for (retirement, error, mode_changed) in [
+        (None, missing, false),
+        (Some(false), missing, false),
+        (Some(true), missing, false),
+        (
+            None,
+            "Native controller interrupted execution. Working files were preserved, but no resumable agent session was confirmed.",
+            false,
+        ),
+        (
+            None,
+            crate::coding_agent::SAVED_CODEX_SESSION_UNVERIFIED,
+            true,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
@@ -1365,15 +1375,12 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                         "createdAt": 0,
                         "status": "failed",
                         "finishedAt": 10,
-                        "error": if controller_interrupted {
-                            "Native controller interrupted execution. Working files were preserved, but no resumable agent session was confirmed."
-                        } else {
-                            crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
-                        },
+                        "error": error,
                         "executionBackend": "native",
                         "nodeId": node_id,
-                        "environmentExpiredAt": (!controller_interrupted).then_some(7),
-                        "retiredSharedCheckout": !controller_interrupted,
+                        "environmentExpiredAt": (error == missing).then_some(7),
+                        "retiredSharedCheckout": error == missing,
+                        "nativeModeInterruption": mode_changed.then(crate::config::id),
                         "storage": { "mode": "native", "storage": "local-directory-v1" },
                         "snapshot": { "agent": { "provider": "codex" } },
                     }),
@@ -1412,6 +1419,15 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 )?;
                 db.put_node_fixture(&node)?;
                 let chat = conversation(db, "chat")?;
+                if mode_changed {
+                    let mut unrelated = run.clone();
+                    unrelated["nativeModeInterruption"] = Value::Null;
+                    assert!(!crate::conversation_lifecycle::can_request_new_session(
+                        db,
+                        &chat,
+                        Some(&unrelated)
+                    )?);
+                }
                 assert!(crate::conversation_lifecycle::can_request_new_session(
                     db,
                     &chat,

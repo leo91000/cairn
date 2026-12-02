@@ -28,6 +28,9 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) const SAVED_CODEX_SESSION_UNAVAILABLE: &str = "The saved Codex conversation is unavailable. Working files were preserved; review them before starting a new run.";
 
+pub(crate) const SAVED_CODEX_SESSION_UNVERIFIED: &str =
+    "Cairn could not verify the saved Codex conversation. Working files were preserved.";
+
 pub(crate) async fn read_model_catalog(
     s: &Service,
     provider: Provider,

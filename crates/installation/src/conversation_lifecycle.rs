@@ -849,11 +849,18 @@ fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {
     {
         return Ok(false);
     }
+    let error = run["error"].as_str();
+    let mode_change_unverified = run["nativeModeInterruption"].is_string()
+        && error == Some(crate::coding_agent::SAVED_CODEX_SESSION_UNVERIFIED);
     if run["status"] == RunStatus::Failed
-        && matches!(
-            run["error"].as_str(),
-            Some(crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE | NATIVE_SESSION_UNCONFIRMED)
-        )
+        && (mode_change_unverified
+            || matches!(
+                error,
+                Some(
+                    crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+                        | NATIVE_SESSION_UNCONFIRMED
+                )
+            ))
     {
         return Ok(true);
     }

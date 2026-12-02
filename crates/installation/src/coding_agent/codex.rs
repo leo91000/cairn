@@ -141,11 +141,7 @@ impl ExecutionAdapter for Codex {
         home: &Path,
         cwd: &Path,
     ) -> Result<String> {
-        let unverified = || {
-            Error::conflict(
-                "Cairn could not verify the saved Codex conversation. Working files were preserved.",
-            )
-        };
+        let unverified = || Error::conflict(super::SAVED_CODEX_SESSION_UNVERIFIED);
         let enrolled_native = run["executionBackend"] == "native"
             && crate::nodes::owner_node(run) != crate::nodes::LOCAL_NODE_ID;
         let saved_id = run["sessionId"].as_str().filter(|id| !id.is_empty());
