@@ -319,6 +319,10 @@ impl HeldTurn {
 fn held_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<HeldTurn> {
     let chat = crate::chats::conversation(db, chat_id)?;
     let offer_pause = db.retained_plugin_offer_pause(chat_id, run)?;
+    if offer_pause == Some(false) && !chat.paused {
+        // The person released this exact queue after settling its old input.
+        return Ok(HeldTurn::None);
+    }
     if offer_pause != Some(false) {
         if (chat.paused && offer_pause == Some(true))
             || crate::conversation_lifecycle::has_retained_session_restart(db, &chat, Some(run))?
@@ -1901,11 +1905,27 @@ mod tests {
                     &chat,
                     Some(&run)
                 )?);
+                // Input admitted before failure can be held without a plugin offer row.
+                let queued = db
+                    .conversation_message(&chat.id, &retained_message)?
+                    .unwrap();
+                let set_created_at = |created_at| {
+                    db.0.execute(
+                        "UPDATE chat_messages SET created_at=? WHERE chat_id=? AND id=?",
+                        rusqlite::params![created_at, chat.id, retained_message],
+                    )
+                };
+                set_created_at(run["finishedAt"].as_i64().unwrap())?;
+                db.clear_retained_plugin_offer(&chat.id)?;
+                assert!(crate::chats::turn_held(db, &chat.id, &run)?);
+                assert!(held_turn(db, &chat.id, &run)? == HeldTurn::VerifiedOffer);
                 assert_eq!(
                     crate::chats::pause_in(db, &chat.id, false)?["paused"],
                     false
                 );
                 assert_eq!(db.retained_plugin_offer_pause(&chat.id, &run)?, Some(false));
+                assert!(held_turn(db, &chat.id, &run)? == HeldTurn::None);
+                set_created_at(queued.created_at)?;
                 assert_eq!(
                     db.plugin_delivery(&retained_message)?.unwrap().created_at,
                     0

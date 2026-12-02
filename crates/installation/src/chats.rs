@@ -1279,7 +1279,13 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
         let held_offer = db.retained_plugin_offer_pause(id, &run)? == Some(true);
         let awaiting_inventory =
             crate::conversation_lifecycle::resume_queued_plugin_inventory(db, id, &run)?;
-        if held_offer || awaiting_inventory {
+        if held_offer
+            || awaiting_inventory
+            || crate::conversation_lifecycle::has_retained_session_restart(db, &chat, Some(&run))?
+            || crate::conversation_lifecycle::retained_session_verification_pending(
+                db, &chat, &run,
+            )?
+        {
             db.set_retained_plugin_offer_pause(id, &run, false)?;
         }
     }
