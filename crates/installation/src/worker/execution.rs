@@ -495,8 +495,6 @@ async fn record_failure_for_revision(
                         current.controller_recovery_reservation =
                             published.controller_recovery_reservation;
                         current.provider_retry_reservation = published.provider_retry_reservation;
-                        current.confirmed_startup_retry_attempt =
-                            published.confirmed_startup_retry_attempt;
                     }
                 }
                 Ok(())

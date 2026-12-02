@@ -566,6 +566,9 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
     let before_launch = run["chatExecution"].is_object()
         && matches!(status, RunStatus::Failed | RunStatus::Cancelled)
         && (checkpoint.is_none_or(|c| !c.launched()) || failed_probe_started_at.is_some());
+    let before_launch = before_launch
+        || (status.is_resumable()
+            && checkpoint.is_some_and(|saved| saved.confirmed_retained_codex_startup(run)));
     let resumable = status.is_resumable()
         && state.resume_available
         && checkpoint.is_some_and(|c| c.prepared().is_some());
@@ -735,7 +738,6 @@ pub(crate) fn requeue(
         checkpoint.acknowledge_finalization_observation();
         checkpoint.move_recovery_reservation = None;
         checkpoint.provider_retry_reservation = None;
-        checkpoint.confirmed_startup_retry_attempt = None;
         checkpoint.pending_paid_admission = None;
         checkpoint.controller_observation = None;
         checkpoint.turn_pending = Some(true);

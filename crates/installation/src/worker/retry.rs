@@ -80,9 +80,6 @@ pub(super) fn schedule_in(
     cause: crate::run_retry::Cause,
 ) -> Result<bool> {
     let at = now();
-    let confirmed_startup = current.required_native_workspace_node.is_some()
-        && cause.startup
-        && current.confirmed_provider_failure() == Some(&cause);
     let Some(mut retry) = Retry::next(run.retry.as_ref(), cause, at) else {
         return Ok(false);
     };
@@ -113,11 +110,6 @@ pub(super) fn schedule_in(
     };
     if current.managed() {
         current.provider_retry_reservation = current.runner_id().map(str::to_owned);
-        current.confirmed_startup_retry_attempt = current
-            .provider_retry_reservation
-            .as_ref()
-            .filter(|_| confirmed_startup)
-            .cloned();
     }
     db.change_run(id, patch)?;
     db.event(

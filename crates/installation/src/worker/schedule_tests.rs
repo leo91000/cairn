@@ -1339,6 +1339,15 @@ async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
             &run,
             crate::runs::RunChanges {
                 status: Some(RunStatus::Running),
+                trigger: Some("chat".into()),
+                placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
+                    node_id: Some(Some("fixture-node".into())),
+                    execution_backend: Some(Some("native".into())),
+                    ..Default::default()
+                })),
+                boundary: Some(json!({
+                    "chatExecution": {"messageId": "guarded-input", "text": "Preserve the input"},
+                })),
                 ..Default::default()
             },
         )
@@ -1350,6 +1359,7 @@ async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
     let saved = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true },
         "runnerId": attempt, "retainedNativeCodexTurn": turn, "providerFailureAttempt": attempt,
+        "launched": true, "launchedTurn": "guarded-input",
         "requiredNativeWorkspaceNode": "fixture-node",
         "requiredNativeWorkspaceAttempt": crate::config::id(),
         "remainingMs": null, "providerFailed": true, "lastError": cause.message, "retryCause": cause,
@@ -1372,7 +1382,10 @@ async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        saved.confirmed_startup_retry_attempt.as_deref(),
+        saved
+            .confirmed_retained_startup
+            .as_ref()
+            .map(|proof| proof.attempt_id.as_str()),
         Some(attempt.as_str())
     );
     assert_eq!(saved.terminal_code(), None);
@@ -1381,6 +1394,56 @@ async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
     assert_eq!(state.status, RunStatus::Queued);
     assert!(state.session_id.is_none());
     assert_eq!(state.retry.unwrap().attempt, 1);
+    service
+        .store
+        .transaction(move |db| {
+            for expired in [false, true] {
+                db.0.execute_batch("SAVEPOINT stop_startup_retry")?;
+                let state = db.run_state(&run)?.unwrap();
+                if expired {
+                    let mut retry = state.retry.unwrap();
+                    retry.deadline_at = Some(now() - 1);
+                    db.change_run(
+                        &run,
+                        crate::runs::RunChanges {
+                            retry: Some(Some(retry)),
+                            ..Default::default()
+                        },
+                    )?;
+                    assert!(super::super::retry::expire_in(db, &run)?);
+                } else {
+                    cancel_recovery(db, &run, &state, None, false)?;
+                }
+                let stopped = db.run(&run)?.unwrap();
+                let state = db.run_state(&run)?.unwrap();
+                assert!(super::super::control::has_saved_work_resume(
+                    db, &stopped, &state
+                )?);
+                let queued = super::super::control::requeue(
+                    db,
+                    &run,
+                    Some("guarded-input"),
+                    None,
+                    None,
+                    None,
+                )?;
+                assert_eq!(queued["status"], "queued");
+                assert_eq!(queued["chatExecution"]["messageId"], "guarded-input");
+                assert!(queued["retry"].is_null());
+                assert_eq!(queued["recoveryPending"], true);
+                let resume = RunCheckpoint::load_in(db, &run)?.unwrap();
+                assert_eq!(resume.runner_id(), Some(attempt.as_str()));
+                assert_eq!(
+                    resume.required_native_workspace_node.as_deref(),
+                    Some("fixture-node")
+                );
+                assert!(resume.confirmed_retained_codex_startup(&queued));
+                db.0.execute_batch("ROLLBACK TO stop_startup_retry; RELEASE stop_startup_retry")?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
     server.abort();
 }
 

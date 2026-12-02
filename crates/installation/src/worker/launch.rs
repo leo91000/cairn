@@ -839,25 +839,19 @@ impl Execution<'_> {
         let (pending_startup, unconfirmed_antigravity_start, uncertain_retained_codex_start) = self
             .checkpoint
             .read(|saved| {
-                let pending_startup = saved.retries_antigravity_without_session(
-                    self.run["chatExecution"]["messageId"].as_str(),
-                ) || saved
-                    .retry_cause
-                    .as_ref()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|cause| cause.startup);
+                let confirmed_retained_startup = saved.confirmed_retained_codex_startup(self.run);
+                let pending_startup = confirmed_retained_startup
+                    || saved.retries_antigravity_without_session(
+                        self.run["chatExecution"]["messageId"].as_str(),
+                    )
+                    || saved
+                        .retry_cause
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|cause| cause.startup);
                 let uncertain_retained_codex_start = self.provider == Provider::Codex
                     && saved.required_native_workspace_node.is_some()
-                    && !self.run["chatExecution"]["messageId"]
-                        .as_str()
-                        .is_some_and(|turn| {
-                            let cause = serde_json::from_value::<crate::run_retry::Cause>(
-                                self.run["retry"]["cause"].clone(),
-                            )
-                            .ok();
-                            saved.launched_turn.as_deref() == Some(turn)
-                                && saved.has_confirmed_startup_retry(cause.as_ref())
-                        });
+                    && !confirmed_retained_startup;
                 (
                     pending_startup,
                     saved.antigravity_start_unconfirmed(),

@@ -31,6 +31,7 @@ pub(super) async fn start_retained_runner(
                 saved.launched,
                 saved.launched_turn.clone(),
                 saved.launched_turn_before.clone(),
+                saved.confirmed_retained_startup.clone(),
             )
         })
         .await;
@@ -52,6 +53,7 @@ pub(super) async fn start_retained_runner(
                     saved.launched,
                     saved.launched_turn,
                     saved.launched_turn_before,
+                    saved.confirmed_retained_startup,
                 ) = previous;
                 saved.retained_native_start_attempt = None;
                 saved.start_rejected = Some(true);

@@ -1758,6 +1758,13 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     Some(&interrupted)
                 )?);
                 let original = db.checkpoint_boundary("run")?.unwrap();
+                let mut cancelled = interrupted.clone();
+                cancelled["status"] = "cancelled".into();
+                assert!(!crate::conversation_lifecycle::can_request_new_session(
+                    db,
+                    &chat,
+                    Some(&cancelled)
+                )?);
                 let mut rejected = original.clone();
                 rejected["requiredNativeWorkspaceNode"] = json!(node_id);
                 rejected["requiredNativeWorkspaceAttempt"] = json!(attempt);
@@ -1769,6 +1776,23 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     &chat,
                     Some(&interrupted)
                 )?);
+                assert!(crate::conversation_lifecycle::can_request_new_session(
+                    db,
+                    &chat,
+                    Some(&cancelled)
+                )?);
+                db.0.execute_batch("SAVEPOINT cancelled_guarded_start")?;
+                db.change_run(
+                    "run",
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Cancelled),
+                        ..Default::default()
+                    },
+                )?;
+                let restarted = crate::conversation_lifecycle::request_new_session(db, "chat")?;
+                assert_eq!(restarted["sessionRestartRequested"], true);
+                assert_eq!(db.run("run")?.unwrap()["freshSessionWorkspaceAttempt"], attempt);
+                db.0.execute_batch("ROLLBACK TO cancelled_guarded_start; RELEASE cancelled_guarded_start")?;
                 db.save_checkpoint_boundary("run", &original)?;
                 if error.starts_with("Native controller interrupted") {
                     db.0.execute_batch("SAVEPOINT ordinary_followup")?;

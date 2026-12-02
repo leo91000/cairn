@@ -1741,7 +1741,7 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
     };
     let mut saved = RunCheckpoint::fresh(None);
     saved.record_launch(Some("retained-turn".into()));
-    saved.required_native_workspace_node = Some(crate::config::id());
+    saved.required_native_workspace_node = run["nodeId"].as_str().map(str::to_owned);
     saved.required_native_workspace_attempt = Some(crate::config::id());
     saved.retry_cause = Some(Some(crate::run_retry::Cause {
         kind: crate::run_retry::FailureKind::Connection,
@@ -1777,8 +1777,8 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
         crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
     );
 
-    // Admission transfers the reservation and clears the old controller receipt.
-    // Only the startup failure confirmed for that paid attempt survives the transfer.
+    // Admission transfers the reservation and clears the live controller receipt.
+    // Evidence from the exact previous startup still covers the same input.
     let retry_run = execution.id.clone();
     let running_retry = checkpoint
         .decide(move |saved, db| {
@@ -1789,10 +1789,20 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
             saved.prepared = Some(Some(json!({"backend": "native", "isolated": true})));
             saved.runner_id = Some(Some(attempt.clone()));
             saved.provider_failed = Some(true);
-            saved.provider_failure_attempt = Some(attempt);
+            saved.provider_failure_attempt = Some(attempt.clone());
             saved.retained_native_codex_turn = Some("provider-turn".into());
-            saved.turn_failure_confirmed = Some(true);
             saved.retry_cause = Some(Some(cause.clone()));
+            let mut receipt = crate::background_jobs::controller::TurnReceipt {
+                attempt_id: "unrelated-attempt".into(),
+                generation: "fixture".into(),
+                turn_id: "provider-turn".into(),
+                code: 1,
+                log_start: 0,
+                log_end: 1,
+            };
+            assert!(!saved.record_provider_retry_receipt(&receipt));
+            receipt.attempt_id = attempt;
+            assert!(saved.record_provider_retry_receipt(&receipt));
             assert_eq!(saved.confirmed_provider_failure(), Some(&cause));
             let run = db.run_state(&retry_run)?.unwrap();
             assert!(super::super::retry::schedule_in(
@@ -1847,6 +1857,18 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
     );
     checkpoint
         .update(|saved| saved.launched_turn = Some("different-turn".into()))
+        .await
+        .unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+
+    checkpoint
+        .update(|saved| saved.record_launch(Some("retained-turn".into())))
         .await
         .unwrap();
     assert!(

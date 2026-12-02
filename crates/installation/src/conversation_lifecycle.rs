@@ -1013,7 +1013,7 @@ const NATIVE_SESSION_UNCONFIRMED: &str = "Native controller interrupted executio
 fn retained_codex_workspace_candidate(run: &Value) -> bool {
     matches!(
         RunStatus::of(run),
-        Some(RunStatus::Failed | RunStatus::Interrupted)
+        Some(RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled)
     ) && run["snapshot"]["agent"]["provider"] == "codex"
         && run["sessionId"].is_null()
         && run["executionBackend"] == "native"
