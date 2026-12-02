@@ -1307,6 +1307,84 @@ async fn codex_routing_timeout_recovers_from_an_exact_turn_receipt() {
 }
 
 #[tokio::test]
+async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
+    use axum::{Json, Router, extract::Path, http::StatusCode, routing::get};
+
+    let attempt = crate::config::id();
+    let turn = crate::config::id();
+    let app = Router::new().route(
+        "/runs/{attempt}/turn/{turn}",
+        get({
+            let (attempt, turn) = (attempt.clone(), turn.clone());
+            move |Path((requested_attempt, requested_turn)): Path<(String, String)>| async move {
+                assert_eq!(requested_attempt, attempt);
+                assert_eq!(requested_turn, turn);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "attemptId": attempt, "turnId": turn,
+                        "generation": "native-fixture", "code": 1, "logStart": 0, "logEnd": 32,
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
+    service
+        .store
+        .change_run(
+            &run,
+            crate::runs::RunChanges {
+                status: Some(RunStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let error = Error::gateway_timeout("Codex initialize request timed out.");
+    let event = crate::run_retry::startup_failure(&error).unwrap();
+    let cause = crate::run_retry::Cause::classify(&event["error"]).unwrap();
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "runnerId": attempt, "retainedNativeCodexTurn": turn, "providerFailureAttempt": attempt,
+        "requiredNativeWorkspaceNode": "fixture-node",
+        "requiredNativeWorkspaceAttempt": crate::config::id(),
+        "remainingMs": null, "providerFailed": true, "lastError": cause.message, "retryCause": cause,
+    }))
+    .unwrap();
+    saved.store(&service.store, &run).await.unwrap();
+    let live = super::super::checkpoint::Checkpoint::new(service.store.clone(), run.clone(), saved);
+    super::super::execution::record_failure_fixture(
+        &service,
+        &live,
+        &CancellationToken::new(),
+        &error,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let saved = RunCheckpoint::load(&service.store, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.confirmed_startup_retry_attempt.as_deref(),
+        Some(attempt.as_str())
+    );
+    assert_eq!(saved.terminal_code(), None);
+    assert_eq!(saved.turn_failure_confirmed, Some(true));
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert!(state.session_id.is_none());
+    assert_eq!(state.retry.unwrap().attempt, 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_recovering_codex_close_leaves_the_scheduler_and_cancellation_responsive() {
     for receipt_pending in [false, true] {
         verify_codex_recovery_cancellation(receipt_pending).await;

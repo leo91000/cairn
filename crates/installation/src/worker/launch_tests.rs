@@ -1788,9 +1788,8 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
             saved.runner_id = Some(Some(attempt.clone()));
             saved.provider_failed = Some(true);
             saved.provider_failure_attempt = Some(attempt);
-            saved.controller_turn_id = Some("provider-turn".into());
+            saved.retained_native_codex_turn = Some("provider-turn".into());
             saved.turn_failure_confirmed = Some(true);
-            saved.terminal_code = Some(Some(0));
             saved.retry_cause = Some(Some(cause.clone()));
             assert_eq!(saved.confirmed_provider_failure(), Some(&cause));
             let run = db.run_state(&retry_run)?.unwrap();

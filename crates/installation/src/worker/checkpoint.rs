@@ -191,6 +191,9 @@ pub struct RunCheckpoint {
     /// The managed Firecracker Codex turn whose receipt can authorize closure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) controller_turn_id: Option<String>,
+    /// The exact provider turn started by a guarded native Codex restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retained_native_codex_turn: Option<String>,
     /// The controller's unique turn id, distinct from the Cairn message id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_controller_turn: Option<String>,
@@ -785,6 +788,9 @@ impl RunCheckpoint {
         let managed_proof = if self.controller_turn_id.is_some() {
             // Exit 1 from a managed helper can denote a cleanup error.
             receipt_confirmed && self.terminal_code() == Some(0)
+        } else if self.retained_native_startup_turn().is_some() {
+            // A native environment can remain open after a failed provider turn.
+            receipt_confirmed
         } else {
             self.terminal_code() == Some(1) || receipt_confirmed
         };
@@ -808,15 +814,27 @@ impl RunCheckpoint {
             })
     }
 
+    fn retained_native_startup_turn(&self) -> Option<&str> {
+        self.retained_native_codex_turn.as_deref().filter(|_| {
+            self.retry_cause
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(|cause| cause.startup)
+        })
+    }
+
     fn retry_receipt_turn(&self) -> Option<&str> {
         if !self.provider_failed() || self.output_interrupted == Some(true) {
             return None;
         }
-        self.controller_turn_id.as_deref().or_else(|| {
-            self.antigravity_controller_turn
-                .as_deref()
-                .filter(|_| self.matches_antigravity_retry_execution())
-        })
+        self.controller_turn_id
+            .as_deref()
+            .or_else(|| self.retained_native_startup_turn())
+            .or_else(|| {
+                self.antigravity_controller_turn
+                    .as_deref()
+                    .filter(|_| self.matches_antigravity_retry_execution())
+            })
     }
 
     pub(super) fn provider_receipt_to_observe(&self) -> Option<&str> {
@@ -886,7 +904,8 @@ impl RunCheckpoint {
         error: &crate::error::Error,
         cause: Option<crate::run_retry::Cause>,
     ) {
-        if self.controller_turn_id.take().is_some() {
+        let closing_codex_turn = self.controller_turn_id.take().is_some();
+        if self.retained_native_codex_turn.take().is_some() || closing_codex_turn {
             self.provider_failure_attempt = None;
             self.turn_failure_confirmed = None;
         }
@@ -1326,6 +1345,7 @@ impl RunCheckpoint {
         self.retired_environment_deadline = None;
         self.closing_held_generation = None;
         self.provider_failure_attempt = None;
+        self.retained_native_codex_turn = None;
         self.provider_retry_not_before = None;
         self.reset_finalization_observation();
         self.controller_recovery_reservation = None;

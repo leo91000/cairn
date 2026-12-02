@@ -15,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 fn unconfirmed_managed_failure(saved: &RunCheckpoint, cause: &Cause) -> bool {
     saved.managed()
         && saved.provider_failed()
-        && (!cause.startup || saved.controller_turn_id.is_some())
+        && (!cause.startup
+            || saved.controller_turn_id.is_some()
+            || saved.retained_native_codex_turn.is_some())
         && saved.confirmed_provider_failure() != Some(cause)
 }
 

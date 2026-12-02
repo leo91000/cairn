@@ -680,6 +680,9 @@ impl Execution<'_> {
             Provider::Antigravity => (None, controller_turn.cloned()),
             _ => (None, None),
         };
+        let retained_native_codex_turn = controller_turn.filter(|_| {
+            self.provider == Provider::Codex && workspace.prepared["backend"] == "native"
+        });
         let retained_stop = if self.retained
             && let Some(turn) = antigravity_turn.as_deref()
         {
@@ -784,6 +787,9 @@ impl Execution<'_> {
                     c.provider_failure_attempt = None;
                     c.antigravity_retry_execution = None;
                     c.controller_turn_id = codex_turn;
+                    c.retained_native_codex_turn = retained_native_codex_turn
+                        .filter(|_| c.required_native_workspace_node.is_some())
+                        .cloned();
                     c.antigravity_controller_turn = antigravity_turn;
                     c.turn_failure_confirmed = None;
                     c.reset_finalization_observation();
@@ -1034,7 +1040,9 @@ impl Execution<'_> {
                     // relay stops. Give buffered provider output a bounded drain
                     // before confirming that receipt and retiring the environment.
                     if self.checkpoint.read(|saved| {
-                        saved.controller_turn_id.is_some() || saved.antigravity_controller_turn.is_some()
+                        saved.controller_turn_id.is_some()
+                            || saved.retained_native_codex_turn.is_some()
+                            || saved.antigravity_controller_turn.is_some()
                     }).await {
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                         while open && !self.checkpoint.read(RunCheckpoint::provider_failed).await {
