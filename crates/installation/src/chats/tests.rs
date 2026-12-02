@@ -1325,6 +1325,60 @@ async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
 }
 
 #[tokio::test]
+async fn ordinary_failed_turn_settles_when_inbox_presence_cannot_be_checked() {
+    let root = tempfile::tempdir().unwrap();
+    let service = Service::new(crate::common::config(root.path()))
+        .await
+        .unwrap();
+    service
+        .store
+        .transaction(|db| {
+            db.add_run_fixture(
+                &json!({
+                    "id": "run", "taskId": "chat", "trigger": "chat", "status": "failed",
+                    "startedAt": 1, "finishedAt": 900,
+                    "chatExecution": {"messageId": "initial"},
+                }),
+                None,
+            )?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run",
+                "agentId": crate::config::MAIN_AGENT_ID, "paused": true,
+            }))?;
+            db.put_message(&json!({
+                "id": "initial", "chatId": "chat", "text": "initial", "status": "sending",
+                "createdAt": 50,
+            }))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let run_path = service.config.data_dir.join("runs/run");
+    tokio::fs::create_dir_all(run_path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&run_path, b"fixture").await.unwrap();
+    assert!(
+        tokio::fs::try_exists(run_path.join("chat-input"))
+            .await
+            .is_err()
+    );
+
+    service.chat_tick(&HashSet::new()).await.unwrap();
+    service
+        .store
+        .read(|db| {
+            let run = db.run("run")?.unwrap();
+            assert!(settled(db, &run)?);
+            assert!(!retained_inbox_cleanup_pending(db, &run)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn retained_inbox_cleanup_stall_leaves_other_chats_schedulable() {
     use std::{collections::HashSet, time::Duration};
     use tokio::io::AsyncWriteExt;

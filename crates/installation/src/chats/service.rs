@@ -228,8 +228,18 @@ impl Service {
                     if inbox_cleanup_pending {
                         self.schedule_retained_inbox_cleanup(run).await;
                     } else {
-                        let directory = self.turn_inbox_directory(text(run, "id"));
-                        Self::clear_settled_turn_inbox(directory, None).await?;
+                        let run_id = text(run, "id");
+                        let directory = self.turn_inbox_directory(run_id);
+                        if tokio::fs::try_exists(&directory).await.unwrap_or(false) {
+                            side_questions::publish_inbox(
+                                &self.store,
+                                run_id,
+                                "",
+                                &directory,
+                                Vec::new(),
+                            )
+                            .await?;
+                        }
                     }
                     continue;
                 }
@@ -331,7 +341,7 @@ impl Service {
         {
             return Ok(false);
         }
-        let _preparation = Self::clear_settled_turn_inbox(directory, Some(preparation)).await?;
+        let _preparation = Self::clear_retained_turn_inbox(directory, preparation).await?;
         store
             .transaction(move |db| {
                 if !retained_inbox_cleanup_matches(db, &ended)? {
@@ -351,11 +361,11 @@ impl Service {
             .join("chat-input")
     }
 
-    /// Remove old steering before another turn can read the inbox.
-    async fn clear_settled_turn_inbox(
+    /// Durably remove old steering before admitting another turn in the retained workspace.
+    async fn clear_retained_turn_inbox(
         directory: PathBuf,
-        preparation: Option<OwnedMutexGuard<()>>,
-    ) -> Result<Option<OwnedMutexGuard<()>>> {
+        preparation: OwnedMutexGuard<()>,
+    ) -> Result<OwnedMutexGuard<()>> {
         if !tokio::fs::try_exists(&directory).await? {
             return Ok(preparation);
         }
