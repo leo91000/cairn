@@ -1,7 +1,7 @@
 //! Guest-side `runner` client: starts an attempt and relays its output and exit.
 use super::{
     CONTROLLER_INTERRUPTED, NATIVE_ADMISSION_CONTENT_TYPE, NATIVE_PREPARATION_PENDING,
-    NATIVE_PROVIDER_ELAPSED_MS, NATIVE_PROVIDER_READY, NATIVE_TURN_STOPPED,
+    NATIVE_PROVIDER_ELAPSED_MS, NATIVE_PROVIDER_READY, NATIVE_TURN_COMPLETED,
 };
 use crate::{
     background_jobs::controller::{ANTIGRAVITY_TURN_NOT_ADMITTED, TURN_RECEIPT_TERMINAL},
@@ -99,7 +99,7 @@ enum TurnStart {
     ProviderPending(Option<Instant>),
     ProviderOverdue,
     Started(u64),
-    Stopped(u64),
+    Completed(u64),
     Unstarted,
 }
 
@@ -480,7 +480,7 @@ impl Controller {
             (TurnStartPhase::Unconfirmed, post_ack_deadline)
         };
         let mut retained_stop = None;
-        let mut stop_receipt_only = false;
+        let mut final_receipt_only = false;
         let mut active_stop_until = None;
         let mut delay = Duration::ZERO;
         loop {
@@ -560,7 +560,7 @@ impl Controller {
             })
             .await;
             let observed = match observed {
-                Err(_) if stop_receipt_only => Some((Instant::now(), TurnStart::Unavailable)),
+                Err(_) if final_receipt_only => Some((Instant::now(), TurnStart::Unavailable)),
                 observed => observed?,
             };
             let Some((observed_at, observation)) = observed else {
@@ -581,15 +581,15 @@ impl Controller {
                     ));
                     // A late active observation cannot confirm a turn whose
                     // provider readiness was never observed before the cutoff.
-                    stop_receipt_only = unconfirmed;
+                    final_receipt_only = unconfirmed;
                     continue;
                 }
                 return Err(timed_out());
             };
             match observation {
-                TurnStart::Stopped(offset) => return Ok(Some(offset)),
+                TurnStart::Completed(offset) => return Ok(Some(offset)),
                 TurnStart::Unstarted => return Ok(None),
-                _ if stop_receipt_only => {}
+                _ if final_receipt_only => {}
                 TurnStart::Started(offset) => return Ok(Some(offset)),
                 TurnStart::Terminal if retained => {
                     retained_stop.get_or_insert((
@@ -816,8 +816,8 @@ impl Controller {
         started["offset"]
             .as_u64()
             .map(|offset| {
-                if native && started[NATIVE_TURN_STOPPED] == true {
-                    TurnStart::Stopped(offset)
+                if native && started[NATIVE_TURN_COMPLETED] == true {
+                    TurnStart::Completed(offset)
                 } else {
                     TurnStart::Started(offset)
                 }
@@ -2471,7 +2471,7 @@ mod physical_result_tests {
             (
                 (
                     StatusCode::OK,
-                    json!({ "offset": 17, (NATIVE_TURN_STOPPED): true }),
+                    json!({ "offset": 17, (NATIVE_TURN_COMPLETED): true }),
                 ),
                 Some(17),
             ),
@@ -2486,6 +2486,10 @@ mod physical_result_tests {
     {
         for late_reply in [
             (StatusCode::OK, json!({ "offset": 17 })),
+            (
+                StatusCode::OK,
+                json!({ "offset": 17, (NATIVE_PROVIDER_ELAPSED_MS): 180_500 }),
+            ),
             (StatusCode::CONFLICT, json!({})),
         ] {
             let result = observe_unconfirmed_retained_stop(late_reply).await;

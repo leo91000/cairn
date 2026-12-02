@@ -929,12 +929,13 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
     let (_root, controller) = fixture().await;
     let attempt = crate::config::id();
     let turn = crate::config::id();
-    let request = |suffix: &str| {
-        Request::builder()
+    let read_turn = |suffix: &str| {
+        let request = Request::builder()
             .uri(format!("/runs/{attempt}/turn/{turn}{suffix}"))
             .header("authorization", "Bearer synthetic-private-controller-token")
             .body(Body::empty())
-            .unwrap()
+            .unwrap();
+        Box::pin(handler(State(controller.clone()), request))
     };
     let stop = CancellationToken::new();
     controller.active.lock().await.insert(
@@ -969,9 +970,7 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
         crate::runner::NATIVE_ADMISSION_CONTENT_TYPE
     );
 
-    let response = handler(State(controller.clone()), request("/start"))
-        .await
-        .unwrap();
+    let response = read_turn("/start").await.unwrap();
     assert_eq!(response.status(), 202);
     let bytes = axum::body::to_bytes(response.into_body(), 1024)
         .await
@@ -979,9 +978,7 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
     let state: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(state[crate::runner::NATIVE_PREPARATION_PENDING], true);
 
-    let completion = handler(State(controller.clone()), request(""))
-        .await
-        .unwrap_err();
+    let completion = read_turn("").await.unwrap_err();
     assert_eq!(completion.status, 503);
     let control = crate::background_jobs::controller::Control::for_plan(json!({
         "turnId": &turn,
@@ -991,13 +988,10 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
         .lock()
         .await
         .insert(attempt.clone(), control.clone());
-    let response = tokio::time::timeout(
-        Duration::from_secs(1),
-        handler(State(controller.clone()), request("/start")),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(1), read_turn("/start"))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(response.status(), 202);
     let bytes = axum::body::to_bytes(response.into_body(), 1024)
         .await
@@ -1010,9 +1004,7 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
     control.attach(channel, crate::config::id()).await.unwrap();
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(10)).await;
-    let response = handler(State(controller.clone()), request("/start"))
-        .await
-        .unwrap();
+    let response = read_turn("/start").await.unwrap();
     assert_eq!(response.status(), 202);
     let bytes = axum::body::to_bytes(response.into_body(), 1024)
         .await
@@ -1029,9 +1021,7 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
 
     tokio::time::advance(Duration::from_secs(180)).await;
     control.begin(&turn, 23).await.unwrap();
-    let response = handler(State(controller.clone()), request("/start"))
-        .await
-        .unwrap();
+    let response = read_turn("/start").await.unwrap();
     assert_eq!(response.status(), 200);
     let bytes = axum::body::to_bytes(response.into_body(), 1024)
         .await
@@ -1042,31 +1032,40 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
     assert!(provider_elapsed.as_u64().unwrap() >= 190_000);
 
     tokio::time::advance(Duration::from_secs(200)).await;
-    let response = handler(State(controller.clone()), request("/start"))
-        .await
-        .unwrap();
+    let response = read_turn("/start").await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 1024)
         .await
         .unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), started);
 
-    control.finished(&attempt, &turn, 0, 23).await.unwrap();
-    let response = handler(State(controller.clone()), request("/start"))
-        .await
-        .unwrap();
+    control.finished(&attempt, &turn, 0, 31).await.unwrap();
+    assert_eq!(control.start_offset(&turn).await.unwrap(), 23);
+    let response = read_turn("/start").await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 1024)
         .await
         .unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes).unwrap(),
-        json!({"offset":23})
+        json!({
+            "offset": 23,
+            (crate::runner::NATIVE_TURN_COMPLETED): true,
+        })
+    );
+    let response = read_turn("").await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let receipt: crate::background_jobs::controller::TurnReceipt =
+        serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((&receipt.attempt_id, &receipt.turn_id), (&attempt, &turn));
+    assert_eq!(
+        (receipt.code, receipt.log_start, receipt.log_end),
+        (0, 23, 31)
     );
 
     controller.environments.lock().await.remove(&attempt);
     stop.cancel();
-    let stopped = handler(State(controller), request("/start"))
-        .await
-        .unwrap_err();
+    let stopped = read_turn("/start").await.unwrap_err();
     assert_eq!(stopped.status, 503);
 }
 

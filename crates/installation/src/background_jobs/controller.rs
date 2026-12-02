@@ -115,6 +115,7 @@ pub(crate) enum TurnStart {
         offset: u64,
         provider_elapsed_ms: Option<u64>,
     },
+    Completed(u64),
 }
 
 enum StoppedTurn {
@@ -656,7 +657,9 @@ impl Control {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let TurnStart::Started { offset, .. } = self.read_turn_start(turn).await? {
+            if let TurnStart::Started { offset, .. } | TurnStart::Completed(offset) =
+                self.read_turn_start(turn).await?
+            {
                 return Ok(offset);
             }
             changed.await;
@@ -671,10 +674,7 @@ impl Control {
         if let Some(receipt) = state.turns.get(turn) {
             // A completed turn has exact result evidence available to the
             // relay even if its first startup observation never arrived.
-            return Ok(TurnStart::Started {
-                offset: receipt.log_start,
-                provider_elapsed_ms: None,
-            });
+            return Ok(TurnStart::Completed(receipt.log_start));
         }
         if let Some(error) = &state.failure {
             return Err(error.clone());

@@ -12,6 +12,14 @@ fn native_preparation_pending() -> Response {
         .into_response()
 }
 
+fn native_turn_completed(offset: u64) -> Response {
+    Json(json!({
+        "offset": offset,
+        (crate::runner::NATIVE_TURN_COMPLETED): true,
+    }))
+    .into_response()
+}
+
 pub(super) async fn input(request: Request, limit: usize) -> Result<Value> {
     let bytes = axum::body::to_bytes(request.into_body(), limit)
         .await
@@ -516,11 +524,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                         .await
                 {
                     return Ok(if starting {
-                        Json(json!({
-                            "offset": receipt.log_start,
-                            (crate::runner::NATIVE_TURN_STOPPED): true,
-                        }))
-                        .into_response()
+                        native_turn_completed(receipt.log_start)
                     } else {
                         Json(receipt).into_response()
                     });
@@ -538,6 +542,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 // The authenticated environment attaches after the control is published.
                 match control.read_turn_start(turn).await? {
                     TurnStart::Preparing => return Ok(native_preparation_pending()),
+                    TurnStart::Completed(offset) => return Ok(native_turn_completed(offset)),
                     TurnStart::WaitingForProvider(elapsed) => {
                         let observation = match elapsed {
                             Some(elapsed_ms) => json!({
