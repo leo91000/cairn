@@ -1298,6 +1298,7 @@ mod tests {
         LegacyInventory,
         InventoryPredatesStorageLoss,
         ConflictingRetainedOwner,
+        TimelyResolutionPredatesStorageLoss,
         PluginReplayAfterMissedTimeout,
         RetirementAfterMissedTimeout,
         ResolvedBeforeTimeout,
@@ -1332,6 +1333,11 @@ mod tests {
     #[tokio::test]
     async fn conflicting_retained_owner_keeps_queued_input_waiting() {
         assert_inventory_wait(InventoryTiming::ConflictingRetainedOwner).await;
+    }
+
+    #[tokio::test]
+    async fn newer_missing_journal_evidence_invalidates_a_timely_inventory_resolution() {
+        assert_inventory_wait(InventoryTiming::TimelyResolutionPredatesStorageLoss).await;
     }
 
     #[tokio::test]
@@ -1420,6 +1426,7 @@ mod tests {
                 | InventoryTiming::LegacyInventory
                 | InventoryTiming::InventoryPredatesStorageLoss
                 | InventoryTiming::ConflictingRetainedOwner
+                | InventoryTiming::TimelyResolutionPredatesStorageLoss
         );
         service
             .store
@@ -1432,6 +1439,9 @@ mod tests {
                         wait["deadlineAt"] = json!(now() - 1_000);
                         db.set(&key, &wait, None)
                     };
+                    if timing == InventoryTiming::RetirementAfterMissedTimeout {
+                        assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                    }
                     if !timely {
                         expire_wait(db)?;
                     }
@@ -1523,6 +1533,9 @@ mod tests {
                         report["stamp"]["bootMs"] = 2.into();
                     }
                     report["retainedWorkspaceAttempts"] = json!({});
+                    if timing == InventoryTiming::TimelyResolutionPredatesStorageLoss {
+                        report["capturedAt"] = json!(now() - 4_000);
+                    }
                     crate::nodes::disk_capacity::report(db, &mut node, &report)?;
                     db.put_node_fixture(&node)?;
                     assert!(!crate::conversation_lifecycle::retained_session_verification_pending(
@@ -1546,6 +1559,25 @@ mod tests {
                     }
                     if timely {
                         assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
+                        if timing == InventoryTiming::TimelyResolutionPredatesStorageLoss {
+                            db.update_run_boundary(text(&run, "id"), &json!({"storage": {
+                                "availability": "unavailable", "availabilityObservedAt": now() - 2_000,
+                            }}))?;
+                            expire_wait(db)?;
+                            report["capturedAt"] = json!(now());
+                            report["stamp"]["bootMs"] = 2.into();
+                            crate::nodes::disk_capacity::report(db, &mut node, &report)?;
+                            db.put_node_fixture(&node)?;
+                            assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                            assert!(db.conversation(&chat)?.unwrap().paused);
+                            return Ok(());
+                        }
+                        if timing == InventoryTiming::ResolvedBeforeTimeout {
+                            db.update_run_boundary(text(&run, "id"), &json!({"storage": {
+                                "availability": "unavailable",
+                                "availabilityObservedAt": report["capturedAt"].as_i64().unwrap() - 1_000,
+                            }}))?;
+                        }
                         expire_wait(db)?;
                         if timing == InventoryTiming::RetirementAfterTimelyResolution {
                             retire(db)?;

@@ -691,22 +691,36 @@ pub(crate) fn retained_session_verification_pending(
     chat: &Conversation,
     run: &Value,
 ) -> Result<bool> {
+    Ok(retained_session_inventory_resolution(db, chat, run)?.is_none())
+}
+
+fn retained_session_inventory_resolution(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+) -> Result<Option<i64>> {
     let Some(run) = active_session_restart_run(chat, Some(run)) else {
-        return Ok(false);
+        return Ok(Some(now()));
     };
     if !retained_codex_restart_candidate(db, run)? || run["storage"]["waitingFor"] == "integrity" {
-        return Ok(false);
+        return Ok(Some(now()));
     }
     let Some(node) = db.node_boundary(crate::nodes::owner_node(run))? else {
-        return Ok(false);
+        return Ok(Some(now()));
     };
-    crate::nodes::disk_capacity::retained_inventory_pending(
+    if node["revoked"] == true {
+        return Ok(Some(now()));
+    }
+    if crate::nodes::disk_capacity::retained_inventory_pending(
         db,
         &node,
         text(run, "id"),
         run["finishedAt"].as_i64(),
         storage_unavailable_at(&run["storage"]),
-    )
+    )? {
+        return Ok(None);
+    }
+    Ok(node["diskCapacity"]["capturedAt"].as_i64())
 }
 
 // Allow several native heartbeats after the first queued request arrives.
@@ -723,14 +737,33 @@ struct PendingPluginInventory {
     finished_at: Option<i64>,
     #[serde(default)]
     deadline_at: i64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    resolved_before_deadline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_inventory_at: Option<i64>,
     message_ids: Vec<String>,
 }
 
 impl PendingPluginInventory {
     fn matches(&self, run: &Value) -> bool {
         run["id"] == self.run_id && run["finishedAt"].as_i64() == self.finished_at
+    }
+
+    fn resolved_for_current_storage(&self, run: &Value) -> bool {
+        self.resolved_inventory_at.is_some_and(|resolved| {
+            storage_unavailable_at(&run["storage"]).is_none_or(|unavailable| resolved > unavailable)
+        })
+    }
+
+    fn has_pending_messages(&self, db: &Db<'_>, chat_id: &str) -> Result<bool> {
+        for id in &self.message_ids {
+            if db
+                .conversation_message(chat_id, id)?
+                .as_ref()
+                .is_some_and(message_is_pending)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -784,7 +817,7 @@ pub(crate) fn record_queued_plugin_inventory_wait(
         run_id: text(run, "id").to_owned(),
         finished_at: run["finishedAt"].as_i64(),
         deadline_at,
-        resolved_before_deadline: false,
+        resolved_inventory_at: None,
         message_ids,
     };
     save_pending_plugin_inventory(db, chat_id, &wait)?;
@@ -830,21 +863,12 @@ pub(crate) fn queued_plugin_inventory_pause(
     };
     // Keep an existing pause or a wait whose timely evidence was lost.
     if !chat.paused
-        && wait.resolved_before_deadline
+        && wait.resolved_for_current_storage(run)
         && !retained_session_verification_pending(db, chat, run)?
     {
         return Ok(false);
     }
-    for id in wait.message_ids {
-        if db
-            .conversation_message(&chat.id, &id)?
-            .as_ref()
-            .is_some_and(message_is_pending)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    wait.has_pending_messages(db, &chat.id)
 }
 
 pub(crate) fn clear_queued_plugin_inventory_wait(db: &Db<'_>, chat_id: &str) -> Result<()> {
@@ -897,7 +921,10 @@ pub(crate) fn queued_plugin_input_waits_for_inventory(
     let Some(mut wait) = pending_plugin_inventory(db, &chat.id)? else {
         return Ok(false);
     };
-    if !wait.message_ids.iter().any(|id| id == message_id) {
+    // Starting any queued entry advances the turn that owns this wait.
+    if !wait.message_ids.iter().any(|id| id == message_id)
+        && !wait.has_pending_messages(db, &chat.id)?
+    {
         return Ok(false);
     }
     let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
@@ -910,23 +937,24 @@ pub(crate) fn queued_plugin_input_waits_for_inventory(
             clear_queued_plugin_inventory_wait(db, &chat.id)?;
             return Ok(true);
         }
-        let pending = retained_session_verification_pending(db, chat, run)?;
-        if pending && wait.resolved_before_deadline {
-            wait.resolved_before_deadline = false;
+        let resolution = retained_session_inventory_resolution(db, chat, run)?;
+        if (resolution.is_none() || !wait.resolved_for_current_storage(run))
+            && wait.resolved_inventory_at.take().is_some()
+        {
             save_pending_plugin_inventory(db, &chat.id, &wait)?;
         }
-        let expired = !wait.resolved_before_deadline && wait.deadline_at <= now();
-        if expired || pending {
+        let expired = wait.resolved_inventory_at.is_none() && wait.deadline_at <= now();
+        if expired || resolution.is_none() {
             if expired && !chat.paused {
                 // Publish a missed timeout before considering the late result.
                 crate::chats::pause_in(db, &chat.id, true)?;
             }
             return Ok(true);
         }
-        if !starting_turn && !wait.resolved_before_deadline {
+        if !starting_turn && wait.resolved_inventory_at.is_none() {
             // Carry the timely decision through snapshot preparation. The
             // launch transaction still checks that inventory is conclusive.
-            wait.resolved_before_deadline = true;
+            wait.resolved_inventory_at = resolution;
             save_pending_plugin_inventory(db, &chat.id, &wait)?;
         }
     }
