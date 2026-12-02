@@ -543,6 +543,8 @@ for (const {
   startHeight,
   editorTop,
   rowIndex,
+  lines,
+  editorScroll,
   endViewport,
 } of [
     {
@@ -550,6 +552,8 @@ for (const {
       startHeight: 900,
       editorTop: 160,
       rowIndex: 12,
+      lines: 17,
+      editorScroll: 0,
       endViewport: { width: 360, height: 540 },
     },
     {
@@ -557,7 +561,18 @@ for (const {
       startHeight: 640,
       editorTop: 40,
       rowIndex: 6,
+      lines: 17,
+      editorScroll: 0,
       endViewport: { width: 200, height: 450 },
+    },
+    {
+      name: 'after scrolling within its text',
+      startHeight: 640,
+      editorTop: 160,
+      rowIndex: 36,
+      lines: 60,
+      editorScroll: 576,
+      endViewport: { width: 240, height: 640 },
     },
   ]) {
   test(`the native editor keeps a focused line visible ${name}`, async ({ page }) => {
@@ -565,25 +580,25 @@ for (const {
     await page.goto(workspacePath('/settings/coding-agents/codex'))
     await page.getByRole('button', { name: 'config.toml', exact: true }).click()
     const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
-    const comments = Array.from({ length: 17 }, (_, index) => `# comment ${index}`).join('\n')
+    const comments = Array.from({ length: lines }, (_, index) => `# comment ${index}`).join('\n')
     await raw.fill(`${comments}\nmodel_context_window = 200000\n`)
     await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
     await page.evaluate(async () => {
       await document.fonts.ready
     })
-    const clickPoint = await raw.evaluate(async (control, { top, line }) => {
+    const clickPoint = await raw.evaluate(async (control, { top, line, textScroll }) => {
       const editor = control as HTMLTextAreaElement
       const scrollport = editor.closest('.page')!
       scrollport.scrollTop += editor.getBoundingClientRect().top - top
-      editor.scrollTop = 0
+      editor.scrollTop = textScroll
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       const bounds = editor.getBoundingClientRect()
       const style = getComputedStyle(editor)
       return {
         x: bounds.left + Number.parseFloat(style.paddingLeft) + 10,
-        y: bounds.top + Number.parseFloat(style.paddingTop) + (line + 0.5) * Number.parseFloat(style.lineHeight),
+        y: bounds.top + Number.parseFloat(style.paddingTop) + (line + 0.5) * Number.parseFloat(style.lineHeight) - editor.scrollTop,
       }
-    }, { top: editorTop, line: rowIndex })
+    }, { top: editorTop, line: rowIndex, textScroll: editorScroll })
     await page.mouse.click(clickPoint.x, clickPoint.y)
     const caretLine = () => raw.evaluate((control) => {
       const editor = control as HTMLTextAreaElement
