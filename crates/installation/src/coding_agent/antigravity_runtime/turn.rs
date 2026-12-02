@@ -1303,7 +1303,7 @@ async fn execute(
     let receipt_path = Path::new(text(&plan, "output")).with_extension("antigravity-receipt.json");
     let paid_retry_attempt = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default();
     let recovering = plan["execution"]["recovery"] == true || paid_retry_attempt > 0;
-    let saved = Receipt::read(&receipt_path, initial).await;
+    let mut saved = Receipt::read(&receipt_path, initial).await;
     let prepared_input = saved.as_ref().is_some_and(|receipt| {
         receipt.submissions.is_empty()
             && receipt
@@ -1342,6 +1342,18 @@ async fn execute(
     }
     let manual_resume = plan["antigravityManualResume"] == true;
     let input_never_started = plan["antigravityInputNeverStarted"] == true;
+    if input_never_started
+        && let Some(receipt) = &mut saved
+        && receipt.pending_acp_admission.as_deref() == Some(initial)
+    {
+        // Stop can prove the prompt never reached the transport even when
+        // cancellation interrupted the rollback of its local admission marker.
+        receipt.pending_acp_admission = None;
+        if receipt.submissions.last().is_some_and(|id| id == initial) {
+            receipt.submissions.pop();
+        }
+    }
+
     let unproven_recovery =
         recovering && !manual_resume && !retry_authorized && !input_never_started;
     let headless_receipt = saved.as_ref().is_some_and(|receipt| {

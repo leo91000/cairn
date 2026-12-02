@@ -1671,37 +1671,59 @@ async fn setup_failure_keeps_the_unsent_input_available_for_explicit_acp_resume(
 
 #[tokio::test]
 async fn manual_acp_resume_sends_proven_unstarted_input_in_a_saved_session() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
-    let mut previous = plan(
-        &root,
-        "gemini-4-neon-high",
-        "fixture:accept-acp-steer Prepare a session.",
-    );
-    previous["execution"]["messageId"] = "prior".into();
-    let (result, events) = run(&s, previous).await;
-    result.unwrap();
+    for interrupted_rollback in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let mut previous = plan(
+            &root,
+            "gemini-4-neon-high",
+            "fixture:accept-acp-steer Prepare a session.",
+        );
+        previous["execution"]["messageId"] = "prior".into();
+        let (result, events) = run(&s, previous).await;
+        result.unwrap();
 
-    let original = "fixture:accept-acp-steer Handle a new input.";
-    let mut input = plan(&root, "gemini-4-neon-high", original);
-    input["sessionId"] = thread(&events).into();
-    input["execution"]["recovery"] = false.into();
-    input["antigravityManualResume"] = true.into();
-    input["antigravityInputNeverStarted"] = true.into();
-    input["execution"]["attachments"] = json!([{
-        "id": uuid::Uuid::new_v4(), "kind": "file", "name": "unstarted-notes.md",
-    }]);
+        let receipt_path = root.path().join("result.antigravity-receipt.json");
+        if interrupted_rollback {
+            let armed = json!({
+                "messageId": "initial",
+                "submissions": ["initial"],
+                "delivered": [],
+                "previouslyDelivered": ["prior"],
+                "operationalNotices": [],
+                "complete": false,
+                "acp": true,
+                "lastSubmissionAcp": true,
+                "pendingAcpAdmission": "initial",
+                "answer": "",
+            });
+            std::fs::write(&receipt_path, armed.to_string()).unwrap();
+        }
 
-    let (result, events) = run(&s, input).await;
+        let original = "fixture:accept-acp-steer Handle a new input.";
+        let mut input = plan(&root, "gemini-4-neon-high", original);
+        input["sessionId"] = thread(&events).into();
+        input["execution"]["recovery"] = false.into();
+        input["antigravityManualResume"] = true.into();
+        input["antigravityInputNeverStarted"] = true.into();
+        input["execution"]["attachments"] = json!([{
+            "id": uuid::Uuid::new_v4(), "kind": "file", "name": "unstarted-notes.md",
+        }]);
 
-    result.unwrap();
-    assert!(delivered(&events, "initial"));
-    let prompts = records(root.path(), "acp_prompt");
-    assert_eq!(prompts.len(), 2);
-    let sent = text(&prompts[1], "text");
-    assert!(sent.starts_with(original) && sent.contains("unstarted-notes.md"));
-    assert_eq!(prompts[0]["sessionId"], prompts[1]["sessionId"]);
+        let (result, events) = run(&s, input).await;
+
+        result.unwrap();
+        assert!(delivered(&events, "initial"));
+        let prompts = records(root.path(), "acp_prompt");
+        assert_eq!(prompts.len(), 2);
+        let sent = text(&prompts[1], "text");
+        assert!(sent.starts_with(original) && sent.contains("unstarted-notes.md"));
+        assert_eq!(prompts[0]["sessionId"], prompts[1]["sessionId"]);
+        let receipt: Value = serde_json::from_slice(&std::fs::read(receipt_path).unwrap()).unwrap();
+        assert_eq!(receipt["submissions"], json!(["initial"]));
+        assert!(receipt["pendingAcpAdmission"].is_null());
+    }
 }
 
 #[tokio::test]
