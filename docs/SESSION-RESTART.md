@@ -18,7 +18,8 @@ can be retried. For a failed Codex lookup, confirmation records the original nod
 and the attempt that owns the files. The controller checks the workspace and
 its ownership under the workspace lock before starting the turn. If that
 workspace is retired before a new session exists, the queue waits for someone
-to resume the conversation again.
+to resume the conversation again. If the controller confirms the start never
+activated, Cairn offers another restart when it can verify the same workspace.
 The next queued message, after the user resumes, consumes that intention in
 `continue_run` before `launch_turn` clears it in the same transaction. Continuation also reads the
 checkpoint `freshSession` flag. These same-node restarts transfer the visible transcript,

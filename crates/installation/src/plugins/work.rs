@@ -808,9 +808,10 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     ).optional()?;
     let Some(delivered) = delivered else {
         let run = db.run(&run_id)?;
-        let awaiting_turn = run
-            .as_ref()
-            .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
+        let awaiting_turn = chat["paused"] != true
+            && run
+                .as_ref()
+                .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
         if (awaiting_turn
             || restart_holds_plugin_queue(db, &chat)?
             || delivery_can_restart(db, delivery, run.as_ref())?)
@@ -1263,6 +1264,15 @@ mod tests {
                     let delivery = db.plugin_delivery(&message)?.unwrap();
                     assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
                     if event_id == "ordinary" {
+                        let mut row = db.conversation_boundary(&delivery.chat_id)?.unwrap();
+                        row["paused"] = true.into();
+                        db.save_conversation_boundary(&row)?;
+                        assert!(matches!(
+                            turn(db, &connection, &delivery)?,
+                            Turn::Stopped { failed: true }
+                        ));
+                        row["paused"] = false.into();
+                        db.save_conversation_boundary(&row)?;
                         db.update_run_boundary(
                             &run,
                             &json!({ "chatExecution": { "messageId": message } }),
