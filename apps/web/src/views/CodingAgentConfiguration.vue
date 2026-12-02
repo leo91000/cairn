@@ -500,7 +500,12 @@ onBeforeUnmount(() => {
           </p>
         </div>
         <Teleport defer to="#coding-configuration-actions" :disabled="!actionsBesideScroll">
-          <footer ref="saveBar" class="mx-auto w-full max-w-5xl flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]">
+          <div
+            ref="saveBar"
+            role="group"
+            aria-label="Configuration actions"
+            class="mx-auto w-full max-w-5xl flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]"
+          >
             <span class="inline-flex items-center gap-2 text-xs" :class="dirty ? 'text-accent' : 'text-muted'"><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
             <div class="flex items-center gap-2">
               <UiButton :disabled="busy || checking || !dirty" @click="load">
@@ -509,7 +514,7 @@ onBeforeUnmount(() => {
                 {{ busy ? 'Saving…' : 'Save configuration' }}
               </UiButton>
             </div>
-          </footer>
+          </div>
         </Teleport>
       </template>
     </template>

@@ -129,6 +129,7 @@ let actionTouch: {
   velocity: number
   scrolling: boolean
 } | undefined
+let actionFlickFrame = 0
 
 // Keep scrolling available from the reserved action row as well as the editor.
 function scrollFromConfigurationWheel(event: WheelEvent) {
@@ -145,13 +146,26 @@ function scrollFromConfigurationWheel(event: WheelEvent) {
 
 function scrollFromConfigurationKey(event: KeyboardEvent) {
   const scroller = main.value
-  if (!scroller || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+  if (!scroller || event.shiftKey)
+    return
+
+  const arrow = event.key === 'ArrowUp' || event.key === 'ArrowDown'
+  const boundary = event.key === 'Home' || event.key === 'End'
+
+  // WebKit's focused buttons use a line step for Alt or Meta with a vertical arrow.
+  const webkit = navigator.vendor === 'Apple Computer, Inc.'
+  const unsupportedModifier = (event.ctrlKey && !boundary)
+    || (event.altKey && !arrow)
+    || (event.metaKey && (!webkit || !arrow || event.altKey))
+  if (unsupportedModifier || (boundary && webkit))
     return
 
   const page = scroller.clientHeight * 0.9
+  const line = webkit ? 75 : 40
+  const arrowStep = event.altKey && !webkit ? page : line
   const distances: Record<string, number> = {
-    ArrowUp: -40,
-    ArrowDown: 40,
+    ArrowUp: -arrowStep,
+    ArrowDown: arrowStep,
     PageUp: -page,
     PageDown: page,
     Home: -scroller.scrollTop,
@@ -214,12 +228,49 @@ function endConfigurationSwipe(event: TouchEvent) {
 
   // A fast release continues the flick. A finger that paused leaves the editor in place.
   const distance = Math.min(scroller.clientHeight, Math.abs(action.velocity) * 120)
-  if (distance >= 24) {
-    scroller.scrollBy({
-      top: Math.sign(action.velocity) * distance,
-      behavior: 'smooth',
-    })
+  if (distance >= 24)
+    continueConfigurationFlick(scroller, Math.sign(action.velocity) * distance)
+}
+
+function continueConfigurationFlick(scroller: HTMLElement, distance: number) {
+  const start = scroller.scrollTop
+  const end = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, start + distance))
+  if (start === end)
+    return
+
+  const startedAt = performance.now()
+  const duration = Math.min(280, Math.max(150, Math.abs(end - start) * 2))
+  const configurationRoute = route.fullPath
+  let previousTop = start
+
+  function advance(now: number) {
+    actionFlickFrame = 0
+    if (main.value !== scroller || route.fullPath !== configurationRoute || scroller.scrollTop !== previousTop)
+      return
+
+    const progress = Math.max(0, Math.min(1, (now - startedAt) / duration))
+    const eased = 1 - (1 - progress) ** 3
+    scroller.scrollTop = start + (end - start) * eased
+    previousTop = scroller.scrollTop
+    if (progress < 1)
+      actionFlickFrame = requestAnimationFrame(advance)
   }
+
+  actionFlickFrame = requestAnimationFrame(advance)
+}
+
+function stopConfigurationFlick() {
+  if (!actionFlickFrame)
+    return false
+
+  cancelAnimationFrame(actionFlickFrame)
+  actionFlickFrame = 0
+  return true
+}
+
+function touchConfigurationScrollport(event: TouchEvent) {
+  if (stopConfigurationFlick() && event.touches.length === 1)
+    event.preventDefault()
 }
 
 const filPage = computed(() => route.path === '/')
@@ -267,6 +318,7 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  stopConfigurationFlick()
   document.removeEventListener('keydown', key)
   document.removeEventListener('visibilitychange', visible)
   window.clearInterval(usableTimer)
@@ -438,7 +490,10 @@ function openShortcuts() {
         </button>
       </div>
     </nav>
-    <div :class="configurationActions ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'contents'">
+    <div
+      :class="configurationActions ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'contents'"
+      @touchstart.capture="touchConfigurationScrollport"
+    >
       <main
         ref="main"
         class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
