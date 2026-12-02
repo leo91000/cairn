@@ -496,10 +496,20 @@ test('phone Settings keeps keyboard focus when opening the list and returning fr
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(/\/settings\/account$/)
   const back = page.getByRole('button', { name: 'Back to settings', exact: true })
+  await expect(back).toBeEnabled()
   await back.focus()
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(/\/settings$/)
   await expect(account).toBeFocused()
+
+  const agents = sections.getByRole('link', { name: 'Agents', exact: true })
+  await expect(agents).toBeEnabled()
+  await agents.focus()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/agents$/)
+  await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('link', { name: 'New agent', exact: true })).toBeFocused()
 })
 
 test('resizing bare settings across 640 px keeps the account panel mounted', async ({ page }) => {

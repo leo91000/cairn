@@ -59,7 +59,7 @@ import {
 import { installationKey } from './installation-context'
 import { localReads } from './reads'
 import { scheduledTimestamp } from './schedule-time'
-import { integrationPage, settingsPage } from './settings-paths'
+import { integrationPage, phoneSettingsKeyboardNavigation, settingsPage } from './settings-paths'
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filViews } from './signal'
 import { workspaceActionsKey } from './workspace-actions'
@@ -219,11 +219,29 @@ watch(() => [state.installationRole, route.path], () => {
 
 const filPage = computed(() => route.path === '/')
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
-watch(() => route.path, async () => {
+watch(() => route.path, async (nextPath, previousPath) => {
+  const focusHeading = previousPath === '/settings'
+    && phoneSettingsKeyboardNavigation.delete(router)
+    && nextPath !== '/settings'
+    && !nextPath.startsWith('/settings/')
+
   await nextTick()
   if (!filWorkspace.value)
     mainScroller.value?.scrollTo(0, 0)
-})
+
+  if (focusHeading) {
+    const active = document.activeElement
+    if (!active || active === document.body || active === document.documentElement) {
+      const heading = mainScroller.value?.querySelector<HTMLElement>('h1')
+      if (heading) {
+        if (!heading.hasAttribute('tabindex'))
+          heading.setAttribute('tabindex', '-1')
+        heading.focus({ preventScroll: true })
+        heading.scrollIntoView({ block: 'nearest' })
+      }
+    }
+  }
+}, { flush: 'post' })
 const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value || route.path.startsWith('/runs') ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.
 // The agent and MCP pages keep their own save bar at the bottom.

@@ -256,7 +256,12 @@ async function showSection(key: 'running') {
     closeSearch()
   setFilSectionCollapsed(key, false)
   await nextTick()
-  document.querySelector(`[data-fil-section="${key}"]`)?.scrollIntoView({ block: 'nearest' })
+
+  const section = listScroller.value?.querySelector<HTMLElement>(`[data-fil-section="${key}"]`)
+  const toggle = section?.querySelector<HTMLButtonElement>('button[aria-expanded]:not(:disabled)')
+  if (focusFilElement(toggle))
+    return
+  section?.scrollIntoView({ block: 'nearest' })
 }
 
 function readAll(items = views.value.unread) {

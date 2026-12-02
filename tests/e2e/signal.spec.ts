@@ -221,6 +221,56 @@ test('delegated conversations keep their requester in attention cards and live r
   }
 })
 
+test('At work reveals and focuses the Running section in a short landscape window', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const now = Date.now()
+  const failed = Array.from({ length: 8 }, (_, index) => ({
+    ...chat,
+    id: randomUUID(),
+    title: `Failed conversation ${index + 1}`,
+    status: 'failed',
+    runId: randomUUID(),
+    updatedAt: now,
+    finishedAt: now,
+  }))
+  const running = {
+    ...chat,
+    title: 'Working conversation',
+    status: 'running',
+    runId: randomUUID(),
+    updatedAt: now,
+  }
+  await page.route('**/api/chats/stream?**', route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
+      events: [],
+      state: {
+        run: null,
+        chat: null,
+        chats: [...failed, running],
+        artifacts: [],
+      },
+      reset: true,
+      more: false,
+    })}\n\n`,
+  }))
+  await page.addInitScript(() => localStorage.setItem('cairn.fil.collapsed.running', '1'))
+  await signIn(page, false)
+
+  const toggle = filList(page).locator('[data-fil-section="running"] button[aria-expanded]').first()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect.poll(() => toggle.evaluate(el => el.getBoundingClientRect().top)).toBeGreaterThanOrEqual(320)
+
+  const atWork = page.getByTestId('fil-at-work')
+  await atWork.focus()
+  await page.keyboard.press('Enter')
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(toggle).toBeFocused()
+  await expect(toggle).toBeInViewport({ ratio: 1 })
+})
+
 test('automatic quota waits appear with scheduled resumptions without a deadline', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { IconName } from '../icons'
 import { computed, inject } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ownerPage, state } from '../api'
 import {
   Activity,
@@ -16,7 +16,7 @@ import {
   Users,
 } from '../icons'
 import { installationKey } from '../installation-context'
-import { integrationPaths } from '../settings-paths'
+import { integrationPaths, phoneSettingsKeyboardNavigation } from '../settings-paths'
 import Icon from './Icon.vue'
 
 // Everything that equips the agents and configures Cairn, in one place: the settings sidebar on
@@ -24,6 +24,7 @@ import Icon from './Icon.vue'
 // since their dock only holds the Fil, Rules and Settings.
 const props = withDefaults(defineProps<{ variant?: 'sidebar' | 'page', disabled?: boolean }>(), { variant: 'sidebar', disabled: false })
 const route = useRoute()
+const router = useRouter()
 const installation = inject(installationKey, null)
 const navigationDisabled = computed(() => props.disabled || Boolean(installation?.current.value?.disabled))
 const recoveryOnly = computed(() => Boolean(state.installationUpdateRequired || state.protocolError || installation?.current.value?.updateRequired))
@@ -85,6 +86,27 @@ function active(item: Item) {
   return [item.to, ...item.matches ?? []].some(path => route.path === path || route.path.startsWith(`${path}/`))
     || (item.to === '/settings/account' && route.path === '/settings' && props.variant === 'sidebar')
 }
+
+async function followSection(event: MouseEvent, item: Item, navigate: (event: MouseEvent) => Promise<unknown>) {
+  if (navigationDisabled.value) {
+    event.preventDefault()
+    return
+  }
+
+  if (props.variant === 'page' && !item.to.startsWith('/settings')) {
+    if (event.detail === 0)
+      phoneSettingsKeyboardNavigation.add(router)
+    else
+      phoneSettingsKeyboardNavigation.delete(router)
+  }
+
+  try {
+    await navigate(event)
+  }
+  finally {
+    phoneSettingsKeyboardNavigation.delete(router)
+  }
+}
 </script>
 
 <template>
@@ -114,7 +136,7 @@ function active(item: Item) {
             :aria-current="active(item) ? 'page' : undefined"
             :aria-disabled="navigationDisabled ? 'true' : undefined"
             :tabindex="navigationDisabled ? -1 : undefined"
-            @click="(event) => navigationDisabled ? event.preventDefault() : navigate(event)"
+            @click="(event) => followSection(event, item, navigate)"
           >
             <Icon :name="item.icon" :size="16" class="shrink-0" />{{ item.label }}
             <Icon
