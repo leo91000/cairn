@@ -62,11 +62,20 @@ let enoughRoom: MediaQueryList | undefined
 let editorFrame: HTMLElement | null = null
 let layoutObserver: ResizeObserver | undefined
 let editorFocusObserver: AbortController | undefined
+
+interface EditorFocusBounds {
+  control: HTMLElement
+  top: number
+  bottom: number
+  lineHeight?: number
+}
+
 let editorViewport: {
   width: number
   height: number
   scrollTop: number
-  visibleFocus: HTMLElement | undefined
+  maxScrollTop: number
+  visibleFocus: EditorFocusBounds | undefined
 } | undefined
 let inlineFocusScroll: {
   group: HTMLElement
@@ -327,50 +336,68 @@ function atScrollPosition(scrollport: Element, position: number) {
   return Math.abs(scrollport.scrollTop - Math.min(position, scrollport.scrollHeight - scrollport.clientHeight)) < 1
 }
 
-function editorFocusVisible(scrollport: Element, control: HTMLElement, visibility: 'center' | 'whole') {
-  const top = scrollport.getBoundingClientRect().top + scrollport.clientTop
-  const bottom = top + scrollport.clientHeight
+function editorFocusBounds(scrollport: Element, control: HTMLElement): EditorFocusBounds {
+  const offset = scrollport.scrollTop - scrollport.getBoundingClientRect().top - scrollport.clientTop
   const bounds = control.getBoundingClientRect()
-  if (control instanceof HTMLTextAreaElement) {
-    // Multiline editors can be usable even when their midpoint is outside the scrollport.
-    const visibleHeight = Math.min(bounds.bottom, bottom) - Math.max(bounds.top, top)
-    const lineHeight = Number.parseFloat(getComputedStyle(control).lineHeight) || 1
-    return visibleHeight > 0 && visibleHeight >= Math.min(lineHeight, bounds.height, scrollport.clientHeight)
+  return {
+    control,
+    top: bounds.top + offset,
+    bottom: bounds.bottom + offset,
+    lineHeight: control instanceof HTMLTextAreaElement ? Number.parseFloat(getComputedStyle(control).lineHeight) || 1 : undefined,
   }
+}
 
-  if (visibility === 'whole' && bounds.height <= scrollport.clientHeight)
+function editorFocusVisible(bounds: EditorFocusBounds, top: number, height: number, visibility: 'center' | 'whole') {
+  const bottom = top + height
+  const controlHeight = bounds.bottom - bounds.top
+  if (visibility === 'whole' && controlHeight <= height)
     return bounds.top >= top && bounds.bottom <= bottom
 
-  const center = bounds.top + bounds.height / 2
+  if (bounds.lineHeight !== undefined) {
+    // Multiline editors can be usable even when their midpoint is outside the scrollport.
+    const visibleHeight = Math.min(bounds.bottom, bottom) - Math.max(bounds.top, top)
+    return visibleHeight > 0 && visibleHeight >= Math.min(bounds.lineHeight, controlHeight, height)
+  }
+
+  const center = bounds.top + controlHeight / 2
   return center >= top && center < bottom
 }
 
 function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
   const { clientWidth: width, clientHeight: height } = scrollport
-  const resized = editorViewport && (editorViewport.width !== width || editorViewport.height !== height)
+  const previous = editorViewport
+  const resized = previous && (previous.width !== width || previous.height !== height)
   // Focus and scroll notifications can arrive before ResizeObserver reports reflow.
   if (resized && !layoutObserved)
     return
 
   const active = scrollport.ownerDocument.activeElement
-  const focused = active instanceof HTMLElement && scrollport.contains(active) ? active : undefined
-  // A direct scroll can already have moved the control before its scroll event arrives.
+  let focused = active instanceof HTMLElement && scrollport.contains(active) ? editorFocusBounds(scrollport, active) : undefined
+  const previousFocus = previous?.visibleFocus
+  // Interpret the current offset in the previous layout. A direct scroll there may
+  // move focus away, but a position beyond its scroll range needs the new layout.
   if (
-    resized && focused && editorViewport?.visibleFocus === focused
-    && atScrollPosition(scrollport, editorViewport.scrollTop)
-    && !editorFocusVisible(scrollport, focused, 'whole')
+    resized && focused && previousFocus?.control === focused.control
+    && (
+      scrollport.scrollTop > previous.maxScrollTop + 1
+      || atScrollPosition(scrollport, previous.scrollTop)
+      || editorFocusVisible(previousFocus, scrollport.scrollTop, previous.height, 'center')
+    )
+    && !editorFocusVisible(focused, scrollport.scrollTop, height, 'whole')
   ) {
-    focused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
-    if (inlineFocusScroll?.group.contains(focused))
+    focused.control.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+    if (inlineFocusScroll?.group.contains(focused.control))
       inlineFocusScroll.after = scrollport.scrollTop
+    focused = editorFocusBounds(scrollport, focused.control)
   }
 
   editorViewport = {
     width,
     height,
     scrollTop: scrollport.scrollTop,
+    maxScrollTop: scrollport.scrollHeight - height,
     // A clipped edge can leave the focused control usable before the resize.
-    visibleFocus: focused && editorFocusVisible(scrollport, focused, 'center') ? focused : undefined,
+    visibleFocus: focused && editorFocusVisible(focused, scrollport.scrollTop, height, 'center') ? focused : undefined,
   }
 }
 

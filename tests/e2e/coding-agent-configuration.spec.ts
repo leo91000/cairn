@@ -453,6 +453,32 @@ test('a slightly clipped focused setting stays in view after resizing', async ({
   await expectUncovered(field)
 })
 
+test('a focused setting survives scroll anchoring when the editor narrows', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const field = page.getByLabel('Context window', { exact: true })
+  await field.fill('1000000')
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
+  await field.focus()
+  await field.evaluate(async (control) => {
+    const scrollport = control.closest('.page')!
+    const scrolled = new Promise<void>((resolve) => {
+      scrollport.addEventListener('scroll', () => resolve(), { once: true })
+    })
+    scrollport.scrollTop += control.getBoundingClientRect().bottom - scrollport.getBoundingClientRect().bottom + 70
+    await scrolled
+  })
+  await expectUncovered(field)
+
+  await page.setViewportSize({ width: 240, height: 640 })
+  await expect(field).toBeFocused()
+  await expectUncovered(field)
+})
+
 test('a focused native editor stays accessible when the save actions wrap', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 640 })
   await page.goto(workspacePath('/settings/coding-agents/codex'))
@@ -481,6 +507,47 @@ test('a focused native editor stays accessible when the save actions wrap', asyn
   await page.setViewportSize({ width: 240, height: 640 })
   await expect(raw).toBeFocused()
   await expect.poll(firstLineInView).toBe(true)
+})
+
+test('the native editor keeps a focused lower line visible when it fits after resize', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 900 })
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  await page.getByRole('button', { name: 'config.toml', exact: true }).click()
+  const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
+  const comments = Array.from({ length: 17 }, (_, index) => `# comment ${index}`).join('\n')
+  await raw.fill(`${comments}\nmodel_context_window = 200000\n`)
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
+  const clickPoint = await raw.evaluate(async (control) => {
+    const editor = control as HTMLTextAreaElement
+    const scrollport = editor.closest('.page')!
+    scrollport.scrollTop += editor.getBoundingClientRect().top - 160
+    editor.scrollTop = 0
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    const bounds = editor.getBoundingClientRect()
+    const style = getComputedStyle(editor)
+    return {
+      x: bounds.left + Number.parseFloat(style.paddingLeft) + 10,
+      y: bounds.top + Number.parseFloat(style.paddingTop) + 12.5 * Number.parseFloat(style.lineHeight),
+    }
+  })
+  await page.mouse.click(clickPoint.x, clickPoint.y)
+  const caretLine = () => raw.evaluate((control) => {
+    const editor = control as HTMLTextAreaElement
+    const rowIndex = editor.value.slice(0, editor.selectionStart).split('\n').length - 1
+    const bounds = editor.getBoundingClientRect()
+    const style = getComputedStyle(editor)
+    const x = bounds.left + Number.parseFloat(style.paddingLeft) + 10
+    const y = bounds.top + Number.parseFloat(style.paddingTop) + (rowIndex + 0.5) * Number.parseFloat(style.lineHeight) - editor.scrollTop
+    return { rowIndex, visible: editor.contains(document.elementFromPoint(x, y)) }
+  })
+  await expect.poll(caretLine).toEqual({ rowIndex: 12, visible: true })
+
+  await page.setViewportSize({ width: 360, height: 540 })
+  await expect(raw).toBeFocused()
+  await expect.poll(caretLine).toEqual({ rowIndex: 12, visible: true })
 })
 
 test('a focused Save button stays visible when compact actions wrap', async ({ page, workspace }) => {
