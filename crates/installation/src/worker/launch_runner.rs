@@ -219,13 +219,19 @@ impl Execution<'_> {
                 .await;
         }
         if self.provider == Provider::Antigravity
-            && resume.is_some()
             && let Some(message) = chat["execution"]["messageId"].as_str()
             && self
                 .checkpoint
                 .read(|saved| saved.manual_antigravity_resume_pending(message))
                 .await
         {
+            if resume.is_none() {
+                return Err(Error::coded(
+                    409,
+                    crate::antigravity::SESSION_UNAVAILABLE_CODE,
+                    "The saved Antigravity conversation is unavailable.",
+                ));
+            }
             chat["antigravityManualResume"] = true.into();
         }
         if chat["antigravityRetryAuthorized"] == false

@@ -4234,7 +4234,7 @@ async fn recovered_antigravity_stop_requires_matching_admission_evidence() {
             Some(("message", Some("execution"), true, None)),
             true,
         ),
-        (None, false, Some(("message", None, false, None)), true),
+        (None, false, Some(("message", None, false, None)), false),
         (
             None,
             false,

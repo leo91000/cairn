@@ -90,6 +90,7 @@ struct State {
     starts: HashMap<String, u64>,
     failure: Option<Error>,
     stopping: bool,
+    cancellation_requested: bool,
     requested_turn: Option<String>,
     stopped_before_admission: Option<String>,
     canonical_plan: Option<serde_json::Value>,
@@ -270,11 +271,20 @@ impl Control {
 
         let _ = tokio::time::timeout(Duration::from_millis(1500), async {
             self.start_offset(&turn).await?;
-            self.request(Request::CancelTurn {
-                request_id: format!("stop-{turn}"),
-                turn_id: turn.clone(),
-            })
-            .await?;
+            let send_cancel = {
+                let mut state = self.state.lock().await;
+                !std::mem::replace(&mut state.cancellation_requested, true)
+            };
+            if send_cancel {
+                let _ = self
+                    .request(Request::CancelTurn {
+                        request_id: format!("stop-{turn}"),
+                        turn_id: turn.clone(),
+                    })
+                    .await;
+            }
+            // Concurrent Stop requests share the same receipt and leave
+            // output forwarding alive while the first cancellation settles.
             self.wait(&turn).await
         })
         .await;
@@ -730,6 +740,13 @@ mod tests {
             panic!("expected a turn cancellation request");
         };
         assert_eq!(turn_id, "turn");
+        let stopping = control.clone();
+        let mut repeated = tokio::spawn(async move { stopping.drain_antigravity_stop().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut repeated)
+                .await
+                .is_err()
+        );
         wire::write(&mut write, &Event::Accepted { request_id })
             .await
             .unwrap();
@@ -745,6 +762,7 @@ mod tests {
 
         control.finished("attempt", "turn", 143, 128).await.unwrap();
         assert!(drained.await.unwrap().is_none());
+        assert!(repeated.await.unwrap().is_none());
         assert_eq!(control.wait("turn").await.unwrap().log_end, 128);
     }
 
