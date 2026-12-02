@@ -964,7 +964,7 @@ pub(super) fn launch_turn(
     match &launched_by {
         Some(message) => {
             crate::conversation_writers::record_turn(db, &run_id, message)?;
-            if provider == Provider::Antigravity {
+            if matches!(provider, Provider::Antigravity | Provider::Codex) {
                 let input = required(find_message(db, chat_id, message)?, "Message not found")?;
                 let digest = crate::conversation_writers::entry_digest(&input)?;
                 db.change_run(

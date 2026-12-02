@@ -1441,6 +1441,7 @@ async fn guarded_native_stop_does_not_block_unrelated_scheduling() {
 #[tokio::test]
 async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
     use axum::{Json, Router, extract::Path, http::StatusCode, routing::get};
+    use cairn_contracts::MessageStatus;
 
     let attempt = crate::config::id();
     let turn = crate::config::id();
@@ -1464,7 +1465,7 @@ async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
+    let (_root, service, chat, run, _workspace) = fixture_with_runner(url).await;
     service
         .store
         .change_run(
@@ -1483,6 +1484,23 @@ async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
                 ..Default::default()
             },
         )
+        .await
+        .unwrap();
+    service
+        .store
+        .transaction({
+            let (chat, run) = (chat.clone(), run.clone());
+            move |db| {
+                db.put_message(&json!({
+                    "id": "guarded-input", "chatId": chat, "text": "Preserve the input",
+                    "mode": "queue", "status": "sending",
+                }))?;
+                let message = db.conversation_message(&chat, "guarded-input")?.unwrap();
+                let digest = crate::conversation_writers::entry_digest(&message)?;
+                db.update_run_boundary(&run, &json!({"chatMessageDigest": digest}))?;
+                Ok(())
+            }
+        })
         .await
         .unwrap();
     let error = Error::gateway_timeout("Codex initialize request timed out.");
@@ -1546,6 +1564,26 @@ async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
                 } else {
                     cancel_recovery(db, &run, &state, None, false)?;
                 }
+                let mut pending = db.conversation_message(&chat, "guarded-input")?.unwrap();
+                pending.status = MessageStatus::Queued;
+                db.save_message(&pending)?;
+                for edit in [None, Some("Revised input"), Some("Preserve the input")] {
+                    db.0.execute_batch("SAVEPOINT edit_stopped_startup_input")?;
+                    let edited = edit.map(|text| {
+                        let mut values = serde_json::to_value(&pending).unwrap();
+                        values["text"] = text.into();
+                        values
+                    });
+                    crate::chats::edit(db, &chat, "guarded-input", edited)?;
+                    let retry = super::super::control::requeue(
+                        db, &run, Some("guarded-input"), None, None, None,
+                    );
+                    assert!(retry.is_err_and(|error| error.is_conflict()), "edited input: {edit:?}");
+                    let stopped = db.run(&run)?.unwrap();
+                    let state = db.run_state(&run)?.unwrap();
+                    assert!(!super::super::control::has_saved_work_resume(db, &stopped, &state)?);
+                    db.0.execute_batch("ROLLBACK TO edit_stopped_startup_input; RELEASE edit_stopped_startup_input")?;
+                }
                 let stopped = db.run(&run)?.unwrap();
                 let state = db.run_state(&run)?.unwrap();
                 assert!(super::super::control::has_saved_work_resume(
@@ -1563,6 +1601,11 @@ async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
                 assert_eq!(queued["chatExecution"]["messageId"], "guarded-input");
                 assert!(queued["retry"].is_null());
                 assert_eq!(queued["recoveryPending"], true);
+                assert_eq!(
+                    db.conversation_message(&chat, "guarded-input")?.unwrap().status,
+                    MessageStatus::Sending
+                );
+                assert!(crate::chats::edit(db, &chat, "guarded-input", None).unwrap_err().is_conflict());
                 let resume = RunCheckpoint::load_in(db, &run)?.unwrap();
                 assert_eq!(resume.runner_id(), Some(attempt.as_str()));
                 assert_eq!(
