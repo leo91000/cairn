@@ -856,11 +856,12 @@ pub(crate) fn request_in(
             crate::chats::settle_unconfirmed_retained_input(db, &chat.id, &run)?;
             chat = crate::chats::conversation(db, &chat.id)?;
         }
-        if chat.paused
-            && (db.retained_plugin_offer_pause(&chat.id, &run)? == Some(true)
-                || crate::conversation_lifecycle::queued_plugin_inventory_pause(
-                    db, &chat.id, &run,
-                )?)
+        let held_offer =
+            chat.paused && db.retained_plugin_offer_pause(&chat.id, &run)? == Some(true);
+        // Retirement discards the inventory evidence, so record a missed
+        // queue timeout before detaching the environment.
+        if held_offer
+            || crate::conversation_lifecycle::queued_plugin_inventory_pause(db, &chat, &run)?
         {
             retains_restart_pause = true;
             db.clear_retained_plugin_offer(&chat.id)?;

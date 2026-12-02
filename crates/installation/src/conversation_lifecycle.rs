@@ -819,17 +819,24 @@ pub(crate) fn queued_plugin_inventory_wait_open(
 
 pub(crate) fn queued_plugin_inventory_pause(
     db: &Db<'_>,
-    chat_id: &str,
+    chat: &Conversation,
     run: &Value,
 ) -> Result<bool> {
-    let Some(wait) = pending_plugin_inventory(db, chat_id)?
+    let Some(wait) = pending_plugin_inventory(db, &chat.id)?
         .filter(|wait| wait.matches(run) && wait.deadline_at <= now())
     else {
         return Ok(false);
     };
+    // Keep an existing pause or a wait whose timely evidence was lost.
+    if !chat.paused
+        && wait.resolved_before_deadline
+        && !retained_session_verification_pending(db, chat, run)?
+    {
+        return Ok(false);
+    }
     for id in wait.message_ids {
         if db
-            .conversation_message(chat_id, &id)?
+            .conversation_message(&chat.id, &id)?
             .as_ref()
             .is_some_and(message_is_pending)
         {
@@ -867,7 +874,7 @@ pub(crate) fn continue_plugin_queue_with_new_input(db: &Db<'_>, chat: &Conversat
     if chat.environment_state.is_some() || crate::chats::turn_held(db, &chat.id, run)? {
         return Ok(());
     }
-    if !wait.resolved_before_deadline && queued_plugin_inventory_pause(db, &chat.id, run)? {
+    if queued_plugin_inventory_pause(db, chat, run)? {
         // Sending during a missed timeout must preserve the same pause as a
         // scheduler that already observed it.
         crate::chats::pause_in(db, &chat.id, true)?;

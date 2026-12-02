@@ -329,9 +329,7 @@ fn held_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<HeldTurn> {
             return Ok(HeldTurn::AwaitingInventory);
         }
     }
-    if chat.paused
-        && crate::conversation_lifecycle::queued_plugin_inventory_pause(db, chat_id, run)?
-    {
+    if crate::conversation_lifecycle::queued_plugin_inventory_pause(db, &chat, run)? {
         return Ok(HeldTurn::Pause);
     }
     let run_id = text(run, "id");
@@ -1294,7 +1292,10 @@ mod tests {
         TimeoutMissed,
         HumanInputAfterMissedTimeout,
         LegacyInventory,
+        PluginReplayAfterMissedTimeout,
+        RetirementAfterMissedTimeout,
         ResolvedBeforeTimeout,
+        RetirementAfterTimelyResolution,
     }
 
     #[tokio::test]
@@ -1322,6 +1323,21 @@ mod tests {
         assert_inventory_wait(InventoryTiming::ResolvedBeforeTimeout).await;
     }
 
+    #[tokio::test]
+    async fn retirement_preserves_a_missed_plugin_inventory_timeout() {
+        assert_inventory_wait(InventoryTiming::RetirementAfterMissedTimeout).await;
+    }
+
+    #[tokio::test]
+    async fn missed_plugin_inventory_timeout_blocks_replay_of_the_held_turn() {
+        assert_inventory_wait(InventoryTiming::PluginReplayAfterMissedTimeout).await;
+    }
+
+    #[tokio::test]
+    async fn retirement_allows_input_with_a_timely_inventory_result() {
+        assert_inventory_wait(InventoryTiming::RetirementAfterTimelyResolution).await;
+    }
+
     async fn assert_inventory_wait(timing: InventoryTiming) {
         let root = tempfile::tempdir().unwrap();
         let service = Service::new(crate::common::config(root.path()))
@@ -1331,6 +1347,16 @@ mod tests {
         let first = submit(&service, &context, &args).await.unwrap();
         let chat = text(&first, "chatId").to_owned();
         let initial = text(&first, "messageId").to_owned();
+        let replay_after_timeout = timing == InventoryTiming::PluginReplayAfterMissedTimeout;
+        let earlier = if timing == InventoryTiming::RetirementAfterMissedTimeout {
+            context.event["payload"]["id"] = json!("before-the-turn-failed");
+            let queued = submit(&service, &context, &args).await.unwrap();
+            Some(text(&queued, "messageId").to_owned())
+        } else if replay_after_timeout {
+            Some(initial.clone())
+        } else {
+            None
+        };
         let (run, node) = (id(), id());
         service
             .store
@@ -1355,7 +1381,11 @@ mod tests {
                     row["runId"] = json!(run);
                     db.save_conversation_boundary(&row)?;
                     let mut message = db.conversation_message(&chat, &initial)?.unwrap();
-                    message.status = cairn_contracts::MessageStatus::Delivered;
+                    message.status = if replay_after_timeout {
+                        cairn_contracts::MessageStatus::Sending
+                    } else {
+                        cairn_contracts::MessageStatus::Delivered
+                    };
                     db.save_message(&message)?;
                     Ok(())
                 }
@@ -1366,9 +1396,12 @@ mod tests {
         context.event["payload"]["id"] = json!("while-inventory-unavailable");
         let older = submit(&service, &context, &args).await.unwrap();
         let older = text(&older, "messageId").to_owned();
+        let queue_head = earlier.unwrap_or_else(|| older.clone());
         let timely = matches!(
             timing,
-            InventoryTiming::ResolvedBeforeTimeout | InventoryTiming::LegacyInventory
+            InventoryTiming::ResolvedBeforeTimeout
+                | InventoryTiming::RetirementAfterTimelyResolution
+                | InventoryTiming::LegacyInventory
         );
         service
             .store
@@ -1389,6 +1422,22 @@ mod tests {
                         assert!(crate::chats::next_queued(db, &chat)?.is_none());
                     }
                     assert_eq!(db.conversation(&chat)?.unwrap().paused, scheduler_observed_timeout);
+
+                    let retire = |db: &Db<'_>| -> Result<()> {
+                        let expiration = crate::environment_expiration::Expiration::new(
+                            cairn_contracts::EnvironmentExpirationCause::Inactivity,
+                        );
+                        assert!(!crate::environment_expiration::request_in(db, &run, &expiration, false)?);
+                        Ok(())
+                    };
+                    if timing == InventoryTiming::RetirementAfterMissedTimeout {
+                        retire(db)?;
+                        assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                        assert!(db.conversation(&chat)?.unwrap().paused);
+                        assert_eq!(db.run(&run)?.unwrap()["retiredRestartPaused"], true);
+                        assert!(db.kv(&key)?.is_none());
+                        return Ok(());
+                    }
 
                     let mut node = db.node_boundary(&node)?.unwrap();
                     let mut report = json!({
@@ -1414,6 +1463,11 @@ mod tests {
                     assert!(!crate::conversation_lifecycle::retained_session_verification_pending(
                         db, &conversation, &run
                     )?);
+                    if replay_after_timeout {
+                        assert!(crate::chats::turn_held(db, &chat, &run)?);
+                        assert!(held_turn(db, &chat, &run)? == HeldTurn::Pause);
+                        return Ok(());
+                    }
                     assert!(!crate::chats::turn_held(db, &chat, &run)?);
                     if timing == InventoryTiming::HumanInputAfterMissedTimeout {
                         let human = crate::chats::send_as_in(
@@ -1428,6 +1482,13 @@ mod tests {
                     if timely {
                         assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
                         expire_wait(db)?;
+                        if timing == InventoryTiming::RetirementAfterTimelyResolution {
+                            retire(db)?;
+                            assert!(!db.conversation(&chat)?.unwrap().paused);
+                            assert_ne!(db.run(text(&run, "id"))?.unwrap()["retiredRestartPaused"], true);
+                            assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
+                            return Ok(());
+                        }
                         assert!(!crate::conversation_lifecycle::queued_plugin_input_waits_for_inventory(
                             db, &conversation, &older, true,
                         )?);
@@ -1454,7 +1515,10 @@ mod tests {
                 assert!(db.conversation(&chat)?.unwrap().paused);
                 assert!(crate::chats::next_queued(db, &chat)?.is_none());
                 crate::chats::pause_in(db, &chat, false)?;
-                assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
+                assert_eq!(
+                    crate::chats::next_queued(db, &chat)?.unwrap()["id"],
+                    queue_head
+                );
                 Ok(())
             })
             .await
