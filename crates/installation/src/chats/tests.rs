@@ -1067,6 +1067,9 @@ async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
     for sqlite_already_settled in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let service = retained_steering_fixture(root.path(), true).await;
+        tokio::fs::create_dir_all(&service.config.home)
+            .await
+            .unwrap();
         if sqlite_already_settled {
             service
                 .store
@@ -1082,10 +1085,32 @@ async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
             .await
             .unwrap();
 
+        let independent = service.chat_create(json!({})).await.unwrap();
+        let independent_id = text(&independent, "id").to_owned();
+        service
+            .chat_send(
+                &independent_id,
+                json!({"id": crate::config::id(), "text": "Independent queued work"}),
+            )
+            .await
+            .unwrap();
+        service
+            .store
+            .transaction({
+                let id = independent_id.clone();
+                move |db| {
+                    db.0.execute("UPDATE conversations SET persisted_at=1 WHERE id=?", [&id])?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
         service.chat_pause("chat", false).await.unwrap();
         service
             .store
             .read(|db| {
+                assert_eq!(db.conversations()?[0].id, "chat");
                 assert!(settled(db, &db.run("run")?.unwrap())?);
                 assert_eq!(
                     find_message(db, "chat", "steering")?.unwrap().status,
@@ -1097,15 +1122,39 @@ async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
             .await
             .unwrap();
 
+        let backup = inbox.with_extension("before-clear.json");
+        tokio::fs::rename(&inbox, &backup).await.unwrap();
+        tokio::fs::create_dir(&inbox).await.unwrap();
+        let active = std::collections::HashSet::new();
+        service.chat_tick(&active).await.unwrap();
         service
-            .chat_tick(&std::collections::HashSet::new())
+            .store
+            .read(move |db| {
+                let failed = db.run("run")?.unwrap();
+                assert_eq!(failed["status"], "failed");
+                assert!(retained_inbox_cleanup_pending(db, &failed)?);
+                let independent = conversation(db, &independent_id)?;
+                let run_id = independent
+                    .run_id
+                    .as_deref()
+                    .expect("independent work was admitted");
+                assert_eq!(db.run_state(run_id)?.unwrap().status, RunStatus::Queued);
+                Ok(())
+            })
             .await
             .unwrap();
+        tokio::fs::remove_dir(&inbox).await.unwrap();
+        tokio::fs::rename(backup, &inbox).await.unwrap();
+        service.chat_tick(&active).await.unwrap();
         assert_eq!(tokio::fs::read(inbox).await.unwrap(), b"[]");
         service
             .store
             .read(|db| {
                 assert_eq!(db.run_state("run")?.unwrap().status, RunStatus::Failed);
+                assert!(!retained_inbox_cleanup_pending(
+                    db,
+                    &db.run("run")?.unwrap()
+                )?);
                 assert!(!conversation(db, "chat")?.paused);
                 assert_eq!(next_queued(db, "chat")?.unwrap()["id"], "later");
                 Ok(())
