@@ -80,7 +80,12 @@ impl super::super::cleanup::Work for CloseWork {
                     })
                     .await?
             } else {
-                let attempt_to_record = (!start_fenced).then_some(self.attempt.as_str());
+                // A guarded launch establishes its generation in execute.
+                // Cleanup cannot claim it when the marker is unreadable.
+                let attempt_to_record = self
+                    .retained_source
+                    .is_none()
+                    .then_some(self.attempt.as_str());
                 block::recover_completed(&self.state, &self.run, attempt_to_record).await?;
                 block::Completion::Aborted
             });
@@ -242,9 +247,8 @@ impl Controller {
             if result["NativeStartFenced"]["attemptId"] == id {
                 closed["NativeStartFenced"] = result["NativeStartFenced"].take();
             }
-            return closed;
-        }
-        if result["PhysicalFinalized"] == true
+            result = closed;
+        } else if result["PhysicalFinalized"] == true
             && result["FinalizationFailed"] != true
             && self
                 .cleanup_status(id)
@@ -255,7 +259,32 @@ impl Controller {
             // legacy exit fields and attest native flush separately.
             result["NativeCleanupRetired"] = json!({ "attemptId": id });
         }
+        if result["NativeStartFenced"].is_null() && self.guarded_generation_materialized(id).await {
+            if let Some(code) = result.as_i64() {
+                result = json!({ "StatusCode": code });
+            }
+            if let Some(fields) = result.as_object_mut() {
+                fields.insert("NativeStartMaterialized".into(), json!({ "attemptId": id }));
+            }
+        }
         result
+    }
+
+    async fn guarded_generation_materialized(&self, id: &str) -> bool {
+        let Ok(Some(owner)) = read_attempt_evidence(&self.file(id, "run"), 36, false).await else {
+            return false;
+        };
+        let Ok(run) = std::str::from_utf8(&owner) else {
+            return false;
+        };
+        // A terminal process status is independent of generation recording.
+        // The controller can attest materialization only from the durable marker.
+        workspace::directory(&self.state, run)
+            .is_ok_and(|root| workspace::attempt_marker(&root, "attempt").as_deref() == Some(id))
+            && matches!(
+                registered_retained_source(&self.data, &self.file(id, "active"), run, id).await,
+                Ok(Some(_))
+            )
     }
 
     async fn retained_admission_unpublished(&self, id: &str) -> bool {
@@ -853,10 +882,7 @@ mod tests {
         );
         let root =
             guarded_direct_cleanup_fixture(&controller, &run, &source, &prior, &attempt).await;
-        let owner = Arc::new(
-            crate::file_lock::exclusive(&root.join("owner.lock"), "Fixture owns workspace")
-                .unwrap(),
-        );
+        let mut work = guarded_close_work(&controller, &root, &run, &source, &attempt);
         controller
             .record_cleanup_pending(&attempt, "fixture provisional cleanup")
             .await
@@ -876,26 +902,6 @@ mod tests {
             json!({ "NativeStartFencePending": { "attemptId": attempt } }),
         );
 
-        let mut work = CloseWork {
-            protection: None,
-            mounted: None,
-            mounts: controller.mounted.clone(),
-            storage_close: StorageClose::default(),
-            completion_lock: Arc::default(),
-            execution_guard: Arc::default(),
-            _owner: Some(owner),
-            data: controller.data.clone(),
-            exported: true,
-            suspension: Arc::new(super::super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-            state: controller.state.clone(),
-            run,
-            attempt: attempt.clone(),
-            retained_source: Some(source),
-            completion: None,
-        };
         work.run().await.unwrap();
         assert_eq!(
             workspace::attempt_marker(&root, "attempt").as_deref(),
@@ -920,6 +926,112 @@ mod tests {
         assert_eq!(result["StatusCode"], crate::runner::CONTROLLER_INTERRUPTED);
         assert!(result["NativeCleanup"].is_null());
         assert!(result["FinalizationFailed"].is_null());
+    }
+
+    fn guarded_close_work(
+        controller: &Controller,
+        root: &Path,
+        run: &str,
+        source: &str,
+        attempt: &str,
+    ) -> CloseWork {
+        let owner = Arc::new(
+            crate::file_lock::exclusive(&root.join("owner.lock"), "Fixture owns workspace")
+                .unwrap(),
+        );
+        CloseWork {
+            protection: None,
+            mounted: None,
+            mounts: controller.mounted.clone(),
+            storage_close: StorageClose::default(),
+            completion_lock: Arc::default(),
+            execution_guard: Arc::default(),
+            _owner: Some(owner),
+            data: controller.data.clone(),
+            exported: true,
+            suspension: Arc::new(super::super::super::suspension::Suspension::new(
+                &controller.state,
+                attempt,
+            )),
+            state: controller.state.clone(),
+            run: run.to_owned(),
+            attempt: attempt.to_owned(),
+            retained_source: Some(source.to_owned()),
+            completion: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_close_does_not_invent_a_missing_generation() {
+        let (_root, controller) = super::super::tests::fixture().await;
+        let (run, source, prior, attempt) = (
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+        );
+        let root =
+            guarded_direct_cleanup_fixture(&controller, &run, &source, &prior, &attempt).await;
+        let mut work = guarded_close_work(&controller, &root, &run, &source, &attempt);
+        tokio::fs::remove_file(root.join("attempt")).await.unwrap();
+        controller
+            .record_cleanup_pending(&attempt, "fixture provisional cleanup")
+            .await
+            .unwrap();
+
+        work.run().await.unwrap();
+
+        assert!(!root.join("attempt").exists());
+        assert_eq!(
+            workspace::attempt_marker(&root, workspace::RETAINED_SESSION_SOURCE).as_deref(),
+            Some(source.as_str())
+        );
+        assert!(!root.join("docker-runtime").exists());
+        assert!(!controller.file(&attempt, "active").exists());
+        assert!(!start_fence_recorded(&controller.file(&attempt, "exit"), &attempt).await);
+    }
+
+    #[tokio::test]
+    async fn guarded_stop_attests_only_its_recorded_generation() {
+        let (_root, controller) = super::super::tests::fixture().await;
+        let (run, source, prior, attempt) = (
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+        );
+        let root =
+            guarded_direct_cleanup_fixture(&controller, &run, &source, &prior, &attempt).await;
+        atomic_write(&controller.file(&attempt, "run"), run.as_bytes())
+            .await
+            .unwrap();
+        controller
+            .record_active_attempt(&attempt, &run, Some(&source))
+            .await
+            .unwrap();
+        tokio::fs::remove_file(controller.file(&attempt, "active"))
+            .await
+            .unwrap();
+        let code = crate::runner::CONTROLLER_INTERRUPTED;
+        atomic_write(
+            &controller.file(&attempt, "exit"),
+            code.to_string().as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(controller.stopped_result(&attempt).await, json!(code));
+
+        workspace::record_attempt(&root, &attempt, Some(&source))
+            .await
+            .unwrap();
+        assert_eq!(
+            controller.stopped_result(&attempt).await,
+            json!({
+                "StatusCode": code,
+                "NativeStartMaterialized": { "attemptId": attempt },
+            })
+        );
     }
 
     #[tokio::test]

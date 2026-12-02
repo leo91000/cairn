@@ -476,8 +476,11 @@ impl Controller {
                             None => tokio::time::sleep(delay).await,
                         }
                     }
+                    if retained {
+                        return self.observe_retained_turn_start(url).await;
+                    }
                     let observation = self.observe_turn_start(url, native);
-                    if retained || drain.is_some_and(CancellationToken::is_cancelled) {
+                    if drain.is_some_and(CancellationToken::is_cancelled) {
                         tokio::time::timeout(ANTIGRAVITY_STOP_READ_TIMEOUT, observation)
                             .await
                             .unwrap_or(Ok(TurnStart::Unavailable))
@@ -527,6 +530,32 @@ impl Controller {
             } else {
                 Duration::from_millis(250)
             };
+        }
+    }
+
+    async fn observe_retained_turn_start(&self, url: &str) -> Result<TurnStart> {
+        // The retained relay has no local Stop signal. An in-flight request
+        // can stall across Stop, so look again while allowing a healthy slow
+        // request to use its original deadline.
+        let supplemental = async {
+            tokio::time::sleep(ANTIGRAVITY_STOP_READ_TIMEOUT).await;
+            loop {
+                if let Ok(Ok(response)) = tokio::time::timeout(
+                    ANTIGRAVITY_STOP_READ_TIMEOUT,
+                    self.observe_turn_start(url, true),
+                )
+                .await
+                    && !matches!(response, TurnStart::Unavailable)
+                {
+                    return response;
+                }
+                tokio::time::sleep(ANTIGRAVITY_STOP_POLL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = self.observe_turn_start(url, true) => result,
+            result = supplemental => Ok(result),
         }
     }
 
@@ -2290,6 +2319,36 @@ mod physical_result_tests {
             ..Default::default()
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn retained_turn_start_accepts_a_healthy_slow_response() {
+        use axum::{Json, Router, routing::get};
+
+        let app = Router::new().route(
+            "/start",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Json(json!({ "offset": 17 }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let url = format!("{}/start", controller.url);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            controller.wait_for_turn_start(&url, true, AntigravityStopObservation::Retained),
+        )
+        .await
+        .expect("a slow healthy start must remain observable");
+        assert_eq!(result.unwrap(), Some(17));
+        server.abort();
     }
 
     #[tokio::test]
