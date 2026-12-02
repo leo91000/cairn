@@ -234,6 +234,18 @@ def eventually(check, timeout=60):
     raise AssertionError('Timed out waiting for native runtime evidence.')
 
 
+def ready_controller_health(api):
+    def sample():
+        health = api('/health', method='GET')
+        if health.get('backend') != 'native' or health.get('status') != 'ok':
+            return None
+        mode = health.get('nativeMode')
+        return health if isinstance(mode, dict) and isinstance(mode.get('status'), str) else None
+
+    # The controller reports its backend before publishing its first telemetry sample.
+    return eventually(sample)
+
+
 def retained_health(api, run):
     def sample():
         health = api('/health', method='GET')
@@ -568,7 +580,7 @@ def main():
                 '--property=LimitNOFILE=1024:524288',
                 *['--setenv=' + key + '=' + value for key, value in environment.items()], str(active_binary), *entrypoint)
             try:
-                eventually(lambda: api('/health', method='GET').get('backend') == 'native')
+                health = ready_controller_health(api)
                 if candidate:
                     eventually(fixture_master.heartbeat_seen.is_set)
                     metrics['candidateEntryPoint'] = 'node-daemon'
@@ -600,6 +612,7 @@ def main():
                 api('/node-budget', dict(limits=dict(diskMiB=4096, cpu=2, memoryMiB=1024), slots=1))
                 controller_started = True
             storage_policy(contexts[runs[0]]['policy'])
+            return health
 
         def prepare_base(run):
             project = str(uuid.uuid4())
@@ -1497,8 +1510,8 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             command('systemctl', 'stop', supervisor)
             pending_generation = dict(mode='protected', generation=str(uuid.uuid4()))
             (state / 'native-mode.json').write_text(json.dumps(dict(applied, status='pending', target=pending_generation)))
-            start_controller()
-            assert api('/health', method='GET')['nativeMode']['status'] == 'pending'
+            restart_health = start_controller()
+            assert restart_health['nativeMode']['status'] == 'pending'
             stale_attempt = str(uuid.uuid4())
             stale_plan = json.loads((data / 'runner-plans' / (protected_again + '.json')).read_text())
             stale_plan['id'] = stale_attempt
