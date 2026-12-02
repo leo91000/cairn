@@ -790,7 +790,11 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         rusqlite::params![run_id, delivery.id.as_str()], |row| row.get(0),
     ).optional()?;
     let Some(delivered) = delivered else {
-        if restart_holds_plugin_queue(db, &chat)?
+        let run = db.run(&run_id)?;
+        let awaiting_turn = run
+            .as_ref()
+            .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
+        if (awaiting_turn || restart_holds_plugin_queue(db, &chat)?)
             && db
                 .0
                 .prepare_cached(
@@ -801,7 +805,6 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         {
             return Ok(Turn::Waiting);
         }
-        let run = db.run(&run_id)?;
         // Queued requests can fail before their message reaches the agent.
         return Ok(match run.as_ref().and_then(|run| run["status"].as_str()) {
             Some("failed" | "interrupted") => Turn::Stopped { failed: true },
@@ -1205,19 +1208,28 @@ mod tests {
             assert_eq!(receipt["chatId"], chat_id);
             let chat = service.conversation_boundary(&chat_id).await.unwrap();
             assert_eq!(chat["paused"], stays_paused);
-            if stays_paused {
-                let message = text(&receipt, "messageId").to_owned();
-                let connection = context.connection.clone();
-                service
-                    .store
-                    .read(move |db| {
-                        let delivery = db.plugin_delivery(&message)?.unwrap();
-                        assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-            }
+            let message = text(&receipt, "messageId").to_owned();
+            let connection = context.connection.clone();
+            let run = run_id.clone();
+            service
+                .store
+                .transaction(move |db| {
+                    let delivery = db.plugin_delivery(&message)?.unwrap();
+                    assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                    if event_id == "ordinary" {
+                        db.update_run_boundary(
+                            &run,
+                            &json!({ "chatExecution": { "messageId": message } }),
+                        )?;
+                        assert!(matches!(
+                            turn(db, &connection, &delivery)?,
+                            Turn::Stopped { failed: true }
+                        ));
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
         }
         service.shutdown.cancel();
     }
