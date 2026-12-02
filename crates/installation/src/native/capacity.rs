@@ -595,11 +595,15 @@ fn retained_credits(
             inventory.mark_unverified(run);
             continue;
         };
-        let attempt = std::fs::read_to_string(root.join("attempt")).unwrap_or_default();
+        let verified_attempt = if direct {
+            super::workspace::attempt_marker(&root, "attempt")
+        } else {
+            None
+        };
         if direct {
             if inventory.workspace_attempts.len() == RETAINED_REPORT_LIMIT {
                 inventory.workspace_inventory_truncated = true;
-            } else if crate::validation::uuid(&attempt).is_ok()
+            } else if let Some(attempt) = &verified_attempt
                 && let Some(points) = mount_points.as_deref()
                 && super::bases::require_retained_workspace(state, &run, points).is_ok()
             {
@@ -618,6 +622,8 @@ fn retained_credits(
         } else {
             environment.join("lazy")
         };
+        let attempt = verified_attempt
+            .unwrap_or_else(|| std::fs::read_to_string(root.join("attempt")).unwrap_or_default());
         let marker = directory.join("capacity.json");
         let Ok(metadata) = std::fs::symlink_metadata(&marker) else {
             continue;

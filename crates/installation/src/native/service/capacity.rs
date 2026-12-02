@@ -894,6 +894,7 @@ impl Controller {
                     .try_lock()
                     .is_ok_and(|active| !active.contains_key(&id));
                 if released
+                    && !controller.retained_start_fence_pending(&id).await
                     && let Ok(code) = tokio::fs::read_to_string(controller.file(&id, "exit")).await
                 {
                     let result = code

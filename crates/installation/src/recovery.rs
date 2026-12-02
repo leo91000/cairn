@@ -547,13 +547,8 @@ async fn fence_attempt_authorized(
                 if confirmed_native_flush {
                     saved.native_flushed_attempt = expected.clone();
                 }
-                if confirmed_unstarted && saved.required_native_workspace_node.is_some() {
-                    saved.retained_workspace_refused = Some(true);
-                    if saved.start_rejected != Some(true) {
-                        saved.start_rejected = Some(true);
-                        saved.launched_turn = saved.launched_turn_before.take();
-                        saved.launched = Some(saved.launched_turn.is_some());
-                    }
+                if confirmed_unstarted {
+                    saved.record_fenced_native_start();
                 }
                 saved.store_in(db, &id)?;
             }
@@ -1023,31 +1018,43 @@ mod tests {
         let service = Service::new(config).await.unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let (run, saved) = service.store.transaction({
-            let attempt = attempt.clone();
-            move |db| {
-                let id = crate::config::id();
-                let node = crate::nodes::LOCAL_NODE_ID;
-                let run = db.add_run_fixture(&json!({
-                    "id": id, "taskId": id, "trigger": "chat", "status": "queued",
-                    "recoveryPending": true,
-                    "executionBackend": "native", "nodeId": node,
-                }), None)?;
-                db.put_attempt_fixture(&json!({
-                    "id": attempt, "runId": id, "nodeId": node,
-                    "leaseRequired": true, "diskMaterialized": true,
-                }))?;
-                let saved = RunCheckpoint::from_value(json!({
-                    "runnerId": attempt, "nodeId": node, "launched": true,
-                    "startRejected": false,
-                    "launchedTurn": "fixture", "prepared": { "backend": "native", "isolated": true },
-                    "requiredNativeWorkspaceNode": node,
-                    "requiredNativeWorkspaceAttempt": crate::config::id(),
-                }))?;
-                saved.store_in(db, &id)?;
-                Ok((run, saved))
-            }
-        }).await.unwrap();
+        let (run, saved) = service
+            .store
+            .transaction({
+                let attempt = attempt.clone();
+                move |db| {
+                    let id = crate::config::id();
+                    let node = crate::nodes::LOCAL_NODE_ID;
+                    let run = db.add_run_fixture(
+                        &json!({
+                            "id": id, "taskId": id, "trigger": "chat", "status": "queued",
+                            "recoveryPending": true,
+                            "executionBackend": "native", "nodeId": node,
+                        }),
+                        None,
+                    )?;
+                    db.put_attempt_fixture(&json!({
+                        "id": attempt, "runId": id, "nodeId": node,
+                        "leaseRequired": true, "diskMaterialized": true,
+                    }))?;
+                    let saved = RunCheckpoint::from_value(json!({
+                        "runnerId": attempt, "nodeId": node, "launched": true,
+                        "startRejected": false,
+                        "launchedTurn": "fixture",
+                        "launchedTurnBefore": "prior-fixture",
+                        "prepared": { "backend": "native", "isolated": true },
+                        "terminalCode": crate::runner::CONTROLLER_FAILED,
+                        "lastError": "Native cleanup: fixture provisional cleanup",
+                        "finalizationFailureAttempt": attempt,
+                        "requiredNativeWorkspaceNode": node,
+                        "requiredNativeWorkspaceAttempt": crate::config::id(),
+                    }))?;
+                    saved.store_in(db, &id)?;
+                    Ok((run, saved))
+                }
+            })
+            .await
+            .unwrap();
         service.node_lease_deadlines.lock().await.insert(
             attempt.clone(),
             tokio::time::Instant::now() - Duration::from_secs(60),
@@ -1068,6 +1075,14 @@ mod tests {
         ));
         let released = service.store.attempt(&attempt).await.unwrap().unwrap();
         assert!(released.released && !released.disk_materialized);
+        let checkpoint = RunCheckpoint::load(&service.store, text(&run, "id"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint.launched_turn.as_deref(), Some("prior-fixture"));
+        assert_eq!(checkpoint.start_rejected, Some(true));
+        assert!(checkpoint.finalization_error().is_none());
+        assert_eq!(checkpoint.terminal_code(), None);
         server.abort();
         service.shutdown.cancel();
     }

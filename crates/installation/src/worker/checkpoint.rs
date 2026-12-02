@@ -962,6 +962,25 @@ impl RunCheckpoint {
         self.native_flushed_attempt = None;
     }
 
+    pub(crate) fn record_fenced_native_start(&mut self) {
+        if self.required_native_workspace_node.is_none() {
+            return;
+        }
+        if self.native_cleanup_failure() {
+            // An earlier wait could have observed provisional cleanup. The
+            // typed fence proves this attempt never replaced the generation.
+            self.reset_finalization_observation();
+            self.last_error = Some(None);
+            self.terminal_code = None;
+        }
+        self.retained_workspace_refused = Some(true);
+        if self.start_rejected != Some(true) {
+            self.start_rejected = Some(true);
+            self.launched_turn = self.launched_turn_before.take();
+            self.launched = Some(self.launched_turn.is_some());
+        }
+    }
+
     pub fn acknowledge_finalization_observation(&mut self) {
         if let Some(attempt) = &self.finalization_failure_attempt {
             self.acknowledged_finalization_failure_attempt = Some(attempt.clone());

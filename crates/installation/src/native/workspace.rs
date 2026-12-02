@@ -19,7 +19,7 @@ pub fn directory(state: &Path, run: &str) -> Result<PathBuf> {
 
 pub(super) const RETAINED_SESSION_SOURCE: &str = "retained-session-source";
 
-fn attempt_marker(root: &Path, name: &str) -> Option<String> {
+pub(super) fn attempt_marker(root: &Path, name: &str) -> Option<String> {
     let path = root.join(name);
     let metadata = path.symlink_metadata().ok()?;
     if !metadata.is_file() || metadata.len() != 36 {
@@ -49,10 +49,6 @@ pub(super) fn require_attempt(root: &Path, required: &str) -> Result<()> {
 pub(super) fn retained_attempt_unchanged(root: &Path, required: &str, candidate: &str) -> bool {
     attempt_marker(root, "attempt").is_some_and(|current| current != candidate)
         && require_attempt(root, required).is_ok()
-}
-
-pub(super) fn current_attempt_is(root: &Path, expected: &str) -> bool {
-    attempt_marker(root, "attempt").as_deref() == Some(expected)
 }
 
 pub(super) async fn record_attempt(

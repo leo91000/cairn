@@ -3434,12 +3434,20 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
         &plan
     ));
     let recovered_plan = read_native_plan(&controller.data, &attempt).await.unwrap();
+    let earlier_retry = crate::config::id();
+    workspace::record_attempt(&root, &earlier_retry, Some(source))
+        .await
+        .unwrap();
     assert!(fenced_before_recording_generation(
         &controller.state,
         &run,
         &attempt,
         &recovered_plan
     ));
+    controller
+        .record_cleanup_pending(&attempt, "fixture provisional cleanup")
+        .await
+        .unwrap();
     let normal_exit: Value =
         serde_json::from_str(&exit_record(143, false, None, Some(&attempt))).unwrap();
     assert_eq!(normal_exit["NativeStartFenced"]["attemptId"], attempt);
@@ -3455,6 +3463,9 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
         crate::runner::CONTROLLER_INTERRUPTED
     );
     assert_eq!(recovered["NativeStartFenced"]["attemptId"], attempt);
+    assert_eq!(recovered["PhysicalFinalized"], true);
+    assert!(recovered["NativeCleanup"].is_null());
+    assert!(recovered["FinalizationFailed"].is_null());
 
     workspace::record_attempt(&root, &attempt, Some(source))
         .await

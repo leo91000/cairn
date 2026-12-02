@@ -322,28 +322,25 @@ async fn preserve_interrupted_exit(
     start_fenced: Option<&str>,
 ) -> Result<()> {
     let exit = marker.with_extension("exit");
-    let previous = match tokio::fs::read(&exit).await {
-        Ok(_) if start_fenced.is_none() => return Ok(()),
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Some(json!(crate::runner::CONTROLLER_INTERRUPTED))
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let Some(mut record) = previous else {
-        return Ok(());
-    };
     if let Some(attempt) = start_fenced {
-        if record.is_number() {
-            record = json!({ "StatusCode": record });
-        }
-        if !record.is_object() {
-            return Ok(());
-        }
-        record["NativeStartFenced"] = json!({ "attemptId": attempt });
+        // A provisional close failure describes ownership that has now ended.
+        // Leave only the verified pre-generation fence in the terminal result.
+        let record = exit_record(
+            crate::runner::CONTROLLER_INTERRUPTED,
+            false,
+            None,
+            Some(attempt),
+        );
+        return atomic_write(&exit, record.as_bytes()).await;
     }
-    atomic_write(&exit, record.to_string().as_bytes()).await?;
-    Ok(())
+    match tokio::fs::read(&exit).await {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let code = crate::runner::CONTROLLER_INTERRUPTED.to_string();
+            atomic_write(&exit, code.as_bytes()).await
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn read_native_plan(data: &Path, id: &str) -> Result<Value> {
@@ -362,11 +359,10 @@ fn fenced_before_recording_generation(state: &Path, run: &str, id: &str, plan: &
     let Some(required) = plan["requireRetainedWorkspaceAttempt"].as_str() else {
         return false;
     };
-    required != id
-        && plan["id"] == id
+    plan["id"] == id
         && plan["runId"] == run
         && workspace::directory(state, run)
-            .is_ok_and(|root| workspace::current_attempt_is(&root, required))
+            .is_ok_and(|root| workspace::retained_attempt_unchanged(&root, required, id))
 }
 
 #[derive(Clone)]
@@ -988,6 +984,9 @@ impl Controller {
                 state: controller.state.clone(),
                 run: text(&plan, "runId").into(),
                 attempt: id.clone(),
+                retained_source: plan["requireRetainedWorkspaceAttempt"]
+                    .as_str()
+                    .map(str::to_owned),
                 completion: None,
             };
             let closing =
@@ -1017,6 +1016,12 @@ impl Controller {
                     .file(&id, "cleanup-result")
                     .try_exists()
                     .unwrap_or(false)
+                    && !fenced_before_recording_generation(
+                        &controller.state,
+                        text(&plan, "runId"),
+                        &id,
+                        &plan,
+                    )
                 {
                     let _ = tokio::fs::remove_file(controller.file(&id, "active")).await;
                 }
@@ -1063,34 +1068,33 @@ impl Controller {
                 &id,
                 &plan,
             );
-            let exit = exit_record(
-                code,
-                finalization_failed,
-                terminal_reason,
-                start_fenced.then_some(id.as_str()),
-            );
-            let exit_path = controller.file(&id, "exit");
-            let mut retry_delay = Duration::from_secs(1);
-            loop {
-                let written = if requires_retained {
-                    // This receipt takes over from the durable active marker.
-                    atomic_write(&exit_path, exit.as_bytes()).await
-                } else {
-                    crate::runner::write_final_result(
-                        &exit_path,
-                        exit.as_bytes(),
-                        finalization_failed,
-                    )
-                    .await
-                };
-                match written {
-                    Ok(()) => break,
-                    Err(error) if finalization_failed || requires_retained => {
-                        tracing::error!(attempt = id, %error, "Native completion must be saved before releasing the attempt");
-                        tokio::time::sleep(retry_delay).await;
-                        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+            // The close worker has already published the guarded fence under
+            // the execution lock, including when completion raced its observer.
+            if !start_fenced {
+                let exit = exit_record(code, finalization_failed, terminal_reason, None);
+                let exit_path = controller.file(&id, "exit");
+                let mut retry_delay = Duration::from_secs(1);
+                loop {
+                    let written = if requires_retained {
+                        // This receipt takes over from the durable active marker.
+                        atomic_write(&exit_path, exit.as_bytes()).await
+                    } else {
+                        crate::runner::write_final_result(
+                            &exit_path,
+                            exit.as_bytes(),
+                            finalization_failed,
+                        )
+                        .await
+                    };
+                    match written {
+                        Ok(()) => break,
+                        Err(error) if finalization_failed || requires_retained => {
+                            tracing::error!(attempt = id, %error, "Native completion must be saved before releasing the attempt");
+                            tokio::time::sleep(retry_delay).await;
+                            retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
             }
             let _ = tokio::fs::remove_file(controller.file(&id, "active")).await;
