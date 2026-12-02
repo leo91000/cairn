@@ -125,6 +125,8 @@ let actionTouch: {
   id: number
   x: number
   y: number
+  time: number
+  velocity: number
   scrolling: boolean
 } | undefined
 
@@ -169,6 +171,8 @@ function beginConfigurationSwipe(event: TouchEvent) {
         id: touch.identifier,
         x: touch.clientX,
         y: touch.clientY,
+        time: event.timeStamp,
+        velocity: 0,
         scrolling: false,
       }
     : undefined
@@ -196,11 +200,26 @@ function moveConfigurationSwipe(event: TouchEvent) {
 
   event.preventDefault()
   scroller.scrollBy(0, deltaY)
+  actionTouch.velocity = deltaY / Math.max(1, event.timeStamp - actionTouch.time)
   actionTouch.y = touch.clientY
+  actionTouch.time = event.timeStamp
 }
 
-function endConfigurationSwipe() {
+function endConfigurationSwipe(event: TouchEvent) {
+  const action = actionTouch
   actionTouch = undefined
+  const scroller = main.value
+  if (!scroller || !action?.scrolling || event.type === 'touchcancel' || event.timeStamp - action.time > 100)
+    return
+
+  // A fast release continues the flick. A finger that paused leaves the editor in place.
+  const distance = Math.min(scroller.clientHeight, Math.abs(action.velocity) * 120)
+  if (distance >= 24) {
+    scroller.scrollBy({
+      top: Math.sign(action.velocity) * distance,
+      behavior: 'smooth',
+    })
+  }
 }
 
 const filPage = computed(() => route.path === '/')

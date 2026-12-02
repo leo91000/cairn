@@ -269,19 +269,25 @@ test('pressing the exposed part of a setting reset at the scroll edge activates 
   await page.setViewportSize({ width: 360, height: 640 })
   await save(workspace, 'model_context_window = 200000\n')
   await page.goto(workspacePath('/settings/coding-agents/codex'))
-  await page.evaluate(async () => {
-    await document.fonts.ready
-  })
   const field = page.getByLabel('Context window', { exact: true })
   const reset = field.locator('..').getByRole('button', { name: 'Use engine default', exact: true })
   await expect(reset).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeVisible()
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
   const point = await reset.evaluate(async (element) => {
     const scroller = element.closest('main')!
     const before = element.getBoundingClientRect()
-    scroller.scrollTop += before.top + before.height / 2 - scroller.getBoundingClientRect().bottom + 4
+    scroller.scrollTop += before.top + before.height / 2 - scroller.getBoundingClientRect().bottom
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
     const bounds = element.getBoundingClientRect()
-    return { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2, clipped: bounds.bottom > scroller.getBoundingClientRect().bottom }
+    const clip = scroller.getBoundingClientRect()
+    return {
+      x: bounds.left + bounds.width / 2,
+      y: (bounds.top + clip.bottom) / 2,
+      clipped: bounds.top < clip.bottom && bounds.bottom > clip.bottom,
+    }
   })
   expect(point.clipped).toBe(true)
   expect(await reset.evaluate((element, { x, y }) => element.contains(document.elementFromPoint(x, y)), point)).toBe(true)
@@ -340,25 +346,27 @@ isolatedWorkspaceTest.describe('touch configuration actions', () => {
   isolatedWorkspaceTest.use({ viewport: { width: 360, height: 640 }, isMobile: true, hasTouch: true })
   isolatedWorkspaceTest.skip(({ browserName }) => browserName !== 'chromium', 'Native swipe injection uses Chromium CDP.')
 
-  isolatedWorkspaceTest('a swipe beginning on Save scrolls without activating it', async ({ page, workspace }) => {
+  isolatedWorkspaceTest('a flick beginning on Save keeps scrolling without activating it', async ({ page, workspace }) => {
     await save(workspace, 'model_context_window = 200000\n')
     await page.goto(workspacePath('/settings/coding-agents/codex'))
     await page.getByLabel('Context window', { exact: true }).fill('1000000')
     const button = page.getByRole('button', { name: 'Save configuration', exact: true })
     await expect(button).toBeEnabled()
     const scroller = page.locator('main')
-    await scroller.evaluate(element => element.scrollTo(0, 500))
+    const start = 500
+    const flick = 120
+    await scroller.evaluate((element, value) => element.scrollTo(0, value), start)
     const bounds = (await button.boundingBox())!
     const x = bounds.x + bounds.width / 2
     const y = bounds.y + bounds.height / 2
     const input = await page.context().newCDPSession(page)
 
     await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
-    for (let distance = 15; distance <= 120; distance += 15)
+    for (let distance = 15; distance <= flick; distance += 15)
       await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - distance }] })
     await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
 
-    await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(500)
+    await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(start + flick + 15)
     await expect(button).toBeEnabled()
     await button.tap()
     await expect(page.getByText('All changes saved', { exact: true })).toBeVisible()
