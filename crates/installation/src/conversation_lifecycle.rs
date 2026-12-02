@@ -673,8 +673,8 @@ pub(crate) fn can_request_new_session(
     Ok(session_restart(db, chat, run)?.is_some())
 }
 
-// A reply can wait for a verified workspace while the failed turn settles.
-pub(crate) fn has_retained_session_restart(
+// Plugin input and replies can wait briefly for verification while a failed turn settles.
+pub(crate) fn waits_for_retained_session(
     db: &Db<'_>,
     chat: &Conversation,
     run: Option<&Value>,
@@ -682,7 +682,16 @@ pub(crate) fn has_retained_session_restart(
     let Some(run) = active_session_restart_run(chat, run) else {
         return Ok(false);
     };
-    Ok(retained_session_restart(db, run)?.is_some())
+    if retained_session_restart(db, run)?.is_some() {
+        return Ok(true);
+    }
+    if !retained_codex_restart_candidate(db, run)? || run["storage"]["waitingFor"] == "integrity" {
+        return Ok(false);
+    }
+    let Some(node) = db.node_boundary(crate::nodes::owner_node(run))? else {
+        return Ok(false);
+    };
+    crate::nodes::disk_capacity::retained_inventory_pending(db, &node, run["finishedAt"].as_i64())
 }
 
 enum SessionRestart {

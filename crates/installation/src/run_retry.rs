@@ -14,7 +14,6 @@ pub fn startup_failure(error: &crate::error::Error) -> Option<Value> {
             "account/login/start",
             "thread/resume",
             "thread/read",
-            "thread/list",
             "thread/turns/list",
             "thread/items/list",
         ]
@@ -47,7 +46,6 @@ mod tests {
             "account/login/start",
             "thread/resume",
             "thread/read",
-            "thread/list",
             "thread/turns/list",
             "thread/items/list",
         ] {
@@ -58,7 +56,14 @@ mod tests {
             assert!(cause.startup);
             assert_eq!(cause.kind, FailureKind::Timeout);
         }
-        for method in ["turn/start", "turn/steer", "command/exec", "unknown"] {
+        // A failed search for an earlier session cannot prove no earlier turn was submitted.
+        for method in [
+            "thread/list",
+            "turn/start",
+            "turn/steer",
+            "command/exec",
+            "unknown",
+        ] {
             let error =
                 crate::error::Error::gateway_timeout(format!("Codex {method} request timed out."));
             assert!(startup_failure(&error).is_none());

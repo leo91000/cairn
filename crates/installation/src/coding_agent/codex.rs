@@ -306,7 +306,7 @@ fn unique_root_session(result: &Value, cwd: &str) -> Result<Option<String>> {
             matching = Some(id);
         }
     }
-    if matching.is_none() && !result["nextCursor"].is_null() {
+    if !result["nextCursor"].is_null() {
         return Err(Error::bad("The Codex session search is incomplete."));
     }
     Ok(matching.map(str::to_owned))
@@ -318,6 +318,15 @@ mod tests {
 
     #[test]
     fn decoded_thread_list_distinguishes_no_match_from_an_unknown_lookup() {
+        assert!(
+            unique_root_session(
+                &json!({"data": [
+            {"id": "first", "cwd": "/fixture"},
+        ], "nextCursor": "next"}),
+                "/fixture"
+            )
+            .is_err()
+        );
         assert_eq!(
             unique_root_session(&json!({"data": []}), "/fixture").unwrap(),
             None

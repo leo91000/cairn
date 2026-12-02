@@ -1079,6 +1079,25 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
     value.is_current().then_some(value)
 }
 
+/// Give the node the same bounded inventory window used during native admission.
+pub(crate) fn retained_inventory_pending(
+    db: &Db<'_>,
+    node: &Value,
+    finished_at: Option<i64>,
+) -> Result<bool> {
+    if node["revoked"] == true {
+        return Ok(false);
+    }
+    if finished_at.is_some_and(|at| now().saturating_sub(at) < 2 * super::HEARTBEAT_INTERVAL_MS) {
+        return Ok(true);
+    }
+    let Some(sample) = observation(node) else {
+        return Ok(false);
+    };
+    Ok(pressure_sample(db, node, &sample)?
+        .is_some_and(|sample| sample.waiting_for_retained_inventory()))
+}
+
 /// Match a retained workspace observation to the released execution that owns it.
 pub(crate) fn retained_workspace_attempt(
     db: &Db<'_>,

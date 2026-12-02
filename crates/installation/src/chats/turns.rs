@@ -467,9 +467,6 @@ pub(super) fn continue_run(
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_state == Some(EnvironmentState::Expired)
         || run["environmentState"] == "expired";
-    if chat.session_restart_requested || (expired && run["retiredRestartPaused"] == true) {
-        db.restart_plugin_delivery_window(&chat.id, now())?;
-    }
     let confirmed_node = run["freshSessionWorkspaceNode"]
         .as_str()
         .filter(|_| chat.session_restart_requested);
@@ -477,6 +474,12 @@ pub(super) fn continue_run(
         .required_native_workspace_node
         .as_deref()
         .filter(|_| !expired && run["sessionId"].is_null());
+    if chat.session_restart_requested
+        || (expired && run["retiredRestartPaused"] == true)
+        || prior_required_node.is_some()
+    {
+        db.restart_plugin_delivery_window(&chat.id, now())?;
+    }
     let required_node = confirmed_node.or(prior_required_node).map(str::to_owned);
     let required_attempt = if confirmed_node.is_some() {
         run["freshSessionWorkspaceAttempt"]

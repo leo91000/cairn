@@ -310,7 +310,7 @@ enum HeldTurn {
 
 fn held_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<HeldTurn> {
     let chat = crate::chats::conversation(db, chat_id)?;
-    if crate::conversation_lifecycle::has_retained_session_restart(db, &chat, Some(run))? {
+    if crate::conversation_lifecycle::waits_for_retained_session(db, &chat, Some(run))? {
         return Ok(HeldTurn::Pause);
     }
     let run_id = text(run, "id");
@@ -810,9 +810,18 @@ fn delivery_message_pending(db: &Db<'_>, delivery: &Delivery) -> Result<bool> {
         .exists(rusqlite::params![delivery.chat_id, delivery.id])?)
 }
 
-fn delivery_can_restart(db: &Db<'_>, delivery: &Delivery, run: Option<&Value>) -> Result<bool> {
-    let chat = crate::chats::conversation(db, &delivery.chat_id)?;
-    crate::conversation_lifecycle::has_retained_session_restart(db, &chat, run)
+fn restart_holds_delivery(db: &Db<'_>, chat: &Value, run: Option<&Value>) -> Result<bool> {
+    if restart_holds_plugin_queue(db, chat)? {
+        return Ok(true);
+    }
+    let Some(run) = run.filter(|run| {
+        plugin_replay_allowed(chat)
+            && crate::run_status::RunStatus::of(run)
+                .is_some_and(crate::run_status::RunStatus::is_resumable)
+    }) else {
+        return Ok(false);
+    };
+    Ok(held_turn(db, text(chat, "id"), run)? == HeldTurn::Pause)
 }
 
 /// How long an account wait lasts before a failed turn answers the person.
@@ -842,9 +851,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             && run
                 .as_ref()
                 .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
-        if (awaiting_turn
-            || restart_holds_plugin_queue(db, &chat)?
-            || delivery_can_restart(db, delivery, run.as_ref())?)
+        if (awaiting_turn || restart_holds_delivery(db, &chat, run.as_ref())?)
             && delivery_message_pending(db, delivery)?
         {
             return Ok(Turn::Waiting);
@@ -1131,9 +1138,7 @@ pub(super) async fn finish_expired(s: &Service, id: &str, cutoff: i64) -> Result
                 && delivery_message_pending(db, &delivery)?
             {
                 let run = db.run(text(&chat, "runId"))?;
-                if restart_holds_plugin_queue(db, &chat)?
-                    || delivery_can_restart(db, &delivery, run.as_ref())?
-                {
+                if restart_holds_delivery(db, &chat, run.as_ref())? {
                     return Ok(false);
                 }
             }
@@ -1329,6 +1334,15 @@ mod tests {
                             turn(db, &connection, &delivery)?,
                             Turn::Stopped { failed: true }
                         ));
+                        db.change_run(&run, crate::runs::RunChanges {
+                            finished_at: Some(Some(now())),
+                            ..Default::default()
+                        })?;
+                        assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                        db.change_run(&run, crate::runs::RunChanges {
+                            finished_at: Some(Some(1)),
+                            ..Default::default()
+                        })?;
                         let run_state = db.run(&run)?.unwrap();
                         let node_id = text(&run_state, "nodeId");
                         let attempt_id = id();
@@ -1444,12 +1458,15 @@ mod tests {
         context.event["payload"]["id"] = json!("after-unsaved-retained-launch");
         let followup = submit(&service, &context, &args).await.unwrap();
         let followup_message = text(&followup, "messageId").to_owned();
+        let overdue = followup_message.clone();
+        let connection = context.connection.clone();
         service
             .store
             .read(move |db| {
                 assert!(db.conversation(&chat_id)?.unwrap().paused);
                 assert!(db.plugin_delivery(&before_message)?.is_some());
-                assert!(db.plugin_delivery(&followup_message)?.is_some());
+                let delivery = db.plugin_delivery(&followup_message)?.unwrap();
+                assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
                 let messages = db.conversation_messages(&chat_id)?;
                 for id in [held_message, before_message, followup_message] {
                     assert!(messages.iter().any(|message| {
@@ -1460,6 +1477,11 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(
+            !finish_expired(&service, &overdue, now() + 60_000)
+                .await
+                .unwrap()
+        );
         service.shutdown.cancel();
     }
 }
