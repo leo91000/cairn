@@ -69,9 +69,44 @@ async function executeSetup(fault = '', {
   const closedControl = fault === 'closed-control' ? createServer(socket => socket.end()) : undefined
   if (closedControl)
     await new Promise(resolve => closedControl.listen(closedControlPath, resolve))
-  // Always redirect any hosted update's fixed mirror path into this fixture.
-  const redirectMirrorList = `const index=args[0].indexOf('/etc/apt/apt-mirrors.txt');if(index!==-1)args[0][index]=${JSON.stringify(mirrorList)};`
-  const recordSpawn = `import childProcess from 'node:child_process';import{syncBuiltinESMExports}from'node:module';import{appendFileSync}from'node:fs';if(['stalled-supervision','controller-crash'].includes(${JSON.stringify(fault)}))appendFileSync(${JSON.stringify(history)},JSON.stringify({phase:'controller',pid:process.pid})+'\\n');const original=childProcess.spawn;childProcess.spawn=function(command,...args){if(command==='timeout'&&args[0].includes('cairn-native-apt-owner')){${redirectMirrorList}}const child=original.call(this,command,...args);if(command==='apt-get')appendFileSync(${JSON.stringify(history)},JSON.stringify({phase:'apt-spawn',pid:process.pid})+'\\n');if(command==='timeout'&&args[0].includes('cairn-native-apt-owner'))appendFileSync(${JSON.stringify(history)},JSON.stringify({phase:'owner-limit',pid:process.pid,limit:args[0].find(value=>/^[0-9.]+s$/.test(value))})+'\\n');return child};const originalSync=childProcess.spawnSync;childProcess.spawnSync=function(command,...args){const result=originalSync.call(this,command,...args);if(${JSON.stringify(fault)}==='stalled-supervision'&&command==='/usr/bin/printf'&&args[0].some(value=>value.includes('event=apt-start')))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5000);return result};syncBuiltinESMExports();`
+  const recordSpawn = `
+import childProcess from 'node:child_process'
+import { appendFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+
+const fault = ${JSON.stringify(fault)}
+const record = call => appendFileSync(${JSON.stringify(history)}, JSON.stringify(call) + '\\n')
+if (['stalled-supervision', 'controller-crash'].includes(fault))
+  record({ phase: 'controller', pid: process.pid })
+
+const spawn = childProcess.spawn
+childProcess.spawn = function (command, args, ...options) {
+  const startsOwner = command === 'timeout' && args.includes('cairn-native-apt-owner')
+  if (startsOwner) {
+    // Redirect the production mirror path regardless of the runner settings
+    // under test. Even a regressed runner gate must never edit the host file.
+    const index = args.indexOf('/etc/apt/apt-mirrors.txt')
+    if (index !== -1)
+      args[index] = ${JSON.stringify(mirrorList)}
+  }
+
+  const child = spawn.call(this, command, args, ...options)
+  if (command === 'apt-get')
+    record({ phase: 'apt-spawn', pid: process.pid })
+  if (startsOwner && ${recordOwnerLimits})
+    record({ phase: 'owner-limit', pid: process.pid, limit: args.find(value => /^[0-9.]+s$/.test(value)) })
+  return child
+}
+
+const spawnSync = childProcess.spawnSync
+childProcess.spawnSync = function (command, args, ...options) {
+  const result = spawnSync.call(this, command, args, ...options)
+  if (fault === 'stalled-supervision' && command === '/usr/bin/printf' && args.some(value => value.includes('event=apt-start')))
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000)
+  return result
+}
+syncBuiltinESMExports()
+`
   const fixture = `#!${process.execPath}
 const { spawn, spawnSync } = require('node:child_process')
 const { appendFileSync, readFileSync } = require('node:fs')
@@ -101,9 +136,8 @@ if (phase === 'update' && fault === 'slow-update')
 if (phase === 'entry' && fault === 'delayed-entry') {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150)
   appendFileSync(${JSON.stringify(history)}, JSON.stringify({ phase: 'entry-resumed', pid: process.pid }) + '\\n')
-  args.splice(args.indexOf(process.execPath) + 1, 0, '--import', ${JSON.stringify(`data:text/javascript,${encodeURIComponent(recordSpawn)}`)})
 }
-if (phase === 'entry' && (['stalled-supervision', 'controller-crash'].includes(fault) || ${recordOwnerLimits || runnerEnvironment === 'github-hosted'}))
+if (phase === 'entry')
   args.splice(args.indexOf(process.execPath) + 1, 0, '--import', ${JSON.stringify(`data:text/javascript,${encodeURIComponent(recordSpawn)}`)})
 if (phase === 'entry' && ['closure-marker-failure', 'fail-update-without-closure'].includes(fault))
   appendFileSync(args.at(-1) + '.update.closed', 'not a closure receipt')
