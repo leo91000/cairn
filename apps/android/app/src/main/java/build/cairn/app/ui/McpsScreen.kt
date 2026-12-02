@@ -556,7 +556,7 @@ internal fun attentionReason(item: Mcp): String =
         McpHealth.UNTESTED -> "Testez la connexion pour découvrir ses outils."
         McpHealth.CREDENTIALS -> credentialsReason(item)
         else ->
-            item.error.ifBlank { "La connexion a échoué." } +
+            oauthSignInReason(item, "La connexion a échoué.") +
                 (item.checkedAt?.let { " · ${relativeStamp(it)}" } ?: "")
     }
 

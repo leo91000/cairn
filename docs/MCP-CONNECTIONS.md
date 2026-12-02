@@ -114,6 +114,19 @@ Public clients and `client_secret_post` confidential clients are supported.
 Providers requiring another client authentication method need an adapter or
 additional implementation. Legacy HTTP+SSE endpoints are not supported.
 
+For the official [Slack MCP server](https://docs.slack.dev/ai/slack-mcp-server/),
+use `https://mcp.slack.com/mcp`. Prepare an internal or Marketplace-published
+Slack app that allows S256 PKCE before signing in. Cairn sends PKCE parameters
+on every sign-in. Enabling PKCE marks the Slack app as a public OAuth client
+and requires Slack Support to undo. Check the impact on an existing app before
+changing this setting. [Slack PKCE setup](https://docs.slack.dev/authentication/using-pkce/#enabling-pkce)
+
+In the Slack app, turn on **Slack Model Context Protocol (MCP) Server** under
+**Agents**. Under **OAuth & Permissions**, add the user scopes you need and
+register Cairn's callback URL. Obtain workspace approval if required. Enter
+the app's Client ID and the same user scopes in Cairn. If Slack requires a
+Client Secret for that PKCE-enabled app, enter it as well.
+
 OAuth uses PKCE, a ten-minute, single-use state bound to the signed-in Cairn account, issuer validation, and refresh tokens when supplied by the provider.
 Concurrent calls share serialized refresh handling. Reconnect starts fresh
 consent; cancelling it leaves the connection requiring sign-in.

@@ -692,7 +692,7 @@ private fun Overview(
                         )
                     McpHealth.UNTESTED -> "Testez la connexion pour découvrir ses outils."
                     McpHealth.CREDENTIALS -> credentialsReason(connection)
-                    else -> connection.error.ifBlank { "La dernière vérification a échoué." }
+                    else -> oauthSignInReason(connection, "La dernière vérification a échoué.")
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = content,
@@ -1104,19 +1104,23 @@ private fun SignInSection(
             }
             if (dirty) Note("Enregistrez d’abord vos modifications.")
         }
-        Text(
-            "Client OAuth et scopes · automatiques si vides",
-            style = MaterialTheme.typography.titleSmall,
-        )
+        val slackEndpoint = isSlackMcpEndpoint(draft.url)
+        val scopesHint =
+            if (slackEndpoint) "identifiant et scopes Slack requis"
+            else "automatiques si pris en charge"
+        Text("Client OAuth et scopes · $scopesHint", style = MaterialTheme.typography.titleSmall)
         Field(
-            "Identifiant du client (facultatif)",
+            if (slackEndpoint) "Identifiant du client Slack (requis)"
+            else "Identifiant du client (facultatif)",
             draft.clientId,
             { change(draft.copy(clientId = it)) },
             enabled = !busy,
             keyboardOptions = InputKeyboards.Literal,
         )
         Text(
-            "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni.",
+            if (slackEndpoint) "Utilisez une app Slack qui autorise le MCP et PKCE."
+            else
+                "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1140,7 +1144,7 @@ private fun SignInSection(
                 Text("Conserver le secret enregistré")
             }
         Field(
-            "Scopes (facultatifs, séparés par des espaces)",
+            "Scopes approuvés, séparés par des espaces",
             draft.scopes,
             { change(draft.copy(scopes = it)) },
             enabled = !busy,
