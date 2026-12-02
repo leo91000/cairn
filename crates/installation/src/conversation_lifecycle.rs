@@ -684,7 +684,7 @@ pub(crate) fn has_retained_session_restart(
     Ok(retained_session_restart(db, run)?.is_some())
 }
 
-/// Keep queued work pending until the owning node has reported usable inventory.
+/// Reply polling can wait briefly for the first conclusive inventory.
 pub(crate) fn retained_session_verification_pending(
     db: &Db<'_>,
     chat: &Conversation,
@@ -700,6 +700,62 @@ pub(crate) fn retained_session_verification_pending(
         return Ok(false);
     };
     crate::nodes::disk_capacity::retained_inventory_pending(db, &node, run["finishedAt"].as_i64())
+}
+
+fn queued_plugin_inventory_key(chat_id: &str) -> String {
+    format!("plugin-retained-inventory:{chat_id}")
+}
+
+pub(crate) fn record_queued_plugin_inventory_wait(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+) -> Result<()> {
+    db.set(
+        &queued_plugin_inventory_key(chat_id),
+        &json!({ "runId": run["id"], "finishedAt": run["finishedAt"] }),
+        Some(now() + 86_400_000),
+    )
+}
+
+pub(crate) fn clear_queued_plugin_inventory_wait(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    db.delete(&queued_plugin_inventory_key(chat_id))
+}
+
+/// Keep the stopped turn intact until the inventory wait settles. A verified
+/// workspace turns the temporary wait into the ordinary explicit restart pause.
+pub(crate) fn queued_plugin_input_waits_for_inventory(
+    db: &Db<'_>,
+    chat: &Conversation,
+    message_id: &str,
+    starting_turn: bool,
+) -> Result<bool> {
+    let Some(wait) = db.kv(&queued_plugin_inventory_key(&chat.id))? else {
+        return Ok(false);
+    };
+    if db.plugin_delivery(message_id)?.is_none() {
+        return Ok(false);
+    }
+    let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
+    if let Some(run) = active_session_restart_run(chat, run.as_ref())
+        .filter(|run| run["id"] == wait["runId"] && run["finishedAt"] == wait["finishedAt"])
+    {
+        if retained_session_restart(db, run)?.is_some() {
+            crate::chats::pause_in(db, &chat.id, true)?;
+            db.set_retained_plugin_offer_pause(&chat.id, run, true)?;
+            clear_queued_plugin_inventory_wait(db, &chat.id)?;
+            return Ok(true);
+        }
+        if retained_session_verification_pending(db, chat, run)? {
+            return Ok(true);
+        }
+    }
+    // Keep an expired observation through snapshot preparation. A report that
+    // arrives before the launch transaction can still resolve the wait.
+    if starting_turn {
+        clear_queued_plugin_inventory_wait(db, &chat.id)?;
+    }
+    Ok(false)
 }
 
 enum SessionRestart {

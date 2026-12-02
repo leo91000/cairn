@@ -106,29 +106,8 @@ fn held_by_pause(chat: &Conversation, is_question: bool) -> bool {
         && (chat.session_restart_requested || chat.environment_state.is_some() || !is_question)
 }
 
-fn held_by_retained_restart(
-    db: &Db<'_>,
-    chat: &Conversation,
-    run: &Value,
-    provider: &str,
-) -> Result<bool> {
-    if !matches!(provider, "" | "codex") {
-        return Ok(false);
-    }
-    // Until the controller verifies or rules out recovery, claiming a message
-    // in the same engine could overwrite the run failure that permits it.
-    Ok(
-        crate::conversation_lifecycle::has_retained_session_restart(db, chat, Some(run))?
-            || crate::conversation_lifecycle::retained_session_verification_pending(db, chat, run)?,
-    )
-}
-
 /// Requeues messages left sending by an interrupted turn and returns the next one.
-pub(super) fn next_queued(
-    db: &Db<'_>,
-    chat_id: &str,
-    run: Option<&Value>,
-) -> Result<Option<Value>> {
+pub(crate) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
     let chat = conversation(db, chat_id)?;
     let mut messages = db.conversation_messages(chat_id)?;
     for message in &mut messages {
@@ -143,9 +122,12 @@ pub(super) fn next_queued(
     }) else {
         return Ok(None);
     };
-    if let Some(run) = run.filter(|run| chat.run_id.as_deref() == Some(text(run, "id")))
-        && held_by_retained_restart(db, &chat, run, &message.provider)?
-    {
+    if crate::conversation_lifecycle::queued_plugin_input_waits_for_inventory(
+        db,
+        &chat,
+        &message.id,
+        false,
+    )? {
         return Ok(None);
     }
     Ok(Some(serde_json::to_value(message)?))
@@ -744,12 +726,21 @@ pub(super) fn launch_turn(
         // this conversation again. Its poll may be behind the scheduler.
         if crate::environment_expiration::pending(db, run_id)?
             || RunCheckpoint::awaiting_native_retirement_in(db, run_id)?
-            || held_by_retained_restart(db, &chat, run, text(&message, "provider"))?
             || (run["status"] == RunStatus::Succeeded
                 && RunCheckpoint::held_deadline_elapsed_in(db, run_id, now())?)
         {
             return Ok(());
         }
+    }
+    if !waking
+        && crate::conversation_lifecycle::queued_plugin_input_waits_for_inventory(
+            db,
+            &chat,
+            text(&message, "id"),
+            true,
+        )?
+    {
+        return Ok(());
     }
     let run = current;
     crate::coding_agent_configuration::freeze_message(db, &mut snapshot, run.as_ref(), &message)?;

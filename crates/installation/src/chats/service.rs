@@ -240,14 +240,11 @@ impl Service {
                 .read(move |db| continuation::holds_queue(db, &waiting_chat, waiting_run.as_ref()))
                 .await?;
             let chat_id = id.clone();
-            let (message, run) = if waiting {
-                (None, run)
+            let message = if waiting {
+                None
             } else {
                 self.store
-                    .transaction(move |db| {
-                        let message = next_queued(db, &chat_id, run.as_ref())?;
-                        Ok((message, run))
-                    })
+                    .transaction(move |db| next_queued(db, &chat_id))
                     .await?
             };
             let message = match message {

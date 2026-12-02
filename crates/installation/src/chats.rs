@@ -1189,6 +1189,8 @@ pub(crate) fn edit_as(
 mod service;
 mod turns;
 
+#[cfg(test)]
+pub(crate) use turns::next_queued;
 use turns::*;
 pub(crate) use turns::{
     returned_key, select_agent, settled, skips_replay, turn_held, turn_returned,
@@ -1261,10 +1263,21 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     if chat.paused
         && !paused
         && let Some(run_id) = &chat.run_id
-        && RunCheckpoint::load_in(db, run_id)?
-            .is_some_and(|saved| saved.required_native_workspace_node.is_some())
     {
-        db.restart_plugin_delivery_window(id, updated_at)?;
+        let held_offer = match db.run(run_id)? {
+            Some(run) if db.retained_plugin_offer_pause(id, &run)? == Some(true) => {
+                db.set_retained_plugin_offer_pause(id, &run, false)?;
+                true
+            }
+            _ => false,
+        };
+        crate::conversation_lifecycle::clear_queued_plugin_inventory_wait(db, id)?;
+        if held_offer
+            || RunCheckpoint::load_in(db, run_id)?
+                .is_some_and(|saved| saved.required_native_workspace_node.is_some())
+        {
+            db.restart_plugin_delivery_window(id, updated_at)?;
+        }
     }
     chat.paused = paused;
     chat.updated_at = updated_at;

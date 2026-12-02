@@ -1079,9 +1079,7 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
     value.is_current().then_some(value)
 }
 
-/// A recent failure can precede its final capacity observation. An older
-/// failure can also outlive a controller version or the first reconnect
-/// heartbeat, which does not include stamped inventory.
+/// Give the node the same bounded inventory window used during native admission.
 pub(crate) fn retained_inventory_pending(
     db: &Db<'_>,
     node: &Value,
@@ -1093,17 +1091,11 @@ pub(crate) fn retained_inventory_pending(
     if finished_at.is_some_and(|at| now().saturating_sub(at) < 2 * super::HEARTBEAT_INTERVAL_MS) {
         return Ok(true);
     }
-    if node["runtimeId"] != super::component_runtime() {
-        return Ok(true);
-    }
     let Some(sample) = observation(node) else {
-        return Ok(true);
+        return Ok(false);
     };
-    if finished_at.is_some_and(|at| sample.captured_at < at) {
-        return Ok(true);
-    }
     Ok(pressure_sample(db, node, &sample)?
-        .is_none_or(|sample| sample.retained_busy_since.is_some()))
+        .is_some_and(|sample| sample.waiting_for_retained_inventory()))
 }
 
 /// Match a retained workspace observation to the released execution that owns it.
