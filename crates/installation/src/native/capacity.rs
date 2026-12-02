@@ -892,14 +892,25 @@ mod tests {
         .unwrap();
         assert!(!sample().workspace_attempts.contains_key(&run));
         super::super::quota::write_retained_owner_fixture(&workload).unwrap();
-        let intact = sample();
-        assert_eq!(intact.workspace_attempts.get(&run), Some(&attempt));
-        assert!(intact.quotas.is_empty());
+        let verify_tree = || {
+            super::super::bases::require_retained_workspace_with(
+                state.path(),
+                &run,
+                &[],
+                super::super::quota::require_retained_owner_record_fixture,
+            )
+        };
+        assert!(verify_tree().is_ok());
+        // The inode record is valid, and the filesystem project remains unassigned.
+        let unassigned = sample();
+        assert!(!unassigned.workspace_attempts.contains_key(&run));
+        assert!(unassigned.quotas.is_empty());
         assert!(
-            super::super::bases::require_retained_workspace(
+            super::super::bases::require_retained_workspace_with(
                 state.path(),
                 &run,
                 &[workload.join("data/workspaces/foreign-mount")],
+                super::super::quota::require_retained_owner_record_fixture,
             )
             .unwrap_err()
             .is_conflict()
