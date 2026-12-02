@@ -927,13 +927,12 @@ impl RunCheckpoint {
         self.retry_receipt_turn()
     }
 
-    pub(super) fn stopped_native_startup_receipt(&self) -> Option<&str> {
+    pub(super) fn retired_native_startup_receipt(&self) -> Option<&str> {
         self.provider_failure_receipt_attempt()?;
         let turn = self.unconfirmed_receipt_turn()?;
-        (self
-            .settled()
-            .is_none_or(|outcome| outcome.status == RunStatus::Cancelled)
-            && self.retained_native_startup_turn() == Some(turn)
+        (self.settled().is_none_or(|outcome| {
+            matches!(outcome.status, RunStatus::Cancelled | RunStatus::Failed)
+        }) && self.retained_native_startup_turn() == Some(turn)
             && self.required_native_workspace_node.is_some()
             && self.required_native_workspace_attempt.is_some()
             && self
@@ -952,11 +951,11 @@ impl RunCheckpoint {
         self.record_matching_retry_receipt(receipt)
     }
 
-    pub(super) fn record_stopped_native_startup_receipt(
+    pub(super) fn record_retired_native_startup_receipt(
         &mut self,
         receipt: &crate::background_jobs::controller::TurnReceipt,
     ) -> bool {
-        if self.stopped_native_startup_receipt() != Some(receipt.turn_id.as_str()) {
+        if self.retired_native_startup_receipt() != Some(receipt.turn_id.as_str()) {
             return false;
         }
         self.record_matching_retry_receipt(receipt)

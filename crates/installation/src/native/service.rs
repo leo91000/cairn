@@ -293,21 +293,28 @@ async fn settle_output(
     }
 }
 
-async fn settle_environment_driver(
-    mut task: tokio::task::JoinHandle<()>,
-    retain_guarded_turn: bool,
-) {
-    // The unit is stopped. Allow its authenticated frames to be drained before
-    // discarding the only live owner of the guarded turn receipt.
-    if retain_guarded_turn
-        && tokio::time::timeout(Duration::from_secs(3), &mut task)
-            .await
-            .is_ok()
-    {
-        return;
+#[derive(Default)]
+struct EnvironmentDriver {
+    task: Mutex<Option<(tokio::task::JoinHandle<()>, bool)>>,
+}
+
+impl EnvironmentDriver {
+    async fn finish(&self) {
+        let mut driver = self.task.lock().await;
+        let Some((mut task, guarded)) = driver.take() else {
+            return;
+        };
+        // The unit is stopped. Allow its authenticated frames to be drained
+        // before discarding the only live owner of the guarded turn receipt.
+        if !guarded
+            || tokio::time::timeout(Duration::from_secs(3), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
     }
-    task.abort();
-    let _ = task.await;
 }
 
 fn completion_status(previous: i32, completion: block::Completion) -> (i32, bool) {
@@ -561,6 +568,31 @@ impl Controller {
             tokio::fs::metadata(self.file(id, "log")).await?.len()
         };
         control.finished(id, turn, code, length).await
+    }
+
+    async fn begin_environment_retirement(&self, id: &str, message: &str) {
+        let guarded = self
+            .environments
+            .lock()
+            .await
+            .get(id)
+            .filter(|control| control.retains_guarded_receipt())
+            .cloned();
+        if let Some(control) = guarded {
+            control.stop_accepting_work().await;
+        } else {
+            self.retire_environment(id, message.to_owned()).await;
+        }
+    }
+
+    async fn retire_fenced_environment(
+        &self,
+        id: &str,
+        message: String,
+        driver: &EnvironmentDriver,
+    ) {
+        driver.finish().await;
+        self.retire_environment(id, message).await;
     }
 
     async fn retire_environment(&self, id: &str, message: String) {
@@ -982,6 +1014,8 @@ impl Controller {
             let execution_guard = Arc::new(Mutex::new(()));
             let launch_guard = Arc::new(Mutex::new(()));
             let execution_launch = launch_guard.clone();
+            let driver = Arc::new(EnvironmentDriver::default());
+            let execution_driver = driver.clone();
             let execution_owner = execution_guard.clone().lock_owned().await;
             let execution_controller = controller.clone();
             let execution_id = id.clone();
@@ -1002,6 +1036,7 @@ impl Controller {
                         spare_guard,
                         ready_usage,
                         execution_launch,
+                        execution_driver,
                     )
                     .await
             });
@@ -1023,7 +1058,7 @@ impl Controller {
                 || "Execution environment stopped.".to_owned(),
                 |error| error.message.clone(),
             );
-            controller.retire_environment(&id, message).await;
+            controller.begin_environment_retirement(&id, &message).await;
 
             if result.is_err() {
                 observation.rejected();
@@ -1042,6 +1077,9 @@ impl Controller {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             drop(launch_fence);
+            controller
+                .retire_fenced_environment(&id, message, &driver)
+                .await;
             if let Err(error) =
                 remove_environment_sockets(&controller.state.join("roots").join(&id)).await
             {
@@ -1691,6 +1729,7 @@ impl Controller {
         spare_guard: Option<disk::StorageGuard>,
         ready_usage: Option<(u64, std::time::Instant)>,
         launch_guard: Arc<Mutex<()>>,
+        driver: Arc<EnvironmentDriver>,
     ) -> Result<i32> {
         let trace = observation.trace();
         let root = workspace::directory(&self.state, text(plan, "runId"))?;
@@ -2082,8 +2121,7 @@ impl Controller {
             drop(launch_fence);
             return Err(error);
         }
-        drop(launch_fence);
-        let environment_task = if let Some((listener, control, uid)) = environment {
+        if let Some((listener, control, uid)) = environment {
             let controller = self.clone();
             let id = id.to_owned();
             let plan = plan.clone();
@@ -2098,10 +2136,9 @@ impl Controller {
                     stop.cancel();
                 }
             });
-            Some((task, retain_guarded_turn))
-        } else {
-            None
-        };
+            *driver.task.lock().await = Some((task, retain_guarded_turn));
+        }
+        drop(launch_fence);
         // The submission has settled; coding-engine readiness and first
         // output retain their separate protocol observations.
         observation.submitted();
@@ -2225,10 +2262,7 @@ impl Controller {
         };
         systemd::stop(id).await?;
         stop.cancel();
-        if let Some((task, retain_guarded_turn)) = environment_task {
-            settle_environment_driver(task, retain_guarded_turn).await;
-        }
-        self.retire_environment(id, "Execution environment stopped.".into())
+        self.retire_fenced_environment(id, "Execution environment stopped.".into(), &driver)
             .await;
         let mounted = { self.mounted.lock().await.get(text(&plan, "runId")).cloned() };
         let consumer_result = if let Some(mounted) = mounted {

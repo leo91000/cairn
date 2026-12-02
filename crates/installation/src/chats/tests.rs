@@ -1221,6 +1221,41 @@ async fn wait_for_retained_steering_cleanup(service: &Service) {
 }
 
 #[tokio::test]
+async fn unpausing_during_native_retirement_does_not_return_the_guarded_input() {
+    let root = tempfile::tempdir().unwrap();
+    let service = retained_steering_fixture(root.path(), true).await;
+    service
+        .store
+        .change_run(
+            "run",
+            crate::runs::RunChanges {
+                status: Some(RunStatus::Cancelled),
+                recovery_pending: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    service
+        .store
+        .transaction(|db| {
+            let run = db.run("run")?.unwrap();
+            assert!(RunCheckpoint::retained_codex_replay_refused_in(db, &run)?);
+            pause_in(db, "chat", false)?;
+            assert!(!conversation(db, "chat")?.paused);
+            assert!(!turn_returned(db, "run")?);
+            assert_eq!(
+                find_message(db, "chat", "initial")?.unwrap().status,
+                MessageStatus::Sending
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
     for sqlite_already_settled in [false, true] {
         let root = tempfile::tempdir().unwrap();

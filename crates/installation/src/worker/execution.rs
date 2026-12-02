@@ -345,14 +345,14 @@ pub(super) async fn read_provider_failure_receipt(
     .ok()?
 }
 
-/// A stopped guarded turn may keep its confirmed proof for a later explicit retry.
+/// Read guarded startup proof once the exact controller attempt has retired.
 /// This reads the exact receipt without closing, starting or scheduling work.
-pub(super) async fn read_stopped_native_startup_receipt(
+pub(super) async fn read_retired_native_startup_receipt(
     s: &Service,
     run_id: &str,
     saved: &RunCheckpoint,
 ) -> Option<crate::background_jobs::controller::TurnReceipt> {
-    let turn = saved.stopped_native_startup_receipt()?;
+    let turn = saved.retired_native_startup_receipt()?;
     let receipt = tokio::select! {
         () = s.shutdown.cancelled() => return None,
         result = tokio::time::timeout(
@@ -732,26 +732,12 @@ pub(super) async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> 
         .await
         .is_ok()
     {
-        // The retiring node can seal the receipt during Stop. The run is still
-        // cancelled, so retain the proof only for a later explicit retry.
+        // Fencing can seal a receipt that was still pending when recovery began.
         let saved = checkpoint.snapshot().await;
-        if saved.stopped_native_startup_receipt().is_some()
-            && s.store
-                .run_state(run_id)
-                .await?
-                .cancel_requested_at
-                .is_some()
-            && let Some(receipt) = read_stopped_native_startup_receipt(s, run_id, &saved).await
-        {
-            let id = run_id.to_owned();
+        if let Some(receipt) = read_retired_native_startup_receipt(s, run_id, &saved).await {
             checkpoint
-                .decide(move |current, db| {
-                    if db
-                        .run_state(&id)?
-                        .is_some_and(|state| state.cancel_requested_at.is_some())
-                    {
-                        current.record_stopped_native_startup_receipt(&receipt);
-                    }
+                .decide(move |current, _| {
+                    current.record_retired_native_startup_receipt(&receipt);
                     Ok(())
                 })
                 .await?;

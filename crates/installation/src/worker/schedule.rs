@@ -1273,11 +1273,9 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
     if !recovery::same_execution(current.as_ref(), expected_fenced.as_ref()) {
         return Ok(false);
     }
-    let current_state = s.store.run_state(run_id).await?;
-    if current_state.cancel_requested_at.is_some()
-        && let Some(saved) = current.as_ref()
+    if let Some(saved) = current.as_ref()
         && let Some(receipt) =
-            super::execution::read_stopped_native_startup_receipt(s, run_id, saved).await
+            super::execution::read_retired_native_startup_receipt(s, run_id, saved).await
     {
         let id = run_id.to_owned();
         let expected = expected_fenced.clone();
@@ -1287,10 +1285,7 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
                     return Ok(());
                 };
                 if recovery::same_execution(Some(&current), expected.as_ref())
-                    && db
-                        .run_state(&id)?
-                        .is_some_and(|state| state.cancel_requested_at.is_some())
-                    && current.record_stopped_native_startup_receipt(&receipt)
+                    && current.record_retired_native_startup_receipt(&receipt)
                 {
                     current.store_in(db, &id)?;
                 }
@@ -1298,6 +1293,11 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
             })
             .await?;
     }
+    let current = RunCheckpoint::load(&s.store, run_id).await?;
+    if !recovery::same_execution(current.as_ref(), expected_fenced.as_ref()) {
+        return Ok(false);
+    }
+    let current_state = s.store.run_state(run_id).await?;
     let current_run = s.store.run(run_id).await?;
     let cannot_replay_after_fence = recovery_cannot_replay(
         current.as_ref(),

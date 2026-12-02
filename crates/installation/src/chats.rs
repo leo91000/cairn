@@ -1276,7 +1276,10 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
         && let Some(run_id) = &chat.run_id
         && let Some(run) = db.run(run_id)?
     {
-        settle_unconfirmed_retained_input(db, id, &run)?;
+        // Recovery can still confirm the guarded input on the retiring node.
+        if run["recoveryPending"] != true {
+            settle_unconfirmed_retained_input(db, id, &run)?;
+        }
         let held_offer = db.retained_plugin_offer_pause(id, &run)? == Some(true);
         let awaiting_inventory =
             crate::conversation_lifecycle::resume_queued_plugin_inventory(db, id, &run)?;

@@ -1624,6 +1624,15 @@ async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
 
 #[tokio::test]
 async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manual_retry() {
+    verify_guarded_startup_receipt_after_fence(true).await;
+}
+
+#[tokio::test]
+async fn ordinary_native_retirement_preserves_a_startup_receipt_sealed_during_fencing() {
+    verify_guarded_startup_receipt_after_fence(false).await;
+}
+
+async fn verify_guarded_startup_receipt_after_fence(cancelled: bool) {
     use axum::{
         Json, Router,
         extract::Path,
@@ -1654,7 +1663,7 @@ async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manu
             }))
             .route("/runs/{attempt}", delete(move |Path(attempt): Path<String>| async move {
                 finished.store(true, Ordering::Release);
-                Json(json!({"NativeStartFenced": {"attemptId": attempt}}))
+                Json(json!({"NativeStartMaterialized": {"attemptId": attempt}}))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1667,7 +1676,7 @@ async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manu
                 crate::runs::RunChanges {
                     status: Some(RunStatus::Running),
                     trigger: Some("chat".into()),
-                    cancel_requested_at: Some(Some(now())),
+                    cancel_requested_at: Some(cancelled.then(now)),
                     recovery_pending: Some(restarting),
                     boundary: Some(json!({"chatExecution": {"messageId": "guarded-input"}})),
                     ..Default::default()
@@ -1683,6 +1692,7 @@ async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manu
         let saved = RunCheckpoint::from_value(json!({
             "prepared": {"backend": "native", "isolated": true},
             "runnerId": attempt, "retainedNativeCodexTurn": turn, "providerFailureAttempt": attempt,
+            "retainedNativeStartAttempt": attempt,
             "launched": true, "launchedTurn": "guarded-input",
             "requiredNativeWorkspaceNode": "fixture-node", "requiredNativeWorkspaceAttempt": crate::config::id(),
             "providerFailed": true, "lastError": cause.message, "retryCause": cause, "remainingMs": null,
@@ -1698,14 +1708,21 @@ async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manu
                 run.clone(),
                 saved,
             );
-            let cancel = CancellationToken::new();
-            cancel.cancel();
-            super::super::execution::reconcile(&service, &checkpoint, &cancel)
-                .await
-                .unwrap();
+            if cancelled {
+                let cancel = CancellationToken::new();
+                cancel.cancel();
+                super::super::execution::reconcile(&service, &checkpoint, &cancel)
+                    .await
+                    .unwrap();
+            }
+            let status = if cancelled {
+                RunStatus::Cancelled
+            } else {
+                RunStatus::Failed
+            };
             checkpoint
                 .update(|saved| {
-                    saved.settled = Some(Some(Settled::failure(RunStatus::Cancelled, "Stopped")));
+                    saved.settled = Some(Some(Settled::failure(status, "Fixture completed.")));
                 })
                 .await
                 .unwrap();
@@ -1728,9 +1745,6 @@ async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manu
                 .unwrap();
         }
 
-        let state = service.store.run_state(&run).await.unwrap();
-        assert_eq!(state.status, RunStatus::Cancelled);
-        assert!(state.retry.is_none());
         let saved = RunCheckpoint::load(&service.store, &run)
             .await
             .unwrap()
@@ -1743,6 +1757,16 @@ async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manu
             Some(attempt.as_str()),
             "restarting: {restarting}"
         );
+        let state = service.store.run_state(&run).await.unwrap();
+        if cancelled {
+            assert_eq!(state.status, RunStatus::Cancelled);
+            assert!(state.retry.is_none());
+        } else if restarting {
+            assert_eq!(state.status, RunStatus::Queued);
+            assert!(state.retry.is_some());
+        } else {
+            assert_eq!(state.status, RunStatus::Failed);
+        }
         server.abort();
     }
 }

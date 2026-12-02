@@ -157,7 +157,12 @@ pub struct Control {
     changed: Arc<Notify>,
     transition: Arc<Mutex<()>>,
     file_refresh: Arc<Mutex<()>>,
-    guarded_receipt_path: Option<Arc<PathBuf>>,
+    guarded_receipt: Option<Arc<GuardedReceipt>>,
+}
+
+struct GuardedReceipt {
+    path: PathBuf,
+    turn: String,
 }
 
 #[derive(Default)]
@@ -252,13 +257,18 @@ impl Control {
 
     pub(crate) fn for_native_plan(plan: serde_json::Value, guarded_receipt_path: PathBuf) -> Self {
         Self {
-            guarded_receipt_path: guarded_codex_turn(&plan).map(|_| Arc::new(guarded_receipt_path)),
+            guarded_receipt: guarded_codex_turn(&plan).map(|turn| {
+                Arc::new(GuardedReceipt {
+                    path: guarded_receipt_path,
+                    turn: turn.into(),
+                })
+            }),
             ..Self::for_plan(plan)
         }
     }
 
     pub(crate) fn retains_guarded_receipt(&self) -> bool {
-        self.guarded_receipt_path.is_some()
+        self.guarded_receipt.is_some()
     }
 
     pub async fn attach(&self, channel: Channel, generation: String) -> Result<()> {
@@ -366,7 +376,11 @@ impl Control {
     /// admitted with a retained-workspace guard.
     async fn guarded_codex_failure_for_stop(&self, expected: Option<&str>) -> Option<TurnReceipt> {
         let state = self.state.lock().await;
-        let turn = state.guarded_codex_turn()?;
+        let turn = self
+            .guarded_receipt
+            .as_ref()
+            .map(|saved| saved.turn.as_str())
+            .or_else(|| state.guarded_codex_turn())?;
         if expected.is_some_and(|expected| expected != turn) {
             return None;
         }
@@ -689,13 +703,13 @@ impl Control {
             }
             return Ok(());
         }
-        if let Some(path) = &self.guarded_receipt_path
+        if let Some(saved) = &self.guarded_receipt
             && code == 1
-            && state.guarded_codex_turn() == Some(turn)
+            && saved.turn == turn
         {
             // A lease can expire while the manager is offline. Try to make the
             // exact receipt durable before publishing the authenticated result.
-            state.guarded_receipt_saved = save_guarded_receipt(path, &receipt).await;
+            state.guarded_receipt_saved = save_guarded_receipt(&saved.path, &receipt).await;
         }
         state.turns.insert(turn.into(), receipt);
         self.changed.notify_waiters();
@@ -782,8 +796,12 @@ impl Control {
         self.fail_with(Error::unavailable(message)).await;
     }
 
-    pub(crate) async fn retire_guarded_turn(&self, message: String) {
+    pub(crate) async fn stop_accepting_work(&self) {
         self.state.lock().await.stopping = true;
+    }
+
+    pub(crate) async fn retire_guarded_turn(&self, message: String) {
+        self.stop_accepting_work().await;
         self.fail(message).await;
     }
 
@@ -797,14 +815,14 @@ impl Control {
         // blocking refresh still writes them. Keep physical teardown behind it.
         let _refresh = self.file_refresh.lock().await;
         let mut state = self.state.lock().await;
-        if let Some(path) = &self.guarded_receipt_path
+        if let Some(saved) = &self.guarded_receipt
             && !state.guarded_receipt_saved
             && let Some(receipt) = state
-                .guarded_codex_turn()
-                .and_then(|turn| state.turns.get(turn))
+                .turns
+                .get(&saved.turn)
                 .filter(|receipt| receipt.code == 1)
         {
-            state.guarded_receipt_saved = save_guarded_receipt(path, receipt).await;
+            state.guarded_receipt_saved = save_guarded_receipt(&saved.path, receipt).await;
         }
         if state.failure.as_ref().is_none_or(Error::is_unavailable) {
             state.failure = Some(error);
@@ -1198,6 +1216,15 @@ mod tests {
                 .code,
             1
         );
+        assert!(
+            stopped_turn_receipt(&path, "attempt", "turn")
+                .await
+                .is_none()
+        );
+
+        control
+            .fail("Fixture environment disconnected.".into())
+            .await;
         assert!(
             stopped_turn_receipt(&path, "attempt", "turn")
                 .await

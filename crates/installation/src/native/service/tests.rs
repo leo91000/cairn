@@ -1187,10 +1187,20 @@ async fn guarded_codex_completion_in_progress_survives_driver_retirement() {
         .await
         .unwrap();
 
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
     let log = controller.log_lock.lock().await;
     let (received, accepted) = tokio::sync::oneshot::channel();
     let driver = tokio::spawn({
-        let (controller, attempt, turn) = (controller.clone(), attempt.clone(), turn.clone());
+        let (controller, attempt, turn, control) = (
+            controller.clone(),
+            attempt.clone(),
+            turn.clone(),
+            control.clone(),
+        );
         async move {
             received.send(()).unwrap();
             controller
@@ -1200,7 +1210,23 @@ async fn guarded_codex_completion_in_progress_survives_driver_retirement() {
         }
     });
     accepted.await.unwrap();
-    let mut retiring = tokio::spawn(settle_environment_driver(driver, true));
+    controller
+        .begin_environment_retirement(&attempt, "Native workload stop must be retried.")
+        .await;
+    assert!(control.read_turn_receipt(&turn).await.unwrap().is_none());
+    assert!(controller.environments.lock().await.contains_key(&attempt));
+
+    let driver = EnvironmentDriver {
+        task: Mutex::new(Some((driver, true))),
+    };
+    let mut retiring = tokio::spawn({
+        let (controller, attempt) = (controller.clone(), attempt.clone());
+        async move {
+            controller
+                .retire_fenced_environment(&attempt, "Native workload stopped.".into(), &driver)
+                .await;
+        }
+    });
     let joining = tokio::time::timeout(Duration::from_millis(100), &mut retiring).await;
     drop(log);
     match joining {
@@ -1208,6 +1234,7 @@ async fn guarded_codex_completion_in_progress_survives_driver_retirement() {
         Err(_) => retiring.await.unwrap(),
     }
 
+    assert!(!controller.environments.lock().await.contains_key(&attempt));
     let receipt = stopped_turn_receipt(&receipt_path, &attempt, &turn)
         .await
         .expect("retirement preserves the completion already accepted by the driver");
