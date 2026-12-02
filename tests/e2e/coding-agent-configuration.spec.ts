@@ -343,34 +343,36 @@ test('the same focused save action stays reachable when a short window puts it i
   }
 })
 
-test('switching between compact save actions preserves the editor position on return', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 360, height: 640 })
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  await page.getByLabel('Context window', { exact: true }).fill('1000000')
-  const editor = page.getByRole('main').locator('.page')
-  const saveButton = page.getByRole('button', { name: 'Save configuration', exact: true })
-  const discard = page.getByRole('button', { name: 'Discard', exact: true })
-  await expect(saveButton).toBeEnabled()
-  await saveButton.focus()
-  await expect(saveButton).toBeFocused()
-  await editor.evaluate((element) => {
-    element.scrollTop = 500
+for (const width of [360, 200]) {
+  test(`switching between compact save actions preserves the editor position at ${width}px`, async ({ page, workspace }) => {
+    await page.setViewportSize({ width, height: 640 })
+    await save(workspace, 'model_context_window = 200000\n')
+    await page.goto(workspacePath('/settings/coding-agents/codex'))
+    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    const editor = page.getByRole('main').locator('.page')
+    const saveButton = page.getByRole('button', { name: 'Save configuration', exact: true })
+    const discard = page.getByRole('button', { name: 'Discard', exact: true })
+    await expect(saveButton).toBeEnabled()
+    await saveButton.focus()
+    await expect(saveButton).toBeFocused()
+    await editor.evaluate((element) => {
+      element.scrollTop = 500
+    })
+
+    await page.setViewportSize({ width, height: 100 })
+    await expect.poll(() => saveButton.evaluate(element => element.closest('.page') !== null)).toBe(true)
+    await expect(saveButton).toBeFocused()
+    await expectUncovered(saveButton)
+    await page.keyboard.press('Shift+Tab')
+    await expect(discard).toBeFocused()
+    await expectUncovered(discard)
+
+    await page.setViewportSize({ width, height: 640 })
+    await expect.poll(() => discard.evaluate(element => element.closest('.page') === null)).toBe(true)
+    await expect(discard).toBeFocused()
+    await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBe(500)
   })
-
-  await page.setViewportSize({ width: 360, height: 100 })
-  await expect.poll(() => saveButton.evaluate(element => element.closest('.page') !== null)).toBe(true)
-  await expect(saveButton).toBeFocused()
-  await expectUncovered(saveButton)
-  await page.keyboard.press('Shift+Tab')
-  await expect(discard).toBeFocused()
-  await expectUncovered(discard)
-
-  await page.setViewportSize({ width: 360, height: 640 })
-  await expect.poll(() => discard.evaluate(element => element.closest('.page') === null)).toBe(true)
-  await expect(discard).toBeFocused()
-  await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBe(500)
-})
+}
 
 test('pressing the exposed part of a setting reset at the scroll edge activates it', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 640 })

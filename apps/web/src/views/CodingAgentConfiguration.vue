@@ -349,17 +349,26 @@ function updateActionsLayout() {
       return
     if (!beside) {
       previouslyFocused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
-      const after = scrollport.scrollTop
       const observation = new AbortController()
-      inlineFocusScroll = {
+      const position = {
         group,
         before,
-        after,
+        after: scrollport.scrollTop,
         observation,
       }
+      inlineFocusScroll = position
+      group.addEventListener('focusin', (event) => {
+        const action = event.target
+        if (!(action instanceof HTMLElement))
+          return
+        // Wrapped actions may need to scroll into view during keyboard navigation.
+        // Measure the position immediately, including when native focus scrolls later.
+        action.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+        position.after = scrollport.scrollTop
+      }, { signal: observation.signal })
       // Remember scrolling in the compact layout before an expansion can clamp it.
       scrollport.addEventListener('scroll', () => {
-        if (!actionsFit() && !atScrollPosition(scrollport, after))
+        if (!actionsFit() && !atScrollPosition(scrollport, position.after))
           takeInlineFocusScroll()
       }, { passive: true, signal: observation.signal })
     }
