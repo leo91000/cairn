@@ -1006,62 +1006,74 @@ async fn resume_releases_later_input_without_replaying_an_unconfirmed_retained_c
         .unwrap();
 }
 
-#[tokio::test]
-async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
+async fn retained_steering_fixture(
+    root: &std::path::Path,
+    paused: bool,
+) -> std::sync::Arc<crate::service::Service> {
     use crate::conversation_writers::{EntryWriter, record_message};
 
+    let service = crate::service::Service::new(crate::common::config(root))
+        .await
+        .unwrap();
+    service
+        .store
+        .transaction(move |db| {
+            db.add_run_fixture(
+                &json!({
+                    "id": "run", "taskId": "chat", "trigger": "chat", "status": "failed",
+                    "startedAt": 1, "finishedAt": 900, "executionBackend": "native",
+                    "nodeId": "native-node", "chatExecution": {"messageId": "initial"},
+                    "snapshot": {"agent": {"provider": "codex"}},
+                }),
+                None,
+            )?;
+            db.save_checkpoint_boundary(
+                "run",
+                &json!({
+                    "launched": true, "launchedTurn": "initial", "startRejected": false,
+                    "requiredNativeWorkspaceNode": "native-node",
+                    "requiredNativeWorkspaceAttempt": crate::config::id(),
+                }),
+            )?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run",
+                "agentId": crate::config::MAIN_AGENT_ID, "paused": paused,
+            }))?;
+            for (id, status, created_at) in [
+                ("initial", "sending", 50),
+                ("steering", "sending", 60),
+                ("later", "queued", 950),
+            ] {
+                db.put_message(&json!({
+                    "id": id, "chatId": "chat", "text": id, "status": status,
+                    "createdAt": created_at,
+                }))?;
+                record_message(
+                    db,
+                    "chat",
+                    id,
+                    &EntryWriter::Person("fixture-person".into()),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+}
+
+#[tokio::test]
+async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
     for sqlite_already_settled in [false, true] {
         let root = tempfile::tempdir().unwrap();
-        let service = crate::service::Service::new(crate::common::config(root.path()))
-            .await
-            .unwrap();
-        service
-            .store
-            .transaction(move |db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "failed",
-                        "startedAt": 1, "finishedAt": 900, "executionBackend": "native",
-                        "nodeId": "native-node", "chatExecution": {"messageId": "initial"},
-                        "snapshot": {"agent": {"provider": "codex"}},
-                    }),
-                    None,
-                )?;
-                db.save_checkpoint_boundary(
-                    "run",
-                    &json!({
-                        "launched": true, "launchedTurn": "initial", "startRejected": false,
-                        "requiredNativeWorkspaceNode": "native-node",
-                        "requiredNativeWorkspaceAttempt": crate::config::id(),
-                    }),
-                )?;
-                db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run",
-                    "agentId": crate::config::MAIN_AGENT_ID, "paused": true,
-                }))?;
-                for (id, status, created_at) in [
-                    ("initial", "sending", 50),
-                    ("steering", "sending", 60),
-                    ("later", "queued", 950),
-                ] {
-                    db.put_message(&json!({
-                        "id": id, "chatId": "chat", "text": id, "status": status,
-                        "createdAt": created_at,
-                    }))?;
-                    record_message(
-                        db,
-                        "chat",
-                        id,
-                        &EntryWriter::Person("fixture-person".into()),
-                    )?;
-                }
-                if sqlite_already_settled {
-                    settle_turn(db, "chat", &db.run("run")?.unwrap())?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let service = retained_steering_fixture(root.path(), true).await;
+        if sqlite_already_settled {
+            service
+                .store
+                .transaction(|db| settle_turn(db, "chat", &db.run("run")?.unwrap()))
+                .await
+                .unwrap();
+        }
 
         let inbox = service.config.data_dir.join("runs/run/chat-input");
         tokio::fs::create_dir_all(&inbox).await.unwrap();
@@ -1085,7 +1097,10 @@ async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
             .await
             .unwrap();
 
-        service.chat_tick(&Default::default()).await.unwrap();
+        service
+            .chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
         assert_eq!(tokio::fs::read(inbox).await.unwrap(), b"[]");
         service
             .store
@@ -1098,6 +1113,77 @@ async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn retained_scheduler_persists_inbox_cleanup_after_write_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let service = retained_steering_fixture(root.path(), false).await;
+    service
+        .store
+        .transaction(|db| {
+            let mut later = find_message(db, "chat", "later")?.unwrap();
+            later.status = MessageStatus::Cancelled;
+            db.save_message(&later)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let inbox = service
+        .config
+        .data_dir
+        .join("runs/run/chat-input/messages.json");
+    // Make the first atomic replacement fail after the database settles.
+    tokio::fs::create_dir_all(&inbox).await.unwrap();
+    assert!(
+        service
+            .chat_tick(&std::collections::HashSet::new())
+            .await
+            .is_err()
+    );
+    service
+        .store
+        .read(|db| {
+            let run = db.run("run")?.unwrap();
+            assert!(settled(db, &run)?);
+            assert!(retained_inbox_cleanup_pending(db, &run)?);
+            assert!(!conversation(db, "chat")?.paused);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    service
+        .store
+        .transaction(|db| {
+            db.put_message(&json!({
+                "id": "followup", "chatId": "chat", "text": "New input",
+                "status": "queued", "createdAt": 951,
+            }))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    tokio::fs::remove_dir(&inbox).await.unwrap();
+    tokio::fs::write(&inbox, br#"[{"id":"steering","text":"old steering"}]"#)
+        .await
+        .unwrap();
+    service
+        .chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(tokio::fs::read(inbox).await.unwrap(), b"[]");
+    service
+        .store
+        .read(|db| {
+            let run = db.run("run")?.unwrap();
+            assert_eq!(run["status"], "failed");
+            assert!(!retained_inbox_cleanup_pending(db, &run)?);
+            assert_eq!(next_queued(db, "chat")?.unwrap()["id"], "followup");
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

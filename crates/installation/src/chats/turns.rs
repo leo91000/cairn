@@ -350,8 +350,18 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
     if run["status"] != ended["status"]
         || run["finishedAt"] != ended["finishedAt"]
         || run["chatExecution"]["messageId"] != ended["chatExecution"]["messageId"]
-        || settled(db, &run)?
     {
+        return Ok(());
+    }
+    if RunCheckpoint::retained_codex_replay_refused_in(db, &run)? {
+        // SQLite settlement alone does not prove that the old inbox was cleared.
+        db.set(
+            &retained_inbox_cleanup_key(&run),
+            &retained_inbox_cleanup_turn(&run),
+            None,
+        )?;
+    }
+    if settled(db, &run)? {
         return Ok(());
     }
     let turn = run["chatExecution"]["messageId"].as_str();
@@ -439,12 +449,6 @@ pub(crate) fn settle_unconfirmed_retained_input(
 ) -> Result<()> {
     if RunCheckpoint::retained_codex_replay_refused_in(db, run)? {
         settle_turn(db, chat_id, run)?;
-        // SQLite settlement alone does not prove that the old inbox was cleared.
-        db.set(
-            &retained_inbox_cleanup_key(run),
-            &retained_inbox_cleanup_turn(run),
-            None,
-        )?;
     }
     Ok(())
 }

@@ -201,10 +201,6 @@ impl Service {
                     .await?;
                 if pending {
                     self.clear_settled_turn_inbox(run).await?;
-                    let ended = run.clone();
-                    self.store
-                        .transaction(move |db| finish_retained_inbox_cleanup(db, &ended))
-                        .await?;
                     continue;
                 }
             }
@@ -290,9 +286,14 @@ impl Service {
             .join(run_id)
             .join("chat-input");
         if tokio::fs::try_exists(&directory).await? {
-            side_questions::publish_inbox(&self.store, run_id, "", &directory, Vec::new()).await?;
+            crate::skills::private_dir(&directory).await?;
+            // The empty inbox must survive a restart before the database releases the turn.
+            crate::native::atomic_write(&directory.join("messages.json"), b"[]").await?;
         }
-        Ok(())
+        let ended = run.clone();
+        self.store
+            .transaction(move |db| finish_retained_inbox_cleanup(db, &ended))
+            .await
     }
 
     /// Conversations with a side question their reply may still receive.
