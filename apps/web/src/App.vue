@@ -160,7 +160,7 @@ function scrollFromConfigurationKey(event: KeyboardEvent) {
     shiftKey,
   } = event
   const arrow = key === 'ArrowUp' || key === 'ArrowDown'
-  const space = key === ' ' && event.target === document.body
+  const space = key === ' ' && !(event.target instanceof HTMLButtonElement)
   const page = key === 'PageUp' || key === 'PageDown' || space
   const boundary = key === 'Home' || key === 'End'
   if (!arrow && !page && !boundary)

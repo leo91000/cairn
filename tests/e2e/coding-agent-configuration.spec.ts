@@ -752,6 +752,30 @@ test('a focused setting stays visible when a detached action row wraps', async (
 test.describe('detached configuration keyboard actions', () => {
   test.use({ viewport: { width: 900, height: 720 }, isMobile: false, hasTouch: false })
 
+  for (const startsDetached of [true, false]) {
+    test(`Tab from draft status follows the actions ${startsDetached ? 'into the editor' : 'below the editor'}`, async ({ page }) => {
+      const tall = { width: 360, height: 640 }
+      const short = { width: 240, height: 180 }
+      await page.setViewportSize(startsDetached ? tall : short)
+      await page.goto(workspacePath('/settings/coding-agents/codex'))
+      await page.getByLabel('Context window', { exact: true }).fill('1000000')
+      const status = page.getByText('Unsaved changes', { exact: true })
+      const discard = page.getByRole('button', { name: 'Discard', exact: true })
+      const saveAction = page.getByRole('button', { name: 'Save configuration', exact: true })
+      const isDetached = () => status.evaluate(element => element.closest('.page') === null)
+      await expect(saveAction).toBeEnabled()
+      await expect.poll(isDetached).toBe(startsDetached)
+      await status.click()
+
+      await page.setViewportSize(startsDetached ? short : tall)
+      await expect.poll(isDetached).toBe(!startsDetached)
+      await page.keyboard.press('Tab')
+      await expect(discard).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(saveAction).toBeFocused()
+    })
+  }
+
   test('PageDown scrolls after clicking status and saving', async ({ page, workspace }) => {
     await save(workspace, 'model_context_window = 200000\n')
     await page.goto(workspacePath('/settings/coding-agents/codex'))
@@ -774,6 +798,12 @@ test.describe('detached configuration keyboard actions', () => {
 
     await status.click()
     await page.keyboard.press('PageDown')
+    await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(500)
+
+    await scrollport.evaluate((element) => {
+      element.scrollTop = 500
+    })
+    await page.keyboard.press('Space')
     await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(500)
 
     await scrollport.evaluate((element) => {
