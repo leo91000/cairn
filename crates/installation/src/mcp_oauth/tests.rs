@@ -150,7 +150,12 @@ fn slack_user_tokens_are_accepted_only_from_the_official_slack_flow() {
     invalid["token_type"] = "Bearer".into();
     assert!(validate_tokens(&server, &discovery, &invalid).is_err());
     let bearer = json!({ "access_token": "fixture-bearer", "token_type": "Bearer" });
-    assert!(validate_tokens(&server, &discovery, &bearer).is_ok());
+    assert!(validate_tokens(&server, &discovery, &bearer).is_err());
+    let mut slack_bearer = bearer.clone();
+    slack_bearer["ok"] = "true".into();
+    assert!(validate_tokens(&server, &discovery, &slack_bearer).is_err());
+    slack_bearer["ok"] = true.into();
+    assert!(validate_tokens(&server, &discovery, &slack_bearer).is_ok());
     invalid = user.clone();
     invalid["expires_in"] = (-1).into();
     assert!(validate_tokens(&server, &discovery, &invalid).is_err());
