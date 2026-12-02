@@ -705,6 +705,7 @@ pub(crate) fn retained_session_verification_pending(
         &node,
         text(run, "id"),
         run["finishedAt"].as_i64(),
+        storage_unavailable_at(&run["storage"]),
     )
 }
 
@@ -979,13 +980,6 @@ fn retained_session_restart(db: &Db<'_>, run: &Value) -> Result<Option<SessionRe
     if storage["waitingFor"] == "integrity" {
         return Ok(None);
     }
-    // A cached directory observation can precede workspace initialization.
-    // Only a newer workspace observation can supersede an earlier missing journal.
-    let unavailable_at = (storage["availability"] == "unavailable").then(|| {
-        storage["availabilityObservedAt"]
-            .as_i64()
-            .unwrap_or(i64::MAX)
-    });
     let node_id = crate::nodes::owner_node(run);
     let Some(node) = db.node_boundary(node_id)? else {
         return Ok(None);
@@ -995,12 +989,21 @@ fn retained_session_restart(db: &Db<'_>, run: &Value) -> Result<Option<SessionRe
         &node,
         text(run, "id"),
         run["environmentExpiredAt"].as_i64().unwrap_or(0),
-        unavailable_at,
+        storage_unavailable_at(storage),
     )?;
     Ok(attempt.map(|attempt| SessionRestart::Retained {
         node: node_id.to_owned(),
         attempt,
     }))
+}
+
+fn storage_unavailable_at(storage: &Value) -> Option<i64> {
+    // Only a newer workspace observation can supersede a missing journal.
+    (storage["availability"] == "unavailable").then(|| {
+        storage["availabilityObservedAt"]
+            .as_i64()
+            .unwrap_or(i64::MAX)
+    })
 }
 
 // Persisted when a native controller interruption left no confirmed session.

@@ -1296,6 +1296,7 @@ mod tests {
         TimeoutMissed,
         HumanInputAfterMissedTimeout,
         LegacyInventory,
+        InventoryPredatesStorageLoss,
         PluginReplayAfterMissedTimeout,
         RetirementAfterMissedTimeout,
         ResolvedBeforeTimeout,
@@ -1320,6 +1321,11 @@ mod tests {
     #[tokio::test]
     async fn a_legacy_stamped_report_cannot_release_an_inventory_wait() {
         assert_inventory_wait(InventoryTiming::LegacyInventory).await;
+    }
+
+    #[tokio::test]
+    async fn a_newer_missing_journal_observation_keeps_inventory_pending() {
+        assert_inventory_wait(InventoryTiming::InventoryPredatesStorageLoss).await;
     }
 
     #[tokio::test]
@@ -1406,6 +1412,7 @@ mod tests {
             InventoryTiming::ResolvedBeforeTimeout
                 | InventoryTiming::RetirementAfterTimelyResolution
                 | InventoryTiming::LegacyInventory
+                | InventoryTiming::InventoryPredatesStorageLoss
         );
         service
             .store
@@ -1449,7 +1456,7 @@ mod tests {
                         "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
                         "stamp": {"bootId": "fixture", "bootMs": 1},
                     });
-                    let run = db.run(&run)?.unwrap();
+                    let mut run = db.run(&run)?.unwrap();
                     let conversation = db.conversation(&chat)?.unwrap();
                     if timing == InventoryTiming::LegacyInventory {
                         crate::nodes::disk_capacity::report(db, &mut node, &report)?;
@@ -1460,6 +1467,32 @@ mod tests {
                         assert!(crate::chats::next_queued(db, &chat)?.is_none());
                         assert!(!db.conversation(&chat)?.unwrap().paused);
                         report["stamp"]["bootMs"] = 2.into();
+                    }
+                    if timing == InventoryTiming::InventoryPredatesStorageLoss {
+                        let run_id = text(&run, "id").to_owned();
+                        let attempt = id();
+                        db.put_attempt_fixture(&json!({
+                            "id": attempt, "runId": run_id, "nodeId": node["id"],
+                            "released": true, "diskMaterialized": true, "createdAt": 1,
+                            "releasedAt": 2,
+                        }))?;
+                        report["capturedAt"] = json!(now() - 1_000);
+                        report["retainedWorkspaceAttempts"] = json!({ (&run_id): attempt });
+                        crate::nodes::disk_capacity::report(db, &mut node, &report)?;
+                        db.put_node_fixture(&node)?;
+                        assert!(crate::conversation_lifecycle::has_retained_session_restart(
+                            db, &conversation, Some(&run),
+                        )?);
+                        db.update_run_boundary(&run_id, &json!({ "storage": {
+                            "availability": "unavailable", "availabilityObservedAt": now() - 500,
+                        }}))?;
+                        run = db.run(&run_id)?.unwrap();
+                        assert!(!crate::conversation_lifecycle::has_retained_session_restart(
+                            db, &conversation, Some(&run),
+                        )?);
+                        assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                        report["stamp"]["bootMs"] = 2.into();
+                        report["capturedAt"] = json!(now());
                     }
                     report["retainedWorkspaceAttempts"] = json!({});
                     crate::nodes::disk_capacity::report(db, &mut node, &report)?;

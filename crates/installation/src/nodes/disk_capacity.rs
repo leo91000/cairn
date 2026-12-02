@@ -1103,6 +1103,7 @@ pub(crate) fn retained_inventory_pending(
     node: &Value,
     run: &str,
     finished_at: Option<i64>,
+    unavailable_at: Option<i64>,
 ) -> Result<bool> {
     if node["revoked"] == true {
         return Ok(false);
@@ -1116,7 +1117,9 @@ pub(crate) fn retained_inventory_pending(
     let Some(sample) = observation(node) else {
         return Ok(true);
     };
-    if finished_at.is_some_and(|at| sample.captured_at < at) {
+    if finished_at.is_some_and(|at| sample.captured_at < at)
+        || unavailable_at.is_some_and(|at| sample.captured_at <= at)
+    {
         return Ok(true);
     }
     Ok(pressure_sample(db, node, &sample)?.is_none_or(|sample| {
@@ -2196,11 +2199,11 @@ mod tests {
                     });
                     report(db, &mut node, &heartbeat_report(&body))?;
                     assert_eq!(
-                        retained_inventory_pending(db, &node, &run, finished_at)?,
+                        retained_inventory_pending(db, &node, &run, finished_at, None)?,
                         expected_for_run
                     );
                     assert_eq!(
-                        retained_inventory_pending(db, &node, &unrelated, finished_at)?,
+                        retained_inventory_pending(db, &node, &unrelated, finished_at, None)?,
                         expected_for_other
                     );
                 }
