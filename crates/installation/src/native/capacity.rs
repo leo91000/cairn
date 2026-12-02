@@ -440,7 +440,8 @@ impl Capacity {
                 owned_bytes,
                 retained_bytes,
                 retained_quota,
-                retained_workspace_attempts,
+                retained_workspace_attempts: (!retained_inventory_busy)
+                    .then_some(retained_workspace_attempts),
                 unverified_retained_workspaces,
                 retained_workspace_inventory_truncated,
                 reclaimable,
@@ -857,7 +858,13 @@ mod tests {
             .await
             .unwrap();
         assert!(sample.retained_bytes[&run] > 0);
-        assert!(!sample.retained_workspace_attempts.contains_key(&run));
+        assert!(
+            !sample
+                .retained_workspace_attempts
+                .as_ref()
+                .unwrap()
+                .contains_key(&run)
+        );
         let storage = crate::file_lock::exclusive(
             &state.path().join("storage.lock"),
             "Background preparation owns storage.",
@@ -871,6 +878,7 @@ mod tests {
         .expect("busy storage must not delay fresh telemetry")
         .unwrap();
         assert!(busy_sample.retained_bytes.is_empty());
+        assert!(busy_sample.retained_workspace_attempts.is_none());
         assert!(busy_sample.retained_inventory_busy);
         assert_eq!(busy_sample.protocol, 1);
         drop(storage);

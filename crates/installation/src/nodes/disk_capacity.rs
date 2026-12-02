@@ -190,8 +190,9 @@ pub(crate) struct Observation {
     pub retained_bytes: HashMap<String, u64>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub retained_quota: HashMap<String, RetainedQuota>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub retained_workspace_attempts: HashMap<String, String>,
+    /// A reported inventory can be empty. Older reports omit it entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_workspace_attempts: Option<HashMap<String, String>>,
     /// Entries the controller could not inspect while it held the inventory lock.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub unverified_retained_workspaces: HashSet<String>,
@@ -322,7 +323,7 @@ pub(super) struct PressureSample {
     #[serde(default)]
     pub retained_quota: HashMap<String, RetainedQuota>,
     #[serde(default)]
-    retained_workspace_attempts: HashMap<String, String>,
+    retained_workspace_attempts: Option<HashMap<String, String>>,
     #[serde(default)]
     unverified_retained_workspaces: HashSet<String>,
     #[serde(default)]
@@ -1034,7 +1035,7 @@ pub(super) fn save_observation(
                 "independentStorageGeneration": sample.independent_storage_generation.take(),
                 "observedFreeBytes": sample.observed_free_bytes.take(),
                 "retainedQuota": std::mem::take(&mut sample.retained_quota),
-                "retainedWorkspaceAttempts": std::mem::take(&mut sample.retained_workspace_attempts),
+                "retainedWorkspaceAttempts": sample.retained_workspace_attempts.take(),
                 "unverifiedRetainedWorkspaces": std::mem::take(&mut sample.unverified_retained_workspaces),
                 "retainedWorkspaceInventoryTruncated": std::mem::take(&mut sample.retained_workspace_inventory_truncated),
                 "reclaimable": std::mem::take(&mut sample.reclaimable),
@@ -1067,7 +1068,7 @@ pub(super) fn save_observation(
     sample.reclaimable.clear();
     sample.observed_free_bytes = None;
     sample.retained_quota.clear();
-    sample.retained_workspace_attempts.clear();
+    sample.retained_workspace_attempts = None;
     sample.unverified_retained_workspaces.clear();
     sample.retained_workspace_inventory_truncated = false;
     sample.measuring_reclaimable = false;
@@ -1119,7 +1120,8 @@ pub(crate) fn retained_inventory_pending(
         return Ok(true);
     }
     Ok(pressure_sample(db, node, &sample)?.is_none_or(|sample| {
-        sample.retained_busy_since.is_some()
+        sample.retained_workspace_attempts.is_none()
+            || sample.retained_busy_since.is_some()
             || sample.retained_workspace_inventory_truncated
             || sample.unverified_retained_workspaces.contains(run)
     }))
@@ -1145,7 +1147,11 @@ pub(crate) fn retained_workspace_attempt(
     let Some(pressure) = pressure_sample(db, node, &sample)? else {
         return Ok(None);
     };
-    let Some(attempt) = pressure.retained_workspace_attempts.get(run) else {
+    let Some(attempt) = pressure
+        .retained_workspace_attempts
+        .as_ref()
+        .and_then(|inventory| inventory.get(run))
+    else {
         return Ok(None);
     };
     let attempts = db.run_attempts(run)?;
@@ -1628,7 +1634,10 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             .is_some_and(|basis| basis.matched_attempts.len() > 4096)
         || sample.retained_bytes.len() > 4096
         || sample.retained_quota.len() > 4096
-        || sample.retained_workspace_attempts.len() > 4096
+        || sample
+            .retained_workspace_attempts
+            .as_ref()
+            .is_some_and(|inventory| inventory.len() > 4096)
         || sample.unverified_retained_workspaces.len() > 4096
         || sample.reclaimable.len() > 4096
         || sample.preparation_bytes.len() > 4096
@@ -2176,6 +2185,7 @@ mod tests {
                             boot_id: "fixture".into(),
                             boot_ms: stamp,
                         }),
+                        retained_workspace_attempts: Some(HashMap::new()),
                         unverified_retained_workspaces: unverified.into_iter().cloned().collect(),
                         retained_workspace_inventory_truncated: truncated,
                         ..Default::default()
@@ -2201,6 +2211,27 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_empty_retained_inventory_survives_the_wire() {
+        let mut wire = serde_json::to_value(Observation::default()).unwrap();
+        let legacy: Observation = serde_json::from_value(wire.clone()).unwrap();
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("retainedWorkspaceAttempts")
+                .is_none()
+        );
+
+        wire["retainedWorkspaceAttempts"] = json!({});
+        let measured: Observation = serde_json::from_value(wire).unwrap();
+        let (growth, details) = split_report(measured).unwrap();
+        assert!(growth.get("retainedWorkspaceAttempts").is_none());
+        assert_eq!(details["retainedWorkspaceAttempts"], json!({}));
+        let heartbeat =
+            heartbeat_report(&json!({"diskGrowth": growth, "nativeDiskCapacity": details}));
+        assert_eq!(heartbeat["retainedWorkspaceAttempts"], json!({}));
+    }
+
+    #[test]
     fn a_negotiated_controller_keeps_protocol_one_disk_growth_compatible() {
         let stamp = PoolStamp {
             boot_id: "boot".into(),
@@ -2213,7 +2244,7 @@ mod tests {
             stamp: Some(stamp.clone()),
             reflink_pool: true,
             reflink_pool_verified: true,
-            retained_workspace_attempts: HashMap::from([("run".into(), "attempt".into())]),
+            retained_workspace_attempts: Some(HashMap::from([("run".into(), "attempt".into())])),
             ..Default::default()
         };
         let (growth, details) = split_report(report).unwrap();

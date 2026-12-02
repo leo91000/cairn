@@ -1293,6 +1293,7 @@ mod tests {
         TimeoutObserved,
         TimeoutMissed,
         HumanInputAfterMissedTimeout,
+        LegacyInventory,
         ResolvedBeforeTimeout,
     }
 
@@ -1309,6 +1310,11 @@ mod tests {
     #[tokio::test]
     async fn human_input_preserves_a_missed_plugin_inventory_timeout() {
         assert_inventory_wait(InventoryTiming::HumanInputAfterMissedTimeout).await;
+    }
+
+    #[tokio::test]
+    async fn a_legacy_stamped_report_cannot_release_an_inventory_wait() {
+        assert_inventory_wait(InventoryTiming::LegacyInventory).await;
     }
 
     #[tokio::test]
@@ -1360,7 +1366,10 @@ mod tests {
         context.event["payload"]["id"] = json!("while-inventory-unavailable");
         let older = submit(&service, &context, &args).await.unwrap();
         let older = text(&older, "messageId").to_owned();
-        let timely = timing == InventoryTiming::ResolvedBeforeTimeout;
+        let timely = matches!(
+            timing,
+            InventoryTiming::ResolvedBeforeTimeout | InventoryTiming::LegacyInventory
+        );
         service
             .store
             .transaction({
@@ -1382,14 +1391,26 @@ mod tests {
                     assert_eq!(db.conversation(&chat)?.unwrap().paused, scheduler_observed_timeout);
 
                     let mut node = db.node_boundary(&node)?.unwrap();
-                    crate::nodes::disk_capacity::report(db, &mut node, &json!({
+                    let mut report = json!({
                         "protocol": 1, "capturedAt": now(),
                         "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
-                        "stamp": {"bootId": "fixture", "bootMs": 1}, "retainedWorkspaceAttempts": {},
-                    }))?;
-                    db.put_node_fixture(&node)?;
+                        "stamp": {"bootId": "fixture", "bootMs": 1},
+                    });
                     let run = db.run(&run)?.unwrap();
                     let conversation = db.conversation(&chat)?.unwrap();
+                    if timing == InventoryTiming::LegacyInventory {
+                        crate::nodes::disk_capacity::report(db, &mut node, &report)?;
+                        db.put_node_fixture(&node)?;
+                        assert!(crate::conversation_lifecycle::retained_session_verification_pending(
+                            db, &conversation, &run,
+                        )?);
+                        assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                        assert!(!db.conversation(&chat)?.unwrap().paused);
+                        report["stamp"]["bootMs"] = 2.into();
+                    }
+                    report["retainedWorkspaceAttempts"] = json!({});
+                    crate::nodes::disk_capacity::report(db, &mut node, &report)?;
+                    db.put_node_fixture(&node)?;
                     assert!(!crate::conversation_lifecycle::retained_session_verification_pending(
                         db, &conversation, &run
                     )?);

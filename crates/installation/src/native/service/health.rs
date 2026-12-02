@@ -154,7 +154,7 @@ impl Controller {
             observation.reclaimable.clear();
             observation.observed_free_bytes = None;
             observation.retained_quota.clear();
-            observation.retained_workspace_attempts.clear();
+            observation.retained_workspace_attempts = None;
             observation.unverified_retained_workspaces.clear();
             observation.retained_workspace_inventory_truncated = false;
             observation.measuring_reclaimable = false;
