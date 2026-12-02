@@ -504,9 +504,10 @@ function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
   // A direct scroll can already have moved the control before its scroll event arrives.
   if (layoutChanged && focused && wasVisible && atScrollPosition(scrollport, previous.scrollTop)) {
     const before = scrollport.scrollTop
+    const visibility = focused instanceof HTMLTextAreaElement ? 'center' : 'whole'
     if (nativeEditor)
       keepNativeEditorCaretVisible(scrollport, nativeEditor)
-    else if (!editorFocusVisible(scrollport, focused, 'whole'))
+    else if (!editorFocusVisible(scrollport, focused, visibility))
       focused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
     if (inlineFocusScroll?.group.contains(focused))
       inlineFocusScroll.after = scrollport.scrollTop

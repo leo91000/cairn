@@ -214,6 +214,39 @@ test('a validation message keeps the focused setting reachable', async ({ page, 
   await expectUncovered(field)
 })
 
+test('resizing preserves reading in a partially visible wrapped setting', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  const instructions = Array.from({ length: 50 }, (_, index) => `Line ${index + 1} of developer instructions`).join('\n')
+  await save(workspace, `developer_instructions = """\n${instructions}\n"""\n`)
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const field = page.locator('textarea[id$="/developer_instructions"]')
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
+  await field.focus()
+  await field.evaluate((element: HTMLTextAreaElement) => {
+    element.setSelectionRange(0, 0)
+    element.scrollTop = Number.parseFloat(getComputedStyle(element).lineHeight) * 10
+    const scrollport = element.closest('.page')!
+    const bottom = scrollport.getBoundingClientRect().top + scrollport.clientTop + scrollport.clientHeight
+    scrollport.scrollTop += element.getBoundingClientRect().top - bottom + 78
+  })
+  const settleLayout = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  const readingPosition = () => field.evaluate((element: HTMLTextAreaElement) => ({
+    outer: element.closest('.page')!.scrollTop,
+    inner: element.scrollTop,
+    caret: element.selectionStart,
+  }))
+  await settleLayout()
+  const before = await readingPosition()
+  expect(before.inner).toBeGreaterThan(0)
+
+  await page.setViewportSize({ width: 360, height: 615 })
+  await settleLayout()
+  await expect(field).toBeFocused()
+  expect(await readingPosition()).toEqual(before)
+})
+
 test('reset all replaces invalid form drafts and can save the engine defaults', async ({ page, workspace }) => {
   await save(workspace, 'model_context_window = 200000\n')
   await page.goto(workspacePath('/settings/coding-agents/codex'))
