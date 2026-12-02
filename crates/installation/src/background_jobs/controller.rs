@@ -295,13 +295,17 @@ impl Control {
         self.state.lock().await.canonical_plan = Some(plan);
     }
 
-    pub(crate) async fn drain_antigravity_stop_to(
+    pub(crate) async fn preserve_stopped_turn(
         &self,
         unstarted: &Path,
         finished: &Path,
         expected: Option<&str>,
     ) {
-        match self.drain_antigravity_stop(expected).await {
+        let stopped = match self.guarded_codex_failure_for_stop(expected).await {
+            Some(receipt) => Some(StoppedTurn::Finished(receipt)),
+            None => self.drain_antigravity_stop(expected).await,
+        };
+        match stopped {
             Some(StoppedTurn::Unstarted(turn)) => record_unstarted_turn(unstarted, &turn).await,
             Some(StoppedTurn::Finished(receipt)) => {
                 if let Ok(bytes) = serde_json::to_vec(&receipt) {
@@ -310,6 +314,26 @@ impl Control {
             }
             None => {}
         }
+    }
+
+    /// A disconnected manager's relay can retire a native attempt before
+    /// recovery reads its sealed failure. Keep the receipt for the exact turn
+    /// admitted with a retained-workspace guard.
+    async fn guarded_codex_failure_for_stop(&self, expected: Option<&str>) -> Option<TurnReceipt> {
+        let state = self.state.lock().await;
+        let plan = state.canonical_plan.as_ref()?;
+        let turn = plan["turnId"].as_str()?;
+        if plan["chat"]["provider"] != "codex"
+            || !plan["requireRetainedWorkspaceAttempt"].is_string()
+            || expected.is_some_and(|expected| expected != turn)
+        {
+            return None;
+        }
+        state
+            .turns
+            .get(turn)
+            .filter(|receipt| receipt.code == 1)
+            .cloned()
     }
 
     /// Keep the controller's output reader alive until it has sealed the

@@ -816,19 +816,20 @@ pub(crate) fn record_queued_plugin_inventory_wait(
     let mut deadline_at = time.saturating_add(RETAINED_PLUGIN_INVENTORY_WAIT_MS);
     let mut message_ids = Vec::new();
     if let Some(wait) = pending_plugin_inventory(db, chat_id)?.filter(|wait| wait.matches(run)) {
-        deadline_at = wait.deadline_at;
         for id in wait.message_ids {
-            if id != message_id
-                && db
-                    .conversation_message(chat_id, &id)?
-                    .is_some_and(|message| {
-                        matches!(
-                            message.status,
-                            MessageStatus::Queued | MessageStatus::Sending
-                        )
-                    })
+            if db
+                .conversation_message(chat_id, &id)?
+                .is_some_and(|message| {
+                    matches!(
+                        message.status,
+                        MessageStatus::Queued | MessageStatus::Sending
+                    )
+                })
             {
-                message_ids.push(id);
+                deadline_at = wait.deadline_at;
+                if id != message_id {
+                    message_ids.push(id);
+                }
             }
         }
     }

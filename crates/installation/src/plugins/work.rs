@@ -1295,6 +1295,7 @@ mod tests {
     enum InventoryTiming {
         TimeoutObserved,
         TimeoutMissed,
+        WithdrawnBeforeTimeout,
         HumanInputAfterMissedTimeout,
         HumanReleaseBeforeFirstSettlement,
         LegacyInventory,
@@ -1325,6 +1326,11 @@ mod tests {
     #[tokio::test]
     async fn late_inventory_cannot_release_a_wait_when_the_scheduler_missed_the_deadline() {
         assert_inventory_wait(InventoryTiming::TimeoutMissed).await;
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_plugin_message_does_not_expire_the_next_inventory_wait() {
+        assert_inventory_wait(InventoryTiming::WithdrawnBeforeTimeout).await;
     }
 
     #[tokio::test]
@@ -1546,6 +1552,45 @@ mod tests {
         context.event["payload"]["id"] = json!("while-inventory-unavailable");
         let older = submit(&service, &context, &args).await.unwrap();
         let older = text(&older, "messageId").to_owned();
+        if timing == InventoryTiming::WithdrawnBeforeTimeout {
+            let key = format!("plugin-retained-inventory:{chat}");
+            // Withdrawal happens while the original inventory request is still open.
+            assert_eq!(
+                service.chat_edit(&chat, &older, None).await.unwrap()["deleted"],
+                true
+            );
+            service
+                .store
+                .transaction({
+                    let (chat, key) = (chat.clone(), key.clone());
+                    move |db| {
+                        let mut wait = db.kv(&key)?.unwrap();
+                        assert!(wait["deadlineAt"].as_i64().unwrap() > now());
+                        wait["deadlineAt"] = json!(now() - 1_000);
+                        db.set(&key, &wait, None)?;
+                        assert!(!db.conversation(&chat)?.unwrap().paused);
+                        assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap();
+            context.event["payload"]["id"] = json!("after-withdrawn-wait-expired");
+            let next = submit(&service, &context, &args).await.unwrap();
+            assert_eq!(next["chatId"], chat);
+            service
+                .store
+                .read(move |db| {
+                    assert!(!db.conversation(&chat)?.unwrap().paused);
+                    let wait = db.kv(&key)?.unwrap();
+                    assert!(wait["deadlineAt"].as_i64().unwrap() > now());
+                    assert_eq!(wait["messageIds"], json!([next["messageId"]]));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            return;
+        }
         let queue_head = earlier.unwrap_or_else(|| older.clone());
         let active = std::collections::HashSet::new();
         if human_release_before_settlement {

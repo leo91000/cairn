@@ -793,11 +793,7 @@ impl Controller {
             let path = self.file(id, UNSTARTED_TURN_FILE);
             if let Some(control) = control {
                 control
-                    .drain_antigravity_stop_to(
-                        &path,
-                        &self.file(id, STOPPED_TURN_RECEIPT_FILE),
-                        turn,
-                    )
+                    .preserve_stopped_turn(&path, &self.file(id, STOPPED_TURN_RECEIPT_FILE), turn)
                     .await;
             } else if unregistered && let Ok(plan) = self.plan(id).await {
                 record_unregistered_turn(&path, &plan, turn).await;

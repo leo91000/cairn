@@ -1427,10 +1427,7 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                     },
                 );
                 assert_eq!(status("unclaimed")?, MessageStatus::Queued);
-                assert_eq!(
-                    status("agent-steering")?,
-                    if legacy_settled { MessageStatus::Queued } else { MessageStatus::Cancelled },
-                );
+                assert_eq!(status("agent-steering")?, MessageStatus::Cancelled);
                 assert_eq!(status("incompatible")?, MessageStatus::Queued);
                 assert_eq!(status("later_steering")?, MessageStatus::Queued);
                 assert_eq!(db.kv(&settled_key(&run))?, Some(run["finishedAt"].clone()));
@@ -1438,6 +1435,8 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                 assert!(conversation(db, "chat")?.paused);
                 assert!(next_queued(db, "chat")?.is_none());
                 assert!(!conversation(db, "chat")?.session_restart_requested);
+                pause_in(db, "chat", false)?;
+                assert_eq!(next_queued(db, "chat")?.unwrap()["id"], "unclaimed");
                 Ok(())
             })
             .await
