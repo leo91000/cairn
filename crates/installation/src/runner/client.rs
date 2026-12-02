@@ -476,15 +476,11 @@ impl Controller {
                             None => tokio::time::sleep(delay).await,
                         }
                     }
-                    if retained {
-                        return self.observe_retained_turn_start(url).await;
+                    if retained || drain.is_some_and(CancellationToken::is_cancelled) {
+                        return self.observe_turn_start_with_retry(url).await;
                     }
                     let observation = self.observe_turn_start(url, native);
-                    if drain.is_some_and(CancellationToken::is_cancelled) {
-                        tokio::time::timeout(ANTIGRAVITY_STOP_READ_TIMEOUT, observation)
-                            .await
-                            .unwrap_or(Ok(TurnStart::Unavailable))
-                    } else if let Some(stop) = drain {
+                    if let Some(stop) = drain {
                         // Stop can publish a receipt while the outstanding GET is stalled.
                         tokio::select! {
                             biased;
@@ -533,10 +529,9 @@ impl Controller {
         }
     }
 
-    async fn observe_retained_turn_start(&self, url: &str) -> Result<TurnStart> {
-        // The retained relay has no local Stop signal. An in-flight request
-        // can stall across Stop, so look again while allowing a healthy slow
-        // request to use its original deadline.
+    async fn observe_turn_start_with_retry(&self, url: &str) -> Result<TurnStart> {
+        // A request can stall across Stop. Look for a newly published receipt
+        // while allowing a healthy slow request to use its original deadline.
         let supplemental = async {
             tokio::time::sleep(ANTIGRAVITY_STOP_READ_TIMEOUT).await;
             loop {
@@ -2285,6 +2280,15 @@ mod physical_result_tests {
     }
 
     #[tokio::test]
+    async fn native_antigravity_drain_accepts_a_slow_healthy_receipt() {
+        observe_native_antigravity_stop(StopReceiptFixture {
+            slow_receipt_headers: true,
+            ..Default::default()
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn native_antigravity_drain_survives_terminal_reply_before_stopped_receipt() {
         observe_native_antigravity_stop(StopReceiptFixture {
             terminal_before_receipt: true,
@@ -2365,6 +2369,7 @@ mod physical_result_tests {
     struct StopReceiptFixture {
         stalled_body: bool,
         stalled_headers: bool,
+        slow_receipt_headers: bool,
         terminal_before_receipt: bool,
         retained_relay: bool,
         truncated_receipt: bool,
@@ -2380,11 +2385,17 @@ mod physical_result_tests {
         let observed = Arc::new(AtomicBool::new(false));
         let truncate_first_receipt = Arc::new(AtomicBool::new(fixture.truncated_receipt));
         let stopping = fence_at.clone();
+        let fence_delay = if fixture.slow_receipt_headers {
+            500
+        } else {
+            1200
+        };
         let app = Router::new()
             .route(
                 "/runs/{attempt}",
                 post(|| async { StatusCode::OK }).delete(move || async move {
-                    *stopping.lock().unwrap() = Some(Instant::now() + Duration::from_millis(1200));
+                    *stopping.lock().unwrap() =
+                        Some(Instant::now() + Duration::from_millis(fence_delay));
                     StatusCode::OK
                 }),
             )
@@ -2396,6 +2407,9 @@ mod physical_result_tests {
                     move || async move {
                         let fenced_at = *fence_at.lock().unwrap();
                         if fenced_at.is_some_and(|at| Instant::now() >= at) {
+                            if fixture.slow_receipt_headers {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
                             if truncate_first_receipt.swap(false, Ordering::Relaxed) {
                                 let body = Body::from_stream(futures_util::stream::unfold(
                                     false,
