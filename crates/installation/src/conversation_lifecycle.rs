@@ -673,9 +673,28 @@ pub(crate) fn can_request_new_session(
     Ok(session_restart(db, chat, run)?.is_some())
 }
 
+// A reply can wait for a verified workspace while the failed turn settles.
+pub(crate) fn has_retained_session_restart(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+) -> Result<bool> {
+    let Some(run) = active_session_restart_run(chat, run) else {
+        return Ok(false);
+    };
+    Ok(retained_session_restart(db, run)?.is_some())
+}
+
 enum SessionRestart {
     Restored,
     Retained { node: String, attempt: String },
+}
+
+fn active_session_restart_run<'run>(
+    chat: &Conversation,
+    run: Option<&'run Value>,
+) -> Option<&'run Value> {
+    run.filter(|_| chat.lifecycle == Lifecycle::Active && !chat.session_restart_requested)
 }
 
 fn session_restart(
@@ -683,9 +702,7 @@ fn session_restart(
     chat: &Conversation,
     run: Option<&Value>,
 ) -> Result<Option<SessionRestart>> {
-    let Some(run) =
-        run.filter(|_| chat.lifecycle == Lifecycle::Active && !chat.session_restart_requested)
-    else {
+    let Some(run) = active_session_restart_run(chat, run) else {
         return Ok(None);
     };
     if !run["restoredAt"].is_null()
@@ -696,10 +713,15 @@ fn session_restart(
     {
         return Ok(Some(SessionRestart::Restored));
     }
-    if !retained_codex_restart_candidate(db, run)?
-        || run["recoveryPending"] == true
-        || (db.has_pending_messages(&chat.id)? && !crate::chats::settled(db, run)?)
-    {
+    let restart = retained_session_restart(db, run)?;
+    if restart.is_some() && db.has_pending_messages(&chat.id)? && !crate::chats::settled(db, run)? {
+        return Ok(None);
+    }
+    Ok(restart)
+}
+
+fn retained_session_restart(db: &Db<'_>, run: &Value) -> Result<Option<SessionRestart>> {
+    if !retained_codex_restart_candidate(db, run)? || run["recoveryPending"] == true {
         return Ok(None);
     }
 
@@ -731,7 +753,7 @@ fn session_restart(
     }))
 }
 
-pub(crate) fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {
+fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {
     if !matches!(
         RunStatus::of(run),
         Some(RunStatus::Failed | RunStatus::Interrupted)

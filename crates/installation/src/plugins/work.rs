@@ -778,11 +778,9 @@ fn delivery_message_pending(db: &Db<'_>, delivery: &Delivery) -> Result<bool> {
         .exists(rusqlite::params![delivery.chat_id, delivery.id])?)
 }
 
-fn awaiting_retained_restart(db: &Db<'_>, run: Option<&Value>) -> Result<bool> {
-    let Some(run) = run else {
-        return Ok(false);
-    };
-    crate::conversation_lifecycle::retained_codex_restart_candidate(db, run)
+fn delivery_can_restart(db: &Db<'_>, delivery: &Delivery, run: Option<&Value>) -> Result<bool> {
+    let chat = crate::chats::conversation(db, &delivery.chat_id)?;
+    crate::conversation_lifecycle::has_retained_session_restart(db, &chat, run)
 }
 
 /// How long an account wait lasts before a failed turn answers the person.
@@ -814,7 +812,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
                 .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
         if (awaiting_turn
             || restart_holds_plugin_queue(db, &chat)?
-            || awaiting_retained_restart(db, run.as_ref())?)
+            || delivery_can_restart(db, delivery, run.as_ref())?)
             && delivery_message_pending(db, delivery)?
         {
             return Ok(Turn::Waiting);
@@ -1102,7 +1100,7 @@ pub(super) async fn finish_expired(s: &Service, id: &str, cutoff: i64) -> Result
             {
                 let run = db.run(text(&chat, "runId"))?;
                 if restart_holds_plugin_queue(db, &chat)?
-                    || awaiting_retained_restart(db, run.as_ref())?
+                    || delivery_can_restart(db, &delivery, run.as_ref())?
                 {
                     return Ok(false);
                 }
@@ -1137,6 +1135,7 @@ pub async fn finish(s: &Service, delivery: &Delivery, status: &'static str) -> R
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
+    use crate::{common::attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 
     #[tokio::test]
     async fn plugin_messages_respect_a_restart_or_retirement_pause() {
@@ -1189,14 +1188,18 @@ mod tests {
         let first = submit(&service, &context, &args).await.unwrap();
         let chat_id = text(&first, "chatId").to_owned();
         let run_id = id();
+        let node_id = id();
         let (chat, run) = (chat_id.clone(), run_id.clone());
         service
             .store
             .transaction(move |db| {
+                db.put_node_fixture(&json!({
+                    "id": node_id, "capabilities": { "backend": "native" },
+                }))?;
                 db.add_run_fixture(
                     &json!({
                         "id": run, "taskId": chat, "status": "failed", "trigger": "chat",
-                        "nodeId": id(), "executionBackend": "native",
+                        "nodeId": node_id, "executionBackend": "native",
                         "snapshot": {"agent": {"provider": "codex"}},
                         "createdAt": 1, "finishedAt": 1,
                     }),
@@ -1271,6 +1274,16 @@ mod tests {
                             turn(db, &connection, &delivery)?,
                             Turn::Stopped { failed: true }
                         ));
+                        row["paused"] = false.into();
+                        db.save_conversation_boundary(&row)?;
+                        db.update_run_boundary(
+                            &run,
+                            &json!({ "chatExecution": { "messageId": message } }),
+                        )?;
+                        assert!(matches!(
+                            turn(db, &connection, &delivery)?,
+                            Turn::Stopped { failed: true }
+                        ));
                         db.change_run(
                             &run,
                             crate::runs::RunChanges {
@@ -1280,25 +1293,39 @@ mod tests {
                                 ..Default::default()
                             },
                         )?;
-                        assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
-                        db.update_run_boundary(
-                            &run,
-                            &json!({ "chatExecution": { "messageId": message } }),
-                        )?;
-                        assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
-                        db.change_run(
-                            &run,
-                            crate::runs::RunChanges {
-                                error: Some(None),
-                                ..Default::default()
-                            },
-                        )?;
                         assert!(matches!(
                             turn(db, &connection, &delivery)?,
                             Turn::Stopped { failed: true }
                         ));
-                        row["paused"] = false.into();
+                        let run_state = db.run(&run)?.unwrap();
+                        let node_id = text(&run_state, "nodeId");
+                        let attempt_id = id();
+                        db.put_attempt_fixture(&json!({
+                            "id": attempt_id, "runId": run, "nodeId": node_id,
+                            "released": true, "diskMaterialized": true, "createdAt": 1,
+                            "releasedAt": 2,
+                        }))?;
+                        let mut node = db.node_boundary(node_id)?.unwrap();
+                        crate::nodes::disk_capacity::report(db, &mut node, &json!({
+                            "protocol": 1, "capturedAt": now(),
+                            "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                            "stamp": { "bootId": "fixture", "bootMs": 1 },
+                            "retainedBytes": { (&run): 4096 },
+                            "retainedQuota": {
+                                (&run): { "attemptId": attempt_id, "bytes": 4096, "inodes": 8, "initialized": true },
+                            },
+                            "retainedWorkspaceAttempts": { (&run): attempt_id },
+                        }))?;
+                        db.put_node_fixture(&node)?;
+                        assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                        let mut row = db.conversation_boundary(&delivery.chat_id)?.unwrap();
+                        row["paused"] = true.into();
                         db.save_conversation_boundary(&row)?;
+                        db.update_run_boundary(
+                            &run,
+                            &json!({ "chatExecution": { "messageId": "previous" } }),
+                        )?;
+                        assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
                     }
                     Ok(())
                 })
@@ -1309,7 +1336,7 @@ mod tests {
                 finish_expired(&service, &saved_message, cutoff)
                     .await
                     .unwrap(),
-                !stays_paused
+                !stays_paused && event_id != "ordinary"
             );
             if stays_paused {
                 let (message, chat, run) = (saved_message.clone(), chat_id.clone(), run_id.clone());
