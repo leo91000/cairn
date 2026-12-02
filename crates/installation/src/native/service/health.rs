@@ -149,12 +149,17 @@ fn can_forward_focused_report(previous: &Value, current: &Value) -> bool {
                 "measuringReclaimable",
                 "canMeasureReclaimable",
                 "preparedWorkAttempts",
+                "unverifiedRetainedWorkspaces",
                 "exclusivePoolUsage",
             ],
         )
         && equal_attempt_membership(
             &previous["preparedWorkAttempts"],
             &current["preparedWorkAttempts"],
+        )
+        && equal_attempt_membership(
+            &previous["unverifiedRetainedWorkspaces"],
+            &current["unverifiedRetainedWorkspaces"],
         )
         && equal_exclusive_pool_usage(
             &previous["exclusivePoolUsage"],
@@ -453,6 +458,7 @@ mod tests {
                     "stamp": { "bootId": "boot", "bootMs": at },
                     "independentStorageGeneration": "pool",
                     "preparedWorkAttempts": ["first", "second"],
+                    "unverifiedRetainedWorkspaces": ["uncertain-a", "uncertain-b"],
                     "exclusivePoolUsage": { "usablePoolBytes": 100, "matchedAttempts": ["first", "second"] },
                     "retainedQuota": { "old": { "attemptId": "a" }, "new": { "attemptId": "b" } },
                     "reclaimable": reclaimable,
@@ -467,6 +473,8 @@ mod tests {
             telemetry.publish(report(11, json!({ "old": old, "new": new })), true);
             let mut fewer_proofs = report(12, json!({ "new": new }));
             fewer_proofs["nativeDiskCapacity"]["preparedWorkAttempts"] = json!(["second", "first"]);
+            fewer_proofs["nativeDiskCapacity"]["unverifiedRetainedWorkspaces"] =
+                json!(["uncertain-b", "uncertain-a"]);
             fewer_proofs["nativeDiskCapacity"]["exclusivePoolUsage"]["matchedAttempts"] =
                 json!(["second", "first"]);
             telemetry.publish(fewer_proofs, true);

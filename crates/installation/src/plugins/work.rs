@@ -1339,7 +1339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_tick_preserves_human_queue_release_before_settlement() {
+    async fn human_queue_input_waits_for_a_verified_session_after_settlement() {
         assert_inventory_wait(InventoryTiming::HumanReleaseBeforeFirstSettlement).await;
     }
 
@@ -1631,16 +1631,53 @@ mod tests {
                 .await
                 .unwrap();
             service.chat_tick(&active).await.unwrap();
+            let preparation = service.worker.run_preparation_lock(&run).await;
+            drop(preparation.lock().await);
+            service.chat_tick(&active).await.unwrap();
             service
                 .store
                 .transaction(move |db| {
                     let stopped = db.run(&run)?.unwrap();
+                    assert_eq!(stopped["status"], RunStatus::Failed);
                     assert_eq!(
                         db.kv(&format!("turn-settled:{run}"))?.as_ref(),
                         Some(&stopped["finishedAt"]),
                     );
                     assert!(!db.conversation(&chat)?.unwrap().paused);
-                    assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
+                    assert_eq!(
+                        db.conversation_message(&chat, &older)?.unwrap().status,
+                        cairn_contracts::MessageStatus::Queued,
+                    );
+                    assert!(crate::chats::next_queued(db, &chat)?.is_none());
+
+                    let mut node = db.node_boundary(&node)?.unwrap();
+                    let attempt = id();
+                    db.put_attempt_fixture(&json!({
+                        "id": attempt, "runId": run, "nodeId": node["id"],
+                        "released": true, "diskMaterialized": true, "createdAt": 1,
+                        "releasedAt": 2,
+                    }))?;
+                    crate::nodes::disk_capacity::report(
+                        db,
+                        &mut node,
+                        &json!({
+                            "protocol": 1, "capturedAt": now(),
+                            "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                            "stamp": {"bootId": "fixture", "bootMs": 1},
+                            "retainedWorkspaceAttempts": { (&run): attempt },
+                        }),
+                    )?;
+                    db.put_node_fixture(&node)?;
+                    assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                    assert!(db.conversation(&chat)?.unwrap().paused);
+                    let restart = crate::conversation_lifecycle::request_new_session(db, &chat)?;
+                    assert_eq!(restart["sessionRestartRequested"], true);
+                    let saved = db.run(&run)?.unwrap();
+                    assert_eq!(saved["freshSessionWorkspaceAttempt"], attempt);
+                    assert_eq!(
+                        db.conversation_message(&chat, &older)?.unwrap().status,
+                        cairn_contracts::MessageStatus::Queued,
+                    );
                     Ok(())
                 })
                 .await
@@ -1687,14 +1724,17 @@ mod tests {
                             json!({ "id": id(), "text": "Continue from here" }),
                             &crate::native::policy::Origin::Human("fixture-account".to_owned()),
                         )?;
-                        assert!(db.kv(&format!("plugin-retained-inventory:{chat}"))?.is_none());
+                        assert!(
+                            db.kv(&format!("plugin-retained-inventory:{chat}"))?
+                                .is_none()
+                        );
                         let stopped = db.run(&run)?.unwrap();
                         assert!(db.retained_plugin_offer_pause(&chat, &stopped)?.is_none());
-                        assert_eq!(
-                            crate::chats::next_queued(db, &chat)?
-                                .expect("A person's first queued message can continue directly")["id"],
-                            person["id"],
-                        );
+                        assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                        let wait = db
+                            .kv(&format!("plugin-retained-inventory:{chat}"))?
+                            .unwrap();
+                        assert_eq!(wait["messageIds"], json!([person["id"]]));
                         db.0.execute_batch(
                             "ROLLBACK TO direct_person_input; RELEASE direct_person_input",
                         )?;
@@ -1715,7 +1755,8 @@ mod tests {
                     let key = format!("plugin-retained-inventory:{chat}");
                     assert_eq!(db.kv(&key)?.unwrap()["messageIds"], json!([&older]));
                     crate::chats::pause_in(db, &chat, false)?;
-                    assert_eq!(crate::chats::next_queued(db, &chat)?.unwrap()["id"], older);
+                    assert!(crate::chats::next_queued(db, &chat)?.is_none());
+                    assert_eq!(db.kv(&key)?.unwrap()["messageIds"], json!([&older]));
                     Ok(())
                 })
                 .await

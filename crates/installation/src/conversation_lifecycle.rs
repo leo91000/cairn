@@ -1039,12 +1039,17 @@ fn queued_plugin_admission_without_wait(
     // A plugin can submit after the scan, and Resume removes an expired wait.
     // Admission still needs affirmative absence for the same failed turn.
     let Some(resolution) = retained_session_inventory_resolution(db, chat, &run)? else {
-        if db.retained_plugin_offer_pause(&chat.id, &run)? == Some(false)
-            || crate::conversation_writers::person(db, &chat.id, message_id)?.is_some()
+        let human_release = db.retained_plugin_offer_pause(&chat.id, &run)? == Some(false)
+            || crate::conversation_writers::person(db, &chat.id, message_id)?.is_some();
+        if human_release
+            && !crate::worker::checkpoint::RunCheckpoint::retained_codex_replay_refused_in(
+                db, &run,
+            )?
         {
-            // An explicit queue release or a person's own message authorizes continuation.
             return Ok(Ready);
         }
+        // Releasing the queue cannot replace the missing session of a
+        // previously launched turn. Leave the new message pending for proof.
         if retained_session_restart(db, &run)?.is_some() {
             pause_for_retained_plugin_offer(db, chat, &run)?;
         } else {

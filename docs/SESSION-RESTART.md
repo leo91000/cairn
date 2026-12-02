@@ -40,9 +40,12 @@ checking current evidence for the run. A wait still unresolved at its
 A plugin reply expires 24 hours after admission,
 including while the queue is paused and after Resume.
 A person's new message in an unpaused chat releases the wait in queue order
-when no prior input is held.
-If prior input is held and Cairn has no saved session, withdraw that input
-or confirm a fresh session before resuming.
+when Cairn can start the next turn and no prior input is held. When a launched
+Codex turn has no saved session, the next message waits for conclusive inventory.
+Confirm a fresh session if the original workspace is retained. If the inventory
+confirms absence, distinct input can start a new workspace without replaying the
+old turn. If prior input is held, withdraw it or confirm a fresh session before
+resuming.
 
 The regression forces a real live `Checkpoint::persist` after the request on an
 isolated temporary database. This is a non-VM, forced interleaving, not evidence
