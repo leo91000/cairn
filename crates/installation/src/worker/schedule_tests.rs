@@ -4220,6 +4220,101 @@ async fn conversation_wait_releases_attempt_on_restart_even_when_cancelled() {
 }
 
 #[tokio::test]
+async fn recovered_antigravity_stop_requires_matching_admission_evidence() {
+    for (observed, never_launched, manual_resume, requires_fresh_input) in [
+        (None, false, None, true),
+        (Some("previous"), false, None, true),
+        (Some("execution"), false, None, false),
+        (None, true, None, false),
+        (None, false, Some(("message", None, true, None)), false),
+        (None, false, Some(("other-message", None, true, None)), true),
+        (
+            None,
+            false,
+            Some(("message", Some("execution"), true, None)),
+            true,
+        ),
+        (None, false, Some(("message", None, false, None)), false),
+        (
+            None,
+            false,
+            Some(("message", None, false, Some("new-runner"))),
+            false,
+        ),
+        (
+            None,
+            false,
+            Some(("other-message", None, false, Some("new-runner"))),
+            true,
+        ),
+        (
+            None,
+            false,
+            Some(("message", Some("execution"), false, Some("new-runner"))),
+            true,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(move |db| {
+                db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "queued",
+                        "recoveryPending": true, "sessionId": "saved", "resumeAvailable": true,
+                        "cancelRequestedAt": 10,
+                        "chatExecution": { "messageId": "message" },
+                    }),
+                    None,
+                )?;
+                let mut saved = RunCheckpoint::from_value(json!({
+                    "runnerId": "runner", "launched": true, "launchedTurn": "message",
+                    "antigravityControllerTurn": "controller-turn",
+                    "antigravityStopObservedFor": observed,
+                    "startRejected": never_launched,
+                }))?;
+                if let Some((message, attempt, pending, runner)) = manual_resume {
+                    saved.turn_pending = Some(pending);
+                    if let Some(runner) = runner {
+                        saved.runner_id = Some(Some(runner.into()));
+                    }
+                    saved.antigravity_manual_resume =
+                        Some(super::super::checkpoint::AntigravityManualResume {
+                            message_id: message.into(),
+                            attempt_id: attempt.map(str::to_owned),
+                        });
+                }
+                saved.progress = Some(super::super::progress::Progress::launched(
+                    "execution".into(),
+                    Some("runner".into()),
+                    None,
+                    Some("message".into()),
+                    0,
+                ));
+                saved.store_in(db, "run")?;
+
+                assert!(!finish_recovery(db, "run", Some(&saved))?);
+
+                let run = db.run_state("run")?.unwrap();
+                assert_eq!(run.status, RunStatus::Cancelled);
+                assert_eq!(run.resume_available, !requires_fresh_input);
+                assert_eq!(
+                    run.summary.contains("Send a new message"),
+                    requires_fresh_input
+                );
+                let saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+                assert_eq!(
+                    saved.antigravity_replay_refused(Some("message")),
+                    requires_fresh_input
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn completed_conversation_recovery_preserves_outcome_and_respects_cancellation() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();

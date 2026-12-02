@@ -1,5 +1,6 @@
 //! Native execution differences between coding agents. Account selection, workspace
 //! ownership and execution lifecycle stay in their existing shared services.
+mod acp;
 mod antigravity;
 pub mod antigravity_runtime;
 mod claude;

@@ -189,7 +189,8 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             json!({ "source": "memory", "bootstrap": report })
         }
         ("DELETE", ["runs", id]) => {
-            controller.stop_attempt(id).await?;
+            let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
+            controller.stop_attempt_turn(id, turn).await?;
             let mut result = controller.stopped_result(id).await;
             if crate::runner::client_cleanup_result(&result, id).is_some() {
                 result["NativeCleanup"]["cleanupStatusProtocol"] =
@@ -464,11 +465,17 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             serde_json::to_value(control.request(operation).await?)?
         }
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
+            use crate::background_jobs::controller::{
+                STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, check_unstarted_turn,
+                stopped_turn_receipt,
+            };
+
+            uuid(id)?;
             crate::validation::uuid(turn)?;
-            let start = parts.last() == Some(&"start");
+            let starting = parts.last() == Some(&"start");
             // The control is published before `started` becomes true. Read
             // that flag first so a racing publication cannot look terminal.
-            let preparing = start
+            let preparing = starting
                 && controller
                     .active
                     .lock()
@@ -477,6 +484,19 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     .is_some_and(|attempt| !attempt.started && !attempt.stop.is_cancelled());
             let control = controller.environments.lock().await.get(*id).cloned();
             let Some(control) = control else {
+                if starting {
+                    check_unstarted_turn(&controller.file(id, UNSTARTED_TURN_FILE), turn).await?;
+                }
+                if let Some(receipt) =
+                    stopped_turn_receipt(&controller.file(id, STOPPED_TURN_RECEIPT_FILE), id, turn)
+                        .await
+                {
+                    return Ok(if starting {
+                        Json(json!({ "offset": receipt.log_start })).into_response()
+                    } else {
+                        Json(receipt).into_response()
+                    });
+                }
                 if preparing {
                     return Ok(native_preparation_pending());
                 }
@@ -486,7 +506,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     ),
                 );
             };
-            if start {
+            if starting {
                 // The authenticated environment attaches after the control is published.
                 match control.read_turn_start(turn).await? {
                     TurnStart::Preparing => return Ok(native_preparation_pending()),

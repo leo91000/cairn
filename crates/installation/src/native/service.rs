@@ -827,13 +827,26 @@ impl Controller {
                 Arc::new(workspace::execution_ownership(&self.state, run).await?)
             }
         };
+        // Stop uses this same lock to distinguish a staged plan from a
+        // registered attempt, even while global admission is busy.
+        let mut active = self.active.lock().await;
+        if self.file(id, "stopped").exists() {
+            return Err(Error::conflict("Attempt stopped during preparation."));
+        }
         let stop = self.stop.child_token();
         let live_access = Arc::new(Mutex::new(()));
         atomic_write(&self.file(id, "run"), text(&plan, "runId").as_bytes()).await?;
         atomic_write(&self.file(id, "log"), b"").await?;
         // Recovery can establish ownership from this marker, so publish it last.
         atomic_write(&self.file(id, "active"), text(&plan, "runId").as_bytes()).await?;
-        self.active.lock().await.insert(
+        if plan["environmentProtocol"] == 1 {
+            if plan["chat"]["provider"] == "antigravity" {
+                tokio::fs::File::open(&self.state).await?.sync_all().await?;
+            }
+            let control = crate::background_jobs::controller::Control::for_plan(plan.clone());
+            self.environments.lock().await.insert(id.into(), control);
+        }
+        active.insert(
             id.into(),
             Attempt {
                 run: text(&plan, "runId").into(),
@@ -845,6 +858,7 @@ impl Controller {
                 live_access: live_access.clone(),
             },
         );
+        drop(active);
         self.capacity.lock().await.register(
             id,
             text(&plan, "runId"),
@@ -1923,14 +1937,16 @@ impl Controller {
             };
             std::os::unix::fs::chown(&socket, Some(uid), None)?;
             tokio::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).await?;
-            let control = crate::background_jobs::controller::Control::default();
+            let control = self
+                .environments
+                .lock()
+                .await
+                .get(id)
+                .cloned()
+                .ok_or_else(|| Error::conflict("Environment stopped before admission."))?;
             let bindings: Vec<super::home::Binding> =
                 serde_json::from_value(plan["nativeHomeBindings"].clone())?;
             control.bind_native_files(&bindings).await?;
-            self.environments
-                .lock()
-                .await
-                .insert(id.into(), control.clone());
             Some((listener, control, uid))
         } else {
             None

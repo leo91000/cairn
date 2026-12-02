@@ -1,7 +1,7 @@
 //! Guest-side `runner` client: starts an attempt and relays its output and exit.
 use super::{CONTROLLER_INTERRUPTED, NATIVE_PREPARATION_PENDING};
 use crate::{
-    background_jobs::controller::TURN_RECEIPT_TERMINAL,
+    background_jobs::controller::{ANTIGRAVITY_TURN_NOT_ADMITTED, TURN_RECEIPT_TERMINAL},
     background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME},
     error::{Error, Result},
     microvm::{protocol::Event, wire},
@@ -12,7 +12,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +45,10 @@ pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
 pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
 pub(crate) const MANAGED_NATIVE_RUN_ENV: &str = "CAIRN_MANAGED_NATIVE_RUN";
 pub(crate) const RETAINED_NATIVE_START_MODE: &str = "retained";
+pub(crate) const MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV: &str = "CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN";
+pub(crate) const RETAINED_ANTIGRAVITY_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAVITY_RELAY";
+// Stay inside the supervisor's two-second child grace period.
+pub(crate) const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StartupMode {
@@ -60,6 +68,7 @@ enum TurnStart {
     NativePreparation,
     ProviderPending,
     Started(u64),
+    Unstarted,
 }
 
 #[derive(Clone, Copy)]
@@ -219,16 +228,19 @@ impl Controller {
         .await
     }
 
-    async fn run(&self) -> Result<i32> {
-        let mode = match std::env::var(MANAGED_NATIVE_RUN_ENV).as_deref() {
-            Ok("1") => StartupMode::Native,
-            Ok(RETAINED_NATIVE_START_MODE) => StartupMode::RetainedNative,
-            _ => StartupMode::Ordinary,
-        };
-        if let Ok(turn) = std::env::var("CAIRN_PROVIDER_TURN") {
-            return self.run_turn(&turn, mode).await;
+    async fn run(
+        &self,
+        turn: Option<&str>,
+        mode: StartupMode,
+        started: Option<&AtomicBool>,
+    ) -> Result<i32> {
+        if let Some(turn) = turn {
+            return self.run_turn(turn, mode, started).await;
         }
         self.start(mode, &mut tokio::io::stdout()).await?;
+        if let Some(started) = started {
+            started.store(true, Ordering::Relaxed);
+        }
         let output = self.output();
         let (output, status) = collect_completion(output, self.wait()).await;
         if let Err(error) = output {
@@ -263,13 +275,37 @@ impl Controller {
         }
     }
 
-    async fn run_turn(&self, turn: &str, mode: StartupMode) -> Result<i32> {
+    async fn run_turn(
+        &self,
+        turn: &str,
+        mode: StartupMode,
+        started: Option<&AtomicBool>,
+    ) -> Result<i32> {
         uuid(turn)?;
         self.start(mode, &mut tokio::io::stdout()).await?;
+        if let Some(started) = started {
+            started.store(true, Ordering::Relaxed);
+        }
+        self.observe_turn(turn, mode).await
+    }
+
+    async fn observe_turn(&self, turn: &str, mode: StartupMode) -> Result<i32> {
+        uuid(turn)?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
         let offset = self
             .wait_for_turn_start(&start_url, mode != StartupMode::Ordinary)
             .await?;
+        let Some(offset) = offset else {
+            let event = json!({
+                "type": "antigravity.controller_unstarted",
+                "runnerId": self.url.rsplit('/').next(),
+                "turnId": turn,
+            });
+            let mut stdout = tokio::io::stdout();
+            stdout.write_all(format!("{event}\n").as_bytes()).await?;
+            stdout.flush().await?;
+            return Ok(STOPPED);
+        };
         // Keep collecting output while completion is pending. A provider can
         // remain active arbitrarily long; waiting for its receipt first would
         // hide tool activity and progress from the conversation.
@@ -365,7 +401,7 @@ impl Controller {
         .await
     }
 
-    async fn wait_for_turn_start(&self, url: &str, native: bool) -> Result<u64> {
+    async fn wait_for_turn_start(&self, url: &str, native: bool) -> Result<Option<u64>> {
         let started_at = Instant::now();
         let mut deadline = started_at + TURN_START_TIMEOUT;
         let mut phase = TurnStartPhase::Unconfirmed;
@@ -388,7 +424,8 @@ impl Controller {
             .await?
             .ok_or_else(timed_out)?;
             match observation {
-                TurnStart::Started(offset) => return Ok(offset),
+                TurnStart::Started(offset) => return Ok(Some(offset)),
+                TurnStart::Unstarted => return Ok(None),
                 TurnStart::NativePreparation if !matches!(phase, TurnStartPhase::Provider) => {
                     phase = TurnStartPhase::NativePreparation;
                     deadline = (observed_at + TURN_START_TIMEOUT)
@@ -446,7 +483,13 @@ impl Controller {
             return Ok(TurnStart::Unavailable);
         }
         let reconnecting = native && status == StatusCode::BAD_GATEWAY;
-        if !status.is_success() && status != StatusCode::SERVICE_UNAVAILABLE && !reconnecting {
+        if !status.is_success()
+            && !matches!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::CONFLICT
+            )
+            && !reconnecting
+        {
             return Err(Error::unavailable(format!(
                 "Provider turn did not start (HTTP {status})."
             )));
@@ -459,6 +502,15 @@ impl Controller {
             ERROR_BODY_LIMIT,
         )
         .await;
+        if status == StatusCode::CONFLICT {
+            let error: Value = serde_json::from_slice(&body?).unwrap_or_default();
+            if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
+                return Ok(TurnStart::Unstarted);
+            }
+            return Err(Error::unavailable(format!(
+                "Provider turn did not start (HTTP {status})."
+            )));
+        }
         if status == StatusCode::SERVICE_UNAVAILABLE || reconnecting {
             let code = body
                 .as_deref()
@@ -690,10 +742,14 @@ impl Controller {
         result
     }
 
-    async fn stop(&self) {
+    async fn stop(&self, turn: Option<&str>) {
+        let url = turn.filter(|turn| uuid(turn).is_ok()).map_or_else(
+            || self.url.clone(),
+            |turn| format!("{}?turn={turn}", self.url),
+        );
         let _ = self
             .http
-            .delete(&self.url)
+            .delete(url)
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(17))
             .send()
@@ -1195,13 +1251,34 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         url: format!("{base}/runs/{id}"),
         token,
     };
-    let result = tokio::select! {
-        () = stop.cancelled() => Ok(STOPPED),
-        result = controller.run() => result,
+    let turn = std::env::var("CAIRN_PROVIDER_TURN").ok();
+    let mode = match std::env::var(MANAGED_NATIVE_RUN_ENV).as_deref() {
+        Ok("1") => StartupMode::Native,
+        Ok(RETAINED_NATIVE_START_MODE) => StartupMode::RetainedNative,
+        _ => StartupMode::Ordinary,
     };
-    if stop.is_cancelled() && !preserve_codex_attempt(id).await {
-        controller.stop().await;
-    }
+    let result = if std::env::var_os(RETAINED_ANTIGRAVITY_RELAY_ENV).is_some() {
+        let turn = turn
+            .as_deref()
+            .ok_or_else(|| Error::bad("Missing retained Antigravity turn."))?;
+        tokio::select! {
+            () = stop.cancelled() => Ok(STOPPED),
+            result = controller.observe_turn(turn, mode) => result,
+        }
+    } else if std::env::var_os(MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV).is_some() {
+        controller
+            .run_antigravity(turn.as_deref(), mode, &stop)
+            .await
+    } else {
+        let result = tokio::select! {
+            () = stop.cancelled() => Ok(STOPPED),
+            result = controller.run(turn.as_deref(), mode, None) => result,
+        };
+        if stop.is_cancelled() && !preserve_codex_attempt(id).await {
+            controller.stop(None).await;
+        }
+        result
+    };
     match result {
         Err(error) if error.is_unavailable() => {
             eprintln!("{}", error.message);
@@ -1209,6 +1286,51 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         }
         Ok(STOPPED) if !stop.is_cancelled() => Ok(CONTROLLER_INTERRUPTED),
         result => result,
+    }
+}
+
+impl Controller {
+    async fn run_antigravity(
+        &self,
+        turn: Option<&str>,
+        mode: StartupMode,
+        stop: &CancellationToken,
+    ) -> Result<i32> {
+        let started = AtomicBool::new(false);
+        let result = {
+            let relay = self.run(turn, mode, Some(&started));
+            tokio::pin!(relay);
+
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    if started.load(Ordering::Relaxed) {
+                        let _ = tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN, async {
+                            tokio::join!(&mut relay, self.stop(turn))
+                        }).await;
+                        Some(Ok(STOPPED))
+                    } else {
+                        None
+                    }
+                }
+                result = &mut relay => Some(result),
+            }
+        };
+        if let Some(result) = result {
+            return result;
+        }
+
+        let _ = tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN, async {
+            if let Some(turn) = turn {
+                // The controller may have registered the attempt before the
+                // POST reply. Observe that turn without continuing the POST.
+                let _ = tokio::join!(self.observe_turn(turn, mode), self.stop(Some(turn)));
+            } else {
+                self.stop(None).await;
+            }
+        })
+        .await;
+        Ok(STOPPED)
     }
 }
 
@@ -1295,7 +1417,10 @@ mod tests {
                     token: "fixture".into(),
                 };
                 assert_eq!(
-                    controller.run().await.unwrap(),
+                    controller
+                        .run(None, StartupMode::Ordinary, None)
+                        .await
+                        .unwrap(),
                     code,
                     "logs_first={logs_first}"
                 );
@@ -1382,7 +1507,13 @@ mod tests {
             url: format!("http://{address}/runs/fixture"),
             token: "fixture".into(),
         };
-        assert!(controller.run().await.unwrap_err().is_unavailable());
+        assert!(
+            controller
+                .run(None, StartupMode::Ordinary, None)
+                .await
+                .unwrap_err()
+                .is_unavailable()
+        );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         server.abort();
     }
@@ -1770,7 +1901,7 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
         let turn = crate::config::id();
-        let run = controller.run_turn(&turn, StartupMode::Ordinary);
+        let run = controller.run_turn(&turn, StartupMode::Ordinary, None);
         tokio::pin!(run);
         tokio::select! {
             () = request_received.notified() => {}
@@ -1807,11 +1938,11 @@ mod physical_result_tests {
             observe_truncated_turn_start("202 Accepted", true)
                 .await
                 .unwrap(),
-            0
+            Some(0)
         );
     }
 
-    async fn observe_truncated_turn_start(status: &str, continued: bool) -> Result<u64> {
+    async fn observe_truncated_turn_start(status: &str, continued: bool) -> Result<Option<u64>> {
         use tokio::io::AsyncBufReadExt;
 
         let mut responses = vec![
@@ -1918,7 +2049,7 @@ mod physical_result_tests {
         .unwrap()
         .unwrap();
         server.abort();
-        assert_eq!(offset, 17);
+        assert_eq!(offset, Some(17));
         assert_eq!(polls.load(Ordering::SeqCst), 2);
     }
 
@@ -2003,7 +2134,7 @@ mod physical_result_tests {
         .unwrap()
         .unwrap();
         server.await.unwrap();
-        offset
+        offset.unwrap()
     }
 
     #[tokio::test(start_paused = true)]
@@ -2150,7 +2281,7 @@ mod physical_result_tests {
                 }
             }
         });
-        let run = controller.run_turn(&turn, StartupMode::Native);
+        let run = controller.run_turn(&turn, StartupMode::Native, None);
         tokio::pin!(run);
         let result = loop {
             tokio::select! {
@@ -2353,7 +2484,7 @@ mod physical_result_tests {
         });
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            controller.run_turn(&turn, StartupMode::Ordinary),
+            controller.run_turn(&turn, StartupMode::Ordinary, None),
         )
         .await;
         server.abort();
@@ -2752,7 +2883,7 @@ mod physical_result_tests {
         let turn = crate::config::id();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            controller.run_turn(&turn, StartupMode::Ordinary),
+            controller.run_turn(&turn, StartupMode::Ordinary, None),
         )
         .await;
         server.abort();

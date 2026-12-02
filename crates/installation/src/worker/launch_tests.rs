@@ -148,6 +148,159 @@ fn explicit_session_restart_and_provider_switch_require_environment_fencing() {
 }
 
 #[tokio::test]
+async fn retained_antigravity_stop_distinguishes_preparation_from_remote_dispatch() {
+    use axum::{Router, routing::post};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+    for hold_preparation in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (original, mut run) = preparation_fixture(root.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requested = CancellationToken::new();
+        let app = Router::new().route(
+            "/runs/{attempt}/environment",
+            post({
+                let requested = requested.clone();
+                move || async move {
+                    requested.cancel();
+                    std::future::pending::<axum::http::StatusCode>().await
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut service = (*original).clone();
+        service.config.runner_url = format!("http://{address}");
+        let service = Arc::new(service);
+        let secret_path = service.config.data_dir.join("runner-secret");
+        if hold_preparation {
+            if secret_path.exists() {
+                tokio::fs::remove_file(&secret_path).await.unwrap();
+            }
+            let pipe = std::ffi::CString::new(secret_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        }
+        let id = text(&run, "id").to_owned();
+        run["chatExecution"] = json!({ "messageId": "message" });
+        let runner = crate::config::id();
+        let turn = crate::config::id();
+        let mut saved = RunCheckpoint::fresh(None);
+        saved.runner_id = Some(Some(runner.clone()));
+        saved.record_launch(Some("previous-message".into()));
+        saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
+            attempt: runner.clone(),
+            generation: "generation".into(),
+            expires_at: now() + 60_000,
+        });
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        checkpoint.persist().await.unwrap();
+        let plans = service.config.data_dir.join("runner-plans");
+        tokio::fs::create_dir_all(&plans).await.unwrap();
+        atomic_write(
+            &plans.join(format!("{runner}.json")),
+            b"{\"backend\":\"firecracker\"}",
+        )
+        .await
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let sensitive = History::default();
+        let mut execution = Execution {
+            s: &service,
+            id,
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut None,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &sensitive,
+            observation: None,
+            provider: Provider::Antigravity,
+            directory: root.path().into(),
+            attempt_id: crate::config::id(),
+            reservation: None,
+            retained: true,
+            turn: turn.clone(),
+            output_probe: None,
+        };
+        let mut workspace = Workspace {
+            prepared: json!({ "isolated": true }),
+            state_home: root.path().into(),
+            env: Environment::new(),
+            mcp: json!({}),
+            authorization: crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::default(),
+                &RunCredentials::default(),
+            ),
+        };
+        let mut launch = Launch {
+            binary: String::new(),
+            args: Vec::new(),
+            prompt: String::new(),
+        };
+        let stop = async {
+            let writer = if hold_preparation {
+                // Pair with the manager's local credential read without returning
+                // any bytes until its request future has been cancelled.
+                let writer = loop {
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&secret_path)
+                    {
+                        Ok(writer) => break writer,
+                        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(error) => panic!("could not observe local credential read: {error}"),
+                    }
+                };
+                Some(writer)
+            } else {
+                requested.cancelled().await;
+                None
+            };
+            cancel.cancel();
+            writer
+        };
+
+        let (result, writer) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                execution.resume_environment(&mut workspace, json!({}), &mut launch),
+                stop
+            )
+        })
+        .await
+        .unwrap();
+
+        drop(writer);
+        let saved = checkpoint.snapshot().await;
+        if hold_preparation {
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .contains("stopped before launch")
+            );
+            assert!(!requested.is_cancelled());
+            assert!(launch.args.is_empty());
+            assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
+        } else {
+            result.unwrap();
+            assert_eq!(launch.args, ["runner-client", runner.as_str()]);
+            assert_eq!(workspace.env.get("CAIRN_PROVIDER_TURN"), Some(&turn));
+            assert_eq!(saved.launched_turn.as_deref(), Some("message"));
+            assert_eq!(
+                saved.launched_turn_before.as_deref(),
+                Some("previous-message")
+            );
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn queued_turn_wins_over_an_idle_environment_close() {
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
@@ -1091,7 +1244,7 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
             prompt: String::new(),
         };
         let error = execution
-            .supervise(&workspace, launch, &mut 0, false)
+            .supervise(&workspace, launch, &mut 0, false, false)
             .await
             .err()
             .unwrap();
@@ -1335,55 +1488,73 @@ async fn a_closed_supervisor_control_preserves_the_prior_retained_generation() {
 }
 
 #[tokio::test]
-async fn an_unrecorded_antigravity_session_durably_requires_new_input() {
-    let root = tempfile::tempdir().unwrap();
-    let (service, mut run) = preparation_fixture(root.path()).await;
-    let authority = Authority::for_run(&service, &run).await.unwrap();
-    run["snapshot"]["agent"]["provider"] = "antigravity".into();
-    run["sessionId"] = Value::Null;
-    let workspace = Workspace {
-        prepared: json!({ "cwd": root.path() }),
-        state_home: root.path().into(),
-        env: Environment::new(),
-        mcp: json!({}),
-        authorization: crate::plugins::run_credentials::Authorization::new(
-            &service,
-            authority,
-            &RunCredentials::default(),
-        ),
-    };
-    let id = text(&run, "id").to_owned();
-    let mut saved = RunCheckpoint::fresh(None);
-    saved.record_launch(Some("first-turn".into()));
-    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-    let cancel = CancellationToken::new();
-    let sensitive = History::default();
-    let execution = Execution {
-        s: &service,
-        id,
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Antigravity,
-        directory: root.path().join("run"),
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        turn: String::new(),
-        output_probe: None,
-    };
-    let error = execution.resume_session(&workspace).await.unwrap_err();
-    assert_eq!(
-        error.code.as_deref(),
-        Some("antigravity_session_unconfirmed")
-    );
-    let saved = checkpoint.snapshot().await;
-    assert!(saved.antigravity_replay_refused(Some("first-turn")));
+async fn antigravity_recovery_preserves_a_saved_first_session_after_no_send() {
+    for saved_after_open in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (service, mut run) = preparation_fixture(root.path()).await;
+        let authority = Authority::for_run(&service, &run).await.unwrap();
+        run["snapshot"]["agent"]["provider"] = "antigravity".into();
+        let session = crate::config::id();
+        run["sessionId"] = json!(saved_after_open.then_some(session.as_str()));
+        run["chatExecution"] = json!({ "messageId": "first-turn" });
+        let workspace = Workspace {
+            prepared: json!({ "cwd": root.path() }),
+            state_home: root.path().into(),
+            env: Environment::new(),
+            mcp: json!({}),
+            authorization: crate::plugins::run_credentials::Authorization::new(
+                &service,
+                authority,
+                &RunCredentials::default(),
+            ),
+        };
+        let id = text(&run, "id").to_owned();
+        let mut saved = RunCheckpoint::fresh(None);
+        if saved_after_open {
+            saved.launched = Some(false);
+            saved.antigravity_manual_resume =
+                Some(super::super::checkpoint::AntigravityManualResume {
+                    message_id: "first-turn".into(),
+                    attempt_id: None,
+                });
+        } else {
+            saved.record_launch(Some("first-turn".into()));
+        }
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        let cancel = CancellationToken::new();
+        let sensitive = History::default();
+        let execution = Execution {
+            s: &service,
+            id,
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut None,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &sensitive,
+            observation: None,
+            provider: Provider::Antigravity,
+            directory: root.path().join("run"),
+            attempt_id: String::new(),
+            reservation: None,
+            retained: false,
+            turn: String::new(),
+            output_probe: None,
+        };
+        let result = execution.resume_session(&workspace).await;
+        if saved_after_open {
+            assert_eq!(result.unwrap().as_deref(), Some(session.as_str()));
+            continue;
+        }
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.code.as_deref(),
+            Some("antigravity_session_unconfirmed")
+        );
+        let saved = checkpoint.snapshot().await;
+        assert!(saved.antigravity_replay_refused(Some("first-turn")));
+    }
 }
 
 #[tokio::test]

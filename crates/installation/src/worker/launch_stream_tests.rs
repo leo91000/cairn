@@ -171,6 +171,7 @@ async fn shutdown_drains_an_antigravity_refusal_before_retiring_the_relay() {
                 ..output::Attempt::default()
             },
             None,
+            None,
         )
         .await
         .unwrap();
@@ -265,6 +266,7 @@ async fn rpc_flood_on_service(
             &mut 0,
             output::Attempt::default(),
             Some(reports),
+            None,
         )
         .await
         .unwrap();

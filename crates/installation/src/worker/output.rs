@@ -337,37 +337,128 @@ pub(super) async fn record(
         mark_output_interrupted(checkpoint).await?;
         return Ok(false);
     }
+    if event["type"] == "antigravity.controller_unstarted" {
+        if attempt.antigravity_adapter
+            && let Some(runner) = event["runnerId"].as_str().filter(|id| !id.is_empty())
+            && let Some(turn) = event["turnId"].as_str().filter(|id| !id.is_empty())
+        {
+            let (id, runner, turn) = (id.to_owned(), runner.to_owned(), turn.to_owned());
+            checkpoint
+                .decide(move |saved, db| {
+                    if saved.antigravity_controller_turn.as_deref() != Some(&turn)
+                        || saved.runner_id() != Some(&runner)
+                        || saved.completed()
+                    {
+                        return Ok(());
+                    }
+                    let Some(progress) = saved.progress.as_ref().filter(|progress| {
+                        progress.runner_id.as_deref() == Some(&runner)
+                            && progress.turn_id == saved.launched_turn
+                    }) else {
+                        return Ok(());
+                    };
+                    let execution = progress.execution_id.clone();
+                    saved.restore_unstarted_antigravity_stop(
+                        db,
+                        &id,
+                        &execution,
+                        attempt.previously_launched,
+                    )
+                })
+                .await?;
+        }
+        return Ok(false);
+    }
+    if event["type"] == "antigravity.stop_disposition" {
+        if attempt.antigravity_adapter
+            && let Some(execution) = event["attemptId"].as_str().filter(|id| !id.is_empty())
+            && let Some(message) = event["messageId"].as_str().filter(|id| !id.is_empty())
+            && let Some(requires_input) = event["requiresFreshInput"].as_bool()
+        {
+            let input_never_started = event["inputNeverStarted"] == true;
+            let (id, execution, message) =
+                (id.to_owned(), execution.to_owned(), message.to_owned());
+            checkpoint
+                .decide(move |saved, db| {
+                    let current_attempt = saved
+                        .progress
+                        .as_ref()
+                        .is_some_and(|progress| progress.execution_id == execution);
+                    if current_attempt
+                        && saved.launched_turn.as_deref() == Some(message.as_str())
+                        && db
+                            .run(&id)?
+                            .is_some_and(|run| run["chatExecution"]["messageId"] == message)
+                    {
+                        if requires_input {
+                            saved.antigravity_fresh_input_for = Some(message);
+                            db.change_run(
+                                &id,
+                                crate::runs::RunChanges {
+                                    resume_available: Some(false),
+                                    ..Default::default()
+                                },
+                            )?;
+                        } else if input_never_started && !saved.completed() {
+                            saved.restore_unstarted_antigravity_stop(
+                                db,
+                                &id,
+                                &execution,
+                                attempt.previously_launched,
+                            )?;
+                        }
+                        saved.antigravity_stop_observed_for = Some(execution);
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        return Ok(false);
+    }
     if event["type"] == "runner.start_rejected" {
         let run = s.store.run(id).await?;
         let capacity_rejected = event["capacityRejection"] == true;
-        let (first_rejected, probe_retry_rejected, paid_retry_rejected) = checkpoint
-            .read(|saved| {
-                let without_session = run["sessionId"].is_null() && saved.managed();
-                // A relay can synthesize an HTTP failure after losing the
-                // controller's response. Only canonical capacity refusals
-                // positively prove this startup did not reach the provider.
-                let probe_retry = capacity_rejected
-                    && saved.antigravity_probe_retry.as_ref().is_some_and(|retry| {
-                        retry.started
-                            && saved.launched_turn.as_deref() == Some(retry.message_id.as_str())
-                            && run["chatExecution"]["messageId"].as_str()
-                                == Some(retry.message_id.as_str())
-                    });
-                let paid_retry = capacity_rejected
-                    && attempt.antigravity_adapter
-                    && saved.antigravity_paid_turn.is_some()
-                    && saved.antigravity_paid_turn == saved.launched_turn
-                    && saved.pending_paid_admission.as_ref().is_some_and(|paid| {
-                        paid.provider_cause.is_some()
-                            && saved.runner_id() == Some(paid.attempt.as_str())
-                    });
-                (
-                    !attempt.previously_launched && without_session,
-                    probe_retry && without_session,
-                    paid_retry,
-                )
-            })
-            .await;
+        let rejection_proven = !attempt.antigravity_adapter || capacity_rejected;
+        let (first_rejected, restore_antigravity_turn, probe_retry_rejected, paid_retry_rejected) =
+            checkpoint
+                .read(|saved| {
+                    let without_session = run["sessionId"].is_null() && saved.managed();
+                    let message = text(&run["chatExecution"], "messageId");
+                    let canonical_antigravity = capacity_rejected
+                        && attempt.antigravity_adapter
+                        && saved.managed()
+                        && saved.launched_turn.as_deref() == Some(message);
+                    let first = !attempt.previously_launched
+                        && without_session
+                        && (!attempt.antigravity_adapter
+                            || (canonical_antigravity
+                                && saved.launched_turn_before.as_deref() != Some(message)));
+                    // A relay can synthesize an HTTP failure after losing the
+                    // controller's response. Only canonical capacity refusals
+                    // positively prove this startup did not reach the provider.
+                    let probe_retry = capacity_rejected
+                        && saved.antigravity_probe_retry.as_ref().is_some_and(|retry| {
+                            retry.started
+                                && saved.launched_turn.as_deref() == Some(retry.message_id.as_str())
+                                && run["chatExecution"]["messageId"].as_str()
+                                    == Some(retry.message_id.as_str())
+                        });
+                    let paid_retry = capacity_rejected
+                        && attempt.antigravity_adapter
+                        && saved.antigravity_paid_turn.is_some()
+                        && saved.antigravity_paid_turn == saved.launched_turn
+                        && saved.pending_paid_admission.as_ref().is_some_and(|paid| {
+                            paid.provider_cause.is_some()
+                                && saved.runner_id() == Some(paid.attempt.as_str())
+                        });
+                    (
+                        first,
+                        canonical_antigravity && saved.launched_turn_before.is_some(),
+                        probe_retry && without_session,
+                        paid_retry,
+                    )
+                })
+                .await;
         let execution =
             if (first_rejected || probe_retry_rejected) && run["chatExecution"].is_object() {
                 let mut execution = run["chatExecution"].clone();
@@ -389,7 +480,7 @@ pub(super) async fn record(
         checkpoint
             .update_and_publish(
                 |c| {
-                    c.start_rejected = Some(true);
+                    c.start_rejected = Some(rejection_proven);
                     c.native_preparation_refused_at =
                         native_preparation_refused.then(crate::config::now);
                     c.retained_workspace_refused = (c.required_native_workspace_node.is_some()
@@ -408,6 +499,8 @@ pub(super) async fn record(
                         // and every subsequent launch still require a successful fence.
                         c.launched = Some(false);
                         // Only this attempt's launch is undone.
+                        c.launched_turn = c.launched_turn_before.take();
+                    } else if restore_antigravity_turn {
                         c.launched_turn = c.launched_turn_before.take();
                     }
                 },

@@ -485,10 +485,24 @@ fn request_cancel(db: &Db<'_>, id: &str, is_active: bool) -> Result<()> {
         },
     )?;
     pause_conversation(db, id)?;
-    // Waiting means the agent process already exited. Release may still hold
-    // its in-memory slot; cancellation must settle this wait even in that gap.
-    // Executing or recovering runs are settled by their worker once stopped.
-    if (!is_active || run.status == RunStatus::Waiting) && !run.recovery_pending {
+    let recover_managed_antigravity = !is_active
+        && run.status == RunStatus::Running
+        && RunCheckpoint::load_in(db, id)?
+            .is_some_and(|saved| saved.managed() && saved.antigravity_controller_turn.is_some());
+    if recover_managed_antigravity {
+        // A relay can accept Stop before this manager has restored its worker
+        // owners. Leave fencing and settlement to recovery.
+        db.change_run(
+            id,
+            crate::runs::RunChanges {
+                status: Some(RunStatus::Queued),
+                recovery_pending: Some(true),
+                ..Default::default()
+            },
+        )?;
+    } else if (!is_active || run.status == RunStatus::Waiting) && !run.recovery_pending {
+        // Waiting means the agent process already exited. Release may still
+        // hold its in-memory slot; settle the wait even in that gap.
         let patch = crate::runs::RunChanges {
             status: Some(RunStatus::Cancelled),
             finished_at: Some(Some(now())),
@@ -721,6 +735,20 @@ pub(crate) fn requeue(
         checkpoint.recovery_deadline_ms = None;
         checkpoint.output_interrupted = None;
         checkpoint.provider_failed = None;
+        checkpoint.antigravity_manual_resume = if resumable
+            && state.session_id.is_some()
+            && crate::provider::Provider::of_run(&run).ok()
+                == Some(crate::provider::Provider::Antigravity)
+        {
+            run["chatExecution"]["messageId"].as_str().map(|message| {
+                super::checkpoint::AntigravityManualResume {
+                    message_id: message.to_owned(),
+                    attempt_id: None,
+                }
+            })
+        } else {
+            None
+        };
         if let Some((_, execution)) = &antigravity_retry {
             // Keep the wrapper launch recorded so a different failure before
             // the next launch cannot use the generic before-launch replay.
@@ -1377,6 +1405,39 @@ mod tests {
                     assert_eq!(error.message, crate::antigravity::FRESH_INPUT_MESSAGE);
                     assert_eq!(db.run(&run)?.unwrap()["status"], "failed");
                 }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_resume_authorizes_the_saved_antigravity_message() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "failed",
+                        "sessionId": "saved-session", "resumeAvailable": true,
+                        "chatExecution": { "messageId": "turn", "text": "Review work", "attachments": [] },
+                        "snapshot": { "agent": { "provider": "antigravity" } },
+                    }),
+                    None,
+                )?;
+                db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
+                db.save_checkpoint_boundary(
+                    "run",
+                    &json!({ "launched": true, "prepared": { "cwd": "/workspace" } }),
+                )?;
+
+                let resumed = requeue(db, "run", Some("turn"), None, None, None)?;
+
+                assert_eq!(resumed["status"], "queued");
+                assert_eq!(resumed["chatExecution"]["messageId"], "turn");
+                let checkpoint = RunCheckpoint::load_in(db, "run")?.unwrap();
+                assert!(checkpoint.manual_antigravity_resume_pending("turn"));
                 Ok(())
             })
             .await
@@ -2534,6 +2595,47 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn stop_before_worker_restoration_queues_managed_antigravity_fencing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "status": "running", "trigger": "chat",
+                        "sessionId": "saved-session", "resumeAvailable": true,
+                        "chatExecution": { "messageId": "message" },
+                    }),
+                    None,
+                )?;
+                let saved = RunCheckpoint::from_value(json!({
+                    "runnerId": "runner", "launched": true, "launchedTurn": "message",
+                    "antigravityControllerTurn": "controller-turn",
+                    "prepared": { "backend": "firecracker", "isolated": true },
+                }))?;
+                saved.store_in(db, "run")?;
+
+                request_cancel(db, "run", false)?;
+
+                let run = db.run_state("run")?.unwrap();
+                assert_eq!(run.status, RunStatus::Queued);
+                assert!(run.recovery_pending);
+                assert!(run.cancel_requested_at.is_some());
+                assert!(!super::super::schedule::finish_recovery(
+                    db,
+                    "run",
+                    Some(&saved)
+                )?);
+                let run = db.run_state("run")?.unwrap();
+                assert_eq!(run.status, RunStatus::Cancelled);
+                assert!(!run.resume_available);
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

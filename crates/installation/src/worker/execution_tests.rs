@@ -22,6 +22,63 @@ async fn fence_service(
 }
 
 #[tokio::test]
+async fn committed_stop_survives_interrupted_output_settlement() {
+    let (_root, service, server) = fence_service(axum::Router::new()).await;
+    let id = crate::config::id();
+    let owner = id.clone();
+    let saved = service
+        .store
+        .transaction(move |db| {
+            db.add_run_fixture(
+                &json!({
+                    "id": owner, "taskId": owner, "status": "running", "trigger": "chat",
+                    "cancelRequestedAt": 10, "resumeAvailable": true,
+                    "chatExecution": { "messageId": "message" },
+                }),
+                None,
+            )?;
+            let saved = RunCheckpoint::from_value(json!({
+                "runnerId": "runner", "launched": true, "launchedTurn": "message",
+                "prepared": { "backend": "firecracker", "isolated": true },
+                "antigravityControllerTurn": "controller-turn", "outputInterrupted": true,
+                "terminalCode": null,
+            }))?;
+            saved.store_in(db, &owner)?;
+            Ok(saved)
+        })
+        .await
+        .unwrap();
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+
+    // The durable user Stop arrived before the worker received its signal.
+    record_failure_fixture(
+        &service,
+        &checkpoint,
+        &CancellationToken::new(),
+        &Error::unavailable("Output disconnected."),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let run = service.store.run_state(&id).await.unwrap();
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert!(!run.resume_available);
+    assert!(
+        checkpoint
+            .snapshot()
+            .await
+            .antigravity_replay_refused(Some("message"))
+    );
+    let saved = RunCheckpoint::load(&service.store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.antigravity_replay_refused(Some("message")));
+    server.abort();
+}
+
+#[tokio::test]
 async fn delete_cleanup_evidence_survives_live_checkpoint_persistence() {
     use axum::{Json, Router, routing::any};
     let attempt = crate::config::id();
