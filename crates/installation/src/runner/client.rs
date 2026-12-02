@@ -810,6 +810,14 @@ impl Controller {
             }
         };
         let started: Value = serde_json::from_slice(&body).map_err(Error::internal)?;
+        let offset = started["offset"]
+            .as_u64()
+            .ok_or_else(|| Error::bad("Invalid turn start cursor."))?;
+        // A sealed turn still needs exact receipt and output validation.
+        // The age cutoff below governs an active startup observation.
+        if native && started[NATIVE_TURN_COMPLETED] == true {
+            return Ok(TurnStart::Completed(offset));
+        }
         if native
             && started[NATIVE_PROVIDER_ELAPSED_MS]
                 .as_u64()
@@ -817,16 +825,7 @@ impl Controller {
         {
             return Ok(TurnStart::ProviderOverdue);
         }
-        started["offset"]
-            .as_u64()
-            .map(|offset| {
-                if native && started[NATIVE_TURN_COMPLETED] == true {
-                    TurnStart::Completed(offset)
-                } else {
-                    TurnStart::Started(offset)
-                }
-            })
-            .ok_or_else(|| Error::bad("Invalid turn start cursor."))
+        Ok(TurnStart::Started(offset))
     }
 
     async fn relay_turn(
@@ -3093,7 +3092,7 @@ mod physical_result_tests {
     #[tokio::test(start_paused = true)]
     async fn acknowledged_native_preparation_leaves_time_to_reconcile_the_same_turn() {
         for (provider, completed_at, succeeds) in
-            [(179, 391, true), (183, 394, false), (183, 420, false)]
+            [(179, 391, true), (183, 394, true), (183, 420, false)]
         {
             let (result, elapsed) = simulate_native_preparation(
                 Some(Duration::from_secs(210)),
@@ -3294,7 +3293,11 @@ mod physical_result_tests {
         reply_delay: StartupReplyDelay,
     ) -> (Result<i32>, Duration) {
         use axum::{
-            Json, Router, body::Body, extract::OriginalUri, response::IntoResponse, routing::get,
+            Json, Router,
+            body::Body,
+            extract::{OriginalUri, RawQuery},
+            response::IntoResponse,
+            routing::get,
             routing::post,
         };
 
@@ -3303,13 +3306,15 @@ mod physical_result_tests {
         let started_at = tokio::time::Instant::now();
         let environment_at = started_at + preparation.unwrap_or(NATIVE_PREPARATION_TIMEOUT);
         let provider_at = environment_at + provider;
+        let reconnect_output = matches!(reply_delay, StartupReplyDelay::ProviderReconnect { .. });
+        let log_end = if reconnect_output { 17 } else { 0 };
         let receipt = json!({
             "attemptId": attempt,
             "generation": "fixture",
             "turnId": turn,
             "code": 0,
             "logStart": 0,
-            "logEnd": 0,
+            "logEnd": log_end,
         });
         let app = Router::new()
             .route("/runs/{attempt}", post(move || async move {
@@ -3426,7 +3431,19 @@ mod physical_result_tests {
             )
             .route(
                 "/runs/{attempt}/logs",
-                get(|| async {
+                get(move |RawQuery(query): RawQuery| async move {
+                    if reconnect_output {
+                        assert_eq!(query.as_deref(), Some("cursor=1&offset=0"));
+                        let packet = json!({
+                            "offset": log_end,
+                            "event": {
+                                "type": "output",
+                                "stderr": false,
+                                "data": STANDARD.encode(b"recovered native output\n"),
+                            },
+                        });
+                        return Body::from(format!("{packet}\n"));
+                    }
                     Body::from_stream(futures_util::stream::pending::<
                         std::result::Result<Vec<u8>, std::io::Error>,
                     >())
