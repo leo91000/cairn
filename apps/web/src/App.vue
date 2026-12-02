@@ -217,20 +217,17 @@ function moveConfigurationSwipe(event: TouchEvent) {
     return
 
   const deltaY = actionTouch.y - touch.clientY
-  if (!actionTouch.scrolling) {
-    const horizontal = Math.abs(actionTouch.x - touch.clientX)
-    const vertical = Math.abs(deltaY)
-    if (Math.max(horizontal, vertical) < touchScrollThreshold)
-      return
-    if (horizontal > vertical) {
-      actionTouch = undefined
-      return
-    }
+  const horizontal = Math.abs(actionTouch.x - touch.clientX)
+  const vertical = Math.abs(deltaY)
+  if (!actionTouch.scrolling && Math.max(horizontal, vertical) < touchScrollThreshold)
+    return
 
-    actionTouch.scrolling = true
-  }
-
+  // Keep the gesture on the detached row while a curved swipe resolves into vertical scrolling.
   event.preventDefault()
+  if (!actionTouch.scrolling && horizontal > vertical)
+    return
+
+  actionTouch.scrolling = true
   scroller.scrollBy(0, deltaY)
   actionTouch.velocity = deltaY / Math.max(1, event.timeStamp - actionTouch.time)
   actionTouch.y = touch.clientY

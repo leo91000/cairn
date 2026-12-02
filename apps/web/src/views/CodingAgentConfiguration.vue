@@ -55,9 +55,12 @@ const inheritedResets = ref(new Set<string>())
 const conflict = ref(false)
 const search = ref('')
 const leaving = ref(false)
+const editor = ref<HTMLElement>()
 const saveBar = ref<HTMLElement>()
 const actionsBesideScroll = ref(false)
 let enoughRoom: MediaQueryList | undefined
+let editorFrame: HTMLElement | null = null
+let layoutObserver: ResizeObserver | undefined
 let leave: ((value: boolean) => void) | undefined
 let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -290,11 +293,16 @@ onBeforeRouteUpdate(confirmNavigation)
 watch(() => [provider.value, agentId.value], load, { immediate: true })
 
 function updateActionsLayout() {
-  const beside = enoughRoom?.matches === true
+  const bar = saveBar.value
+  const frame = editorFrame
+  // Keep the full height of a standard configuration input available above the actions.
+  const fieldHeight = frame ? 3 * Number.parseFloat(getComputedStyle(frame.ownerDocument.documentElement).fontSize) : 0
+  const beside = enoughRoom?.matches === true && !!bar && !!frame
+    && frame.getBoundingClientRect().height - bar.getBoundingClientRect().height >= fieldHeight
   if (beside === actionsBesideScroll.value)
     return
 
-  const previouslyFocused = saveBar.value?.ownerDocument.activeElement
+  const previouslyFocused = bar?.ownerDocument.activeElement
   actionsBesideScroll.value = beside
   if (previouslyFocused instanceof HTMLElement && saveBar.value?.contains(previouslyFocused)) {
     void nextTick(() => {
@@ -304,8 +312,22 @@ function updateActionsLayout() {
   }
 }
 
+watch(saveBar, (bar, previous) => {
+  if (previous)
+    layoutObserver?.unobserve(previous)
+  if (bar)
+    layoutObserver?.observe(bar)
+  updateActionsLayout()
+}, { flush: 'post' })
+
 onMounted(() => {
+  editorFrame = editor.value?.closest('main') ?? null
   enoughRoom = window.matchMedia('(min-height: 12rem)')
+  layoutObserver = new ResizeObserver(updateActionsLayout)
+  if (editorFrame)
+    layoutObserver.observe(editorFrame)
+  if (saveBar.value)
+    layoutObserver.observe(saveBar.value)
   updateActionsLayout()
   enoughRoom.addEventListener('change', updateActionsLayout)
   window.addEventListener('keydown', shortcut)
@@ -314,6 +336,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   ++generation
   clearTimeout(timer)
+  layoutObserver?.disconnect()
   enoughRoom?.removeEventListener('change', updateActionsLayout)
   window.removeEventListener('keydown', shortcut)
   window.removeEventListener('beforeunload', beforeUnload)
@@ -321,7 +344,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-5xl pb-24">
+  <div ref="editor" class="mx-auto w-full max-w-5xl pb-24">
     <RouterLink :to="back" class="mb-7 inline-flex min-h-11 items-center gap-2 text-sm text-muted hover:text-ink">
       <Icon :name="ArrowLeft" :size="16" />{{ backLabel }}
     </RouterLink>

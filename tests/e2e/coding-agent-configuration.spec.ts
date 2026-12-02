@@ -278,6 +278,28 @@ test('the same focused save action stays reachable when a short window puts it i
       await expectUncovered(action)
     }
   }
+
+  for (const width of [320, 200]) {
+    await button.focus()
+    await page.setViewportSize({ width, height: 192 })
+    await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
+    await expect(button).toBeFocused()
+    await expectUncovered(button)
+
+    await field.focus()
+    await field.scrollIntoViewIfNeeded()
+    await expect.poll(() => field.evaluate((element) => {
+      const scroller = element.closest('.page')!.getBoundingClientRect()
+      const bounds = element.getBoundingClientRect()
+      return bounds.top >= scroller.top && bounds.bottom <= scroller.bottom
+    })).toBe(true)
+    await expectUncovered(field)
+
+    await button.focus()
+    await page.setViewportSize({ width, height: 640 })
+    await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
+    await expect(button).toBeFocused()
+  }
 })
 
 test('pressing the exposed part of a setting reset at the scroll edge activates it', async ({ page, workspace }) => {
@@ -391,19 +413,21 @@ isolatedWorkspaceTest.describe('touch configuration actions', () => {
     const start = 500
     const flick = 144
 
-    async function swipe(x: number, y: number, distance: number) {
+    async function swipe(x: number, y: number, distance: number, drift = 0) {
       await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+      if (drift)
+        await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + drift, y: y - 7 }] })
       for (let offset = 18; offset <= distance; offset += 18)
-        await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - offset }] })
+        await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + drift, y: y - offset }] })
       await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
     }
 
-    async function startFlick(button: Locator) {
+    async function startFlick(button: Locator, drift = 0) {
       await scroller.evaluate((element, value) => element.scrollTo(0, value), start)
       const bounds = (await button.boundingBox())!
       const x = bounds.x + bounds.width / 2
       const y = bounds.y + bounds.height / 2
-      await swipe(x, y, flick)
+      await swipe(x, y, flick, drift)
       await page.waitForFunction(value => document.querySelector('.page')!.scrollTop > value, start + flick + 10)
       return { x, y }
     }
@@ -412,7 +436,7 @@ isolatedWorkspaceTest.describe('touch configuration actions', () => {
       await field.fill('1000000')
       const button = actions.getByRole('button', { name, exact: true })
       await expect(button).toBeEnabled()
-      const { x, y } = await startFlick(button)
+      const { x, y } = await startFlick(button, 12)
       await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
       await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - 10 }] })
       await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
