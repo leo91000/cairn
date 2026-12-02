@@ -1447,6 +1447,22 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
         error.message,
         crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
     );
+    for source in ["appServer", "vscode"] {
+        std::fs::write(
+            &malformed,
+            json!({"id": "saved-root", "cwd": root.path(), "parentThreadId": null, "source": source})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_session(&s, &codex_run, root.path(), root.path(), true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("saved-root"),
+            "{source}"
+        );
+    }
     std::fs::remove_file(malformed).unwrap();
     for provider in ["codex", "claude", "opencode"] {
         let mut run = json!({

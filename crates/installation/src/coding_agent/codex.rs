@@ -296,7 +296,8 @@ async fn find_session(rpc: &mut Session, run: &Value, cwd: &Path) -> Result<Opti
             let mut params = json!({
                 "limit": 2,
                 "cwd": cwd,
-                "sourceKinds": ["appServer"],
+                // The stdio app server can persist its own sessions with the VS Code source.
+                "sourceKinds": ["appServer", "vscode"],
                 "archived": false,
             });
             if let Some(value) = cursor.take() {
