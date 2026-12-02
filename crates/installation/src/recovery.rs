@@ -400,11 +400,9 @@ async fn fence_attempt_authorized(
                         settled_status,
                         may_defer,
                         may_wait_for_reuse,
-                        require_native_disposition: run["sessionId"].is_null()
-                            && checkpoint.as_ref().is_some_and(|saved| {
-                                saved.retained_native_start_attempt.as_deref() == Some(attempt)
-                                    && saved.start_rejected == Some(false)
-                            }),
+                        require_native_disposition: checkpoint.as_ref().is_some_and(|saved| {
+                            saved.requires_native_start_disposition(run, attempt)
+                        }),
                     },
                 )
                 .await?
@@ -1154,6 +1152,7 @@ mod tests {
             .unwrap();
         let run_id = text(&run, "id");
         let cold_stop = status == "running";
+        let recovery = service.worker.run_preparation_lock(run_id).await;
         if cold_stop {
             service.worker.cancel(&service, run_id).await.unwrap();
             let cancelling = service.store.run_state(run_id).await.unwrap();
@@ -1171,6 +1170,7 @@ mod tests {
                 response_stage.store(stage, Ordering::Release);
                 if cold_stop {
                     service.worker.tick(&service).await.unwrap();
+                    drop(recovery.lock().await);
                     let pending = service.store.run_state(run_id).await.unwrap();
                     assert_eq!(pending.status, RunStatus::Queued);
                     assert!(pending.recovery_pending);
@@ -1193,6 +1193,7 @@ mod tests {
         response_stage.store(terminal_stage, Ordering::Release);
         if cold_stop {
             service.worker.tick(&service).await.unwrap();
+            drop(recovery.lock().await);
             let cancelled = service.store.run_state(run_id).await.unwrap();
             assert_eq!(cancelled.status, RunStatus::Cancelled);
             assert!(!cancelled.recovery_pending);

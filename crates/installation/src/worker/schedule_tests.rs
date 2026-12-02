@@ -1307,6 +1307,138 @@ async fn codex_routing_timeout_recovers_from_an_exact_turn_receipt() {
 }
 
 #[tokio::test]
+async fn guarded_native_stop_does_not_block_unrelated_scheduling() {
+    use crate::node_fixture::DbNodeFixture;
+    use axum::{Json, Router, extract::Path, routing::delete};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (node, attempt, workspace_attempt) = (
+        crate::config::id(),
+        crate::config::id(),
+        crate::config::id(),
+    );
+    let (observed, reply) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let count = Arc::new(AtomicUsize::new(0));
+    let independent_attempt = crate::config::id();
+    let controller = Router::new()
+        .route(
+            "/internal/execution/{node}/runs/{attempt}",
+            delete({
+                let (node, attempt) = (node.clone(), attempt.clone());
+                let (observed, reply, count) = (observed.clone(), reply.clone(), count.clone());
+                move |Path((requested_node, requested_attempt)): Path<(String, String)>| {
+                    let (node, attempt) = (node.clone(), attempt.clone());
+                    let (observed, reply, count) = (observed.clone(), reply.clone(), count.clone());
+                    async move {
+                        assert_eq!(requested_node, node);
+                        assert_eq!(requested_attempt, attempt);
+                        count.fetch_add(1, Ordering::SeqCst);
+                        observed.notify_one();
+                        reply.notified().await;
+                        Json(json!({ "NativeStartFenced": { "attemptId": attempt } }))
+                    }
+                }
+            }),
+        )
+        .route(
+            &format!("/runs/{independent_attempt}"),
+            delete(|| async { Json(json!({})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, controller).await.unwrap() });
+    let (_root, service, _chat, run, _workspace) = fixture_with_urls(url.clone(), url).await;
+    let independent = crate::config::id();
+    service.store.transaction({
+        let (run, independent, node, attempt) = (run.clone(), independent.clone(), node.clone(), attempt.clone());
+        move |db| {
+            db.change_run(&run, crate::runs::RunChanges {
+                recovery_pending: Some(true),
+                cancel_requested_at: Some(Some(now())),
+                placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
+                    node_id: Some(Some(node.clone())),
+                    execution_backend: Some(Some("native".to_owned())),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })?;
+            db.put_node_fixture(&json!({
+                "id": node, "executionReady": false, "capabilities": {"backend": "native"},
+            }))?;
+            db.put_attempt_fixture(&json!({
+                "id": attempt, "runId": run, "nodeId": node,
+                "leaseExpiresAt": now() - 2_000, "leaseRequired": true,
+            }))?;
+            db.add_run_fixture(&json!({
+                "id": independent, "taskId": independent, "status": "queued", "createdAt": now() + 1_000,
+                "recoveryPending": true, "cancelRequestedAt": now(),
+                "snapshot": {"agent": {"id": crate::config::MAIN_AGENT_ID, "provider": "codex"}},
+            }), None)?;
+            Ok(())
+        }
+    }).await.unwrap();
+    RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true }, "runnerId": attempt, "nodeId": node,
+        "launched": true, "startRejected": false, "retainedNativeStartAttempt": attempt,
+        "requiredNativeWorkspaceNode": node, "requiredNativeWorkspaceAttempt": workspace_attempt,
+        "remainingMs": null,
+    }))
+    .unwrap()
+    .store(&service.store, &run)
+    .await
+    .unwrap();
+
+    RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "firecracker", "isolated": true },
+        "runnerId": independent_attempt, "remainingMs": null,
+    }))
+    .unwrap()
+    .store(&service.store, &independent)
+    .await
+    .unwrap();
+
+    let scheduler = tokio::spawn({
+        let service = service.clone();
+        async move { service.worker.tick(&service).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), observed.notified())
+        .await
+        .expect("the enrolled Stop request reached its held response");
+    tokio::time::timeout(Duration::from_secs(3), scheduler)
+        .await
+        .expect("the worker can schedule other runs during this Stop request")
+        .unwrap()
+        .unwrap();
+    assert!(
+        service
+            .store
+            .run_state(&run)
+            .await
+            .unwrap()
+            .recovery_pending
+    );
+    assert_eq!(
+        service.store.run_state(&independent).await.unwrap().status,
+        RunStatus::Cancelled
+    );
+    service.worker.tick(&service).await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    reply.notify_one();
+    let preparation = service.worker.run_preparation_lock(&run).await;
+    let _guard = tokio::time::timeout(Duration::from_secs(5), preparation.lock())
+        .await
+        .unwrap();
+    let guarded = service.store.run_state(&run).await.unwrap();
+    assert_eq!(guarded.status, RunStatus::Cancelled);
+    assert!(!guarded.recovery_pending);
+    server.abort();
+}
+
+#[tokio::test]
 async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
     use axum::{Json, Router, extract::Path, http::StatusCode, routing::get};
 

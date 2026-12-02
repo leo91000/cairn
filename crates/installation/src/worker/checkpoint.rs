@@ -697,6 +697,12 @@ impl RunCheckpoint {
             && self.launched_turn.as_deref() == Some(proof.message_id.as_str())
     }
 
+    pub(crate) fn requires_native_start_disposition(&self, run: &Value, attempt: &str) -> bool {
+        run["sessionId"].is_null()
+            && self.retained_native_start_attempt.as_deref() == Some(attempt)
+            && self.start_rejected == Some(false)
+    }
+
     pub(crate) fn retained_codex_replay_refused(&self, run: &Value) -> bool {
         let confirmed_workspace = run["freshSessionWorkspaceNode"].is_string()
             && run["freshSessionWorkspaceAttempt"].is_string();

@@ -22,6 +22,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 
 const MAINTENANCE_INTERVAL_MS: i64 = 3_600_000;
@@ -65,8 +66,20 @@ impl Worker {
                     continue;
                 }
                 let preparation = self.run_preparation_lock(run_id).await;
-                let _preparation = preparation.lock().await;
-                recover_or_wait(s, &s.store.run(run_id).await?).await?;
+                let guard = preparation.lock_owned().await;
+                let run = s.store.run(run_id).await?;
+                let checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
+                if checkpoint.as_ref().is_some_and(|saved| {
+                    saved.requires_native_start_disposition(
+                        &run,
+                        saved.runner_id().unwrap_or(run_id),
+                    )
+                }) {
+                    self.schedule_background_recovery(s, run, guard, false)
+                        .await;
+                } else {
+                    recover_or_wait(s, &run).await?;
+                }
             }
         }
         crate::waits::tick_groups(s, &provider_active).await?;
@@ -96,6 +109,42 @@ impl Worker {
             self.try_launch(s, run, state, &mut projects).await?;
         }
         Ok(())
+    }
+
+    /// A guarded fence can wait for a disconnected node or a controller flush.
+    /// Keep ownership of this run and let the scheduler process other runs.
+    async fn schedule_background_recovery(
+        &self,
+        s: &Arc<Service>,
+        run: Value,
+        preparation: OwnedMutexGuard<()>,
+        codex_close: bool,
+    ) {
+        let run_id = text(&run, "id").to_owned();
+        let mut active = self.active.lock().await;
+        if s.shutdown.is_cancelled() || active.contains_key(&run_id) {
+            return;
+        }
+        active.insert(run_id.clone(), CancellationToken::new());
+        drop(active);
+        let service = s.clone();
+        self.spawn_recovery(async move {
+            let result = if codex_close {
+                recover_codex_close(&service, &run).await
+            } else {
+                recover_or_wait(&service, &run).await
+            };
+            service.worker.active.lock().await.remove(&run_id);
+            drop(preparation);
+            match result {
+                Ok(true) => service.worker.notify(),
+                // A pending fence is retried by the regular scheduler tick.
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(run_id, message = %error.message, "Managed execution recovery failed");
+                }
+            }
+        });
     }
 
     /// Hourly pruning of expired keys and old audit/event history.
@@ -155,7 +204,7 @@ impl Worker {
             }
         }
         let run_preparation = self.run_preparation_lock(&run_id).await;
-        let _run_preparation = run_preparation.lock_owned().await;
+        let run_preparation_guard = run_preparation.lock_owned().await;
         let current_id = run_id.clone();
         let Some(record) = s.store.read(move |db| db.run_record(&current_id)).await? else {
             return Ok(());
@@ -172,35 +221,16 @@ impl Worker {
         if recovering || launched {
             projects.extend(locked_projects(s, &run));
         }
-        if recovering
-            && state.cancel_requested_at.is_none()
-            && checkpoint
-                .as_ref()
-                .is_some_and(RunCheckpoint::needs_codex_close_recovery)
-        {
-            // Closing a managed environment can wait for host sync. Own this
-            // run and its workspace while other scheduler ticks can proceed.
-            let mut active = self.active.lock().await;
-            if s.shutdown.is_cancelled() || active.contains_key(&run_id) {
+        if recovering && let Some(saved) = &checkpoint {
+            let codex_close =
+                state.cancel_requested_at.is_none() && saved.needs_codex_close_recovery();
+            let guarded_native_fence =
+                saved.requires_native_start_disposition(&run, saved.runner_id().unwrap_or(&run_id));
+            if codex_close || guarded_native_fence {
+                self.schedule_background_recovery(s, run, run_preparation_guard, codex_close)
+                    .await;
                 return Ok(());
             }
-            active.insert(run_id.clone(), CancellationToken::new());
-            drop(active);
-            let service = s.clone();
-            self.spawn_recovery(async move {
-                let recovery = recover_codex_close(&service, &run).await;
-                drop(_run_preparation);
-                service.worker.active.lock().await.remove(&run_id);
-                match recovery {
-                    Ok(true) => service.worker.notify(),
-                    // A pending fence is retried by the regular scheduler tick.
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(run_id, message = %error.message, "Codex close recovery failed");
-                    }
-                }
-            });
-            return Ok(());
         }
         if recovering && !recover_or_wait(s, &run).await? {
             return Ok(());
