@@ -60,10 +60,22 @@ import {
   Zap,
 } from './icons'
 import { installationKey } from './installation-context'
-import { focusAndReveal, plainLinkActivation } from './navigation-focus'
+import {
+  focusAndReveal,
+  focusNavigationDestination,
+  focusPageHeading,
+  focusResponsiveNav,
+  plainLinkActivation,
+  trackLayoutFocus,
+} from './navigation-focus'
 import { localReads } from './reads'
 import { scheduledTimestamp } from './schedule-time'
-import { focusSettingsDestinationKey, integrationPage, settingsPage } from './settings-paths'
+import {
+  focusSettingsDestinationKey,
+  integrationPage,
+  phoneLayoutKey,
+  settingsPage,
+} from './settings-paths'
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filViews } from './signal'
 import { workspaceActionsKey } from './workspace-actions'
@@ -122,43 +134,20 @@ void router.isReady().then(async () => {
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
 const sidebarBackLink = ref<HTMLAnchorElement>()
-const settingsEntryFromKeyboard = ref(false)
 const workspaceReturnFromKeyboard = ref(false)
-watch(settingsMode, async (entering, was) => {
-  if (!entering && was && workspaceReturnFromKeyboard.value) {
-    workspaceReturnFromKeyboard.value = false
-    // The Fil restores its saved scroll position when it mounts.
-    await nextTick()
-
-    const active = document.activeElement
-    if (!active || active === document.body || active === document.documentElement) {
-      const currentConversation = document.querySelector<HTMLButtonElement>('aside[aria-label="Sidebar"] [data-fil-key] button[aria-current="page"]')
-      const heading = mainScroller.value?.querySelector<HTMLElement>('h1')
-      if (focusAndReveal(currentConversation))
-        return
-      if (heading) {
-        if (!heading.hasAttribute('tabindex'))
-          heading.setAttribute('tabindex', '-1')
-        heading.focus({ preventScroll: true })
-      }
-      else {
-        document.querySelector<HTMLAnchorElement>('aside[aria-label="Sidebar"] a[href$="/chats"]')?.focus({ preventScroll: true })
-      }
-    }
-
+watch(settingsMode, async (entering) => {
+  if (entering || !workspaceReturnFromKeyboard.value)
     return
-  }
 
-  if (!entering || was || !settingsEntryFromKeyboard.value)
-    return
-  settingsEntryFromKeyboard.value = false
+  workspaceReturnFromKeyboard.value = false
+  // The Fil restores its saved scroll position when it mounts.
   await nextTick()
-  if (sidebarBackLink.value?.getClientRects().length) {
-    sidebarBackLink.value.focus({ preventScroll: true })
-  }
-  else {
-    const heading = mainScroller.value?.querySelector<HTMLElement>('h1[tabindex="-1"]')
-    heading?.focus({ preventScroll: true })
+
+  const active = document.activeElement
+  if (!active || active === document.body || active === document.documentElement) {
+    const currentConversation = document.querySelector<HTMLButtonElement>('aside[aria-label="Sidebar"] [data-fil-key] button[aria-current="page"]')
+    if (!focusAndReveal(currentConversation) && !focusPageHeading(mainScroller.value))
+      focusAndReveal(document.querySelector<HTMLAnchorElement>('aside[aria-label="Sidebar"] a[href$="/chats"]'))
   }
 }, { flush: 'post' })
 
@@ -185,31 +174,42 @@ function focusMain() {
   mainScroller.value?.focus({ preventScroll: true })
 }
 
-function focusPageHeading() {
-  const heading = mainScroller.value?.querySelector<HTMLElement>('h1')
-  if (heading) {
-    if (!heading.hasAttribute('tabindex'))
-      heading.setAttribute('tabindex', '-1')
-    return focusAndReveal(heading)
-  }
-
-  return false
+function focusDestination(path: string) {
+  focusNavigationDestination(mainScroller.value, path, sidebarBackLink.value)
 }
 
-provide(focusSettingsDestinationKey, () => {
-  if (integrationSection.value && focusAndReveal(mainScroller.value?.querySelector<HTMLElement>('.integration-tabs [aria-current="page"]')))
-    return
+provide(focusSettingsDestinationKey, () => focusDestination(route.path))
 
-  if (!focusPageHeading())
-    focusMain()
-})
+async function navigateWorkspace(to: string, keyboard: boolean) {
+  const destination = router.resolve(to)
+  await router.push(to)
+  await nextTick()
+  if (keyboard && route.fullPath === destination.fullPath)
+    focusDestination(route.path)
+}
+
+async function createFromPalette(text: string, keyboard: boolean) {
+  await newConversation(text)
+  await nextTick()
+  if (keyboard && route.path === '/chats')
+    focusDestination(route.path)
+}
 
 async function followWorkspacePage(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>, path: string) {
   const keyboard = event.detail === 0 && plainLinkActivation(event)
   await navigate(event)
   await nextTick()
-  if (keyboard && route.path === path && !focusPageHeading())
-    focusMain()
+  if (keyboard && route.path === path)
+    focusDestination(path)
+}
+
+function followSettings(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {
+  if (navigationDisabled.value) {
+    event.preventDefault()
+    return
+  }
+
+  return followWorkspacePage(event, navigate, '/settings')
 }
 
 async function followNewConversation(event: MouseEvent) {
@@ -222,11 +222,8 @@ async function followNewConversation(event: MouseEvent) {
     return
   event.preventDefault()
   await newConversation()
-  if (event.detail === 0 && route.path === '/chats') {
-    const composer = mainScroller.value?.querySelector<HTMLTextAreaElement>('.chat-composer textarea')
-    if (!focusAndReveal(composer))
-      focusMain()
-  }
+  if (event.detail === 0 && route.path === '/chats')
+    focusDestination(route.path)
 }
 
 async function backFromIntegrations(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {
@@ -283,7 +280,31 @@ watch(() => [state.authenticated, state.accountId, state.installationId], ([auth
 
 const phoneQuery = window.matchMedia('(width <= 640px)')
 const phone = ref(phoneQuery.matches)
-const onPhone = () => phone.value = phoneQuery.matches
+provide(phoneLayoutKey, phone)
+const layoutFocus = trackLayoutFocus(document)
+
+async function onPhone() {
+  const focused = layoutFocus.current()
+  const source = focused?.isConnected ? focused : undefined
+  phone.value = phoneQuery.matches
+  await nextTick()
+  if (!source)
+    return
+
+  focusResponsiveNav(document, source, () => {
+    if (settingsMode.value && !phone.value && focusAndReveal(sidebarBackLink.value))
+      return
+    // On phone workspace pages, the Run history entry is reached through Settings.
+    if (!settingsMode.value && phone.value && source.getAttribute('data-responsive-nav') === '/runs'
+      && focusAndReveal(document.querySelector<HTMLElement>('.dock [data-responsive-nav="/settings"]'))) {
+      return
+    }
+
+    if (!focusPageHeading(mainScroller.value))
+      focusMain()
+  })
+}
+
 const places: Array<{
   to: string
   label: string
@@ -361,6 +382,7 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  layoutFocus.stop()
   phoneQuery.removeEventListener('change', onPhone)
   document.removeEventListener('keydown', key)
   document.removeEventListener('visibilitychange', visible)
@@ -403,9 +425,7 @@ function key(event: KeyboardEvent) {
     }[letter]
     if (destination) {
       event.preventDefault()
-      if (settingsPage(destination))
-        settingsEntryFromKeyboard.value = true
-      void router.push(destination)
+      void navigateWorkspace(destination, settingsPage(destination))
     }
 
     return
@@ -526,6 +546,7 @@ function submitSnooze() {
             <RouterLink v-slot="{ href }" to="/chats" custom>
               <a
                 :href="href"
+                data-responsive-nav="/chats"
                 class="press mb-2 flex h-9.5 items-center gap-2 rounded-[10px] bg-accent px-3 text-[13.5px] font-semibold text-surface shadow-[0_8px_18px_-10px_var(--color-accent)]"
                 @click="followNewConversation"
               >
@@ -550,6 +571,7 @@ function submitSnooze() {
                 class="sidebar-item"
                 :class="{ 'sidebar-item-current': route.path.startsWith('/rules') }"
                 :aria-current="route.path.startsWith('/rules') ? 'page' : undefined"
+                data-responsive-nav="/rules"
                 @click="followWorkspacePage($event, navigate, '/rules')"
               ><Icon :name="Zap" :size="16" />Rules</a>
             </RouterLink>
@@ -563,6 +585,7 @@ function submitSnooze() {
                 class="sidebar-item"
                 :class="{ 'sidebar-item-current': route.path.startsWith('/runs') }"
                 :aria-current="route.path.startsWith('/runs') ? 'page' : undefined"
+                data-responsive-nav="/runs"
                 @click="followWorkspacePage($event, navigate, '/runs')"
               ><Icon :name="Activity" :size="16" />Runs</a>
             </RouterLink>
@@ -582,6 +605,7 @@ function submitSnooze() {
           v-if="backToWorkspaceUrl"
           ref="sidebarBackLink"
           :href="backToWorkspaceUrl"
+          data-responsive-nav="back-to-cairn"
           class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink"
           :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
           :aria-disabled="navigationDisabled ? 'true' : undefined"
@@ -599,6 +623,7 @@ function submitSnooze() {
           <a
             ref="sidebarBackLink"
             :href="href"
+            data-responsive-nav="back-to-cairn"
             class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink"
             :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
             :aria-disabled="navigationDisabled ? 'true' : undefined"
@@ -618,6 +643,7 @@ function submitSnooze() {
           v-if="installation?.current.value"
           :email="installation.current.value.email"
           :disabled="installation.current.value.disabled"
+          responsive-nav
           labelled
           shortcuts
           @settings="installation.accountSettings()"
@@ -645,8 +671,8 @@ function submitSnooze() {
             data-tip="Settings"
             data-kbd="G S"
             data-side="top"
-            @keydown.enter="settingsEntryFromKeyboard = true"
-            @click="(event) => { if (navigationDisabled) { settingsEntryFromKeyboard = false; event.preventDefault(); return } if (event.detail > 0) settingsEntryFromKeyboard = false; navigate(event) }"
+            data-responsive-nav="/settings"
+            @click="followSettings($event, navigate)"
           >
             <Icon :name="Settings" :size="18" />
           </a>
@@ -742,10 +768,10 @@ function submitSnooze() {
           :aria-disabled="navigationDisabled ? 'true' : undefined"
           :tabindex="navigationDisabled ? -1 : undefined"
           :aria-description="index === 0 && filBadge ? filBadgeLabel : undefined"
-          @keydown.enter="() => { if (item.to === '/settings' && !navigationDisabled) settingsEntryFromKeyboard = true }"
+          :data-responsive-nav="item.to"
           @click="(event) => {
-            if (event.detail > 0) settingsEntryFromKeyboard = false;
-            if (navigationDisabled) event.preventDefault();
+            if (item.to === '/settings') followSettings(event, navigate);
+            else if (navigationDisabled) event.preventDefault();
             else navigate(event)
           }"
         >
@@ -767,6 +793,7 @@ function submitSnooze() {
           class="press ml-1 grid size-13 place-items-center rounded-full bg-accent text-surface shadow-[0_8px_20px_-8px_var(--color-accent)]"
           :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
           aria-label="New conversation"
+          data-responsive-nav="/chats"
           :aria-disabled="navigationDisabled ? 'true' : undefined"
           :tabindex="navigationDisabled ? -1 : undefined"
           @click="followNewConversation"
@@ -790,7 +817,8 @@ function submitSnooze() {
     v-if="paletteOpen"
     @close="paletteOpen = false"
     @shortcuts="openShortcuts"
-    @create="newConversation"
+    @navigate="navigateWorkspace"
+    @create="createFromPalette"
     @trash="openTrash"
   />
   <ShortcutSheet v-if="shortcutsOpen" @close="shortcutsOpen = false" />

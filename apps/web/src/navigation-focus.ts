@@ -14,8 +14,73 @@ export function focusAndReveal(target: HTMLElement | null | undefined) {
   return true
 }
 
+export function focusPageHeading(container: HTMLElement | undefined) {
+  const headings = container?.querySelectorAll<HTMLElement>('h1') ?? []
+  for (const heading of headings) {
+    if (!heading.getClientRects().length)
+      continue
+    heading.setAttribute('tabindex', '-1')
+    return focusAndReveal(heading)
+  }
+
+  return false
+}
+
+export function focusNavigationDestination(main: HTMLElement | undefined, path: string, sidebarBackLink?: HTMLAnchorElement) {
+  // The account panel can temporarily disable navigation while loading.
+  if (path === '/settings' && sidebarBackLink?.getClientRects().length) {
+    sidebarBackLink.focus({ preventScroll: true })
+    return
+  }
+
+  if (focusAndReveal(main?.querySelector<HTMLElement>('.integration-tabs [aria-current="page"]')))
+    return
+  if (path === '/chats' && focusAndReveal(main?.querySelector<HTMLTextAreaElement>('.chat-composer textarea')))
+    return
+  if (!focusPageHeading(main))
+    main?.focus({ preventScroll: true })
+}
+
+// Keep the last focused element when layout hides it before the resize callback.
+export function trackLayoutFocus(document: Document) {
+  let focused = document.activeElement
+  const rememberFocus = (event: FocusEvent) => {
+    focused = event.target as Element
+  }
+
+  const clearFocus = (event: FocusEvent) => {
+    if (event.target === focused && focused?.getClientRects().length)
+      focused = null
+  }
+
+  document.addEventListener('focusin', rememberFocus)
+  document.addEventListener('focusout', clearFocus)
+  return {
+    current: () => focused,
+    stop: () => {
+      document.removeEventListener('focusin', rememberFocus)
+      document.removeEventListener('focusout', clearFocus)
+    },
+  }
+}
+
+export function focusResponsiveNav(document: Document, source: Element, fallback: () => void) {
+  const key = source.getAttribute('data-responsive-nav')
+  if (!key || source.getClientRects().length)
+    return
+
+  const active = document.activeElement
+  if (active && active !== document.body && active !== document.documentElement && active !== source)
+    return
+
+  const matches = document.querySelectorAll<HTMLElement>(`[data-responsive-nav="${CSS.escape(key)}"]`)
+  if (!Array.from(matches).some(focusAndReveal))
+    fallback()
+}
+
 export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>>) {
   const sectionList = ref<HTMLElement>()
+  const overviewPanel = ref<HTMLElement>()
   const editorHeading = ref<HTMLElement>()
   const sectionHeading = ref<HTMLElement>()
   const compactReturn = ref<HTMLAnchorElement>()
@@ -31,39 +96,37 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
       return
 
     const back = compactReturn.value
+    const overview = overviewPanel.value
     const id = section.value
-    let focused = document.activeElement
-    const rememberFocus = (event: FocusEvent) => {
-      focused = event.target as Element
-    }
-
-    const clearFocus = (event: FocusEvent) => {
-      // Hiding a control can blur it before ResizeObserver delivers the layout change.
-      if (event.target === focused && focused?.getClientRects().length)
-        focused = null
-    }
+    const focus = trackLayoutFocus(document)
 
     const observer = new ResizeObserver(() => {
+      const focused = focus.current()
       if (!focused || focused.getClientRects().length)
         return
       if (focused === back && id) {
         focusAndReveal(sectionControl(list, id)) || focusAndReveal(editorHeading.value)
       }
+      else if (overview?.contains(focused)) {
+        const destination = focused.getAttribute('data-editor-overview-section')
+        focusAndReveal(destination ? sectionControl(list, destination) : undefined) || focusAndReveal(editorHeading.value)
+      }
       else if (list.contains(focused)) {
-        if (focusAndReveal(back) || (!id && focusAndReveal(sectionControl(list, 'overview'))))
+        const destination = focused.getAttribute('data-editor-overview-section')
+        const card = destination && overview?.querySelector<HTMLElement>(`[data-editor-overview-section="${CSS.escape(destination)}"]`)
+        if (focusAndReveal(back) || (card && focusAndReveal(card)) || (!id && focusAndReveal(sectionControl(list, 'overview'))))
           return
         focusAndReveal(editorHeading.value)
       }
     })
     observer.observe(list)
+    if (overview)
+      observer.observe(overview)
     if (back)
       observer.observe(back)
-    document.addEventListener('focusin', rememberFocus)
-    document.addEventListener('focusout', clearFocus)
     onCleanup(() => {
       observer.disconnect()
-      document.removeEventListener('focusin', rememberFocus)
-      document.removeEventListener('focusout', clearFocus)
+      focus.stop()
     })
   })
 
@@ -80,6 +143,7 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
 
   return {
     sectionList,
+    overviewPanel,
     editorHeading,
     sectionHeading,
     compactReturn,

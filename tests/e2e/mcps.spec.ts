@@ -47,6 +47,14 @@ test('MCP section navigation keeps keyboard focus when resizing', async ({ page,
   })
   await page.goto(workspacePath(`/mcps/${connection.id}`))
   await authenticateWorkspace(page)
+
+  const toolsCard = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /tools enabled/ })
+  await toolsCard.focus()
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(toolsCard).toBeFocused()
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(toolsCard).toBeFocused()
+
   const sections = page.getByRole('navigation', { name: 'MCP sections' })
   const activeSection = sections.getByRole('button', { name: /^Server/ })
   const overview = sections.getByRole('button', { name: 'Overview', exact: true })

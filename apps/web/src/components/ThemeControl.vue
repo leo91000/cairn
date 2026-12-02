@@ -113,6 +113,7 @@ onBeforeUnmount(() => window.removeEventListener('resize', dismiss))
             :name="`${id}-theme`"
             :value="choice.value"
             :checked="themePreference === choice.value"
+            :data-responsive-nav="compact ? undefined : `appearance-${choice.value}`"
             @change="choose(choice.value)"
           >
           <span v-if="!compact" class="theme-preview flex gap-1.5 h-16 rounded-[6px] bg-[#f2f1ff] border border-[#c2c0d6] mb-1.5 overflow-hidden border-[#d8d5f0] phone:h-13 p-[7px]" :data-preview="choice.value"><i /><span><i /><i /><i /></span></span>

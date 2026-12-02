@@ -138,6 +138,7 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
             :aria-disabled="navigationDisabled ? 'true' : undefined"
             :tabindex="navigationDisabled ? -1 : undefined"
             :data-integrations-entry="item.matches === integrationPaths ? '' : undefined"
+            :data-responsive-nav="item.to"
             @click="(event) => followSection(event, item, navigate)"
           >
             <Icon :name="item.icon" :size="16" class="shrink-0" />{{ item.label }}

@@ -6,7 +6,6 @@ import {
   computed,
   inject,
   nextTick,
-  onBeforeUnmount,
   onMounted,
   ref,
   watch,
@@ -40,7 +39,7 @@ import {
   Plus,
 } from '../icons'
 import { installationKey } from '../installation-context'
-import { pendingPhoneSectionFocus } from '../settings-paths'
+import { pendingPhoneSectionFocus, phoneLayoutKey } from '../settings-paths'
 import { iconButton } from '../ui'
 
 const route = useRoute()
@@ -49,12 +48,9 @@ const installation = inject(installationKey, null)
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const section = computed(() => String(route.params.section || ''))
 // Bare /settings shows Account on wide screens, and only the list of sections on phones.
-const phoneQuery = window.matchMedia('(width <= 640px)')
-const phone = ref(phoneQuery.matches)
-const onPhone = () => phone.value = phoneQuery.matches
+const phone = inject(phoneLayoutKey)!
 const sectionList = ref<HTMLElement>()
 onMounted(async () => {
-  phoneQuery.addEventListener('change', onPhone)
   if (section.value)
     return
   const targetSection = pendingPhoneSectionFocus.get(router)
@@ -67,7 +63,6 @@ onMounted(async () => {
   link?.focus({ preventScroll: true })
   link?.scrollIntoView({ block: 'nearest' })
 })
-onBeforeUnmount(() => phoneQuery.removeEventListener('change', onPhone))
 // Once a panel has mounted (e.g., an active email sign-in challenge), keep it mounted across width resizes.
 const panelInitialized = ref(Boolean(section.value || !phone.value))
 const sectionPanel = ref<HTMLElement>()

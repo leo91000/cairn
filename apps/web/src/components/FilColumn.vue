@@ -77,6 +77,7 @@ const filter = filFilter
 const filterToggle = ref<HTMLButtonElement>()
 const filterInput = ref<HTMLInputElement>()
 const listScroller = ref<HTMLElement>()
+const filRoot = ref<HTMLElement>()
 const filId = useId()
 const cursor = ref<string | null>(null)
 const now = ref(Date.now())
@@ -454,25 +455,36 @@ function focusFilElement(target: HTMLElement | null | undefined) {
 // Live updates can move a focused conversation or section action; preserve visible keyboard focus inside the Fil.
 watch(sections, async () => {
   const list = listScroller.value
+  const fil = filRoot.value
   const active = document.activeElement
-  if (!list || !(active instanceof HTMLElement) || !list.contains(active))
+  if (!list || !fil || !(active instanceof HTMLElement) || !fil.contains(active))
     return
+
   const row = active.closest<HTMLElement>('[data-fil-key]')
+  const previousIndex = row ? [...list.querySelectorAll<HTMLElement>('[data-fil-key]')].indexOf(row) : -1
+  const sectionEl = active.closest<HTMLElement>('[data-fil-section]')
+  const sectionKey = sectionEl?.dataset.filSection
+  const previousSectionIndex = sectionEl ? [...list.querySelectorAll<HTMLElement>('[data-fil-section]')].indexOf(sectionEl) : -1
+  const control = active.dataset.filControl
+    ?? (active.getAttribute('aria-haspopup') === 'menu' || active.closest('[role="menu"]') ? 'more' : undefined)
+
+  await nextTick()
+  const current = document.activeElement
+  if (current === active) {
+    const scroller = list.contains(active) ? activeScroller() : hostScroller
+    // An open popover is outside the scrolling layout; reveal its row instead.
+    if (scroller)
+      revealFilFocus(row && active.closest('[popover]:popover-open') ? row : active, scroller)
+    return
+  }
+
+  if (current && current !== document.body && current !== document.documentElement)
+    return
+
   if (row) {
     const key = row.dataset.filKey
-    const control = active.dataset.filControl
-      ?? (active.getAttribute('aria-haspopup') === 'menu' || active.closest('[role="menu"]') ? 'more' : undefined)
     if (!key || !control)
       return
-    const previousIndex = [...list.querySelectorAll<HTMLElement>('[data-fil-key]')].indexOf(row)
-    await nextTick()
-    if (document.activeElement && list.contains(document.activeElement)) {
-      const scroller = activeScroller()
-      // An open popover is outside the scrolling layout; reveal its row instead.
-      if (document.activeElement === active && scroller)
-        revealFilFocus(active.closest('[popover]:popover-open') ? row : active, scroller)
-      return
-    }
 
     const nextRow = list.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(key)}"]`)
     if (nextRow) {
@@ -501,13 +513,7 @@ watch(sections, async () => {
     return
   }
 
-  const sectionEl = active.closest<HTMLElement>('[data-fil-section]')
-  const sectionKey = sectionEl?.dataset.filSection
-  if (!sectionEl || !sectionKey)
-    return
-  const previousSectionIndex = [...list.querySelectorAll<HTMLElement>('[data-fil-section]')].indexOf(sectionEl)
-  await nextTick()
-  if (document.activeElement && list.contains(document.activeElement))
+  if (!sectionKey)
     return
   const sameToggle = list.querySelector<HTMLButtonElement>(`[data-fil-section="${CSS.escape(sectionKey)}"] button[aria-expanded]:not(:disabled)`)
   if (focusFilElement(sameToggle))
@@ -675,7 +681,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="fil flex h-full min-h-0 flex-col [--fil-bg:var(--color-inset)] tablet:[--fil-bg:var(--color-canvas)]">
+  <div ref="filRoot" class="fil flex h-full min-h-0 flex-col [--fil-bg:var(--color-inset)] tablet:[--fil-bg:var(--color-canvas)]">
     <header class="shrink-0 pb-1" :class="embedded ? 'px-3 pt-1' : 'px-5 pt-6 phone:px-4 phone:pt-[max(10px,env(safe-area-inset-top))]'">
       <InstallationHeader v-if="!embedded" class="mb-4" />
       <div class="flex items-center gap-2" :class="embedded ? 'h-8 pl-2' : 'h-9'">

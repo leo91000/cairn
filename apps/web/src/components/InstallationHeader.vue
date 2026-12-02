@@ -119,6 +119,7 @@ function select(next: string) {
     </button>
     <AccountMenu
       v-if="!sidebar"
+      responsive-nav
       :email="current.email"
       :disabled="current.disabled"
       @settings="installation?.accountSettings()"

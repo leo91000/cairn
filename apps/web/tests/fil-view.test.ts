@@ -83,6 +83,26 @@ describe('fil-view', () => {
     expect(scrollIntoView.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ block: 'nearest' }]))
   })
 
+  it.each([
+    ['row action', 276, 300],
+    ['collapsed Recent toggle', 686, 710],
+    ['filter toggle', -36, -4],
+  ])('reveals a retained %s when a live update leaves it outside the short sidebar', async (_, top, bottom) => {
+    const { revealFilFocus } = await import('../src/fil-view')
+    const scroller = {
+      clientTop: 0,
+      clientHeight: 263,
+      getBoundingClientRect: () => ({ top: 0 }),
+    } as HTMLElement
+    const scrollIntoView = vi.fn()
+    const target = { getBoundingClientRect: () => ({ top, bottom }), scrollIntoView } as unknown as HTMLElement
+    vi.stubGlobal('getComputedStyle', () => ({ scrollPaddingTop: '0px', scrollPaddingBottom: '0px' }))
+
+    revealFilFocus(target, scroller)
+
+    expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'nearest' })
+  })
+
   it('describes the reconnect status with or without a rendered preview', async () => {
     installBrowserStub()
     const { filRowDescription } = await import('../src/fil-view')

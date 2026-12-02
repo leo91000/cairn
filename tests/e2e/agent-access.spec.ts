@@ -90,6 +90,26 @@ isolatedWorkspaceTest('Agent section navigation keeps keyboard focus when resizi
   await expect(activeSection).toBeFocused()
 })
 
+isolatedWorkspaceTest('Agent Overview card focus moves to its section when the editor becomes compact', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 800 })
+  const agent = workspace.service.agent({ name: 'Overview card focus agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+
+  const card = page.getByRole('button', { name: /^Projects\b/ })
+  const section = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Projects\b/ })
+  await card.focus()
+  await expect(card).toBeFocused()
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(card).toBeHidden()
+  await expect(section).toBeFocused()
+  await expect(section).toBeInViewport({ ratio: 1 })
+
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(card).toBeVisible()
+  await expect(section).toBeFocused()
+})
+
 test('automatic placement saves ordered node priorities on the agent', async ({ page, workspace, browserName }) => {
   test.setTimeout(60000)
   await signIn(page)

@@ -132,6 +132,7 @@ const section = computed<SectionId | undefined>(() => {
 
 const {
   sectionList,
+  overviewPanel,
   editorHeading,
   sectionHeading: heading,
   compactReturn,
@@ -1144,6 +1145,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             v-if="issues.length"
             type="button"
             class="mb-3 hidden min-h-11 items-center gap-2 rounded-xl bg-warning-surface px-4 text-left text-sm text-warning @max-[660px]:flex"
+            :data-editor-overview-section="issues[0]!.section"
             @click="open(issues[0]!.section)"
           >
             <Icon :name="TriangleAlert" :size="16" />{{ issues.length }} {{ issues.length === 1 ? 'thing' : 'things' }} to check
@@ -1212,7 +1214,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             </a>
           </RouterLink>
 
-          <template v-if="!section">
+          <div v-if="!section" ref="overviewPanel">
             <p v-if="isMain" class="mb-5 rounded-xl bg-soft px-5 py-3.5 text-sm leading-relaxed">
               The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
             </p>
@@ -1222,14 +1224,19 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               </p>
               <ul class="mt-1.5 grid gap-1">
                 <li v-for="issue in issues" :key="issue.text">
-                  <button type="button" class="text-left underline-offset-2 hover:underline" @click="open(issue.section)">
+                  <button
+                    type="button"
+                    class="text-left underline-offset-2 hover:underline"
+                    :data-editor-overview-section="issue.section"
+                    @click="open(issue.section)"
+                  >
                     {{ issue.text }}
                   </button>
                 </li>
               </ul>
             </div>
             <AgentOverview :groups="overviewShown" @open="open" />
-          </template>
+          </div>
 
           <section v-else :aria-labelledby="`agent-section-${section}`" class="grid min-w-0 gap-5">
             <h2

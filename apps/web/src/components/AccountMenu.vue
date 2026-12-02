@@ -17,6 +17,7 @@ const props = withDefaults(defineProps<{
   disabled?: boolean
   labelled?: boolean
   shortcuts?: boolean
+  responsiveNav?: boolean
 }>(), { labelled: false, shortcuts: false })
 const emit = defineEmits<{ settings: [], signOut: [], shortcuts: [] }>()
 const id = useId()
@@ -119,6 +120,7 @@ onBeforeUnmount(() => {
       :aria-expanded="open"
       :aria-controls="`${id}-menu`"
       :disabled="disabled"
+      :data-responsive-nav="responsiveNav ? 'account-menu' : undefined"
       class="focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-accent disabled:opacity-50"
       :class="labelled ? 'flex w-full min-w-0 items-center gap-2.5 rounded-lg p-1 text-left hover:bg-hover' : 'grid size-11 place-items-center rounded-full border border-line bg-soft text-sm font-semibold text-accent hover:bg-hover'"
       @click="open ? close() : show()"

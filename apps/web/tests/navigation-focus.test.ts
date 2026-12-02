@@ -10,7 +10,13 @@ import {
   nextTick,
   ref,
 } from 'vue'
-import { focusAndReveal, plainLinkActivation, useEditorSectionReturn } from '../src/navigation-focus'
+import {
+  focusAndReveal,
+  focusNavigationDestination,
+  focusResponsiveNav,
+  plainLinkActivation,
+  useEditorSectionReturn,
+} from '../src/navigation-focus'
 import { settingsKeyboardDestination } from '../src/settings-paths'
 
 function focusTarget(visible = true, disabled = false) {
@@ -22,6 +28,8 @@ function focusTarget(visible = true, disabled = false) {
     scrollIntoView,
     getClientRects,
     matches: (selector: string) => selector === ':disabled' && disabled,
+    getAttribute: vi.fn(),
+    setAttribute: vi.fn(),
   } as unknown as HTMLElement)
   return {
     element,
@@ -39,6 +47,14 @@ it('reveals the focused workspace element with the nearest scroll alignment', ()
   expect(target.focus).toHaveBeenCalledWith({ preventScroll: true })
   expect(target.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
   expect(target.focus).toHaveBeenCalledBefore(target.scrollIntoView)
+})
+
+it('restores focus to a link while Settings temporarily marks it aria-disabled', () => {
+  const target = focusTarget()
+  vi.spyOn(target.element, 'matches').mockImplementation(selector => selector.includes('aria-disabled'))
+
+  expect(focusAndReveal(target.element)).toBe(true)
+  expect(target.focus).toHaveBeenCalledOnce()
 })
 
 it('waits for the compact section list before focusing the section that was closed', async () => {
@@ -111,6 +127,123 @@ it('keeps the active Integrations tab when choosing a keyboard destination', () 
   expect(settingsKeyboardDestination('/connections', '/mcps/connection-id')).toBe('/connections')
   expect(settingsKeyboardDestination('/agents', '/agents')).toBe('/agents')
   expect(settingsKeyboardDestination('/nodes', '/plugins')).toBe('/nodes')
+})
+
+it('focuses the visible Settings entry, integration tab, page heading or composer for the destination', () => {
+  const back = focusTarget()
+  const hiddenHeading = focusTarget(false)
+  const heading = focusTarget()
+  const tab = focusTarget()
+  const composer = focusTarget()
+  const targets = new Map<string, HTMLElement>()
+  const main = {
+    querySelector: (selector: string) => targets.get(selector),
+    querySelectorAll: () => [hiddenHeading.element, heading.element],
+  } as unknown as HTMLElement
+
+  focusNavigationDestination(main, '/settings', back.element as HTMLAnchorElement)
+  expect(back.focus).toHaveBeenCalledOnce()
+  expect(heading.focus).not.toHaveBeenCalled()
+
+  back.getClientRects.mockReturnValue([])
+  focusNavigationDestination(main, '/settings', back.element as HTMLAnchorElement)
+  expect(heading.focus).toHaveBeenCalledOnce()
+  expect(heading.element.setAttribute).toHaveBeenCalledWith('tabindex', '-1')
+  expect(hiddenHeading.focus).not.toHaveBeenCalled()
+
+  targets.set('.integration-tabs [aria-current="page"]', tab.element)
+  focusNavigationDestination(main, '/plugins')
+  expect(tab.focus).toHaveBeenCalledOnce()
+
+  targets.clear()
+  targets.set('.chat-composer textarea', composer.element)
+  focusNavigationDestination(main, '/chats')
+  expect(composer.focus).toHaveBeenCalledOnce()
+})
+
+it('moves responsive navigation focus to the visible matching control and leaves unrelated focus alone', () => {
+  vi.stubGlobal('CSS', { escape: (value: string) => value })
+  const desktop = focusTarget()
+  const phone = focusTarget(false)
+  const body = focusTarget()
+  const other = focusTarget()
+  vi.mocked(desktop.element.getAttribute).mockReturnValue('/agents')
+  vi.mocked(phone.element.getAttribute).mockReturnValue('/agents')
+  const querySelectorAll = vi.fn(() => [desktop.element, phone.element])
+  const document = { body: body.element, activeElement: desktop.element, querySelectorAll }
+  const fallback = vi.fn()
+
+  focusResponsiveNav(document as unknown as Document, desktop.element, fallback)
+  expect(querySelectorAll).not.toHaveBeenCalled()
+
+  desktop.getClientRects.mockReturnValue([])
+  phone.getClientRects.mockReturnValue([{}])
+  document.activeElement = body.element
+  focusResponsiveNav(document as unknown as Document, desktop.element, fallback)
+  expect(querySelectorAll).toHaveBeenCalledWith('[data-responsive-nav="/agents"]')
+  expect(phone.focus).toHaveBeenCalledOnce()
+
+  phone.getClientRects.mockReturnValue([])
+  desktop.getClientRects.mockReturnValue([{}])
+  focusResponsiveNav(document as unknown as Document, phone.element, fallback)
+  expect(desktop.focus).toHaveBeenCalledOnce()
+
+  desktop.getClientRects.mockReturnValue([])
+  document.activeElement = other.element
+  focusResponsiveNav(document as unknown as Document, phone.element, fallback)
+  expect(fallback).not.toHaveBeenCalled()
+  document.activeElement = body.element
+  focusResponsiveNav(document as unknown as Document, phone.element, fallback)
+  expect(fallback).toHaveBeenCalledOnce()
+})
+
+it('focuses the matching section when an editor Overview card hides and the matching card when a compact-only control hides', async () => {
+  const card = focusTarget()
+  const compact = focusTarget(false)
+  const projects = focusTarget()
+  const changed = Promise.withResolvers<ResizeObserverCallback>()
+  vi.mocked(card.element.getAttribute).mockReturnValue('projects')
+  vi.mocked(compact.element.getAttribute).mockReturnValue('projects')
+  vi.stubGlobal('CSS', { escape: (value: string) => value })
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: ResizeObserverCallback) {
+      changed.resolve(callback)
+    }
+
+    observe = vi.fn()
+    disconnect = vi.fn()
+  })
+
+  const document = Object.assign(new EventTarget(), { activeElement: card.element })
+  const scope = effectScope()
+  const { sectionList, overviewPanel } = scope.run(() => useEditorSectionReturn(ref()))!
+  try {
+    sectionList.value = {
+      ownerDocument: document,
+      contains: (element: HTMLElement) => element === compact.element,
+      querySelector: (selector: string) => selector === '[data-editor-section="projects"]' ? projects.element : null,
+    } as unknown as HTMLElement
+    overviewPanel.value = {
+      contains: (element: HTMLElement) => element === card.element,
+      querySelector: (selector: string) => selector === '[data-editor-overview-section="projects"]' ? card.element : null,
+    } as unknown as HTMLElement
+    await nextTick()
+    const resize = await changed.promise
+
+    card.getClientRects.mockReturnValue([])
+    resize([], {} as ResizeObserver)
+    expect(projects.focus).toHaveBeenCalledOnce()
+
+    const event = new Event('focusin')
+    Object.defineProperty(event, 'target', { value: compact.element })
+    document.dispatchEvent(event)
+    card.getClientRects.mockReturnValue([{}])
+    resize([], {} as ResizeObserver)
+    expect(card.focus).toHaveBeenCalledOnce()
+  }
+  finally {
+    scope.stop()
+  }
 })
 
 it('focuses the editor heading when a layout change hides an Overview navigation control', async () => {

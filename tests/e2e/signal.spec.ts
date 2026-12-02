@@ -366,6 +366,114 @@ test('At work reveals and focuses the Running section in a short landscape windo
   await expect(toggle).toBeInViewport({ ratio: 1 })
 })
 
+isolatedWorkspaceTest('a live Needs you update keeps the focused collapsed Recent toggle in the Fil viewport', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const now = Date.now()
+  const recent = {
+    ...chat,
+    title: 'Read conversation',
+    status: 'succeeded',
+    unread: false,
+    finishedAt: now,
+    updatedAt: now,
+  }
+  const failed = Array.from({ length: 8 }, (_, index) => ({
+    ...recent,
+    id: randomUUID(),
+    title: `Live failure ${index + 1}`,
+    status: 'failed',
+    runId: randomUUID(),
+  }))
+  const deliverUpdate = Promise.withResolvers<void>()
+  let initial = true
+  await page.route('**/api/chats/stream?**', async (route) => {
+    const first = initial
+    initial = false
+    if (!first)
+      await deliverUpdate.promise
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: `id: ${first ? 1 : 2}\nevent: batch\ndata: ${JSON.stringify({
+        events: [],
+        state: {
+          run: null,
+          chat: null,
+          chats: first ? [recent] : [...failed, recent],
+          artifacts: [],
+        },
+        reset: true,
+        more: false,
+      })}\n\n`,
+    })
+  })
+
+  try {
+    await signIn(page, false)
+    const toggle = filList(page).getByRole('button', { name: 'Recent 1', exact: true })
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await toggle.focus()
+    await expect(toggle).toBeFocused()
+    await expect(toggle).toBeInViewport({ ratio: 1 })
+
+    deliverUpdate.resolve()
+    await expect(filList(page).locator('[data-fil-section="needs"] [data-fil-key]')).toHaveCount(8)
+    await expect(toggle).toBeFocused()
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await expect.poll(() => toggle.evaluate((element) => {
+      const viewport = element.closest('[data-fil-scroller]')!.getBoundingClientRect()
+      const bounds = element.getBoundingClientRect()
+      return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom
+    })).toBe(true)
+  }
+  finally {
+    deliverUpdate.resolve()
+  }
+})
+
+isolatedWorkspaceTest('keyboard palette navigation moves focus to the chosen destination', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const title = 'Check the destination focus'
+  workspace.service.store.put('chats', { id: chat.id, title })
+  await signIn(page, false)
+
+  const search = page.getByRole('button', { name: 'Search workspace', exact: true })
+  const palette = page.getByRole('dialog', { name: 'Search and commands' })
+
+  async function choose(query: string, label: string) {
+    await page.keyboard.press('Control+k')
+    await palette.getByRole('combobox', { name: 'Search', exact: true }).fill(query)
+    await expect(palette.getByRole('option', { selected: true })).toContainText(label)
+    await page.keyboard.press('Enter')
+    await expect(palette).toHaveCount(0)
+  }
+
+  await search.focus()
+  await page.keyboard.press('Control+k')
+  await expect(palette.getByRole('combobox', { name: 'Search', exact: true })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(search).toBeFocused()
+  await search.evaluate((element) => {
+    element.addEventListener('focus', () => document.documentElement.setAttribute('data-palette-restored-search', ''), { once: true })
+  })
+  await choose('settings', 'Go to Settings')
+  await expect(page).toHaveURL(/\/settings$/)
+  await expect(page.getByRole('link', { name: 'Back to Cairn', exact: true })).toBeFocused()
+  await expect(page.locator('html')).not.toHaveAttribute('data-palette-restored-search', '')
+  await choose('plugins', 'Plugins')
+  await expect(page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'Plugins', exact: true })).toBeFocused()
+  await choose('rules', 'Go to Rules')
+  await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeFocused()
+  await choose('run journal', 'Open the run journal')
+  await expect(page.getByRole('heading', { name: 'Run history', exact: true, level: 1 })).toBeFocused()
+  await choose('new conversation', 'New conversation')
+  await expect(page.locator('.chat-composer textarea')).toBeFocused()
+  await choose(title, title)
+  await expect(page.getByRole('heading', { name: title, exact: true, level: 1 })).toBeFocused()
+})
+
 isolatedWorkspaceTest('Back to Cairn reveals keyboard focus and preserves pointer scroll in a short window', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 720, height: 320 })
   for (let index = 1; index <= 14; index++) {
