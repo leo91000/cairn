@@ -188,6 +188,32 @@ test('invalid fields remain editable and unsaved text survives a cancelled navig
   await expect(page.getByText('All changes saved', { exact: true })).toBeVisible()
 })
 
+test('a validation message keeps the focused setting reachable', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await save(workspace, 'model_context_window = 200000\ntool_output_token_limit = 4000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  await page.getByLabel('Context window', { exact: true }).fill('1000000')
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+  const field = page.getByLabel('Tool output limit', { exact: true })
+  await expect(field).toHaveValue('4000')
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
+  await field.focus()
+  await field.evaluate((element) => {
+    const scrollport = element.closest('.page')!
+    const bottom = scrollport.getBoundingClientRect().top + scrollport.clientTop + scrollport.clientHeight
+    scrollport.scrollTop += element.getBoundingClientRect().bottom - bottom + 8
+  })
+  await expectUncovered(field)
+
+  await field.press('ControlOrMeta+a')
+  await field.press('0')
+  await expect(page.getByRole('alert')).toContainText('Tool output limit: enter a positive whole number.')
+  await expect(field).toBeFocused()
+  await expectUncovered(field)
+})
+
 test('reset all replaces invalid form drafts and can save the engine defaults', async ({ page, workspace }) => {
   await save(workspace, 'model_context_window = 200000\n')
   await page.goto(workspacePath('/settings/coding-agents/codex'))
@@ -1026,16 +1052,20 @@ isolatedWorkspaceTest.describe('desktop configuration actions', () => {
       await page.mouse.wheel(0, 164)
       await expect.poll(scrollTop).toBeGreaterThan(500)
 
-      if (browserName === 'webkit') {
-        await scrollToMiddle()
-        await page.keyboard.down('Shift')
-        try {
-          await page.mouse.wheel(0, 164)
+      await scrollToMiddle()
+      await page.keyboard.down('Shift')
+      try {
+        await page.mouse.wheel(0, 164)
+        if (browserName === 'webkit') {
           await expect.poll(scrollTop).toBeGreaterThan(500)
         }
-        finally {
-          await page.keyboard.up('Shift')
+        else {
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+          expect(await scrollTop()).toBe(500)
         }
+      }
+      finally {
+        await page.keyboard.up('Shift')
       }
 
       await button.focus()

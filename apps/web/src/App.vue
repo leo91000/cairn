@@ -120,6 +120,7 @@ watch(() => [state.installationRole, route.path], () => {
 }, { immediate: true })
 
 const configurationActions = computed(() => route.meta.configurationActions === true)
+const webkit = navigator.vendor === 'Apple Computer, Inc.'
 const main = ref<HTMLElement>()
 let configurationScrollAnchor: string | undefined
 const touchScrollThreshold = 8
@@ -140,12 +141,15 @@ function scrollFromConfigurationWheel(event: WheelEvent) {
   if (!scroller || event.ctrlKey || (!event.deltaX && !event.deltaY))
     return
 
+  const shiftToHorizontal = event.shiftKey && !event.deltaX && !webkit
+  const horizontal = shiftToHorizontal ? event.deltaY : event.deltaX
+  const vertical = shiftToHorizontal ? 0 : event.deltaY
   const page = event.deltaMode === WheelEvent.DOM_DELTA_PAGE
   const distance = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 : 1
   event.preventDefault()
   scroller.scrollBy(
-    event.deltaX * (page ? scroller.clientWidth : distance),
-    event.deltaY * (page ? scroller.clientHeight : distance),
+    horizontal * (page ? scroller.clientWidth : distance),
+    vertical * (page ? scroller.clientHeight : distance),
   )
 }
 
@@ -168,7 +172,6 @@ function scrollFromConfigurationKey(event: KeyboardEvent) {
   if (!arrow && !page && !boundary)
     return
 
-  const webkit = navigator.vendor === 'Apple Computer, Inc.'
   const chromium = navigator.vendor === 'Google Inc.'
   const firefox = navigator.vendor === ''
   const firefoxOnMac = firefox && modifier === '⌘'

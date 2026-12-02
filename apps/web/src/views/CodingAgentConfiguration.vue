@@ -80,6 +80,7 @@ interface NativeEditorViewport {
 let editorViewport: {
   width: number
   height: number
+  contentHeight: number
   scrollTop: number
   visibleFocus: HTMLElement | undefined
   nativeEditor?: NativeEditorViewport
@@ -484,10 +485,11 @@ function keepNativeEditorCaretVisible(scrollport: Element, current: NativeEditor
 
 function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
   const { clientWidth: width, clientHeight: height } = scrollport
+  const contentHeight = editor.value?.offsetHeight ?? 0
   const previous = editorViewport
-  const resized = previous && (previous.width !== width || previous.height !== height)
+  const layoutChanged = previous && (previous.width !== width || previous.height !== height || previous.contentHeight !== contentHeight)
   // Focus and scroll notifications can arrive before ResizeObserver reports reflow.
-  if (resized && !layoutObserved)
+  if (layoutChanged && !layoutObserved)
     return
 
   const active = scrollport.ownerDocument.activeElement
@@ -500,7 +502,7 @@ function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
     && nativeCaretInViewport(previous.nativeEditor, previous.height, nativeEditor.caret)
     : previous?.visibleFocus === focused
   // A direct scroll can already have moved the control before its scroll event arrives.
-  if (resized && focused && wasVisible && atScrollPosition(scrollport, previous.scrollTop)) {
+  if (layoutChanged && focused && wasVisible && atScrollPosition(scrollport, previous.scrollTop)) {
     const before = scrollport.scrollTop
     if (nativeEditor)
       keepNativeEditorCaretVisible(scrollport, nativeEditor)
@@ -521,6 +523,7 @@ function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
   editorViewport = {
     width,
     height,
+    contentHeight,
     scrollTop: scrollport.scrollTop,
     visibleFocus: isVisible ? focused : undefined,
     nativeEditor,
@@ -602,6 +605,8 @@ onMounted(() => {
   const scrollport = editor.value?.closest('.page')
   enoughRoom = window.matchMedia('(min-height: 12rem)')
   layoutObserver = new ResizeObserver(updateActionsLayout)
+  if (editor.value)
+    layoutObserver.observe(editor.value)
   if (editorFrame)
     layoutObserver.observe(editorFrame)
   if (scrollport) {
