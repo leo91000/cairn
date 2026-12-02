@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
-    path::Path,
+    path::{Component, Path},
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
@@ -993,9 +993,14 @@ fn completed_tool_metadata(call: &Value, step: &Value) -> Value {
     let file_tool = native_file_tool(call, tool_name);
     let retain_paths = |parameters: &Value| {
         let mut paths = path_parameters(parameters);
-        if tool_name == "write_file" && creates_without_overwrite(parameters) {
-            // Sparse diff updates still need the exact creation proof.
-            paths["Overwrite"] = false.into();
+        if tool_name == "write_file" {
+            // Sparse diff updates need both the create-only defaults and the
+            // explicit overwrite/append vetoes. Do not retain arbitrary values.
+            for flag in ["Overwrite", "Append"] {
+                if let Some(value) = parameters.get(flag).filter(|value| !value.is_null()) {
+                    paths[flag] = value.as_bool().unwrap_or(true).into();
+                }
+            }
         }
         paths
     };
@@ -1061,8 +1066,17 @@ fn native_parameters(call: &Value) -> &Value {
 }
 
 fn creates_without_overwrite(parameters: &Value) -> bool {
-    parameters["Overwrite"] == false
+    (parameters["Overwrite"].is_null() || parameters["Overwrite"] == false)
         && (parameters["Append"].is_null() || parameters["Append"] == false)
+}
+
+fn same_native_path(left: &str, right: &str) -> bool {
+    Path::new(left)
+        .components()
+        .filter(|component| *component != Component::CurDir)
+        .eq(Path::new(right)
+            .components()
+            .filter(|component| *component != Component::CurDir))
 }
 
 fn tool_step(index: i64, call: &Value) -> Value {
@@ -1177,7 +1191,9 @@ fn file_changes(index: i64, call: &Value, previous: &mut Option<[u8; 32]>) -> Op
             } else if call["name"] == "write_file"
                 && content["oldText"].is_null()
                 && creates_without_overwrite(parameters)
-                && parameters["Path"] == path
+                && parameters["Path"]
+                    .as_str()
+                    .is_some_and(|target| !target.is_empty() && same_native_path(target, path))
             {
                 "add"
             } else {

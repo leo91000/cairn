@@ -1841,19 +1841,22 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
             { "path": "additional.txt", "kind": "update" },
         ])
     );
-    let created = changes
-        .iter()
-        .find(|item| item["changes"][0]["path"] == "created.txt")
-        .unwrap();
-    assert_eq!(
-        created["changes"],
-        json!([{ "path": "created.txt", "kind": "add" }])
-    );
-    assert!(
-        !events
+    for (path, kind) in [
+        ("created.txt", "add"),
+        ("default-create.txt", "add"),
+        ("appended.txt", "update"),
+    ] {
+        let changed = changes
             .iter()
-            .any(|event| event["type"] == "item.updated" && event["item"]["id"] == created["id"])
-    );
+            .find(|item| item["changes"][0]["path"] == path)
+            .unwrap();
+        assert_eq!(changed["changes"], json!([{ "path": path, "kind": kind }]));
+        assert!(
+            !events.iter().any(
+                |event| event["type"] == "item.updated" && event["item"]["id"] == changed["id"]
+            )
+        );
+    }
     let mixed = changes
         .iter()
         .find(|item| item["changes"][0]["path"] == "mixed.txt")
@@ -2599,7 +2602,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             } else {
                 assert_eq!(
                     changes[0]["changes"],
-                    json!([{ "path": "late-write.txt", "kind": "update" }])
+                    json!([{ "path": "late-write.txt", "kind": "add" }])
                 );
             }
             assert_eq!(
