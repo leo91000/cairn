@@ -1009,6 +1009,16 @@ pub(crate) fn send(
         // the original admission decision through later provider turns.
         db.set(&retained_followup_key(&saved.id), &Value::Bool(true), None)?;
     }
+    if !chat.paused
+        && saved.question_id.is_none()
+        && matches!(
+            origin,
+            crate::native::policy::Origin::Human(_)
+                | crate::native::policy::Origin::PublicAccount(_)
+        )
+    {
+        crate::conversation_lifecycle::continue_plugin_queue_with_new_input(db, &chat, created_at)?;
+    }
     crate::conversation_writers::record_message(
         db,
         chat_id,

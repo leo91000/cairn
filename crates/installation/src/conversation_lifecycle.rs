@@ -822,6 +822,28 @@ pub(crate) fn resume_queued_plugin_inventory(
     Ok(wait.matches(run))
 }
 
+pub(crate) fn continue_plugin_queue_with_new_input(
+    db: &Db<'_>,
+    chat: &Conversation,
+    at: i64,
+) -> Result<()> {
+    let Some(wait) = pending_plugin_inventory(db, &chat.id)? else {
+        return Ok(());
+    };
+    let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
+    let Some(run) = active_session_restart_run(chat, run.as_ref()).filter(|run| wait.matches(run))
+    else {
+        return Ok(());
+    };
+    if chat.environment_state.is_some() || crate::chats::turn_held(db, &chat.id, run)? {
+        return Ok(());
+    }
+
+    clear_queued_plugin_inventory_wait(db, &chat.id)?;
+    db.set_retained_plugin_offer_pause(&chat.id, run, false)?;
+    db.restart_plugin_delivery_window(&chat.id, at)
+}
+
 /// Keep the stopped turn intact until the inventory wait settles. A verified
 /// workspace turns the temporary wait into the ordinary explicit restart pause.
 pub(crate) fn queued_plugin_input_waits_for_inventory(

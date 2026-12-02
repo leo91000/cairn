@@ -411,6 +411,7 @@ impl Db<'_> {
                 'sideQuestionsCompacting',json(boundary -> '$.sideQuestionsCompacting'),
                 'sideQuestionsClosed',json(boundary -> '$.sideQuestionsClosed'),
                 'chatExecution',json_object(
+                    'messageId',json_extract(boundary,'$.chatExecution.messageId'),
                     'operation',json_extract(boundary,'$.chatExecution.operation'),
                     'plan',json(CASE WHEN boundary -> '$.chatExecution.plan'='true' THEN 'true' ELSE 'false' END),
                     'afterPlan',json(CASE WHEN boundary -> '$.chatExecution.afterPlan'='true' THEN 'true' ELSE 'false' END)

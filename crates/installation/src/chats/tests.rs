@@ -1534,6 +1534,47 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     Some(&run)
                 )?);
                 assert!(conversation_view(db, chat.clone())?.can_request_new_session);
+                db.0.execute_batch("SAVEPOINT stale_settlement")?;
+                let initial = "held-initial";
+                db.update_run_boundary(
+                    "run",
+                    &json!({ "chatExecution": { "messageId": initial } }),
+                )?;
+                db.save_checkpoint_boundary(
+                    "run",
+                    &json!({
+                        "launched": true,
+                        "launchedTurn": initial,
+                        "requiredNativeWorkspaceNode": node_id,
+                        "requiredNativeWorkspaceAttempt": attempt,
+                    }),
+                )?;
+                db.put_message(&json!({
+                    "id": initial,
+                    "chatId": "chat",
+                    "text": "Earlier input",
+                    "status": "queued",
+                    "createdAt": 1,
+                }))?;
+                crate::conversation_writers::record_message(
+                    db,
+                    "chat",
+                    initial,
+                    &crate::conversation_writers::EntryWriter::Person("alice".into()),
+                )?;
+                let guarded = db.run("run")?.unwrap();
+                db.set(&settled_key(&guarded), &guarded["finishedAt"], None)?;
+                assert!(!conversation_view(db, chat.clone())?.can_request_new_session);
+                assert!(
+                    crate::conversation_lifecycle::request_new_session(db, "chat")
+                        .unwrap_err()
+                        .is_conflict()
+                );
+                settle_turn(db, "chat", &guarded)?;
+                assert!(conversation_view(db, conversation(db, "chat")?)?.can_request_new_session);
+                assert!(crate::conversation_lifecycle::request_new_session(db, "chat").is_ok());
+                db.0.execute_batch("ROLLBACK TO stale_settlement; RELEASE stale_settlement")?;
+
                 db.put_message(&json!({
                     "id": "earlier", "chatId": "chat", "text": "Earlier conversation input",
                     "status": "sending", "createdAt": 0,

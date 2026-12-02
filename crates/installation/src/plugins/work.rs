@@ -1783,6 +1783,23 @@ mod tests {
                     (queue_chat.clone(), run_id.clone(), message.clone());
                 move |db| {
                     assert!(crate::chats::next_queued(db, &queue_chat)?.is_none());
+                    db.0.execute_batch("SAVEPOINT human_continuation")?;
+                    let human = crate::chats::send_as_in(
+                        db,
+                        &queue_chat,
+                        json!({ "id": id(), "text": "Continue from here" }),
+                        &crate::native::policy::Origin::Human("fixture-account".into()),
+                    )?;
+                    assert_eq!(human["status"], "queued");
+                    assert_eq!(
+                        crate::chats::next_queued(db, &queue_chat)?
+                            .expect("A person's new message authorizes ordinary continuation")["id"],
+                        message
+                    );
+                    db.0.execute_batch(
+                        "ROLLBACK TO human_continuation; RELEASE human_continuation",
+                    )?;
+
                     db.0.execute_batch("SAVEPOINT without_reply")?;
                     db.remove_plugin_delivery(&message)?;
                     assert!(db.plugin_delivery(&message)?.is_none());

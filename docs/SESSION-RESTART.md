@@ -34,8 +34,12 @@ reset launch/controller recovery state, and preserve the prepared workspace.
 A subsequent ordinary message resumes the newly established session normally.
 
 Plugin input deferred during workspace verification keeps its place in the
-queue even if its reply record is removed. Explicit Resume releases the wait
-for that stopped turn.
+queue even if its reply record is removed. The queue pauses after 60 seconds
+without conclusive inventory, and each plugin reply keeps its own expiry.
+A person's new message in an unpaused chat releases the wait in queue order
+when no prior input is held.
+If prior input is held and Cairn has no saved session, withdraw that input
+or confirm a fresh session before resuming.
 
 The regression forces a real live `Checkpoint::persist` after the request on an
 isolated temporary database. This is a non-VM, forced interleaving, not evidence
