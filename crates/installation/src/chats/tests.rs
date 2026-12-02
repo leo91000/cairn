@@ -1042,11 +1042,13 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                     ("initial", "queue", initial_status, 50),
                     ("steering", "steer", claimed_status, 60),
                     ("unclaimed", unclaimed_mode, "queued", 65),
+                    ("incompatible", "steer", "queued", 67),
                     ("later_steering", "steer", "queued", 901),
                 ] {
                     db.put_message(&json!({
                         "id": id, "chatId": "chat", "text": id, "status": status,
                         "mode": mode, "createdAt": created_at,
+                        "provider": if id == "incompatible" { "claude" } else { "" },
                     }))?;
                     record_message(db, "chat", id, &EntryWriter::Person("alice".into()))?;
                 }
@@ -1059,13 +1061,13 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                     "id": "answer", "chatId": "chat", "questionId": "question",
                     "text": "Claimed reply", "mode": "steer", "status": claimed_status, "createdAt": 70,
                 }))?;
-                if legacy_settled {
-                    // The former settlement requeued previously Sending input.
+                if legacy_settled || current_settled {
+                    // Both versions persist a timestamp when settlement completes.
                     db.set(&settled_key(&run), &run["finishedAt"], None)?;
                 }
                 if current_settled {
                     db.set(
-                        &settled_key(&run),
+                        &requeued_claims_key("run"),
                         &json!({"finishedAt": run["finishedAt"], "requeuedClaims": ["steering", "answer"]}),
                         None,
                     )?;
@@ -1087,7 +1089,9 @@ async fn initial_native_codex_session_failure_settles_claimed_input_before_confi
                     },
                 );
                 assert_eq!(status("unclaimed")?, MessageStatus::Queued);
+                assert_eq!(status("incompatible")?, MessageStatus::Queued);
                 assert_eq!(status("later_steering")?, MessageStatus::Queued);
+                assert_eq!(db.kv(&settled_key(&run))?, Some(run["finishedAt"].clone()));
                 assert!(settled(db, &run)?);
                 assert!(conversation(db, "chat")?.paused);
                 assert!(next_queued(db, "chat")?.is_none());

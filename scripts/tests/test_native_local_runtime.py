@@ -9,6 +9,27 @@ from unittest.mock import Mock, patch
 import native_runtime_test as runtime
 
 class NativeRuntimeEntrypointTests(unittest.TestCase):
+    def test_retained_health_reads_the_attempt_from_capacity_details(self):
+        health = {
+            'status': 'ok',
+            'diskGrowth': {'retainedBytes': {'run': 4096}},
+            'nativeDiskCapacity': {
+                'stamp': {'bootId': 'boot', 'bootMs': 100},
+                'retainedWorkspaceAttempts': {'run': 'attempt'},
+            },
+        }
+        api = Mock(return_value=health)
+        with patch.object(runtime, 'eventually', side_effect=lambda sample: sample()):
+            self.assertEqual(runtime.retained_health(api, 'run', workspace_attempt='attempt'), health)
+            self.assertIsNone(runtime.retained_health(api, 'run', workspace_attempt='other'))
+
+            health['nativeDiskCapacity'] = None
+            self.assertIsNone(runtime.retained_health(api, 'run', workspace_attempt='attempt'))
+            api.assert_called_with(
+                '/disk-growth',
+                dict(protocol=1, nativePoolActiveAllowancesOnly=True, grants=[]),
+            )
+
     def test_namespace_pid_is_resolved_only_within_the_owned_cgroup(self):
         with tempfile.TemporaryDirectory() as root:
             proc = Path(root)

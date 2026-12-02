@@ -239,16 +239,19 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let retained_unconfirmed = RunCheckpoint::retained_codex_replay_refused_in(db, run)?;
     let replay_refused =
         retained_unconfirmed || RunCheckpoint::antigravity_replay_refused_in(db, run)?;
-    let settlement = if retained_unconfirmed {
-        db.kv(&settled_key(run))?
+    let claim_evidence = if retained_unconfirmed {
+        db.kv(&requeued_claims_key(text(run, "id")))?
     } else {
         None
     };
-    let legacy_settlement = settlement.as_ref() == Some(&run["finishedAt"]);
-    let recorded_claims = settlement
+    let recorded_claims = claim_evidence
         .as_ref()
         .filter(|value| value.get("finishedAt") == Some(&run["finishedAt"]))
         .and_then(|value| value["requeuedClaims"].as_array());
+    let legacy_settlement = retained_unconfirmed
+        && !operation
+        && recorded_claims.is_none()
+        && db.kv(&settled_key(run))?.as_ref() == Some(&run["finishedAt"]);
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
@@ -264,9 +267,10 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         let formerly_claimed = recorded_claims
             .is_some_and(|ids| ids.iter().any(|id| id == message.id.as_str()))
             || (legacy_settlement
+                && !own
                 && message.status == MessageStatus::Queued
                 && message.created_at <= ended_at
-                && steering_requested(db, &message)?);
+                && steering_fits_turn(db, &message, run)?);
         let claimed = message.status == MessageStatus::Sending || formerly_claimed;
         if retained_unconfirmed && !own && !claimed {
             // A replacement session needs new input. Keep work that was never
@@ -314,11 +318,12 @@ pub(super) fn settled_key(run: &Value) -> String {
     format!("turn-settled:{}", text(run, "id"))
 }
 
+pub(super) fn requeued_claims_key(run: &str) -> String {
+    format!("turn-requeued-claims:{run}")
+}
+
 pub(crate) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
-    let Some(settlement) = db.kv(&settled_key(run))? else {
-        return Ok(false);
-    };
-    if settlement != run["finishedAt"] && settlement.get("finishedAt") != Some(&run["finishedAt"]) {
+    if db.kv(&settled_key(run))?.as_ref() != Some(&run["finishedAt"]) {
         return Ok(false);
     }
     // Recheck the disposition if startup uncertainty was learned after
@@ -361,8 +366,9 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
             requeued_claims.push(message.id.clone());
         }
     }
+    db.set(&settled_key(&run), &run["finishedAt"], None)?;
     db.set(
-        &settled_key(&run),
+        &requeued_claims_key(text(&run, "id")),
         &json!({"finishedAt": run["finishedAt"], "requeuedClaims": requeued_claims}),
         None,
     )?;
@@ -548,12 +554,6 @@ pub(super) fn continue_run(
         .required_native_workspace_node
         .as_deref()
         .filter(|_| !expired && run["sessionId"].is_null());
-    if chat.session_restart_requested
-        || (expired && run["retiredRestartPaused"] == true)
-        || prior_required_node.is_some()
-    {
-        db.restart_plugin_delivery_window(&chat.id, now())?;
-    }
     let required_node = confirmed_node.or(prior_required_node).map(str::to_owned);
     let required_attempt = if confirmed_node.is_some() {
         run["freshSessionWorkspaceAttempt"]
@@ -868,6 +868,7 @@ pub(super) fn launch_turn(
     };
     db.delete(&format!("turn-returned:{run_id}"))?;
     db.delete(&format!("turn-settled:{run_id}"))?;
+    db.delete(&requeued_claims_key(&run_id))?;
     match &launched_by {
         Some(message) => {
             crate::conversation_writers::record_turn(db, &run_id, message)?;

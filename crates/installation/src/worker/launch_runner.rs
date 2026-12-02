@@ -39,6 +39,7 @@ pub(super) async fn start_retained_runner(
     checkpoint
         .update(|saved| {
             saved.record_launch(turn);
+            saved.retained_native_start_attempt = saved.runner_id().map(str::to_owned);
             saved.start_rejected = Some(false);
             saved.retained_workspace_refused = None;
         })
@@ -52,6 +53,7 @@ pub(super) async fn start_retained_runner(
                     saved.launched_turn,
                     saved.launched_turn_before,
                 ) = previous;
+                saved.retained_native_start_attempt = None;
                 saved.start_rejected = Some(true);
                 saved.retained_workspace_refused = Some(true);
             })

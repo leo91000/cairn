@@ -6,7 +6,10 @@ use super::{
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, Notify};
+use tokio::{
+    sync::{Mutex, Notify},
+    time::Instant,
+};
 
 pub(crate) const TURN_RECEIPT_TERMINAL: &str = "environment_turn_receipt_terminal";
 pub(crate) const ANTIGRAVITY_TURN_NOT_ADMITTED: &str = "antigravity_turn_not_admitted";
@@ -107,8 +110,11 @@ pub struct TurnReceipt {
 
 pub(crate) enum TurnStart {
     Preparing,
-    WaitingForProvider,
-    Started(u64),
+    WaitingForProvider(Option<u64>),
+    Started {
+        offset: u64,
+        provider_elapsed_ms: Option<u64>,
+    },
 }
 
 enum StoppedTurn {
@@ -130,15 +136,25 @@ struct State {
     guest_socket: Option<std::path::PathBuf>,
     generation: Option<String>,
     turns: HashMap<String, TurnReceipt>,
-    starts: HashMap<String, u64>,
+    starts: HashMap<String, (u64, Option<u64>)>,
     failure: Option<Error>,
     stopping: bool,
     cancellation_requested: bool,
     preparing_turn: Option<String>,
     requested_turn: Option<String>,
+    provider_ready_at: Option<(String, Instant)>,
     stopped_before_admission: Option<String>,
     canonical_plan: Option<serde_json::Value>,
     native_bindings: Vec<NativeBinding>,
+}
+
+impl State {
+    fn provider_elapsed_ms(&self, turn: &str) -> Option<u64> {
+        self.provider_ready_at
+            .as_ref()
+            .filter(|(ready_turn, _)| ready_turn == turn)
+            .map(|(_, ready_at)| u64::try_from(ready_at.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
 }
 
 #[derive(Clone)]
@@ -203,6 +219,11 @@ impl Control {
         }
         state.channel = Some(channel);
         state.generation = Some(generation);
+        state.provider_ready_at = state
+            .canonical_plan
+            .as_ref()
+            .and_then(|plan| plan["turnId"].as_str())
+            .map(|turn| (turn.to_owned(), Instant::now()));
         self.changed.notify_waiters();
         Ok(())
     }
@@ -523,6 +544,13 @@ impl Control {
             }
             // Both native and VM refreshes have finished. From here on a
             // lost acknowledgement leaves dispatch uncertain.
+            if state
+                .provider_ready_at
+                .as_ref()
+                .is_none_or(|(turn, _)| turn != turn_id)
+            {
+                state.provider_ready_at = Some((turn_id.clone(), Instant::now()));
+            }
             state.requested_turn = Some(turn_id.clone());
             state.preparing_turn = None;
         }
@@ -534,7 +562,7 @@ impl Control {
         if state.failure.is_some() || state.generation.is_none() {
             return Err(Error::conflict("Environment is not active."));
         }
-        if let Some(previous) = state.starts.get(turn) {
+        if let Some((previous, _)) = state.starts.get(turn) {
             if *previous != offset {
                 return Err(Error::conflict("Conflicting turn start."));
             }
@@ -543,7 +571,10 @@ impl Control {
         if state.starts.len() >= 4096 {
             return Err(Error::too_many_requests("Environment turn limit reached."));
         }
-        state.starts.insert(turn.into(), offset);
+        let provider_elapsed_ms = state.provider_elapsed_ms(turn);
+        state
+            .starts
+            .insert(turn.into(), (offset, provider_elapsed_ms));
         self.changed.notify_waiters();
         Ok(())
     }
@@ -559,7 +590,7 @@ impl Control {
             .generation
             .clone()
             .ok_or_else(|| Error::conflict("Environment identity is missing."))?;
-        let log_start = *state
+        let (log_start, _) = *state
             .starts
             .get(turn)
             .ok_or_else(|| Error::conflict("Turn completion without a start."))?;
@@ -625,7 +656,7 @@ impl Control {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let TurnStart::Started(offset) = self.read_turn_start(turn).await? {
+            if let TurnStart::Started { offset, .. } = self.read_turn_start(turn).await? {
                 return Ok(offset);
             }
             changed.await;
@@ -638,18 +669,28 @@ impl Control {
             return Err(turn_not_admitted());
         }
         if let Some(receipt) = state.turns.get(turn) {
-            return Ok(TurnStart::Started(receipt.log_start));
+            // A completed turn has exact result evidence available to the
+            // relay even if its first startup observation never arrived.
+            return Ok(TurnStart::Started {
+                offset: receipt.log_start,
+                provider_elapsed_ms: None,
+            });
         }
         if let Some(error) = &state.failure {
             return Err(error.clone());
         }
-        if let Some(offset) = state.starts.get(turn) {
-            return Ok(TurnStart::Started(*offset));
+        if let Some(&(offset, provider_elapsed_ms)) = state.starts.get(turn) {
+            return Ok(TurnStart::Started {
+                offset,
+                provider_elapsed_ms,
+            });
         }
         if state.generation.is_none() {
             return Ok(TurnStart::Preparing);
         }
-        Ok(TurnStart::WaitingForProvider)
+        Ok(TurnStart::WaitingForProvider(
+            state.provider_elapsed_ms(turn),
+        ))
     }
 
     pub async fn fail(&self, message: String) {

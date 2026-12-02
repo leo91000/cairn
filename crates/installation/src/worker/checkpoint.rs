@@ -102,6 +102,9 @@ pub struct RunCheckpoint {
     /// Attempt owning the directory when the workspace was confirmed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) required_native_workspace_attempt: Option<String>,
+    /// Runner that could contact the node under the retained workspace guard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retained_native_start_attempt: Option<String>,
     /// Explicit controller rejection of this attempt; absent is not proof of rejection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_rejected: Option<bool>,
@@ -1306,6 +1309,7 @@ impl RunCheckpoint {
     /// it to be reused until an explicit capacity rejection proves no start.
     pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::RunState) {
         if self.runner_id() != Some(runner) {
+            self.retained_native_start_attempt = None;
             let refused_retained = self.retained_workspace_refused.take().is_some();
             if self.native_preparation_refused_at.take().is_some() || refused_retained {
                 self.start_rejected = None;

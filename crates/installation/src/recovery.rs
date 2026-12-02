@@ -402,7 +402,7 @@ async fn fence_attempt_authorized(
                         may_wait_for_reuse,
                         require_native_disposition: run["sessionId"].is_null()
                             && checkpoint.as_ref().is_some_and(|saved| {
-                                saved.required_native_workspace_node.is_some()
+                                saved.retained_native_start_attempt.as_deref() == Some(attempt)
                                     && saved.start_rejected == Some(false)
                             }),
                     },
@@ -985,20 +985,32 @@ mod tests {
 
     #[tokio::test]
     async fn a_pending_native_stop_receipt_keeps_the_attempt_until_the_final_reply() {
-        native_stop_receipt_required("queued", None, true).await;
+        native_stop_receipt_required("queued", None, NativeStop::Unstarted).await;
     }
 
     #[tokio::test]
     async fn cancellation_keeps_waiting_for_the_guarded_native_generation_disposition() {
-        native_stop_receipt_required("cancelled", Some(10), true).await;
-        native_stop_receipt_required("queued", Some(10), true).await;
-        native_stop_receipt_required("failed", None, false).await;
+        native_stop_receipt_required("cancelled", Some(10), NativeStop::Unstarted).await;
+        native_stop_receipt_required("queued", Some(10), NativeStop::Unstarted).await;
+        native_stop_receipt_required("failed", None, NativeStop::Materialized).await;
+    }
+
+    #[tokio::test]
+    async fn a_fresh_restart_fences_the_previous_ordinary_attempt_with_its_original_protocol() {
+        native_stop_receipt_required("queued", None, NativeStop::PriorOrdinary).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NativeStop {
+        Unstarted,
+        Materialized,
+        PriorOrdinary,
     }
 
     async fn native_stop_receipt_required(
         status: &'static str,
         cancel_requested_at: Option<i64>,
-        unstarted: bool,
+        stop: NativeStop,
     ) {
         let attempt = crate::config::id();
         let response_stage = Arc::new(AtomicU8::new(0));
@@ -1067,7 +1079,13 @@ mod tests {
                     db.put_attempt_fixture(&json!({
                         "id": attempt, "runId": id, "nodeId": node,
                         "leaseRequired": true, "diskMaterialized": true,
+                        "released": stop == NativeStop::PriorOrdinary,
                     }))?;
+                    let required_attempt = if stop == NativeStop::PriorOrdinary {
+                        attempt.clone()
+                    } else {
+                        crate::config::id()
+                    };
                     let saved = RunCheckpoint::from_value(json!({
                         "runnerId": attempt, "nodeId": node, "launched": true,
                         "startRejected": false,
@@ -1078,7 +1096,8 @@ mod tests {
                         "lastError": "Native cleanup: fixture provisional cleanup",
                         "finalizationFailureAttempt": attempt,
                         "requiredNativeWorkspaceNode": node,
-                        "requiredNativeWorkspaceAttempt": crate::config::id(),
+                        "requiredNativeWorkspaceAttempt": required_attempt,
+                        "retainedNativeStartAttempt": (stop != NativeStop::PriorOrdinary).then_some(&attempt),
                     }))?;
                     saved.store_in(db, &id)?;
                     Ok((run, saved))
@@ -1091,27 +1110,38 @@ mod tests {
             tokio::time::Instant::now() - Duration::from_secs(60),
         );
         assert!(node_lease_expired(&service, &attempt).await.unwrap());
-        for stage in 0..8 {
-            response_stage.store(stage, Ordering::Release);
-            let pending = fence_attempt(&service, &run, Some(&saved)).await;
-            assert!(matches!(pending, Err(error) if error.status == 503));
-            let retained = service.store.attempt(&attempt).await.unwrap().unwrap();
-            assert!(!retained.released && retained.disk_materialized);
+        if stop != NativeStop::PriorOrdinary {
+            for stage in 0..8 {
+                response_stage.store(stage, Ordering::Release);
+                let pending = fence_attempt(&service, &run, Some(&saved)).await;
+                assert!(matches!(pending, Err(error) if error.status == 503));
+                let retained = service.store.attempt(&attempt).await.unwrap().unwrap();
+                assert!(!retained.released && retained.disk_materialized);
+            }
         }
 
-        response_stage.store(if unstarted { 9 } else { 8 }, Ordering::Release);
+        let terminal_stage = match stop {
+            NativeStop::Unstarted => 9,
+            NativeStop::Materialized => 8,
+            NativeStop::PriorOrdinary => 5,
+        };
+        response_stage.store(terminal_stage, Ordering::Release);
         assert!(matches!(
             fence_attempt(&service, &run, Some(&saved)).await.unwrap(),
             FenceDisposition::Fenced
         ));
         let released = service.store.attempt(&attempt).await.unwrap().unwrap();
         assert!(released.released);
-        assert_eq!(released.disk_materialized, !unstarted);
+        assert_eq!(released.disk_materialized, stop != NativeStop::Unstarted);
         let checkpoint = RunCheckpoint::load(&service.store, text(&run, "id"))
             .await
             .unwrap()
             .unwrap();
-        if unstarted {
+        assert_eq!(
+            checkpoint.required_native_workspace_attempt,
+            saved.required_native_workspace_attempt
+        );
+        if stop == NativeStop::Unstarted {
             assert_eq!(checkpoint.launched_turn.as_deref(), Some("prior-fixture"));
             assert_eq!(checkpoint.start_rejected, Some(true));
             assert!(checkpoint.finalization_error().is_none());

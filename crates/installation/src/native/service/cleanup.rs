@@ -584,6 +584,10 @@ impl super::super::cleanup::Work for RecoveryWork {
                 .await
                 .map_err(Error::internal)??;
             let root = workspace::directory(&self.state, &self.run)?;
+            // A completed close can remove its active marker before its
+            // quarantine is retired. The exact exit still proves it never owned the workspace.
+            let exit = self.state.join(format!("{}.exit", self.attempt));
+            self.preserve_generation = start_fence_recorded(&exit, &self.attempt).await;
             for (attempt, marker) in self.fenced.as_ref().unwrap() {
                 match registered_retained_source(&self.data, marker, &self.run, attempt).await {
                     Ok(Some(required))
@@ -1149,6 +1153,63 @@ mod tests {
             receipt["NativeStartFenced"]["attemptId"].as_str(),
             has_durable_source.then_some(attempt.as_str())
         );
+        assert_eq!(
+            workspace::attempt_marker(&root, "attempt").as_deref(),
+            Some(prior.as_str())
+        );
+        assert_eq!(
+            workspace::attempt_marker(&root, workspace::RETAINED_SESSION_SOURCE).as_deref(),
+            Some(source.as_str())
+        );
+        assert!(!root.join("docker-runtime").exists());
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn cold_cleanup_preserves_the_owner_after_the_unstarted_receipt_is_durable() {
+        let (_root, controller) = super::super::tests::fixture().await;
+        let (run, source, prior, attempt) = (
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+        );
+        let root =
+            guarded_direct_cleanup_fixture(&controller, &run, &source, &prior, &attempt).await;
+        let marker = controller.file(&attempt, "active");
+        // CloseWork can publish the exit and remove the marker before its
+        // cleanup registry retires the quarantined attempt.
+        preserve_interrupted_exit(&marker, Some(&attempt))
+            .await
+            .unwrap();
+        tokio::fs::remove_file(&marker).await.unwrap();
+        tokio::fs::remove_file(
+            controller
+                .data
+                .join("runner-plans")
+                .join(format!("{attempt}.json")),
+        )
+        .await
+        .unwrap();
+        let mut work = RecoveryWork {
+            data: controller.data.clone(),
+            state: controller.state.clone(),
+            run,
+            attempt: attempt.clone(),
+            // The test owns no systemd workload or kernel mount. Exercise the
+            // real directory recovery after those external fences are complete.
+            unmounted: true,
+            retired: false,
+            owner: None,
+            disk: None,
+            fenced: Some(Vec::new()),
+            fenced_before_generation: std::collections::HashSet::new(),
+            preserve_generation: false,
+            progress: Arc::default(),
+        };
+        work.run().await.unwrap();
+        let receipt = controller.stopped_result(&attempt).await;
+        assert_eq!(receipt["NativeStartFenced"]["attemptId"], attempt);
         assert_eq!(
             workspace::attempt_marker(&root, "attempt").as_deref(),
             Some(prior.as_str())

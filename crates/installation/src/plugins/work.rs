@@ -1191,8 +1191,7 @@ pub async fn questions(
         .await
 }
 
-/// Expire only after checking the current queue and reply window in the writer.
-/// The user may have resumed and renewed the window since the poll read it.
+/// Expiring a reply leaves the conversation's queued input intact.
 pub(super) async fn finish_expired(s: &Service, id: &str, cutoff: i64) -> Result<bool> {
     let id = id.to_owned();
     s.store
@@ -1202,15 +1201,6 @@ pub(super) async fn finish_expired(s: &Service, id: &str, cutoff: i64) -> Result
             };
             if delivery.created_at >= cutoff {
                 return Ok(false);
-            }
-            if let Some(chat) = db.conversation_boundary(&delivery.chat_id)?
-                && crate::conversation_lifecycle::is_active(&chat)
-                && delivery_message_pending(db, &delivery)?
-            {
-                let run = db.run(text(&chat, "runId"))?;
-                if restart_holds_delivery(db, &chat, run.as_ref(), &delivery.id)? {
-                    return Ok(false);
-                }
             }
             db.remove_plugin_delivery(&id)?;
             db.finish_plugin_activity(&id, cairn_contracts::PluginActivityStatus::Failed)?;
@@ -1461,35 +1451,28 @@ mod tests {
                 .await
                 .unwrap();
             let cutoff = now() + 60_000;
-            assert_eq!(
+            assert!(
                 finish_expired(&service, &saved_message, cutoff)
                     .await
-                    .unwrap(),
-                !stays_paused && event_id != "ordinary"
+                    .unwrap()
             );
             if stays_paused {
-                let (message, chat, run) = (saved_message.clone(), chat_id.clone(), run_id.clone());
+                let chat = chat_id.clone();
                 service
                     .store
-                    .transaction(move |db| {
-                        let from_poll = db.plugin_delivery(&message)?.unwrap();
-                        db.restart_plugin_delivery_window(&chat, cutoff)?;
-                        let mut row = db.conversation_boundary(&chat)?.unwrap();
-                        row["sessionRestartRequested"] = json!(false);
-                        row["environmentState"] = Value::Null;
-                        db.save_conversation_boundary(&row)?;
-                        db.update_run_boundary(&run, &json!({"retiredRestartPaused": null}))?;
-                        db.save_plugin_delivery(&from_poll)?;
-                        assert_eq!(db.plugin_delivery(&message)?.unwrap().created_at, cutoff);
+                    .read(move |db| {
+                        assert!(db.conversation(&chat)?.unwrap().paused);
+                        assert!(db.plugin_delivery(&saved_message)?.is_none());
+                        assert_eq!(
+                            db.conversation_message(&chat, &saved_message)?
+                                .unwrap()
+                                .status,
+                            cairn_contracts::MessageStatus::Queued
+                        );
                         Ok(())
                     })
                     .await
                     .unwrap();
-                assert!(
-                    !finish_expired(&service, &saved_message, cutoff)
-                        .await
-                        .unwrap()
-                );
             }
         }
         let held_message = text(&first, "messageId").to_owned();
@@ -1543,11 +1526,7 @@ mod tests {
             .await
             .unwrap();
         let overdue_cutoff = now() - 86_400_000;
-        assert!(
-            !finish_expired(&service, &before_message, overdue_cutoff)
-                .await
-                .unwrap()
-        );
+        assert!(!finish_expired(&service, &before_message, 0).await.unwrap());
         let (retained_run, retained_message) = (run_id.clone(), before_message.clone());
         service
             .store
@@ -1582,15 +1561,16 @@ mod tests {
                     false
                 );
                 assert_eq!(db.retained_plugin_offer_pause(&chat.id, &run)?, Some(false));
-                assert!(
-                    db.plugin_delivery(&retained_message)?.unwrap().created_at >= overdue_cutoff
+                assert_eq!(
+                    db.plugin_delivery(&retained_message)?.unwrap().created_at,
+                    0
                 );
                 Ok(())
             })
             .await
             .unwrap();
         assert!(
-            !finish_expired(&service, &before_message, overdue_cutoff)
+            finish_expired(&service, &before_message, overdue_cutoff)
                 .await
                 .unwrap()
         );
@@ -1637,7 +1617,7 @@ mod tests {
             .store
             .read(move |db| {
                 assert!(db.conversation(&chat_id)?.unwrap().paused);
-                assert!(db.plugin_delivery(&before_message)?.is_some());
+                assert!(db.plugin_delivery(&before_message)?.is_none());
                 let delivery = db.plugin_delivery(&followup_message)?.unwrap();
                 assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
                 let messages = db.conversation_messages(&chat_id)?;
@@ -1651,7 +1631,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !finish_expired(&service, &overdue, now() + 60_000)
+            !finish_expired(&service, &overdue, overdue_cutoff)
                 .await
                 .unwrap()
         );
@@ -1674,21 +1654,22 @@ mod tests {
             })
             .await
             .unwrap();
-        let cutoff = now() - 86_400_000;
-        assert!(!finish_expired(&service, &overdue, cutoff).await.unwrap());
-
         let (chat, followup) = (queue_chat.clone(), overdue.clone());
         service
             .store
             .transaction(move |db| {
                 let chat = crate::chats::pause_in(db, &chat, false)?;
                 assert_eq!(chat["paused"], false);
-                assert!(db.plugin_delivery(&followup)?.unwrap().created_at >= cutoff);
+                assert_eq!(db.plugin_delivery(&followup)?.unwrap().created_at, 0);
                 Ok(())
             })
             .await
             .unwrap();
-        assert!(!finish_expired(&service, &overdue, cutoff).await.unwrap());
+        assert!(
+            finish_expired(&service, &overdue, overdue_cutoff)
+                .await
+                .unwrap()
+        );
 
         let (chat, run) = (queue_chat.clone(), run_id.clone());
         service
@@ -2009,6 +1990,7 @@ mod tests {
         let additional = submit(&service, &context, &args).await.unwrap();
         assert_eq!(additional["chatId"], queue_chat);
         let retiring_chat = queue_chat.clone();
+        let oldest = message.clone();
         service
             .store
             .transaction(move |db| {
@@ -2079,7 +2061,7 @@ mod tests {
             .unwrap();
         let cutoff = now() - 86_400_000;
         assert!(
-            !finish_expired(&service, &delivery_id, cutoff)
+            finish_expired(&service, &delivery_id, cutoff)
                 .await
                 .unwrap()
         );
@@ -2088,14 +2070,23 @@ mod tests {
             .transaction({
                 let message = delivery_id.clone();
                 move |db| {
+                    assert!(db.conversation(&retiring_chat)?.unwrap().paused);
+                    assert!(db.plugin_delivery(&message)?.is_none());
+                    assert_eq!(
+                        db.conversation_message(&retiring_chat, &message)?
+                            .unwrap()
+                            .status,
+                        cairn_contracts::MessageStatus::Queued
+                    );
                     assert_eq!(
                         crate::chats::pause_in(db, &retiring_chat, false)?["paused"],
                         false
                     );
-                    assert!(crate::chats::next_queued(db, &retiring_chat)?.is_some());
-                    let delivery = db.plugin_delivery(&message)?.unwrap();
-                    assert!(delivery.created_at >= cutoff);
-                    assert!(delivery_message_pending(db, &delivery)?);
+                    assert_eq!(
+                        crate::chats::next_queued(db, &retiring_chat)?.unwrap()["id"],
+                        oldest
+                    );
+                    assert!(db.plugin_delivery(&message)?.is_none());
                     Ok(())
                 }
             })

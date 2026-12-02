@@ -1455,6 +1455,7 @@ async fn a_closed_supervisor_control_preserves_the_prior_retained_generation() {
     let (service, run) = preparation_fixture(root.path()).await;
     let id = text(&run, "id").to_owned();
     let mut saved = RunCheckpoint::fresh(None);
+    saved.runner_id = Some(Some(crate::config::id()));
     saved.record_launch(Some("earlier-turn".into()));
     saved.record_launch(Some("prior-turn".into()));
     saved.start_rejected = Some(true);
@@ -1485,6 +1486,7 @@ async fn a_closed_supervisor_control_preserves_the_prior_retained_generation() {
     );
     assert_eq!(persisted.start_rejected, Some(true));
     assert_eq!(persisted.retained_workspace_refused, Some(true));
+    assert!(persisted.retained_native_start_attempt.is_none());
 }
 
 #[tokio::test]

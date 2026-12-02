@@ -966,7 +966,9 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
         .await
         .unwrap_err();
     assert_eq!(completion.status, 503);
-    let control = crate::background_jobs::controller::Control::default();
+    let control = crate::background_jobs::controller::Control::for_plan(json!({
+        "turnId": &turn,
+    }));
     controller
         .environments
         .lock()
@@ -989,6 +991,8 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
     let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
     let (channel, _events) = crate::background_jobs::channel::Channel::attach(stream);
     control.attach(channel, crate::config::id()).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
     let response = handler(State(controller.clone()), request("/start"))
         .await
         .unwrap();
@@ -997,13 +1001,41 @@ async fn turn_start_reports_active_native_preparation_until_cancelled() {
         .await
         .unwrap();
     let state: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(state, json!({"pending":true}));
+    assert_eq!(state["pending"], true);
+    assert_eq!(state[crate::runner::NATIVE_PROVIDER_READY], true);
+    assert!(
+        state[crate::runner::NATIVE_PROVIDER_ELAPSED_MS]
+            .as_u64()
+            .unwrap()
+            >= 10_000
+    );
 
     control.begin(&turn, 23).await.unwrap();
     let response = handler(State(controller.clone()), request("/start"))
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let started: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(started["offset"], 23);
+    let provider_elapsed = &started[crate::runner::NATIVE_PROVIDER_ELAPSED_MS];
+    assert!(provider_elapsed.as_u64().unwrap() >= 10_000);
+
+    tokio::time::advance(Duration::from_secs(200)).await;
+    let response = handler(State(controller.clone()), request("/start"))
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), started);
+
+    control.finished(&attempt, &turn, 0, 23).await.unwrap();
+    let response = handler(State(controller.clone()), request("/start"))
+        .await
+        .unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 1024)
         .await
         .unwrap();
@@ -3785,6 +3817,9 @@ async fn legacy_native_cleanup_hints_preserve_the_completed_replacement() {
     tokio::fs::write(controller.file(&old, "log"), b"legacy private output")
         .await
         .unwrap();
+    tokio::fs::write(controller.file(&old, "retained-source"), old.as_bytes())
+        .await
+        .unwrap();
     let old_root = controller.state.join("roots").join(&old);
     private_dir(&old_root).await.unwrap();
     tokio::fs::write(old_root.join("home"), b"legacy private home")
@@ -3800,6 +3835,7 @@ async fn legacy_native_cleanup_hints_preserve_the_completed_replacement() {
         200
     );
     assert!(!controller.file(&old, "log").exists());
+    assert!(!controller.file(&old, "retained-source").exists());
     assert!(!old_root.exists());
     let disk = workspace::directory(&controller.state, &run).unwrap();
     tokio::fs::write(disk.join("replacement"), b"new disk")
@@ -3809,6 +3845,9 @@ async fn legacy_native_cleanup_hints_preserve_the_completed_replacement() {
         .await
         .unwrap();
     tokio::fs::write(controller.file(&fresh, "log"), b"new private output")
+        .await
+        .unwrap();
+    tokio::fs::write(controller.file(&fresh, "retained-source"), old.as_bytes())
         .await
         .unwrap();
     let fresh_root = controller.state.join("roots").join(&fresh);
@@ -3832,6 +3871,12 @@ async fn legacy_native_cleanup_hints_preserve_the_completed_replacement() {
             .await
             .unwrap(),
         b"new private output"
+    );
+    assert_eq!(
+        tokio::fs::read(controller.file(&fresh, "retained-source"))
+            .await
+            .unwrap(),
+        old.as_bytes()
     );
     assert_eq!(
         tokio::fs::read(fresh_root.join("home")).await.unwrap(),

@@ -844,11 +844,7 @@ pub(crate) fn resume_queued_plugin_inventory(
     Ok(wait.matches(run))
 }
 
-pub(crate) fn continue_plugin_queue_with_new_input(
-    db: &Db<'_>,
-    chat: &Conversation,
-    at: i64,
-) -> Result<()> {
+pub(crate) fn continue_plugin_queue_with_new_input(db: &Db<'_>, chat: &Conversation) -> Result<()> {
     let Some(wait) = pending_plugin_inventory(db, &chat.id)? else {
         return Ok(());
     };
@@ -862,8 +858,7 @@ pub(crate) fn continue_plugin_queue_with_new_input(
     }
 
     clear_queued_plugin_inventory_wait(db, &chat.id)?;
-    db.set_retained_plugin_offer_pause(&chat.id, run, false)?;
-    db.restart_plugin_delivery_window(&chat.id, at)
+    db.set_retained_plugin_offer_pause(&chat.id, run, false)
 }
 
 /// Keep the stopped turn intact until the inventory wait settles. A verified

@@ -34,8 +34,9 @@ reset launch/controller recovery state, and preserve the prepared workspace.
 A subsequent ordinary message resumes the newly established session normally.
 
 Plugin input deferred during workspace verification keeps its place in the
-queue even if its reply record is removed. The queue pauses after 60 seconds
-without conclusive inventory, and each plugin reply keeps its own expiry.
+queue when its reply expires. The queue pauses after 60 seconds without
+conclusive inventory. A plugin reply expires 24 hours after admission,
+including while the queue is paused and after Resume.
 A person's new message in an unpaused chat releases the wait in queue order
 when no prior input is held.
 If prior input is held and Cairn has no saved session, withdraw that input

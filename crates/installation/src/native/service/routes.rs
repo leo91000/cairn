@@ -510,14 +510,29 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 // The authenticated environment attaches after the control is published.
                 match control.read_turn_start(turn).await? {
                     TurnStart::Preparing => return Ok(native_preparation_pending()),
-                    TurnStart::WaitingForProvider => {
-                        return Ok((
-                            axum::http::StatusCode::ACCEPTED,
-                            Json(json!({ "pending": true })),
-                        )
-                            .into_response());
+                    TurnStart::WaitingForProvider(elapsed) => {
+                        let observation = match elapsed {
+                            Some(elapsed_ms) => json!({
+                                "pending": true,
+                                (crate::runner::NATIVE_PROVIDER_READY): true,
+                                (crate::runner::NATIVE_PROVIDER_ELAPSED_MS): elapsed_ms,
+                            }),
+                            None => json!({ "pending": true }),
+                        };
+                        return Ok(
+                            (axum::http::StatusCode::ACCEPTED, Json(observation)).into_response()
+                        );
                     }
-                    TurnStart::Started(offset) => json!({ "offset": offset }),
+                    TurnStart::Started {
+                        offset,
+                        provider_elapsed_ms,
+                    } => {
+                        let mut response = json!({ "offset": offset });
+                        if let Some(elapsed_ms) = provider_elapsed_ms {
+                            response[crate::runner::NATIVE_PROVIDER_ELAPSED_MS] = elapsed_ms.into();
+                        }
+                        response
+                    }
                 }
             } else {
                 match tokio::time::timeout(Duration::from_secs(20), control.wait(turn)).await {

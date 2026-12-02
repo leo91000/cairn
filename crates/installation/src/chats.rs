@@ -1017,7 +1017,7 @@ pub(crate) fn send(
                 | crate::native::policy::Origin::PublicAccount(_)
         )
     {
-        crate::conversation_lifecycle::continue_plugin_queue_with_new_input(db, &chat, created_at)?;
+        crate::conversation_lifecycle::continue_plugin_queue_with_new_input(db, &chat)?;
     }
     crate::conversation_writers::record_message(
         db,
@@ -1271,26 +1271,16 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
         chat.last_activity_at = Some(chat.updated_at);
     }
     let updated_at = now();
-    if !paused && let Some(run_id) = &chat.run_id {
-        let releases_queue = if let Some(run) = db.run(run_id)? {
-            settle_unconfirmed_retained_input(db, id, &run)?;
-            let held_offer = db.retained_plugin_offer_pause(id, &run)? == Some(true);
-            let awaiting_inventory =
-                crate::conversation_lifecycle::resume_queued_plugin_inventory(db, id, &run)?;
-            if held_offer || awaiting_inventory {
-                db.set_retained_plugin_offer_pause(id, &run, false)?;
-            }
-            held_offer || awaiting_inventory
-        } else {
-            false
-        };
-        if releases_queue
-            || (chat.paused
-                && (db.retired_restart_paused(run_id)?
-                    || RunCheckpoint::load_in(db, run_id)?
-                        .is_some_and(|saved| saved.required_native_workspace_node.is_some())))
-        {
-            db.restart_plugin_delivery_window(id, updated_at)?;
+    if !paused
+        && let Some(run_id) = &chat.run_id
+        && let Some(run) = db.run(run_id)?
+    {
+        settle_unconfirmed_retained_input(db, id, &run)?;
+        let held_offer = db.retained_plugin_offer_pause(id, &run)? == Some(true);
+        let awaiting_inventory =
+            crate::conversation_lifecycle::resume_queued_plugin_inventory(db, id, &run)?;
+        if held_offer || awaiting_inventory {
+            db.set_retained_plugin_offer_pause(id, &run, false)?;
         }
     }
     chat.paused = paused;
