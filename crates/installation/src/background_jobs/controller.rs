@@ -76,8 +76,8 @@ fn guarded_codex_turn(plan: &serde_json::Value) -> Option<&str> {
     plan["turnId"].as_str()
 }
 
-async fn save_guarded_receipt(path: &Path, receipt: &TurnReceipt) -> bool {
-    let Ok(bytes) = serde_json::to_vec(receipt) else {
+async fn save_guarded_receipt(path: &Path, record: &StoppedTurnRecord) -> bool {
+    let Ok(bytes) = serde_json::to_vec(record) else {
         return false;
     };
     let written = tokio::time::timeout(
@@ -88,28 +88,67 @@ async fn save_guarded_receipt(path: &Path, receipt: &TurnReceipt) -> bool {
     if matches!(written, Ok(Ok(()))) {
         return true;
     }
-    tracing::warn!(attempt = %receipt.attempt_id, "Could not save guarded native turn receipt");
+    tracing::warn!(attempt = %record.receipt.attempt_id, "Could not save guarded native turn receipt");
     false
 }
 
 pub(crate) async fn check_unstarted_turn(path: &Path, turn: &str) -> Result<()> {
-    if read_stop_record(path, 36).await.as_deref() == Some(turn.as_bytes()) {
+    if read_stop_record(path, 36).await.ok().flatten().as_deref() == Some(turn.as_bytes()) {
         return Err(turn_not_admitted());
     }
     Ok(())
 }
 
-async fn read_stop_record(path: &Path, limit: usize) -> Option<Vec<u8>> {
-    let file = tokio::fs::OpenOptions::new()
+async fn read_stop_record(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    let file = match tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .await
-        .ok()?;
-    if !file.metadata().await.ok()?.is_file() {
-        return None;
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata().await?.is_file() {
+        return Err(Error::unavailable(
+            "Stopped turn evidence is not a regular file.",
+        ));
     }
-    crate::process::read_bounded(file, limit).await.ok()
+    crate::process::read_bounded(file, limit).await.map(Some)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct StoppedTurnRecord {
+    pub receipt: TurnReceipt,
+    pub provider_elapsed_ms: Option<u64>,
+}
+
+pub(crate) async fn read_stopped_turn(
+    path: &Path,
+    attempt: &str,
+    turn: &str,
+) -> Result<Option<StoppedTurnRecord>> {
+    let Some(bytes) = read_stop_record(path, 1024).await? else {
+        return Ok(None);
+    };
+    let record = serde_json::from_slice::<StoppedTurnRecord>(&bytes).or_else(|_| {
+        serde_json::from_slice::<TurnReceipt>(&bytes).map(|receipt| StoppedTurnRecord {
+            receipt,
+            provider_elapsed_ms: None,
+        })
+    })?;
+    let receipt = &record.receipt;
+    if receipt.attempt_id != attempt || receipt.turn_id != turn {
+        return Ok(None);
+    }
+    if receipt.generation.is_empty() || receipt.log_end < receipt.log_start {
+        return Err(Error::unavailable(
+            "Stopped turn evidence has invalid identity or log bounds.",
+        ));
+    }
+    Ok(Some(record))
 }
 
 pub(crate) async fn stopped_turn_receipt(
@@ -117,12 +156,7 @@ pub(crate) async fn stopped_turn_receipt(
     attempt: &str,
     turn: &str,
 ) -> Option<TurnReceipt> {
-    let bytes = read_stop_record(path, 1024).await?;
-    let receipt: TurnReceipt = serde_json::from_slice(&bytes).ok()?;
-    (receipt.attempt_id == attempt
-        && receipt.turn_id == turn
-        && receipt.log_end >= receipt.log_start)
-        .then_some(receipt)
+    Some(read_stopped_turn(path, attempt, turn).await.ok()??.receipt)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,7 +177,10 @@ pub(crate) enum TurnStart {
         offset: u64,
         provider_elapsed_ms: Option<u64>,
     },
-    Completed(u64),
+    Completed {
+        offset: u64,
+        provider_elapsed_ms: Option<u64>,
+    },
 }
 
 enum StoppedTurn {
@@ -356,11 +393,11 @@ impl Control {
         finished: &Path,
         expected: Option<&str>,
     ) {
-        let stopped = match self.guarded_codex_failure_for_stop(expected).await {
-            Some(receipt) => Some(StoppedTurn::Finished(receipt)),
-            None => self.drain_antigravity_stop(expected).await,
-        };
-        match stopped {
+        if let Some(record) = self.guarded_codex_failure_for_stop(expected).await {
+            save_guarded_receipt(finished, &record).await;
+            return;
+        }
+        match self.drain_antigravity_stop(expected).await {
             Some(StoppedTurn::Unstarted(turn)) => record_unstarted_turn(unstarted, &turn).await,
             Some(StoppedTurn::Finished(receipt)) => {
                 if let Ok(bytes) = serde_json::to_vec(&receipt) {
@@ -374,7 +411,10 @@ impl Control {
     /// A disconnected manager's relay can retire a native attempt before
     /// recovery reads its sealed failure. Keep the receipt for the exact turn
     /// admitted with a retained-workspace guard.
-    async fn guarded_codex_failure_for_stop(&self, expected: Option<&str>) -> Option<TurnReceipt> {
+    async fn guarded_codex_failure_for_stop(
+        &self,
+        expected: Option<&str>,
+    ) -> Option<StoppedTurnRecord> {
         let state = self.state.lock().await;
         let turn = self
             .guarded_receipt
@@ -384,11 +424,11 @@ impl Control {
         if expected.is_some_and(|expected| expected != turn) {
             return None;
         }
-        state
-            .turns
-            .get(turn)
-            .filter(|receipt| receipt.code == 1)
-            .cloned()
+        let receipt = state.turns.get(turn).filter(|receipt| receipt.code == 1)?;
+        Some(StoppedTurnRecord {
+            receipt: receipt.clone(),
+            provider_elapsed_ms: state.starts.get(turn).and_then(|(_, elapsed)| *elapsed),
+        })
     }
 
     /// Keep the controller's output reader alive until it has sealed the
@@ -682,7 +722,7 @@ impl Control {
             .generation
             .clone()
             .ok_or_else(|| Error::conflict("Environment identity is missing."))?;
-        let (log_start, _) = *state
+        let (log_start, provider_elapsed_ms) = *state
             .starts
             .get(turn)
             .ok_or_else(|| Error::conflict("Turn completion without a start."))?;
@@ -709,7 +749,11 @@ impl Control {
         {
             // A lease can expire while the manager is offline. Try to make the
             // exact receipt durable before publishing the authenticated result.
-            state.guarded_receipt_saved = save_guarded_receipt(&saved.path, &receipt).await;
+            let record = StoppedTurnRecord {
+                receipt: receipt.clone(),
+                provider_elapsed_ms,
+            };
+            state.guarded_receipt_saved = save_guarded_receipt(&saved.path, &record).await;
         }
         state.turns.insert(turn.into(), receipt);
         self.changed.notify_waiters();
@@ -756,7 +800,7 @@ impl Control {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let TurnStart::Started { offset, .. } | TurnStart::Completed(offset) =
+            if let TurnStart::Started { offset, .. } | TurnStart::Completed { offset, .. } =
                 self.read_turn_start(turn).await?
             {
                 return Ok(offset);
@@ -773,7 +817,10 @@ impl Control {
         if let Some(receipt) = state.turns.get(turn) {
             // A completed turn has exact result evidence available to the
             // relay even if its first startup observation never arrived.
-            return Ok(TurnStart::Completed(receipt.log_start));
+            return Ok(TurnStart::Completed {
+                offset: receipt.log_start,
+                provider_elapsed_ms: state.starts.get(turn).and_then(|(_, elapsed)| *elapsed),
+            });
         }
         if let Some(error) = &state.failure {
             return Err(error.clone());
@@ -822,7 +869,14 @@ impl Control {
                 .get(&saved.turn)
                 .filter(|receipt| receipt.code == 1)
         {
-            state.guarded_receipt_saved = save_guarded_receipt(&saved.path, receipt).await;
+            let record = StoppedTurnRecord {
+                receipt: receipt.clone(),
+                provider_elapsed_ms: state
+                    .starts
+                    .get(&saved.turn)
+                    .and_then(|(_, elapsed)| *elapsed),
+            };
+            state.guarded_receipt_saved = save_guarded_receipt(&saved.path, &record).await;
         }
         if state.failure.as_ref().is_none_or(Error::is_unavailable) {
             state.failure = Some(error);
@@ -946,6 +1000,14 @@ mod tests {
             control.read_turn_start("turn").await.unwrap(),
             TurnStart::Started { offset: 23, provider_elapsed_ms: Some(elapsed) }
                 if elapsed == 179_000
+        ));
+        control.finished("attempt", "turn", 0, 31).await.unwrap();
+        assert!(matches!(
+            control.read_turn_start("turn").await.unwrap(),
+            TurnStart::Completed {
+                offset: 23,
+                provider_elapsed_ms: Some(179_000)
+            }
         ));
     }
 
@@ -1205,7 +1267,12 @@ mod tests {
         let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
         let (channel, _events) = Channel::attach(stream);
         control.attach(channel, "generation".into()).await.unwrap();
-        control.begin("turn", 23).await.unwrap();
+        let ready = Instant::now() - Duration::from_secs(184);
+        control.state.lock().await.provider_ready_at = Some(("turn".into(), ready));
+        control
+            .begin_observed("turn", 23, ready + Duration::from_secs(183))
+            .await
+            .unwrap();
         control.finished("attempt", "turn", 1, 31).await.unwrap();
         assert_eq!(
             control
@@ -1233,9 +1300,12 @@ mod tests {
 
         tokio::fs::remove_dir(&path).await.unwrap();
         control.fail("Fixture environment retired.".into()).await;
-        let receipt = stopped_turn_receipt(&path, "attempt", "turn")
+        let record = read_stopped_turn(&path, "attempt", "turn")
             .await
+            .unwrap()
             .unwrap();
+        assert_eq!(record.provider_elapsed_ms, Some(183_000));
+        let receipt = record.receipt;
         assert_eq!(
             (receipt.code, receipt.log_start, receipt.log_end),
             (1, 23, 31)

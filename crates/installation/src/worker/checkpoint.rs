@@ -927,7 +927,7 @@ impl RunCheckpoint {
         self.retry_receipt_turn()
     }
 
-    pub(super) fn retired_native_startup_receipt(&self) -> Option<&str> {
+    pub(crate) fn retired_native_startup_receipt(&self) -> Option<&str> {
         self.provider_failure_receipt_attempt()?;
         let turn = self.unconfirmed_receipt_turn()?;
         (self.settled().is_none_or(|outcome| {
@@ -951,7 +951,7 @@ impl RunCheckpoint {
         self.record_matching_retry_receipt(receipt)
     }
 
-    pub(super) fn record_retired_native_startup_receipt(
+    pub(crate) fn record_retired_native_startup_receipt(
         &mut self,
         receipt: &crate::background_jobs::controller::TurnReceipt,
     ) -> bool {

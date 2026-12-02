@@ -12,12 +12,15 @@ fn native_preparation_pending() -> Response {
         .into_response()
 }
 
-fn native_turn_completed(offset: u64) -> Response {
-    Json(json!({
+fn native_turn_completed(offset: u64, provider_elapsed_ms: Option<u64>) -> Response {
+    let mut result = json!({
         "offset": offset,
         (crate::runner::NATIVE_TURN_COMPLETED): true,
-    }))
-    .into_response()
+    });
+    if let Some(elapsed) = provider_elapsed_ms {
+        result[crate::runner::NATIVE_PROVIDER_ELAPSED_MS] = elapsed.into();
+    }
+    Json(result).into_response()
 }
 
 pub(super) async fn input(request: Request, limit: usize) -> Result<Value> {
@@ -226,6 +229,17 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
             controller.stop_attempt_turn(id, turn).await?;
             let mut result = controller.stopped_result(id).await;
+            if let Some(turn) = turn
+                && result["NativeStartMaterialized"]["attemptId"] == *id
+            {
+                use crate::background_jobs::controller::{
+                    STOPPED_TURN_RECEIPT_FILE, read_stopped_turn,
+                };
+                let path = controller.file(id, STOPPED_TURN_RECEIPT_FILE);
+                let record = read_stopped_turn(&path, id, turn).await?;
+                result["NativeStartMaterialized"]["turnReceipt"] =
+                    serde_json::to_value(record.map(|record| record.receipt))?;
+            }
             if crate::runner::client_cleanup_result(&result, id).is_some() {
                 result["NativeCleanup"]["cleanupStatusProtocol"] =
                     crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL.into();
@@ -506,7 +520,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
             use crate::background_jobs::controller::{
                 STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, check_unstarted_turn,
-                stopped_turn_receipt,
+                read_stopped_turn,
             };
 
             uuid(id)?;
@@ -526,14 +540,16 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 if starting {
                     check_unstarted_turn(&controller.file(id, UNSTARTED_TURN_FILE), turn).await?;
                 }
-                if let Some(receipt) =
-                    stopped_turn_receipt(&controller.file(id, STOPPED_TURN_RECEIPT_FILE), id, turn)
+                if let Some(record) =
+                    read_stopped_turn(&controller.file(id, STOPPED_TURN_RECEIPT_FILE), id, turn)
                         .await
+                        .ok()
+                        .flatten()
                 {
                     return Ok(if starting {
-                        native_turn_completed(receipt.log_start)
+                        native_turn_completed(record.receipt.log_start, record.provider_elapsed_ms)
                     } else {
-                        Json(receipt).into_response()
+                        Json(record.receipt).into_response()
                     });
                 }
                 if preparing {
@@ -549,7 +565,12 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 // The authenticated environment attaches after the control is published.
                 match control.read_turn_start(turn).await? {
                     TurnStart::Preparing => return Ok(native_preparation_pending()),
-                    TurnStart::Completed(offset) => return Ok(native_turn_completed(offset)),
+                    TurnStart::Completed {
+                        offset,
+                        provider_elapsed_ms,
+                    } => {
+                        return Ok(native_turn_completed(offset, provider_elapsed_ms));
+                    }
                     TurnStart::WaitingForProvider(elapsed) => {
                         let observation = match elapsed {
                             Some(elapsed_ms) => json!({

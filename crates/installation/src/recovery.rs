@@ -345,6 +345,7 @@ async fn fence_attempt_authorized(
         run["isolated"] == true || checkpoint.as_ref().is_some_and(RunCheckpoint::isolated);
     let mut confirmed_native_flush = false;
     let mut confirmed_unstarted = false;
+    let mut startup_receipt = None;
     if isolated {
         let attempt = expected
             .and_then(RunCheckpoint::runner_id)
@@ -378,7 +379,7 @@ async fn fence_attempt_authorized(
             .as_ref()
             .and_then(RunCheckpoint::pending_native_cleanup);
         authorize.recheck().await?;
-        let cleanup = match pending {
+        let (cleanup, receipt) = match pending {
             Some(pending) => {
                 let mut deferred = pending.clone();
                 if may_defer
@@ -388,7 +389,7 @@ async fn fence_attempt_authorized(
                 {
                     deferred.state = DeferredCleanupState::Unconfirmed;
                 }
-                FencedCleanup::Deferred(deferred)
+                (FencedCleanup::Deferred(deferred), None)
             }
             None => {
                 fence_runner(
@@ -400,6 +401,9 @@ async fn fence_attempt_authorized(
                         settled_status,
                         may_defer,
                         may_wait_for_reuse,
+                        guarded_turn: checkpoint
+                            .as_ref()
+                            .and_then(RunCheckpoint::retired_native_startup_receipt),
                         require_native_disposition: checkpoint.as_ref().is_some_and(|saved| {
                             saved.requires_native_start_disposition(run, attempt)
                         }),
@@ -408,6 +412,7 @@ async fn fence_attempt_authorized(
                 .await?
             }
         };
+        startup_receipt = receipt;
         confirmed_native_flush = may_defer && matches!(cleanup, FencedCleanup::FlushedNative);
         confirmed_unstarted = matches!(cleanup, FencedCleanup::UnstartedNative);
         if !matches!(
@@ -538,6 +543,9 @@ async fn fence_attempt_authorized(
                 ));
             }
             if let Some(saved) = &mut current {
+                if let Some(receipt) = &startup_receipt {
+                    saved.record_retired_native_startup_receipt(receipt);
+                }
                 saved.process = None;
                 if confirmed_native_flush {
                     saved.native_flushed_attempt = expected.clone();
@@ -593,7 +601,7 @@ pub(crate) async fn fence_retired(
     let confirmed_unstarted =
         if isolated && owned.is_some_and(|owned| crate::nodes::is_active_attempt(&owned)) {
             let runner_url = crate::nodes::transport::url_for_node(s, node);
-            let result = fence_runner(
+            let (result, _) = fence_runner(
                 s,
                 &runner_url,
                 attempt,
@@ -780,11 +788,12 @@ async fn observe_legacy_native_cleanup(
 }
 
 #[derive(Default)]
-struct StopReceiptPolicy {
+struct StopReceiptPolicy<'a> {
     settled_status: Option<RunStatus>,
     may_defer: bool,
     may_wait_for_reuse: bool,
     require_native_disposition: bool,
+    guarded_turn: Option<&'a str>,
 }
 
 fn waiting_for_native_start_receipt() -> Error {
@@ -796,8 +805,11 @@ async fn fence_runner(
     runner_url: &str,
     attempt: &str,
     authorize: &crate::authorization::Authorization,
-    policy: StopReceiptPolicy,
-) -> Result<FencedCleanup> {
+    policy: StopReceiptPolicy<'_>,
+) -> Result<(
+    FencedCleanup,
+    Option<crate::background_jobs::controller::TurnReceipt>,
+)> {
     authorize.recheck().await?;
     if runner_url.is_empty() {
         return Err(Error::unavailable(
@@ -807,14 +819,23 @@ async fn fence_runner(
     let credential = secret(&s.config.data_dir, "runner-secret").await?;
     authorize.recheck().await?;
     let url = format!("{runner_url}/runs/{attempt}");
+    let stop_url = if let Some(turn) = policy.guarded_turn {
+        crate::validation::uuid(turn)?;
+        format!("{url}?turn={turn}")
+    } else {
+        url.clone()
+    };
     let response = s
         .http
-        .delete(&url)
+        .delete(stop_url)
         .bearer_auth(&credential)
         .timeout(Duration::from_secs(10))
         .send()
         .await;
     let mut cleanup = None;
+    let mut startup_receipt = None;
+    let require_native_disposition =
+        policy.require_native_disposition || policy.guarded_turn.is_some();
     let mut native_disposition = false;
     let confirmed = match response {
         Ok(response) if response.status().is_success() => {
@@ -826,12 +847,36 @@ async fn fence_runner(
                         return Err(waiting_for_native_start_receipt());
                     }
                     Some(NativeStartDisposition::Fenced) => {
-                        return Ok(FencedCleanup::UnstartedNative);
+                        return Ok((FencedCleanup::UnstartedNative, None));
                     }
-                    Some(NativeStartDisposition::Materialized) => native_disposition = true,
+                    Some(NativeStartDisposition::Materialized) => {
+                        native_disposition = true;
+                        if let Some(turn) = policy.guarded_turn {
+                            // The same reply proves both retirement and the state
+                            // of the stopped turn, even if GET is unavailable.
+                            let outcome = value["NativeStartMaterialized"]
+                                .get("turnReceipt")
+                                .ok_or_else(waiting_for_native_start_receipt)?;
+                            if !outcome.is_null() {
+                                let receipt: crate::background_jobs::controller::TurnReceipt =
+                                    serde_json::from_value(outcome.clone())
+                                        .map_err(Error::internal)?;
+                                if receipt.attempt_id != attempt
+                                    || receipt.turn_id != turn
+                                    || receipt.generation.is_empty()
+                                    || receipt.log_start > receipt.log_end
+                                {
+                                    return Err(Error::bad_gateway(
+                                        "Invalid stopped provider turn receipt.",
+                                    ));
+                                }
+                                startup_receipt = Some(receipt);
+                            }
+                        }
+                    }
                     None => {}
                 }
-                if policy.require_native_disposition && !native_disposition {
+                if require_native_disposition && !native_disposition {
                     return Err(waiting_for_native_start_receipt());
                 }
                 cleanup = crate::runner::client_cleanup_result(&value, attempt);
@@ -841,7 +886,7 @@ async fn fence_runner(
                     && value["FinalizationFailed"] != true
                     && retired
                 {
-                    return Ok(FencedCleanup::FlushedNative);
+                    return Ok((FencedCleanup::FlushedNative, startup_receipt));
                 }
                 status_protocol = value["NativeCleanup"]["cleanupStatusProtocol"].as_u64();
                 if cleanup.is_none() {
@@ -862,17 +907,20 @@ async fn fence_runner(
                     } else {
                         DeferredCleanupState::Observing
                     };
-                    return Ok(FencedCleanup::Deferred(PendingNativeCleanup {
-                        attempt: attempt.to_owned(),
-                        state,
-                        until: now() + NATIVE_CLEANUP_FOLLOW_UP_MS,
-                        message: message.clone(),
-                    }));
+                    return Ok((
+                        FencedCleanup::Deferred(PendingNativeCleanup {
+                            attempt: attempt.to_owned(),
+                            state,
+                            until: now() + NATIVE_CLEANUP_FOLLOW_UP_MS,
+                            message: message.clone(),
+                        }),
+                        startup_receipt,
+                    ));
                 }
                 if policy.settled_status == Some(RunStatus::Succeeded)
                     && confirm_late_native_cleanup(s, &url, attempt, &credential, authorize).await
                 {
-                    return Ok(FencedCleanup::FlushedNative);
+                    return Ok((FencedCleanup::FlushedNative, startup_receipt));
                 }
             } else if cleanup.is_none() && policy.settled_status.is_some() {
                 // Both controllers expose explicit flush failures through the
@@ -892,7 +940,7 @@ async fn fence_runner(
         Ok(response) if response.status() == 404 => true,
         _ => false,
     };
-    if policy.require_native_disposition && !native_disposition {
+    if require_native_disposition && !native_disposition {
         // The lease only fences a workload. It cannot say which retained
         // workspace generation the controller recorded before stopping.
         return Err(waiting_for_native_start_receipt());
@@ -902,7 +950,10 @@ async fn fence_runner(
             "Waiting for the previous VM execution lease to expire.",
         ));
     }
-    Ok(cleanup.map_or(FencedCleanup::Clear, FencedCleanup::Failed))
+    Ok((
+        cleanup.map_or(FencedCleanup::Clear, FencedCleanup::Failed),
+        startup_receipt,
+    ))
 }
 
 /// Keep an acknowledged fence while giving a successful turn's close a short

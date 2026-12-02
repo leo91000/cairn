@@ -1636,7 +1636,7 @@ async fn verify_guarded_startup_receipt_after_fence(cancelled: bool) {
     use axum::{
         Json, Router,
         extract::Path,
-        http::StatusCode,
+        http::{StatusCode, Uri},
         routing::{delete, get},
     };
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1651,7 +1651,7 @@ async fn verify_guarded_startup_receipt_after_fence(cancelled: bool) {
                 move |Path((requested_attempt, requested_turn)): Path<(String, String)>| async move {
                     assert_eq!((requested_attempt, requested_turn), (attempt.clone(), turn.clone()));
                     let status = if finished.load(Ordering::Acquire) {
-                        StatusCode::OK
+                        StatusCode::SERVICE_UNAVAILABLE
                     } else {
                         StatusCode::ACCEPTED
                     };
@@ -1661,9 +1661,22 @@ async fn verify_guarded_startup_receipt_after_fence(cancelled: bool) {
                     })))
                 }
             }))
-            .route("/runs/{attempt}", delete(move |Path(attempt): Path<String>| async move {
-                finished.store(true, Ordering::Release);
-                Json(json!({"NativeStartMaterialized": {"attemptId": attempt}}))
+            .route("/runs/{attempt}", delete({
+                let turn = turn.clone();
+                move |Path(attempt): Path<String>, uri: Uri| async move {
+                    let requested = crate::background_jobs::controller::stop_turn_query(uri.query()).unwrap();
+                    assert_eq!(requested, Some(turn.as_str()));
+                    finished.store(true, Ordering::Release);
+                    Json(json!({
+                        "NativeStartMaterialized": {
+                            "attemptId": attempt,
+                            "turnReceipt": {
+                                "attemptId": attempt, "turnId": turn, "generation": "native-fixture",
+                                "code": 1, "logStart": 0, "logEnd": 32,
+                            },
+                        },
+                    }))
+                }
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

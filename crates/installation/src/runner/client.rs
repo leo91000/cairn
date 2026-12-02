@@ -3092,7 +3092,9 @@ mod physical_result_tests {
 
     #[tokio::test(start_paused = true)]
     async fn acknowledged_native_preparation_leaves_time_to_reconcile_the_same_turn() {
-        for (provider, completed_at, succeeds) in [(179, 391, true), (183, 420, false)] {
+        for (provider, completed_at, succeeds) in
+            [(179, 391, true), (183, 394, false), (183, 420, false)]
+        {
             let (result, elapsed) = simulate_native_preparation(
                 Some(Duration::from_secs(210)),
                 Duration::from_secs(provider),
@@ -3394,7 +3396,13 @@ mod physical_result_tests {
                         None
                     };
                     let completed = matches!(reply_delay, StartupReplyDelay::ProviderReconnect { completed_at, .. } if now >= started_at + completed_at);
-                    let started = if explicit_provider_ready && !completed {
+                    let started = if completed {
+                        json!({
+                            "offset": 0,
+                            (NATIVE_TURN_COMPLETED): true,
+                            (NATIVE_PROVIDER_ELAPSED_MS): provider.as_millis() as u64,
+                        })
+                    } else if explicit_provider_ready {
                         json!({
                             "offset": 0,
                             (NATIVE_PROVIDER_ELAPSED_MS): provider.as_millis() as u64,

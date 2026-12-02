@@ -345,23 +345,6 @@ pub(super) async fn read_provider_failure_receipt(
     .ok()?
 }
 
-/// Read guarded startup proof once the exact controller attempt has retired.
-/// This reads the exact receipt without closing, starting or scheduling work.
-pub(super) async fn read_retired_native_startup_receipt(
-    s: &Service,
-    run_id: &str,
-    saved: &RunCheckpoint,
-) -> Option<crate::background_jobs::controller::TurnReceipt> {
-    let turn = saved.retired_native_startup_receipt()?;
-    let receipt = tokio::select! {
-        () = s.shutdown.cancelled() => return None,
-        result = tokio::time::timeout(
-            Duration::from_secs(2), super::held::turn_receipt(s, run_id, turn, true)
-        ) => result.ok()?.ok()?,
-    };
-    (receipt.code == 1).then_some(receipt)
-}
-
 fn observation_budget(limit: Duration, deadline: Option<i64>) -> Duration {
     deadline.map_or(limit, |deadline| {
         Duration::from_millis(deadline.saturating_sub(now()).max(0) as u64).min(limit)
@@ -732,16 +715,6 @@ pub(super) async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> 
         .await
         .is_ok()
     {
-        // Fencing can seal a receipt that was still pending when recovery began.
-        let saved = checkpoint.snapshot().await;
-        if let Some(receipt) = read_retired_native_startup_receipt(s, run_id, &saved).await {
-            checkpoint
-                .decide(move |current, _| {
-                    current.record_retired_native_startup_receipt(&receipt);
-                    Ok(())
-                })
-                .await?;
-        }
         return Ok(true);
     }
     let current = s.store.run_state(run_id).await?;
