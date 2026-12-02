@@ -34,8 +34,9 @@ reset launch/controller recovery state, and preserve the prepared workspace.
 A subsequent ordinary message resumes the newly established session normally.
 
 Plugin input deferred during workspace verification keeps its place in the
-queue when its reply expires. An unresolved inventory wait pauses the queue
-at its 60-second deadline. A later report cannot release that pause.
+queue when its reply expires. The scheduler resolves the inventory wait by
+checking current evidence for the run. A wait still unresolved at its
+60-second deadline pauses the queue until Resume.
 A plugin reply expires 24 hours after admission,
 including while the queue is paused and after Resume.
 A person's new message in an unpaused chat releases the wait in queue order
