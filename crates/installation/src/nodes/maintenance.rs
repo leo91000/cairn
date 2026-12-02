@@ -3,6 +3,7 @@ use super::NodeState;
 use crate::{
     error::{Error, Result},
     http::App,
+    runner::NativeStartDisposition,
     service::Service,
     validation::text,
 };
@@ -242,7 +243,8 @@ async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
         diagnostic.counters.attempts += 1;
         diagnostic.next(Phase::Preparation);
         let run = s.store.run(&attempt.run_id).await?;
-        let native = crate::native::policy::native(&run["snapshot"]["agent"]);
+        let native = run["executionBackend"] == "native"
+            || crate::native::policy::native(&run["snapshot"]["agent"]);
         let run_id = text(&run, "id");
         let checkpoint = super::checkpoint(s, run_id).await?;
         if checkpoint["nodeId"] != node || checkpoint["runnerId"] != attempt.id {
@@ -281,24 +283,67 @@ async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
             .timeout(Duration::from_secs(if native { 300 } else { 20 }))
             .send()
             .await;
-        if !stopped.is_ok_and(|r| r.status().is_success()) {
+        let requires_native_disposition = native
+            && run["sessionId"].is_null()
+            && checkpoint["retainedNativeStartAttempt"] == attempt.id
+            && checkpoint["startRejected"] == false;
+        let pause = match stopped {
+            Ok(response) if response.status().is_success() => {
+                let disposition = if native {
+                    native_stop_disposition(response, &attempt.id).await
+                } else {
+                    None
+                };
+                match disposition {
+                    Some(NativeStartDisposition::Pending) => None,
+                    None if requires_native_disposition => None,
+                    disposition => Some(disposition == Some(NativeStartDisposition::Fenced)),
+                }
+            }
+            _ => None,
+        };
+        let Some(native_start_fenced) = pause else {
             diagnostic.counters.pause_failures += 1;
             failure = Some(Error::unavailable(
                 "Node did not confirm maintenance pause.",
             ));
             continue;
-        }
+        };
         // The paused environment stays on this node and resumes there after
         // the restart; nothing is published before the update.
-        release_placement(s, &attempt.id, diagnostic).await?;
+        release_placement(s, &attempt.id, native_start_fenced, diagnostic).await?;
     }
     failure.map_or(Ok(()), Err)
 }
 
-async fn release_placement(s: &Service, attempt: &str, diagnostic: &mut Drain) -> Result<()> {
+async fn native_stop_disposition(
+    response: reqwest::Response,
+    attempt: &str,
+) -> Option<NativeStartDisposition> {
+    use futures_util::TryStreamExt;
+
+    let stream = response.bytes_stream().map_err(std::io::Error::other);
+    let reader = tokio_util::io::StreamReader::new(stream);
+    let bytes = crate::process::read_bounded(reader, 16 * 1024).await.ok()?;
+    let receipt = serde_json::from_slice(&bytes).ok()?;
+    NativeStartDisposition::for_attempt(&receipt, attempt)
+}
+
+async fn release_placement(
+    s: &Service,
+    attempt: &str,
+    native_start_fenced: bool,
+    diagnostic: &mut Drain,
+) -> Result<()> {
     diagnostic.next(Phase::PlacementRelease);
     diagnostic.counters.placement_releases += 1;
-    let result = super::placement::release(s, attempt).await;
+    let attempt = attempt.to_owned();
+    let result = s
+        .store
+        .transaction(move |db| {
+            super::placement::release_with_start_fence(db, &attempt, native_start_fenced)
+        })
+        .await;
     if result.is_err() {
         diagnostic.counters.placement_failures += 1;
     }

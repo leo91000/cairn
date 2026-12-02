@@ -1534,6 +1534,32 @@ async fn assert_native_project_archive_handshake(workspace_directory: &str) {
             );
         }
     }
+    let lease = format!("/internal/node-workspace/{attempt}/lease");
+    let (status, _) = owner.call("POST", &lease, json!({}), Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    let retained = id();
+    let mut guarded_plan = plan["plan"].clone();
+    guarded_plan["requireRetainedWorkspaceAttempt"] = json!(retained);
+    std::fs::write(
+        plans.join(format!("{attempt}.json")),
+        guarded_plan.to_string(),
+    )
+    .unwrap();
+    for (proof, expected) in [
+        (json!({}), StatusCode::CONFLICT),
+        (
+            json!({"retainedWorkspaceAttempt": id()}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"retainedWorkspaceAttempt": retained}),
+            StatusCode::OK,
+        ),
+    ] {
+        let (status, body) = owner.call("POST", &lease, proof, Some(&token)).await;
+        assert_eq!(status, expected, "{body}");
+    }
+
     owner.grant_nodes(MAIN_AGENT_ID, json!([])).await;
     let (status, _) = owner
         .call(

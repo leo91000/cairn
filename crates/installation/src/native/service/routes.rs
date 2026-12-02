@@ -1,4 +1,27 @@
 use super::*;
+use crate::background_jobs::controller::TurnStart;
+
+fn native_preparation_pending() -> Response {
+    (
+        axum::http::StatusCode::ACCEPTED,
+        Json(json!({
+            "pending": true,
+            (crate::runner::NATIVE_PREPARATION_PENDING): true,
+        })),
+    )
+        .into_response()
+}
+
+fn native_turn_completed(offset: u64, provider_elapsed_ms: Option<u64>) -> Response {
+    let mut result = json!({
+        "offset": offset,
+        (crate::runner::NATIVE_TURN_COMPLETED): true,
+    });
+    if let Some(elapsed) = provider_elapsed_ms {
+        result[crate::runner::NATIVE_PROVIDER_ELAPSED_MS] = elapsed.into();
+    }
+    Json(result).into_response()
+}
 
 pub(super) async fn input(request: Request, limit: usize) -> Result<Value> {
     let bytes = axum::body::to_bytes(request.into_body(), limit)
@@ -28,11 +51,24 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
     let path = request.uri().path().to_owned();
     let method = request.method().as_str().to_owned();
     if path == "/health" && method == "GET" {
-        let health = if request.uri().query() == Some("nativeCapacity=1") {
-            controller.heartbeat_health().await
-        } else {
-            controller.health().await
-        };
+        if request.uri().query() == Some(crate::native::HEALTH_NATIVE_CAPACITY_QUERY) {
+            return Ok(Json(controller.heartbeat_health().await).into_response());
+        }
+        let mut health = controller.health().await;
+        if let Some(capacity) = health
+            .get_mut("nativeDiskCapacity")
+            .and_then(Value::as_object_mut)
+        {
+            // Legacy host probes decode at most 64 KiB. Only a negotiated
+            // heartbeat needs the potentially large retained owner inventory.
+            for key in [
+                "retainedWorkspaceAttempts",
+                "unverifiedRetainedWorkspaces",
+                "retainedWorkspaceInventoryTruncated",
+            ] {
+                capacity.remove(key);
+            }
+        }
         return Ok(Json(health).into_response());
     }
 
@@ -170,7 +206,15 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         }
         ("POST", ["runs", id]) => {
             controller.start(id).await?;
-            json!({})
+            // The relay preserves Content-Type even if its response body is lost.
+            return Ok((
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    crate::runner::NATIVE_ADMISSION_CONTENT_TYPE,
+                )],
+                Json(json!({})),
+            )
+                .into_response());
         }
         ("GET", ["runs", id, "bootstrap"]) => {
             uuid(id)?;
@@ -184,7 +228,26 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         ("DELETE", ["runs", id]) => {
             let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
             controller.stop_attempt_turn(id, turn).await?;
+            let sealed = controller
+                .retire_environment(id, "Execution environment stopped.".into())
+                .await;
             let mut result = controller.stopped_result(id).await;
+            if let Some(turn) = turn
+                && result["NativeStartMaterialized"]["attemptId"] == *id
+            {
+                use crate::background_jobs::controller::{
+                    STOPPED_TURN_RECEIPT_FILE, read_stopped_turn,
+                };
+                if !sealed {
+                    return Err(Error::unavailable(
+                        "Stopped provider turn evidence is not durable yet.",
+                    ));
+                }
+                let path = controller.file(id, STOPPED_TURN_RECEIPT_FILE);
+                let record = read_stopped_turn(&path, id, turn).await?;
+                result["NativeStartMaterialized"]["turnReceipt"] =
+                    serde_json::to_value(record.map(|record| record.receipt))?;
+            }
             if crate::runner::client_cleanup_result(&result, id).is_some() {
                 result["NativeCleanup"]["cleanupStatusProtocol"] =
                     crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL.into();
@@ -294,6 +357,11 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         ("POST", ["disks", run, "storage-status"]) => {
             uuid(run)?;
             let mut status = block::status(&controller.state, run).await?;
+            if status["availability"] == "unavailable"
+                && let Some(stamp) = crate::nodes::disk_capacity::PoolStamp::capture()
+            {
+                status["availabilityStamp"] = serde_json::to_value(stamp)?;
+            }
             if let Some(mounted) = controller.mounted.lock().await.get(*run) {
                 status["paused"] = mounted.volume.paused().into();
                 status["waitingFor"] = mounted.volume.cpu_pause_reason()?.into();
@@ -357,6 +425,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     "initialized",
                     "resources.json",
                     "attempt",
+                    workspace::RETAINED_SESSION_SOURCE,
                     "runtime.json",
                     "block-initialized",
                     "file-owner.json",
@@ -459,26 +528,40 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
             use crate::background_jobs::controller::{
                 STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, check_unstarted_turn,
-                stopped_turn_receipt,
+                read_stopped_turn,
             };
 
             uuid(id)?;
             crate::validation::uuid(turn)?;
             let starting = parts.last() == Some(&"start");
+            // The control is published before `started` becomes true. Read
+            // that flag first so a racing publication cannot look terminal.
+            let preparing = starting
+                && controller
+                    .active
+                    .lock()
+                    .await
+                    .get(*id)
+                    .is_some_and(|attempt| !attempt.started && !attempt.stop.is_cancelled());
             let control = controller.environments.lock().await.get(*id).cloned();
             let Some(control) = control else {
                 if starting {
                     check_unstarted_turn(&controller.file(id, UNSTARTED_TURN_FILE), turn).await?;
                 }
-                if let Some(receipt) =
-                    stopped_turn_receipt(&controller.file(id, STOPPED_TURN_RECEIPT_FILE), id, turn)
+                if let Some(record) =
+                    read_stopped_turn(&controller.file(id, STOPPED_TURN_RECEIPT_FILE), id, turn)
                         .await
+                        .ok()
+                        .flatten()
                 {
                     return Ok(if starting {
-                        Json(json!({ "offset": receipt.log_start })).into_response()
+                        native_turn_completed(record.receipt.log_start, record.provider_elapsed_ms)
                     } else {
-                        Json(receipt).into_response()
+                        Json(record.receipt).into_response()
                     });
+                }
+                if preparing {
+                    return Ok(native_preparation_pending());
                 }
                 return Err(
                     crate::background_jobs::controller::turn_receipt_unavailable(
@@ -487,16 +570,37 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 );
             };
             if starting {
-                match tokio::time::timeout(Duration::from_secs(20), control.start_offset(turn))
-                    .await
-                {
-                    Ok(offset) => json!({ "offset": offset? }),
-                    Err(_) => {
-                        return Ok((
-                            axum::http::StatusCode::ACCEPTED,
-                            Json(json!({"pending":true})),
-                        )
-                            .into_response());
+                // The authenticated environment attaches after the control is published.
+                match control.read_turn_start(turn).await? {
+                    TurnStart::Preparing => return Ok(native_preparation_pending()),
+                    TurnStart::Completed {
+                        offset,
+                        provider_elapsed_ms,
+                    } => {
+                        return Ok(native_turn_completed(offset, provider_elapsed_ms));
+                    }
+                    TurnStart::WaitingForProvider(elapsed) => {
+                        let observation = match elapsed {
+                            Some(elapsed_ms) => json!({
+                                "pending": true,
+                                (crate::runner::NATIVE_PROVIDER_READY): true,
+                                (crate::runner::NATIVE_PROVIDER_ELAPSED_MS): elapsed_ms,
+                            }),
+                            None => json!({ "pending": true }),
+                        };
+                        return Ok(
+                            (axum::http::StatusCode::ACCEPTED, Json(observation)).into_response()
+                        );
+                    }
+                    TurnStart::Started {
+                        offset,
+                        provider_elapsed_ms,
+                    } => {
+                        let mut response = json!({ "offset": offset });
+                        if let Some(elapsed_ms) = provider_elapsed_ms {
+                            response[crate::runner::NATIVE_PROVIDER_ELAPSED_MS] = elapsed_ms.into();
+                        }
+                        response
                     }
                 }
             } else {

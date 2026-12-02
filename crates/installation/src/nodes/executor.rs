@@ -244,7 +244,7 @@ impl Executor {
         }
         let root = data.join("runs").join(text(&plan, "runId"));
         timing.next("lease");
-        grant_lease(&session, &data, &stop).await?;
+        grant_lease(&session, &data, &plan, &stop).await?;
         let home = root
             .join("home")
             .join(super::workspace::provider_home(&plan));
@@ -325,6 +325,8 @@ impl Executor {
         path: &str,
         body: &[u8],
     ) -> Result<Option<super::coordination::Operation>> {
+        // The relay validates the query and forwards it separately to the controller.
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
         let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
         if let ["runs", attempt, "projects", project] = parts.as_slice() {
             let value: Value = serde_json::from_slice(body)?;
@@ -611,11 +613,17 @@ async fn stage_plan(
     plan["nodeLeaseRequired"] = true.into();
 
     check_preparing(stop)?;
-    crate::skills::atomic_write(
-        &plan_path(data, &session.attempt),
-        &serde_json::to_vec(&plan)?,
-    )
-    .await?;
+    let path = plan_path(data, &session.attempt);
+    let bytes = serde_json::to_vec(&plan)?;
+    if plan["backend"] == "native" && plan["requireRetainedWorkspaceAttempt"].is_string() {
+        // A guarded launch can be stopped after preparation is acknowledged
+        // but before registration. Keep its binding across power loss, even
+        // when this is the first plan in the node's import directory.
+        crate::native::atomic_write(&path, &bytes).await?;
+        tokio::fs::File::open(data).await?.sync_all().await?;
+    } else {
+        crate::skills::atomic_write(&path, &bytes).await?;
+    }
     drop(publish);
     timing.finish();
     Ok(plan)
@@ -686,9 +694,18 @@ async fn resume_import_directories(plan: &Value, root: &Path) -> Result<()> {
 }
 
 /// Hands the master's first lease to the local controller, minus the time already spent.
-async fn grant_lease(session: &Session, data: &Path, stop: &CancellationToken) -> Result<()> {
+async fn grant_lease(
+    session: &Session,
+    data: &Path,
+    plan: &Value,
+    stop: &CancellationToken,
+) -> Result<()> {
+    let proof = plan.get("requireRetainedWorkspaceAttempt").map_or_else(
+        || json!({}),
+        |attempt| json!({ "retainedWorkspaceAttempt": attempt }),
+    );
     let started = super::boot_ms();
-    let grant = await_preparation(stop, session.json("lease", &json!({}))).await?;
+    let grant = await_preparation(stop, session.json("lease", &proof)).await?;
     let remaining = grant["remainingMs"]
         .as_u64()
         .unwrap_or(0)

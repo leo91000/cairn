@@ -301,7 +301,9 @@ fn conversation_view_with_run(
         .transpose()?;
     let mut view = Chat {
         next_selection: None,
-        can_request_new_session: crate::conversation_lifecycle::can_request_new_session(&chat, run),
+        can_request_new_session: crate::conversation_lifecycle::can_request_new_session(
+            db, &chat, run,
+        )?,
         turn_returned: run
             .map(|run| turn_returned(db, text(run, "id")))
             .transpose()?
@@ -502,7 +504,7 @@ fn compact(db: &Db<'_>, chat_id: &str, origin: &crate::native::policy::Origin) -
             "outcome": run["outcome"],
         }))?),
     };
-    continue_run(db, &chat, &run, &run, execution, None)?;
+    continue_run(db, &chat, &run, &run, execution, None, false)?;
     db.event(
         text(&run, "id"),
         &EventKind::Status,
@@ -1007,6 +1009,16 @@ pub(crate) fn send(
         // the original admission decision through later provider turns.
         db.set(&retained_followup_key(&saved.id), &Value::Bool(true), None)?;
     }
+    if !chat.paused
+        && saved.question_id.is_none()
+        && matches!(
+            origin,
+            crate::native::policy::Origin::Human(_)
+                | crate::native::policy::Origin::PublicAccount(_)
+        )
+    {
+        crate::conversation_lifecycle::continue_plugin_queue_with_new_input(db, &chat)?;
+    }
     crate::conversation_writers::record_message(
         db,
         chat_id,
@@ -1118,7 +1130,8 @@ pub(crate) fn edit_as(
     if let Some(run_id) = chat.run_id.as_deref()
         && let Some(run) = db.run(run_id)?
         && run["chatExecution"]["messageId"] == current.id
-        && Provider::of_run(&run).ok() == Some(Provider::Antigravity)
+        && (run["chatMessageDigest"].is_string()
+            || Provider::of_run(&run).ok() == Some(Provider::Antigravity))
     {
         // Reusing an ID or reverting an edit does not restore the execution
         // that froze the earlier input and its writer.
@@ -1187,8 +1200,13 @@ pub(crate) fn edit_as(
 mod service;
 mod turns;
 
+#[cfg(test)]
+pub(crate) use turns::next_queued;
 use turns::*;
-pub(crate) use turns::{returned_key, select_agent, skips_replay, turn_held, turn_returned};
+pub(crate) use turns::{
+    returned_key, select_agent, settle_unconfirmed_retained_input, settled, skips_replay,
+    turn_held, turn_returned,
+};
 
 pub(crate) fn create_as(
     db: &Db<'_>,
@@ -1253,8 +1271,30 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     if chat.last_activity_at.is_none() {
         chat.last_activity_at = Some(chat.updated_at);
     }
+    let updated_at = now();
+    if !paused
+        && let Some(run_id) = &chat.run_id
+        && let Some(run) = db.run(run_id)?
+    {
+        // Recovery can still confirm the guarded input on the retiring node.
+        if run["recoveryPending"] != true {
+            settle_unconfirmed_retained_input(db, id, &run)?;
+        }
+        let held_offer = db.retained_plugin_offer_pause(id, &run)? == Some(true);
+        let awaiting_inventory =
+            crate::conversation_lifecycle::resume_queued_plugin_inventory(db, id, &run)?;
+        if held_offer
+            || awaiting_inventory
+            || crate::conversation_lifecycle::has_retained_session_restart(db, &chat, Some(&run))?
+            || crate::conversation_lifecycle::retained_session_verification_pending(
+                db, &chat, &run,
+            )?
+        {
+            db.set_retained_plugin_offer_pause(id, &run, false)?;
+        }
+    }
     chat.paused = paused;
-    chat.updated_at = now();
+    chat.updated_at = updated_at;
     let saved = serde_json::to_value(db.save_conversation(&chat)?)?;
     // A rule that cancels pauses again after this; any other pause or resumption
     // takes the conversation back from the rule's cancellation.

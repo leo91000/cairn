@@ -12,6 +12,44 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
+async fn a_retained_native_capacity_refusal_preserves_the_retry_proof() {
+    let mut f = Fixture::new().await;
+    f.checkpoint
+        .update(|saved| {
+            saved.runner_id = Some(Some("candidate-attempt".into()));
+            saved.prepared = Some(Some(json!({ "backend": "native" })));
+            saved.required_native_workspace_node = Some("fixture-node".into());
+            saved.record_launch(Some("fixture-turn".into()));
+        })
+        .await
+        .unwrap();
+    record(
+        &f.service,
+        &Output::new(
+            false,
+            json!({
+                "type": "runner.start_rejected",
+                "message": "The node refused admission.",
+                "capacityRejection": true,
+                "nativePreparationRefusal": true,
+            })
+            .to_string(),
+        ),
+        &f.checkpoint,
+        Attempt::default(),
+        &[],
+        &mut f.log_total,
+        &mut f.activity,
+    )
+    .await
+    .unwrap();
+    let saved = f.checkpoint.snapshot().await;
+    assert_eq!(saved.start_rejected, Some(true));
+    assert_eq!(saved.retained_workspace_refused, Some(true));
+    assert!(!saved.launched());
+}
+
+#[tokio::test]
 async fn antigravity_probe_retry_only_survives_a_proven_capacity_rejection() {
     for capacity_rejection in [false, true] {
         check_antigravity_probe_rejection(capacity_rejection).await;

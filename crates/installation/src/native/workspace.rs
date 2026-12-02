@@ -17,6 +17,56 @@ pub fn directory(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(super) const RETAINED_SESSION_SOURCE: &str = "retained-session-source";
+
+pub(super) fn attempt_marker(root: &Path, name: &str) -> Option<String> {
+    let path = root.join(name);
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() || metadata.len() != 36 {
+        return None;
+    }
+    let attempt = std::fs::read_to_string(path).ok()?;
+    crate::validation::uuid(&attempt).ok()?;
+    Some(attempt)
+}
+
+/// The caller holds workspace ownership from validation through recording.
+/// A retry without a provider session may already have advanced `attempt`.
+pub(super) fn require_attempt(root: &Path, required: &str) -> Result<()> {
+    let current = attempt_marker(root, "attempt");
+    if current.as_deref() == Some(required)
+        || (current.is_some()
+            && attempt_marker(root, RETAINED_SESSION_SOURCE).as_deref() == Some(required))
+    {
+        return Ok(());
+    }
+    Err(Error::conflict(
+        "The original native workspace generation has changed.",
+    ))
+}
+
+/// Read under workspace ownership after fencing the candidate attempt.
+pub(super) fn retained_attempt_unchanged(root: &Path, required: &str, candidate: &str) -> bool {
+    attempt_marker(root, "attempt").is_some_and(|current| current != candidate)
+        && require_attempt(root, required).is_ok()
+}
+
+pub(super) async fn record_attempt(
+    root: &Path,
+    attempt: &str,
+    retained: Option<&str>,
+) -> Result<()> {
+    let source = root.join(RETAINED_SESSION_SOURCE);
+    if let Some(retained) = retained {
+        super::atomic_write(&source, retained.as_bytes()).await?;
+    } else if let Err(error) = tokio::fs::remove_file(source).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    super::atomic_write(&root.join("attempt"), attempt.as_bytes()).await
+}
+
 pub(super) fn data_root(state: &Path) -> PathBuf {
     state.join("native-data")
 }
@@ -129,7 +179,11 @@ pub(super) fn contains_mount(root: &Path, mounts: &[PathBuf]) -> bool {
 /// An ordinary retained tree must contain no controller-visible submounts.
 /// Never recursively erase data supplied by an unrecognized bind or filesystem.
 pub(super) fn require_no_mounts(root: &Path) -> Result<()> {
-    if contains_mount(root, &mount_points()?) {
+    require_no_mounts_in(root, &mount_points()?)
+}
+
+pub(super) fn require_no_mounts_in(root: &Path, mounts: &[PathBuf]) -> Result<()> {
+    if contains_mount(root, mounts) {
         return Err(Error::conflict(
             "Native directory contains an unrecognized mount; ownership is retained without removing its contents.",
         ));

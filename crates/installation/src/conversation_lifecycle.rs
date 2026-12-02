@@ -4,12 +4,15 @@ use crate::{
     chats::{MessageStatus, Question, QuestionStatus},
     config::now,
     error::{Error, Result, required},
+    nodes::disk_capacity::PoolStamp,
     run_status::RunStatus,
     service::Service,
     store::Db,
     validation::{string_enum, text},
+    worker::checkpoint::RunCheckpoint,
 };
 use cairn_contracts::{ConversationEnvironmentState as EnvironmentState, RunState};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub type StorageLock = crate::file_lock::Guard;
@@ -662,22 +665,713 @@ impl Service {
     }
 }
 
-/// A restoration keeps the historical offer lifetime: any later failed or
-/// interrupted turn can offer a fresh session, even after an intervening success.
-/// Both clients consume this availability rather than duplicating the rule.
+/// A restoration keeps the historical offer lifetime, even after an intervening
+/// success. A retained native workspace can also outlive a Codex session lookup
+/// failure that left no session identifier to resume.
 pub(crate) fn can_request_new_session(
+    db: &Db<'_>,
     chat: &crate::chats::Conversation,
     run: Option<&Value>,
-) -> bool {
-    chat.lifecycle == Lifecycle::Active
-        && !chat.session_restart_requested
-        && run.is_some_and(|run| {
-            !run["restoredAt"].is_null()
-                && matches!(
-                    RunStatus::of(run),
-                    Some(RunStatus::Failed | RunStatus::Interrupted)
+) -> Result<bool> {
+    Ok(session_restart(db, chat, run)?.is_some())
+}
+
+pub(crate) fn has_retained_session_restart(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+) -> Result<bool> {
+    let Some(run) = active_session_restart_run(chat, run) else {
+        return Ok(false);
+    };
+    Ok(retained_session_restart(db, run)?.is_some())
+}
+
+/// Reply polling can wait briefly for the first conclusive inventory.
+pub(crate) fn retained_session_verification_pending(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+) -> Result<bool> {
+    Ok(retained_session_inventory_resolution(db, chat, run)?.is_none())
+}
+
+enum RetainedInventoryResolution {
+    Unneeded,
+    WorkspaceAbsent { captured_at: i64, stamp: PoolStamp },
+}
+
+fn retained_session_inventory_resolution(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+) -> Result<Option<RetainedInventoryResolution>> {
+    use RetainedInventoryResolution::*;
+
+    let Some(run) = active_session_restart_run(chat, Some(run)) else {
+        return Ok(Some(Unneeded));
+    };
+    if retained_codex_restart_candidate(db, run)?.is_none()
+        || run["storage"]["waitingFor"] == "integrity"
+    {
+        return Ok(Some(Unneeded));
+    }
+    let Some(node) = db.node_boundary(crate::nodes::owner_node(run))? else {
+        return Ok(Some(Unneeded));
+    };
+    if node["revoked"] == true {
+        return Ok(Some(Unneeded));
+    }
+    Ok(
+        crate::nodes::disk_capacity::retained_inventory_resolution(db, &node, run)?
+            .map(|(captured_at, stamp)| WorkspaceAbsent { captured_at, stamp }),
+    )
+}
+
+// Allow several native heartbeats after the first queued request arrives.
+const RETAINED_PLUGIN_INVENTORY_WAIT_MS: i64 = 60_000;
+
+fn queued_plugin_inventory_key(chat_id: &str) -> String {
+    format!("plugin-retained-inventory:{chat_id}")
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingPluginInventory {
+    run_id: String,
+    finished_at: Option<i64>,
+    #[serde(default)]
+    deadline_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_inventory_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_inventory_stamp: Option<PoolStamp>,
+    message_ids: Vec<String>,
+}
+
+impl PendingPluginInventory {
+    fn matches(&self, run: &Value) -> bool {
+        run["id"] == self.run_id && run["finishedAt"].as_i64() == self.finished_at
+    }
+
+    fn resolved_for_current_storage(
+        &self,
+        db: &Db<'_>,
+        run: &Value,
+        current: Option<&RetainedInventoryResolution>,
+    ) -> Result<bool> {
+        if self.resolved_inventory_at.is_none() {
+            return Ok(false);
+        }
+        match current {
+            Some(RetainedInventoryResolution::Unneeded) => Ok(true),
+            Some(RetainedInventoryResolution::WorkspaceAbsent { .. }) => {
+                crate::nodes::storage::inventory_follows_storage_probe(
+                    db,
+                    run,
+                    self.resolved_inventory_stamp.as_ref(),
                 )
-        })
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn has_pending_messages(&self, db: &Db<'_>, chat_id: &str) -> Result<bool> {
+        for id in &self.message_ids {
+            if db
+                .conversation_message(chat_id, id)?
+                .as_ref()
+                .is_some_and(message_is_pending)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn pending_plugin_inventory(db: &Db<'_>, chat_id: &str) -> Result<Option<PendingPluginInventory>> {
+    db.kv(&queued_plugin_inventory_key(chat_id))?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(Into::into)
+}
+
+fn save_pending_plugin_inventory(
+    db: &Db<'_>,
+    chat_id: &str,
+    wait: &PendingPluginInventory,
+) -> Result<()> {
+    db.set(
+        &queued_plugin_inventory_key(chat_id),
+        &serde_json::to_value(wait)?,
+        None,
+    )
+}
+
+pub(crate) fn record_queued_plugin_inventory_wait(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+    message_id: &str,
+) -> Result<bool> {
+    let time = now();
+    let mut deadline_at = time.saturating_add(RETAINED_PLUGIN_INVENTORY_WAIT_MS);
+    let mut message_ids = Vec::new();
+    if let Some(wait) = pending_plugin_inventory(db, chat_id)?.filter(|wait| wait.matches(run)) {
+        for id in wait.message_ids {
+            if db
+                .conversation_message(chat_id, &id)?
+                .is_some_and(|message| {
+                    matches!(
+                        message.status,
+                        MessageStatus::Queued | MessageStatus::Sending
+                    )
+                })
+            {
+                deadline_at = wait.deadline_at;
+                if id != message_id {
+                    message_ids.push(id);
+                }
+            }
+        }
+    }
+    message_ids.push(message_id.to_owned());
+    let wait = PendingPluginInventory {
+        run_id: text(run, "id").to_owned(),
+        finished_at: run["finishedAt"].as_i64(),
+        deadline_at,
+        resolved_inventory_at: None,
+        resolved_inventory_stamp: None,
+        message_ids,
+    };
+    save_pending_plugin_inventory(db, chat_id, &wait)?;
+    Ok(deadline_at <= time)
+}
+
+pub(crate) fn queued_plugin_inventory_deadline(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+    message_id: &str,
+) -> Result<Option<i64>> {
+    Ok(pending_plugin_inventory(db, chat_id)?
+        .filter(|wait| wait.matches(run) && wait.message_ids.iter().any(|id| id == message_id))
+        .map(|wait| wait.deadline_at))
+}
+
+pub(crate) fn queued_plugin_inventory_wait_open(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+    message_id: &str,
+) -> Result<bool> {
+    let time = now();
+    if let Some(deadline) = queued_plugin_inventory_deadline(db, chat_id, run, message_id)? {
+        return Ok(deadline > time);
+    }
+    // A reply admitted before the failure has no inventory wait record yet.
+    Ok(run["finishedAt"].as_i64().is_some_and(|at| {
+        (0..RETAINED_PLUGIN_INVENTORY_WAIT_MS).contains(&time.saturating_sub(at))
+    }))
+}
+
+pub(crate) fn queued_plugin_inventory_pause(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+) -> Result<bool> {
+    let Some(wait) = pending_plugin_inventory(db, &chat.id)?
+        .filter(|wait| wait.matches(run) && wait.deadline_at <= now())
+    else {
+        return Ok(false);
+    };
+    // Keep an existing pause or a wait whose timely evidence was lost.
+    if !chat.paused
+        && wait.resolved_inventory_at.is_some()
+        && let Some(current) = retained_session_inventory_resolution(db, chat, run)?
+        && wait.resolved_for_current_storage(db, run, Some(&current))?
+    {
+        return Ok(false);
+    }
+    wait.has_pending_messages(db, &chat.id)
+}
+
+pub(crate) fn clear_queued_plugin_inventory_wait(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    db.delete(&queued_plugin_inventory_key(chat_id))
+}
+
+pub(crate) fn resume_queued_plugin_inventory(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+) -> Result<bool> {
+    let Some(wait) = pending_plugin_inventory(db, chat_id)? else {
+        return Ok(false);
+    };
+    clear_queued_plugin_inventory_wait(db, chat_id)?;
+    Ok(wait.matches(run))
+}
+
+pub(crate) fn continue_plugin_queue_with_new_input(db: &Db<'_>, chat: &Conversation) -> Result<()> {
+    let Some(wait) = pending_plugin_inventory(db, &chat.id)? else {
+        return Ok(());
+    };
+    let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
+    let Some(run) = active_session_restart_run(chat, run.as_ref()).filter(|run| wait.matches(run))
+    else {
+        return Ok(());
+    };
+    if chat.environment_state.is_some() || crate::chats::turn_held(db, &chat.id, run)? {
+        return Ok(());
+    }
+    if queued_plugin_inventory_pause(db, chat, run)? {
+        // Sending during a missed timeout must preserve the same pause as a
+        // scheduler that already observed it.
+        crate::chats::pause_in(db, &chat.id, true)?;
+        return Ok(());
+    }
+
+    clear_queued_plugin_inventory_wait(db, &chat.id)?;
+    db.set_retained_plugin_offer_pause(&chat.id, run, false)
+}
+
+/// A pending or conclusive inventory can govern newly queued plugin input across settlement.
+pub(crate) fn apply_queued_plugin_inventory_pause(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+    ended_at: i64,
+    messages: &[Message],
+) -> Result<bool> {
+    let Some(first) = messages.first() else {
+        return Ok(false);
+    };
+    let wait = pending_plugin_inventory(db, &chat.id)?.filter(|wait| wait.matches(run));
+    let Some(ended_at) = wait
+        .as_ref()
+        .map(|_| ended_at)
+        .or_else(|| run["finishedAt"].as_i64())
+    else {
+        return Ok(false);
+    };
+    if !messages.iter().all(|message| {
+        message.status == MessageStatus::Queued
+            && message.created_at > ended_at
+            && wait
+                .as_ref()
+                .is_none_or(|wait| wait.message_ids.contains(&message.id))
+    }) {
+        return Ok(false);
+    }
+    let admission = queued_plugin_inventory_admission(db, chat, &first.id, false)?;
+    // Settlement may run after a person already released this exact queue.
+    Ok(admission != QueuedPluginInventory::Ready
+        || db.retained_plugin_offer_pause(&chat.id, run)? == Some(false))
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum QueuedPluginInventory {
+    Hold,
+    Ready,
+    WorkspaceAbsent,
+}
+
+fn requires_retained_workspace(db: &Db<'_>, run: &Value) -> Result<bool> {
+    Ok(run["freshSessionWorkspaceNode"].is_string()
+        || run["freshSessionWorkspaceAttempt"].is_string()
+        || crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "id"))?.is_some_and(
+            |checkpoint| {
+                checkpoint.required_native_workspace_node.is_some()
+                    || checkpoint.required_native_workspace_attempt.is_some()
+            },
+        ))
+}
+
+pub(crate) fn required_retained_workspace_absent(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+) -> Result<bool> {
+    Ok(matches!(
+        retained_session_inventory_resolution(db, chat, run)?,
+        Some(RetainedInventoryResolution::WorkspaceAbsent { .. })
+    ) && requires_retained_workspace(db, run)?)
+}
+
+fn absent_workspace_admission(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+    input_eligible: bool,
+) -> Result<QueuedPluginInventory> {
+    use QueuedPluginInventory::*;
+
+    if requires_retained_workspace(db, run)? {
+        // A verified absence cannot release an explicit requirement.
+        crate::chats::pause_in(db, &chat.id, true)?;
+        return Ok(Hold);
+    }
+    Ok(if input_eligible {
+        WorkspaceAbsent
+    } else {
+        Ready
+    })
+}
+
+fn selects_another_provider(message: &Message) -> bool {
+    use crate::provider::Provider;
+
+    Provider::parse(&message.provider).is_ok_and(|provider| provider != Provider::Codex)
+}
+
+fn queued_followup(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+    message_id: &str,
+) -> Result<Option<Message>> {
+    if run["chatExecution"]["messageId"].as_str() == Some(message_id) {
+        return Ok(None);
+    }
+    Ok(db
+        .conversation_message(&chat.id, message_id)?
+        .filter(|message| message.status == MessageStatus::Queued && message.question_id.is_none()))
+}
+
+fn queued_admission_without_wait(
+    db: &Db<'_>,
+    chat: &Conversation,
+    message_id: &str,
+    plugin_conversation: bool,
+    starting_turn: bool,
+) -> Result<QueuedPluginInventory> {
+    use QueuedPluginInventory::{Hold, Ready, WorkspaceAbsent};
+
+    let Some(run_id) = chat.run_id.as_deref() else {
+        return Ok(Ready);
+    };
+    if !plugin_conversation
+        && db
+            .run_state(run_id)?
+            .is_none_or(|state| !state.status.is_resumable() || state.session_id.is_some())
+    {
+        return Ok(Ready);
+    }
+    let Some(run) = db.run(run_id)? else {
+        return Ok(Ready);
+    };
+    let Some(message) = queued_followup(db, chat, &run, message_id)? else {
+        return Ok(Ready);
+    };
+    if !plugin_conversation && selects_another_provider(&message) {
+        return Ok(Ready);
+    }
+    let replay_refused = RunCheckpoint::retained_codex_replay_refused_in(db, &run)?;
+    let needs_workspace_proof = replay_refused
+        || (retained_codex_restart_candidate(db, &run)?.is_some()
+            && requires_retained_workspace(db, &run)?);
+    if !needs_workspace_proof
+        && (!plugin_conversation
+            || !run["finishedAt"]
+                .as_i64()
+                .is_some_and(|finished_at| message.created_at > finished_at))
+    {
+        return Ok(Ready);
+    }
+    // Input after Stop can precede final settlement. A queue release still
+    // needs workspace evidence for a launched turn without a saved session.
+    let Some(resolution) = retained_session_inventory_resolution(db, chat, &run)? else {
+        let human_release = db.retained_plugin_offer_pause(&chat.id, &run)? == Some(false)
+            || crate::conversation_writers::person(db, &chat.id, message_id)?.is_some();
+        if human_release && !needs_workspace_proof {
+            return Ok(Ready);
+        }
+        if retained_session_restart(db, &run)?.is_some() {
+            pause_for_retained_plugin_offer(db, chat, &run)?;
+        } else {
+            // A complete scan at submission may be gone before first selection.
+            record_queued_plugin_inventory_wait(db, &chat.id, &run, message_id)?;
+        }
+        return Ok(Hold);
+    };
+    if let RetainedInventoryResolution::WorkspaceAbsent { captured_at, stamp } = resolution {
+        let admission = absent_workspace_admission(db, chat, &run, replay_refused)?;
+        if admission == WorkspaceAbsent && !starting_turn {
+            // Snapshot preparation is asynchronous. Keep the evidence that
+            // selected this message until the launch transaction rechecks it.
+            save_pending_plugin_inventory(
+                db,
+                &chat.id,
+                &PendingPluginInventory {
+                    run_id: run_id.to_owned(),
+                    finished_at: run["finishedAt"].as_i64(),
+                    deadline_at: now().saturating_add(RETAINED_PLUGIN_INVENTORY_WAIT_MS),
+                    resolved_inventory_at: Some(captured_at),
+                    resolved_inventory_stamp: Some(stamp),
+                    message_ids: vec![message_id.to_owned()],
+                },
+            )?;
+        }
+        return Ok(admission);
+    }
+    Ok(Ready)
+}
+
+fn pause_for_retained_plugin_offer(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<()> {
+    crate::chats::pause_in(db, &chat.id, true)?;
+    db.set_retained_plugin_offer_pause(&chat.id, run, true)?;
+    clear_queued_plugin_inventory_wait(db, &chat.id)
+}
+
+/// Keep the stopped turn intact until the inventory wait settles. A verified
+/// workspace turns the temporary wait into the ordinary explicit restart pause.
+pub(crate) fn queued_plugin_inventory_admission(
+    db: &Db<'_>,
+    chat: &Conversation,
+    message_id: &str,
+    starting_turn: bool,
+) -> Result<QueuedPluginInventory> {
+    use QueuedPluginInventory::*;
+
+    let plugin_conversation = db
+        .kv(&format!("plugin-conversation:{}", chat.id))?
+        .is_some();
+    let Some(mut wait) = pending_plugin_inventory(db, &chat.id)? else {
+        return queued_admission_without_wait(
+            db,
+            chat,
+            message_id,
+            plugin_conversation,
+            starting_turn,
+        );
+    };
+    // A person can select a different provider while their input is waiting.
+    if !plugin_conversation
+        && db
+            .conversation_message(&chat.id, message_id)?
+            .as_ref()
+            .is_some_and(selects_another_provider)
+    {
+        if starting_turn {
+            clear_queued_plugin_inventory_wait(db, &chat.id)?;
+        }
+        return Ok(Ready);
+    }
+    let tracked = wait.message_ids.iter().any(|id| id == message_id);
+    let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
+    if !run.as_ref().is_some_and(|run| wait.matches(run))
+        || !tracked && !wait.has_pending_messages(db, &chat.id)?
+    {
+        clear_queued_plugin_inventory_wait(db, &chat.id)?;
+        return queued_admission_without_wait(
+            db,
+            chat,
+            message_id,
+            plugin_conversation,
+            starting_turn,
+        );
+    }
+    let mut admission = Ready;
+    if let Some(run) = active_session_restart_run(chat, run.as_ref()) {
+        if retained_session_restart(db, run)?.is_some() {
+            pause_for_retained_plugin_offer(db, chat, run)?;
+            return Ok(Hold);
+        }
+        let resolution = retained_session_inventory_resolution(db, chat, run)?;
+        if !wait.resolved_for_current_storage(db, run, resolution.as_ref())?
+            && wait.resolved_inventory_at.take().is_some()
+        {
+            wait.resolved_inventory_stamp = None;
+            save_pending_plugin_inventory(db, &chat.id, &wait)?;
+        }
+        let expired = wait.resolved_inventory_at.is_none() && wait.deadline_at <= now();
+        if expired || resolution.is_none() {
+            if expired && !chat.paused {
+                // Publish a missed timeout before considering the late result.
+                crate::chats::pause_in(db, &chat.id, true)?;
+            }
+            return Ok(Hold);
+        }
+        if !starting_turn && wait.resolved_inventory_at.is_none() {
+            // Carry the timely decision through snapshot preparation. The
+            // launch transaction still checks that inventory is conclusive.
+            match resolution.as_ref() {
+                Some(RetainedInventoryResolution::Unneeded) => {
+                    wait.resolved_inventory_at = Some(now());
+                }
+                Some(RetainedInventoryResolution::WorkspaceAbsent { captured_at, stamp }) => {
+                    wait.resolved_inventory_at = Some(*captured_at);
+                    wait.resolved_inventory_stamp = Some(stamp.clone());
+                }
+                None => {}
+            }
+            save_pending_plugin_inventory(db, &chat.id, &wait)?;
+        }
+        if matches!(
+            resolution,
+            Some(RetainedInventoryResolution::WorkspaceAbsent { .. })
+        ) {
+            // Inventory identifies the stopped workspace. An earlier FIFO input
+            // can use the refreshed proof even when a later input opened the wait.
+            let eligible = tracked
+                || (RunCheckpoint::retained_codex_replay_refused_in(db, run)?
+                    && queued_followup(db, chat, run, message_id)?.is_some());
+            admission = absent_workspace_admission(db, chat, run, eligible)?;
+            if admission == Hold {
+                return Ok(Hold);
+            }
+        }
+    }
+    if starting_turn {
+        clear_queued_plugin_inventory_wait(db, &chat.id)?;
+    }
+    Ok(admission)
+}
+
+enum SessionRestart {
+    Restored,
+    Retained { node: String, attempt: String },
+}
+
+fn active_session_restart_run<'run>(
+    chat: &Conversation,
+    run: Option<&'run Value>,
+) -> Option<&'run Value> {
+    run.filter(|_| chat.lifecycle == Lifecycle::Active && !chat.session_restart_requested)
+}
+
+fn session_restart(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+) -> Result<Option<SessionRestart>> {
+    let Some(run) = active_session_restart_run(chat, run) else {
+        return Ok(None);
+    };
+    if !run["restoredAt"].is_null()
+        && matches!(
+            RunStatus::of(run),
+            Some(RunStatus::Failed | RunStatus::Interrupted)
+        )
+    {
+        return Ok(Some(SessionRestart::Restored));
+    }
+    let restart = retained_session_restart(db, run)?;
+    if restart.is_some() && db.has_pending_messages(&chat.id)? && !crate::chats::settled(db, run)? {
+        return Ok(None);
+    }
+    Ok(restart)
+}
+
+fn retained_session_restart(db: &Db<'_>, run: &Value) -> Result<Option<SessionRestart>> {
+    if run["recoveryPending"] == true || run["storage"]["waitingFor"] == "integrity" {
+        return Ok(None);
+    }
+    let Some(candidate) = retained_codex_restart_candidate(db, run)? else {
+        return Ok(None);
+    };
+    let node_id = crate::nodes::owner_node(run);
+    let Some(node) = db.node_boundary(node_id)? else {
+        return Ok(None);
+    };
+    let attempt = crate::nodes::disk_capacity::retained_workspace_attempt(db, &node, run)?.filter(
+        |attempt| match &candidate {
+            RetainedRestartCandidate::Current => true,
+            RetainedRestartCandidate::Guarded(expected) => attempt == expected,
+        },
+    );
+    Ok(attempt.map(|attempt| SessionRestart::Retained {
+        node: node_id.to_owned(),
+        attempt,
+    }))
+}
+
+// Persisted when a native controller interruption left no confirmed session.
+// An explicit restart still requires verified retained workspace evidence.
+pub(crate) const UNCONFIRMED_RETAINED_INPUT: &str =
+    "The saved Codex session is unavailable. Send a new message to continue.";
+
+const NATIVE_SESSION_UNCONFIRMED: &str = "Native controller interrupted execution. Working files were preserved, but no resumable agent session was confirmed.";
+
+fn retained_codex_workspace_candidate(run: &Value) -> bool {
+    matches!(
+        RunStatus::of(run),
+        Some(RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled)
+    ) && run["snapshot"]["agent"]["provider"] == "codex"
+        && run["sessionId"].is_null()
+        && run["executionBackend"] == "native"
+        && crate::nodes::owner_node(run) != crate::nodes::LOCAL_NODE_ID
+        && run["restoredAt"].is_null()
+        && run["environmentState"].is_null()
+        && run["workspaceCleanedAt"].is_null()
+}
+
+pub(crate) fn retained_codex_session_lookup_failed(run: &Value) -> bool {
+    retained_codex_workspace_candidate(run)
+        && run["status"] == RunStatus::Failed
+        && matches!(
+            run["error"].as_str(),
+            Some(
+                crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+                    | crate::coding_agent::SAVED_CODEX_SESSION_UNVERIFIED
+                    | NATIVE_SESSION_UNCONFIRMED
+            )
+        )
+}
+
+enum RetainedRestartCandidate {
+    Current,
+    Guarded(String),
+}
+
+fn guarded_codex_restart_attempt<'a>(run: &Value, saved: &'a RunCheckpoint) -> Option<&'a str> {
+    let attempt = saved.retained_native_start_attempt.as_deref()?;
+    // This attempt might have taken ownership after the prior confirmation.
+    // Its last confirmed predecessor cannot authorize a different input.
+    (saved.runner_id() == Some(attempt)
+        && saved.required_native_workspace_node.as_deref() == Some(crate::nodes::owner_node(run))
+        && saved.required_native_workspace_attempt.is_some()
+        && saved.retained_codex_replay_refused(run))
+    .then_some(attempt)
+}
+
+pub(crate) fn guarded_codex_restart_pending(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+) -> Result<bool> {
+    let Some(run) =
+        active_session_restart_run(chat, run).filter(|run| retained_codex_workspace_candidate(run))
+    else {
+        return Ok(false);
+    };
+    let saved = RunCheckpoint::load_in(db, text(run, "id"))?;
+    Ok(saved.is_some_and(|saved| guarded_codex_restart_attempt(run, &saved).is_some()))
+}
+
+fn retained_codex_restart_candidate(
+    db: &Db<'_>,
+    run: &Value,
+) -> Result<Option<RetainedRestartCandidate>> {
+    if !retained_codex_workspace_candidate(run) {
+        return Ok(None);
+    }
+    let saved = RunCheckpoint::load_in(db, text(run, "id"))?;
+    if let Some(attempt) = saved
+        .as_ref()
+        .and_then(|saved| guarded_codex_restart_attempt(run, saved))
+    {
+        return Ok(Some(RetainedRestartCandidate::Guarded(attempt.to_owned())));
+    }
+    let rejected = saved.is_some_and(|saved| {
+        saved.required_native_workspace_node.as_deref() == Some(crate::nodes::owner_node(run))
+            && saved.required_native_workspace_attempt.is_some()
+            && saved.start_rejected == Some(true)
+            && saved.retained_workspace_refused == Some(true)
+    });
+    Ok((retained_codex_session_lookup_failed(run) || rejected)
+        .then_some(RetainedRestartCandidate::Current))
 }
 
 pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
@@ -694,25 +1388,37 @@ pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
         return Ok(serde_json::to_value(chat)?);
     }
 
-    if !can_request_new_session(&chat, Some(&run)) {
-        return Err(Error::conflict(
-            "A fresh session is available after a restored session fails.",
-        ));
-    }
+    let (required_node, required_attempt) = match session_restart(db, &chat, Some(&run))? {
+        Some(SessionRestart::Retained { node, attempt }) => (Some(node), Some(attempt)),
+        Some(SessionRestart::Restored) => (None, None),
+        None => {
+            return Err(Error::conflict(
+                "This conversation cannot start a fresh session with its retained files.",
+            ));
+        }
+    };
     db.change_run(
         text(&run, "id"),
         crate::runs::RunChanges {
             session_id: Some(None),
             resume_available: Some(false),
+            boundary: Some(json!({
+                "freshSessionWorkspaceNode": required_node,
+                "freshSessionWorkspaceAttempt": required_attempt,
+            })),
             ..Default::default()
         },
     )?;
     chat.session_restart_requested = true;
     chat.wakeup = None;
     chat.paused = true;
-    let saved = serde_json::to_value(db.save_conversation(&chat)?)?;
+    let saved = db.save_conversation(&chat)?;
+    if required_node.is_some() {
+        let confirmed = required(db.run(text(&run, "id"))?, "Run not found")?;
+        crate::chats::settle_unconfirmed_retained_input(db, id, &confirmed)?;
+    }
     // A person asked for a new session: rules wait until they resume it.
-    Ok(saved)
+    Ok(serde_json::to_value(saved)?)
 }
 
 impl Service {

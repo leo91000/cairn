@@ -165,16 +165,17 @@ impl Worker {
         authorize.recheck().await?;
         let active = self.active.lock().await;
         authorize.recheck().await?;
-        if active.contains_key(id) {
-            return Err(Error::conflict(
-                "Wait for this run to finish stopping before resuming.",
-            ));
-        }
+        let still_active = active.contains_key(id);
         let id = id.to_owned();
         let result = s
             .store
             .transaction(move |db| {
                 authorize.authorize(db)?;
+                if still_active {
+                    return Err(Error::conflict(
+                        "Wait for this run to finish stopping before resuming.",
+                    ));
+                }
                 requeue(
                     db,
                     &id,
@@ -484,11 +485,16 @@ fn request_cancel(db: &Db<'_>, id: &str, is_active: bool) -> Result<()> {
         },
     )?;
     pause_conversation(db, id)?;
-    let recover_managed_antigravity = !is_active
+    let recover_unowned_execution = !is_active
         && run.status == RunStatus::Running
-        && RunCheckpoint::load_in(db, id)?
-            .is_some_and(|saved| saved.managed() && saved.antigravity_controller_turn.is_some());
-    if recover_managed_antigravity {
+        && RunCheckpoint::load_in(db, id)?.is_some_and(|saved| {
+            let guarded_native_start = saved
+                .retained_native_start_attempt
+                .as_deref()
+                .is_some_and(|attempt| saved.runner_id() == Some(attempt));
+            saved.managed() && (saved.antigravity_controller_turn.is_some() || guarded_native_start)
+        });
+    if recover_unowned_execution {
         // A relay can accept Stop before this manager has restored its worker
         // owners. Leave fencing and settlement to recovery.
         db.change_run(
@@ -527,6 +533,7 @@ struct ResumePaths {
     before_launch: bool,
     saved_session: bool,
     failed_probe_started_at: Option<i64>,
+    guarded_codex_startup: bool,
 }
 
 fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint>) -> ResumePaths {
@@ -565,26 +572,31 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
     let before_launch = run["chatExecution"].is_object()
         && matches!(status, RunStatus::Failed | RunStatus::Cancelled)
         && (checkpoint.is_none_or(|c| !c.launched()) || failed_probe_started_at.is_some());
+    let guarded_codex_startup = status.is_resumable()
+        && checkpoint.is_some_and(|saved| saved.confirmed_retained_codex_startup(run));
     let resumable = status.is_resumable()
         && state.resume_available
         && checkpoint.is_some_and(|c| c.prepared().is_some());
     ResumePaths {
-        before_launch,
+        before_launch: before_launch || guarded_codex_startup,
         saved_session: resumable,
         failed_probe_started_at,
+        guarded_codex_startup,
     }
 }
 
 /// A stopped run still offers a retry or session resume from its own work.
 pub(crate) fn has_saved_work_resume(db: &Db<'_>, run: &Value, state: &RunState) -> Result<bool> {
     let checkpoint = RunCheckpoint::load_in(db, &state.id)?;
-    if checkpoint
-        .as_ref()
-        .is_some_and(|saved| saved.antigravity_replay_refused_for(run))
-    {
+    if checkpoint.as_ref().is_some_and(|saved| {
+        saved.antigravity_replay_refused_for(run) || saved.retained_codex_replay_refused(run)
+    }) {
         return Ok(false);
     }
     let paths = resume_paths(run, state, checkpoint.as_ref());
+    if paths.guarded_codex_startup && guarded_codex_retry_input(db, run)?.is_none() {
+        return Ok(false);
+    }
     Ok(
         (paths.before_launch || paths.saved_session)
             && !crate::chats::turn_returned(db, &state.id)?,
@@ -641,7 +653,22 @@ pub(crate) fn requeue(
     {
         return Err(Error::conflict(crate::antigravity::FRESH_INPUT_MESSAGE));
     }
+    if checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.retained_codex_replay_refused(&run))
+    {
+        return Err(Error::conflict(
+            crate::conversation_lifecycle::UNCONFIRMED_RETAINED_INPUT,
+        ));
+    }
     let resume = resume_paths(&run, &state, checkpoint.as_ref());
+    let guarded_codex_retry = if resume.guarded_codex_startup {
+        Some(guarded_codex_retry_input(db, &run)?.ok_or_else(|| {
+            Error::conflict("The failed Codex turn's message is no longer pending or has changed.")
+        })?)
+    } else {
+        None
+    };
     let antigravity_retry = resume
         .failed_probe_started_at
         .map(|at| antigravity_retry_input(db, &run, at))
@@ -794,14 +821,19 @@ pub(crate) fn requeue(
         })),
         ..Default::default()
     };
-    if let Some((mut message, mut execution)) = antigravity_retry {
-        // Fence edits and withdrawals while the scheduler stops the old attempt.
-        if message.status == MessageStatus::Queued {
-            message.status = MessageStatus::Sending;
-            db.save_message(&message)?;
-        }
+    let retry_input = if let Some((message, mut execution)) = antigravity_retry {
         execution.recovery = false;
         patch.boundary.as_mut().unwrap()["chatExecution"] = serde_json::to_value(execution)?;
+        Some(message)
+    } else {
+        guarded_codex_retry
+    };
+    // Fence edits and withdrawals while the scheduler stops the old attempt.
+    if let Some(mut message) = retry_input
+        && message.status == MessageStatus::Queued
+    {
+        message.status = MessageStatus::Sending;
+        db.save_message(&message)?;
     }
     db.change_run(id, patch)?;
     let result = required(db.run(id)?, "Run not found")?;
@@ -812,6 +844,28 @@ pub(crate) fn requeue(
     let context = crate::rules::engine::conversations::resume_context(db, id, &previous_turn)?;
     db.event(id, &EventKind::Status, "Resume requested", context.as_ref())?;
     Ok(result)
+}
+
+fn guarded_codex_retry_input(db: &Db<'_>, run: &Value) -> Result<Option<crate::chats::Message>> {
+    let Some(digest) = run["chatMessageDigest"].as_str() else {
+        return Ok(None);
+    };
+    if run["chatMessageChanged"] == true {
+        return Ok(None);
+    }
+    let Some(chat) = db.conversation_for_run(text(run, "id"))? else {
+        return Ok(None);
+    };
+    let Some(message) =
+        db.conversation_message(&chat.id, text(&run["chatExecution"], "messageId"))?
+    else {
+        return Ok(None);
+    };
+    let unchanged = matches!(
+        message.status,
+        MessageStatus::Queued | MessageStatus::Sending
+    ) && crate::conversation_writers::entry_digest(&message)? == digest;
+    Ok(unchanged.then_some(message))
 }
 
 fn antigravity_retry_input(

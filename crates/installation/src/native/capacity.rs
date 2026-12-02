@@ -546,6 +546,9 @@ impl Capacity {
             let RetainedInventory {
                 credits: retained_bytes,
                 quotas: retained_quota,
+                workspace_attempts: retained_workspace_attempts,
+                unverified: unverified_retained_workspaces,
+                workspace_inventory_truncated: retained_workspace_inventory_truncated,
                 mut targets,
                 unavailable,
             } = retained.unwrap_or_default();
@@ -657,6 +660,10 @@ impl Capacity {
                 owned_bytes,
                 retained_bytes,
                 retained_quota,
+                retained_workspace_attempts: (!retained_inventory_busy)
+                    .then_some(retained_workspace_attempts),
+                unverified_retained_workspaces,
+                retained_workspace_inventory_truncated,
                 reclaimable,
                 measuring_reclaimable,
                 can_measure_reclaimable,
@@ -731,14 +738,38 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
 struct RetainedInventory {
     credits: HashMap<String, u64>,
     quotas: HashMap<String, RetainedQuota>,
+    workspace_attempts: HashMap<String, String>,
+    unverified: HashSet<String>,
+    workspace_inventory_truncated: bool,
     targets: Targets,
     unavailable: HashMap<String, ReclaimableFootprint>,
+}
+
+const RETAINED_REPORT_LIMIT: usize = 4096;
+
+impl RetainedInventory {
+    fn mark_unverified(&mut self, run: String) {
+        if self.unverified.len() < RETAINED_REPORT_LIMIT {
+            self.unverified.insert(run);
+        } else {
+            self.workspace_inventory_truncated = true;
+        }
+    }
 }
 
 fn retained_credits(
     state: &Path,
     active: &HashSet<String>,
     active_only: bool,
+) -> Result<Option<RetainedInventory>> {
+    retained_credits_with_mounts(state, active, active_only, super::workspace::mount_points)
+}
+
+fn retained_credits_with_mounts(
+    state: &Path,
+    active: &HashSet<String>,
+    active_only: bool,
+    load_mount_points: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Option<RetainedInventory>> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let mut inventory = RetainedInventory::default();
@@ -755,40 +786,72 @@ fn retained_credits(
         Err(error) if error.status == 409 => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mounts = active_only
-        .then(|| super::workspace::mount_points().ok())
-        .flatten();
-    let entries = match std::fs::read_dir(state.join("native")) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Some(inventory));
-        }
+    let mount_points = load_mount_points().ok();
+    let mounts = mount_points.as_deref().filter(|_| active_only);
+    let control_namespace = state.join("native");
+    let entries = match std::fs::read_dir(&control_namespace) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    for entry in entries {
+    for entry in entries.into_iter().flatten() {
         let entry = entry?;
         let run = entry.file_name().to_string_lossy().into_owned();
-        if inventory.credits.len() >= 4096 {
+        if inventory.credits.len() >= RETAINED_REPORT_LIMIT {
             // Directory order is arbitrary. A partial inventory can provide
             // ordinary reuse credits but must not justify a retirement.
             inventory.targets.clear();
             inventory.unavailable.clear();
+            inventory.workspace_inventory_truncated = true;
             break;
         }
-        if !entry.file_type()?.is_dir()
-            || active.contains(&run)
-            || crate::validation::uuid(&run).is_err()
-        {
+        if crate::validation::uuid(&run).is_err() {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() || active.contains(&run) {
+            inventory.mark_unverified(run);
             continue;
         }
         let root = entry.path();
         let Ok(_owner) =
             crate::file_lock::exclusive(&root.join("owner.lock"), "Native workspace is active.")
         else {
+            inventory.mark_unverified(run);
             continue;
         };
         let environment = crate::storage::environment::directory(state, &run)?;
-        let direct = environment.join("directory.json").exists();
+        let Ok(direct) = environment.join("directory.json").try_exists() else {
+            inventory.mark_unverified(run);
+            continue;
+        };
+        let verified_attempt = if direct {
+            super::workspace::attempt_marker(&root, "attempt")
+        } else {
+            None
+        };
+        if direct {
+            if inventory.workspace_attempts.len() == RETAINED_REPORT_LIMIT {
+                inventory.workspace_inventory_truncated = true;
+            } else if let Some(attempt) = &verified_attempt
+                && let Some(points) = mount_points.as_deref()
+                && super::bases::require_retained_workspace(state, &run, points).is_ok()
+            {
+                inventory
+                    .workspace_attempts
+                    .insert(run.clone(), attempt.clone());
+            } else {
+                inventory.mark_unverified(run.clone());
+            }
+        } else if !fresh_unmounted_workspace(
+            state,
+            &run,
+            &environment,
+            &root,
+            mount_points.as_deref(),
+        ) {
+            // Legacy or ambiguous backing cannot prove that the workspace is absent.
+            inventory.mark_unverified(run.clone());
+        }
         if active_only && !direct {
             continue;
         }
@@ -797,6 +860,8 @@ fn retained_credits(
         } else {
             environment.join("lazy")
         };
+        let attempt = verified_attempt
+            .unwrap_or_else(|| std::fs::read_to_string(root.join("attempt")).unwrap_or_default());
         let marker = directory.join("capacity.json");
         let Ok(metadata) = std::fs::symlink_metadata(&marker) else {
             continue;
@@ -811,7 +876,6 @@ fn retained_credits(
         let Ok(usage) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        let attempt = std::fs::read_to_string(root.join("attempt")).unwrap_or_default();
         let metadata = std::fs::metadata(&directory)?;
         let Some(workspace) = usage["workspaceBytes"]
             .as_u64()
@@ -850,7 +914,7 @@ fn retained_credits(
             }
             let owned = usage.map_or(0, |(bytes, _, _)| bytes.min(workspace));
             if owned > 0
-                && let Some(mounts) = &mounts
+                && let Some(mounts) = mounts
             {
                 if super::workspace::contains_mount(&workload, mounts) {
                     // A mounted generation cannot be retired while the mount is
@@ -882,12 +946,208 @@ fn retained_credits(
         };
         inventory.credits.insert(run, owned);
     }
+    mark_orphaned_backing(
+        state,
+        &control_namespace,
+        active,
+        mount_points.as_deref(),
+        &mut inventory,
+    )?;
+    // Without a complete mount inventory this scan cannot certify absence.
+    inventory.workspace_inventory_truncated |= mount_points.is_none();
     Ok(Some(inventory))
+}
+
+fn fresh_unmounted_workspace(
+    state: &Path,
+    run: &str,
+    saved: &Path,
+    control: &Path,
+    mount_points: Option<&[PathBuf]>,
+) -> bool {
+    mount_points.is_some_and(|mounts| {
+        super::workspace::workload(state, run)
+            .and_then(|workload| {
+                super::workspace::require_no_mounts_in(&workload, mounts)?;
+                super::directory::require_fresh(saved, control, &workload)
+            })
+            .is_ok()
+    })
+}
+
+fn mark_orphaned_backing(
+    state: &Path,
+    control_namespace: &Path,
+    active: &HashSet<String>,
+    mount_points: Option<&[PathBuf]>,
+    inventory: &mut RetainedInventory,
+) -> Result<()> {
+    // The logical disk namespace includes pointers to claimed physical disks.
+    // Backing without a control entry must still pass the physical fresh check.
+    for root in [super::workspace::data_root(state), state.join("disks")] {
+        if inventory.workspace_inventory_truncated {
+            return Ok(());
+        }
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            if inventory.workspace_inventory_truncated {
+                return Ok(());
+            }
+            let entry = entry?;
+            let run = entry.file_name().to_string_lossy().into_owned();
+            if crate::validation::uuid(&run).is_err() || inventory.unverified.contains(&run) {
+                continue;
+            }
+
+            let control = control_namespace.join(&run);
+            match control.symlink_metadata() {
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            if entry.file_type()?.is_dir()
+                && !active.contains(&run)
+                && let Ok(saved) = crate::storage::environment::directory(state, &run)
+                && fresh_unmounted_workspace(state, &run, &saved, &control, mount_points)
+            {
+                continue;
+            }
+            inventory.mark_unverified(run);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_inventory_distinguishes_legacy_and_ambiguous_backing_from_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let empty = crate::config::id();
+        std::fs::create_dir_all(super::super::workspace::directory(state, &empty).unwrap())
+            .unwrap();
+        let mut unverified = HashSet::new();
+        for (marker, control_marker) in [
+            ("lazy/journal-v2.sqlite", None),
+            ("resize-source/lazy/journal-v2.sqlite", None),
+            ("", Some("block-initialized")),
+        ] {
+            let run = crate::config::id();
+            let control = super::super::workspace::directory(state, &run).unwrap();
+            std::fs::create_dir_all(&control).unwrap();
+            if let Some(marker) = control_marker {
+                std::fs::write(control.join(marker), b"initialized").unwrap();
+            } else {
+                let saved = crate::storage::environment::directory(state, &run).unwrap();
+                let journal = saved.join(marker);
+                std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+                std::fs::write(journal, b"retained journal").unwrap();
+            }
+            unverified.insert(run);
+        }
+        let inventory = retained_credits(state, &HashSet::new(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inventory.unverified, unverified);
+        assert!(inventory.workspace_attempts.is_empty());
+        assert!(!inventory.workspace_inventory_truncated);
+    }
+
+    #[test]
+    fn retained_inventory_marks_aliases_and_orphaned_backing_unverified() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let workload_only = crate::config::id();
+        let journal_only = crate::config::id();
+        let empty = crate::config::id();
+        let alias = crate::config::id();
+        let workload = super::super::workspace::workload(state, &workload_only).unwrap();
+        std::fs::create_dir_all(workload.join("data/home")).unwrap();
+        std::fs::write(workload.join("data/home/preserved"), b"fixture").unwrap();
+        let journal = crate::storage::environment::directory(state, &journal_only)
+            .unwrap()
+            .join("lazy");
+        std::fs::create_dir_all(&journal).unwrap();
+        std::fs::write(journal.join("journal-v2.sqlite"), b"fixture").unwrap();
+        std::fs::create_dir_all(
+            super::super::workspace::workload(state, &empty)
+                .unwrap()
+                .join("data"),
+        )
+        .unwrap();
+
+        let sample = || {
+            let inventory = retained_credits(state, &HashSet::new(), true)
+                .unwrap()
+                .unwrap();
+            assert!(inventory.workspace_attempts.is_empty());
+            assert!(!inventory.workspace_inventory_truncated);
+            inventory.unverified
+        };
+        let without_control_namespace = sample();
+        let control = state.join("native");
+        std::fs::create_dir(&control).unwrap();
+        std::os::unix::fs::symlink(&workload, control.join(&alias)).unwrap();
+        let with_malformed_control = sample();
+
+        let orphaned = HashSet::from([workload_only, journal_only]);
+        let with_alias = orphaned.iter().cloned().chain([alias]).collect();
+        assert_eq!(
+            (without_control_namespace, with_malformed_control),
+            (orphaned, with_alias)
+        );
+    }
+
+    #[test]
+    fn retained_inventory_requires_mount_evidence_before_reporting_absence() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let mounted_orphan = crate::config::id();
+        let mounted_controlled = crate::config::id();
+        let empty = crate::config::id();
+        for run in [&mounted_orphan, &mounted_controlled, &empty] {
+            std::fs::create_dir_all(
+                super::super::workspace::workload(state, run)
+                    .unwrap()
+                    .join("data"),
+            )
+            .unwrap();
+        }
+        let control = super::super::workspace::directory(state, &mounted_controlled).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        let mount_points = vec![
+            super::super::workspace::workload(state, &mounted_orphan)
+                .unwrap()
+                .join("data"),
+            super::super::workspace::workload(state, &mounted_controlled).unwrap(),
+        ];
+
+        let sampled =
+            retained_credits_with_mounts(state, &HashSet::new(), true, || Ok(mount_points))
+                .unwrap()
+                .unwrap();
+        let unavailable = retained_credits_with_mounts(state, &HashSet::new(), true, || {
+            Err(Error::unavailable("Fixture mount inventory unavailable."))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(sampled.workspace_attempts.is_empty());
+        assert!(!sampled.workspace_inventory_truncated);
+        assert_eq!(
+            (
+                sampled.unverified,
+                unavailable.workspace_inventory_truncated
+            ),
+            (HashSet::from([mounted_orphan, mounted_controlled]), true),
+        );
+    }
 
     #[test]
     fn queued_reclamation_measures_the_requested_prefix_before_unrelated_workspaces() {
@@ -1308,6 +1568,14 @@ mod tests {
             .await
             .unwrap();
         assert!(sample.retained_bytes[&run] > 0);
+        assert!(sample.unverified_retained_workspaces.contains(&run));
+        assert!(
+            !sample
+                .retained_workspace_attempts
+                .as_ref()
+                .unwrap()
+                .contains_key(&run)
+        );
         let storage = crate::file_lock::exclusive(
             &state.path().join("storage.lock"),
             "Background preparation owns storage.",
@@ -1321,9 +1589,20 @@ mod tests {
         .expect("busy storage must not delay fresh telemetry")
         .unwrap();
         assert!(busy_sample.retained_bytes.is_empty());
+        assert!(busy_sample.retained_workspace_attempts.is_none());
         assert!(busy_sample.retained_inventory_busy);
         assert_eq!(busy_sample.protocol, 1);
         drop(storage);
+        let owner =
+            crate::file_lock::exclusive(&root.join("owner.lock"), "Workspace is active.").unwrap();
+        let owned_sample = Capacity::default()
+            .report(state.path(), u64::MAX, None, || Ok((4 * MIB).into()))
+            .await
+            .unwrap();
+        assert!(owned_sample.unverified_retained_workspaces.contains(&run));
+        assert!(!owned_sample.retained_inventory_busy);
+        assert!(!owned_sample.retained_workspace_inventory_truncated);
+        drop(owner);
         super::super::disk::use_active_allowances(state.path())
             .await
             .unwrap();
@@ -1332,6 +1611,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!negotiated.retained_bytes.contains_key(&run));
+        assert!(negotiated.unverified_retained_workspaces.contains(&run));
         drop(disk);
         let original = directory.with_file_name("previous");
         std::fs::rename(&directory, &original).unwrap();
@@ -1345,6 +1625,76 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!legacy.credits.contains_key(&run));
+    }
+
+    #[test]
+    fn retained_workspace_proof_checks_the_directory_tree_without_capacity_accounting() {
+        let state = tempfile::tempdir().unwrap();
+        let (run, attempt) = (crate::config::id(), crate::config::id());
+        let environment = crate::storage::environment::directory(state.path(), &run).unwrap();
+        let root = super::super::workspace::directory(state.path(), &run).unwrap();
+        let workload = super::super::workspace::workload(state.path(), &run).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("attempt"), &attempt).unwrap();
+        std::fs::write(root.join("block-initialized"), b"1").unwrap();
+        std::fs::create_dir_all(&environment).unwrap();
+        std::fs::write(environment.join("directory.json"), b"{}").unwrap();
+        for path in ["data/home", "data/workspaces", "data/output"] {
+            std::fs::create_dir_all(workload.join(path)).unwrap();
+        }
+
+        let sample = || {
+            retained_credits(state.path(), &HashSet::new(), true)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(!sample().workspace_attempts.contains_key(&run));
+        std::fs::write(
+            environment.join("directory.json"),
+            serde_json::to_vec(&super::super::directory::format(&Value::Null)).unwrap(),
+        )
+        .unwrap();
+        assert!(!sample().workspace_attempts.contains_key(&run));
+        super::super::quota::write_retained_owner_fixture(&workload).unwrap();
+        let verify_tree = || {
+            super::super::bases::require_retained_workspace_with(
+                state.path(),
+                &run,
+                &[],
+                super::super::quota::require_retained_owner_record_fixture,
+            )
+        };
+        assert!(verify_tree().is_ok());
+        // The inode record is valid, and the filesystem project remains unassigned.
+        let unassigned = sample();
+        assert!(!unassigned.workspace_attempts.contains_key(&run));
+        assert!(unassigned.quotas.is_empty());
+        assert!(
+            super::super::bases::require_retained_workspace_with(
+                state.path(),
+                &run,
+                &[workload.join("data/workspaces/foreign-mount")],
+                super::super::quota::require_retained_owner_record_fixture,
+            )
+            .unwrap_err()
+            .is_conflict()
+        );
+
+        let workspaces = workload.join("data/workspaces");
+        let alias = workload.join("data/old-workspaces");
+        std::fs::rename(&workspaces, &alias).unwrap();
+        assert!(verify_tree().is_err());
+
+        std::os::unix::fs::symlink(&alias, &workspaces).unwrap();
+        assert!(verify_tree().is_err());
+
+        std::fs::remove_file(workspaces).unwrap();
+        std::fs::rename(alias, workload.join("data/workspaces")).unwrap();
+        std::fs::rename(&workload, workload.with_file_name("previous-workload")).unwrap();
+        for path in ["data/home", "data/workspaces", "data/output"] {
+            std::fs::create_dir_all(workload.join(path)).unwrap();
+        }
+        assert!(verify_tree().is_err());
     }
 
     #[tokio::test]

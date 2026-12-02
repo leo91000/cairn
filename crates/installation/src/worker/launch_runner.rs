@@ -19,6 +19,50 @@ async fn native_ingress_refused(mut response: reqwest::Response) -> bool {
     }
 }
 
+pub(super) async fn start_retained_runner(
+    checkpoint: &Checkpoint,
+    child: &mut Supervised,
+    prompt: String,
+    turn: Option<String>,
+) -> Result<()> {
+    let previous = checkpoint
+        .read(|saved| {
+            (
+                saved.launched,
+                saved.launched_turn.clone(),
+                saved.launched_turn_before.clone(),
+                saved.confirmed_retained_startup.clone(),
+            )
+        })
+        .await;
+    // Persist that contact is possible before releasing the supervisor. A
+    // failed start-frame write proves the supervisor could not start the runner.
+    checkpoint
+        .update(|saved| {
+            saved.record_retained_native_launch(turn);
+            saved.start_rejected = Some(false);
+            saved.retained_workspace_refused = None;
+        })
+        .await?;
+    let result = child.start(prompt).await;
+    if result.is_err() {
+        checkpoint
+            .update(|saved| {
+                (
+                    saved.launched,
+                    saved.launched_turn,
+                    saved.launched_turn_before,
+                    saved.confirmed_retained_startup,
+                ) = previous;
+                saved.retained_native_start_attempt = None;
+                saved.start_rejected = Some(true);
+                saved.retained_workspace_refused = Some(true);
+            })
+            .await?;
+    }
+    result
+}
+
 impl Execution<'_> {
     pub(super) async fn resume_environment(
         &mut self,
@@ -321,6 +365,12 @@ impl Execution<'_> {
             .update_and_publish(
                 |c| {
                     c.bind_paid_admission(&runner, &state);
+                    if c.required_native_workspace_node.is_some() {
+                        // Until the runner can contact the controller, staging
+                        // cannot publish a replacement workspace generation.
+                        c.start_rejected = Some(true);
+                        c.retained_workspace_refused = Some(true);
+                    }
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
                     c.codex_close_lease_until = None;
@@ -420,6 +470,25 @@ impl Execution<'_> {
     ) -> Result<()> {
         let s = self.s;
         let prepared = &workspace.prepared;
+        let (workspace_initialized, required_native_workspace_node, required_attempt) = self
+            .checkpoint
+            .read(|saved| {
+                (
+                    saved.workspace_initialized == Some(true),
+                    saved.required_native_workspace_node.clone(),
+                    saved.required_native_workspace_attempt.clone(),
+                )
+            })
+            .await;
+        if let Some(node) = &required_native_workspace_node
+            && (prepared["backend"] != "native"
+                || placement["nodeId"] != node.as_str()
+                || required_attempt.is_none())
+        {
+            return Err(Error::conflict(
+                "The fresh session requires its original native workspace.",
+            ));
+        }
         let plans = s.config.data_dir.join("runner-plans");
         private_dir(&plans).await?;
         let mut imports = prepared["mounts"].as_array().unwrap().clone();
@@ -467,11 +536,7 @@ impl Execution<'_> {
             .update_run_boundary(&self.id, json!({ "storage": { "mode": "on-demand" } }))
             .await?;
         placement::renew_local(s, &self.id).await?;
-        let resume_workspace = resume.is_some()
-            || self
-                .checkpoint
-                .read(|saved| saved.workspace_initialized == Some(true))
-                .await;
+        let resume_workspace = resume.is_some() || workspace_initialized;
         let supports_environment = super::super::held::supported(s, self.run).await?;
         // Existing fixtures and older controllers keep the single-turn path.
         // New controllers explicitly advertise their environment protocol.
@@ -479,6 +544,7 @@ impl Execution<'_> {
             id: runner,
             run_id: &self.id,
             resume_workspace,
+            require_retained_workspace_attempt: required_attempt.as_deref(),
             args: &launch.args,
             cwd: &prepared["cwd"],
             project_root: &prepared["projectRoot"],
@@ -617,6 +683,9 @@ impl Execution<'_> {
             Provider::Antigravity => (None, controller_turn.cloned()),
             _ => (None, None),
         };
+        let retained_native_codex_turn = controller_turn.filter(|_| {
+            self.provider == Provider::Codex && workspace.prepared["backend"] == "native"
+        });
         let retained_stop = if self.retained
             && let Some(turn) = antigravity_turn.as_deref()
         {
@@ -646,6 +715,21 @@ impl Execution<'_> {
         let mut relay_env = workspace.env.clone();
         relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
         relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
+        relay_env.remove(crate::runner::MANAGED_NATIVE_RUN_ENV);
+        let retained_before_contact = self
+            .checkpoint
+            .read(|saved| saved.retained_workspace_refused == Some(true))
+            .await;
+        if workspace.prepared["backend"] == "native"
+            && (controller_turn.is_some() || retained_before_contact)
+        {
+            let mode = if retained_before_contact {
+                crate::runner::RETAINED_NATIVE_START_MODE
+            } else {
+                "1"
+            };
+            relay_env.insert(crate::runner::MANAGED_NATIVE_RUN_ENV.into(), mode.into());
+        }
         relay_env.remove(crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV);
         relay_env.remove(crate::runner::RETAINED_ANTIGRAVITY_RELAY_ENV);
         if retained_stop.is_some() {
@@ -694,15 +778,21 @@ impl Execution<'_> {
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
                     c.codex_close_lease_until = None;
-                    if !self.retained {
-                        c.record_launch(launched_turn.clone());
+                    if !retained_before_contact {
+                        if !self.retained {
+                            c.record_launch(launched_turn.clone());
+                        }
+                        c.start_rejected = Some(false);
+                        c.retained_workspace_refused = None;
                     }
-                    c.start_rejected = Some(false);
                     c.native_preparation_refused_at = None;
                     c.output_interrupted = None;
                     c.provider_failure_attempt = None;
                     c.antigravity_retry_execution = None;
                     c.controller_turn_id = codex_turn;
+                    c.retained_native_codex_turn = retained_native_codex_turn
+                        .filter(|_| c.required_native_workspace_node.is_some())
+                        .cloned();
                     c.antigravity_controller_turn = antigravity_turn;
                     c.turn_failure_confirmed = None;
                     c.reset_finalization_observation();
@@ -766,6 +856,15 @@ impl Execution<'_> {
             }
             if paid_retry && !self.retained {
                 self.mark_paid_retry_started().await?;
+            }
+            if retained_before_contact {
+                return start_retained_runner(
+                    self.checkpoint,
+                    &mut child,
+                    launch.prompt,
+                    launched_turn,
+                )
+                .await;
             }
             child.start(launch.prompt).await
         };
@@ -944,7 +1043,9 @@ impl Execution<'_> {
                     // relay stops. Give buffered provider output a bounded drain
                     // before confirming that receipt and retiring the environment.
                     if self.checkpoint.read(|saved| {
-                        saved.controller_turn_id.is_some() || saved.antigravity_controller_turn.is_some()
+                        saved.controller_turn_id.is_some()
+                            || saved.retained_native_codex_turn.is_some()
+                            || saved.antigravity_controller_turn.is_some()
                     }).await {
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                         while open && !self.checkpoint.read(RunCheckpoint::provider_failed).await {

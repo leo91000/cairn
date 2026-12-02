@@ -531,6 +531,15 @@ fn change_backend(
     let run_id = text(&chat, "runId").to_owned();
     let to = backend(&proposed["snapshot"]["agent"]);
     let mut boundary = json!({ "backendMigrationError": null });
+    let source = required(db.run(&run_id)?, "Run not found")?;
+    // Expiration reads the updated backend. Settle uncertain source input while
+    // its original provider and native launch evidence are still available.
+    if crate::chats::settle_unconfirmed_retained_input(db, text(&chat, "id"), &source)? {
+        chat = subject(db, text(&chat, "id"))?;
+        chat["paused"] = true.into();
+        chat["sessionRestartRequested"] = false.into();
+        boundary["retiredRestartPaused"] = true.into();
+    }
     policy::apply(&mut boundary, proposed);
     db.change_run(
         &run_id,
@@ -634,6 +643,234 @@ mod tests {
                     assert!(error.is_conflict(), "receipt recorded: {receipt_recorded}");
                     assert!(db.run_state(&run)?.unwrap().recovery_pending);
                 }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn changing_backend_settles_uncertain_native_input_before_expiration() {
+        verify_uncertain_native_input_across_migration(false).await;
+    }
+
+    #[tokio::test]
+    async fn expired_backend_change_keeps_reconciling_the_previous_inbox() {
+        verify_uncertain_native_input_across_migration(true).await;
+    }
+
+    async fn verify_uncertain_native_input_across_migration(expire_first: bool) {
+        use crate::conversation_writers::{EntryWriter, record_message};
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let inbox = service
+            .config
+            .data_dir
+            .join("runs/run/chat-input/messages.json");
+        tokio::fs::create_dir_all(inbox.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&inbox, br#"[{"id":"initial","text":"Previous input"}]"#)
+            .await
+            .unwrap();
+        service
+            .store
+            .transaction(move |db| {
+                db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "failed",
+                        "startedAt": 1, "finishedAt": 20, "executionBackend": "native", "nodeId": "source",
+                        "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                        "chatExecution": {"messageId": "initial"},
+                        "snapshot": {"agent": {"provider": "codex", "access": {"backend": "native"}}},
+                    }),
+                    None,
+                )?;
+                db.save_checkpoint_boundary("run", &json!({"launched": true, "launchedTurn": "initial"}))?;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                }))?;
+                for (id, status, created_at) in [("initial", "sending", 10), ("later", "queued", 30)] {
+                    db.put_message(&json!({
+                        "id": id, "chatId": "chat", "text": "Fixture input",
+                        "status": status, "createdAt": created_at,
+                    }))?;
+                    record_message(db, "chat", id, &EntryWriter::Person("alice".into()))?;
+                }
+                let mut proposed = db.run("run")?.unwrap();
+                proposed["snapshot"]["agent"]["access"]["backend"] = "firecracker".into();
+                let node = json!({"id": "destination", "runtimeId": "firecracker", "name": "VM"});
+                let expiration = Expiration {
+                    destination: Some("destination".into()),
+                    ..Expiration::new(EnvironmentExpirationCause::NodeChange)
+                };
+                if expire_first {
+                    crate::environment_expiration::request_in(db, "run", &expiration, false)?;
+                    change_expired_backend(db, subject(db, "chat")?, &proposed, &node, &json!([]))?;
+                } else {
+                    change_backend(db, subject(db, "chat")?, &proposed, &node, &json!([]))?;
+                    crate::environment_expiration::request_in(db, "run", &expiration, false)?;
+                }
+
+                let run = db.run("run")?.unwrap();
+                assert_eq!(run["executionBackend"], "firecracker");
+                assert_eq!(run["environmentState"], "expired");
+                assert_eq!(db.kv(&crate::chats::returned_key("initial"))?, Some(json!("alice")));
+                assert!(crate::chats::conversation(db, "chat")?.paused);
+                assert_eq!(crate::chats::next_queued(db, "chat")?, None);
+                crate::chats::pause_in(db, "chat", false)?;
+                assert_eq!(crate::chats::next_queued(db, "chat")?.unwrap()["id"], "later");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service
+            .chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let inbox_cleanup = service.worker.run_preparation_lock("run").await;
+        drop(inbox_cleanup.lock().await);
+        assert_eq!(tokio::fs::read(inbox).await.unwrap(), b"[]");
+    }
+
+    #[tokio::test]
+    async fn live_backend_change_preserves_uncertain_source_input_until_stop() {
+        verify_live_native_retirement_during_backend_change(false).await;
+    }
+
+    #[tokio::test]
+    async fn selecting_backend_during_retirement_preserves_uncertain_source_input() {
+        verify_live_native_retirement_during_backend_change(true).await;
+    }
+
+    async fn verify_live_native_retirement_during_backend_change(select_during_retirement: bool) {
+        use crate::conversation_writers::{EntryWriter, record_message};
+        use crate::run_status::RunStatus;
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        service
+            .store
+            .transaction(|db| {
+                db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "running",
+                        "startedAt": 1, "executionBackend": "native", "nodeId": "source",
+                        "chatExecution": {"messageId": "initial"},
+                        "snapshot": {"agent": {"provider": "codex", "access": {"backend": "native"}}},
+                    }),
+                    None,
+                )?;
+                db.save_checkpoint_boundary("run", &json!({
+                    "launched": true, "launchedTurn": "initial", "startRejected": false,
+                    "requiredNativeWorkspaceNode": "source", "requiredNativeWorkspaceAttempt": id(),
+                }))?;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                }))?;
+                for (id, status, created_at) in [
+                    ("initial", "sending", 10), ("steering", "sending", 15), ("later", "queued", now() + 1_000),
+                ] {
+                    db.put_message(&json!({
+                        "id": id, "chatId": "chat", "text": "Fixture input",
+                        "status": status, "createdAt": created_at,
+                    }))?;
+                    record_message(db, "chat", id, &EntryWriter::Person("alice".into()))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        service
+            .worker
+            .active
+            .lock()
+            .await
+            .insert("run".into(), cancellation.clone());
+        let expiration = Expiration {
+            destination: Some("destination".into()),
+            ..Expiration::new(EnvironmentExpirationCause::NodeChange)
+        };
+        let migrate = move |db: &Db<'_>| {
+            let mut proposed = db.run("run")?.unwrap();
+            proposed["snapshot"]["agent"]["access"]["backend"] = "firecracker".into();
+            let node = json!({"id": "destination", "runtimeId": "firecracker", "name": "VM"});
+            if select_during_retirement {
+                change_expired_backend(db, subject(db, "chat")?, &proposed, &node, &json!([]))
+            } else {
+                change_backend(db, subject(db, "chat")?, &proposed, &node, &json!([]))
+            }
+        };
+        if select_during_retirement {
+            service
+                .expire_environment("run", expiration, |db| {
+                    assert_eq!(db.run_state("run")?.unwrap().status, RunStatus::Running);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            service
+                .store
+                .transaction(move |db| migrate(db))
+                .await
+                .unwrap();
+        } else {
+            service
+                .expire_environment("run", expiration, migrate)
+                .await
+                .unwrap();
+        }
+        assert!(cancellation.is_cancelled());
+        service
+            .store
+            .transaction(|db| {
+                assert!(crate::environment_expiration::pending(db, "run")?);
+                assert_eq!(db.run("run")?.unwrap()["executionBackend"], "firecracker");
+                assert_eq!(db.kv(&crate::chats::returned_key("initial"))?, None);
+                db.change_run(
+                    "run",
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Cancelled),
+                        finished_at: Some(Some(now())),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.worker.active.lock().await.remove("run");
+        service.detach_stopped_environments().await.unwrap();
+        service
+            .store
+            .transaction(|db| {
+                assert!(!crate::environment_expiration::pending(db, "run")?);
+                let run = db.run("run")?.unwrap();
+                assert_eq!(run["executionBackend"], "firecracker");
+                assert_eq!(run["environmentState"], "expired");
+                for id in ["initial", "steering"] {
+                    assert_eq!(
+                        db.kv(&crate::chats::returned_key(id))?,
+                        Some(json!("alice"))
+                    );
+                    assert_eq!(
+                        db.conversation_message("chat", id)?.unwrap().status,
+                        cairn_contracts::MessageStatus::Cancelled
+                    );
+                }
+                assert!(crate::chats::conversation(db, "chat")?.paused);
+                assert_eq!(crate::chats::next_queued(db, "chat")?, None);
+                crate::chats::pause_in(db, "chat", false)?;
+                assert_eq!(
+                    crate::chats::next_queued(db, "chat")?.unwrap()["id"],
+                    "later"
+                );
                 Ok(())
             })
             .await

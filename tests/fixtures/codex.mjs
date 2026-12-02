@@ -238,12 +238,19 @@ async function main() {
       const conversation = path.join(process.env.CODEX_HOME, 'fixture-conversation.json')
       if (request.method === 'thread/read' || request.method === 'thread/list') {
         if (!existsSync(conversation)) {
-          process.stdout.write(`${JSON.stringify({ id: request.id, error: { code: -32000, message: 'Session missing' } })}\n`)
+          const response = request.method === 'thread/list'
+            ? { result: { data: [], nextCursor: null } }
+            : { error: { code: -32000, message: 'Session missing' } }
+          process.stdout.write(`${JSON.stringify({ id: request.id, ...response })}\n`)
           continue
         }
 
         const thread = JSON.parse(readFileSync(conversation, 'utf8'))
-        result = request.method === 'thread/read' ? { thread } : { data: [thread] }
+        const included = !thread.source || !request.params.sourceKinds
+          || request.params.sourceKinds.includes(thread.source)
+        result = request.method === 'thread/read'
+          ? { thread }
+          : { data: included ? [thread] : [], nextCursor: null }
       }
 
       if (request.method === 'initialize') {

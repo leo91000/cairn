@@ -1,5 +1,8 @@
 //! Guest-side `runner` client: starts an attempt and relays its output and exit.
-use super::CONTROLLER_INTERRUPTED;
+use super::{
+    CONTROLLER_INTERRUPTED, NATIVE_ADMISSION_CONTENT_TYPE, NATIVE_PREPARATION_PENDING,
+    NATIVE_PROVIDER_ELAPSED_MS, NATIVE_PROVIDER_READY, NATIVE_TURN_COMPLETED,
+};
 use crate::{
     background_jobs::controller::{ANTIGRAVITY_TURN_NOT_ADMITTED, TURN_RECEIPT_TERMINAL},
     background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME},
@@ -26,9 +29,14 @@ const STOPPED: i32 = 143;
 const ERROR_BODY_LIMIT: usize = 10_000;
 const LOCAL_OUTPUT_FAILURE: &str = "Local output forwarding failed.";
 const OUTPUT_INTERRUPTED_EVENT: &[u8] = b"\n{\"type\":\"runner.output_interrupted\"}\n";
-// Native startup can spend two minutes waiting for disk ownership before it
-// initializes the filesystem and starts the provider.
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(180);
+// Native bootstraps include disk ownership, seed extraction and identity
+// reconciliation. The workload and its provider have not started yet.
+const NATIVE_PREPARATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+const PROVIDER_START_TIMEOUT_MESSAGE: &str =
+    "Provider turn did not start before the preparation deadline.";
+
 const TURN_RECEIPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const TURN_RECONNECT_GRACE: Duration = Duration::from_secs(30);
 const TURN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -42,15 +50,79 @@ pub(crate) const NATIVE_CLEANUP_RETIREMENT_QUERY: &str = "cleanupRetirement=1";
 pub(crate) const CODEX_CLOSE_WAIT_QUERY: &str = "observe=codex-close";
 pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
 pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
+pub(crate) const MANAGED_NATIVE_RUN_ENV: &str = "CAIRN_MANAGED_NATIVE_RUN";
+pub(crate) const RETAINED_NATIVE_START_MODE: &str = "retained";
 pub(crate) const MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV: &str = "CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN";
 pub(crate) const RETAINED_ANTIGRAVITY_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAVITY_RELAY";
 // Stay inside the supervisor's two-second child grace period.
 pub(crate) const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
+const ANTIGRAVITY_STOP_POLL: Duration = Duration::from_millis(50);
+const ANTIGRAVITY_STOP_READ_TIMEOUT: Duration = Duration::from_millis(200);
+
+const NATIVE_TURN_START_TERMINAL: &str =
+    "Native environment stopped before Cairn could confirm the provider turn.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupMode {
+    Ordinary,
+    Native,
+    RetainedNative,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TurnAdmission {
+    requested_at: Instant,
+    native_preparation: bool,
+}
 
 struct Controller {
     http: reqwest::Client,
     url: String,
     token: String,
+}
+
+struct AntigravityDrain<'a> {
+    started: AtomicBool,
+    stop: &'a CancellationToken,
+}
+
+enum AntigravityStopObservation<'a> {
+    Ordinary,
+    Drain(&'a CancellationToken),
+    Retained,
+}
+
+enum TurnStart {
+    Unavailable,
+    Terminal,
+    NativePreparation(Instant),
+    ProviderPending(Option<Instant>),
+    ProviderOverdue,
+    Started(u64),
+    Completed(u64),
+    Unstarted,
+}
+
+#[derive(Clone, Copy)]
+enum TurnStartPhase {
+    Unconfirmed,
+    NativePreparation,
+    Provider,
+}
+
+async fn observe_turn_start_until(
+    deadline: Instant,
+    observation: impl Future<Output = Result<TurnStart>>,
+) -> Result<Option<(Instant, TurnStart)>> {
+    // Tokio polls the observation before the timer when both are ready.
+    let result = tokio::time::timeout_at(deadline, observation).await;
+    let observed_at = Instant::now();
+    match result {
+        Ok(result) if observed_at < deadline => {
+            result.map(|observation| Some((observed_at, observation)))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn native_preparation_refused(
@@ -101,7 +173,12 @@ fn startup_rejection(
 }
 
 impl Controller {
-    async fn start(&self) -> Result<()> {
+    async fn start(
+        &self,
+        mode: StartupMode,
+        events: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> Result<TurnAdmission> {
+        let requested_at = Instant::now();
         let mut response = self
             .http
             .post(&self.url)
@@ -113,35 +190,51 @@ impl Controller {
         if !response.status().is_success() {
             let status = response.status();
             let mut body = Vec::new();
-            while let Ok(Some(chunk)) = response.chunk().await {
-                if body.len() + chunk.len() > ERROR_BODY_LIMIT {
-                    body.clear();
-                    break;
+            let complete = loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) if body.len() + chunk.len() <= ERROR_BODY_LIMIT => {
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break true,
+                    _ => break false,
                 }
-                body.extend_from_slice(&chunk);
-            }
-
-            let error = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+            };
+            let error: Value = if complete {
+                serde_json::from_slice(&body).unwrap_or_default()
+            } else {
+                Value::Null
+            };
             let reason = error["error"].as_str();
             let native_refusal = native_preparation_refused(status, reason, error["code"].as_str());
+            let retained_refusal = status == StatusCode::CONFLICT
+                && error["code"] == crate::native::RETAINED_WORKSPACE_UNAVAILABLE;
             let (message, capacity_rejection) = startup_rejection(status, reason, native_refusal);
             let message = run_output::redact(&message, std::slice::from_ref(&self.token));
 
-            // Only an explicit rejection proves that the native agent never started.
-            // Transport failures deliberately leave the launch outcome uncertain.
-            let event = json!({
-                "type": "runner.start_rejected",
-                "message": message,
-                "capacityRejection": capacity_rejection,
-                "nativePreparationRefusal": native_refusal,
-            });
-
-            let mut stdout = tokio::io::stdout();
-            stdout.write_all(format!("{event}\n").as_bytes()).await?;
-            stdout.flush().await?;
+            // A relay can lose the response after the controller accepted the
+            // start. A retained launch needs definitive proof to undo contact.
+            if mode != StartupMode::RetainedNative || native_refusal || retained_refusal {
+                let event = json!({
+                    "type": "runner.start_rejected",
+                    "message": message,
+                    "capacityRejection": capacity_rejection,
+                    "nativePreparationRefusal": native_refusal,
+                    "retainedWorkspaceRefusal": retained_refusal,
+                });
+                events.write_all(format!("{event}\n").as_bytes()).await?;
+                events.flush().await?;
+            }
             return Err(Error::unavailable(message));
         }
-        Ok(())
+        let native_preparation = mode != StartupMode::Ordinary
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .is_some_and(|content_type| content_type == NATIVE_ADMISSION_CONTENT_TYPE);
+        Ok(TurnAdmission {
+            requested_at,
+            native_preparation,
+        })
     }
 
     async fn logs(&self, offset: u64) -> Result<reqwest::Response> {
@@ -176,13 +269,18 @@ impl Controller {
         .await
     }
 
-    async fn run(&self, turn: Option<&str>, started: Option<&AtomicBool>) -> Result<i32> {
+    async fn run(
+        &self,
+        turn: Option<&str>,
+        mode: StartupMode,
+        drain: Option<&AntigravityDrain<'_>>,
+    ) -> Result<i32> {
         if let Some(turn) = turn {
-            return self.run_turn(turn, started).await;
+            return self.run_turn(turn, mode, drain).await;
         }
-        self.start().await?;
-        if let Some(started) = started {
-            started.store(true, Ordering::Relaxed);
+        self.start(mode, &mut tokio::io::stdout()).await?;
+        if let Some(drain) = drain {
+            drain.started.store(true, Ordering::Relaxed);
         }
         let output = self.output();
         let (output, status) = collect_completion(output, self.wait()).await;
@@ -218,72 +316,41 @@ impl Controller {
         }
     }
 
-    async fn run_turn(&self, turn: &str, started: Option<&AtomicBool>) -> Result<i32> {
+    async fn run_turn(
+        &self,
+        turn: &str,
+        mode: StartupMode,
+        drain: Option<&AntigravityDrain<'_>>,
+    ) -> Result<i32> {
         uuid(turn)?;
-        self.start().await?;
-        if let Some(started) = started {
-            started.store(true, Ordering::Relaxed);
+        let admission = self.start(mode, &mut tokio::io::stdout()).await?;
+        if let Some(drain) = drain {
+            drain.started.store(true, Ordering::Relaxed);
         }
-        self.observe_turn(turn).await
+        let stop = drain.map_or(AntigravityStopObservation::Ordinary, |drain| {
+            AntigravityStopObservation::Drain(drain.stop)
+        });
+        self.observe_turn(turn, mode, stop, Some(admission)).await
     }
 
-    async fn observe_turn(&self, turn: &str) -> Result<i32> {
+    async fn observe_turn(
+        &self,
+        turn: &str,
+        mode: StartupMode,
+        stop: AntigravityStopObservation<'_>,
+        admission: Option<TurnAdmission>,
+    ) -> Result<i32> {
         uuid(turn)?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
-        let offset = tokio::time::timeout(TURN_START_TIMEOUT, async {
-            loop {
-                let response = self
-                    .http
-                    .get(&start_url)
-                    .bearer_auth(&self.token)
-                    .timeout(Duration::from_secs(30))
-                    .send()
-                    .await
-                    .map_err(|_| {
-                        Error::unavailable("Provider turn start response was unavailable.")
-                    })?;
-                match response.status() {
-                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::ACCEPTED => {
-                        // Observe the same attempt while its environment prepares.
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    status if status.is_success() => {
-                        let body = response.bytes().await.map_err(|_| {
-                            Error::unavailable("Provider turn start response body was interrupted.")
-                        })?;
-                        let started: Value =
-                            serde_json::from_slice(&body).map_err(Error::internal)?;
-                        return started["offset"]
-                            .as_u64()
-                            .map(Some)
-                            .ok_or_else(|| Error::bad("Invalid turn start cursor."));
-                    }
-                    status => {
-                        if status == StatusCode::CONFLICT {
-                            let stream = response
-                                .bytes_stream()
-                                .map(|result| result.map_err(std::io::Error::other));
-                            let body = crate::process::read_bounded(
-                                tokio_util::io::StreamReader::new(stream),
-                                ERROR_BODY_LIMIT,
-                            )
-                            .await?;
-                            let error: Value = serde_json::from_slice(&body).unwrap_or_default();
-                            if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
-                                return Ok(None);
-                            }
-                        }
-                        return Err(Error::unavailable(format!(
-                            "Provider turn did not start (HTTP {status})."
-                        )));
-                    }
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            Error::unavailable("Provider turn did not start before the preparation deadline.")
-        })??;
+        let native = mode != StartupMode::Ordinary;
+        let stop = if native {
+            stop
+        } else {
+            AntigravityStopObservation::Ordinary
+        };
+        let offset = self
+            .wait_for_turn_start(&start_url, native, stop, admission)
+            .await?;
         let Some(offset) = offset else {
             let event = json!({
                 "type": "antigravity.controller_unstarted",
@@ -388,6 +455,378 @@ impl Controller {
             &mut tokio::io::stderr(),
         )
         .await
+    }
+
+    async fn wait_for_turn_start(
+        &self,
+        url: &str,
+        native: bool,
+        stop: AntigravityStopObservation<'_>,
+        admission: Option<TurnAdmission>,
+    ) -> Result<Option<u64>> {
+        let (drain, retained) = match stop {
+            AntigravityStopObservation::Ordinary => (None, false),
+            AntigravityStopObservation::Drain(stop) => (Some(stop), false),
+            AntigravityStopObservation::Retained => (None, true),
+        };
+        let started_at = Instant::now();
+        let preparation_deadline =
+            admission.map_or(started_at, |start| start.requested_at) + NATIVE_PREPARATION_TIMEOUT;
+        let native_preparation_admitted = admission.is_some_and(|start| start.native_preparation);
+        let post_ack_deadline = started_at + TURN_START_TIMEOUT;
+        let (mut phase, mut deadline) = if native_preparation_admitted {
+            (TurnStartPhase::NativePreparation, preparation_deadline)
+        } else {
+            (TurnStartPhase::Unconfirmed, post_ack_deadline)
+        };
+        let mut retained_stop = None;
+        let mut final_receipt_only = false;
+        let mut active_stop_until = None;
+        let mut delay = Duration::ZERO;
+        loop {
+            let timed_out = || {
+                if let Some((_, message)) = retained_stop {
+                    return Error::unavailable(message);
+                }
+                Error::unavailable(match phase {
+                    TurnStartPhase::NativePreparation => {
+                        "Native environment did not become ready before the preparation deadline."
+                    }
+                    _ => PROVIDER_START_TIMEOUT_MESSAGE,
+                })
+            };
+            let observing_native_provider = native && matches!(phase, TurnStartPhase::Provider);
+            let stopping = drain.is_some_and(CancellationToken::is_cancelled);
+            let read_deadline = if stopping {
+                // Stop can arrive while a same-turn GET outlives startup's
+                // deadline. Give the fence its own bounded receipt observation.
+                *active_stop_until.get_or_insert_with(|| Instant::now() + ANTIGRAVITY_STOP_DRAIN)
+            } else if let Some((until, _)) = retained_stop {
+                until
+            } else if observing_native_provider && admission.is_some() && !retained {
+                // Let an existing exact-turn GET deliver its result during
+                // reconciliation. Its recorded age still bounds provider startup.
+                if native_preparation_admitted {
+                    deadline + TURN_RECONNECT_GRACE
+                } else {
+                    deadline.max(post_ack_deadline)
+                }
+            } else {
+                deadline
+            };
+            let observed = observe_turn_start_until(read_deadline, async {
+                let delay = if observing_native_provider {
+                    // Leave time for a final observation even when less than
+                    // one poll interval remains in the provider window.
+                    let now = Instant::now();
+                    let pace_until = if now < deadline {
+                        deadline
+                    } else {
+                        read_deadline
+                    };
+                    delay.min(pace_until.saturating_duration_since(now) / 2)
+                } else {
+                    delay
+                };
+                if !delay.is_zero() {
+                    match drain {
+                        Some(stop) if stop.is_cancelled() => {
+                            tokio::time::sleep(delay.min(ANTIGRAVITY_STOP_POLL)).await;
+                        }
+                        Some(stop) => {
+                            // Wake for Stop without spending the normal poll interval on its drain.
+                            tokio::select! {
+                                () = stop.cancelled() => {}
+                                () = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                        None => tokio::time::sleep(delay).await,
+                    }
+                }
+                if retained || drain.is_some_and(CancellationToken::is_cancelled) {
+                    return self.observe_turn_start_with_retry(url).await;
+                }
+                let observation = self.observe_turn_start(url, native);
+                if let Some(stop) = drain {
+                    // Stop can publish a receipt while the outstanding GET is stalled.
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => Ok(TurnStart::Unavailable),
+                        result = observation => result,
+                    }
+                } else {
+                    observation.await
+                }
+            })
+            .await;
+            let observed = match observed {
+                Err(_) if final_receipt_only => Some((Instant::now(), TurnStart::Unavailable)),
+                observed => observed?,
+            };
+            let Some((observed_at, observation)) = observed else {
+                if !stopping && drain.is_some_and(CancellationToken::is_cancelled) {
+                    continue;
+                }
+                let unconfirmed = matches!(phase, TurnStartPhase::Unconfirmed);
+                if retained
+                    && native
+                    && (observing_native_provider || unconfirmed)
+                    && retained_stop.is_none()
+                {
+                    // The manager stops retained turns separately. A short
+                    // read-only drain preserves their exact Stop receipt.
+                    retained_stop = Some((
+                        Instant::now() + ANTIGRAVITY_STOP_DRAIN,
+                        PROVIDER_START_TIMEOUT_MESSAGE,
+                    ));
+                    // A late active observation cannot confirm a turn whose
+                    // provider readiness was never observed before the cutoff.
+                    final_receipt_only = unconfirmed;
+                    continue;
+                }
+                return Err(timed_out());
+            };
+            match observation {
+                TurnStart::Completed(offset) => return Ok(Some(offset)),
+                TurnStart::Unstarted => return Ok(None),
+                _ if final_receipt_only => {}
+                TurnStart::Started(offset) => return Ok(Some(offset)),
+                TurnStart::Terminal if retained => {
+                    retained_stop.get_or_insert((
+                        observed_at + ANTIGRAVITY_STOP_DRAIN,
+                        NATIVE_TURN_START_TERMINAL,
+                    ));
+                }
+                TurnStart::Terminal
+                    if !matches!(phase, TurnStartPhase::Unconfirmed)
+                        && !drain.is_some_and(CancellationToken::is_cancelled) =>
+                {
+                    return Err(Error::unavailable(NATIVE_TURN_START_TERMINAL));
+                }
+                TurnStart::NativePreparation(requested_at)
+                    if !matches!(phase, TurnStartPhase::Provider) =>
+                {
+                    phase = TurnStartPhase::NativePreparation;
+                    if !native_preparation_admitted {
+                        // Older acknowledgements carry no preparation contract.
+                        // Credit preparation observed at the GET's dispatch time.
+                        deadline = (requested_at + TURN_START_TIMEOUT).min(preparation_deadline);
+                    }
+                }
+                TurnStart::ProviderPending(provider_deadline) => {
+                    if let Some(provider_deadline) = provider_deadline {
+                        if provider_deadline <= observed_at
+                            && !drain.is_some_and(CancellationToken::is_cancelled)
+                        {
+                            if retained {
+                                retained_stop.get_or_insert((
+                                    observed_at + ANTIGRAVITY_STOP_DRAIN,
+                                    PROVIDER_START_TIMEOUT_MESSAGE,
+                                ));
+                            } else if !native_preparation_admitted {
+                                return Err(Error::unavailable(PROVIDER_START_TIMEOUT_MESSAGE));
+                            }
+                            // A timely provider event can still be waiting for
+                            // its log cursor. Keep the existing bounded reconciliation.
+                        }
+                        deadline = if matches!(phase, TurnStartPhase::Provider) {
+                            deadline.min(provider_deadline)
+                        } else {
+                            provider_deadline
+                        };
+                    }
+                    phase = TurnStartPhase::Provider;
+                }
+                TurnStart::ProviderOverdue if retained => {
+                    retained_stop.get_or_insert((
+                        observed_at + ANTIGRAVITY_STOP_DRAIN,
+                        PROVIDER_START_TIMEOUT_MESSAGE,
+                    ));
+                }
+                TurnStart::ProviderOverdue
+                    if !drain.is_some_and(CancellationToken::is_cancelled) =>
+                {
+                    return Err(Error::unavailable(PROVIDER_START_TIMEOUT_MESSAGE));
+                }
+                TurnStart::NativePreparation(_)
+                | TurnStart::ProviderOverdue
+                | TurnStart::Terminal
+                | TurnStart::Unavailable => {}
+            }
+            delay = if retained {
+                // The manager stops retained turns without a local relay cancellation.
+                ANTIGRAVITY_STOP_POLL
+            } else if native && !matches!(phase, TurnStartPhase::Unconfirmed) {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_millis(250)
+            };
+        }
+    }
+
+    async fn observe_turn_start_with_retry(&self, url: &str) -> Result<TurnStart> {
+        // A request can stall across Stop. Look for a newly published receipt
+        // while allowing a healthy slow request to use its original deadline.
+        let supplemental = async {
+            tokio::time::sleep(ANTIGRAVITY_STOP_READ_TIMEOUT).await;
+            loop {
+                if let Ok(Ok(response)) = tokio::time::timeout(
+                    ANTIGRAVITY_STOP_READ_TIMEOUT,
+                    self.observe_turn_start(url, true),
+                )
+                .await
+                    && !matches!(response, TurnStart::Unavailable)
+                {
+                    return response;
+                }
+                tokio::time::sleep(ANTIGRAVITY_STOP_POLL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = self.observe_turn_start(url, true) => result,
+            result = supplemental => Ok(result),
+        }
+    }
+
+    async fn observe_turn_start(&self, url: &str, native: bool) -> Result<TurnStart> {
+        let asked_at = Instant::now();
+        let response = match self
+            .http
+            .get(url)
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) if native => return Ok(TurnStart::Unavailable),
+            Err(_) => {
+                return Err(Error::unavailable(
+                    "Provider turn start response was unavailable.",
+                ));
+            }
+        };
+        let status = response.status();
+        if status == StatusCode::ACCEPTED && !native {
+            return Ok(TurnStart::ProviderPending(None));
+        }
+        if status == StatusCode::SERVICE_UNAVAILABLE && !native
+            || native
+                && matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+                )
+        {
+            return Ok(TurnStart::Unavailable);
+        }
+        let reconnecting = native && status == StatusCode::BAD_GATEWAY;
+        if !status.is_success()
+            && !matches!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::CONFLICT
+            )
+            && !reconnecting
+        {
+            return Err(Error::unavailable(format!(
+                "Provider turn did not start (HTTP {status})."
+            )));
+        }
+        let stream = response
+            .bytes_stream()
+            .map(|result| result.map_err(std::io::Error::other));
+        let body = crate::process::read_bounded(
+            tokio_util::io::StreamReader::new(stream),
+            ERROR_BODY_LIMIT,
+        )
+        .await;
+        if status == StatusCode::CONFLICT {
+            if native && body.is_err() {
+                return Ok(TurnStart::Unavailable);
+            }
+            let error: Value = serde_json::from_slice(&body?).unwrap_or_default();
+            if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
+                return Ok(TurnStart::Unstarted);
+            }
+            return Err(Error::unavailable(format!(
+                "Provider turn did not start (HTTP {status})."
+            )));
+        }
+        if status == StatusCode::SERVICE_UNAVAILABLE || reconnecting {
+            let code = body
+                .as_deref()
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+            match (
+                status,
+                code.as_ref().and_then(|failure| failure["code"].as_str()),
+            ) {
+                (StatusCode::SERVICE_UNAVAILABLE, Some(TURN_RECEIPT_TERMINAL)) => {
+                    return Ok(TurnStart::Terminal);
+                }
+                (StatusCode::BAD_GATEWAY, Some(CONTROL_INTERRUPTED | INVALID_CONTROL_FRAME)) => {
+                    return Err(Error::unavailable(
+                        "Native environment control failed while Cairn was confirming the provider turn.",
+                    ));
+                }
+                _ => return Ok(TurnStart::Unavailable),
+            }
+        }
+        if status == StatusCode::ACCEPTED {
+            // A relay can deliver the head and lose the body. The backend
+            // phase and its deadline need positive evidence.
+            return Ok(
+                match body
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                {
+                    Some(value) if value[NATIVE_PREPARATION_PENDING] == true => {
+                        TurnStart::NativePreparation(asked_at)
+                    }
+                    Some(value) if value[NATIVE_PROVIDER_READY] == true => {
+                        if let Some(elapsed_ms) = value[NATIVE_PROVIDER_ELAPSED_MS].as_u64() {
+                            // The controller may sample after outbound relay
+                            // delay. Use its reported age, including time
+                            // already spent reconciling an elapsed window.
+                            let age = Duration::from_millis(elapsed_ms)
+                                .min(TURN_START_TIMEOUT + TURN_RECONNECT_GRACE);
+                            let deadline = Instant::now() + TURN_START_TIMEOUT - age;
+                            TurnStart::ProviderPending(Some(deadline))
+                        } else {
+                            TurnStart::Unavailable
+                        }
+                    }
+                    _ => TurnStart::Unavailable,
+                },
+            );
+        }
+        let body = match body {
+            Ok(body) => body,
+            Err(_) if native => return Ok(TurnStart::Unavailable),
+            Err(_) => {
+                return Err(Error::unavailable(
+                    "Provider turn start response body was interrupted.",
+                ));
+            }
+        };
+        let started: Value = serde_json::from_slice(&body).map_err(Error::internal)?;
+        if native
+            && started[NATIVE_PROVIDER_ELAPSED_MS]
+                .as_u64()
+                .is_some_and(|elapsed_ms| Duration::from_millis(elapsed_ms) >= TURN_START_TIMEOUT)
+        {
+            return Ok(TurnStart::ProviderOverdue);
+        }
+        started["offset"]
+            .as_u64()
+            .map(|offset| {
+                if native && started[NATIVE_TURN_COMPLETED] == true {
+                    TurnStart::Completed(offset)
+                } else {
+                    TurnStart::Started(offset)
+                }
+            })
+            .ok_or_else(|| Error::bad("Invalid turn start cursor."))
     }
 
     async fn relay_turn(
@@ -1073,20 +1512,27 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         token,
     };
     let turn = std::env::var("CAIRN_PROVIDER_TURN").ok();
+    let mode = match std::env::var(MANAGED_NATIVE_RUN_ENV).as_deref() {
+        Ok("1") => StartupMode::Native,
+        Ok(RETAINED_NATIVE_START_MODE) => StartupMode::RetainedNative,
+        _ => StartupMode::Ordinary,
+    };
     let result = if std::env::var_os(RETAINED_ANTIGRAVITY_RELAY_ENV).is_some() {
         let turn = turn
             .as_deref()
             .ok_or_else(|| Error::bad("Missing retained Antigravity turn."))?;
         tokio::select! {
             () = stop.cancelled() => Ok(STOPPED),
-            result = controller.observe_turn(turn) => result,
+            result = controller.observe_turn(turn, mode, AntigravityStopObservation::Retained, None) => result,
         }
     } else if std::env::var_os(MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV).is_some() {
-        controller.run_antigravity(turn.as_deref(), &stop).await
+        controller
+            .run_antigravity(turn.as_deref(), mode, &stop)
+            .await
     } else {
         let result = tokio::select! {
             () = stop.cancelled() => Ok(STOPPED),
-            result = controller.run(turn.as_deref(), None) => result,
+            result = controller.run(turn.as_deref(), mode, None) => result,
         };
         if stop.is_cancelled() && !preserve_codex_attempt(id).await {
             controller.stop(None).await;
@@ -1104,16 +1550,24 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
 }
 
 impl Controller {
-    async fn run_antigravity(&self, turn: Option<&str>, stop: &CancellationToken) -> Result<i32> {
-        let started = AtomicBool::new(false);
+    async fn run_antigravity(
+        &self,
+        turn: Option<&str>,
+        mode: StartupMode,
+        stop: &CancellationToken,
+    ) -> Result<i32> {
+        let drain = AntigravityDrain {
+            started: AtomicBool::new(false),
+            stop,
+        };
         let result = {
-            let relay = self.run(turn, Some(&started));
+            let relay = self.run(turn, mode, Some(&drain));
             tokio::pin!(relay);
 
             tokio::select! {
                 biased;
                 () = stop.cancelled() => {
-                    if started.load(Ordering::Relaxed) {
+                    if drain.started.load(Ordering::Relaxed) {
                         let _ = tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN, async {
                             tokio::join!(&mut relay, self.stop(turn))
                         }).await;
@@ -1133,7 +1587,10 @@ impl Controller {
             if let Some(turn) = turn {
                 // The controller may have registered the attempt before the
                 // POST reply. Observe that turn without continuing the POST.
-                let _ = tokio::join!(self.observe_turn(turn), self.stop(Some(turn)));
+                let _ = tokio::join!(
+                    self.observe_turn(turn, mode, AntigravityStopObservation::Drain(stop), None),
+                    self.stop(Some(turn))
+                );
             } else {
                 self.stop(None).await;
             }
@@ -1226,7 +1683,10 @@ mod tests {
                     token: "fixture".into(),
                 };
                 assert_eq!(
-                    controller.run(None, None).await.unwrap(),
+                    controller
+                        .run(None, StartupMode::Ordinary, None)
+                        .await
+                        .unwrap(),
                     code,
                     "logs_first={logs_first}"
                 );
@@ -1315,7 +1775,7 @@ mod tests {
         };
         assert!(
             controller
-                .run(None, None)
+                .run(None, StartupMode::Ordinary, None)
                 .await
                 .unwrap_err()
                 .is_unavailable()
@@ -1605,6 +2065,83 @@ mod physical_result_tests {
     }
 
     #[tokio::test]
+    async fn native_start_rejection_requires_definite_controller_evidence() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new()
+            .route(
+                "/uncertain",
+                post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "VM controller unavailable") }),
+            )
+            .route(
+                "/exclusive",
+                post(|| async {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": "Exclusive execution is active." })),
+                    )
+                }),
+            )
+            .route(
+                "/capacity",
+                post(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "error": crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/retained",
+                post(|| async {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "code": crate::native::RETAINED_WORKSPACE_UNAVAILABLE,
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        for (path, mode, expected) in [
+            ("uncertain", StartupMode::RetainedNative, None),
+            ("uncertain", StartupMode::Ordinary, Some((false, false))),
+            ("exclusive", StartupMode::Native, Some((false, false))),
+            ("exclusive", StartupMode::RetainedNative, None),
+            ("capacity", StartupMode::RetainedNative, Some((true, false))),
+            ("retained", StartupMode::RetainedNative, Some((false, true))),
+        ] {
+            let controller = Controller {
+                http: reqwest::Client::new(),
+                url: format!("http://{address}/{path}"),
+                token: "fixture".into(),
+            };
+            let mut events = Vec::new();
+            assert!(
+                controller
+                    .start(mode, &mut events)
+                    .await
+                    .unwrap_err()
+                    .is_unavailable()
+            );
+            if let Some((capacity, retained)) = expected {
+                let event: Value = serde_json::from_slice(&events).unwrap();
+                assert_eq!(event["type"], "runner.start_rejected");
+                assert_eq!(event["nativePreparationRefusal"], capacity);
+                assert_eq!(event["retainedWorkspaceRefusal"], retained);
+            } else {
+                assert!(events.is_empty());
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn provider_turn_start_transport_timeout_is_a_controller_interruption() {
         use axum::{Router, routing::get, routing::post};
         use std::sync::Arc;
@@ -1630,7 +2167,7 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
         let turn = crate::config::id();
-        let run = controller.run_turn(&turn, None);
+        let run = controller.run_turn(&turn, StartupMode::Ordinary, None);
         tokio::pin!(run);
         tokio::select! {
             () = request_received.notified() => {}
@@ -1651,21 +2188,52 @@ mod physical_result_tests {
 
     #[tokio::test]
     async fn provider_turn_start_truncated_response_is_a_controller_interruption() {
+        let error = observe_truncated_turn_start("200 OK", false)
+            .await
+            .unwrap_err();
+        assert!(error.is_unavailable(), "{error:?}");
+        assert_eq!(
+            error.message,
+            "Provider turn start response body was interrupted."
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_pending_turn_start_is_observed_again() {
+        assert_eq!(
+            observe_truncated_turn_start("202 Accepted", true)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
+
+    async fn observe_truncated_turn_start(status: &str, continued: bool) -> Result<Option<u64>> {
         use tokio::io::AsyncBufReadExt;
 
+        let mut responses = vec![
+            (
+                "POST ",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            (
+                "GET ",
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{{\"offset\":"
+                ),
+            ),
+        ];
+        if continued {
+            responses.push((
+                "GET ",
+                "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"offset\":0}"
+                    .to_owned(),
+            ));
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for (method, response) in [
-                (
-                    "POST ",
-                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                ),
-                (
-                    "GET ",
-                    "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"offset\":",
-                ),
-            ] {
+            for (method, response) in responses {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
@@ -1688,30 +2256,1053 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
 
-        let error = controller
-            .run_turn(&crate::config::id(), None)
+        controller
+            .start(StartupMode::Ordinary, &mut tokio::io::sink())
             .await
-            .unwrap_err();
+            .unwrap();
+        let url = format!("{}/turn/{}/start", controller.url, crate::config::id());
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            controller.wait_for_turn_start(
+                &url,
+                continued,
+                AntigravityStopObservation::Ordinary,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .unwrap()
             .unwrap();
+        result
+    }
 
-        assert!(error.is_unavailable(), "{error:?}");
-        assert_eq!(
-            error.message,
-            "Provider turn start response body was interrupted."
+    #[tokio::test]
+    async fn non_native_start_can_poll_again_while_the_pending_body_is_stalled() {
+        use axum::{Json, Router, body::Body, response::IntoResponse, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let requests = polls.clone();
+        let app = Router::new().route(
+            "/start",
+            get(move || {
+                let requests = requests.clone();
+                async move {
+                    if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let stalled = Body::from_stream(futures_util::stream::pending::<
+                            std::result::Result<Vec<u8>, std::io::Error>,
+                        >());
+                        return (StatusCode::ACCEPTED, stalled).into_response();
+                    }
+                    Json(json!({ "offset": 17 })).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let offset = tokio::time::timeout(
+            Duration::from_secs(3),
+            controller.wait_for_turn_start(
+                &format!("http://{address}/start"),
+                false,
+                AntigravityStopObservation::Ordinary,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+        assert_eq!(offset, Some(17));
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn confirmed_native_preparation_survives_lost_start_observations() {
+        observe_interrupted_native_start(false).await;
+    }
+
+    #[tokio::test]
+    async fn planned_native_start_retries_older_controller_receipt_during_bootstrap() {
+        observe_interrupted_native_start(true).await;
+    }
+
+    async fn observe_interrupted_native_start(lose_first_observation: bool) {
+        let pending = r#"{"pending":true,"nativePreparation":true}"#;
+        let started = r#"{"offset":17}"#;
+        let mut replies = vec![
+            format!(
+                "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pending}",
+                pending.len()
+            ),
+            String::new(),
+            "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{".into(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{".into(),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{started}",
+                started.len()
+            ),
+        ];
+        if lose_first_observation {
+            let legacy = json!({ "code": TURN_RECEIPT_TERMINAL }).to_string();
+            replies = vec![
+                String::new(),
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{legacy}",
+                    legacy.len()
+                ),
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{started}",
+                    started.len()
+                ),
+            ];
+        }
+        assert_eq!(native_start_over_fixture(replies).await, 17);
+    }
+
+    async fn native_start_over_fixture(replies: Vec<String>) -> u64 {
+        use tokio::io::AsyncBufReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for reply in replies {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "GET /start HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let offset = tokio::time::timeout(
+            Duration::from_secs(12),
+            controller.wait_for_turn_start(
+                &format!("http://{address}/start"),
+                true,
+                AntigravityStopObservation::Ordinary,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        offset.unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_start_observations_do_not_extend_an_elapsed_deadline() {
+        for reply in [
+            TurnStart::NativePreparation(Instant::now()),
+            TurnStart::ProviderPending(Some(Instant::now() + TURN_START_TIMEOUT)),
+            TurnStart::Started(17),
+        ] {
+            let deadline = Instant::now() + TURN_START_TIMEOUT;
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let observation =
+                observe_turn_start_until(deadline, async { Ok(receive.await.unwrap()) });
+            tokio::pin!(observation);
+            assert!(futures_util::poll!(&mut observation).is_pending());
+            tokio::time::advance(TURN_START_TIMEOUT + Duration::from_secs(1)).await;
+            assert!(send.send(reply).is_ok());
+            assert!(observation.await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_antigravity_drain_observes_a_delayed_unstarted_receipt() {
+        observe_native_antigravity_stop(StopReceiptFixture::default()).await;
+        observe_native_antigravity_stop(StopReceiptFixture {
+            stalled_body: true,
+            ..Default::default()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn native_stop_after_provider_deadline_observes_the_unstarted_receipt() {
+        observe_provider_deadline_stop(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn retained_native_stop_at_provider_deadline_observes_the_unstarted_receipt() {
+        observe_provider_deadline_stop(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn retained_native_stop_at_provider_deadline_keeps_a_fixed_drain_limit() {
+        observe_provider_deadline_stop(true, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retained_native_stop_before_provider_readiness_drains_the_exact_receipt() {
+        for (late_reply, expected) in [
+            (
+                (
+                    StatusCode::CONFLICT,
+                    json!({ "code": ANTIGRAVITY_TURN_NOT_ADMITTED }),
+                ),
+                None,
+            ),
+            (
+                (
+                    StatusCode::OK,
+                    json!({ "offset": 17, (NATIVE_TURN_COMPLETED): true }),
+                ),
+                Some(17),
+            ),
+        ] {
+            let result = observe_unconfirmed_retained_stop(late_reply).await;
+            assert_eq!(result.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retained_native_stop_before_provider_readiness_preserves_the_timeout_without_receipt()
+    {
+        for late_reply in [
+            (StatusCode::OK, json!({ "offset": 17 })),
+            (
+                StatusCode::OK,
+                json!({ "offset": 17, (NATIVE_PROVIDER_ELAPSED_MS): 180_500 }),
+            ),
+            (StatusCode::CONFLICT, json!({})),
+        ] {
+            let result = observe_unconfirmed_retained_stop(late_reply).await;
+            assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+        }
+    }
+
+    async fn observe_unconfirmed_retained_stop(
+        late_reply: (StatusCode, Value),
+    ) -> Result<Option<u64>> {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let pending = Arc::new(Notify::new());
+        let receipt_ready = Arc::new(AtomicBool::new(false));
+        let app = Router::new().route(
+            "/start",
+            get({
+                let pending = pending.clone();
+                let reply_ready = receipt_ready.clone();
+                move || {
+                    let pending = pending.clone();
+                    let reply_ready = reply_ready.clone();
+                    let (status, reply) = late_reply.clone();
+                    async move {
+                        if !reply_ready.load(Ordering::Acquire) {
+                            pending.notify_one();
+                            return std::future::pending().await;
+                        }
+                        (status, Json(reply)).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let url = format!("{}/start", controller.url);
+        let cutoff = Instant::now() + TURN_START_TIMEOUT;
+        let observe =
+            controller.wait_for_turn_start(&url, true, AntigravityStopObservation::Retained, None);
+        let publish_stop = async {
+            pending.notified().await;
+            let receipt_at = cutoff + ANTIGRAVITY_STOP_POLL;
+            tokio::time::advance(receipt_at.saturating_duration_since(Instant::now())).await;
+            receipt_ready.store(true, Ordering::Release);
+        };
+        tokio::pin!(observe);
+        let result = tokio::select! {
+            result = &mut observe => result,
+            () = publish_stop => {
+                tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN + 4 * ANTIGRAVITY_STOP_POLL, observe)
+                    .await
+                    .expect("The retained Stop observation must keep a fixed deadline")
+            }
+        };
+        server.abort();
+        result
+    }
+
+    async fn observe_provider_deadline_stop(retained: bool, publish_receipt: bool) {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let stop = CancellationToken::new();
+        let first = Arc::new(AtomicBool::new(true));
+        let receipt_ready = Arc::new(AtomicBool::new(false));
+        let pending_read = Arc::new(Notify::new());
+        let overdue_pending = Arc::new(AtomicBool::new(false));
+        let overdue_start = Arc::new(Notify::new());
+        let app = Router::new().route(
+            "/start",
+            get({
+                let stop = stop.clone();
+                let receipt_ready = receipt_ready.clone();
+                let pending_read = pending_read.clone();
+                let overdue_start = overdue_start.clone();
+                move || async move {
+                    if receipt_ready.load(Ordering::Acquire) {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "code": ANTIGRAVITY_TURN_NOT_ADMITTED,
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let elapsed = if first.swap(false, Ordering::AcqRel) {
+                        179_500
+                    } else if stop.is_cancelled() {
+                        if overdue_pending.swap(true, Ordering::AcqRel) {
+                            overdue_start.notify_one();
+                            return Json(json!({
+                                "offset": 17,
+                                (NATIVE_PROVIDER_ELAPSED_MS): 180_500,
+                            }))
+                            .into_response();
+                        }
+                        180_500
+                    } else {
+                        pending_read.notify_one();
+                        return std::future::pending().await;
+                    };
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            (NATIVE_PROVIDER_READY): true,
+                            (NATIVE_PROVIDER_ELAPSED_MS): elapsed,
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let url = format!("{}/start", controller.url);
+        let admission = TurnAdmission {
+            requested_at: Instant::now(),
+            native_preparation: true,
+        };
+        let (stop_observation, admission) = if retained {
+            (AntigravityStopObservation::Retained, None)
+        } else {
+            (AntigravityStopObservation::Drain(&stop), Some(admission))
+        };
+        let observation = controller.wait_for_turn_start(&url, true, stop_observation, admission);
+        let stop_turn = async {
+            pending_read.notified().await;
+            let stop_delay = if retained { 420 } else { 600 };
+            tokio::time::sleep(Duration::from_millis(stop_delay)).await;
+            stop.cancel();
+            overdue_start.notified().await;
+            tokio::time::sleep(ANTIGRAVITY_STOP_POLL).await;
+            if publish_receipt {
+                receipt_ready.store(true, Ordering::Release);
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::pin!(observation);
+            tokio::select! {
+                result = &mut observation => result,
+                () = stop_turn => observation.await,
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+        if publish_receipt {
+            assert_eq!(result.unwrap(), None);
+        } else {
+            assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_antigravity_drain_accepts_a_slow_healthy_receipt() {
+        observe_native_antigravity_stop(StopReceiptFixture {
+            slow_receipt_headers: true,
+            ..Default::default()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn native_antigravity_drain_survives_terminal_reply_before_stopped_receipt() {
+        observe_native_antigravity_stop(StopReceiptFixture {
+            terminal_before_receipt: true,
+            ..Default::default()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn retained_native_antigravity_relay_observes_stop_without_a_local_signal() {
+        observe_native_antigravity_stop(StopReceiptFixture {
+            terminal_before_receipt: true,
+            retained_relay: true,
+            ..Default::default()
+        })
+        .await;
+        observe_native_antigravity_stop(StopReceiptFixture {
+            stalled_body: true,
+            terminal_before_receipt: true,
+            retained_relay: true,
+            ..Default::default()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn retained_stop_observation_reconnects_when_response_headers_stall() {
+        observe_native_antigravity_stop(StopReceiptFixture {
+            stalled_headers: true,
+            terminal_before_receipt: true,
+            retained_relay: true,
+            ..Default::default()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn retained_turn_start_accepts_a_healthy_slow_response() {
+        use axum::{Json, Router, routing::get};
+
+        let app = Router::new().route(
+            "/start",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Json(json!({ "offset": 17 }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let url = format!("{}/start", controller.url);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            controller.wait_for_turn_start(&url, true, AntigravityStopObservation::Retained, None),
+        )
+        .await
+        .expect("a slow healthy start must remain observable");
+        assert_eq!(result.unwrap(), Some(17));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retained_stop_observation_retries_a_truncated_receipt() {
+        observe_native_antigravity_stop(StopReceiptFixture {
+            truncated_receipt: true,
+            retained_relay: true,
+            ..Default::default()
+        })
+        .await;
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct StopReceiptFixture {
+        stalled_body: bool,
+        stalled_headers: bool,
+        slow_receipt_headers: bool,
+        terminal_before_receipt: bool,
+        retained_relay: bool,
+        truncated_receipt: bool,
+    }
+
+    async fn observe_native_antigravity_stop(fixture: StopReceiptFixture) {
+        use axum::{Json, Router, body::Body, response::IntoResponse, routing::get, routing::post};
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::Notify;
+
+        let pending = Arc::new(Notify::new());
+        let fence_at = Arc::new(Mutex::new(None));
+        let observed = Arc::new(AtomicBool::new(false));
+        let truncate_first_receipt = Arc::new(AtomicBool::new(fixture.truncated_receipt));
+        let stopping = fence_at.clone();
+        let fence_delay = if fixture.slow_receipt_headers {
+            500
+        } else {
+            1200
+        };
+        let app = Router::new()
+            .route(
+                "/runs/{attempt}",
+                post(|| async { StatusCode::OK }).delete(move || async move {
+                    *stopping.lock().unwrap() =
+                        Some(Instant::now() + Duration::from_millis(fence_delay));
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/runs/{attempt}/turn/{turn}/start",
+                get({
+                    let pending = pending.clone();
+                    let observed = observed.clone();
+                    move || async move {
+                        let fenced_at = *fence_at.lock().unwrap();
+                        if fenced_at.is_some_and(|at| Instant::now() >= at) {
+                            if fixture.slow_receipt_headers {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                            if truncate_first_receipt.swap(false, Ordering::Relaxed) {
+                                let body = Body::from_stream(futures_util::stream::unfold(
+                                    false,
+                                    |partial_sent| async move {
+                                        if partial_sent {
+                                            tokio::time::sleep(Duration::from_millis(10)).await;
+                                            Some((
+                                                Err(std::io::Error::other("Fixture interrupted")),
+                                                true,
+                                            ))
+                                        } else {
+                                            Some((
+                                                Ok(axum::body::Bytes::from_static(b"{\"code\":")),
+                                                true,
+                                            ))
+                                        }
+                                    },
+                                ));
+                                return (StatusCode::CONFLICT, body).into_response();
+                            }
+                            observed.store(true, Ordering::Relaxed);
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({ "code": ANTIGRAVITY_TURN_NOT_ADMITTED })),
+                            )
+                                .into_response();
+                        }
+                        if fixture.terminal_before_receipt && fenced_at.is_some() {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({ "code": TURN_RECEIPT_TERMINAL })),
+                            )
+                                .into_response();
+                        }
+                        pending.notify_one();
+                        if fixture.stalled_headers {
+                            return std::future::pending().await;
+                        }
+                        if fixture.stalled_body {
+                            let body = Body::from_stream(futures_util::stream::pending::<
+                                std::result::Result<Vec<u8>, std::io::Error>,
+                            >());
+                            return (StatusCode::ACCEPTED, body).into_response();
+                        }
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(json!({ "pending": true, "nativePreparation": true })),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}/runs/{}", crate::config::id()),
+            token: "fixture".into(),
+        };
+        let turn = crate::config::id();
+        let stop = CancellationToken::new();
+        let relay = async {
+            if fixture.retained_relay {
+                controller
+                    .observe_turn(
+                        &turn,
+                        StartupMode::Native,
+                        AntigravityStopObservation::Retained,
+                        None,
+                    )
+                    .await
+            } else {
+                controller
+                    .run_antigravity(Some(&turn), StartupMode::Native, &stop)
+                    .await
+            }
+        };
+        let stop_turn = async {
+            pending.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if fixture.retained_relay {
+                controller.stop(Some(&turn)).await;
+            } else {
+                stop.cancel();
+            }
+        };
+        let (result, ()) =
+            tokio::time::timeout(ANTIGRAVITY_STOP_DRAIN + Duration::from_millis(100), async {
+                tokio::join!(relay, stop_turn)
+            })
+            .await
+            .expect("The relay must observe the receipt within the manager's drain");
+        server.abort();
+        assert_eq!(result.unwrap(), STOPPED);
+        assert!(observed.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_turn_can_start_after_a_slow_filesystem_preparation() {
+        let (result, _) = simulate_native_preparation(
+            Some(Duration::from_secs(205)),
+            Duration::from_secs(5),
+            Duration::ZERO,
+            true,
+            StartupReplyDelay::None,
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_start_can_cross_the_native_preparation_limit() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(NATIVE_PREPARATION_TIMEOUT - Duration::from_secs(10)),
+            Duration::from_secs(15),
+            Duration::ZERO,
+            true,
+            StartupReplyDelay::None,
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(elapsed > NATIVE_PREPARATION_TIMEOUT, "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_native_preparation_keeps_a_bounded_wait() {
+        let (result, elapsed) = simulate_native_preparation(
+            None,
+            Duration::ZERO,
+            Duration::ZERO,
+            true,
+            StartupReplyDelay::None,
+        )
+        .await;
+        assert!(result.unwrap_err().is_unavailable());
+        assert!(elapsed < Duration::from_secs(240), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_provider_window_starts_even_when_all_preparation_responses_were_lost() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(140)),
+            Duration::from_secs(50),
+            Duration::from_secs(170),
+            true,
+            StartupReplyDelay::None,
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(elapsed > TURN_START_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_native_preparation_survives_lost_initial_observations() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(205)),
+            Duration::from_secs(5),
+            Duration::from_secs(190),
+            true,
+            StartupReplyDelay::AcknowledgedPreparation,
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(elapsed > TURN_START_TIMEOUT, "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_native_preparation_without_observations_has_a_hard_limit() {
+        let (result, elapsed) = simulate_native_preparation(
+            None,
+            Duration::ZERO,
+            NATIVE_PREPARATION_TIMEOUT + Duration::from_secs(10),
+            true,
+            StartupReplyDelay::AcknowledgedPreparation,
+        )
+        .await;
+        assert!(result.unwrap_err().is_unavailable());
+        assert!(elapsed >= NATIVE_PREPARATION_TIMEOUT, "{elapsed:?}");
+        assert!(
+            elapsed < NATIVE_PREPARATION_TIMEOUT + Duration::from_secs(2),
+            "{elapsed:?}"
         );
     }
 
     #[tokio::test]
-    async fn provider_turn_can_start_after_a_slow_filesystem_preparation() {
-        use axum::{Json, Router, body::Body, response::IntoResponse, routing::get, routing::post};
+    async fn native_provider_observation_can_use_a_partial_poll_interval() {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let requested = Arc::new(AtomicBool::new(false));
+        let app = Router::new().route(
+            "/start",
+            get(move || {
+                let requested = requested.clone();
+                async move {
+                    if requested.swap(true, Ordering::SeqCst) {
+                        return Json(json!({
+                            "offset": 23,
+                            (NATIVE_PROVIDER_ELAPSED_MS): 179_450,
+                        }))
+                        .into_response();
+                    }
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            (NATIVE_PROVIDER_READY): true,
+                            (NATIVE_PROVIDER_ELAPSED_MS): 179_400,
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://{address}/start");
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: url.clone(),
+            token: "fixture".into(),
+        };
+        let result = controller
+            .wait_for_turn_start(&url, true, AntigravityStopObservation::Ordinary, None)
+            .await;
+        server.abort();
+        assert_eq!(result.unwrap(), Some(23));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_reconnect_can_reconcile_completion_after_the_provider_deadline() {
+        for completed_at in [Duration::from_secs(182), Duration::from_secs(200)] {
+            let (result, elapsed) = simulate_native_preparation(
+                Some(Duration::from_secs(1)),
+                Duration::from_secs(179),
+                Duration::ZERO,
+                true,
+                StartupReplyDelay::ProviderReconnect {
+                    acknowledged_preparation: false,
+                    admission_delay: Duration::from_secs(25),
+                    relay_lost: Duration::from_secs(175),
+                    relay_restored: Duration::from_secs(185),
+                    completed_at,
+                },
+            )
+            .await;
+            assert_eq!(result.unwrap(), 0);
+            assert!(elapsed >= Duration::from_secs(185), "{elapsed:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_reconciliation_keeps_a_timely_observation_in_flight() {
+        for (preparation, acknowledgement, modern) in [(1, 25, false), (210, 0, true)] {
+            let (result, elapsed) = simulate_native_preparation(
+                Some(Duration::from_secs(preparation)),
+                Duration::from_secs(178),
+                Duration::ZERO,
+                true,
+                StartupReplyDelay::InFlightProviderObservation {
+                    acknowledged_preparation: modern,
+                    admission_delay: Duration::from_secs(acknowledgement),
+                    body_delay: Duration::from_secs(4),
+                },
+            )
+            .await;
+            assert_eq!(result.unwrap(), 0);
+            assert!(
+                elapsed >= Duration::from_secs(preparation + 182),
+                "{elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_reconnect_cannot_extend_provider_start_allowance() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(190),
+            Duration::ZERO,
+            true,
+            StartupReplyDelay::ProviderReconnect {
+                acknowledged_preparation: false,
+                admission_delay: Duration::from_secs(25),
+                relay_lost: Duration::from_secs(175),
+                relay_restored: Duration::from_secs(192),
+                completed_at: Duration::from_secs(205),
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+        assert!(elapsed >= Duration::from_secs(192), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(195), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_native_preparation_leaves_time_to_reconcile_the_same_turn() {
+        for (provider, completed_at, succeeds) in
+            [(179, 391, true), (183, 394, false), (183, 420, false)]
+        {
+            let (result, elapsed) = simulate_native_preparation(
+                Some(Duration::from_secs(210)),
+                Duration::from_secs(provider),
+                Duration::ZERO,
+                true,
+                StartupReplyDelay::ProviderReconnect {
+                    acknowledged_preparation: true,
+                    admission_delay: Duration::ZERO,
+                    relay_lost: Duration::from_secs(386),
+                    relay_restored: Duration::from_secs(395),
+                    completed_at: Duration::from_secs(completed_at),
+                },
+            )
+            .await;
+            if succeeds {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+            }
+            assert!(elapsed >= Duration::from_secs(395), "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(400), "{elapsed:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_native_start_reconciles_cursor_publication() {
+        let preparation = Duration::from_secs(210);
+        for (provider_seconds, publication_seconds, succeeds) in
+            [(179, 4, true), (181, 4, false), (179, 35, false)]
+        {
+            let (result, elapsed) = simulate_native_preparation(
+                Some(preparation),
+                Duration::from_secs(provider_seconds),
+                Duration::ZERO,
+                true,
+                StartupReplyDelay::ProviderCursorPublication(Duration::from_secs(
+                    publication_seconds,
+                )),
+            )
+            .await;
+            if succeeds {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+            }
+            assert!(elapsed > preparation + TURN_START_TIMEOUT, "{elapsed:?}");
+            assert!(
+                elapsed <= preparation + TURN_START_TIMEOUT + TURN_RECONNECT_GRACE,
+                "{elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_first_provider_sample_cannot_restart_startup_reconciliation() {
+        let preparation = Duration::from_secs(210);
+        let first_sample =
+            preparation + TURN_START_TIMEOUT + TURN_RECONNECT_GRACE + Duration::from_secs(3);
+        let (result, elapsed) = simulate_native_preparation(
+            Some(preparation),
+            Duration::from_secs(179),
+            first_sample,
+            true,
+            StartupReplyDelay::ProviderCursorPublication(Duration::from_secs(45)),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().message, PROVIDER_START_TIMEOUT_MESSAGE);
+        assert!(elapsed >= first_sample, "{elapsed:?}");
+        assert!(
+            elapsed < first_sample + Duration::from_secs(3),
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_outage_does_not_restart_the_native_provider_deadline() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(340),
+            Duration::from_secs(170),
+            true,
+            StartupReplyDelay::None,
+        )
+        .await;
+        assert!(result.unwrap_err().is_unavailable());
+        assert!(elapsed < Duration::from_secs(182), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_relay_delay_does_not_cut_a_timely_provider_start_short() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(175),
+            Duration::from_secs(145),
+            true,
+            StartupReplyDelay::ProviderObservation(Duration::from_secs(25)),
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(elapsed >= Duration::from_secs(176), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_native_pending_uses_the_original_bounded_start_window() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(140)),
+            Duration::from_secs(50),
+            Duration::from_secs(170),
+            false,
+            StartupReplyDelay::None,
+        )
+        .await;
+        assert!(result.unwrap_err().is_unavailable());
+        assert!(elapsed < Duration::from_secs(190), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_preparation_reply_cannot_extend_native_provider_startup() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(190),
+            Duration::ZERO,
+            true,
+            StartupReplyDelay::Preparation(Duration::from_secs(20)),
+        )
+        .await;
+        assert!(result.unwrap_err().is_unavailable());
+        assert!(elapsed < Duration::from_secs(182), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_admission_reply_cannot_hide_a_late_native_provider_start() {
+        let (result, _) = simulate_native_preparation(
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(190),
+            Duration::ZERO,
+            true,
+            StartupReplyDelay::Admission {
+                delay: Duration::from_secs(20),
+                hide_provider_pending: true,
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().is_unavailable());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_admission_reply_cannot_extend_native_preparation() {
+        let (result, elapsed) = simulate_native_preparation(
+            Some(NATIVE_PREPARATION_TIMEOUT + Duration::from_secs(10)),
+            Duration::from_secs(5),
+            Duration::ZERO,
+            true,
+            StartupReplyDelay::Admission {
+                delay: Duration::from_secs(20),
+                hide_provider_pending: false,
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().is_unavailable());
+        assert!(
+            elapsed < NATIVE_PREPARATION_TIMEOUT + Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum StartupReplyDelay {
+        None,
+        AcknowledgedPreparation,
+        Preparation(Duration),
+        ProviderObservation(Duration),
+        ProviderCursorPublication(Duration),
+        InFlightProviderObservation {
+            acknowledged_preparation: bool,
+            admission_delay: Duration,
+            body_delay: Duration,
+        },
+        ProviderReconnect {
+            acknowledged_preparation: bool,
+            admission_delay: Duration,
+            relay_lost: Duration,
+            relay_restored: Duration,
+            completed_at: Duration,
+        },
+        Admission {
+            delay: Duration,
+            hide_provider_pending: bool,
+        },
+    }
+
+    async fn simulate_native_preparation(
+        preparation: Option<Duration>,
+        provider: Duration,
+        observations_after: Duration,
+        explicit_provider_ready: bool,
+        reply_delay: StartupReplyDelay,
+    ) -> (Result<i32>, Duration) {
+        use axum::{
+            Json, Router, body::Body, extract::OriginalUri, response::IntoResponse, routing::get,
+            routing::post,
+        };
 
         let attempt = crate::config::id();
         let turn = crate::config::id();
-        let prepared_at = tokio::time::Instant::now() + Duration::from_secs(35);
-        let environment_at = prepared_at - Duration::from_secs(2);
+        let started_at = tokio::time::Instant::now();
+        let environment_at = started_at + preparation.unwrap_or(NATIVE_PREPARATION_TIMEOUT);
+        let provider_at = environment_at + provider;
         let receipt = json!({
             "attemptId": attempt,
             "generation": "fixture",
@@ -1721,19 +3312,112 @@ mod physical_result_tests {
             "logEnd": 0,
         });
         let app = Router::new()
-            .route("/runs/{attempt}", post(|| async { StatusCode::OK }))
+            .route("/runs/{attempt}", post(move || async move {
+                if let StartupReplyDelay::Admission { delay, .. }
+                | StartupReplyDelay::InFlightProviderObservation { admission_delay: delay, .. }
+                | StartupReplyDelay::ProviderReconnect { admission_delay: delay, .. } = reply_delay
+                {
+                    tokio::time::sleep(delay).await;
+                }
+                if matches!(reply_delay, StartupReplyDelay::AcknowledgedPreparation
+                    | StartupReplyDelay::ProviderCursorPublication(_)
+                    | StartupReplyDelay::ProviderReconnect { acknowledged_preparation: true, .. }
+                    | StartupReplyDelay::InFlightProviderObservation { acknowledged_preparation: true, .. })
+                {
+                    return (
+                        [("content-type", NATIVE_ADMISSION_CONTENT_TYPE)],
+                        "{}",
+                    )
+                        .into_response();
+                }
+                StatusCode::OK.into_response()
+            }))
             .route(
                 "/runs/{attempt}/turn/{turn}/start",
-                get(move || async move {
-                    let now = tokio::time::Instant::now();
-                    if now < environment_at {
+                get(move |OriginalUri(uri): OriginalUri| async move {
+                    let mut now = tokio::time::Instant::now();
+                    if now < started_at + observations_after {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    if let StartupReplyDelay::ProviderReconnect { relay_lost, relay_restored, .. } = reply_delay
+                        && (relay_lost..relay_restored).contains(&(now - started_at))
+                    {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
-                    if now < prepared_at {
-                        return (StatusCode::ACCEPTED, Json(json!({"pending": true})))
+                    if let StartupReplyDelay::ProviderObservation(delay) = reply_delay
+                        && now < started_at + observations_after + delay
+                    {
+                        // The relay delays delivery before the controller samples its own clock.
+                        tokio::time::sleep(delay).await;
+                        now = tokio::time::Instant::now();
+                    }
+                    if preparation.is_none() && now >= started_at + Duration::from_secs(10) {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if now < environment_at {
+                        if let StartupReplyDelay::Preparation(delay) = reply_delay {
+                            tokio::time::sleep(delay).await;
+                        }
+                        return (
+                            StatusCode::ACCEPTED,
+                            Json(json!({"pending": true, "nativePreparation": true})),
+                        )
                             .into_response();
                     }
-                    Json(json!({"offset": 0})).into_response()
+                    assert!(uri.query().is_none());
+                    // The authenticated provider event records its age before
+                    // the controller can publish the corresponding log cursor.
+                    let cursor_publication = match reply_delay {
+                        StartupReplyDelay::ProviderCursorPublication(delay) => delay,
+                        _ => Duration::ZERO,
+                    };
+                    if now < provider_at + cursor_publication {
+                        if matches!(reply_delay, StartupReplyDelay::Preparation(_) | StartupReplyDelay::Admission { hide_provider_pending: true, .. }) {
+                            return StatusCode::BAD_GATEWAY.into_response();
+                        }
+                        let pending = if explicit_provider_ready {
+                            json!({
+                                "pending": true,
+                                "nativeProviderReady": true,
+                                (NATIVE_PROVIDER_ELAPSED_MS): (now - environment_at).as_millis() as u64,
+                            })
+                        } else {
+                            json!({"pending": true})
+                        };
+                        return (StatusCode::ACCEPTED, Json(pending)).into_response();
+                    }
+                    let delayed_body = if let StartupReplyDelay::InFlightProviderObservation { body_delay, .. } = reply_delay {
+                        if now >= environment_at + TURN_START_TIMEOUT {
+                            // Any replacement GET loses its relay while the original GET holds the result.
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        Some(body_delay)
+                    } else {
+                        None
+                    };
+                    let completed = matches!(reply_delay, StartupReplyDelay::ProviderReconnect { completed_at, .. } if now >= started_at + completed_at);
+                    let started = if completed {
+                        json!({
+                            "offset": 0,
+                            (NATIVE_TURN_COMPLETED): true,
+                            (NATIVE_PROVIDER_ELAPSED_MS): provider.as_millis() as u64,
+                        })
+                    } else if explicit_provider_ready {
+                        json!({
+                            "offset": 0,
+                            (NATIVE_PROVIDER_ELAPSED_MS): provider.as_millis() as u64,
+                        })
+                    } else {
+                        json!({"offset": 0})
+                    };
+                    if let Some(delay) = delayed_body {
+                        let body = Body::from_stream(futures_util::stream::once(async move {
+                            tokio::time::sleep(delay).await;
+                            Ok::<_, std::io::Error>(serde_json::to_vec(&started).unwrap())
+                        }));
+                        return ([("content-type", "application/json")], body).into_response();
+                    }
+                    Json(started).into_response()
                 }),
             )
             .route(
@@ -1758,10 +3442,87 @@ mod physical_result_tests {
             url: format!("http://{address}/runs/{attempt}"),
             token: "fixture".into(),
         };
-        let result = controller.run_turn(&turn, None).await;
+        // Keep Tokio from advancing past a localhost socket that is ready to respond.
+        let (tick, mut ticks) = tokio::sync::mpsc::channel(1);
+        let clock = tokio::task::spawn_blocking(move || {
+            while !tick.is_closed() {
+                std::thread::sleep(Duration::from_millis(5));
+                if tick.blocking_send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        let run = controller.run_turn(&turn, StartupMode::Native, None);
+        tokio::pin!(run);
+        let result = loop {
+            tokio::select! {
+                result = &mut run => break result,
+                Some(()) = ticks.recv() => tokio::time::advance(Duration::from_secs(1)).await,
+            }
+        };
+        drop(ticks);
+        clock.await.unwrap();
         server.abort();
 
-        assert_eq!(result.unwrap(), 0);
+        (result, started_at.elapsed())
+    }
+
+    #[tokio::test]
+    async fn confirmed_native_preparation_stops_on_a_terminal_receipt() {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let requests = polls.clone();
+        let app = Router::new().route(
+            "/start",
+            get(move || {
+                let requests = requests.clone();
+                async move {
+                    match requests.fetch_add(1, Ordering::SeqCst) {
+                        1 => (
+                            StatusCode::ACCEPTED,
+                            Json(json!({ (NATIVE_PREPARATION_PENDING): true })),
+                        )
+                            .into_response(),
+                        0 | 2 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        _ => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "code": TURN_RECEIPT_TERMINAL })),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: format!("http://{address}"),
+            token: "fixture".into(),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            controller.wait_for_turn_start(
+                &format!("http://{address}/start"),
+                true,
+                AntigravityStopObservation::Ordinary,
+                None,
+            ),
+        )
+        .await;
+        server.abort();
+        let error = result.unwrap().unwrap_err();
+        assert_eq!(
+            error.message,
+            "Native environment stopped before Cairn could confirm the provider turn."
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
@@ -1897,8 +3658,11 @@ mod physical_result_tests {
                 });
             }
         });
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn, None)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            controller.run_turn(&turn, StartupMode::Ordinary, None),
+        )
+        .await;
         server.abort();
 
         assert_eq!(start_requests.load(Ordering::SeqCst), 1);
@@ -2293,8 +4057,11 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
         let turn = crate::config::id();
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn, None)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            controller.run_turn(&turn, StartupMode::Ordinary, None),
+        )
+        .await;
         server.abort();
 
         assert!(result.unwrap().unwrap_err().is_unavailable());

@@ -58,6 +58,10 @@ pub(super) async fn erase_native_attempts(
             return Err(Error::conflict("A native attempt is still active."));
         }
         atomic_write(&controller.file(&id, "stopped"), b"1").await?;
+        let environment = controller.environments.lock().await.remove(&id);
+        if let Some(environment) = environment {
+            environment.discard_retired_guarded_receipt().await;
+        }
         for extension in [
             "active",
             "vm.json",
@@ -65,6 +69,7 @@ pub(super) async fn erase_native_attempts(
             "lease",
             "terminal",
             "cleanup-result",
+            RETAINED_SOURCE_FILE,
             crate::background_jobs::controller::UNSTARTED_TURN_FILE,
             crate::background_jobs::controller::STOPPED_TURN_RECEIPT_FILE,
         ] {

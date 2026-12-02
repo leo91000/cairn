@@ -48,6 +48,105 @@ async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Polic
 }
 
 #[tokio::test]
+async fn retained_only_start_refuses_a_missing_or_incomplete_workspace() {
+    let (_root, bases, _archive, _policy) = fixture().await;
+    let run = crate::config::id();
+    let expected = crate::config::id();
+    let plan = json!({ "runId": run, "requireRetainedWorkspaceAttempt": expected });
+    let stop = CancellationToken::new();
+    let root = super::workspace::directory(&bases.state, &run).unwrap();
+    let directory = storage::environment::directory(&bases.state, &run).unwrap();
+    let error = bases.initialize(&plan, &stop).await.unwrap_err();
+    assert!(error.is_conflict());
+    assert!(!root.exists());
+
+    private_dir(&root).await.unwrap();
+    private_dir(&directory).await.unwrap();
+    super::workspace::record_attempt(&root, &expected, None)
+        .await
+        .unwrap();
+    tokio::fs::write(directory.join("directory.json"), b"{}")
+        .await
+        .unwrap();
+    assert!(
+        bases
+            .initialize(&plan, &stop)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+
+    tokio::fs::write(root.join("block-initialized"), b"1")
+        .await
+        .unwrap();
+    assert!(
+        bases
+            .initialize(&plan, &stop)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    let workload = super::workspace::workload(&bases.state, &run).unwrap();
+    for subdir in ["home", "workspaces", "output"] {
+        private_dir(&workload.join("data").join(subdir))
+            .await
+            .unwrap();
+    }
+    let held = workload.join("data/workspaces/retained");
+    tokio::fs::write(&held, b"saved files").await.unwrap();
+    assert!(
+        bases
+            .initialize(&plan, &stop)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    tokio::fs::write(
+        directory.join("directory.json"),
+        serde_json::to_vec(&super::directory::format(&plan)).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        bases
+            .initialize(&plan, &stop)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    super::quota::write_retained_owner_fixture(&workload).unwrap();
+    require_retained_workspace_with(
+        &bases.state,
+        &run,
+        &[],
+        super::quota::require_retained_owner_record_fixture,
+    )
+    .unwrap();
+    assert!(
+        bases
+            .initialize(&plan, &stop)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    assert_eq!(tokio::fs::read(held).await.unwrap(), b"saved files");
+    let successor = crate::config::id();
+    super::workspace::require_attempt(&root, &expected).unwrap();
+    super::workspace::record_attempt(&root, &successor, Some(&expected))
+        .await
+        .unwrap();
+    super::workspace::require_attempt(&root, &expected).unwrap();
+    super::workspace::record_attempt(&root, &successor, None)
+        .await
+        .unwrap();
+    assert!(
+        super::workspace::require_attempt(&root, &expected)
+            .unwrap_err()
+            .is_conflict()
+    );
+}
+
+#[tokio::test]
 async fn preparation_pins_are_attempt_scoped_and_recovered_after_fencing() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path();
@@ -992,17 +1091,24 @@ async fn kernel_prepared_base_admission_and_recovery() {
             .spawn()
             .unwrap();
         assert!(
-            super::directory::recover_completed(&state, &run, &attempt)
+            super::directory::recover_completed(&state, &run, Some(&attempt))
                 .await
                 .is_err()
         );
         assert!(control.join("tmp/legacy-interrupted-output").is_file());
         consumer.kill().await.unwrap();
         consumer.wait().await.unwrap();
-        super::directory::recover_completed(&state, &run, &attempt)
+        super::directory::recover_completed(&state, &run, None)
             .await
             .unwrap();
-        super::directory::recover_completed(&state, &run, &attempt)
+        assert_eq!(
+            super::workspace::attempt_marker(&control, "attempt").as_deref(),
+            Some(attempt.as_str())
+        );
+        super::directory::recover_completed(&state, &run, Some(&attempt))
+            .await
+            .unwrap();
+        super::directory::recover_completed(&state, &run, Some(&attempt))
             .await
             .unwrap();
         assert!(!workload.join("tmp").exists());

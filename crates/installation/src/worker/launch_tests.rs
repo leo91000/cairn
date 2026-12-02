@@ -1450,6 +1450,147 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
 }
 
 #[tokio::test]
+async fn a_closed_supervisor_control_preserves_the_prior_retained_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "id").to_owned();
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.runner_id = Some(Some(crate::config::id()));
+    saved.record_launch(Some("earlier-turn".into()));
+    saved.record_launch(Some("prior-turn".into()));
+    saved.start_rejected = Some(true);
+    saved.retained_workspace_refused = Some(true);
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    let mut child = Supervised::exited_fixture();
+
+    let result = start_retained_runner(
+        &checkpoint,
+        &mut child,
+        "fixture".into(),
+        Some("pending-turn".into()),
+    )
+    .await;
+    child.stop().await;
+    assert!(result.is_err());
+    let persisted = service
+        .store
+        .read(move |db| RunCheckpoint::load_in(db, &id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.launched, Some(true));
+    assert_eq!(persisted.launched_turn.as_deref(), Some("prior-turn"));
+    assert_eq!(
+        persisted.launched_turn_before.as_deref(),
+        Some("earlier-turn")
+    );
+    assert_eq!(persisted.start_rejected, Some(true));
+    assert_eq!(persisted.retained_workspace_refused, Some(true));
+    assert!(persisted.retained_native_start_attempt.is_none());
+}
+
+#[tokio::test]
+async fn a_refused_guarded_retry_restores_the_prior_confirmed_startup() {
+    assert_refused_guarded_retry_preserves_startup(true).await;
+}
+
+#[tokio::test]
+async fn a_fenced_guarded_retry_restores_the_prior_confirmed_startup() {
+    assert_refused_guarded_retry_preserves_startup(false).await;
+}
+
+async fn assert_refused_guarded_retry_preserves_startup(capacity_refused: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "id").to_owned();
+    run["executionBackend"] = "native".into();
+    run["nodeId"] = "fixture-node".into();
+    run["snapshot"]["agent"]["provider"] = "codex".into();
+    run["chatExecution"] = json!({ "messageId": "same-input" });
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "launched": true, "launchedTurn": "same-input", "runnerId": "second-attempt",
+        "requiredNativeWorkspaceNode": "fixture-node",
+        "requiredNativeWorkspaceAttempt": "workspace-owner",
+        "confirmedRetainedStartup": {
+            "attemptId": "first-attempt", "messageId": "same-input",
+            "workspaceAttempt": "workspace-owner",
+        },
+    }))
+    .unwrap();
+    assert!(saved.confirmed_retained_codex_startup(&run));
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    let (mut child, control) = Supervised::controlled_process_fixture("/bin/sleep", &["10"]);
+    let started = start_retained_runner(
+        &checkpoint,
+        &mut child,
+        "fixture".into(),
+        Some("same-input".into()),
+    )
+    .await;
+    child.stop().await;
+    drop(control);
+    started.unwrap();
+
+    let reloaded = RunCheckpoint::load(&service.store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!reloaded.confirmed_retained_codex_startup(&run));
+    let mut unrelated = reloaded.clone();
+    unrelated.runner_id = Some(Some("another-attempt".into()));
+    unrelated.retained_native_start_attempt = Some("another-attempt".into());
+    unrelated.record_fenced_native_start();
+    assert!(!unrelated.confirmed_retained_codex_startup(&run));
+    if capacity_refused {
+        let mut log_total = 0;
+        let mut activity =
+            crate::performance::Activity::new(&id, "fixture", "worker", Provider::Codex);
+        output::record(
+            &service,
+            &output::Output {
+                kind: output::OutputKind::Stdout,
+                raw: json!({
+                    "type": "runner.start_rejected",
+                    "message": "Native staging capacity refused.",
+                    "nativePreparationRefusal": true,
+                    "capacityRejection": true,
+                })
+                .to_string(),
+                received: tokio::time::Instant::now(),
+            },
+            &checkpoint,
+            output::Attempt {
+                previously_launched: true,
+                ..Default::default()
+            },
+            &[],
+            &mut log_total,
+            &mut activity,
+        )
+        .await
+        .unwrap();
+    } else {
+        let mut fenced = reloaded;
+        fenced.record_fenced_native_start();
+        fenced.store(&service.store, &id).await.unwrap();
+    }
+    let restored = RunCheckpoint::load(&service.store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(restored.confirmed_retained_codex_startup(&run));
+    assert_eq!(
+        restored
+            .confirmed_retained_startup
+            .as_ref()
+            .unwrap()
+            .attempt_id,
+        "first-attempt",
+    );
+}
+
+#[tokio::test]
 async fn antigravity_recovery_preserves_a_saved_first_session_after_no_send() {
     for saved_after_open in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -1521,6 +1662,8 @@ async fn antigravity_recovery_preserves_a_saved_first_session_after_no_send() {
 
 #[tokio::test]
 async fn mode_restart_before_first_session_preserves_available_sessions_and_other_recovery_rules() {
+    use crate::run_fixture::DbRunFixture;
+
     let root = tempfile::tempdir().unwrap();
     let s = Service::new(crate::config::Config {
         data_dir: root.path().join("data"),
@@ -1544,6 +1687,57 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
     })
     .await
     .unwrap();
+    let codex_run = json!({
+        "isolated": true, "nativeModeInterruption": crate::config::id(),
+        "snapshot": { "agent": { "provider": "codex", "access": { "backend": "native" } } },
+    });
+    let lookup_failure = root.path().join("fixture-startup-failures.json");
+    for method in ["initialize", "thread/list"] {
+        std::fs::write(
+            &lookup_failure,
+            json!({"method": method, "remaining": 1}).to_string(),
+        )
+        .unwrap();
+        let error = saved_session(&s, &codex_run, root.path(), root.path(), true)
+            .await
+            .unwrap_err();
+        assert!(error.is_conflict(), "{method}");
+        assert!(
+            crate::run_retry::startup_failure(&error).is_none(),
+            "{method}"
+        );
+        assert_ne!(
+            error.message,
+            crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+        );
+    }
+    let malformed = root.path().join("fixture-conversation.json");
+    std::fs::write(&malformed, "{}").unwrap();
+    let error = saved_session(&s, &codex_run, root.path(), root.path(), true)
+        .await
+        .unwrap_err();
+    assert!(error.is_conflict());
+    assert_ne!(
+        error.message,
+        crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+    );
+    for source in ["appServer", "vscode"] {
+        std::fs::write(
+            &malformed,
+            json!({"id": "saved-root", "cwd": root.path(), "parentThreadId": null, "source": source})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_session(&s, &codex_run, root.path(), root.path(), true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("saved-root"),
+            "{source}"
+        );
+    }
+    std::fs::remove_file(malformed).unwrap();
     for provider in ["codex", "claude", "opencode"] {
         let mut run = json!({
             "isolated": true, "nativeModeInterruption": crate::config::id(),
@@ -1595,5 +1789,211 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
         saved_session(&s, &run, root.path(), root.path(), false)
             .await
             .is_err()
+    );
+
+    let id = crate::config::id();
+    let mut retained_run = codex_run;
+    retained_run["id"] = json!(id);
+    retained_run["taskId"] = json!(id);
+    retained_run["status"] = "running".into();
+    retained_run["executionBackend"] = "native".into();
+    retained_run["nodeId"] = crate::config::id().into();
+    retained_run["chatExecution"] = json!({
+        "messageId": "retained-turn",
+        "text": "Test input",
+        "attachments": [],
+        "recovery": false,
+    });
+
+    // An empty manager-side home cannot establish anything about the node's copy.
+    let error = saved_session(&s, &retained_run, root.path(), root.path(), true)
+        .await
+        .unwrap_err();
+    assert!(error.is_conflict());
+    assert_ne!(
+        error.message,
+        crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+    );
+    retained_run["sessionId"] = "saved-on-node".into();
+    assert_eq!(
+        saved_session(&s, &retained_run, root.path(), root.path(), true)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("saved-on-node")
+    );
+    retained_run["sessionId"] = Value::Null;
+    let mut run = s
+        .store
+        .transaction(move |db| db.add_run_fixture(&retained_run, None))
+        .await
+        .unwrap();
+    assert!(run["nativeModeInterruption"].is_string());
+    let workspace = Workspace {
+        prepared: json!({ "cwd": root.path() }),
+        state_home: root.path().into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            &s,
+            Authority::for_execution(&run),
+            &RunCredentials::default(),
+        ),
+    };
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.record_launch(Some("retained-turn".into()));
+    saved.required_native_workspace_node = run["nodeId"].as_str().map(str::to_owned);
+    saved.required_native_workspace_attempt = Some(crate::config::id());
+    saved.retry_cause = Some(Some(crate::run_retry::Cause {
+        kind: crate::run_retry::FailureKind::Connection,
+        message: "Earlier lookup disconnected".into(),
+        startup: true,
+    }));
+    let checkpoint = Checkpoint::new(s.store.clone(), id.clone(), saved);
+    let cancel = CancellationToken::new();
+    let sensitive = History::default();
+    let execution = Execution {
+        s: &s,
+        id,
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &sensitive,
+        observation: None,
+        provider: Provider::Codex,
+        directory: root.path().join("run"),
+        attempt_id: String::new(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    let error = execution.resume_session(&workspace).await.unwrap_err();
+    assert!(error.is_conflict());
+    assert_ne!(
+        error.message,
+        crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+    );
+
+    // Admission transfers the reservation and clears the live controller receipt.
+    // Evidence from the exact previous startup still covers the same input.
+    let retry_run = execution.id.clone();
+    let running_retry = checkpoint
+        .decide(move |saved, db| {
+            let attempt = crate::config::id();
+            let startup_error = Error::gateway_timeout("Codex initialize request timed out.");
+            let failure = crate::run_retry::startup_failure(&startup_error).unwrap();
+            let cause = crate::run_retry::Cause::classify(&failure["error"]).unwrap();
+            saved.prepared = Some(Some(json!({"backend": "native", "isolated": true})));
+            saved.runner_id = Some(Some(attempt.clone()));
+            saved.provider_failed = Some(true);
+            saved.provider_failure_attempt = Some(attempt.clone());
+            saved.retained_native_codex_turn = Some("provider-turn".into());
+            saved.retry_cause = Some(Some(cause.clone()));
+            let mut receipt = crate::background_jobs::controller::TurnReceipt {
+                attempt_id: "unrelated-attempt".into(),
+                generation: "fixture".into(),
+                turn_id: "provider-turn".into(),
+                code: 1,
+                log_start: 0,
+                log_end: 1,
+            };
+            assert!(!saved.record_provider_retry_receipt(&receipt));
+            receipt.attempt_id = attempt;
+            assert!(saved.record_provider_retry_receipt(&receipt));
+            assert_eq!(saved.confirmed_provider_failure(), Some(&cause));
+            let run = db.run_state(&retry_run)?.unwrap();
+            assert!(super::super::retry::schedule_in(
+                db, &retry_run, saved, &run, cause
+            )?);
+
+            let mut running = db.run_state(&retry_run)?.unwrap();
+            running.status = RunStatus::Running;
+            running.retry.as_mut().unwrap().next_attempt_at = None;
+            saved.provider_failed = None;
+            Ok(running)
+        })
+        .await
+        .unwrap();
+    execution.run["retry"] = serde_json::to_value(&running_retry.retry).unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    checkpoint
+        .update(|saved| saved.bind_paid_admission("retry-attempt", &running_retry))
+        .await
+        .unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    checkpoint
+        .update(|saved| {
+            saved
+                .pending_paid_admission
+                .as_mut()
+                .unwrap()
+                .capacity_refused = true;
+            saved.provider_retry_reservation = Some("retry-attempt".into());
+            saved.bind_paid_admission("refunded-retry-attempt", &running_retry);
+        })
+        .await
+        .unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    checkpoint
+        .update(|saved| saved.launched_turn = Some("different-turn".into()))
+        .await
+        .unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+
+    checkpoint
+        .update(|saved| saved.record_launch(Some("retained-turn".into())))
+        .await
+        .unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+
+    checkpoint
+        .update(|saved| {
+            saved.start_rejected = Some(true);
+            saved.launched = Some(false);
+            saved.launched_turn = None;
+            saved.retry_cause = None;
+        })
+        .await
+        .unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap()
+            .is_none()
     );
 }

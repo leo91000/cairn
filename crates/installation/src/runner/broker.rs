@@ -373,7 +373,7 @@ impl Broker {
             let path = self.state_file(id, UNSTARTED_TURN_FILE);
             if let Some((_stop_on_drop, environment)) = draining {
                 environment
-                    .drain_antigravity_stop_to(
+                    .preserve_stopped_turn(
                         &path,
                         &self.state_file(id, STOPPED_TURN_RECEIPT_FILE),
                         turn,

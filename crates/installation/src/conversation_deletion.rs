@@ -553,6 +553,9 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
         format!("turn-speed:{run}"),
         format!("turn-returned:{run}"),
         format!("turn-settled:{run}"),
+        format!("turn-retained-inbox-cleanup:{run}"),
+        format!("turn-requeued-claims:{run}"),
+        crate::nodes::storage::missing_native_journal_key(run),
         format!("environment-control-failure:{run}"),
         format!("chat-error:{cid}"),
     ]
@@ -702,6 +705,8 @@ mod tests {
                     "turn-speed:run",
                     "turn-returned:run",
                     "turn-settled:run",
+                    "turn-retained-inbox-cleanup:run",
+                    "turn-requeued-claims:run",
                     "chat-error:chat",
                     "chat-title-pending:chat",
                     "chat-title-checked:chat",

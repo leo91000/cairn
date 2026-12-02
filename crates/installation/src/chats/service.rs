@@ -1,4 +1,6 @@
 use super::*;
+use std::path::PathBuf;
+use tokio::sync::OwnedMutexGuard;
 
 impl Service {
     pub async fn chat_list(&self) -> Result<Vec<Value>> {
@@ -107,7 +109,7 @@ impl Service {
         let id = id.to_owned();
         let result = self
             .store
-            .write(move |db| pause_in(db, &id, paused))
+            .transaction(move |db| pause_in(db, &id, paused))
             .await?;
         self.worker.notify();
         Ok(result)
@@ -187,6 +189,22 @@ impl Service {
                 continue;
             }
             let id = chat.id.clone();
+            if let Some(run) = run.as_ref().filter(|run| {
+                matches!(
+                    RunStatus::of(run),
+                    Some(RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled)
+                )
+            }) {
+                let ended = run.clone();
+                let pending = self
+                    .store
+                    .read(move |db| retained_inbox_cleanup_pending(db, &ended))
+                    .await?;
+                if pending {
+                    self.schedule_retained_inbox_cleanup(run).await;
+                    continue;
+                }
+            }
             if let Some(run) = run.as_ref().filter(|run| needs_attention(&chat, Some(run))) {
                 self.chat_cancel_wait(&id).await?;
                 // Read first: an idle failed conversation needs no writer on each tick.
@@ -198,26 +216,30 @@ impl Service {
                 if settling {
                     // The next tick dispatches what remains, unless a pause holds it.
                     let (chat_id, ended) = (id.clone(), run.clone());
-                    self.store
-                        .transaction(move |db| settle_turn(db, &chat_id, &ended))
+                    let inbox_cleanup_pending = self
+                        .store
+                        .transaction(move |db| {
+                            settle_turn(db, &chat_id, &ended)?;
+                            retained_inbox_cleanup_pending(db, &ended)
+                        })
                         .await?;
                     // No turn runs now: steering returned to its author must not wait in the
                     // inbox for the next turn's process.
-                    let directory = self
-                        .config
-                        .data_dir
-                        .join("runs")
-                        .join(text(run, "id"))
-                        .join("chat-input");
-                    if tokio::fs::try_exists(&directory).await.unwrap_or(false) {
-                        side_questions::publish_inbox(
-                            &self.store,
-                            text(run, "id"),
-                            "",
-                            &directory,
-                            Vec::new(),
-                        )
-                        .await?;
+                    if inbox_cleanup_pending {
+                        self.schedule_retained_inbox_cleanup(run).await;
+                    } else {
+                        let run_id = text(run, "id");
+                        let directory = self.turn_inbox_directory(run_id);
+                        if tokio::fs::try_exists(&directory).await.unwrap_or(false) {
+                            side_questions::publish_inbox(
+                                &self.store,
+                                run_id,
+                                "",
+                                &directory,
+                                Vec::new(),
+                            )
+                            .await?;
+                        }
                     }
                     continue;
                 }
@@ -272,6 +294,105 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    async fn schedule_retained_inbox_cleanup(&self, run: &Value) {
+        let run_id = text(run, "id").to_owned();
+        let preparation = self.worker.run_preparation_lock(&run_id).await;
+        let Ok(guard) = preparation.try_lock_owned() else {
+            return;
+        };
+        let directory = self.turn_inbox_directory(&run_id);
+        let store = self.store.clone();
+        let worker = self.worker.clone();
+        let shutdown = self.shutdown.clone();
+        let ended = run.clone();
+        self.worker.spawn_recovery(async move {
+            if shutdown.is_cancelled() || worker.active.lock().await.contains_key(&run_id) {
+                return;
+            }
+            let result = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                result = Self::reconcile_retained_turn_inbox(&store, directory, ended, guard) => result,
+            };
+            match result {
+                Ok(true) => worker.notify(),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    run_id,
+                    status = error.status,
+                    "Retained inbox cleanup will be retried",
+                ),
+            }
+        });
+    }
+
+    async fn reconcile_retained_turn_inbox(
+        store: &crate::store::Store,
+        directory: PathBuf,
+        ended: Value,
+        preparation: OwnedMutexGuard<()>,
+    ) -> Result<bool> {
+        let expected = ended.clone();
+        if !store
+            .read(move |db| retained_inbox_cleanup_matches(db, &expected))
+            .await?
+        {
+            return Ok(false);
+        }
+        let _preparation = Self::clear_retained_turn_inbox(directory, preparation).await?;
+        store
+            .transaction(move |db| {
+                if !retained_inbox_cleanup_matches(db, &ended)? {
+                    return Ok(false);
+                }
+                finish_retained_inbox_cleanup(db, &ended)?;
+                Ok(true)
+            })
+            .await
+    }
+
+    fn turn_inbox_directory(&self, run_id: &str) -> PathBuf {
+        self.config
+            .data_dir
+            .join("runs")
+            .join(run_id)
+            .join("chat-input")
+    }
+
+    /// Durably remove old steering before admitting another turn in the retained workspace.
+    async fn clear_retained_turn_inbox(
+        directory: PathBuf,
+        preparation: OwnedMutexGuard<()>,
+    ) -> Result<OwnedMutexGuard<()>> {
+        if !tokio::fs::try_exists(&directory).await? {
+            return Ok(preparation);
+        }
+        crate::skills::private_dir(&directory).await?;
+        // The writer keeps the fence even when shutdown stops awaiting it.
+        let preparation = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            use std::io::Write;
+            #[cfg(test)]
+            if let Ok(mut gate) =
+                std::os::unix::net::UnixStream::connect(directory.join("fixture-cleanup.sock"))
+            {
+                use std::io::Read;
+                gate.read_exact(&mut [0])?;
+            }
+            let mut replacement = tempfile::NamedTempFile::new_in(&directory)?;
+            replacement.write_all(b"[]")?;
+            replacement.as_file().sync_all()?;
+            replacement
+                .persist(directory.join("messages.json"))
+                .map_err(|error| error.error)?;
+            // Publish durable cleanup before the database releases the turn.
+            std::fs::File::open(directory)?.sync_all()?;
+            Ok(preparation)
+        })
+        .await
+        .map_err(Error::internal)??;
+        Ok(preparation)
     }
 
     /// Conversations with a side question their reply may still receive.
@@ -391,7 +512,7 @@ impl Service {
         }
         let chat_id = chat.id.clone();
         self.store
-            .transaction(move |db| launch_turn(db, &chat_id, run, message, snapshot))
+            .transaction(move |db| launch_turn(db, &chat_id, run.as_ref(), message, snapshot))
             .await
     }
 }

@@ -533,6 +533,8 @@ impl Db<'_> {
     }
 
     pub fn remove_conversation(&self, id: &str) -> Result<()> {
+        self.clear_retained_plugin_offer(id)?;
+        crate::conversation_lifecycle::clear_queued_plugin_inventory_wait(self, id)?;
         self.0
             .prepare_cached("DELETE FROM conversations WHERE id=?")?
             .execute([id])?;

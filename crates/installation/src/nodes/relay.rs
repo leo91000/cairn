@@ -215,6 +215,8 @@ fn route(method: &str, path: &str) -> Result<()> {
                         | crate::runner::CODEX_CLOSE_WAIT_QUERY
                 ) => {}
             ("GET", ["runs", _, "turn", _]) if query == crate::runner::CODEX_RECEIPT_QUERY => {}
+            ("DELETE", ["runs", _])
+                if crate::background_jobs::controller::stop_turn_query(Some(query))?.is_some() => {}
             _ => return Err(Error::bad("Unsupported execution query.")),
         }
     }
@@ -632,6 +634,79 @@ mod tests {
         assert!(route("GET", &format!("{pause}/extra")).is_err());
         stop.cancel();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_stop_forwards_the_exact_turn_to_the_authenticated_controller() {
+        use axum::{Json, Router, extract::Path, http::StatusCode, routing::delete};
+
+        let controller = Router::new().route(
+            "/runs/{attempt}",
+            delete(
+                |headers: axum::http::HeaderMap,
+                 uri: axum::http::Uri,
+                 Path(attempt): Path<String>| async move {
+                    if headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer test-controller")
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                    }
+                    let turn = crate::background_jobs::controller::stop_turn_query(uri.query())
+                        .unwrap()
+                        .unwrap();
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "attemptId": attempt, "turnId": turn })),
+                    )
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, controller).await.unwrap() });
+        let http = reqwest::Client::new();
+        let master = Master {
+            client: &http,
+            controller: &http,
+            url: &url,
+            token: "test-node",
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let executor = Executor::for_project_import(directory.path().into());
+        let (attempt, turn) = (crate::config::id(), crate::config::id());
+        let path = format!("/runs/{attempt}?turn={turn}");
+        let command = json!({ "method": "DELETE", "path": path, "body": "" });
+        let response = call_controller(&master, &url, "test-controller", &command, &executor)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({ "attemptId": attempt, "turnId": turn }),
+        );
+        let denied = call_controller(&master, &url, "wrong-controller", &command, &executor)
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            executor
+                .before(&http, &url, "test-node", "DELETE", &path, &[])
+                .await
+                .unwrap()
+                .is_some(),
+            "The exact Stop keeps the native preparation fence",
+        );
+        for query in [
+            "turn=invalid",
+            "arbitrary=1",
+            &format!("turn={turn}&flag=1"),
+        ] {
+            assert!(route("DELETE", &format!("/runs/{attempt}?{query}")).is_err());
+        }
+        assert!(route("POST", &path).is_err());
+        server.abort();
     }
 
     #[tokio::test]

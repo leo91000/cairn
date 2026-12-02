@@ -246,13 +246,23 @@ def ready_controller_health(api):
     return eventually(sample)
 
 
-def retained_health(api, run):
+def retained_health(api, run, workspace_attempt=None):
+    path = '/health' if workspace_attempt is None else '/health?nativeCapacity=1'
+
     def sample():
-        health = api('/health', method='GET')
+        health = api(path, method='GET')
         if health.get('status') != 'ok':
             return None
         growth = health.get('diskGrowth') or {}
         retained = growth.get('retainedBytes', {})
+        if workspace_attempt is not None:
+            capacity = health.get('nativeDiskCapacity') or {}
+            if not capacity.get('stamp'):
+                # The offline manager does not negotiate inventory in heartbeat replies.
+                api('/disk-growth', dict(protocol=1, nativePoolActiveAllowancesOnly=True, grants=[]))
+                return None
+            if capacity.get('retainedWorkspaceAttempts', {}).get(run) != workspace_attempt:
+                return None
         return health if retained.get(run, 0) > 0 else None
 
     # Health is a cached observation. Busy storage deliberately grants no
@@ -683,7 +693,9 @@ def main():
             del fixture_master.replies[identifier]
             assert 200 <= reply['status'] < 300, f'Node relay rejected {path}: {reply["status"]}'
 
-        def start(run, long=True, lease=90000, expected='changed', measure=None, docker_script='', sandbox='workspace-write', idle=False, environment=False, connector_sample=None):
+        def start(run, long=True, lease=90000, expected='changed', measure=None,
+                  docker_script='', sandbox='workspace-write', idle=False, environment=False,
+                  connector_sample=None, retained_attempt=None):
             seed(run)
             channel = data / 'runs' / run / 'home/cairn-mcp.sock'
             if connector_sample is None:
@@ -766,6 +778,8 @@ def main():
                     model='fixture', reasoning='low', sandbox=sandbox, writableRoots=[str(workspace)],
                     args=['--fixture-workload', workload]),
                 imports=[dict(source=str(workspace), target=str(workspace)), dict(source=str(data / 'runs' / run / 'home'), target='/home/node')])
+            if retained_attempt is not None:
+                plan.update(resumeWorkspace=True, requireRetainedWorkspaceAttempt=retained_attempt)
             if environment:
                 plan.update(environmentProtocol=1, turnId=str(uuid.uuid4()), expires=int(time.time()*1000)+300000)
             if run in base_archives and connector_sample is None:
@@ -1317,7 +1331,9 @@ fi
             metrics['environmentEvictionRefused'] = True
             command('systemctl', 'stop', supervisor)
             start_controller()
-            resumed = start(run, measure='nativeLocalRestart')
+            retained_health(api, run, workspace_attempt=first)
+            resumed = start(run, measure='nativeLocalRestart', retained_attempt=first)
+            metrics['guardedRetainedWorkspaceRestart'] = True
             assert metrics['nativeLocalRestart']['readTriggeredRemoteRequests'] == 0, 'Local resume requested remote blocks.'
             # Raise the live project hard limit without replacing the retained
             # directory, process or namespace.
@@ -1327,7 +1343,6 @@ fi
             workload_pid = command('systemctl', 'show', unit, '--property=MainPID', '--value').stdout.strip()
             allowance = state / 'disks' / run / 'directory-limit'
             before_capacity = int(allowance.read_text())
-            api('/disk-growth', dict(protocol=1, nativePoolActiveAllowancesOnly=True, grants=[]))
             used = api('/disks/' + run + '/storage-status')['localBytes']
             pressure_file = state / 'native-data' / run / 'tmp/growth-pressure'
             with pressure_file.open('wb') as stream:

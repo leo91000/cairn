@@ -23,9 +23,15 @@ def instrument(source, role):
     if any(name in scope.get_identifiers() for scope in scopes(symtable.symtable(source, '<native-fixture>', 'exec'))
            for name in (OBSERVER, 'start_diagnostics')):
         raise ValueError('Native fixture uses a reserved diagnostic binding')
-    resume_anchor = "            resumed = start(run, measure='nativeEvicted')\n"
-    if resume_anchor not in source:
-        resume_anchor = "            resumed = start(run, measure='nativeLocalRestart')\n"
+    resume_calls = (
+        "            resumed = start(run, measure='nativeEvicted')\n",
+        "            resumed = start(run, measure='nativeLocalRestart')\n",
+        "            resumed = start(run, measure='nativeLocalRestart', retained_attempt=first)\n",
+    )
+    resume_anchors = [call for call in resume_calls if call in source]
+    if len(resume_anchors) != 1:
+        raise ValueError('Native fixture resume is missing or ambiguous')
+    resume_anchor = resume_anchors[0]
     insertions = [
         ("    binary = Path(sys.argv[1]).resolve(strict=True)\n",
          "    from native_phase_diagnostics import start as start_diagnostics\n    " + OBSERVER + " = start_diagnostics(" + repr(role) + ")\n"),

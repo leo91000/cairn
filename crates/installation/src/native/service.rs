@@ -10,6 +10,11 @@ mod terminal_tests;
 use super::{atomic_write, bootstrap, directory as block, disk, mode, systemd, workspace};
 use crate::runner::exclusive::{Ledger, Reservations};
 use crate::{
+    background_jobs::{
+        channel::Channel,
+        controller::{Control, STOPPED_TURN_RECEIPT_FILE},
+        protocol::{Event as EnvironmentEvent, Request as EnvironmentRequest},
+    },
     error::{Error, Result},
     microvm::{plan::Plan, protocol::Event, wire},
     skills::private_dir,
@@ -37,7 +42,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::{Mutex, Notify, watch},
+    sync::{Mutex, Notify, mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -63,9 +68,18 @@ struct TerminalMetadata {
 }
 
 const DISK_RELEASE_WAIT: Duration = Duration::from_secs(120);
+const RETAINED_SOURCE_FILE: &str = "retained-source";
 
 const DISK_WAIT_TIMEOUT: &str =
     "Native disk ownership was not released before the preparation deadline.";
+
+fn retained_preflight_error(error: Error, requires_retained: bool) -> Error {
+    if requires_retained && error.is_conflict() && error.code.is_none() {
+        Error::coded(409, super::RETAINED_WORKSPACE_UNAVAILABLE, error.message)
+    } else {
+        error
+    }
+}
 
 fn disk_retirement_busy() -> Error {
     Error::coded(
@@ -279,6 +293,30 @@ async fn settle_output(
     }
 }
 
+#[derive(Default)]
+struct EnvironmentDriver {
+    task: Mutex<Option<(tokio::task::JoinHandle<()>, bool)>>,
+}
+
+impl EnvironmentDriver {
+    async fn finish(&self) {
+        let mut driver = self.task.lock().await;
+        let Some((mut task, guarded)) = driver.take() else {
+            return;
+        };
+        // The unit is stopped. Allow its authenticated frames to be drained
+        // before discarding the only live owner of the guarded turn receipt.
+        if !guarded
+            || tokio::time::timeout(Duration::from_secs(3), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
 fn completion_status(previous: i32, completion: block::Completion) -> (i32, bool) {
     (
         completion.exit_code(previous),
@@ -290,6 +328,7 @@ fn exit_record(
     code: i32,
     finalization_failed: bool,
     terminal_reason: Option<crate::runner::TerminalReason>,
+    start_fenced: Option<&str>,
 ) -> String {
     if finalization_failed {
         return json!({ "StatusCode": code, "FinalizationFailed": true }).to_string();
@@ -302,19 +341,58 @@ fn exit_record(
     {
         record["TerminalReason"] = json!(reason);
     }
+    if let Some(attempt) = start_fenced {
+        record["NativeStartFenced"] = json!({ "attemptId": attempt });
+    }
     record.to_string()
 }
 
-async fn preserve_interrupted_exit(marker: &std::path::Path) -> Result<()> {
+async fn preserve_interrupted_exit(
+    marker: &std::path::Path,
+    start_fenced: Option<&str>,
+) -> Result<()> {
     let exit = marker.with_extension("exit");
-    if !exit.exists() {
-        atomic_write(
-            &exit,
-            crate::runner::CONTROLLER_INTERRUPTED.to_string().as_bytes(),
-        )
-        .await?;
+    if let Some(attempt) = start_fenced {
+        // A provisional close failure describes ownership that has now ended.
+        // Leave only the verified pre-generation fence in the terminal result.
+        let record = exit_record(
+            crate::runner::CONTROLLER_INTERRUPTED,
+            false,
+            None,
+            Some(attempt),
+        );
+        return cleanup::publish_exit(&exit, record.into_bytes(), None).await;
     }
-    Ok(())
+    match tokio::fs::read(&exit).await {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let code = crate::runner::CONTROLLER_INTERRUPTED.to_string();
+            atomic_write(&exit, code.as_bytes()).await
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn read_native_plan(data: &Path, id: &str) -> Result<Value> {
+    uuid(id)?;
+    let file = tokio::fs::File::open(data.join("runner-plans").join(format!("{id}.json"))).await?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PLAN + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > MAX_PLAN {
+        return Err(Error::bad("Native plan exceeds limit."));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+// The caller holds workspace ownership after fencing the attempt.
+fn fenced_before_recording_generation(state: &Path, run: &str, id: &str, plan: &Value) -> bool {
+    let Some(required) = plan["requireRetainedWorkspaceAttempt"].as_str() else {
+        return false;
+    };
+    plan["id"] == id
+        && plan["runId"] == run
+        && workspace::directory(state, run)
+            .is_ok_and(|root| workspace::retained_attempt_unchanged(&root, required, id))
 }
 
 #[derive(Clone)]
@@ -340,7 +418,7 @@ struct Controller {
     stop: CancellationToken,
     identity: Arc<systemd::Identity>,
     cleanup: super::cleanup::Registry,
-    environments: Arc<Mutex<HashMap<String, crate::background_jobs::controller::Control>>>,
+    environments: Arc<Mutex<HashMap<String, Control>>>,
 }
 
 impl Controller {
@@ -350,13 +428,9 @@ impl Controller {
         plan: &Value,
         expected_uid: u32,
         listener: tokio::net::UnixListener,
-        control: crate::background_jobs::controller::Control,
+        control: Control,
         stop: CancellationToken,
     ) -> Result<()> {
-        use crate::background_jobs::{
-            channel::Channel,
-            protocol::{Event as EnvironmentEvent, Request as EnvironmentRequest},
-        };
         let (stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
             .await
             .map_err(|_| Error::timeout("Execution environment did not connect."))??;
@@ -418,17 +492,36 @@ impl Controller {
         if let EnvironmentEvent::Refused { message, .. } = initial {
             return Err(Error::unavailable(message));
         }
+        self.environment_events(id, &control, &channel, events, &stop)
+            .await
+    }
+
+    async fn environment_events(
+        &self,
+        id: &str,
+        control: &Control,
+        channel: &Channel,
+        mut events: mpsc::Receiver<EnvironmentEvent>,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let retain_guarded_turn = control.retains_guarded_receipt();
         loop {
-            let event = tokio::select! { () = stop.cancelled() => return Ok(()), event = events.recv() => event };
+            let event = tokio::select! {
+                () = stop.cancelled(), if !retain_guarded_turn => return Ok(()),
+                event = events.recv() => event,
+            };
             match event {
                 Some(EnvironmentEvent::TurnStarted { turn_id }) => {
+                    let observed_at = tokio::time::Instant::now();
                     let _log = self.log_lock.lock().await;
                     let length = match tokio::fs::metadata(self.file(id, "log")).await {
                         Ok(metadata) => metadata.len(),
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
                         Err(error) => return Err(error.into()),
                     };
-                    control.begin(&turn_id, length).await?;
+                    control
+                        .begin_observed(&turn_id, length, observed_at)
+                        .await?;
                 }
                 Some(EnvironmentEvent::Output { stderr, data, .. }) => {
                     let bytes = STANDARD.decode(data).map_err(Error::internal)?;
@@ -436,9 +529,8 @@ impl Controller {
                         .await?;
                 }
                 Some(EnvironmentEvent::TurnFinished { turn_id, code }) => {
-                    let _log = self.log_lock.lock().await;
-                    let length = tokio::fs::metadata(self.file(id, "log")).await?.len();
-                    control.finished(id, &turn_id, code, length).await?;
+                    self.finish_environment_turn(id, control, &turn_id, code)
+                        .await?;
                 }
                 Some(EnvironmentEvent::TurnFailed { message, .. }) => {
                     return Err(Error::coded(
@@ -458,9 +550,75 @@ impl Controller {
                     ));
                 }
                 Some(_) => {}
+                None if retain_guarded_turn && stop.is_cancelled() => return Ok(()),
                 None => return Err(channel.disconnect_error()),
             }
         }
+    }
+
+    async fn finish_environment_turn(
+        &self,
+        id: &str,
+        control: &Control,
+        turn: &str,
+        code: i32,
+    ) -> Result<()> {
+        let length = {
+            let _log = self.log_lock.lock().await;
+            tokio::fs::metadata(self.file(id, "log")).await?.len()
+        };
+        control.finished(id, turn, code, length).await
+    }
+
+    async fn begin_environment_retirement(&self, id: &str, message: &str) {
+        let guarded = self
+            .environments
+            .lock()
+            .await
+            .get(id)
+            .filter(|control| control.retains_guarded_receipt())
+            .cloned();
+        if let Some(control) = guarded {
+            control.stop_accepting_work().await;
+        } else {
+            self.retire_environment(id, message.to_owned()).await;
+        }
+    }
+
+    async fn retire_fenced_environment(
+        &self,
+        id: &str,
+        message: String,
+        driver: &EnvironmentDriver,
+    ) {
+        driver.finish().await;
+        self.retire_environment(id, message).await;
+    }
+
+    async fn retire_environment(&self, id: &str, message: String) -> bool {
+        let (environment, retain_guarded_turn) = {
+            let mut environments = self.environments.lock().await;
+            match environments.get(id) {
+                Some(environment) if environment.retains_guarded_receipt() => {
+                    (Some(environment.clone()), true)
+                }
+                _ => (environments.remove(id), false),
+            }
+        };
+        let Some(environment) = environment else {
+            return true;
+        };
+        if !retain_guarded_turn {
+            environment.fail(message).await;
+            return true;
+        }
+        // Keep the known receipt reachable after the workload is stopped if
+        // durable storage is temporarily unavailable. New work is refused.
+        if !environment.retire_guarded_turn(message).await {
+            return false;
+        }
+        self.environments.lock().await.remove(id);
+        true
     }
 
     fn bases(&self) -> super::bases::Bases {
@@ -477,16 +635,35 @@ impl Controller {
         self.state.join(format!("{id}.{extension}"))
     }
 
-    async fn plan(&self, id: &str) -> Result<Value> {
-        uuid(id)?;
-        let file = tokio::fs::File::open(self.data.join("runner-plans").join(format!("{id}.json")))
-            .await?;
-        let mut bytes = Vec::new();
-        file.take(MAX_PLAN + 1).read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 > MAX_PLAN {
-            return Err(Error::bad("Native plan exceeds limit."));
+    // The caller holds the admission publication lock while checking these
+    // files. Registration leaves an exit record when it retires the owner.
+    fn registration_markers_absent(&self, id: &str) -> bool {
+        ["run", "active", "exit", "log", RETAINED_SOURCE_FILE]
+            .into_iter()
+            .all(|kind| {
+                matches!(
+                    self.file(id, kind).symlink_metadata(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            })
+    }
+
+    async fn record_active_attempt(
+        &self,
+        id: &str,
+        run: &str,
+        retained_source: Option<&str>,
+    ) -> Result<()> {
+        if let Some(source) = retained_source {
+            // The import area and controller state may be on different filesystems.
+            atomic_write(&self.file(id, RETAINED_SOURCE_FILE), source.as_bytes()).await?;
         }
-        let plan = Plan::new(serde_json::from_slice(&bytes)?);
+        // Recovery can establish ownership from this marker, so publish it last.
+        atomic_write(&self.file(id, "active"), run.as_bytes()).await
+    }
+
+    async fn plan(&self, id: &str) -> Result<Value> {
+        let plan = Plan::new(read_native_plan(&self.data, id).await?);
         let guest_data = guest_data(plan.as_value(), &self.data);
         let mut checked = plan.as_value().clone();
         for import in checked["imports"]
@@ -690,8 +867,23 @@ impl Controller {
         result
     }
 
+    async fn unstarted_retained_plan(&self, id: &str) -> bool {
+        // The run marker precedes activation and survives a completed start.
+        // A duplicate or unreadable marker cannot prove that the disk is untouched.
+        matches!(self.file(id, "run").try_exists(), Ok(false))
+            && self
+                .plan(id)
+                .await
+                .is_ok_and(|plan| plan.get("requireRetainedWorkspaceAttempt").is_some())
+    }
+
     async fn start_observed(&self, id: &str, observation: &mut bootstrap::Scope) -> Result<()> {
-        self.allow_exclusive_admission(id).await?;
+        if let Err(error) = self.allow_exclusive_admission(id).await {
+            return Err(retained_preflight_error(
+                error,
+                self.unstarted_retained_plan(id).await,
+            ));
+        }
         if self.active.lock().await.contains_key(id) {
             observation.already_running();
             return Ok(());
@@ -700,8 +892,9 @@ impl Controller {
             return Err(Error::conflict("Attempt has already stopped."));
         }
         if !self.leased(id).await {
-            return Err(Error::conflict(
-                "Native execution lease is missing or expired.",
+            return Err(retained_preflight_error(
+                Error::conflict("Native execution lease is missing or expired."),
+                self.unstarted_retained_plan(id).await,
             ));
         }
         if self.active.lock().await.len() as u64
@@ -714,9 +907,11 @@ impl Controller {
         let trace = observation.trace();
         trace.phase(Phase::Plan);
         let plan = self.plan(id).await?;
-        super::cleanup::check(&self.state, text(&plan, "runId"))?;
+        let requires_retained = plan.get("requireRetainedWorkspaceAttempt").is_some();
+        let preflight = |error| retained_preflight_error(error, requires_retained);
+        super::cleanup::check(&self.state, text(&plan, "runId")).map_err(preflight)?;
         observation.context(text(&plan, "runId"), plan["runtimeId"].as_str());
-        mode::check_plan(&*self.mode.lock().await, &plan)?;
+        mode::check_plan(&*self.mode.lock().await, &plan).map_err(preflight)?;
         let resources: crate::nodes::Resources = serde_json::from_value(plan["resources"].clone())?;
         super::validate_launch_resources(&resources)?;
         let budget: crate::nodes::Resources =
@@ -725,14 +920,31 @@ impl Controller {
             || resources.memory_mi_b > budget.memory_mi_b
             || resources.disk_mi_b > budget.disk_mi_b
         {
-            return Err(Error::conflict(
+            return Err(preflight(Error::conflict(
                 "Native plan exceeds the node owner's configured resource budget.",
-            ));
+            )));
         }
         trace.phase(Phase::StorageAdmission);
-        let disk = self.start_storage(id, &plan).await?;
+        let disk = self.start_storage(id, &plan).await.map_err(preflight)?;
+        let run = text(&plan, "runId");
+        let retained_owner = if requires_retained {
+            trace.phase(Phase::WorkspaceOwnership);
+            let owner = Arc::new(
+                workspace::execution_ownership(&self.state, run)
+                    .await
+                    .map_err(preflight)?,
+            );
+            // Check the retained source before capacity accounting can try to open it.
+            self.bases().check_retained_workspace(&plan)?;
+            Some(owner)
+        } else {
+            None
+        };
         trace.phase(Phase::PoolAccounting);
-        let space = self.check_preparation_space(&plan, true).await?;
+        let space = self
+            .check_preparation_space(&plan, true, retained_owner.clone())
+            .await
+            .map_err(preflight)?;
         let pool = workspace::data_root(&self.state);
         let filesystem = if pool.try_exists()? {
             &pool
@@ -741,9 +953,13 @@ impl Controller {
         };
         let preparation =
             disk::Preparation::reserve_on(&self.state, id, space.incoming, filesystem).await?;
-        trace.phase(Phase::WorkspaceOwnership);
-        let owner =
-            Arc::new(workspace::execution_ownership(&self.state, text(&plan, "runId")).await?);
+        let owner = match retained_owner {
+            Some(owner) => owner,
+            None => {
+                trace.phase(Phase::WorkspaceOwnership);
+                Arc::new(workspace::execution_ownership(&self.state, run).await?)
+            }
+        };
         // Stop uses this same lock to distinguish a staged plan from a
         // registered attempt, even while global admission is busy.
         let mut active = self.active.lock().await;
@@ -753,13 +969,15 @@ impl Controller {
         let stop = self.stop.child_token();
         let live_access = Arc::new(Mutex::new(()));
         atomic_write(&self.file(id, "run"), text(&plan, "runId").as_bytes()).await?;
-        atomic_write(&self.file(id, "active"), text(&plan, "runId").as_bytes()).await?;
         atomic_write(&self.file(id, "log"), b"").await?;
+        self.record_active_attempt(id, run, plan["requireRetainedWorkspaceAttempt"].as_str())
+            .await?;
         if plan["environmentProtocol"] == 1 {
             if plan["chat"]["provider"] == "antigravity" {
                 tokio::fs::File::open(&self.state).await?.sync_all().await?;
             }
-            let control = crate::background_jobs::controller::Control::for_plan(plan.clone());
+            let control =
+                Control::for_native_plan(plan.clone(), self.file(id, STOPPED_TURN_RECEIPT_FILE));
             self.environments.lock().await.insert(id.into(), control);
         }
         active.insert(
@@ -799,6 +1017,8 @@ impl Controller {
             let execution_guard = Arc::new(Mutex::new(()));
             let launch_guard = Arc::new(Mutex::new(()));
             let execution_launch = launch_guard.clone();
+            let driver = Arc::new(EnvironmentDriver::default());
+            let execution_driver = driver.clone();
             let execution_owner = execution_guard.clone().lock_owned().await;
             let execution_controller = controller.clone();
             let execution_id = id.clone();
@@ -819,6 +1039,7 @@ impl Controller {
                         spare_guard,
                         ready_usage,
                         execution_launch,
+                        execution_driver,
                     )
                     .await
             });
@@ -836,14 +1057,11 @@ impl Controller {
                 }
                 Err(error) => Err(error),
             };
-            let environment = controller.environments.lock().await.remove(&id);
-            if let Some(environment) = environment {
-                let message = result.as_ref().err().map_or_else(
-                    || "Execution environment stopped.".to_owned(),
-                    |error| error.message.clone(),
-                );
-                environment.fail(message).await;
-            }
+            let message = result.as_ref().err().map_or_else(
+                || "Execution environment stopped.".to_owned(),
+                |error| error.message.clone(),
+            );
+            controller.begin_environment_retirement(&id, &message).await;
 
             if result.is_err() {
                 observation.rejected();
@@ -862,6 +1080,9 @@ impl Controller {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             drop(launch_fence);
+            controller
+                .retire_fenced_environment(&id, message, &driver)
+                .await;
             if let Err(error) =
                 remove_environment_sockets(&controller.state.join("roots").join(&id)).await
             {
@@ -904,6 +1125,9 @@ impl Controller {
                 state: controller.state.clone(),
                 run: text(&plan, "runId").into(),
                 attempt: id.clone(),
+                retained_source: plan["requireRetainedWorkspaceAttempt"]
+                    .as_str()
+                    .map(str::to_owned),
                 completion: None,
             };
             let closing =
@@ -933,6 +1157,12 @@ impl Controller {
                     .file(&id, "cleanup-result")
                     .try_exists()
                     .unwrap_or(false)
+                    && !fenced_before_recording_generation(
+                        &controller.state,
+                        text(&plan, "runId"),
+                        &id,
+                        &plan,
+                    )
                 {
                     let _ = tokio::fs::remove_file(controller.file(&id, "active")).await;
                 }
@@ -973,23 +1203,35 @@ impl Controller {
             // The active marker must survive until suspension accounting is
             // finalized, so recovery can close it after any controller crash.
             let terminal_reason = controller.terminal_reason(&id).await;
-            let exit = exit_record(code, finalization_failed, terminal_reason);
-            let mut retry_delay = Duration::from_secs(1);
-            loop {
-                match crate::runner::write_final_result(
-                    &controller.file(&id, "exit"),
-                    exit.as_bytes(),
-                    finalization_failed,
-                )
-                .await
-                {
-                    Ok(()) => break,
-                    Err(error) if finalization_failed => {
-                        tracing::error!(attempt = id, %error, "Native completion must be saved before releasing the attempt");
-                        tokio::time::sleep(retry_delay).await;
-                        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+            let exit_path = controller.file(&id, "exit");
+            let start_fenced =
+                requires_retained && cleanup::start_fence_recorded(&exit_path, &id).await;
+            // The close worker has already published the guarded fence under
+            // the execution lock, including when completion raced its observer.
+            if !start_fenced {
+                let exit = exit_record(code, finalization_failed, terminal_reason, None);
+                let mut retry_delay = Duration::from_secs(1);
+                loop {
+                    let written = if requires_retained {
+                        // This receipt takes over from the durable active marker.
+                        atomic_write(&exit_path, exit.as_bytes()).await
+                    } else {
+                        crate::runner::write_final_result(
+                            &exit_path,
+                            exit.as_bytes(),
+                            finalization_failed,
+                        )
+                        .await
+                    };
+                    match written {
+                        Ok(()) => break,
+                        Err(error) if finalization_failed || requires_retained => {
+                            tracing::error!(attempt = id, %error, "Native completion must be saved before releasing the attempt");
+                            tokio::time::sleep(retry_delay).await;
+                            retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
             }
             let _ = tokio::fs::remove_file(controller.file(&id, "active")).await;
@@ -1233,7 +1475,7 @@ impl Controller {
             let result: Result<(bool, block::Mounted)> = async {
                 trace.phase(Phase::PoolAccounting);
                 if workspace_owner.is_none() {
-                    self.check_preparation_space(plan, false).await?;
+                    self.check_preparation_space(plan, false, None).await?;
                 }
                 trace.phase(Phase::FilesystemInitialize);
                 let from_base = self
@@ -1490,13 +1732,15 @@ impl Controller {
         spare_guard: Option<disk::StorageGuard>,
         ready_usage: Option<(u64, std::time::Instant)>,
         launch_guard: Arc<Mutex<()>>,
+        driver: Arc<EnvironmentDriver>,
     ) -> Result<i32> {
         let trace = observation.trace();
         let root = workspace::directory(&self.state, text(plan, "runId"))?;
         if stop.is_cancelled() {
             return Ok(143);
         }
-        atomic_write(&root.join("attempt"), id.as_bytes()).await?;
+        workspace::record_attempt(&root, id, plan["requireRetainedWorkspaceAttempt"].as_str())
+            .await?;
         atomic_write(
             &root.join("resources.json"),
             &serde_json::to_vec(&plan["resources"])?,
@@ -1880,13 +2124,13 @@ impl Controller {
             drop(launch_fence);
             return Err(error);
         }
-        drop(launch_fence);
-        let environment_task = if let Some((listener, control, uid)) = environment {
+        if let Some((listener, control, uid)) = environment {
             let controller = self.clone();
             let id = id.to_owned();
             let plan = plan.clone();
             let stop = stop.clone();
-            Some(tokio::spawn(async move {
+            let retain_guarded_turn = control.retains_guarded_receipt();
+            let task = tokio::spawn(async move {
                 if let Err(error) = controller
                     .environment(&id, &plan, uid, listener, control.clone(), stop.clone())
                     .await
@@ -1894,10 +2138,10 @@ impl Controller {
                     control.fail_with(error).await;
                     stop.cancel();
                 }
-            }))
-        } else {
-            None
-        };
+            });
+            *driver.task.lock().await = Some((task, retain_guarded_turn));
+        }
+        drop(launch_fence);
         // The submission has settled; coding-engine readiness and first
         // output retain their separate protocol observations.
         observation.submitted();
@@ -2021,14 +2265,8 @@ impl Controller {
         };
         systemd::stop(id).await?;
         stop.cancel();
-        if let Some(task) = environment_task {
-            task.abort();
-            let _ = task.await;
-        }
-        let control = self.environments.lock().await.remove(id);
-        if let Some(control) = control {
-            control.fail("Execution environment stopped.".into()).await;
-        }
+        self.retire_fenced_environment(id, "Execution environment stopped.".into(), &driver)
+            .await;
         let mounted = { self.mounted.lock().await.get(text(&plan, "runId")).cloned() };
         let consumer_result = if let Some(mounted) = mounted {
             mounted.fence_consumers().await
@@ -2152,6 +2390,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         super::cleanup::quarantine(&state, run, attempt)?;
     }
     let recovery_state = state.clone();
+    let recovery_data = data.clone();
     let recovery_cleanup = cleanup.clone();
     std::thread::Builder::new()
         .name("native-storage-recovery".into())
@@ -2170,6 +2409,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
                 for (run, attempt) in pending {
                     let progress = Arc::new(Mutex::new(cleanup::RecoveryProgress::default()));
                     let work = cleanup::RecoveryWork {
+                        data: recovery_data.clone(),
                         state: recovery_state.clone(),
                         run: run.clone(),
                         attempt: attempt.clone(),
@@ -2178,6 +2418,8 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
                         owner: None,
                         disk: None,
                         fenced: None,
+                        fenced_before_generation: std::collections::HashSet::new(),
+                        preserve_generation: false,
                         progress: progress.clone(),
                     };
                     match recovery_cleanup.start(&recovery_state, &run, &attempt, work) {

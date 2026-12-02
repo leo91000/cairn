@@ -1,4 +1,7 @@
 use super::*;
+use crate::conversation_lifecycle::{
+    QueuedPluginInventory, guarded_codex_restart_pending, queued_plugin_inventory_admission,
+};
 
 pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result<()> {
     let Some(mut chat) = db.conversation_for_run(run_id)? else {
@@ -101,9 +104,14 @@ pub(super) fn claim_steering(
     Ok(steering)
 }
 
+fn held_by_pause(chat: &Conversation, is_question: bool) -> bool {
+    chat.paused
+        && (chat.session_restart_requested || chat.environment_state.is_some() || !is_question)
+}
+
 /// Requeues messages left sending by an interrupted turn and returns the next one.
-pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
-    let paused = conversation(db, chat_id)?.paused;
+pub(crate) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
+    let chat = conversation(db, chat_id)?;
     let mut messages = db.conversation_messages(chat_id)?;
     for message in &mut messages {
         if message.status == MessageStatus::Sending {
@@ -111,14 +119,23 @@ pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
             db.save_message(message)?;
         }
     }
-    messages
-        .into_iter()
-        .find(|message| {
-            message.status == MessageStatus::Queued && (!paused || message.question_id.is_some())
-        })
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(Into::into)
+    let Some(message) = messages.into_iter().find(|message| {
+        message.status == MessageStatus::Queued
+            && !held_by_pause(&chat, message.question_id.is_some())
+    }) else {
+        return Ok(None);
+    };
+    if let Some(run_id) = &chat.run_id
+        && guarded_codex_restart_pending(db, &chat, db.run(run_id)?.as_ref())?
+    {
+        return Ok(None);
+    }
+    if queued_plugin_inventory_admission(db, &chat, &message.id, false)?
+        == QueuedPluginInventory::Hold
+    {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_value(message)?))
 }
 
 /// A chat whose last turn did not succeed returns what it never delivered, unless a
@@ -165,8 +182,7 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
 /// starts the next turn. A turn message held behind the pause is replayed first, as a
 /// recovery, so the agent that may have it is told to check what it already did.
 pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
-    if turn_returned(db, text(run, "id"))? || RunCheckpoint::antigravity_replay_refused_in(db, run)?
-    {
+    if turn_returned(db, text(run, "id"))? || replay_refused(db, run)? {
         return Ok(true);
     }
     let turn = run["chatExecution"]["messageId"].as_str();
@@ -178,6 +194,11 @@ pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bo
             && Some(message.id.as_str()) != turn
     });
     Ok(written_since && !turn_held(db, chat_id, run)?)
+}
+
+fn replay_refused(db: &Db<'_>, run: &Value) -> Result<bool> {
+    Ok(RunCheckpoint::retained_codex_replay_refused_in(db, run)?
+        || RunCheckpoint::antigravity_replay_refused_in(db, run)?)
 }
 
 /// The stopped turn still holds a message: its own, steering or an answer it claimed, even
@@ -220,7 +241,22 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let turn = execution["messageId"].as_str();
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
-    let replay_refused = RunCheckpoint::antigravity_replay_refused_in(db, run)?;
+    let retained_unconfirmed = RunCheckpoint::retained_codex_replay_refused_in(db, run)?;
+    let replay_refused =
+        retained_unconfirmed || RunCheckpoint::antigravity_replay_refused_in(db, run)?;
+    let claim_evidence = if retained_unconfirmed {
+        db.kv(&requeued_claims_key(text(run, "id")))?
+    } else {
+        None
+    };
+    let recorded_claims = claim_evidence
+        .as_ref()
+        .filter(|value| value.get("finishedAt") == Some(&run["finishedAt"]))
+        .and_then(|value| value["requeuedClaims"].as_array());
+    let legacy_settlement = retained_unconfirmed
+        && !operation
+        && recorded_claims.is_none()
+        && db.kv(&settled_key(run))?.as_ref() == Some(&run["finishedAt"]);
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
@@ -228,10 +264,28 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
             MessageStatus::Queued | MessageStatus::Sending
         );
         let own = !operation && Some(message.id.as_str()) == turn;
+        if !pending {
+            continue;
+        }
+        // Historical settlement put Sending input back into the queue without
+        // recording its claim. Older compatible steering may have reached the
+        // provider and needs explicit resubmission before replay.
+        let formerly_claimed = recorded_claims
+            .is_some_and(|ids| ids.iter().any(|id| id == message.id.as_str()))
+            || (legacy_settlement
+                && !own
+                && message.status == MessageStatus::Queued
+                && message.created_at <= ended_at
+                && steering_fits_turn(db, &message, run)?);
+        let claimed = message.status == MessageStatus::Sending || formerly_claimed;
+        if retained_unconfirmed && !own && !claimed {
+            // A replacement session needs new input. Keep work that was never
+            // claimed safely queued behind the pause, regardless of timestamp.
+            unsent.held.push(message);
+            continue;
+        }
         // Steering or an answer the stopping turn claimed after Stop belongs to it too.
-        if !pending
-            || (message.created_at > ended_at && !own && message.status != MessageStatus::Sending)
-        {
+        if message.created_at > ended_at && !own && !claimed {
             continue;
         }
         if operation {
@@ -242,7 +296,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         }
         // The turn's own message, and steering being sent to it, reached the agent only if a
         // process launched for this turn.
-        let uncertain = if own || message.status == MessageStatus::Sending {
+        let uncertain = if own || claimed {
             if received.is_none() {
                 received = Some(!never_received(db, run)?);
             }
@@ -270,10 +324,23 @@ pub(super) fn settled_key(run: &Value) -> String {
     format!("turn-settled:{}", text(run, "id"))
 }
 
-pub(super) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
-    Ok(db
-        .kv(&settled_key(run))?
-        .is_some_and(|ended| ended == run["finishedAt"]))
+pub(super) fn requeued_claims_key(run: &str) -> String {
+    format!("turn-requeued-claims:{run}")
+}
+
+pub(crate) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
+    if db.kv(&settled_key(run))?.as_ref() != Some(&run["finishedAt"]) {
+        return Ok(false);
+    }
+    // Recheck the disposition if startup uncertainty was learned after
+    // settlement. The turn's own input may already have been acknowledged.
+    if RunCheckpoint::retained_codex_replay_refused_in(db, run)?
+        && let Some(chat) = db.conversation_for_run(text(run, "id"))?
+    {
+        let unsent = unsent(db, &chat.id, run)?;
+        return Ok(unsent.returning.is_empty() && unsent.cancelled.is_empty());
+    }
+    Ok(true)
 }
 
 /// Returns a person's unsent messages to them instead of replaying them, and holds the rest
@@ -286,27 +353,57 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
     if run["status"] != ended["status"]
         || run["finishedAt"] != ended["finishedAt"]
         || run["chatExecution"]["messageId"] != ended["chatExecution"]["messageId"]
-        || settled(db, &run)?
     {
         return Ok(());
     }
-    db.set(&settled_key(&run), &run["finishedAt"], None)?;
+    let replay_refused = RunCheckpoint::retained_codex_replay_refused_in(db, &run)?;
+    settle_loaded_turn(db, chat_id, &run, replay_refused)
+}
+
+fn settle_loaded_turn(db: &Db<'_>, chat_id: &str, run: &Value, replay_refused: bool) -> Result<()> {
+    let already_settled = settled(db, run)?;
+    if replay_refused && (!already_settled || retained_inbox_cleanup_pending(db, run)?) {
+        // Publish the exact cleanup record with settlement. A matching completed
+        // cleanup is still valid when the same turn has already settled.
+        record_retained_inbox_cleanup(db, run, false)?;
+    }
+    if already_settled {
+        return Ok(());
+    }
     let turn = run["chatExecution"]["messageId"].as_str();
-    let unsent = unsent(db, chat_id, &run)?;
+    let unsent = unsent(db, chat_id, run)?;
     // A cancellation already paused the conversation when it was requested.
-    let held = !unsent.held.is_empty();
-    let ended_at = turn_end(db, &run)?;
+    let ended_at = turn_end(db, run)?;
+    if !unsent.held.is_empty() {
+        let chat = conversation(db, chat_id)?;
+        if !chat.paused
+            && !crate::conversation_lifecycle::apply_queued_plugin_inventory_pause(
+                db,
+                &chat,
+                run,
+                ended_at,
+                &unsent.held,
+            )?
+        {
+            pause_in(db, chat_id, true)?;
+        }
+    }
+    let mut requeued_claims = Vec::new();
     for mut message in unsent.held {
         // A message claimed after Stop stays claimed: the turn holds it, so resuming replays
         // the turn first and delivers it again.
         if message.status == MessageStatus::Sending && message.created_at <= ended_at {
             message.status = MessageStatus::Queued;
             db.save_message(&message)?;
+            requeued_claims.push(message.id.clone());
         }
     }
-    if held && !conversation(db, chat_id)?.paused {
-        pause_in(db, chat_id, true)?;
-    }
+    db.set(&settled_key(run), &run["finishedAt"], None)?;
+    db.set(
+        &requeued_claims_key(text(run, "id")),
+        &json!({"finishedAt": run["finishedAt"], "requeuedClaims": requeued_claims}),
+        None,
+    )?;
     for mut message in unsent.cancelled {
         message.status = MessageStatus::Cancelled;
         db.save_message(&message)?;
@@ -324,7 +421,7 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
         // This turn cannot be replayed once its message went back to its author.
         if Some(message.id.as_str()) == turn {
             db.set(
-                &format!("turn-returned:{}", text(&run, "id")),
+                &format!("turn-returned:{}", text(run, "id")),
                 &message.id.clone().into(),
                 None,
             )?;
@@ -334,6 +431,63 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
         db.save_message(&message)?;
     }
     Ok(())
+}
+
+fn retained_inbox_cleanup_key(run_id: &str) -> String {
+    format!("turn-retained-inbox-cleanup:{run_id}")
+}
+
+fn record_retained_inbox_cleanup(db: &Db<'_>, run: &Value, cleared: bool) -> Result<()> {
+    db.set(
+        &retained_inbox_cleanup_key(text(run, "id")),
+        &json!({
+            "finishedAt": run["finishedAt"],
+            "messageId": run["chatExecution"]["messageId"],
+            "cleared": cleared,
+        }),
+        None,
+    )
+}
+
+pub(super) fn retained_inbox_cleanup_pending(db: &Db<'_>, run: &Value) -> Result<bool> {
+    if let Some(state) = db.kv(&retained_inbox_cleanup_key(text(run, "id")))?
+        && state["finishedAt"] == run["finishedAt"]
+        && state["messageId"] == run["chatExecution"]["messageId"]
+    {
+        return Ok(state["cleared"] != true);
+    }
+    // A legacy manager could commit settlement before replacing the inbox.
+    Ok(run["finishedAt"].is_i64()
+        && db.kv(&settled_key(run))?.as_ref() == Some(&run["finishedAt"])
+        && RunCheckpoint::retained_codex_replay_refused_in(db, run)?)
+}
+
+pub(super) fn retained_inbox_cleanup_matches(db: &Db<'_>, expected: &Value) -> Result<bool> {
+    let Some(current) = db.run(text(expected, "id"))? else {
+        return Ok(false);
+    };
+    Ok(same_turn(expected, &current)
+        && current["finishedAt"] == expected["finishedAt"]
+        && retained_inbox_cleanup_pending(db, &current)?)
+}
+
+pub(super) fn finish_retained_inbox_cleanup(db: &Db<'_>, run: &Value) -> Result<()> {
+    if retained_inbox_cleanup_pending(db, run)? {
+        record_retained_inbox_cleanup(db, run, true)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn settle_unconfirmed_retained_input(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+) -> Result<bool> {
+    let replay_refused = RunCheckpoint::retained_codex_replay_refused_in(db, run)?;
+    if replay_refused {
+        settle_loaded_turn(db, chat_id, run, replay_refused)?;
+    }
+    Ok(replay_refused)
 }
 
 pub(crate) fn returned_key(message: &str) -> String {
@@ -435,6 +589,7 @@ pub(super) fn continue_run(
     snapshot: &Value,
     mut execution: ChatExecution,
     wakeup_id: Option<&str>,
+    empty_plugin_inventory: bool,
 ) -> Result<()> {
     require_workspace_not_cleaned(run)?;
     let agent = &snapshot["snapshot"]["agent"];
@@ -458,10 +613,40 @@ pub(super) fn continue_run(
     if checkpoint.antigravity_replay_refused(Some(&execution.message_id)) {
         return Err(Error::conflict(crate::antigravity::FRESH_INPUT_MESSAGE));
     }
+    if run["chatExecution"]["messageId"].as_str() == Some(execution.message_id.as_str())
+        && checkpoint.retained_codex_replay_refused(run)
+    {
+        return Err(Error::conflict(
+            crate::conversation_lifecycle::UNCONFIRMED_RETAINED_INPUT,
+        ));
+    }
+    if retained_inbox_cleanup_pending(db, run)? {
+        return Err(Error::conflict(
+            "Previous chat input is still being cleared.",
+        ));
+    }
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_state == Some(EnvironmentState::Expired)
         || run["environmentState"] == "expired";
+    let confirmed_node = run["freshSessionWorkspaceNode"]
+        .as_str()
+        .filter(|_| chat.session_restart_requested);
+    let prior_required_node = checkpoint
+        .required_native_workspace_node
+        .as_deref()
+        .filter(|_| !expired && run["sessionId"].is_null());
+    let required_node = confirmed_node.or(prior_required_node).map(str::to_owned);
+    let required_attempt = if confirmed_node.is_some() {
+        run["freshSessionWorkspaceAttempt"]
+            .as_str()
+            .map(str::to_owned)
+    } else if prior_required_node.is_some() {
+        checkpoint.required_native_workspace_attempt.clone()
+    } else {
+        None
+    };
     let retired_shared_checkout = !expired
+        && required_node.is_none()
         && run["retiredSharedCheckout"] == true
         && (checkpoint.prepared().is_none() || run["sessionId"].is_null());
     let fresh_environment_without_session =
@@ -479,17 +664,42 @@ pub(super) fn continue_run(
                 previous != execution.message_id
                     && checkpoint.antigravity_replay_refused(Some(previous))
             });
+    let new_input_without_retained_workspace = empty_plugin_inventory
+        && provider == Provider::Codex
+        && required_node.is_none()
+        && checkpoint.required_native_workspace_attempt.is_none()
+        && run["chatExecution"]["messageId"].as_str() != Some(execution.message_id.as_str())
+        && checkpoint.retained_codex_replay_refused(run);
     let restart_requested = expired
         || retired_shared_checkout
         || fresh_environment_without_session
         || unfinished_handoff
         || new_input_without_antigravity_session
+        || new_input_without_retained_workspace
         || chat.session_restart_requested
         || checkpoint.fresh_session == Some(true);
+    if let Some(node) = &required_node
+        && (expired || crate::nodes::owner_node(run) != node)
+    {
+        return Err(Error::conflict(
+            "The original native workspace is unavailable.",
+        ));
+    }
+    checkpoint
+        .required_native_workspace_node
+        .clone_from(&required_node);
+    checkpoint.required_native_workspace_attempt = required_attempt;
+    if let Some(node) = &required_node {
+        checkpoint.node_id = Some(Some(node.clone()));
+    }
     if provider != Provider::of_run(run)? || restart_requested {
-        if !expired
+        if new_input_without_retained_workspace {
+            checkpoint.workspace_initialized = Some(false);
+        } else if !expired
             && !retired_shared_checkout
-            && (run["sessionId"].is_string() || new_input_without_antigravity_session)
+            && (run["sessionId"].is_string()
+                || new_input_without_antigravity_session
+                || required_node.is_some())
         {
             checkpoint.workspace_initialized = Some(true);
         }
@@ -516,7 +726,7 @@ pub(super) fn continue_run(
         )?;
         let status = if expired {
             "Starting a fresh environment using the preserved conversation history".to_owned()
-        } else if retired_shared_checkout {
+        } else if retired_shared_checkout || new_input_without_retained_workspace {
             "Starting a new isolated workspace using the conversation history".to_owned()
         } else {
             format!(
@@ -547,6 +757,7 @@ pub(super) fn continue_run(
     checkpoint.acknowledge_finalization_observation();
     checkpoint.move_recovery_reservation = None;
     checkpoint.provider_retry_reservation = None;
+    checkpoint.confirmed_retained_startup = None;
     checkpoint.pending_paid_admission = None;
     checkpoint.controller_observation = None;
     // A new turn after one that did not succeed gives up the environment that turn retained,
@@ -593,6 +804,9 @@ pub(super) fn continue_run(
         boundary: Some(json!({
             "chatExecution": serde_json::to_value(execution)?,
             "sourceTaskInitialTurn": null,
+            "freshSessionWorkspaceNode": null,
+            "freshSessionWorkspaceAttempt": null,
+            "retiredRestartPaused": null,
             "retiredSharedCheckout": retired_shared_checkout.then_some(true),
             "chatMessageDigest": null,
             "chatMessageChanged": null,
@@ -622,7 +836,7 @@ pub(super) fn resumes_mission_thread(run: &Value) -> bool {
 pub(super) fn launch_turn(
     db: &Db<'_>,
     chat_id: &str,
-    run: Option<Value>,
+    expected_run: Option<&Value>,
     mut message: Value,
     mut snapshot: Value,
 ) -> Result<()> {
@@ -635,7 +849,7 @@ pub(super) fn launch_turn(
     // Retry preparation if a new turn, retirement or backend choice committed
     // while the snapshot was being built. The message stays queued.
     let current = db.run(chat.run_id.as_deref().unwrap_or(""))?;
-    let same_run = match (&run, &current) {
+    let same_run = match (expected_run, &current) {
         (Some(expected), Some(current)) => same_turn(expected, current),
         (None, None) => true,
         _ => false,
@@ -659,10 +873,10 @@ pub(super) fn launch_turn(
                     .is_ok_and(|message| same_content(&current, &message))
         })
     };
-    let held_by_pause = chat.paused && !message["questionId"].is_string();
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
-        || held_by_pause
+        || held_by_pause(&chat, message["questionId"].is_string())
         || !unchanged
+        || guarded_codex_restart_pending(db, &chat, current.as_ref())?
     {
         return Ok(());
     }
@@ -672,12 +886,22 @@ pub(super) fn launch_turn(
         // this conversation again. Its poll may be behind the scheduler.
         if crate::environment_expiration::pending(db, run_id)?
             || RunCheckpoint::awaiting_native_retirement_in(db, run_id)?
+            || retained_inbox_cleanup_pending(db, run)?
             || (run["status"] == RunStatus::Succeeded
                 && RunCheckpoint::held_deadline_elapsed_in(db, run_id, now())?)
         {
             return Ok(());
         }
     }
+    let inventory = if waking {
+        QueuedPluginInventory::Ready
+    } else {
+        queued_plugin_inventory_admission(db, &chat, text(&message, "id"), true)?
+    };
+    if inventory == QueuedPluginInventory::Hold {
+        return Ok(());
+    }
+    let run = current;
     crate::coding_agent_configuration::freeze_message(db, &mut snapshot, run.as_ref(), &message)?;
     let provider = Provider::of_run(&snapshot)?;
     provider
@@ -723,6 +947,7 @@ pub(super) fn launch_turn(
             &snapshot,
             execution,
             message["wakeup"]["id"].as_str(),
+            inventory == QueuedPluginInventory::WorkspaceAbsent,
         )?;
         text(&run, "id").to_owned()
     } else {
@@ -734,10 +959,12 @@ pub(super) fn launch_turn(
     };
     db.delete(&format!("turn-returned:{run_id}"))?;
     db.delete(&format!("turn-settled:{run_id}"))?;
+    db.delete(&retained_inbox_cleanup_key(&run_id))?;
+    db.delete(&requeued_claims_key(&run_id))?;
     match &launched_by {
         Some(message) => {
             crate::conversation_writers::record_turn(db, &run_id, message)?;
-            if provider == Provider::Antigravity {
+            if matches!(provider, Provider::Antigravity | Provider::Codex) {
                 let input = required(find_message(db, chat_id, message)?, "Message not found")?;
                 let digest = crate::conversation_writers::entry_digest(&input)?;
                 db.change_run(

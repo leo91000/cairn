@@ -131,7 +131,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     {
         let _storage = disk::lock(&controller.state).await.unwrap();
         let error = controller
-            .check_preparation_space(&plan, true)
+            .check_preparation_space(&plan, true, None)
             .await
             .unwrap_err();
         assert_eq!(error.status, 507);
@@ -164,7 +164,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     {
         let _storage = disk::lock(&controller.state).await.unwrap();
         controller
-            .check_preparation_space(&plan, true)
+            .check_preparation_space(&plan, true, None)
             .await
             .unwrap();
     }
@@ -173,6 +173,52 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     assert_eq!(capacity.attempts[&active].bytes, 768 * disk::MIB);
     assert!(!capacity.attempts[&active].requested);
     drop(owned);
+}
+
+#[tokio::test]
+async fn retained_start_counts_backing_under_its_existing_workspace_owner() {
+    let (_root, controller) = fixture().await;
+    controller.budget.lock().await["limits"]["diskMiB"] = json!(132);
+    disk::use_active_allowances(&controller.state)
+        .await
+        .unwrap();
+    let run = crate::config::id();
+    let directory = crate::storage::environment::directory(&controller.state, &run).unwrap();
+    let root = workspace::directory(&controller.state, &run).unwrap();
+    let workload = workspace::workload(&controller.state, &run).unwrap();
+    for path in [&directory, &root, &workload] {
+        private_dir(path).await.unwrap();
+    }
+    atomic_write(&directory.join("directory.json"), b"{}")
+        .await
+        .unwrap();
+    atomic_write(&root.join("initialized"), b"1").await.unwrap();
+    atomic_write(
+        &workload.join("paid-backing"),
+        &vec![1; (16 * disk::MIB) as usize],
+    )
+    .await
+    .unwrap();
+
+    let plan = json!({ "runId": run, "resources": { "diskMiB": 128 } });
+    let _storage = disk::lock(&controller.state).await.unwrap();
+    let owner = Arc::new(
+        workspace::execution_ownership(&controller.state, &run)
+            .await
+            .unwrap(),
+    );
+    let rejected = controller
+        .check_preparation_space(&plan, true, None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rejected.message,
+        crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
+    );
+    controller
+        .check_preparation_space(&plan, true, Some(owner))
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -299,7 +345,7 @@ pub(crate) async fn output_limit_completion(attempt: &str) -> crate::runner::Con
     assert_eq!(tokio::fs::metadata(log).await.unwrap().len(), MAX_LOG + 1);
     atomic_write(
         &controller.file(attempt, "exit"),
-        exit_record(code, false, controller.terminal_reason(attempt).await).as_bytes(),
+        exit_record(code, false, controller.terminal_reason(attempt).await, None).as_bytes(),
     )
     .await
     .unwrap();
@@ -456,7 +502,7 @@ async fn optional_base_limits_do_not_reject_valid_zip_preparation() {
             "nativeProjectArchives": archives
         });
         controller
-            .check_preparation_space(&plan, false)
+            .check_preparation_space(&plan, false, None)
             .await
             .unwrap();
         assert!(
@@ -494,7 +540,7 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
 
     let before = disk::usage_scans_of(&controller.state);
     controller
-        .check_preparation_space(&plan(15), false)
+        .check_preparation_space(&plan(15), false, None)
         .await
         .unwrap();
     assert_eq!(disk::usage_scans_of(&controller.state) - before, 1);
@@ -504,7 +550,7 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
     let huge = controller.disk_limit().await.unwrap() * 2;
     assert!(
         controller
-            .check_preparation_space(&plan(huge), false)
+            .check_preparation_space(&plan(huge), false, None)
             .await
             .is_err()
     );
@@ -526,7 +572,7 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
     });
     controller.budget.lock().await["limits"]["diskMiB"] = 10.into();
     let error = controller
-        .check_preparation_space(&plan, false)
+        .check_preparation_space(&plan, false, None)
         .await
         .unwrap_err();
     assert_eq!(error.status, 507);
@@ -536,7 +582,7 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
     );
     plan["resources"]["diskMiB"] = 4.into();
     let error = controller
-        .check_preparation_space(&plan, false)
+        .check_preparation_space(&plan, false, None)
         .await
         .unwrap_err();
     assert_eq!(error.status, 409);
@@ -544,7 +590,7 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
     plan["resources"]["diskMiB"] = 16.into();
     controller.budget.lock().await["limits"]["diskMiB"] = 16.into();
     controller
-        .check_preparation_space(&plan, false)
+        .check_preparation_space(&plan, false, None)
         .await
         .unwrap();
 }
@@ -584,7 +630,7 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
     // A negotiated pool does not count a configured percentage reserve.
     disk::use_active_allowances(state).await.unwrap();
     controller
-        .check_preparation_space(&plan, false)
+        .check_preparation_space(&plan, false, None)
         .await
         .unwrap();
     assert!(pool.join(&evictable).is_dir());
@@ -604,7 +650,7 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
     controller.budget.lock().await["limits"]["diskMiB"] = (limit + seed.div_ceil(disk::MIB)).into();
     assert!(controller.disk_growth().await.unwrap() > seed);
     let error = controller
-        .check_preparation_space(&plan, false)
+        .check_preparation_space(&plan, false, None)
         .await
         .unwrap_err();
     assert_eq!(error.status, 507);
@@ -876,6 +922,522 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
         }),
     };
     (root, controller)
+}
+
+#[tokio::test]
+async fn turn_start_reports_active_native_preparation_until_cancelled() {
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let turn = crate::config::id();
+    let read_turn = |suffix: &str| {
+        let request = Request::builder()
+            .uri(format!("/runs/{attempt}/turn/{turn}{suffix}"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::empty())
+            .unwrap();
+        Box::pin(handler(State(controller.clone()), request))
+    };
+    let stop = CancellationToken::new();
+    controller.active.lock().await.insert(
+        attempt.clone(),
+        Attempt {
+            run: crate::config::id(),
+            expires: None,
+            stop: stop.clone(),
+            started: false,
+            protection: None,
+            suspension: Arc::new(super::super::suspension::Suspension::new(
+                &controller.state,
+                &attempt,
+            )),
+            live_access: Arc::default(),
+        },
+    );
+    let response = handler(
+        State(controller.clone()),
+        Request::builder()
+            .method("POST")
+            .uri(format!("/runs/{attempt}"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        crate::runner::NATIVE_ADMISSION_CONTENT_TYPE
+    );
+
+    let response = read_turn("/start").await.unwrap();
+    assert_eq!(response.status(), 202);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(state[crate::runner::NATIVE_PREPARATION_PENDING], true);
+
+    let completion = read_turn("").await.unwrap_err();
+    assert_eq!(completion.status, 503);
+    let control = crate::background_jobs::controller::Control::for_plan(json!({
+        "turnId": &turn,
+    }));
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
+    let response = tokio::time::timeout(Duration::from_secs(1), read_turn("/start"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(state[crate::runner::NATIVE_PREPARATION_PENDING], true);
+
+    let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = crate::background_jobs::channel::Channel::attach(stream);
+    control.attach(channel, crate::config::id()).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let response = read_turn("/start").await.unwrap();
+    assert_eq!(response.status(), 202);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(state["pending"], true);
+    assert_eq!(state[crate::runner::NATIVE_PROVIDER_READY], true);
+    assert!(
+        state[crate::runner::NATIVE_PROVIDER_ELAPSED_MS]
+            .as_u64()
+            .unwrap()
+            >= 10_000
+    );
+
+    tokio::time::advance(Duration::from_secs(180)).await;
+    control.begin(&turn, 23).await.unwrap();
+    let response = read_turn("/start").await.unwrap();
+    assert_eq!(response.status(), 200);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let started: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(started["offset"], 23);
+    let provider_elapsed = &started[crate::runner::NATIVE_PROVIDER_ELAPSED_MS];
+    assert!(provider_elapsed.as_u64().unwrap() >= 190_000);
+
+    tokio::time::advance(Duration::from_secs(200)).await;
+    let response = read_turn("/start").await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), started);
+
+    control.finished(&attempt, &turn, 0, 31).await.unwrap();
+    assert_eq!(control.start_offset(&turn).await.unwrap(), 23);
+    let response = read_turn("/start").await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({
+            "offset": 23,
+            (crate::runner::NATIVE_TURN_COMPLETED): true,
+            (crate::runner::NATIVE_PROVIDER_ELAPSED_MS): provider_elapsed,
+        })
+    );
+    let response = read_turn("").await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let receipt: crate::background_jobs::controller::TurnReceipt =
+        serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((&receipt.attempt_id, &receipt.turn_id), (&attempt, &turn));
+    assert_eq!(
+        (receipt.code, receipt.log_start, receipt.log_end),
+        (0, 23, 31)
+    );
+
+    controller.environments.lock().await.remove(&attempt);
+    stop.cancel();
+    let stopped = read_turn("/start").await.unwrap_err();
+    assert_eq!(stopped.status, 503);
+}
+
+#[tokio::test]
+async fn guarded_codex_failure_receipt_survives_relay_and_attempt_stop() {
+    guarded_codex_failure_receipt_survives_retirement(false).await;
+}
+
+#[tokio::test]
+async fn guarded_codex_failure_receipt_survives_native_lease_expiry() {
+    guarded_codex_failure_receipt_survives_retirement(true).await;
+}
+
+async fn guarded_codex_failure_receipt_survives_retirement(lease_expires: bool) {
+    use crate::background_jobs::{
+        channel::Channel,
+        controller::{Control, STOPPED_TURN_RECEIPT_FILE, TurnReceipt, UNSTARTED_TURN_FILE},
+    };
+
+    let (_root, controller) = fixture().await;
+    let (attempt, turn, source) = (
+        crate::config::id(),
+        crate::config::id(),
+        crate::config::id(),
+    );
+    let plan = json!({
+        "turnId": turn,
+        "requireRetainedWorkspaceAttempt": source,
+        "chat": {"provider": "codex"},
+    });
+    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
+    let control = if lease_expires {
+        Control::for_native_plan(plan, receipt_path.clone())
+    } else {
+        Control::for_plan(plan)
+    };
+    let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(stream);
+    control.attach(channel, crate::config::id()).await.unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
+    control.begin(&turn, 23).await.unwrap();
+    atomic_write(&controller.file(&attempt, "log"), &[0; 31])
+        .await
+        .unwrap();
+
+    let unstarted = controller.file(&attempt, UNSTARTED_TURN_FILE);
+    let unrelated = crate::config::id();
+    if lease_expires {
+        controller
+            .finish_environment_turn(&attempt, &control, &turn, 1)
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        controller.watch_lease(&attempt, stop.clone()).await;
+        assert!(stop.is_cancelled());
+    } else {
+        control.finished(&attempt, &turn, 1, 31).await.unwrap();
+        control
+            .preserve_stopped_turn(&unstarted, &receipt_path, Some(&unrelated))
+            .await;
+        assert!(!receipt_path.exists());
+        // A generic relay Stop has no turn query.
+        control
+            .preserve_stopped_turn(&unstarted, &receipt_path, None)
+            .await;
+    }
+    assert!(!unstarted.exists());
+    controller.environments.lock().await.remove(&attempt);
+    drop(control);
+    let read = |turn_id: &str| {
+        let request = Request::builder()
+            .uri(format!("/runs/{attempt}/turn/{turn_id}"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::empty())
+            .unwrap();
+        handler(State(controller.clone()), request)
+    };
+    let response = read(&turn).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let receipt: TurnReceipt = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((&receipt.attempt_id, &receipt.turn_id), (&attempt, &turn));
+    assert_eq!(
+        (receipt.code, receipt.log_start, receipt.log_end),
+        (1, 23, 31)
+    );
+    let result = read(&unrelated).await.unwrap_err();
+    assert_eq!(result.status, 503);
+}
+
+#[tokio::test]
+async fn guarded_codex_completion_in_progress_survives_driver_retirement() {
+    use crate::background_jobs::{
+        channel::Channel,
+        controller::{STOPPED_TURN_RECEIPT_FILE, stopped_turn_receipt},
+    };
+
+    let (_root, controller) = fixture().await;
+    let (attempt, turn) = (crate::config::id(), crate::config::id());
+    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
+    let control = Control::for_native_plan(
+        json!({
+            "turnId": turn,
+            "requireRetainedWorkspaceAttempt": crate::config::id(),
+            "chat": {"provider": "codex"},
+        }),
+        receipt_path.clone(),
+    );
+    let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(stream);
+    control.attach(channel, crate::config::id()).await.unwrap();
+    control.begin(&turn, 23).await.unwrap();
+    atomic_write(&controller.file(&attempt, "log"), &[0; 31])
+        .await
+        .unwrap();
+
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
+    let log = controller.log_lock.lock().await;
+    let (received, accepted) = tokio::sync::oneshot::channel();
+    let driver = tokio::spawn({
+        let (controller, attempt, turn, control) = (
+            controller.clone(),
+            attempt.clone(),
+            turn.clone(),
+            control.clone(),
+        );
+        async move {
+            received.send(()).unwrap();
+            controller
+                .finish_environment_turn(&attempt, &control, &turn, 1)
+                .await
+                .unwrap();
+        }
+    });
+    accepted.await.unwrap();
+    controller
+        .begin_environment_retirement(&attempt, "Native workload stop must be retried.")
+        .await;
+    assert!(control.read_turn_receipt(&turn).await.unwrap().is_none());
+    assert!(controller.environments.lock().await.contains_key(&attempt));
+
+    let driver = EnvironmentDriver {
+        task: Mutex::new(Some((driver, true))),
+    };
+    let mut retiring = tokio::spawn({
+        let (controller, attempt) = (controller.clone(), attempt.clone());
+        async move {
+            controller
+                .retire_fenced_environment(&attempt, "Native workload stopped.".into(), &driver)
+                .await;
+        }
+    });
+    let joining = tokio::time::timeout(Duration::from_millis(100), &mut retiring).await;
+    drop(log);
+    match joining {
+        Ok(result) => result.unwrap(),
+        Err(_) => retiring.await.unwrap(),
+    }
+
+    assert!(!controller.environments.lock().await.contains_key(&attempt));
+    let receipt = stopped_turn_receipt(&receipt_path, &attempt, &turn)
+        .await
+        .expect("retirement preserves the completion already accepted by the driver");
+    assert_eq!(
+        (receipt.code, receipt.log_start, receipt.log_end),
+        (1, 23, 31)
+    );
+}
+
+#[tokio::test]
+async fn guarded_codex_completion_queued_before_stop_keeps_its_log_boundary() {
+    use crate::background_jobs::controller::stopped_turn_receipt;
+
+    let (_root, controller) = fixture().await;
+    let (attempt, turn) = (crate::config::id(), crate::config::id());
+    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
+    let control = Control::for_native_plan(
+        json!({
+            "turnId": turn,
+            "requireRetainedWorkspaceAttempt": crate::config::id(),
+            "chat": {"provider": "codex"},
+        }),
+        receipt_path.clone(),
+    );
+    let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(stream);
+    control
+        .attach(channel.clone(), crate::config::id())
+        .await
+        .unwrap();
+    atomic_write(&controller.file(&attempt, "log"), &[0; 23])
+        .await
+        .unwrap();
+    let (queued, events) = mpsc::channel(3);
+    for event in [
+        EnvironmentEvent::TurnStarted {
+            turn_id: turn.clone(),
+        },
+        EnvironmentEvent::Output {
+            turn_id: turn.clone(),
+            stderr: false,
+            data: STANDARD.encode(b"finished"),
+        },
+        EnvironmentEvent::TurnFinished {
+            turn_id: turn.clone(),
+            code: 1,
+        },
+    ] {
+        queued.send(event).await.unwrap();
+    }
+    drop(queued);
+    let stop = CancellationToken::new();
+    stop.cancel();
+    controller
+        .environment_events(&attempt, &control, &channel, events, &stop)
+        .await
+        .unwrap();
+
+    let receipt = stopped_turn_receipt(&receipt_path, &attempt, &turn)
+        .await
+        .unwrap();
+    let log = tokio::fs::read(controller.file(&attempt, "log"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (receipt.code, receipt.log_start, receipt.log_end),
+        (1, 23, log.len() as u64)
+    );
+    let mut output = &log[23..];
+    let event: Event =
+        serde_json::from_value(wire::read(&mut output).await.unwrap().unwrap()).unwrap();
+    assert!(
+        matches!(event, Event::Output { stderr: false, data } if data == STANDARD.encode(b"finished"))
+    );
+    assert!(wire::read(&mut output).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn guarded_codex_receipt_is_observable_while_retirement_retries_persistence() {
+    let (_root, controller) = fixture().await;
+    let (attempt, turn) = (crate::config::id(), crate::config::id());
+    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
+    tokio::fs::create_dir(&receipt_path).await.unwrap();
+    let control = Control::for_native_plan(
+        json!({
+            "turnId": turn,
+            "requireRetainedWorkspaceAttempt": crate::config::id(),
+            "chat": {"provider": "codex"},
+        }),
+        receipt_path.clone(),
+    );
+    let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(stream);
+    control.attach(channel, crate::config::id()).await.unwrap();
+    control.begin(&turn, 23).await.unwrap();
+    control.finished(&attempt, &turn, 1, 31).await.unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
+    tokio::fs::remove_dir(&receipt_path).await.unwrap();
+
+    let refresh = control.hold_file_refresh_fixture().await;
+    let (sent, started) = tokio::sync::oneshot::channel();
+    let retiring = tokio::spawn({
+        let (controller, attempt) = (controller.clone(), attempt.clone());
+        async move {
+            sent.send(()).unwrap();
+            controller
+                .retire_environment(&attempt, "Fixture retired.".into())
+                .await;
+        }
+    });
+    started.await.unwrap();
+    let read = || {
+        let request = Request::builder()
+            .uri(format!("/runs/{attempt}/turn/{turn}"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::empty())
+            .unwrap();
+        handler(State(controller.clone()), request)
+    };
+    let live = read().await;
+    drop(refresh);
+    retiring.await.unwrap();
+
+    for response in [live, read().await] {
+        let bytes = axum::body::to_bytes(response.unwrap().into_body(), 1024)
+            .await
+            .unwrap();
+        let receipt: crate::background_jobs::controller::TurnReceipt =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((&receipt.attempt_id, &receipt.turn_id), (&attempt, &turn));
+        assert_eq!(
+            (receipt.code, receipt.log_start, receipt.log_end),
+            (1, 23, 31)
+        );
+    }
+}
+
+#[tokio::test]
+async fn retired_native_control_keeps_known_receipt_until_its_directory_is_available() {
+    use crate::background_jobs::controller::read_stopped_turn;
+
+    let (_root, controller) = fixture().await;
+    let (attempt, turn) = (crate::config::id(), crate::config::id());
+    let receipt_path = controller.file(&attempt, STOPPED_TURN_RECEIPT_FILE);
+    let parent = receipt_path.parent().unwrap();
+    let unavailable = parent.with_extension("unavailable");
+    let control = Control::for_native_plan(
+        json!({
+            "turnId": turn,
+            "requireRetainedWorkspaceAttempt": crate::config::id(),
+            "chat": {"provider": "codex"},
+        }),
+        receipt_path.clone(),
+    );
+    let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(stream);
+    control.attach(channel, crate::config::id()).await.unwrap();
+    control.begin(&turn, 23).await.unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
+
+    tokio::fs::rename(parent, &unavailable).await.unwrap();
+    control.finished(&attempt, &turn, 1, 31).await.unwrap();
+    assert!(
+        !controller
+            .retire_environment(&attempt, "Fixture fenced.".into())
+            .await
+    );
+    assert!(
+        read_stopped_turn(&receipt_path, &attempt, &turn)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(controller.environments.lock().await.contains_key(&attempt));
+
+    tokio::fs::rename(&unavailable, parent).await.unwrap();
+    assert!(
+        controller
+            .retire_environment(&attempt, "Fixture fence retried.".into())
+            .await
+    );
+    assert!(!controller.environments.lock().await.contains_key(&attempt));
+    let record = read_stopped_turn(&receipt_path, &attempt, &turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            record.receipt.code,
+            record.receipt.log_start,
+            record.receipt.log_end
+        ),
+        (1, 23, 31)
+    );
 }
 
 #[tokio::test]
@@ -2131,7 +2693,7 @@ async fn failed_native_flush_survives_read_only_final_write_after_cleanup() {
     let (_fixture, controller) = fixture().await;
     let attempt = crate::config::id();
     let (code, failed) = completion_status(1, block::Completion::FailedFlush);
-    let record = exit_record(code, failed, None);
+    let record = exit_record(code, failed, None, None);
     controller.active.lock().await.insert(
         attempt.clone(),
         Attempt {
@@ -2152,7 +2714,7 @@ async fn failed_native_flush_survives_read_only_final_write_after_cleanup() {
         .unwrap();
     let marker = controller.file(&attempt, "active");
     atomic_write(&marker, b"run").await.unwrap();
-    preserve_interrupted_exit(&marker).await.unwrap();
+    preserve_interrupted_exit(&marker, None).await.unwrap();
     let response = handler(
         State(controller.clone()),
         request(&format!("/runs/{attempt}/wait"), &json!({})),
@@ -2226,7 +2788,7 @@ async fn failed_native_flush_survives_read_only_final_write_after_cleanup() {
     }
     let (code, failed) = completion_status(1, block::Completion::Flushed);
     assert_eq!(
-        serde_json::from_str::<Value>(&exit_record(code, failed, None)).unwrap(),
+        serde_json::from_str::<Value>(&exit_record(code, failed, None, None)).unwrap(),
         json!({ "StatusCode": 1, "PhysicalFinalized": true })
     );
 }
@@ -3086,6 +3648,309 @@ async fn expired_or_stopped_attempts_cannot_start_or_regain_a_lease() {
 }
 
 #[tokio::test]
+async fn missing_retained_workspace_refuses_startup_before_launch() {
+    let (_fixture, controller) = fixture().await;
+    let run = crate::config::id();
+    let attempt = crate::config::id();
+    let stage = controller.data.join("runs").join(&run);
+    let workspace = stage.join("workspace");
+    let home = stage.join("home");
+    let plans = controller.data.join("runner-plans");
+    for directory in [&workspace, &home, &plans] {
+        private_dir(directory).await.unwrap();
+    }
+    let plan = json!({
+        "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true,
+        "cwd": workspace, "projectRoot": workspace, "sandbox": "workspace-write",
+        "args": [], "prompt": "fixture", "expires": null,
+        "resumeWorkspace": true, "requireRetainedWorkspaceAttempt": crate::config::id(),
+        "resources": { "cpu": 1, "memoryMiB": 256, "diskMiB": 128 },
+        "imports": [
+            { "source": workspace, "target": workspace },
+            { "source": home, "target": "/home/node" },
+        ],
+    });
+    atomic_write(
+        &plans.join(format!("{attempt}.json")),
+        &serde_json::to_vec(&plan).unwrap(),
+    )
+    .await
+    .unwrap();
+    let assert_refused = |error: Error| {
+        assert_eq!(error.status, 409);
+        assert_eq!(
+            error.code.as_deref(),
+            Some(super::super::RETAINED_WORKSPACE_UNAVAILABLE)
+        );
+        assert!(!controller.file(&attempt, "active").exists());
+    };
+    let start = || {
+        Box::pin(handler(
+            State(controller.clone()),
+            request(&format!("/runs/{attempt}"), &Value::Null),
+        ))
+    };
+    assert_refused(start().await.unwrap_err());
+    handler(
+        State(controller.clone()),
+        request(
+            &format!("/runs/{attempt}/lease"),
+            &json!({ "remainingMs": 60_000 }),
+        ),
+    )
+    .await
+    .unwrap();
+    let owner = crate::config::id();
+    controller.active.lock().await.insert(
+        owner.clone(),
+        Attempt {
+            run: crate::config::id(),
+            expires: None,
+            stop: CancellationToken::new(),
+            started: true,
+            protection: None,
+            suspension: Arc::new(super::super::suspension::Suspension::new(
+                &controller.state,
+                &owner,
+            )),
+            live_access: Arc::default(),
+        },
+    );
+    controller
+        .leases
+        .lock()
+        .await
+        .insert(owner.clone(), crate::nodes::boot_ms() + 60_000);
+    let reservation = crate::config::id();
+    Box::pin(handler(
+        State(controller.clone()),
+        request(
+            "/exclusive/acquire",
+            &json!({
+                "id": reservation, "epoch": 1, "ownerAttemptId": owner,
+                "expiresAt": crate::config::now() + 60_000,
+                "reason": "Fixture exclusive reservation",
+            }),
+        ),
+    ))
+    .await
+    .unwrap();
+    let error = start().await.unwrap_err();
+    assert_eq!(
+        error.message,
+        "Node admission is reserved for another execution."
+    );
+    assert_refused(error);
+
+    let run_marker = controller.file(&attempt, "run");
+    atomic_write(&run_marker, run.as_bytes()).await.unwrap();
+    let error = start().await.unwrap_err();
+    assert_eq!(error.status, 409);
+    assert!(error.code.is_none());
+    tokio::fs::remove_file(run_marker).await.unwrap();
+
+    controller.active.lock().await.remove(&owner);
+    Box::pin(handler(
+        State(controller.clone()),
+        request(
+            "/exclusive/release",
+            &json!({ "id": reservation, "epoch": 1 }),
+        ),
+    ))
+    .await
+    .unwrap();
+
+    controller.mode.lock().await["generation"] = json!(crate::config::id());
+    assert_refused(start().await.unwrap_err());
+    controller.mode.lock().await["generation"] = Value::Null;
+
+    controller.budget.lock().await["limits"]["memoryMiB"] = json!(128);
+    assert_refused(start().await.unwrap_err());
+    controller.budget.lock().await["limits"]["memoryMiB"] = json!(1024);
+    let owner = workspace::execution_ownership(&controller.state, &run)
+        .await
+        .unwrap();
+    assert_refused(start().await.unwrap_err());
+    drop(owner);
+
+    let error = handler(
+        State(controller.clone()),
+        request(&format!("/runs/{attempt}"), &Value::Null),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, 409);
+    assert_eq!(
+        error.code.as_deref(),
+        Some("retained_native_workspace_unavailable")
+    );
+    assert!(!controller.active.lock().await.contains_key(&attempt));
+    assert!(!controller.file(&attempt, "active").exists());
+
+    let root = workspace::directory(&controller.state, &run).unwrap();
+    atomic_write(&root.join("block-initialized"), b"1")
+        .await
+        .unwrap();
+    let directory = crate::storage::environment::directory(&controller.state, &run).unwrap();
+    let source = directory.join("resize-source");
+    private_dir(&source).await.unwrap();
+    atomic_write(&directory.join("bootstrap.pending"), b"resizing")
+        .await
+        .unwrap();
+    let journal = source.join("journal-v2.sqlite");
+    atomic_write(&journal, b"unreadable journal").await.unwrap();
+
+    let error = handler(
+        State(controller.clone()),
+        request(&format!("/runs/{attempt}"), &Value::Null),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, 409);
+    assert_eq!(
+        error.code.as_deref(),
+        Some("retained_native_workspace_unavailable")
+    );
+    assert!(!controller.file(&attempt, "active").exists());
+    assert_eq!(
+        tokio::fs::read(journal).await.unwrap(),
+        b"unreadable journal"
+    );
+
+    assert_eq!(controller.stopped_result(&attempt).await, json!({}));
+    assert!(controller.plan(&attempt).await.is_ok());
+    tokio::fs::remove_dir(&home).await.unwrap();
+    assert!(controller.plan(&attempt).await.is_err());
+    // The failed import no longer qualifies a launch. The durably stopped,
+    // unpublished attempt still has exact plan and workspace identities.
+    atomic_write(&controller.file(&attempt, "stopped"), b"1")
+        .await
+        .unwrap();
+    assert_eq!(
+        controller.stopped_result(&attempt).await["NativeStartFenced"]["attemptId"],
+        attempt
+    );
+    atomic_write(&controller.file(&attempt, "run"), run.as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(controller.stopped_result(&attempt).await, json!({}));
+    let source = plan["requireRetainedWorkspaceAttempt"].as_str().unwrap();
+    workspace::record_attempt(&root, source, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        controller.stopped_result(&attempt).await["NativeStartFenced"]["attemptId"],
+        attempt
+    );
+    atomic_write(&controller.file(&attempt, "active"), run.as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        controller.stopped_result(&attempt).await,
+        json!({ "NativeStartFencePending": { "attemptId": attempt } })
+    );
+
+    let owner =
+        crate::file_lock::exclusive(&root.join("owner.lock"), "Fixture owns workspace").unwrap();
+    assert!(fenced_before_recording_generation(
+        &controller.state,
+        &run,
+        &attempt,
+        &plan
+    ));
+    let recovered_plan = read_native_plan(&controller.data, &attempt).await.unwrap();
+    let earlier_retry = crate::config::id();
+    workspace::record_attempt(&root, &earlier_retry, Some(source))
+        .await
+        .unwrap();
+    assert!(fenced_before_recording_generation(
+        &controller.state,
+        &run,
+        &attempt,
+        &recovered_plan
+    ));
+    controller
+        .record_cleanup_pending(&attempt, "fixture provisional cleanup")
+        .await
+        .unwrap();
+    let normal_exit: Value =
+        serde_json::from_str(&exit_record(143, false, None, Some(&attempt))).unwrap();
+    assert_eq!(normal_exit["NativeStartFenced"]["attemptId"], attempt);
+    preserve_interrupted_exit(&controller.file(&attempt, "active"), Some(&attempt))
+        .await
+        .unwrap();
+    tokio::fs::remove_file(controller.file(&attempt, "active"))
+        .await
+        .unwrap();
+    let recovered = controller.stopped_result(&attempt).await;
+    assert_eq!(
+        recovered["StatusCode"],
+        crate::runner::CONTROLLER_INTERRUPTED
+    );
+    assert_eq!(recovered["NativeStartFenced"]["attemptId"], attempt);
+    assert_eq!(recovered["PhysicalFinalized"], true);
+    assert!(recovered["NativeCleanup"].is_null());
+    assert!(recovered["FinalizationFailed"].is_null());
+
+    workspace::record_attempt(&root, &attempt, Some(source))
+        .await
+        .unwrap();
+    assert!(!fenced_before_recording_generation(
+        &controller.state,
+        &run,
+        &attempt,
+        &plan
+    ));
+    drop(owner);
+}
+
+#[tokio::test]
+async fn guarded_start_reports_cleanup_failure_after_its_generation_was_recorded() {
+    let (_fixture, controller) = fixture().await;
+    let run = crate::config::id();
+    let attempt = crate::config::id();
+    let retained = crate::config::id();
+    let root = workspace::directory(&controller.state, &run).unwrap();
+    let plans = controller.data.join("runner-plans");
+    private_dir(&root).await.unwrap();
+    private_dir(&plans).await.unwrap();
+    let plan = json!({
+        "id": attempt, "runId": run, "requireRetainedWorkspaceAttempt": retained,
+    });
+    atomic_write(
+        &plans.join(format!("{attempt}.json")),
+        plan.to_string().as_bytes(),
+    )
+    .await
+    .unwrap();
+    atomic_write(&controller.file(&attempt, "active"), run.as_bytes())
+        .await
+        .unwrap();
+    workspace::record_attempt(&root, &attempt, Some(&retained))
+        .await
+        .unwrap();
+    controller
+        .record_cleanup_pending(&attempt, "Fixture disk cleanup is delayed.")
+        .await
+        .unwrap();
+
+    let stopped = controller.stopped_result(&attempt).await;
+    assert_eq!(stopped["FinalizationFailed"], true);
+    assert_eq!(stopped["NativeCleanup"]["attemptId"], attempt);
+    assert!(stopped["NativeStartFencePending"].is_null());
+    let response = controller.wait(&attempt, false);
+    let waited = tokio::time::timeout(
+        Duration::from_secs(2),
+        axum::body::to_bytes(response.into_body(), 4096),
+    )
+    .await
+    .expect("Wait should return the stored cleanup receipt")
+    .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&waited).unwrap(), stopped);
+    assert!(controller.file(&attempt, "active").exists());
+}
+
+#[tokio::test]
 async fn pending_disk_retirement_refuses_startup_before_activation() {
     let (_fixture, controller) = fixture().await;
     let (run, attempt, _) = busy_disk_fixture(&controller).await;
@@ -3198,7 +4063,7 @@ async fn native_retirement_retries_attempt_cleanup_before_persisting_its_receipt
         tokio::fs::write(controller.file(&attempt, "run"), run.as_bytes())
             .await
             .unwrap();
-        for extension in ["active", "vm.json", "lease", "terminal"] {
+        for extension in ["active", "vm.json", "lease", "terminal", "retained-source"] {
             tokio::fs::write(
                 controller.file(&attempt, extension),
                 b"private attempt metadata",
@@ -3261,7 +4126,15 @@ async fn native_retirement_retries_attempt_cleanup_before_persisting_its_receipt
         );
         assert!(receipt.exists());
         assert!(!directory.exists());
-        for extension in ["active", "vm.json", "run", "log", "lease", "terminal"] {
+        for extension in [
+            "active",
+            "vm.json",
+            "run",
+            "log",
+            "lease",
+            "terminal",
+            "retained-source",
+        ] {
             assert!(
                 !controller.file(&attempt, extension).exists(),
                 "retired attempt retained {extension}"
@@ -3280,6 +4153,11 @@ async fn identified_native_retirement_preserves_a_shared_manager_namespace() {
     tokio::fs::write(old.join("data/old.txt"), b"old disk")
         .await
         .unwrap();
+    let source_attempt = crate::config::id();
+    workspace::record_attempt(&old, &crate::config::id(), Some(&source_attempt))
+        .await
+        .unwrap();
+    let source = old.join(workspace::RETAINED_SESSION_SOURCE);
     let manager = controller.data.join("runs").join(&run);
     private_dir(&manager).await.unwrap();
     tokio::fs::write(
@@ -3300,6 +4178,7 @@ async fn identified_native_retirement_preserves_a_shared_manager_namespace() {
         409
     );
     assert!(old.join("data/old.txt").exists());
+    assert!(source.exists());
     route(
         controller,
         request(&path, &json!({ "retirementId":crate::config::id() })),
@@ -3307,6 +4186,7 @@ async fn identified_native_retirement_preserves_a_shared_manager_namespace() {
     .await
     .unwrap();
     assert!(!old.join("data").exists());
+    assert!(!source.exists());
     assert_eq!(
         tokio::fs::read(manager.join("new.txt")).await.unwrap(),
         b"new remote environment"
@@ -3325,6 +4205,9 @@ async fn legacy_native_cleanup_hints_preserve_the_completed_replacement() {
     tokio::fs::write(controller.file(&old, "log"), b"legacy private output")
         .await
         .unwrap();
+    tokio::fs::write(controller.file(&old, "retained-source"), old.as_bytes())
+        .await
+        .unwrap();
     let old_root = controller.state.join("roots").join(&old);
     private_dir(&old_root).await.unwrap();
     tokio::fs::write(old_root.join("home"), b"legacy private home")
@@ -3340,6 +4223,7 @@ async fn legacy_native_cleanup_hints_preserve_the_completed_replacement() {
         200
     );
     assert!(!controller.file(&old, "log").exists());
+    assert!(!controller.file(&old, "retained-source").exists());
     assert!(!old_root.exists());
     let disk = workspace::directory(&controller.state, &run).unwrap();
     tokio::fs::write(disk.join("replacement"), b"new disk")
@@ -3349,6 +4233,9 @@ async fn legacy_native_cleanup_hints_preserve_the_completed_replacement() {
         .await
         .unwrap();
     tokio::fs::write(controller.file(&fresh, "log"), b"new private output")
+        .await
+        .unwrap();
+    tokio::fs::write(controller.file(&fresh, "retained-source"), old.as_bytes())
         .await
         .unwrap();
     let fresh_root = controller.state.join("roots").join(&fresh);
@@ -3372,6 +4259,12 @@ async fn legacy_native_cleanup_hints_preserve_the_completed_replacement() {
             .await
             .unwrap(),
         b"new private output"
+    );
+    assert_eq!(
+        tokio::fs::read(controller.file(&fresh, "retained-source"))
+            .await
+            .unwrap(),
+        old.as_bytes()
     );
     assert_eq!(
         tokio::fs::read(fresh_root.join("home")).await.unwrap(),

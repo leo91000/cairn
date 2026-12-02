@@ -1399,6 +1399,10 @@ fn record_heartbeat(
         .ok_or_else(|| Error::unauthorized("Invalid node identity."))?;
     if !matches_component_version(body) {
         node.execution_ready = false;
+        if node.capabilities.backend == NodeBackend::Native {
+            // A version rejection ends trust in the cached native inventory.
+            node.disk_capacity = None;
+        }
         db.save_node(&node)?;
         return Ok(Err(Error::conflict(
             "Node/controller version mismatch; deploy all components at the same version.",

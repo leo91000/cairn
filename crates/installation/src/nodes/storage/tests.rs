@@ -39,6 +39,59 @@ async fn peer(app: Router) -> (String, tokio::task::AbortHandle) {
     (url, server.abort_handle())
 }
 
+#[tokio::test]
+async fn a_no_start_fence_preserves_a_newer_volume_measurement() {
+    use crate::{
+        attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture, run_fixture::DbRunFixture,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let (node, run, owner, attempt) = (id(), id(), id(), id());
+            db.put_node_fixture(&json!({"id": node, "capabilities": {"backend": "native"}}))?;
+            db.add_run_fixture(
+                &json!({"id": run, "taskId": run, "status": "queued", "nodeId": node}),
+                None,
+            )?;
+            db.put_attempt_fixture(&json!({
+                "id": attempt, "runId": run, "nodeId": node,
+                "additionalDiskMiB": 64, "diskMaterialized": true,
+            }))?;
+            let key = format!("{run}:{node}");
+            db.put(
+                "node-volumes",
+                &json!({
+                    "id": key, "runId": run, "nodeId": node, "storageMode": "native",
+                    "diskMiB": 128, "activeDiskMiB": 128, "materialized": true,
+                    "materializedBy": owner,
+                    (crate::nodes::placement::NATIVE_DISK_BEFORE_ATTEMPT): {
+                        "attemptId": attempt, "diskMiB": 64, "activeDiskMiB": 64,
+                    },
+                }),
+            )?;
+            record_volume(
+                db,
+                &run,
+                &node,
+                &json!({
+                    "mode": "native", "localBytes": 72 * 1_048_576,
+                    "activeLocalBytes": 48 * 1_048_576,
+                }),
+            )?;
+            crate::nodes::placement::release_with_start_fence(db, &attempt, true)?;
+            let volume = db.get("node-volumes", &key)?.unwrap();
+            assert_eq!(volume["diskMiB"], 72);
+            assert_eq!(volume["activeDiskMiB"], 48);
+            assert_eq!(volume["materializedBy"], owner);
+            assert!(volume[crate::nodes::placement::NATIVE_DISK_BEFORE_ATTEMPT].is_null());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 #[test]
 fn missing_native_journal_marks_last_good_metrics_stale_without_zeroing_them() {
     let previous = json!({
@@ -65,6 +118,60 @@ fn missing_native_journal_marks_last_good_metrics_stale_without_zeroing_them() {
 }
 
 #[tokio::test]
+async fn a_stopped_native_chat_refreshes_missing_journal_evidence_on_boot_change() {
+    use crate::{node_fixture::DbNodeFixture, run_fixture::DbRunFixture};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let (node_id, run_id) = (id(), id());
+            let mut node = json!({
+                "id": node_id, "runtimeId": crate::nodes::component_runtime(),
+                "capabilities": { "backend": "native" },
+            });
+            db.put_node_fixture(&node)?;
+            db.add_run_fixture(
+                &json!({
+                    "id": run_id, "taskId": run_id, "trigger": "chat",
+                    "status": "failed", "nodeId": node_id,
+                    "storage": { "mode": "native", "availability": "unavailable", "dirtyBytes": 0 },
+                }),
+                None,
+            )?;
+            let mut report = json!({
+                "protocol": 1, "capturedAt": crate::config::now(),
+                "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                "stamp": { "bootId": "fixture-boot", "bootMs": 12 },
+                "retainedWorkspaceAttempts": {},
+            });
+            crate::nodes::disk_capacity::report(db, &mut node, &report)?;
+            db.put_node_fixture(&node)?;
+            assert_eq!(monitored_runs(db)?.len(), 1);
+
+            record_missing_native_journal(
+                db,
+                &run_id,
+                &node_id,
+                &json!({
+                    "reason": crate::native::MISSING_NATIVE_JOURNAL_CODE,
+                    "availabilityStamp": { "bootId": "fixture-boot", "bootMs": 13 },
+                }),
+                crate::config::now(),
+            )?;
+            assert!(monitored_runs(db)?.is_empty());
+
+            report["stamp"]["bootId"] = "new-boot".into();
+            crate::nodes::disk_capacity::report(db, &mut node, &report)?;
+            db.put_node_fixture(&node)?;
+            assert_eq!(monitored_runs(db)?.len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recovery() {
     use crate::{node_fixture::StoreNodeFixture, run_fixture::DbRunFixture};
 
@@ -87,7 +194,8 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
                     json!({
                         "mode": "native",
                         "availability": "unavailable",
-                        "reason": "missing_native_journal"
+                        "reason": "missing_native_journal",
+                        "availabilityStamp": { "bootId": "fixture-boot", "bootMs": 12 }
                     })
                 } else {
                     json!({
@@ -158,6 +266,15 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
         recorded["storage"]["availabilityReason"],
         "missing_native_journal"
     );
+    assert!(recorded["storage"].get("availabilityStamp").is_none());
+    let stamp_key = missing_native_journal_key(&run_id);
+    let receipt = s.store.kv(&stamp_key).await.unwrap().unwrap();
+    assert_eq!(receipt["nodeId"], node_id);
+    assert_eq!(receipt["stamp"]["bootMs"], 12);
+    assert_eq!(
+        receipt["observedAt"],
+        recorded["storage"]["availabilityObservedAt"]
+    );
 
     missing_journal.store(false, Ordering::Relaxed);
     refresh(&s, &recorded).await.unwrap();
@@ -166,6 +283,7 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
     assert_eq!(recovered["storage"]["localBytes"], 16384);
     assert!(recovered["storage"].get("availability").is_none());
     assert!(recovered["storage"].get("metricsAvailability").is_none());
+    assert!(s.store.kv(&stamp_key).await.unwrap().is_none());
 
     server.abort();
     s.shutdown.cancel();

@@ -190,6 +190,14 @@ pub(crate) struct Observation {
     pub retained_bytes: HashMap<String, u64>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub retained_quota: HashMap<String, RetainedQuota>,
+    /// A reported inventory can be empty. Older reports omit it entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_workspace_attempts: Option<HashMap<String, String>>,
+    /// Entries the controller could not inspect while it held the inventory lock.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub unverified_retained_workspaces: HashSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_workspace_inventory_truncated: bool,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -238,6 +246,9 @@ const NATIVE_REPORT_FIELDS: &[&str] = &[
     "allowanceReleaseAck",
     "observedFreeBytes",
     "retainedQuota",
+    "retainedWorkspaceAttempts",
+    "unverifiedRetainedWorkspaces",
+    "retainedWorkspaceInventoryTruncated",
     "reclaimable",
     "measuringReclaimable",
     "canMeasureReclaimable",
@@ -395,6 +406,12 @@ pub(super) struct PressureSample {
     pub observed_free_bytes: Option<u64>,
     #[serde(default)]
     pub retained_quota: HashMap<String, RetainedQuota>,
+    #[serde(default)]
+    retained_workspace_attempts: Option<HashMap<String, String>>,
+    #[serde(default)]
+    unverified_retained_workspaces: HashSet<String>,
+    #[serde(default)]
+    retained_workspace_inventory_truncated: bool,
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     #[serde(default)]
     pub measurement_estimates: HashMap<String, ReclaimableFootprint>,
@@ -1209,6 +1226,9 @@ pub(super) fn save_observation(
                 "independentStorageGeneration": sample.independent_storage_generation.take(),
                 "observedFreeBytes": sample.observed_free_bytes.take(),
                 "retainedQuota": std::mem::take(&mut sample.retained_quota),
+                "retainedWorkspaceAttempts": sample.retained_workspace_attempts.take(),
+                "unverifiedRetainedWorkspaces": std::mem::take(&mut sample.unverified_retained_workspaces),
+                "retainedWorkspaceInventoryTruncated": std::mem::take(&mut sample.retained_workspace_inventory_truncated),
                 "reclaimable": std::mem::take(&mut sample.reclaimable),
                 "measurementEstimates": measurement_estimates,
                 "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
@@ -1240,6 +1260,9 @@ pub(super) fn save_observation(
     sample.reclaimable.clear();
     sample.observed_free_bytes = None;
     sample.retained_quota.clear();
+    sample.retained_workspace_attempts = None;
+    sample.unverified_retained_workspaces.clear();
+    sample.retained_workspace_inventory_truncated = false;
     sample.measuring_reclaimable = false;
     sample.can_measure_reclaimable = false;
     sample.reflink_pool = false;
@@ -1262,6 +1285,88 @@ pub(super) fn save_observation(
 pub(super) fn observation(node: &Value) -> Option<Observation> {
     let value: Observation = serde_json::from_value(node["diskCapacity"].clone()).ok()?;
     value.is_current().then_some(value)
+}
+
+/// A recent failure can precede its final capacity observation. An older
+/// failure can also outlive a controller version or the first reconnect
+/// heartbeat, which does not include stamped inventory.
+pub(crate) fn retained_inventory_resolution(
+    db: &Db<'_>,
+    node: &Value,
+    run: &Value,
+) -> Result<Option<(i64, PoolStamp)>> {
+    let finished_at = run["finishedAt"].as_i64();
+    if node["revoked"] == true
+        || finished_at.is_some_and(|at| now().saturating_sub(at) < 2 * super::HEARTBEAT_INTERVAL_MS)
+        || node["runtimeId"] != super::component_runtime()
+    {
+        return Ok(None);
+    }
+    let Some(sample) = observation(node) else {
+        return Ok(None);
+    };
+    if finished_at.is_some_and(|at| sample.captured_at < at) {
+        return Ok(None);
+    }
+    let Some(pressure) = pressure_sample(db, node, &sample)? else {
+        return Ok(None);
+    };
+    let id = text(run, "id");
+    // A positive owner report needs separate corroboration. A conflicting
+    // generation cannot establish that this run's workspace is absent.
+    if pressure
+        .retained_workspace_attempts
+        .as_ref()
+        .is_none_or(|inventory| inventory.contains_key(id))
+        || pressure.retained_busy_since.is_some()
+        || pressure.retained_workspace_inventory_truncated
+        || pressure.unverified_retained_workspaces.contains(id)
+        // A node's wall clock can put an older scan after the manager's
+        // finish time. Require the scan to follow the node's release ack.
+        || !pressure.allowance_release_is_current()
+        || db.run_attempts(id)?.iter().any(super::is_active_attempt)
+        || !super::storage::inventory_follows_storage_probe(db, run, Some(&pressure.stamp))?
+    {
+        return Ok(None);
+    }
+    Ok(Some((sample.captured_at, pressure.stamp)))
+}
+
+/// Match a retained workspace observation to the released execution that owns it.
+pub(crate) fn retained_workspace_attempt(
+    db: &Db<'_>,
+    node: &Value,
+    run: &Value,
+) -> Result<Option<String>> {
+    if node["revoked"] == true || node["runtimeId"] != super::component_runtime() {
+        return Ok(None);
+    }
+    let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
+    let Some(sample) = observation(node).filter(|sample| sample.captured_at >= environment_since)
+    else {
+        return Ok(None);
+    };
+    let Some(pressure) = pressure_sample(db, node, &sample)? else {
+        return Ok(None);
+    };
+    if !super::storage::inventory_follows_storage_probe(db, run, Some(&pressure.stamp))? {
+        return Ok(None);
+    }
+    let run = text(run, "id");
+    let Some(attempt) = pressure
+        .retained_workspace_attempts
+        .as_ref()
+        .and_then(|inventory| inventory.get(run))
+    else {
+        return Ok(None);
+    };
+    let attempts = db.run_attempts(run)?;
+    let current_attempts = attempts
+        .iter()
+        .filter(|attempt| attempt.created_at >= environment_since);
+    let matches = !attempts.iter().any(super::is_active_attempt)
+        && matches_retained_generation(current_attempts, text(node, "id"), attempt);
+    Ok(matches.then(|| attempt.clone()))
 }
 
 fn retirement_baseline_key(node: &str) -> String {
@@ -1735,6 +1840,11 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             .is_some_and(|basis| basis.matched_attempts.len() > 4096)
         || sample.retained_bytes.len() > 4096
         || sample.retained_quota.len() > 4096
+        || sample
+            .retained_workspace_attempts
+            .as_ref()
+            .is_some_and(|inventory| inventory.len() > 4096)
+        || sample.unverified_retained_workspaces.len() > 4096
         || sample.reclaimable.len() > 4096
         || sample.preparation_bytes.len() > 4096
         || sample.staging_attempts.len() > 4096
@@ -2574,6 +2684,159 @@ mod tests {
         }).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn empty_retained_inventory_follows_the_attempt_release_acknowledgement() {
+        use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (node_id, run_id, attempt) = (
+                    crate::config::id(),
+                    crate::config::id(),
+                    crate::config::id(),
+                );
+                let finished_at = now() - 25_000;
+                let run = json!({ "id": run_id, "finishedAt": finished_at, "nodeId": node_id });
+                let mut node = json!({
+                    "id": node_id,
+                    "runtimeId": super::super::component_runtime(),
+                    "capabilities": { "backend": "native" },
+                });
+                db.put_node_fixture(&node)?;
+                let put_attempt = |id: &str| {
+                    db.put_attempt_fixture(&json!({
+                        "id": id, "runId": run_id, "nodeId": node_id,
+                        "leaseExpiresAt": now() + 60_000,
+                        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 1024 },
+                    }))
+                };
+                put_attempt(&attempt)?;
+                super::super::placement::release_in(db, &attempt)?;
+                let stamp = |boot_ms| PoolStamp {
+                    boot_id: "node".into(),
+                    boot_ms,
+                };
+                let report_empty = |node: &mut Value, boot_ms, ack: Option<AllowanceReleaseAck>| {
+                    report(
+                        db,
+                        node,
+                        &json!({
+                            "protocol": 1, "capturedAt": finished_at + 2_000,
+                            "usedBytes": 1, "freeBytes": 4096, "ownedBytes": {}, "requests": [],
+                            "stamp": stamp(boot_ms), "retainedWorkspaceAttempts": {},
+                            "allowanceReleaseAck": ack,
+                        }),
+                    )
+                };
+                // A sample taken before completion can appear newer on an ahead node.
+                report_empty(&mut node, 1, None)?;
+                assert!(retained_inventory_resolution(db, &node, &run)?.is_none());
+
+                let ack = AllowanceReleaseAck {
+                    epoch: allowance_release_epoch(db, &node_id)?.unwrap(),
+                    seen_at: stamp(2),
+                };
+                report_empty(&mut node, 1, Some(ack.clone()))?;
+                assert!(retained_inventory_resolution(db, &node, &run)?.is_none());
+                report_empty(&mut node, 3, Some(ack))?;
+                assert!(retained_inventory_resolution(db, &node, &run)?.is_some());
+
+                put_attempt(&crate::config::id())?;
+                assert!(retained_inventory_resolution(db, &node, &run)?.is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retained_workspace_can_be_unverified_in_an_otherwise_current_report() {
+        use crate::node_fixture::DbNodeFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let run = crate::config::id();
+                let unrelated = crate::config::id();
+                let finished_at = Some(now() - 60_000);
+                let mut node = json!({
+                    "id": crate::config::id(),
+                    "runtimeId": super::super::component_runtime(),
+                    "capabilities": { "backend": "native" },
+                });
+                db.put_node_fixture(&node)?;
+                for (stamp, unverified, truncated, expected_for_run, expected_for_other) in [
+                    (1, vec![&run], false, true, false),
+                    (2, Vec::new(), true, true, true),
+                    (3, Vec::new(), false, false, false),
+                ] {
+                    let (growth, details) = split_report(Observation {
+                        protocol: 1,
+                        captured_at: now(),
+                        free_bytes: 4096,
+                        stamp: Some(PoolStamp {
+                            boot_id: "fixture".into(),
+                            boot_ms: stamp,
+                        }),
+                        retained_workspace_attempts: Some(HashMap::new()),
+                        unverified_retained_workspaces: unverified.into_iter().cloned().collect(),
+                        retained_workspace_inventory_truncated: truncated,
+                        ..Default::default()
+                    })?;
+                    let body = json!({
+                        "diskGrowth": growth,
+                        "nativeDiskCapacity": details,
+                    });
+                    report(db, &mut node, &heartbeat_report(&body))?;
+                    assert_eq!(
+                        retained_inventory_resolution(
+                            db,
+                            &node,
+                            &json!({ "id": run, "finishedAt": finished_at }),
+                        )?
+                        .is_none(),
+                        expected_for_run
+                    );
+                    assert_eq!(
+                        retained_inventory_resolution(
+                            db,
+                            &node,
+                            &json!({ "id": unrelated, "finishedAt": finished_at }),
+                        )?
+                        .is_none(),
+                        expected_for_other
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn an_explicit_empty_retained_inventory_survives_the_wire() {
+        let mut wire = serde_json::to_value(Observation::default()).unwrap();
+        let legacy: Observation = serde_json::from_value(wire.clone()).unwrap();
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("retainedWorkspaceAttempts")
+                .is_none()
+        );
+
+        wire["retainedWorkspaceAttempts"] = json!({});
+        let measured: Observation = serde_json::from_value(wire).unwrap();
+        let (growth, details) = split_report(measured).unwrap();
+        assert!(growth.get("retainedWorkspaceAttempts").is_none());
+        assert_eq!(details["retainedWorkspaceAttempts"], json!({}));
+        let heartbeat =
+            heartbeat_report(&json!({"diskGrowth": growth, "nativeDiskCapacity": details}));
+        assert_eq!(heartbeat["retainedWorkspaceAttempts"], json!({}));
+    }
+
     #[test]
     fn a_negotiated_controller_keeps_protocol_one_disk_growth_compatible() {
         let stamp = PoolStamp {
@@ -2587,9 +2850,12 @@ mod tests {
             stamp: Some(stamp.clone()),
             reflink_pool: true,
             reflink_pool_verified: true,
+            retained_workspace_attempts: Some(HashMap::from([("run".into(), "attempt".into())])),
             ..Default::default()
         };
         let (growth, details) = split_report(report).unwrap();
+        assert!(growth["retainedWorkspaceAttempts"].is_null());
+        assert_eq!(details["retainedWorkspaceAttempts"]["run"], "attempt");
         let mut fields = growth
             .as_object()
             .unwrap()

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -199,6 +200,60 @@ fn probe_reflink(pool: &Path) -> std::io::Result<bool> {
         }
     }
     result
+}
+
+/// Verify the existing initialized data while the caller owns the workspace.
+pub(super) fn require_retained_workspace(
+    state: &Path,
+    run: &str,
+    mounts: &[PathBuf],
+) -> Result<()> {
+    require_retained_workspace_with(state, run, mounts, super::quota::require_retained_owner)
+}
+
+pub(super) fn require_retained_workspace_with(
+    state: &Path,
+    run: &str,
+    mounts: &[PathBuf],
+    verify_owner: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let directory = environment::directory(state, run)?;
+    let root = workspace::directory(state, run)?;
+    let missing = || Error::conflict("The original native workspace is unavailable.");
+    if !regular_file(&root.join("block-initialized"))? {
+        return Err(missing());
+    }
+    let marker = directory.join("directory.json");
+    match marker.symlink_metadata() {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.len() > 4096 {
+                return Err(missing());
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(marker)?
+                .take(4097)
+                .read_to_end(&mut bytes)?;
+            let record: Value = serde_json::from_slice(&bytes).map_err(|_| missing())?;
+            if !super::directory::same_format(&record, &super::directory::format(&Value::Null)) {
+                return Err(missing());
+            }
+            let workload = workspace::workload(state, run)?;
+            workspace::require_no_mounts_in(&workload, mounts)?;
+            super::directory::require_retained_tree(&workload)?;
+            return verify_owner(&workload);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Err(missing())
+}
+
+fn regular_file(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 impl Bases {
@@ -738,6 +793,29 @@ impl Bases {
             .await
     }
 
+    pub(super) fn check_retained_workspace(&self, plan: &Value) -> Result<()> {
+        let Some(required) = plan.get("requireRetainedWorkspaceAttempt") else {
+            return Ok(());
+        };
+        let run = text(plan, "runId");
+        let validate = || {
+            let required = required
+                .as_str()
+                .ok_or_else(|| Error::bad("Missing retained workspace attempt."))?;
+            let root = workspace::directory(&self.state, run)?;
+            workspace::require_attempt(&root, required)?;
+            require_retained_workspace(&self.state, run, &workspace::mount_points()?)
+        };
+        validate().map_err(|error| {
+            tracing::warn!(message = %error.message, "Native retained workspace validation failed");
+            Error::coded(
+                409,
+                super::RETAINED_WORKSPACE_UNAVAILABLE,
+                "The original native workspace is unavailable.",
+            )
+        })
+    }
+
     pub async fn initialize_reserved(
         &self,
         plan: &Value,
@@ -749,6 +827,7 @@ impl Bases {
         let run = text(plan, "runId");
         let directory = environment::directory(&self.state, run)?;
         let root = workspace::directory(&self.state, run)?;
+        self.check_retained_workspace(plan)?;
         let pending = initializing_base(&directory)?;
         if directory.join("directory.json").exists() {
             if let Some(pending) = pending {
@@ -757,10 +836,7 @@ impl Bases {
                     &tokio::fs::read(lease.directory.join("directory.json")).await?,
                 )?;
                 let expected = super::directory::format(plan);
-                if ["backend", "storage", "os", "arch"]
-                    .iter()
-                    .any(|key| record[*key] != expected[*key])
-                {
+                if !super::directory::same_format(&record, &expected) {
                     return Err(Error::conflict(
                         "Prepared native directory platform changed.",
                     ));

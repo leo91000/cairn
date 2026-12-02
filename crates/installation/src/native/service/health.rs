@@ -149,12 +149,17 @@ fn can_forward_focused_report(previous: &Value, current: &Value) -> bool {
                 "measuringReclaimable",
                 "canMeasureReclaimable",
                 "preparedWorkAttempts",
+                "unverifiedRetainedWorkspaces",
                 "exclusivePoolUsage",
             ],
         )
         && equal_attempt_membership(
             &previous["preparedWorkAttempts"],
             &current["preparedWorkAttempts"],
+        )
+        && equal_attempt_membership(
+            &previous["unverifiedRetainedWorkspaces"],
+            &current["unverifiedRetainedWorkspaces"],
         )
         && equal_exclusive_pool_usage(
             &previous["exclusivePoolUsage"],
@@ -312,6 +317,9 @@ impl Controller {
             observation.reclaimable.clear();
             observation.observed_free_bytes = None;
             observation.retained_quota.clear();
+            observation.retained_workspace_attempts = None;
+            observation.unverified_retained_workspaces.clear();
+            observation.retained_workspace_inventory_truncated = false;
             observation.measuring_reclaimable = false;
             observation.can_measure_reclaimable = false;
             observation.reflink_pool = false;
@@ -383,6 +391,63 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn legacy_host_health_probe_omits_the_opt_in_workspace_inventory() {
+        use axum::{body::Body, extract::State, http::Request};
+
+        let (_root, controller) = super::super::tests::fixture().await;
+        let owners = (0..1024)
+            .map(|_| (crate::config::id(), crate::config::id()))
+            .collect::<std::collections::HashMap<_, _>>();
+        let sampled = json!({
+            "nativeDiskCapacity": {
+                "observedFreeBytes": 32,
+                "retainedWorkspaceAttempts": owners,
+                "unverifiedRetainedWorkspaces": [],
+                "retainedWorkspaceInventoryTruncated": false,
+            },
+        });
+        controller.telemetry.0.lock().await.publish(sampled, false);
+
+        let probe = super::super::handler(
+            State(controller.clone()),
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        // The already installed host script reads exactly this much before decoding.
+        let bytes = axum::body::to_bytes(probe.into_body(), 65_536)
+            .await
+            .unwrap();
+        let health: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["runtimeId"], crate::nodes::component_runtime());
+        let capacity = health["nativeDiskCapacity"].as_object().unwrap();
+        assert_eq!(capacity["observedFreeBytes"], 32);
+        assert!(!capacity.contains_key("retainedWorkspaceAttempts"));
+
+        let detailed = super::super::handler(
+            State(controller),
+            Request::builder()
+                .uri("/health?nativeCapacity=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(detailed.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let health: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            health["nativeDiskCapacity"]["retainedWorkspaceAttempts"],
+            json!(owners)
+        );
+    }
+
+    #[tokio::test]
     async fn next_heartbeat_gets_focused_proofs_even_after_a_later_health_sample() {
         let (_root, controller) = super::super::tests::fixture().await;
         let report = |at, reclaimable| {
@@ -393,6 +458,7 @@ mod tests {
                     "stamp": { "bootId": "boot", "bootMs": at },
                     "independentStorageGeneration": "pool",
                     "preparedWorkAttempts": ["first", "second"],
+                    "unverifiedRetainedWorkspaces": ["uncertain-a", "uncertain-b"],
                     "exclusivePoolUsage": { "usablePoolBytes": 100, "matchedAttempts": ["first", "second"] },
                     "retainedQuota": { "old": { "attemptId": "a" }, "new": { "attemptId": "b" } },
                     "reclaimable": reclaimable,
@@ -407,6 +473,8 @@ mod tests {
             telemetry.publish(report(11, json!({ "old": old, "new": new })), true);
             let mut fewer_proofs = report(12, json!({ "new": new }));
             fewer_proofs["nativeDiskCapacity"]["preparedWorkAttempts"] = json!(["second", "first"]);
+            fewer_proofs["nativeDiskCapacity"]["unverifiedRetainedWorkspaces"] =
+                json!(["uncertain-b", "uncertain-a"]);
             fewer_proofs["nativeDiskCapacity"]["exclusivePoolUsage"]["matchedAttempts"] =
                 json!(["second", "first"]);
             telemetry.publish(fewer_proofs, true);

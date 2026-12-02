@@ -67,7 +67,7 @@ async fn terminal_reason_is_bounded_closed_and_never_follows_child_output_or_sym
         "the same terminal record must not be rewritten"
     );
     assert!(
-        serde_json::from_str::<Value>(&exit_record(0, false, Some(NativeOutputLimit)))
+        serde_json::from_str::<Value>(&exit_record(0, false, Some(NativeOutputLimit), None))
             .unwrap()
             .get("TerminalReason")
             .is_none()
@@ -145,12 +145,13 @@ fn finalization_and_other_exit_codes_cannot_carry_a_budget_reason() {
 
     for (code, failed) in [(0, false), (143, false), (75, false), (70, true)] {
         let result: Value =
-            serde_json::from_str(&exit_record(code, failed, Some(NativeOutputLimit))).unwrap();
+            serde_json::from_str(&exit_record(code, failed, Some(NativeOutputLimit), None))
+                .unwrap();
         assert!(result.get("TerminalReason").is_none());
     }
-    let reference: Value = serde_json::from_str(&exit_record(70, false, None)).unwrap();
+    let reference: Value = serde_json::from_str(&exit_record(70, false, None, None)).unwrap();
     let result: Value =
-        serde_json::from_str(&exit_record(70, false, Some(NativeOutputLimit))).unwrap();
+        serde_json::from_str(&exit_record(70, false, Some(NativeOutputLimit), None)).unwrap();
     assert_eq!(result["StatusCode"], reference["StatusCode"]);
     assert_eq!(result["PhysicalFinalized"], reference["PhysicalFinalized"]);
     assert_eq!(result["TerminalReason"], "native_output_limit");
@@ -176,8 +177,8 @@ async fn terminal_reason_metadata_measurement() {
     use crate::runner::TerminalReason::NativeOutputLimit;
 
     let (_root, controller) = fixture().await;
-    let reference = exit_record(70, false, None);
-    let candidate = exit_record(70, false, Some(NativeOutputLimit));
+    let reference = exit_record(70, false, None, None);
+    let candidate = exit_record(70, false, Some(NativeOutputLimit), None);
     let mut writes = Vec::new();
     let mut first_reads = Vec::new();
     let mut warm_reads = Vec::new();

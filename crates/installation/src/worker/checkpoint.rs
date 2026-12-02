@@ -45,6 +45,16 @@ pub(crate) struct AntigravityManualResume {
     pub(crate) attempt_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ConfirmedRetainedStartup {
+    pub(super) attempt_id: String,
+    message_id: String,
+    workspace_attempt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unconfirmed_attempt: Option<String>,
+}
+
 /// Restart state persisted once in `run_checkpoints`, serialized from this type.
 ///
 /// Unconverted chat/node boundaries still serialize these named fields. Nullable
@@ -96,12 +106,24 @@ pub struct RunCheckpoint {
     /// Preserved when an engine session is replaced on the same workspace disk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_initialized: Option<bool>,
+    /// An explicitly restarted session must reuse this node's retained workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) required_native_workspace_node: Option<String>,
+    /// Attempt owning the directory when the workspace was confirmed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) required_native_workspace_attempt: Option<String>,
+    /// Runner that could contact the node under the retained workspace guard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retained_native_start_attempt: Option<String>,
     /// Explicit controller rejection of this attempt; absent is not proof of rejection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_rejected: Option<bool>,
     /// Canonical capacity refusal before the native attempt started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_preparation_refused_at: Option<i64>,
+    /// The controller refused a retained-only launch before materializing this attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retained_workspace_refused: Option<bool>,
     /// The first admission consumed an explicit target or movement reservation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fixed_destination_admission: Option<bool>,
@@ -182,6 +204,9 @@ pub struct RunCheckpoint {
     /// The managed Firecracker Codex turn whose receipt can authorize closure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) controller_turn_id: Option<String>,
+    /// The exact provider turn started by a guarded native Codex restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retained_native_codex_turn: Option<String>,
     /// The controller's unique turn id, distinct from the Cairn message id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_controller_turn: Option<String>,
@@ -210,6 +235,9 @@ pub struct RunCheckpoint {
     /// A provider retry already scheduled and charged to this attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_retry_reservation: Option<String>,
+    /// Proof from the last actual launch, independent of automatic retry budgets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) confirmed_retained_startup: Option<ConfirmedRetainedStartup>,
     /// Previously paid admission carried into an attempt until its start is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_paid_admission: Option<PaidAdmission>,
@@ -579,6 +607,7 @@ impl RunCheckpoint {
 
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
         self.antigravity_probe_failed = None;
+        self.confirmed_retained_startup = None;
         let probe_retry = self
             .antigravity_probe_retry
             .take()
@@ -592,6 +621,36 @@ impl RunCheckpoint {
         }
         self.launched = Some(true);
         self.launched_turn = turn;
+    }
+
+    pub(super) fn record_retained_native_launch(&mut self, turn: Option<String>) {
+        let prior = self.confirmed_retained_startup.take().filter(|proof| {
+            proof.unconfirmed_attempt.is_none()
+                && self.launched_turn.as_deref() == Some(proof.message_id.as_str())
+                && turn.as_deref() == Some(proof.message_id.as_str())
+        });
+        self.record_launch(turn);
+        self.retained_native_start_attempt = self.runner_id().map(str::to_owned);
+        if let Some(mut proof) = prior
+            && let Some(attempt) = &self.retained_native_start_attempt
+        {
+            // The new runner could receive the input. Preserve the earlier proof
+            // for a confirmed no-start result, but never authorize replay with it.
+            proof.unconfirmed_attempt = Some(attempt.clone());
+            self.confirmed_retained_startup = Some(proof);
+        }
+    }
+
+    pub(super) fn restore_startup_proof_after_native_refusal(&mut self) {
+        let Some(attempt) = self.runner_id.as_ref().and_then(Option::as_deref) else {
+            return;
+        };
+        if self.retained_native_start_attempt.as_deref() == Some(attempt)
+            && let Some(proof) = &mut self.confirmed_retained_startup
+            && proof.unconfirmed_attempt.as_deref() == Some(attempt)
+        {
+            proof.unconfirmed_attempt = None;
+        }
     }
 
     pub(super) fn retries_antigravity_without_session(&self, message: Option<&str>) -> bool {
@@ -612,6 +671,65 @@ impl RunCheckpoint {
 
     pub fn provider_failed(&self) -> bool {
         self.provider_failed == Some(true)
+    }
+
+    fn is_stopped_retained_codex_run(run: &Value) -> bool {
+        matches!(
+            RunStatus::of(run),
+            Some(RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled)
+        ) && run["snapshot"]["agent"]["provider"] == "codex"
+            && run["executionBackend"] == "native"
+            && run["sessionId"].is_null()
+    }
+
+    pub(crate) fn confirmed_retained_codex_startup(&self, run: &Value) -> bool {
+        let Some(proof) = &self.confirmed_retained_startup else {
+            return false;
+        };
+        proof.unconfirmed_attempt.is_none()
+            && run["snapshot"]["agent"]["provider"] == "codex"
+            && run["executionBackend"] == "native"
+            && run["sessionId"].is_null()
+            && self.required_native_workspace_node.as_deref() == Some(crate::nodes::owner_node(run))
+            && self.required_native_workspace_attempt.as_deref()
+                == Some(proof.workspace_attempt.as_str())
+            && run["chatExecution"]["messageId"].as_str() == Some(proof.message_id.as_str())
+            && self.launched_turn.as_deref() == Some(proof.message_id.as_str())
+    }
+
+    pub(crate) fn requires_native_start_disposition(&self, run: &Value, attempt: &str) -> bool {
+        run["sessionId"].is_null()
+            && self.retained_native_start_attempt.as_deref() == Some(attempt)
+            && self.start_rejected == Some(false)
+    }
+
+    pub(crate) fn retained_codex_replay_refused(&self, run: &Value) -> bool {
+        let confirmed_workspace = run["freshSessionWorkspaceNode"].is_string()
+            && run["freshSessionWorkspaceAttempt"].is_string();
+        let guarded_workspace = self.required_native_workspace_node.is_some()
+            && self.required_native_workspace_attempt.is_some();
+        Self::is_stopped_retained_codex_run(run)
+            && (confirmed_workspace
+                || guarded_workspace
+                || crate::conversation_lifecycle::retained_codex_session_lookup_failed(run))
+            && self.launched()
+            && self.start_rejected != Some(true)
+            && !self.confirmed_retained_codex_startup(run)
+            && run["chatExecution"]["messageId"]
+                .as_str()
+                .is_some_and(|message| {
+                    self.launched_turn
+                        .as_deref()
+                        .is_none_or(|launched| launched == message)
+                })
+    }
+
+    pub(crate) fn retained_codex_replay_refused_in(db: &Db<'_>, run: &Value) -> Result<bool> {
+        if !Self::is_stopped_retained_codex_run(run) {
+            return Ok(false);
+        }
+        let id = crate::validation::text(run, "id");
+        Ok(Self::load_in(db, id)?.is_some_and(|saved| saved.retained_codex_replay_refused(run)))
     }
 
     pub(crate) fn antigravity_replay_refused(&self, turn: Option<&str>) -> bool {
@@ -745,6 +863,9 @@ impl RunCheckpoint {
         let managed_proof = if self.controller_turn_id.is_some() {
             // Exit 1 from a managed helper can denote a cleanup error.
             receipt_confirmed && self.terminal_code() == Some(0)
+        } else if self.retained_native_startup_turn().is_some() {
+            // A native environment can remain open after a failed provider turn.
+            receipt_confirmed
         } else {
             self.terminal_code() == Some(1) || receipt_confirmed
         };
@@ -768,19 +889,35 @@ impl RunCheckpoint {
             })
     }
 
+    fn retained_native_startup_turn(&self) -> Option<&str> {
+        self.retained_native_codex_turn.as_deref().filter(|_| {
+            self.retry_cause
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(|cause| cause.startup)
+        })
+    }
+
     fn retry_receipt_turn(&self) -> Option<&str> {
         if !self.provider_failed() || self.output_interrupted == Some(true) {
             return None;
         }
-        self.controller_turn_id.as_deref().or_else(|| {
-            self.antigravity_controller_turn
-                .as_deref()
-                .filter(|_| self.matches_antigravity_retry_execution())
-        })
+        self.controller_turn_id
+            .as_deref()
+            .or_else(|| self.retained_native_startup_turn())
+            .or_else(|| {
+                self.antigravity_controller_turn
+                    .as_deref()
+                    .filter(|_| self.matches_antigravity_retry_execution())
+            })
     }
 
     pub(super) fn provider_receipt_to_observe(&self) -> Option<&str> {
         self.retry_receipt_attempt()?;
+        self.unconfirmed_receipt_turn()
+    }
+
+    fn unconfirmed_receipt_turn(&self) -> Option<&str> {
         if self.turn_failure_confirmed == Some(true)
             || (self.controller_turn_id.is_some() && self.terminal_code().is_some())
             || self.confirmed_provider_failure().is_some()
@@ -790,25 +927,74 @@ impl RunCheckpoint {
         self.retry_receipt_turn()
     }
 
+    pub(crate) fn retired_native_startup_receipt(&self) -> Option<&str> {
+        self.provider_failure_receipt_attempt()?;
+        let turn = self.unconfirmed_receipt_turn()?;
+        (self.settled().is_none_or(|outcome| {
+            matches!(outcome.status, RunStatus::Cancelled | RunStatus::Failed)
+        }) && self.retained_native_startup_turn() == Some(turn)
+            && self.required_native_workspace_node.is_some()
+            && self.required_native_workspace_attempt.is_some()
+            && self
+                .prepared()
+                .is_some_and(|plan| plan["backend"] == "native"))
+        .then_some(turn)
+    }
+
     pub(super) fn record_provider_retry_receipt(
         &mut self,
         receipt: &crate::background_jobs::controller::TurnReceipt,
     ) -> bool {
-        if receipt.code != 1
-            || self.runner_id() != Some(receipt.attempt_id.as_str())
-            || self.provider_receipt_to_observe() != Some(receipt.turn_id.as_str())
-        {
+        if self.provider_receipt_to_observe() != Some(receipt.turn_id.as_str()) {
+            return false;
+        }
+        self.record_matching_retry_receipt(receipt)
+    }
+
+    pub(crate) fn record_retired_native_startup_receipt(
+        &mut self,
+        receipt: &crate::background_jobs::controller::TurnReceipt,
+    ) -> bool {
+        if self.retired_native_startup_receipt() != Some(receipt.turn_id.as_str()) {
+            return false;
+        }
+        self.record_matching_retry_receipt(receipt)
+    }
+
+    fn record_matching_retry_receipt(
+        &mut self,
+        receipt: &crate::background_jobs::controller::TurnReceipt,
+    ) -> bool {
+        if receipt.code != 1 || self.runner_id() != Some(receipt.attempt_id.as_str()) {
             return false;
         }
         self.turn_failure_confirmed = Some(true);
+        if self.retained_native_startup_turn() == Some(receipt.turn_id.as_str())
+            && self.required_native_workspace_node.is_some()
+            && let (Some(message_id), Some(workspace_attempt)) =
+                (&self.launched_turn, &self.required_native_workspace_attempt)
+        {
+            self.confirmed_retained_startup = Some(ConfirmedRetainedStartup {
+                attempt_id: receipt.attempt_id.clone(),
+                message_id: message_id.clone(),
+                workspace_attempt: workspace_attempt.clone(),
+                unconfirmed_attempt: None,
+            });
+        }
         true
     }
 
     fn retry_receipt_attempt(&self) -> Option<&str> {
+        if self.settled().is_some() {
+            return None;
+        }
+        self.provider_failure_receipt_attempt()
+    }
+
+    fn provider_failure_receipt_attempt(&self) -> Option<&str> {
         let attempt = self.runner_id()?;
         (self.managed()
             && !self.completed()
-            && self.settled().is_none()
             && self.turn_pending != Some(true)
             && self.provider_failure_attempt.as_deref() == Some(attempt)
             && self.retry_cause.as_ref().and_then(Option::as_ref).is_some())
@@ -846,7 +1032,8 @@ impl RunCheckpoint {
         error: &crate::error::Error,
         cause: Option<crate::run_retry::Cause>,
     ) {
-        if self.controller_turn_id.take().is_some() {
+        let closing_codex_turn = self.controller_turn_id.take().is_some();
+        if self.retained_native_codex_turn.take().is_some() || closing_codex_turn {
             self.provider_failure_attempt = None;
             self.turn_failure_confirmed = None;
         }
@@ -948,6 +1135,26 @@ impl RunCheckpoint {
         self.finalization_failure_attempt = None;
         self.pending_native_cleanup = None;
         self.native_flushed_attempt = None;
+    }
+
+    pub(crate) fn record_fenced_native_start(&mut self) {
+        if self.required_native_workspace_node.is_none() {
+            return;
+        }
+        if self.native_cleanup_failure() {
+            // An earlier wait could have observed provisional cleanup. The
+            // typed fence proves this attempt never replaced the generation.
+            self.reset_finalization_observation();
+            self.last_error = Some(None);
+            self.terminal_code = None;
+        }
+        self.retained_workspace_refused = Some(true);
+        self.restore_startup_proof_after_native_refusal();
+        if self.start_rejected != Some(true) {
+            self.start_rejected = Some(true);
+            self.launched_turn = self.launched_turn_before.take();
+            self.launched = Some(self.launched_turn.is_some());
+        }
     }
 
     pub fn acknowledge_finalization_observation(&mut self) {
@@ -1219,7 +1426,9 @@ impl RunCheckpoint {
     /// it to be reused until an explicit capacity rejection proves no start.
     pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::RunState) {
         if self.runner_id() != Some(runner) {
-            if self.native_preparation_refused_at.take().is_some() {
+            self.retained_native_start_attempt = None;
+            let refused_retained = self.retained_workspace_refused.take().is_some();
+            if self.native_preparation_refused_at.take().is_some() || refused_retained {
                 self.start_rejected = None;
             }
             self.acknowledged_finalization_failure_attempt = None;
@@ -1258,6 +1467,7 @@ impl RunCheckpoint {
         self.retired_environment_deadline = None;
         self.closing_held_generation = None;
         self.provider_failure_attempt = None;
+        self.retained_native_codex_turn = None;
         self.provider_retry_not_before = None;
         self.reset_finalization_observation();
         self.controller_recovery_reservation = None;

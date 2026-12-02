@@ -263,6 +263,88 @@ async fn blocked_writer_report_child() {
     actual_drain_reports(capture, false, Some(sink)).await;
 }
 
+#[tokio::test]
+async fn maintenance_preserves_the_native_start_disposition_before_releasing_placement() {
+    for (receipt, exact, released, materialized) in [
+        ("NativeStartFenced", true, true, false),
+        ("NativeStartFencePending", true, false, true),
+        ("NativeStartFenced", false, false, true),
+        ("NativeStartMaterialized", true, true, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let app = Router::new().fallback(move |request: Request| async move {
+            assert_eq!(request.method(), "DELETE");
+            let attempt = request.uri().path().rsplit('/').next().unwrap();
+            let receipt_attempt = if exact { attempt.to_owned() } else { id() };
+            axum::Json(json!({ (receipt): { "attemptId": receipt_attempt } }))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = crate::common::config(root.path());
+        config.public_url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let service = Service::new(config).await.unwrap();
+        let (run, attempt, node) = add_attempt(&service, "native", false, false).await;
+        let owner = id();
+        let volume_id = format!("{run}:{node}");
+        service
+            .store
+            .transaction({
+                let (run, attempt, node, owner, volume_id) = (
+                    run.clone(),
+                    attempt.clone(),
+                    node.clone(),
+                    owner.clone(),
+                    volume_id.clone(),
+                );
+                move |db| {
+                    db.save_checkpoint_boundary(&run, &json!({
+                    "nodeId": node, "runnerId": attempt, "startRejected": false,
+                    "retainedNativeStartAttempt": attempt, "requiredNativeWorkspaceAttempt": owner,
+                }))?;
+                    db.put_attempt_fixture(&json!({
+                        "id": attempt, "runId": run, "nodeId": node, "additionalDiskMiB": 64,
+                        "resources": { "cpu": 1, "memoryMiB": 512, "diskMiB": 128 },
+                    }))?;
+                    db.put(
+                        "node-volumes",
+                        &json!({
+                            "id": volume_id, "runId": run, "nodeId": node, "storageMode": "native",
+                            "diskMiB": 128, "activeDiskMiB": 64, "materialized": true,
+                            "materializedBy": owner,
+                        }),
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        crate::nodes::placement::materialize(&service, &attempt)
+            .await
+            .unwrap();
+
+        let result = super::drain(&service, &node, &mut Drain::new()).await;
+        peer.abort();
+        assert_eq!(
+            result.is_ok(),
+            released,
+            "unexpected drain result for {receipt}"
+        );
+        service
+            .store
+            .read(move |db| {
+                let record = db.attempt(&attempt)?.unwrap();
+                assert_eq!(record.released, released);
+                assert_eq!(record.disk_materialized, materialized);
+                let volume = db.get("node-volumes", &volume_id)?.unwrap();
+                assert_eq!(volume["materializedBy"], owner);
+                assert_eq!(volume["activeDiskMiB"], if materialized { 128 } else { 64 });
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
 async fn actual_drain_reports(
     capture: Capture,
     suppress_summary: bool,

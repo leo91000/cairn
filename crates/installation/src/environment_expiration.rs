@@ -831,6 +831,16 @@ pub(crate) fn request_in(
     expiration: &Expiration,
     live: bool,
 ) -> Result<bool> {
+    request_from_environment(db, run_id, expiration, live, None)
+}
+
+fn request_from_environment(
+    db: &Db<'_>,
+    run_id: &str,
+    expiration: &Expiration,
+    live: bool,
+    source: Option<Value>,
+) -> Result<bool> {
     let run = crate::error::required(db.run(run_id)?, "Run not found")?;
     if db.get(PENDING, run_id)?.is_some() {
         return Err(Error::conflict(
@@ -838,23 +848,57 @@ pub(crate) fn request_in(
         ));
     }
     let expired_at = now();
+    let checkpoint = if run["sessionId"].is_null() {
+        RunCheckpoint::load_in(db, run_id)?
+    } else {
+        None
+    };
+    let unconfirmed_input = checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.retained_codex_replay_refused(&run));
+    let mut retains_restart_pause = run["freshSessionWorkspaceNode"].is_string()
+        || checkpoint.is_some_and(|saved| saved.required_native_workspace_node.is_some())
+        || unconfirmed_input;
     crate::chats::questions::close_open(db, run_id)?;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
+        if unconfirmed_input {
+            // Retirement removes the evidence that this input may have reached Codex.
+            crate::chats::settle_unconfirmed_retained_input(db, &chat.id, &run)?;
+            chat = crate::chats::conversation(db, &chat.id)?;
+        }
+        let held_offer =
+            chat.paused && db.retained_plugin_offer_pause(&chat.id, &run)? == Some(true);
+        // Retirement discards the inventory evidence, so record a missed
+        // queue timeout before detaching the environment.
+        if held_offer
+            || crate::conversation_lifecycle::queued_plugin_inventory_pause(db, &chat, &run)?
+        {
+            retains_restart_pause = true;
+            db.clear_retained_plugin_offer(&chat.id)?;
+            crate::conversation_lifecycle::clear_queued_plugin_inventory_wait(db, &chat.id)?;
+        }
         chat.environment_state = Some(ConversationEnvironmentState::Expired);
         chat.environment_expired_at = Some(expired_at);
         chat.environment_error = None;
         chat.environment_retry_after = None;
+        if retains_restart_pause {
+            chat.session_restart_requested = false;
+            chat.paused = true;
+        }
         db.save_conversation(&chat)?;
     }
-    db.update_run_boundary(
-        run_id,
-        &json!({
-            "environmentState": "expired",
-            "environmentExpiredAt": expired_at,
-            "environmentExpirationCause": expiration.cause,
-            "environmentAdmissionRevision": id(),
-        }),
-    )?;
+    let mut boundary = json!({
+        "environmentState": "expired",
+        "environmentExpiredAt": expired_at,
+        "environmentExpirationCause": expiration.cause,
+        "environmentAdmissionRevision": id(),
+        "freshSessionWorkspaceNode": null,
+        "freshSessionWorkspaceAttempt": null,
+    });
+    if retains_restart_pause {
+        boundary["retiredRestartPaused"] = true.into();
+    }
+    db.update_run_boundary(run_id, &boundary)?;
     db.revoke_mcp_run(run_id)?;
     let executing = matches!(
         RunStatus::of(&run),
@@ -867,7 +911,7 @@ pub(crate) fn request_in(
         && (expiration.continue_turn
             || run["trigger"] != "chat" && executing && !run["wakeup"].is_object());
     if !live {
-        detach_in(db, run_id, &expiration, expired_at)?;
+        detach_environment_in(db, run_id, &expiration, expired_at, source, false)?;
         return Ok(false);
     }
     let completing_chat = run["trigger"] == "chat"
@@ -900,7 +944,7 @@ pub(crate) fn request_in(
         run_id: run_id.to_owned(),
         expired_at,
         expiration: expiration.clone(),
-        environment: run,
+        environment: source.unwrap_or(run),
         cancelled: stopped,
     };
     db.change_run(
@@ -957,12 +1001,13 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
         &expiration,
         pending.expired_at,
         Some(pending.environment),
+        true,
     )
 }
 
 /// Releases the old environment from the run and queues its physical retirement.
 fn detach_in(db: &Db<'_>, run_id: &str, expiration: &Expiration, expired_at: i64) -> Result<()> {
-    detach_environment_in(db, run_id, expiration, expired_at, None)
+    detach_environment_in(db, run_id, expiration, expired_at, None, false)
 }
 
 fn detach_environment_in(
@@ -971,8 +1016,8 @@ fn detach_environment_in(
     expiration: &Expiration,
     expired_at: i64,
     environment: Option<Value>,
+    stopped_live_worker: bool,
 ) -> Result<()> {
-    let stopped_live_worker = environment.is_some();
     db.remove(PENDING, run_id)?;
     let Some(mut run) = db.run(run_id)? else {
         return Ok(());
@@ -1102,7 +1147,7 @@ fn detach_environment_in(
         crate::nodes::placement::release_in(db, &reservation)?;
     }
 
-    let chat = db.conversation_for_run(run_id)?;
+    let mut chat = db.conversation_for_run(run_id)?;
     let interrupted = RunStatus::of(&run).is_some_and(RunStatus::is_active);
     let waiting = chat.as_ref().is_some_and(|chat| chat.wakeup.is_some());
     let chat_ready = chat.as_ref().is_none_or(|chat| {
@@ -1114,6 +1159,7 @@ fn detach_environment_in(
             && run["retry"]["nextAttemptAt"].is_number());
     let resume = expiration.continue_turn
         && chat_ready
+        && run["retiredRestartPaused"] != true
         && !replay_refused
         && run["chatExecution"].is_object();
     let legacy_environment = environment["trigger"]
@@ -1154,6 +1200,8 @@ fn detach_environment_in(
         "runtimeId": null,
         "workspaces": [],
         "restoredAt": null,
+        "freshSessionWorkspaceNode": null,
+        "freshSessionWorkspaceAttempt": null,
         "contextUsage": null,
         "backendMigration": null,
         "backendMigrationError": null,
@@ -1225,6 +1273,22 @@ fn detach_environment_in(
     }
     changes.boundary = Some(boundary);
     let settled = db.change_run(run_id, changes)?;
+    if run["retiredRestartPaused"] == true
+        && environment["sessionId"].is_null()
+        && run["sessionId"].is_null()
+        && environment["chatExecution"]["messageId"] == run["chatExecution"]["messageId"]
+        && let Some(chat) = &mut chat
+    {
+        // The destination may already be selected. Settle the stopped turn
+        // using the source backend, workspace and launch proof while they exist.
+        let detached = crate::error::required(db.run(run_id)?, "Run not found")?;
+        let mut retired_turn = environment;
+        for field in ["status", "finishedAt", "cancelRequestedAt"] {
+            retired_turn[field] = detached[field].clone();
+        }
+        crate::chats::settle_unconfirmed_retained_input(db, &chat.id, &retired_turn)?;
+        *chat = crate::error::required(db.conversation(&chat.id)?, "Conversation not found")?;
+    }
     fresh.store_in(db, run_id)?;
     db.record_migrated_settlement(&settled)?;
 
@@ -1266,6 +1330,8 @@ fn detach_environment_in(
         chat.environment_retry_after = None;
         if resume {
             chat.cancelled_by_deletion = false;
+        }
+        if resume || run["freshSessionWorkspaceNode"].is_string() {
             chat.session_restart_requested = false;
         }
         db.save_conversation(&chat)?;
@@ -1320,8 +1386,11 @@ impl Service {
         let interrupt = self
             .store
             .transaction(move |db| {
+                // The authorization callback can record the next backend. Its
+                // selection must not replace the identity of the retiring run.
+                let source = db.run(&owner)?;
                 authorize(db)?;
-                request_in(db, &owner, &expiration, live)
+                request_from_environment(db, &owner, &expiration, live, source)
             })
             .await?;
         if interrupt && let Some(cancel) = active.get(run) {
@@ -1957,6 +2026,129 @@ mod tests {
                     pressure_reclaim_state(db, "node", Some(&stamp(13)), released_at + 30_001)?,
                     ReclaimState::Available
                 ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoked_native_lookup_failure_returns_input_before_detaching() {
+        use crate::conversation_writers::{EntryWriter, record_message};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (run, chat, node, initial, later) = (id(), id(), id(), id(), id());
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
+                        "startedAt": 1, "finishedAt": 20, "executionBackend": "native", "nodeId": node,
+                        "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                        "chatExecution": {"messageId": initial},
+                        "snapshot": {"agent": {"provider": "codex"}},
+                    }),
+                    None,
+                )?;
+                db.save_checkpoint_boundary(
+                    &run,
+                    &json!({"launched": true, "launchedTurn": initial}),
+                )?;
+                db.save_conversation_boundary(&json!({"id": chat, "runId": run}))?;
+                for (message, status, created_at) in [
+                    (&initial, "sending", 10),
+                    (&later, "queued", 30),
+                ] {
+                    db.put_message(&json!({
+                        "id": message, "chatId": chat, "text": "Fixture input",
+                        "status": status, "createdAt": created_at,
+                    }))?;
+                    record_message(db, &chat, message, &EntryWriter::Person("alice".into()))?;
+                }
+                assert!(RunCheckpoint::retained_codex_replay_refused_in(
+                    db, &db.run(&run)?.unwrap(),
+                )?);
+                let idle = std::collections::HashSet::from([run.clone()]);
+                assert_eq!(expire_node_in(db, &node, &idle)?, vec![run]);
+
+                crate::chats::pause_in(db, &chat, false)?;
+                assert_eq!(
+                    crate::chats::next_queued(db, &chat)?.unwrap()["id"],
+                    later
+                );
+                assert_eq!(db.kv(&crate::chats::returned_key(&initial))?, Some(json!("alice")));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_retirement_returns_uncertain_codex_input_before_releasing_the_queue() {
+        use crate::conversation_writers::{EntryWriter, record_message};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                for (start_rejected, resume_before_stop) in
+                    [(false, false), (false, true), (true, false)]
+                {
+                    let (run, chat, node, source) = (id(), id(), id(), id());
+                    let (initial, steering, later) = (id(), id(), id());
+                    db.add_run_fixture(
+                        &json!({
+                            "id": run, "taskId": chat, "trigger": "chat", "status": "running",
+                            "startedAt": 1, "executionBackend": "native", "nodeId": node,
+                            "chatExecution": {"messageId": initial, "text": "Initial"},
+                            "snapshot": {"agent": {"provider": "codex"}},
+                        }),
+                        None,
+                    )?;
+                    db.save_checkpoint_boundary(
+                        &run,
+                        &json!({
+                            "launched": true, "launchedTurn": initial, "startRejected": start_rejected,
+                            "requiredNativeWorkspaceNode": node, "requiredNativeWorkspaceAttempt": source,
+                            "prepared": {"backend": "native", "isolated": true},
+                        }),
+                    )?;
+                    db.save_conversation_boundary(&json!({"id": chat, "runId": run}))?;
+                    for (message, status, created_at) in [
+                        (&initial, "sending", 10),
+                        (&steering, "sending", 20),
+                        (&later, "queued", 30),
+                    ] {
+                        db.put_message(&json!({
+                            "id": message, "chatId": chat, "text": "Input", "status": status,
+                            "createdAt": created_at,
+                        }))?;
+                        record_message(db, &chat, message, &EntryWriter::Person("alice".into()))?;
+                    }
+
+                    let mut expiration = Expiration::new(Cause::NodeRevocation);
+                    expiration.continue_turn = resume_before_stop;
+                    assert!(request_in(db, &run, &expiration, true)?);
+                    assert!(db.get(PENDING, &run)?.is_some());
+                    assert!(db.conversation(&chat)?.unwrap().paused);
+                    if resume_before_stop {
+                        crate::chats::pause_in(db, &chat, false)?;
+                    }
+                    detach_pending_in(db, &run)?;
+                    assert!(db.get(PENDING, &run)?.is_none());
+                    assert_eq!(db.run(&run)?.unwrap()["status"], "cancelled");
+                    assert!(db.conversation(&chat)?.unwrap().paused);
+
+                    crate::chats::pause_in(db, &chat, false)?;
+                    let next = crate::chats::next_queued(db, &chat)?.unwrap();
+                    let expected_next = if start_rejected { &initial } else { &later };
+                    assert_eq!(next["id"], expected_next.as_str());
+                    for message in [&initial, &steering] {
+                        let returned = db.kv(&crate::chats::returned_key(message))?;
+                        assert_eq!(returned, (!start_rejected).then(|| json!("alice")));
+                    }
+                }
                 Ok(())
             })
             .await

@@ -141,12 +141,23 @@ impl ExecutionAdapter for Codex {
         home: &Path,
         cwd: &Path,
     ) -> Result<String> {
+        let unverified = || Error::conflict(super::SAVED_CODEX_SESSION_UNVERIFIED);
+        let enrolled_native = run["executionBackend"] == "native"
+            && crate::nodes::owner_node(run) != crate::nodes::LOCAL_NODE_ID;
+        let saved_id = run["sessionId"].as_str().filter(|id| !id.is_empty());
         // The retained guest disk is authoritative; its thread/resume verifies the session.
-        if (run["isolated"] == true || !s.config.runner_url.is_empty())
-            && let Some(id) = run["sessionId"].as_str().filter(|id| !id.is_empty())
+        if (enrolled_native || run["isolated"] == true || !s.config.runner_url.is_empty())
+            && let Some(id) = saved_id
         {
             return Ok(id.to_owned());
         }
+        if enrolled_native {
+            // The manager's staged home cannot establish what the node's home contains.
+            return Err(unverified());
+        }
+        let mode_restart_without_session = saved_id.is_none()
+            && run["nativeModeInterruption"].is_string()
+            && crate::native::policy::native(&run["snapshot"]["agent"]);
         let result = async {
             let mut rpc = Session::codex(&s.config, home, &[], None).await?;
             let result = find_session(&mut rpc, run, cwd).await;
@@ -154,12 +165,18 @@ impl ExecutionAdapter for Codex {
             result
         }
         .await;
-        result.map_err(|error| {
-            if crate::run_retry::startup_failure(&error).is_some() {
-                return error;
+        match result {
+            Ok(Some(id)) => Ok(id),
+            Ok(None) => Err(Error::conflict(super::SAVED_CODEX_SESSION_UNAVAILABLE)),
+            // A mode-change recovery without a prior ID needs a conclusive lookup.
+            Err(error)
+                if !mode_restart_without_session
+                    && crate::run_retry::startup_failure(&error).is_some() =>
+            {
+                Err(error)
             }
-            Error::conflict("The saved Codex conversation is unavailable. Working files were preserved; review them before starting a new run.")
-        })
+            Err(_) => Err(unverified()),
+        }
     }
 
     async fn run(
@@ -265,33 +282,201 @@ async fn install_auth(home: &Path, config: &Config, codex_home: Option<&Path>) -
     .await
 }
 
-async fn find_session(rpc: &mut Session, run: &Value, cwd: &Path) -> Result<String> {
-    if let Some(id) = run["sessionId"].as_str() {
+async fn find_session(rpc: &mut Session, run: &Value, cwd: &Path) -> Result<Option<String>> {
+    if let Some(id) = run["sessionId"].as_str().filter(|id| !id.is_empty()) {
         let params = json!({ "threadId": id, "includeTurns": false });
         let result = rpc.request("thread/read", params).await?;
-        if result["thread"]["id"] == id {
-            return Ok(id.to_owned());
+        if result["thread"]["id"] != id {
+            return Err(Error::bad("Codex did not return the saved session."));
         }
-        return Err(Error::bad("Session mismatch"));
+        return Ok(Some(id.to_owned()));
     }
-    let params = json!({
-        "limit": 2,
-        "cwd": cwd,
-        "sourceKinds": ["appServer"],
-        "archived": false,
-    });
-    let result = rpc.request("thread/list", params).await?;
-    let cwd = cwd.to_string_lossy();
-    let matches = result["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|t| t["cwd"] == cwd.as_ref() && t["parentThreadId"].is_null())
-        .collect::<Vec<_>>();
-    if let [thread] = matches.as_slice()
-        && !text(thread, "id").is_empty()
-    {
-        return Ok(text(thread, "id").to_owned());
+    let directory = cwd.to_string_lossy();
+    let lookup = async {
+        let mut search = RootSessionSearch::new();
+        let mut cursor = None;
+        loop {
+            let mut params = json!({
+                "limit": 2,
+                "cwd": cwd,
+                // The stdio app server can persist its own sessions with the VS Code source.
+                "sourceKinds": ["appServer", "vscode"],
+                "archived": false,
+            });
+            if let Some(value) = cursor.take() {
+                params["cursor"] = Value::String(value);
+            }
+            let page = rpc.request("thread/list", params).await?;
+            match search.read_page(&page, &directory)? {
+                SessionSearchPage::Continue(next) => cursor = Some(next),
+                SessionSearchPage::Complete(id) => return Ok(id),
+            }
+        }
+    };
+    tokio::time::timeout(crate::rpc::REQUEST_TIMEOUT, lookup)
+        .await
+        .map_err(|_| Error::gateway_timeout("Codex thread/list request timed out."))?
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionSearchPage {
+    Continue(String),
+    Complete(Option<String>),
+}
+
+struct RootSessionSearch {
+    matching: Option<String>,
+    cursors: super::codex_process::Cursors,
+}
+
+impl RootSessionSearch {
+    fn new() -> Self {
+        Self {
+            matching: None,
+            cursors: super::codex_process::Cursors::new(1000),
+        }
     }
-    Err(Error::bad("No unique session"))
+
+    fn read_page(&mut self, result: &Value, directory: &str) -> Result<SessionSearchPage> {
+        let invalid = || Error::bad("Invalid Codex session search response.");
+        let threads = result["data"].as_array().ok_or_else(invalid)?;
+        for thread in threads {
+            let cwd = thread["cwd"].as_str().ok_or_else(invalid)?;
+            let id = thread["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(invalid)?;
+            // Codex serializes a root thread with an explicit null parent.
+            let parent = thread.get("parentThreadId").ok_or_else(invalid)?;
+            if !parent.is_null() && parent.as_str().is_none_or(str::is_empty) {
+                return Err(invalid());
+            }
+            if cwd == directory && parent.is_null() {
+                if self.matching.is_some() {
+                    return Err(Error::bad(
+                        "Multiple Codex sessions match the saved workspace.",
+                    ));
+                }
+                self.matching = Some(id.to_owned());
+            }
+        }
+        let invalid_cursor = || Error::bad("Invalid Codex session search pagination.");
+        // Only an explicit null cursor proves that this is the final page.
+        let cursor = result.get("nextCursor").ok_or_else(invalid_cursor)?;
+        if cursor.is_null() {
+            return Ok(SessionSearchPage::Complete(self.matching.take()));
+        }
+        let next = cursor
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .filter(|_| self.cursors.fresh(cursor));
+        next.map(|cursor| SessionSearchPage::Continue(cursor.to_owned()))
+            .ok_or_else(invalid_cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ordinary_session_discovery_preserves_transient_app_server_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("disconnecting-app-server");
+        tokio::fs::write(
+            &binary,
+            b"#!/bin/sh\nIFS= read -r initialize_frame\nexit 0\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+            .await
+            .unwrap();
+        let mut config = crate::common::config(root.path());
+        config.codex_bin = binary.to_string_lossy().into_owned();
+        let service = Service::new(config).await.unwrap();
+
+        for run in [
+            json!({}),
+            json!({ "executionBackend": "firecracker", "isolated": true }),
+        ] {
+            let error = Codex
+                .resume_session(&service, &run, root.path(), root.path())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, 503);
+            assert!(crate::run_retry::startup_failure(&error).is_some());
+        }
+
+        let enrolled = json!({
+            "executionBackend": "native", "isolated": true, "nodeId": "fixture-node",
+        });
+        let error = Codex
+            .resume_session(&service, &enrolled, root.path(), root.path())
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, super::super::SAVED_CODEX_SESSION_UNVERIFIED);
+        assert!(crate::run_retry::startup_failure(&error).is_none());
+    }
+
+    #[test]
+    fn decoded_thread_list_distinguishes_no_match_from_an_unknown_lookup() {
+        let empty = json!({"data":[], "nextCursor":null});
+        let root = json!({"id":"saved", "cwd":"/fixture", "parentThreadId":null});
+        let child = json!({"id":"child", "cwd":"/fixture", "parentThreadId":"saved"});
+        assert_eq!(
+            RootSessionSearch::new()
+                .read_page(&empty, "/fixture")
+                .unwrap(),
+            SessionSearchPage::Complete(None)
+        );
+
+        let mut search = RootSessionSearch::new();
+        let initial = json!({"data":[root, child], "nextCursor":"next"});
+        assert_eq!(
+            search.read_page(&initial, "/fixture").unwrap(),
+            SessionSearchPage::Continue("next".into())
+        );
+        assert_eq!(
+            search
+                .read_page(&json!({"data":[child], "nextCursor":null}), "/fixture")
+                .unwrap(),
+            SessionSearchPage::Complete(Some("saved".into()))
+        );
+
+        let mut search = RootSessionSearch::new();
+        search.read_page(&initial, "/fixture").unwrap();
+        assert!(
+            search
+                .read_page(
+                    &json!({"data":[{"id":"other", "cwd":"/fixture", "parentThreadId":null}], "nextCursor":null}),
+                    "/fixture"
+                )
+                .is_err()
+        );
+
+        let mut search = RootSessionSearch::new();
+        let empty_page = json!({"data":[], "nextCursor":"next"});
+        search.read_page(&empty_page, "/fixture").unwrap();
+        assert!(search.read_page(&empty_page, "/fixture").is_err());
+        for malformed in [
+            json!({}),
+            json!({"data":[]}),
+            json!({"data":[{}], "nextCursor":null}),
+            json!({"data":[{"id":"incomplete", "cwd":"/fixture"}], "nextCursor":null}),
+            json!({"data":[{"id":"incomplete", "cwd":"/fixture", "parentThreadId":""}], "nextCursor":null}),
+            json!({"data":[], "nextCursor":true}),
+            json!({"data":[
+                {"id":"invalid", "cwd":"/fixture", "parentThreadId":false},
+            ], "nextCursor":null}),
+        ] {
+            assert!(
+                RootSessionSearch::new()
+                    .read_page(&malformed, "/fixture")
+                    .is_err()
+            );
+        }
+    }
 }

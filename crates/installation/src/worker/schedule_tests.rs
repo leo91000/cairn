@@ -1307,6 +1307,484 @@ async fn codex_routing_timeout_recovers_from_an_exact_turn_receipt() {
 }
 
 #[tokio::test]
+async fn guarded_native_stop_does_not_block_unrelated_scheduling() {
+    use crate::node_fixture::DbNodeFixture;
+    use axum::{Json, Router, extract::Path, routing::delete};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (node, attempt, workspace_attempt) = (
+        crate::config::id(),
+        crate::config::id(),
+        crate::config::id(),
+    );
+    let (observed, reply) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let count = Arc::new(AtomicUsize::new(0));
+    let independent_attempt = crate::config::id();
+    let controller = Router::new()
+        .route(
+            "/internal/execution/{node}/runs/{attempt}",
+            delete({
+                let (node, attempt) = (node.clone(), attempt.clone());
+                let (observed, reply, count) = (observed.clone(), reply.clone(), count.clone());
+                move |Path((requested_node, requested_attempt)): Path<(String, String)>| {
+                    let (node, attempt) = (node.clone(), attempt.clone());
+                    let (observed, reply, count) = (observed.clone(), reply.clone(), count.clone());
+                    async move {
+                        assert_eq!(requested_node, node);
+                        assert_eq!(requested_attempt, attempt);
+                        count.fetch_add(1, Ordering::SeqCst);
+                        observed.notify_one();
+                        reply.notified().await;
+                        Json(json!({ "NativeStartFenced": { "attemptId": attempt } }))
+                    }
+                }
+            }),
+        )
+        .route(
+            &format!("/runs/{independent_attempt}"),
+            delete(|| async { Json(json!({})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, controller).await.unwrap() });
+    let (_root, service, _chat, run, _workspace) = fixture_with_urls(url.clone(), url).await;
+    let independent = crate::config::id();
+    service.store.transaction({
+        let (run, independent, node, attempt) = (run.clone(), independent.clone(), node.clone(), attempt.clone());
+        move |db| {
+            db.change_run(&run, crate::runs::RunChanges {
+                recovery_pending: Some(true),
+                cancel_requested_at: Some(Some(now())),
+                placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
+                    node_id: Some(Some(node.clone())),
+                    execution_backend: Some(Some("native".to_owned())),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })?;
+            db.put_node_fixture(&json!({
+                "id": node, "executionReady": false, "capabilities": {"backend": "native"},
+            }))?;
+            db.put_attempt_fixture(&json!({
+                "id": attempt, "runId": run, "nodeId": node,
+                "leaseExpiresAt": now() - 2_000, "leaseRequired": true,
+            }))?;
+            db.add_run_fixture(&json!({
+                "id": independent, "taskId": independent, "status": "queued", "createdAt": now() + 1_000,
+                "recoveryPending": true, "cancelRequestedAt": now(),
+                "snapshot": {"agent": {"id": crate::config::MAIN_AGENT_ID, "provider": "codex"}},
+            }), None)?;
+            Ok(())
+        }
+    }).await.unwrap();
+    RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true }, "runnerId": attempt, "nodeId": node,
+        "launched": true, "startRejected": false, "retainedNativeStartAttempt": attempt,
+        "requiredNativeWorkspaceNode": node, "requiredNativeWorkspaceAttempt": workspace_attempt,
+        "remainingMs": null,
+    }))
+    .unwrap()
+    .store(&service.store, &run)
+    .await
+    .unwrap();
+
+    RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "firecracker", "isolated": true },
+        "runnerId": independent_attempt, "remainingMs": null,
+    }))
+    .unwrap()
+    .store(&service.store, &independent)
+    .await
+    .unwrap();
+
+    let scheduler = tokio::spawn({
+        let service = service.clone();
+        async move { service.worker.tick(&service).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), observed.notified())
+        .await
+        .expect("the enrolled Stop request reached its held response");
+    tokio::time::timeout(Duration::from_secs(3), scheduler)
+        .await
+        .expect("the worker can schedule other runs during this Stop request")
+        .unwrap()
+        .unwrap();
+    assert!(
+        service
+            .store
+            .run_state(&run)
+            .await
+            .unwrap()
+            .recovery_pending
+    );
+    assert_eq!(
+        service.store.run_state(&independent).await.unwrap().status,
+        RunStatus::Cancelled
+    );
+    service.worker.tick(&service).await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    reply.notify_one();
+    let preparation = service.worker.run_preparation_lock(&run).await;
+    let _guard = tokio::time::timeout(Duration::from_secs(5), preparation.lock())
+        .await
+        .unwrap();
+    let guarded = service.store.run_state(&run).await.unwrap();
+    assert_eq!(guarded.status, RunStatus::Cancelled);
+    assert!(!guarded.recovery_pending);
+    server.abort();
+}
+
+#[tokio::test]
+async fn retained_native_codex_startup_retry_uses_the_exact_turn_receipt() {
+    use axum::{Json, Router, extract::Path, http::StatusCode, routing::get};
+    use cairn_contracts::MessageStatus;
+
+    let attempt = crate::config::id();
+    let turn = crate::config::id();
+    let app = Router::new().route(
+        "/runs/{attempt}/turn/{turn}",
+        get({
+            let (attempt, turn) = (attempt.clone(), turn.clone());
+            move |Path((requested_attempt, requested_turn)): Path<(String, String)>| async move {
+                assert_eq!(requested_attempt, attempt);
+                assert_eq!(requested_turn, turn);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "attemptId": attempt, "turnId": turn,
+                        "generation": "native-fixture", "code": 1, "logStart": 0, "logEnd": 32,
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_root, service, chat, run, _workspace) = fixture_with_runner(url).await;
+    service
+        .store
+        .change_run(
+            &run,
+            crate::runs::RunChanges {
+                status: Some(RunStatus::Running),
+                trigger: Some("chat".into()),
+                placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
+                    node_id: Some(Some("fixture-node".into())),
+                    execution_backend: Some(Some("native".into())),
+                    ..Default::default()
+                })),
+                boundary: Some(json!({
+                    "chatExecution": {"messageId": "guarded-input", "text": "Preserve the input"},
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .store
+        .transaction({
+            let (chat, run) = (chat.clone(), run.clone());
+            move |db| {
+                db.put_message(&json!({
+                    "id": "guarded-input", "chatId": chat, "text": "Preserve the input",
+                    "mode": "queue", "status": "sending",
+                }))?;
+                let message = db.conversation_message(&chat, "guarded-input")?.unwrap();
+                let digest = crate::conversation_writers::entry_digest(&message)?;
+                db.update_run_boundary(&run, &json!({"chatMessageDigest": digest}))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let error = Error::gateway_timeout("Codex initialize request timed out.");
+    let event = crate::run_retry::startup_failure(&error).unwrap();
+    let cause = crate::run_retry::Cause::classify(&event["error"]).unwrap();
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "runnerId": attempt, "retainedNativeCodexTurn": turn, "providerFailureAttempt": attempt,
+        "launched": true, "launchedTurn": "guarded-input",
+        "requiredNativeWorkspaceNode": "fixture-node",
+        "requiredNativeWorkspaceAttempt": crate::config::id(),
+        "remainingMs": null, "providerFailed": true, "lastError": cause.message, "retryCause": cause,
+    }))
+    .unwrap();
+    saved.store(&service.store, &run).await.unwrap();
+    let live = super::super::checkpoint::Checkpoint::new(service.store.clone(), run.clone(), saved);
+    super::super::execution::record_failure_fixture(
+        &service,
+        &live,
+        &CancellationToken::new(),
+        &error,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let saved = RunCheckpoint::load(&service.store, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved
+            .confirmed_retained_startup
+            .as_ref()
+            .map(|proof| proof.attempt_id.as_str()),
+        Some(attempt.as_str())
+    );
+    assert_eq!(saved.terminal_code(), None);
+    assert_eq!(saved.turn_failure_confirmed, Some(true));
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert!(state.session_id.is_none());
+    assert_eq!(state.retry.unwrap().attempt, 1);
+    service
+        .store
+        .transaction(move |db| {
+            for expired in [false, true] {
+                db.0.execute_batch("SAVEPOINT stop_startup_retry")?;
+                let state = db.run_state(&run)?.unwrap();
+                if expired {
+                    let mut retry = state.retry.unwrap();
+                    retry.deadline_at = Some(now() - 1);
+                    db.change_run(
+                        &run,
+                        crate::runs::RunChanges {
+                            retry: Some(Some(retry)),
+                            ..Default::default()
+                        },
+                    )?;
+                    assert!(super::super::retry::expire_in(db, &run)?);
+                } else {
+                    cancel_recovery(db, &run, &state, None, false)?;
+                }
+                let mut pending = db.conversation_message(&chat, "guarded-input")?.unwrap();
+                pending.status = MessageStatus::Queued;
+                db.save_message(&pending)?;
+                for edit in [None, Some("Revised input"), Some("Preserve the input")] {
+                    db.0.execute_batch("SAVEPOINT edit_stopped_startup_input")?;
+                    let edited = edit.map(|text| {
+                        let mut values = serde_json::to_value(&pending).unwrap();
+                        values["text"] = text.into();
+                        values
+                    });
+                    crate::chats::edit(db, &chat, "guarded-input", edited)?;
+                    let retry = super::super::control::requeue(
+                        db, &run, Some("guarded-input"), None, None, None,
+                    );
+                    assert!(retry.is_err_and(|error| error.is_conflict()), "edited input: {edit:?}");
+                    let stopped = db.run(&run)?.unwrap();
+                    let state = db.run_state(&run)?.unwrap();
+                    assert!(!super::super::control::has_saved_work_resume(db, &stopped, &state)?);
+                    db.0.execute_batch("ROLLBACK TO edit_stopped_startup_input; RELEASE edit_stopped_startup_input")?;
+                }
+                let stopped = db.run(&run)?.unwrap();
+                let state = db.run_state(&run)?.unwrap();
+                assert!(super::super::control::has_saved_work_resume(
+                    db, &stopped, &state
+                )?);
+                let queued = super::super::control::requeue(
+                    db,
+                    &run,
+                    Some("guarded-input"),
+                    None,
+                    None,
+                    None,
+                )?;
+                assert_eq!(queued["status"], "queued");
+                assert_eq!(queued["chatExecution"]["messageId"], "guarded-input");
+                assert!(queued["retry"].is_null());
+                assert_eq!(queued["recoveryPending"], true);
+                assert_eq!(
+                    db.conversation_message(&chat, "guarded-input")?.unwrap().status,
+                    MessageStatus::Sending
+                );
+                assert!(crate::chats::edit(db, &chat, "guarded-input", None).unwrap_err().is_conflict());
+                let resume = RunCheckpoint::load_in(db, &run)?.unwrap();
+                assert_eq!(resume.runner_id(), Some(attempt.as_str()));
+                assert_eq!(
+                    resume.required_native_workspace_node.as_deref(),
+                    Some("fixture-node")
+                );
+                assert!(resume.confirmed_retained_codex_startup(&queued));
+                db.0.execute_batch("ROLLBACK TO stop_startup_retry; RELEASE stop_startup_retry")?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn explicit_stop_keeps_a_sealed_guarded_startup_failure_available_for_manual_retry() {
+    verify_guarded_startup_receipt_after_fence(true).await;
+}
+
+#[tokio::test]
+async fn ordinary_native_retirement_preserves_a_startup_receipt_sealed_during_fencing() {
+    verify_guarded_startup_receipt_after_fence(false).await;
+}
+
+async fn verify_guarded_startup_receipt_after_fence(cancelled: bool) {
+    use axum::{
+        Json, Router,
+        extract::Path,
+        http::{StatusCode, Uri},
+        routing::{delete, get},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for restarting in [false, true] {
+        let (attempt, turn) = (crate::config::id(), crate::config::id());
+        let finished = Arc::new(AtomicBool::new(false));
+        let app = Router::new()
+            .route("/runs/{attempt}/turn/{turn}", get({
+                let (attempt, turn) = (attempt.clone(), turn.clone());
+                let finished = finished.clone();
+                move |Path((requested_attempt, requested_turn)): Path<(String, String)>| async move {
+                    assert_eq!((requested_attempt, requested_turn), (attempt.clone(), turn.clone()));
+                    let status = if finished.load(Ordering::Acquire) {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::ACCEPTED
+                    };
+                    (status, Json(json!({
+                        "attemptId": attempt, "turnId": turn, "generation": "native-fixture",
+                        "code": 1, "logStart": 0, "logEnd": 32,
+                    })))
+                }
+            }))
+            .route("/runs/{attempt}", delete({
+                let turn = turn.clone();
+                move |Path(attempt): Path<String>, uri: Uri| async move {
+                    let requested = crate::background_jobs::controller::stop_turn_query(uri.query()).unwrap();
+                    assert_eq!(requested, Some(turn.as_str()));
+                    finished.store(true, Ordering::Release);
+                    Json(json!({
+                        "NativeStartMaterialized": {
+                            "attemptId": attempt,
+                            "turnReceipt": {
+                                "attemptId": attempt, "turnId": turn, "generation": "native-fixture",
+                                "code": 1, "logStart": 0, "logEnd": 32,
+                            },
+                        },
+                    }))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
+        service
+            .store
+            .change_run(
+                &run,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Running),
+                    trigger: Some("chat".into()),
+                    cancel_requested_at: Some(cancelled.then(now)),
+                    recovery_pending: Some(restarting),
+                    boundary: Some(json!({"chatExecution": {"messageId": "guarded-input"}})),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let frame = crate::run_retry::startup_failure(&Error::gateway_timeout(
+            "Codex initialize request timed out.",
+        ))
+        .unwrap();
+        let cause = crate::run_retry::Cause::classify(&frame["error"]).unwrap();
+        let saved = RunCheckpoint::from_value(json!({
+            "prepared": {"backend": "native", "isolated": true},
+            "runnerId": attempt, "retainedNativeCodexTurn": turn, "providerFailureAttempt": attempt,
+            "retainedNativeStartAttempt": attempt,
+            "launched": true, "launchedTurn": "guarded-input",
+            "requiredNativeWorkspaceNode": "fixture-node", "requiredNativeWorkspaceAttempt": crate::config::id(),
+            "providerFailed": true, "lastError": cause.message, "retryCause": cause, "remainingMs": null,
+        })).unwrap();
+        saved.store(&service.store, &run).await.unwrap();
+
+        if restarting {
+            let original = service.store.run(&run).await.unwrap();
+            assert!(!recover(&service, &original).await.unwrap());
+        } else {
+            let checkpoint = super::super::checkpoint::Checkpoint::new(
+                service.store.clone(),
+                run.clone(),
+                saved,
+            );
+            if cancelled {
+                let cancel = CancellationToken::new();
+                cancel.cancel();
+                super::super::execution::reconcile(&service, &checkpoint, &cancel)
+                    .await
+                    .unwrap();
+            }
+            let status = if cancelled {
+                RunStatus::Cancelled
+            } else {
+                RunStatus::Failed
+            };
+            checkpoint
+                .update(|saved| {
+                    saved.settled = Some(Some(Settled::failure(status, "Fixture completed.")));
+                })
+                .await
+                .unwrap();
+            assert!(
+                super::super::execution::fence(&service, &checkpoint)
+                    .await
+                    .unwrap()
+            );
+            service
+                .store
+                .transaction({
+                    let run = run.clone();
+                    move |db| {
+                        let current = RunCheckpoint::load_in(db, &run)?;
+                        assert!(!finish_recovery(db, &run, current.as_ref())?);
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap();
+        }
+
+        let saved = RunCheckpoint::load(&service.store, &run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved
+                .confirmed_retained_startup
+                .as_ref()
+                .map(|proof| proof.attempt_id.as_str()),
+            Some(attempt.as_str()),
+            "restarting: {restarting}"
+        );
+        let state = service.store.run_state(&run).await.unwrap();
+        if cancelled {
+            assert_eq!(state.status, RunStatus::Cancelled);
+            assert!(state.retry.is_none());
+        } else if restarting {
+            assert_eq!(state.status, RunStatus::Queued);
+            assert!(state.retry.is_some());
+        } else {
+            assert_eq!(state.status, RunStatus::Failed);
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn a_recovering_codex_close_leaves_the_scheduler_and_cancellation_responsive() {
     for receipt_pending in [false, true] {
         verify_codex_recovery_cancellation(receipt_pending).await;

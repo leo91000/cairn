@@ -453,15 +453,46 @@ pub(in crate::native) fn owned_project(root: &Path, file: &File) -> Result<u32> 
     Ok(quota_owner(root, file)?.project)
 }
 
-fn quota_owner(root: &Path, file: &File) -> Result<Ownership> {
+fn recorded_owner(root: &Path, file: &File) -> Result<Ownership> {
     let parent = super::workspace::control_for_workload(root)?;
     let owner: Ownership =
         serde_json::from_slice(&std::fs::read(parent.join("quota-owner.json"))?)?;
     owner.validate(&parent, file)?;
+    Ok(owner)
+}
+
+fn quota_owner(root: &Path, file: &File) -> Result<Ownership> {
+    let owner = recorded_owner(root, file)?;
     if project_io(file)? != owner.project {
         return Err(Error::conflict("Native workload quota ownership changed."));
     }
     Ok(owner)
+}
+
+pub(super) fn require_retained_owner(workload: &Path) -> Result<()> {
+    let parent = super::workspace::control_for_workload(workload)?;
+    if parent.join("quota-retirement.json").try_exists()? {
+        return Err(Error::conflict(
+            "Native quota retirement must finish before admission.",
+        ));
+    }
+    let file = open(workload)?;
+    quota_owner(workload, &file)
+        .map(|_| ())
+        .map_err(|_| Error::conflict("The original native quota record is unavailable."))
+}
+
+#[cfg(test)]
+pub(super) fn write_retained_owner_fixture(workload: &Path) -> Result<()> {
+    let parent = super::workspace::control_for_workload(workload)?;
+    let owner = Ownership::bind(&parent, &open(workload)?, 1)?;
+    std::fs::write(parent.join("quota-owner.json"), serde_json::to_vec(&owner)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn require_retained_owner_record_fixture(workload: &Path) -> Result<()> {
+    recorded_owner(workload, &open(workload)?).map(|_| ())
 }
 
 fn set_project(file: &File, project: u32) -> Result<()> {

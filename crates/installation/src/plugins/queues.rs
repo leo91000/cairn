@@ -7,7 +7,7 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE plugin_events(
@@ -223,6 +223,35 @@ impl Db<'_> {
         Ok(())
     }
 
+    pub(crate) fn set_retained_plugin_offer_pause(
+        &self,
+        chat: &str,
+        run: &Value,
+        paused: bool,
+    ) -> Result<()> {
+        self.set(
+            &retained_offer_key(chat),
+            &json!({ "turn": retained_offer_turn(run), "paused": paused }),
+            None,
+        )
+    }
+
+    /// An explicit resume keeps the offer from pausing another plugin input for the same turn.
+    pub(crate) fn retained_plugin_offer_pause(
+        &self,
+        chat: &str,
+        run: &Value,
+    ) -> Result<Option<bool>> {
+        Ok(self
+            .kv(&retained_offer_key(chat))?
+            .filter(|offer| offer["turn"] == retained_offer_turn(run))
+            .and_then(|offer| offer["paused"].as_bool()))
+    }
+
+    pub(crate) fn clear_retained_plugin_offer(&self, chat: &str) -> Result<()> {
+        self.delete(&retained_offer_key(chat))
+    }
+
     pub fn remove_plugin_delivery(&self, id: &str) -> Result<()> {
         self.0
             .execute("DELETE FROM plugin_deliveries WHERE id=?1", [id])?;
@@ -328,6 +357,18 @@ impl Db<'_> {
         )?;
         Ok(())
     }
+}
+
+fn retained_offer_key(chat: &str) -> String {
+    format!("plugin-retained-offer:{chat}")
+}
+
+fn retained_offer_turn(run: &Value) -> Value {
+    json!([
+        run["id"],
+        run["finishedAt"],
+        run["chatExecution"]["messageId"]
+    ])
 }
 
 impl Store {

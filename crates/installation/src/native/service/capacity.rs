@@ -222,7 +222,13 @@ impl Controller {
                 && headroom.fits(start.incoming)
                 && !headroom.fits(start.granted)
             {
-                headroom.reuse = resumable_backing(&state, &start.run, partitioned).unwrap_or(0);
+                headroom.reuse = resumable_backing(
+                    &state,
+                    &start.run,
+                    partitioned,
+                    start.retained_owner.as_deref(),
+                )
+                .unwrap_or(0);
             }
             Ok(headroom)
         })
@@ -236,6 +242,7 @@ impl Controller {
         incoming: u64,
         usage: disk::Usage,
         capacity: Arc<Capacity>,
+        retained_owner: Option<Arc<crate::file_lock::Guard>>,
     ) -> Result<()> {
         let limit = self.disk_limit().await?;
         let run = text(plan, "runId");
@@ -249,6 +256,7 @@ impl Controller {
                     granted,
                     incoming,
                     usage,
+                    retained_owner,
                 }),
             )
             .await?;
@@ -333,6 +341,7 @@ impl Controller {
         &self,
         plan: &Value,
         for_new_start: bool,
+        retained_owner: Option<Arc<crate::file_lock::Guard>>,
     ) -> Result<PreparationSpace> {
         let run = text(plan, "runId");
         let root = workspace::directory(&self.state, run)?;
@@ -488,7 +497,7 @@ impl Controller {
             ));
         }
         if let Some(active) = active {
-            self.check_start_allowance(plan, incoming, usage, active)
+            self.check_start_allowance(plan, incoming, usage, active, retained_owner)
                 .await?;
         }
         Ok(PreparationSpace {
@@ -776,10 +785,7 @@ impl Controller {
             let stop = active
                 .get(id)
                 .map(|attempt| attempt.stop.clone().drop_guard());
-            let unregistered = stop.is_none()
-                && ["run", "active", "exit", "log"]
-                    .into_iter()
-                    .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)));
+            let unregistered = stop.is_none() && self.registration_markers_absent(id);
             (stop, unregistered)
         };
         if !self.stop.is_cancelled() {
@@ -787,11 +793,7 @@ impl Controller {
             let path = self.file(id, UNSTARTED_TURN_FILE);
             if let Some(control) = control {
                 control
-                    .drain_antigravity_stop_to(
-                        &path,
-                        &self.file(id, STOPPED_TURN_RECEIPT_FILE),
-                        turn,
-                    )
+                    .preserve_stopped_turn(&path, &self.file(id, STOPPED_TURN_RECEIPT_FILE), turn)
                     .await;
             } else if unregistered && let Ok(plan) = self.plan(id).await {
                 record_unregistered_turn(&path, &plan, turn).await;
@@ -885,6 +887,7 @@ impl Controller {
                     .try_lock()
                     .is_ok_and(|active| !active.contains_key(&id));
                 if released
+                    && !controller.retained_start_fence_pending(&id).await
                     && let Ok(code) = tokio::fs::read_to_string(controller.file(&id, "exit")).await
                 {
                     let result = code
@@ -921,6 +924,7 @@ struct StartupCommitment {
     granted: u64,
     incoming: u64,
     usage: disk::Usage,
+    retained_owner: Option<Arc<crate::file_lock::Guard>>,
 }
 
 struct AllowanceHeadroom {
@@ -938,14 +942,25 @@ impl AllowanceHeadroom {
     }
 }
 
-fn resumable_backing(state: &Path, run: &str, partitioned: bool) -> Result<u64> {
+fn resumable_backing(
+    state: &Path,
+    run: &str,
+    partitioned: bool,
+    retained_owner: Option<&crate::file_lock::Guard>,
+) -> Result<u64> {
     let directory = storage::environment::directory(state, run)?;
     if !directory.join("directory.json").is_file() {
         return Ok(0);
     }
-    let root = workspace::directory(state, run)?;
-    let _owner =
-        crate::file_lock::exclusive(&root.join("owner.lock"), "Native workspace is active.")?;
+    let _owner = if retained_owner.is_none() {
+        let root = workspace::directory(state, run)?;
+        Some(crate::file_lock::exclusive(
+            &root.join("owner.lock"),
+            "Native workspace is active.",
+        )?)
+    } else {
+        None
+    };
     let workload = workspace::workload(state, run)?;
     if partitioned {
         return super::super::quota::usage(&workload);

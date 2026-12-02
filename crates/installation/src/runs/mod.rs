@@ -311,6 +311,18 @@ impl Db<'_> {
             .optional()?)
     }
 
+    pub(crate) fn retired_restart_paused(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT COALESCE(json_extract(boundary,'$.retiredRestartPaused'),0)
+                 FROM runs WHERE id=?",
+            )?
+            .query_row([id], |row| row.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false))
+    }
+
     pub fn active_run_states(&self) -> Result<Vec<RunState>> {
         let mut query = self.0.prepare_cached(&format!("SELECT {STATE_COLUMNS} FROM runs WHERE status IN ('queued','running','waiting') ORDER BY created_at"))?;
         Ok(query
@@ -370,19 +382,33 @@ impl Db<'_> {
     }
 
     /// Conversation cards need lifecycle/display fields, never the frozen prompt,
-    /// skill sources or other execution inputs in the snapshot. The turn's plan
-    /// boundary stays, so plan decisions read the same values as the full run.
+    /// skill sources or other execution inputs in the snapshot. Keep the plan and
+    /// agent settings used to decide whether pending steering fits the turn.
     pub(crate) fn conversation_run(&self, id: &str) -> Result<Option<Value>> {
         let mut run = self.json_rows(
             "SELECT json_object(
-                'id',id, 'status',status, 'finishedAt',finished_at,
+                'id',id, 'status',status, 'finishedAt',finished_at, 'error',error,
                 'sessionId',session_id, 'workspaceCleanedAt',workspace_cleaned_at,
                 'recoveryPending',json(CASE WHEN recovery_pending THEN 'true' ELSE 'false' END),
                 'accountWaitReason',account_wait_reason, 'accountRequired',account_required,
-                'snapshot',json_object('agent',json_object('provider',provider)),
+                'snapshot',json_object('agent',json_object(
+                    'provider',provider,
+                    'model',json_extract(snapshot,'$.agent.model'),
+                    'reasoning',json_extract(snapshot,'$.agent.reasoning'),
+                    'speed',json_extract(snapshot,'$.agent.speed')
+                )),
                 'contextUsage',json(boundary -> '$.contextUsage'),
                 'outcome',json(boundary -> '$.outcome'),
+                'environmentState',json(boundary -> '$.environmentState'),
+                'environmentExpiredAt',json(boundary -> '$.environmentExpiredAt'),
                 'environmentExpirationCause',json(boundary -> '$.environmentExpirationCause'),
+                'storage',json_object(
+                    'availability',json_extract(boundary,'$.storage.availability'),
+                    'waitingFor',json_extract(boundary,'$.storage.waitingFor'),
+                    'availabilityObservedAt',json_extract(boundary,'$.storage.availabilityObservedAt')
+                ),
+                'nodeId',placement_node_id, 'executionBackend',placement_execution_backend,
+                'nativeModeInterruption',placement_native_mode_interruption,
                 'suspendedByExclusive',json(placement_suspended_by_exclusive),
                 'restoredAt',json(boundary -> '$.restoredAt'),
                 'cancelRequestedAt',cancel_requested_at,
@@ -390,6 +416,7 @@ impl Db<'_> {
                 'sideQuestionsCompacting',json(boundary -> '$.sideQuestionsCompacting'),
                 'sideQuestionsClosed',json(boundary -> '$.sideQuestionsClosed'),
                 'chatExecution',json_object(
+                    'messageId',json_extract(boundary,'$.chatExecution.messageId'),
                     'operation',json_extract(boundary,'$.chatExecution.operation'),
                     'plan',json(CASE WHEN boundary -> '$.chatExecution.plan'='true' THEN 'true' ELSE 'false' END),
                     'afterPlan',json(CASE WHEN boundary -> '$.chatExecution.afterPlan'='true' THEN 'true' ELSE 'false' END)

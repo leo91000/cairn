@@ -34,6 +34,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
 /// MCP frames are bounded even if a server never emits a newline. Codex frames
@@ -566,7 +568,7 @@ impl Rpc {
         let timeout = if !self.jsonrpc && matches!(method, "initialize" | "thread/resume") {
             Duration::from_secs(120)
         } else {
-            Duration::from_secs(20)
+            REQUEST_TIMEOUT
         };
         self.request_as(self.next_id(), method, params, timeout)
             .await

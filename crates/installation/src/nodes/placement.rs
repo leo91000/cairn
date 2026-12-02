@@ -35,6 +35,23 @@ pub fn defaults() -> Resources {
     }
 }
 
+pub(super) const NATIVE_DISK_BEFORE_ATTEMPT: &str = "nativeDiskBeforeAttempt";
+
+fn remember_native_disk_before_attempt(volume: &mut Value, attempt: &str, disk_mi_b: u64) {
+    if volume["storageMode"] != "native"
+        || volume["materialized"] != true
+        || volume["materializedBy"] == attempt
+        || volume[NATIVE_DISK_BEFORE_ATTEMPT]["attemptId"] == attempt
+    {
+        return;
+    }
+    volume[NATIVE_DISK_BEFORE_ATTEMPT] = json!({
+        "attemptId": attempt,
+        "diskMiB": disk_mi_b,
+        "activeDiskMiB": volume["activeDiskMiB"],
+    });
+}
+
 fn disk_total(volume: &Value, requested: u64, replacing: bool) -> u64 {
     if volume.is_null() || volume["storageMode"] == super::ON_DEMAND {
         let local = volume["diskMiB"]
@@ -1959,6 +1976,7 @@ fn admit(
     }
     let previous = volume["diskMiB"].as_u64().unwrap_or(0);
     let disk = disk_total(&volume, best.resources.disk_mi_b, request.replacing(id));
+    remember_native_disk_before_attempt(&mut volume, attempt, previous);
     volume["diskMiB"] = disk.into();
     let lease_expires_at = now() + RESERVATION_LEASE_MS;
     let automatic = policy(&run["snapshot"]["agent"])["backend"] == "auto";
@@ -2270,6 +2288,14 @@ pub(crate) fn release_unclaimed(db: &Db<'_>, run: Option<&str>) -> Result<()> {
 }
 
 pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
+    release_with_start_fence(db, attempt, false)
+}
+
+pub(crate) fn release_with_start_fence(
+    db: &Db<'_>,
+    attempt: &str,
+    native_start_fenced: bool,
+) -> Result<()> {
     let Some(mut record) = db.attempt(attempt)? else {
         return Ok(());
     };
@@ -2281,21 +2307,30 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     record.released = true;
     record.released_at = Some(released_at);
     super::disk_capacity::note_reservation_release(db, &record.node_id)?;
-    // Materialization was pessimistically recorded before contacting the
-    // controller. A positive preflight rejection never replaces an old disk.
-    if rejected.is_some() {
+    // A positive rejection or exact start fence rules out replacing the old
+    // disk. The receipt concerns this attempt's volume, independent of input
+    // that an earlier attempt may already have delivered.
+    let returned_provisional = rejected.is_some()
+        || (native_start_fenced
+            && record.role == AttemptRole::Execution
+            && record.disk_materialized);
+    if returned_provisional {
         record.disk_materialized = false;
     }
     db.save_attempt(&record)?;
     super::disk_capacity::release_stage(db, attempt)?;
-    let returned_provisional = rejected.is_some();
-    if let Some(checkpoint) = rejected {
+    if let Some(checkpoint) =
+        rejected.filter(|checkpoint| checkpoint["retainedWorkspaceRefused"] != true)
+    {
         restore_rejected_automatic_backend(db, &record, checkpoint)?;
     }
     let volume_id = format!("{}:{}", record.run_id, record.node_id);
     let Some(mut volume) = db.get("node-volumes", &volume_id)? else {
         return Ok(());
     };
+    let previous_disk = (volume[NATIVE_DISK_BEFORE_ATTEMPT]["attemptId"] == record.id)
+        .then(|| volume.as_object_mut()?.remove(NATIVE_DISK_BEFORE_ATTEMPT))
+        .flatten();
     if returned_provisional && volume["materializedBy"] == record.id {
         // Keep staged-file cleanup scope without counting a working volume
         // that this controller positively refused to create.
@@ -2305,11 +2340,30 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
         volume["stagingCleanup"] = true.into();
     }
     if !record.disk_materialized {
-        volume["diskMiB"] = volume["diskMiB"]
-            .as_u64()
-            .unwrap_or(0)
-            .saturating_sub(record.additional_disk_mi_b)
-            .into();
+        if let Some(previous) = previous_disk.filter(|_| volume["materialized"] == true) {
+            volume["diskMiB"] = previous["diskMiB"].clone();
+            volume["activeDiskMiB"] = previous["activeDiskMiB"].clone();
+        } else {
+            let disk_mi_b = volume["diskMiB"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(record.additional_disk_mi_b);
+            volume["diskMiB"] = disk_mi_b.into();
+            if returned_provisional
+                && volume["storageMode"] == "native"
+                && volume["activeDiskMiB"] == record.resources.disk_mi_b
+                && record.additional_disk_mi_b > 0
+            {
+                // Older attempts have no saved measurements. The original
+                // reservation's added backing bounds the retained allowance.
+                volume["activeDiskMiB"] = record
+                    .resources
+                    .disk_mi_b
+                    .saturating_sub(record.additional_disk_mi_b)
+                    .min(disk_mi_b)
+                    .into();
+            }
+        }
     }
     let unused = volume["materialized"] != true
         && volume["stagingCleanup"] != true
@@ -2332,8 +2386,9 @@ fn rejected_native_preparation(db: &Db<'_>, attempt: &Attempt) -> Result<Option<
     Ok((checkpoint["runnerId"] == attempt.id
         && checkpoint["nodeId"] == attempt.node_id
         && checkpoint["startRejected"] == true
-        && checkpoint["launched"] != true
-        && checkpoint["nativePreparationRefusedAt"].is_number())
+        && (checkpoint["retainedWorkspaceRefused"] == true
+            || (checkpoint["launched"] != true
+                && checkpoint["nativePreparationRefusedAt"].is_number())))
     .then_some(checkpoint))
 }
 
@@ -2410,6 +2465,11 @@ fn materialize_in(db: &Db<'_>, mut record: Attempt) -> Result<()> {
     let mut volume = db
         .get("node-volumes", &id)?
         .ok_or_else(|| Error::conflict("Missing disk allocation."))?;
+    let previous = volume["diskMiB"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_sub(record.additional_disk_mi_b);
+    remember_native_disk_before_attempt(&mut volume, &record.id, previous);
     if volume["materialized"] != true {
         volume["materializedBy"] = record.id.clone().into();
     }
@@ -2659,6 +2719,132 @@ mod tests {
             }
             Ok(())
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_unstarted_fence_restores_the_retained_volume_allowance() {
+        use crate::{attempt_fixture::DbAttemptFixture, config::id};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (node, run, owner, attempt) = (id(), id(), id(), id());
+                db.put_node_fixture(&json!({
+                    "id": node, "capabilities": {"backend": "native"},
+                }))?;
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": run, "status": "queued", "trigger": "chat",
+                        "nodeId": node, "executionBackend": "native",
+                    }),
+                    None,
+                )?;
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "runId": run, "nodeId": node, "additionalDiskMiB": 64,
+                    "resources": {"cpu": 1, "memoryMiB": 512, "diskMiB": 128},
+                }))?;
+                let volume_id = format!("{run}:{node}");
+                db.put(
+                    "node-volumes",
+                    &json!({
+                        "id": volume_id, "runId": run, "nodeId": node, "storageMode": "native",
+                        "diskMiB": 128, "activeDiskMiB": 64, "materialized": true,
+                        "materializedBy": owner,
+                    }),
+                )?;
+                materialize_in(db, db.attempt(&attempt)?.unwrap())?;
+                materialize_in(db, db.attempt(&attempt)?.unwrap())?;
+                let after_admission = db.get("node-volumes", &volume_id)?.unwrap();
+                assert_eq!(after_admission["activeDiskMiB"], 128);
+                release_with_start_fence(db, &attempt, true)?;
+                let after_fence = db.get("node-volumes", &volume_id)?.unwrap();
+                assert_eq!(after_fence["materializedBy"], owner);
+                assert_eq!(after_fence["diskMiB"], 64);
+                assert_eq!(after_fence["activeDiskMiB"], 64);
+                assert!(after_fence[NATIVE_DISK_BEFORE_ATTEMPT].is_null());
+                assert_eq!(disk_total(&after_fence, 128, false), 128);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_workspace_refusal_releases_only_the_unmaterialized_attempt() {
+        use crate::{attempt_fixture::DbAttemptFixture, config::id};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (node_id, run_id, owner, rejected) = (id(), id(), id(), id());
+                let mut node = json!({
+                    "id": node_id, "runtimeId": crate::nodes::component_runtime(),
+                    "capabilities": { "backend": "native" },
+                });
+                db.put_node_fixture(&node)?;
+                db.add_run_fixture(
+                    &json!({
+                        "id": run_id, "taskId": id(), "status": "failed",
+                        "nodeId": node_id, "executionBackend": "native",
+                    }),
+                    None,
+                )?;
+                for (attempt, created_at, released) in [(&owner, 1, true), (&rejected, 2, false)] {
+                    db.put_attempt_fixture(&json!({
+                        "id": attempt, "nodeId": node_id, "runId": run_id,
+                        "createdAt": created_at, "released": released, "diskMaterialized": true,
+                    }))?;
+                }
+                let volume_id = format!("{run_id}:{node_id}");
+                db.put(
+                    "node-volumes",
+                    &json!({
+                        "id": volume_id, "runId": run_id, "nodeId": node_id,
+                        "materialized": true, "materializedBy": owner, "diskMiB": 256,
+                    }),
+                )?;
+                db.save_checkpoint_boundary(
+                    &run_id,
+                    &json!({
+                        "nodeId": node_id, "runnerId": rejected,
+                        "startRejected": true, "retainedWorkspaceRefused": true,
+                    }),
+                )?;
+                release_in(db, &rejected)?;
+                let released = db.attempt(&rejected)?.unwrap();
+                assert!(released.released);
+                assert!(!released.disk_materialized);
+                assert!(db.attempt(&owner)?.unwrap().disk_materialized);
+                let volume = db.get("node-volumes", &volume_id)?.unwrap();
+                assert_eq!(volume["materializedBy"], owner);
+                assert_eq!(volume["materialized"], true);
+                assert_eq!(db.run(&run_id)?.unwrap()["nodeId"], node_id);
+
+                super::super::disk_capacity::report(
+                    db,
+                    &mut node,
+                    &json!({
+                        "protocol": 1, "capturedAt": now(), "usedBytes": 4096,
+                        "freeBytes": 8192, "ownedBytes": {}, "requests": [],
+                        "stamp": { "bootId": "node", "bootMs": 1 },
+                        "retainedWorkspaceAttempts": { (&run_id): owner },
+                    }),
+                )?;
+                assert_eq!(
+                    super::super::disk_capacity::retained_workspace_attempt(
+                        db,
+                        &node,
+                        &db.run(&run_id)?.unwrap(),
+                    )?
+                    .as_deref(),
+                    Some(owner.as_str())
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

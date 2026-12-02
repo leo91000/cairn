@@ -12,13 +12,42 @@ pub(crate) use client::cleanup_result as client_cleanup_result;
 pub(crate) use client::{
     ANTIGRAVITY_STOP_DRAIN, CODEX_CLOSE_WAIT_QUERY, ControllerResult,
     MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV, MANAGED_CODEX_RECOVERY_DIR_ENV, MANAGED_CODEX_RUN_ENV,
-    NATIVE_CLEANUP_RETIREMENT_QUERY, RETAINED_ANTIGRAVITY_RELAY_ENV, observe_cleanup_retirement,
-    observe_plain_finalization_failure, plain_finalization_failure, read_cleanup_retirement,
-    read_codex_close, wait_for_exit,
+    MANAGED_NATIVE_RUN_ENV, NATIVE_CLEANUP_RETIREMENT_QUERY, RETAINED_ANTIGRAVITY_RELAY_ENV,
+    RETAINED_NATIVE_START_MODE, observe_cleanup_retirement, observe_plain_finalization_failure,
+    plain_finalization_failure, read_cleanup_retirement, read_codex_close, wait_for_exit,
 };
 pub use client::{TerminalReason, client};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeStartDisposition {
+    Pending,
+    Fenced,
+    Materialized,
+}
+
+impl NativeStartDisposition {
+    pub(crate) fn for_attempt(receipt: &serde_json::Value, attempt: &str) -> Option<Self> {
+        [
+            ("NativeStartFencePending", Self::Pending),
+            ("NativeStartFenced", Self::Fenced),
+            ("NativeStartMaterialized", Self::Materialized),
+        ]
+        .into_iter()
+        .find_map(|(key, disposition)| {
+            (receipt[key]["attemptId"].as_str() == Some(attempt)).then_some(disposition)
+        })
+    }
+}
+
 pub(crate) const NATIVE_CLEANUP_STATUS_PROTOCOL: u64 = 1;
+
+pub(crate) const NATIVE_ADMISSION_CONTENT_TYPE: &str =
+    "application/vnd.cairn.native-admission+json";
+
+pub(crate) const NATIVE_PREPARATION_PENDING: &str = "nativePreparation";
+pub(crate) const NATIVE_PROVIDER_READY: &str = "nativeProviderReady";
+pub(crate) const NATIVE_PROVIDER_ELAPSED_MS: &str = "nativeProviderElapsedMs";
+pub(crate) const NATIVE_TURN_COMPLETED: &str = "nativeTurnCompleted";
 pub(crate) const CODEX_RECEIPT_QUERY: &str = "observe=codex-receipt";
 
 pub(crate) const CODEX_RECEIPT_REQUEST_TIMEOUT: std::time::Duration =

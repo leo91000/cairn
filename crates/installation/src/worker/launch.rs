@@ -166,7 +166,9 @@ async fn saved_session(
                 && allow_fresh_native_session
                 && crate::native::policy::native(&run["snapshot"]["agent"])
                 && run["nativeModeInterruption"].is_string()
-                && text(run, "sessionId").is_empty() =>
+                && text(run, "sessionId").is_empty()
+                && (error.message == crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
+                    || Provider::of_run(run)? != Provider::Codex) =>
         {
             Ok(None)
         }
@@ -258,6 +260,8 @@ struct RunnerPlan<'a> {
     id: &'a str,
     run_id: &'a str,
     resume_workspace: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    require_retained_workspace_attempt: Option<&'a str>,
     args: &'a [String],
     cwd: &'a Value,
     project_root: &'a Value,
@@ -380,6 +384,15 @@ impl Execution<'_> {
             // Keep the selected backend, but never give recovery a node to contact.
             placement::release(self.s, &runner).await?;
             self.reservation = None;
+            if self
+                .checkpoint
+                .read(|checkpoint| checkpoint.required_native_workspace_node.is_some())
+                .await
+            {
+                return Err(Error::conflict(
+                    "The fresh session requires its original native workspace.",
+                ));
+            }
             if rebuild_workspace || staged.is_some() {
                 let revision = self.admission_revision.clone();
                 let id = self.id.clone();
@@ -823,20 +836,34 @@ impl Execution<'_> {
         {
             return Ok(None);
         }
-        let (pending_startup, unconfirmed_antigravity_start) = self
+        let (pending_startup, unconfirmed_antigravity_start, uncertain_retained_codex_start) = self
             .checkpoint
             .read(|saved| {
-                let pending_startup = saved.retries_antigravity_without_session(
-                    self.run["chatExecution"]["messageId"].as_str(),
-                ) || saved
-                    .retry_cause
-                    .as_ref()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|cause| cause.startup);
-                (pending_startup, saved.antigravity_start_unconfirmed())
+                let confirmed_retained_startup = saved.confirmed_retained_codex_startup(self.run);
+                let pending_startup = confirmed_retained_startup
+                    || saved.retries_antigravity_without_session(
+                        self.run["chatExecution"]["messageId"].as_str(),
+                    )
+                    || saved
+                        .retry_cause
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|cause| cause.startup);
+                let uncertain_retained_codex_start = self.provider == Provider::Codex
+                    && saved.required_native_workspace_node.is_some()
+                    && !confirmed_retained_startup;
+                (
+                    pending_startup,
+                    saved.antigravity_start_unconfirmed(),
+                    uncertain_retained_codex_start,
+                )
             })
             .await;
-        if !self.run["sessionId"].is_string() && pending_startup && !unconfirmed_antigravity_start {
+        // A retained launch may have contacted Codex without recording its session.
+        // Require an attempt-confirmed startup retry when the prior launch is still recorded.
+        let can_start_without_session =
+            !unconfirmed_antigravity_start && !uncertain_retained_codex_start;
+        if !self.run["sessionId"].is_string() && pending_startup && can_start_without_session {
             // The adapter confirmed no new turn was submitted; preserve the same
             // prepared workspace and start the same turn without a session.
             return Ok(None);
@@ -846,7 +873,7 @@ impl Execution<'_> {
             self.run,
             &workspace.state_home,
             workspace.cwd(),
-            !unconfirmed_antigravity_start,
+            can_start_without_session,
         )
         .await
         {

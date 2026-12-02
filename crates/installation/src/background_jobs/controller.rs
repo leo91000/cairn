@@ -5,8 +5,16 @@ use super::{
 };
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, Notify};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex, Notify},
+    time::Instant,
+};
 
 pub(crate) const TURN_RECEIPT_TERMINAL: &str = "environment_turn_receipt_terminal";
 pub(crate) const ANTIGRAVITY_TURN_NOT_ADMITTED: &str = "antigravity_turn_not_admitted";
@@ -61,24 +69,86 @@ async fn write_stop_record(path: &Path, bytes: &[u8]) {
     .await;
 }
 
+fn guarded_codex_turn(plan: &serde_json::Value) -> Option<&str> {
+    if plan["chat"]["provider"] != "codex" || !plan["requireRetainedWorkspaceAttempt"].is_string() {
+        return None;
+    }
+    plan["turnId"].as_str()
+}
+
+async fn save_guarded_receipt(path: &Path, record: &StoppedTurnRecord) -> bool {
+    let Ok(bytes) = serde_json::to_vec(record) else {
+        return false;
+    };
+    let written = tokio::time::timeout(
+        Duration::from_secs(1),
+        crate::native::atomic_write(path, &bytes),
+    )
+    .await;
+    if matches!(written, Ok(Ok(()))) {
+        return true;
+    }
+    tracing::warn!(attempt = %record.receipt.attempt_id, "Could not save guarded native turn receipt");
+    false
+}
+
 pub(crate) async fn check_unstarted_turn(path: &Path, turn: &str) -> Result<()> {
-    if read_stop_record(path, 36).await.as_deref() == Some(turn.as_bytes()) {
+    if read_stop_record(path, 36).await.ok().flatten().as_deref() == Some(turn.as_bytes()) {
         return Err(turn_not_admitted());
     }
     Ok(())
 }
 
-async fn read_stop_record(path: &Path, limit: usize) -> Option<Vec<u8>> {
-    let file = tokio::fs::OpenOptions::new()
+async fn read_stop_record(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    let file = match tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .await
-        .ok()?;
-    if !file.metadata().await.ok()?.is_file() {
-        return None;
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata().await?.is_file() {
+        return Err(Error::unavailable(
+            "Stopped turn evidence is not a regular file.",
+        ));
     }
-    crate::process::read_bounded(file, limit).await.ok()
+    crate::process::read_bounded(file, limit).await.map(Some)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct StoppedTurnRecord {
+    pub receipt: TurnReceipt,
+    pub provider_elapsed_ms: Option<u64>,
+}
+
+pub(crate) async fn read_stopped_turn(
+    path: &Path,
+    attempt: &str,
+    turn: &str,
+) -> Result<Option<StoppedTurnRecord>> {
+    let Some(bytes) = read_stop_record(path, 1024).await? else {
+        return Ok(None);
+    };
+    let record = serde_json::from_slice::<StoppedTurnRecord>(&bytes).or_else(|_| {
+        serde_json::from_slice::<TurnReceipt>(&bytes).map(|receipt| StoppedTurnRecord {
+            receipt,
+            provider_elapsed_ms: None,
+        })
+    })?;
+    let receipt = &record.receipt;
+    if receipt.attempt_id != attempt || receipt.turn_id != turn {
+        return Ok(None);
+    }
+    if receipt.generation.is_empty() || receipt.log_end < receipt.log_start {
+        return Err(Error::unavailable(
+            "Stopped turn evidence has invalid identity or log bounds.",
+        ));
+    }
+    Ok(Some(record))
 }
 
 pub(crate) async fn stopped_turn_receipt(
@@ -86,12 +156,7 @@ pub(crate) async fn stopped_turn_receipt(
     attempt: &str,
     turn: &str,
 ) -> Option<TurnReceipt> {
-    let bytes = read_stop_record(path, 1024).await?;
-    let receipt: TurnReceipt = serde_json::from_slice(&bytes).ok()?;
-    (receipt.attempt_id == attempt
-        && receipt.turn_id == turn
-        && receipt.log_end >= receipt.log_start)
-        .then_some(receipt)
+    Some(read_stopped_turn(path, attempt, turn).await.ok()??.receipt)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,6 +170,19 @@ pub struct TurnReceipt {
     pub log_end: u64,
 }
 
+pub(crate) enum TurnStart {
+    Preparing,
+    WaitingForProvider(Option<u64>),
+    Started {
+        offset: u64,
+        provider_elapsed_ms: Option<u64>,
+    },
+    Completed {
+        offset: u64,
+        provider_elapsed_ms: Option<u64>,
+    },
+}
+
 enum StoppedTurn {
     Unstarted(String),
     Finished(TurnReceipt),
@@ -116,6 +194,12 @@ pub struct Control {
     changed: Arc<Notify>,
     transition: Arc<Mutex<()>>,
     file_refresh: Arc<Mutex<()>>,
+    guarded_receipt: Option<Arc<GuardedReceipt>>,
+}
+
+struct GuardedReceipt {
+    path: PathBuf,
+    turn: String,
 }
 
 #[derive(Default)]
@@ -124,15 +208,41 @@ struct State {
     guest_socket: Option<std::path::PathBuf>,
     generation: Option<String>,
     turns: HashMap<String, TurnReceipt>,
-    starts: HashMap<String, u64>,
+    guarded_receipt_saved: bool,
+    starts: HashMap<String, (u64, Option<u64>)>,
     failure: Option<Error>,
     stopping: bool,
     cancellation_requested: bool,
     preparing_turn: Option<String>,
     requested_turn: Option<String>,
+    provider_ready_at: Option<(String, Instant)>,
     stopped_before_admission: Option<String>,
     canonical_plan: Option<serde_json::Value>,
     native_bindings: Vec<NativeBinding>,
+}
+
+impl State {
+    fn provider_elapsed_ms(&self, turn: &str, observed_at: Instant) -> Option<u64> {
+        self.provider_ready_at
+            .as_ref()
+            .filter(|(ready_turn, _)| ready_turn == turn)
+            .map(|(_, ready_at)| {
+                u64::try_from(observed_at.saturating_duration_since(*ready_at).as_millis())
+                    .unwrap_or(u64::MAX)
+            })
+    }
+
+    fn guarded_codex_turn(&self) -> Option<&str> {
+        self.canonical_plan.as_ref().and_then(guarded_codex_turn)
+    }
+
+    fn guarded_stop_record(&self, turn: &str) -> Option<StoppedTurnRecord> {
+        let receipt = self.turns.get(turn).filter(|receipt| receipt.code == 1)?;
+        Some(StoppedTurnRecord {
+            receipt: receipt.clone(),
+            provider_elapsed_ms: self.starts.get(turn).and_then(|(_, elapsed)| *elapsed),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -190,6 +300,22 @@ impl Control {
         }
     }
 
+    pub(crate) fn for_native_plan(plan: serde_json::Value, guarded_receipt_path: PathBuf) -> Self {
+        Self {
+            guarded_receipt: guarded_codex_turn(&plan).map(|turn| {
+                Arc::new(GuardedReceipt {
+                    path: guarded_receipt_path,
+                    turn: turn.into(),
+                })
+            }),
+            ..Self::for_plan(plan)
+        }
+    }
+
+    pub(crate) fn retains_guarded_receipt(&self) -> bool {
+        self.guarded_receipt.is_some()
+    }
+
     pub async fn attach(&self, channel: Channel, generation: String) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.channel.is_some() || state.guest_socket.is_some() || state.failure.is_some() {
@@ -197,6 +323,11 @@ impl Control {
         }
         state.channel = Some(channel);
         state.generation = Some(generation);
+        state.provider_ready_at = state
+            .canonical_plan
+            .as_ref()
+            .and_then(|plan| plan["turnId"].as_str())
+            .map(|turn| (turn.to_owned(), Instant::now()));
         self.changed.notify_waiters();
         Ok(())
     }
@@ -264,12 +395,31 @@ impl Control {
         self.state.lock().await.canonical_plan = Some(plan);
     }
 
-    pub(crate) async fn drain_antigravity_stop_to(
+    pub(crate) async fn preserve_stopped_turn(
         &self,
         unstarted: &Path,
         finished: &Path,
         expected: Option<&str>,
     ) {
+        if let Some(guarded) = &self.guarded_receipt {
+            if expected.is_none_or(|expected| expected == guarded.turn) {
+                let mut state = self.state.lock().await;
+                self.seal_guarded_receipt(&mut state).await;
+            }
+            return;
+        }
+
+        let record = {
+            let state = self.state.lock().await;
+            state
+                .guarded_codex_turn()
+                .filter(|turn| expected.is_none_or(|expected| expected == *turn))
+                .and_then(|turn| state.guarded_stop_record(turn))
+        };
+        if let Some(record) = record {
+            save_guarded_receipt(finished, &record).await;
+            return;
+        }
         match self.drain_antigravity_stop(expected).await {
             Some(StoppedTurn::Unstarted(turn)) => record_unstarted_turn(unstarted, &turn).await,
             Some(StoppedTurn::Finished(receipt)) => {
@@ -278,6 +428,22 @@ impl Control {
                 }
             }
             None => {}
+        }
+    }
+
+    async fn seal_guarded_receipt(&self, state: &mut State) {
+        if let Some(guarded) = &self.guarded_receipt
+            && !state.guarded_receipt_saved
+            && let Some(record) = state.guarded_stop_record(&guarded.turn)
+        {
+            state.guarded_receipt_saved = save_guarded_receipt(&guarded.path, &record).await;
+        }
+    }
+
+    /// The caller has already fenced this exact attempt and is erasing its logs.
+    pub(crate) async fn discard_retired_guarded_receipt(&self) {
+        if let Some(guarded) = &self.guarded_receipt {
+            self.state.lock().await.turns.remove(&guarded.turn);
         }
     }
 
@@ -517,6 +683,13 @@ impl Control {
             }
             // Both native and VM refreshes have finished. From here on a
             // lost acknowledgement leaves dispatch uncertain.
+            if state
+                .provider_ready_at
+                .as_ref()
+                .is_none_or(|(turn, _)| turn != turn_id)
+            {
+                state.provider_ready_at = Some((turn_id.clone(), Instant::now()));
+            }
             state.requested_turn = Some(turn_id.clone());
             state.preparing_turn = None;
         }
@@ -524,11 +697,20 @@ impl Control {
     }
 
     pub async fn begin(&self, turn: &str, offset: u64) -> Result<()> {
+        self.begin_observed(turn, offset, Instant::now()).await
+    }
+
+    pub(crate) async fn begin_observed(
+        &self,
+        turn: &str,
+        offset: u64,
+        observed_at: Instant,
+    ) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.failure.is_some() || state.generation.is_none() {
             return Err(Error::conflict("Environment is not active."));
         }
-        if let Some(previous) = state.starts.get(turn) {
+        if let Some((previous, _)) = state.starts.get(turn) {
             if *previous != offset {
                 return Err(Error::conflict("Conflicting turn start."));
             }
@@ -537,7 +719,10 @@ impl Control {
         if state.starts.len() >= 4096 {
             return Err(Error::too_many_requests("Environment turn limit reached."));
         }
-        state.starts.insert(turn.into(), offset);
+        let provider_elapsed_ms = state.provider_elapsed_ms(turn, observed_at);
+        state
+            .starts
+            .insert(turn.into(), (offset, provider_elapsed_ms));
         self.changed.notify_waiters();
         Ok(())
     }
@@ -553,7 +738,7 @@ impl Control {
             .generation
             .clone()
             .ok_or_else(|| Error::conflict("Environment identity is missing."))?;
-        let log_start = *state
+        let (log_start, _) = *state
             .starts
             .get(turn)
             .ok_or_else(|| Error::conflict("Turn completion without a start."))?;
@@ -575,6 +760,9 @@ impl Control {
             return Ok(());
         }
         state.turns.insert(turn.into(), receipt);
+        // Keep the authenticated result in memory when the state filesystem
+        // cannot commit it. The exact fence retries before acknowledging it.
+        self.seal_guarded_receipt(&mut state).await;
         self.changed.notify_waiters();
         Ok(())
     }
@@ -619,27 +807,70 @@ impl Control {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            if let TurnStart::Started { offset, .. } | TurnStart::Completed { offset, .. } =
+                self.read_turn_start(turn).await?
             {
-                let state = self.state.lock().await;
-                if state.stopped_before_admission.as_deref() == Some(turn) {
-                    return Err(turn_not_admitted());
-                }
-                if let Some(receipt) = state.turns.get(turn) {
-                    return Ok(receipt.log_start);
-                }
-                if let Some(error) = &state.failure {
-                    return Err(error.clone());
-                }
-                if let Some(offset) = state.starts.get(turn) {
-                    return Ok(*offset);
-                }
+                return Ok(offset);
             }
             changed.await;
         }
     }
 
+    pub(crate) async fn read_turn_start(&self, turn: &str) -> Result<TurnStart> {
+        let state = self.state.lock().await;
+        if state.stopped_before_admission.as_deref() == Some(turn) {
+            return Err(turn_not_admitted());
+        }
+        if let Some(receipt) = state.turns.get(turn) {
+            // A completed turn has exact result evidence available to the
+            // relay even if its first startup observation never arrived.
+            return Ok(TurnStart::Completed {
+                offset: receipt.log_start,
+                provider_elapsed_ms: state.starts.get(turn).and_then(|(_, elapsed)| *elapsed),
+            });
+        }
+        if let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        if let Some(&(offset, provider_elapsed_ms)) = state.starts.get(turn) {
+            return Ok(TurnStart::Started {
+                offset,
+                provider_elapsed_ms,
+            });
+        }
+        if state.generation.is_none() {
+            return Ok(TurnStart::Preparing);
+        }
+        Ok(TurnStart::WaitingForProvider(
+            state.provider_elapsed_ms(turn, Instant::now()),
+        ))
+    }
+
     pub async fn fail(&self, message: String) {
         self.fail_with(Error::unavailable(message)).await;
+    }
+
+    pub(crate) async fn stop_accepting_work(&self) {
+        self.state.lock().await.stopping = true;
+    }
+
+    pub(crate) async fn retire_guarded_turn(&self, message: String) -> bool {
+        self.stop_accepting_work().await;
+        self.fail(message).await;
+
+        let state = self.state.lock().await;
+        state.guarded_receipt_saved
+            || self.guarded_receipt.as_ref().is_none_or(|guarded| {
+                state
+                    .turns
+                    .get(&guarded.turn)
+                    .is_none_or(|receipt| receipt.code != 1)
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_file_refresh_fixture(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.file_refresh.lock().await
     }
 
     pub(crate) async fn fail_with(&self, error: Error) {
@@ -647,6 +878,7 @@ impl Control {
         // blocking refresh still writes them. Keep physical teardown behind it.
         let _refresh = self.file_refresh.lock().await;
         let mut state = self.state.lock().await;
+        self.seal_guarded_receipt(&mut state).await;
         if state.failure.as_ref().is_none_or(Error::is_unavailable) {
             state.failure = Some(error);
         }
@@ -750,6 +982,34 @@ mod tests {
                 assert!(request.await.unwrap().is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn authenticated_turn_start_excludes_log_publication_delay() {
+        let control = Control::for_plan(serde_json::json!({"id": "attempt"}));
+        let (manager, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        let dispatch = Instant::now() - Duration::from_secs(181);
+        let observed_at = dispatch + Duration::from_secs(179);
+        control.state.lock().await.provider_ready_at = Some(("turn".into(), dispatch));
+        control
+            .begin_observed("turn", 23, observed_at)
+            .await
+            .unwrap();
+        assert!(matches!(
+            control.read_turn_start("turn").await.unwrap(),
+            TurnStart::Started { offset: 23, provider_elapsed_ms: Some(elapsed) }
+                if elapsed == 179_000
+        ));
+        control.finished("attempt", "turn", 0, 31).await.unwrap();
+        assert!(matches!(
+            control.read_turn_start("turn").await.unwrap(),
+            TurnStart::Completed {
+                offset: 23,
+                provider_elapsed_ms: Some(179_000)
+            }
+        ));
     }
 
     #[tokio::test]
@@ -990,6 +1250,67 @@ mod tests {
                 if expected_code.is_some() { 502 } else { 503 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn guarded_receipt_remains_visible_and_is_saved_when_storage_recovers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(STOPPED_TURN_RECEIPT_FILE);
+        tokio::fs::create_dir(&path).await.unwrap();
+        let control = Control::for_native_plan(
+            serde_json::json!({
+                "turnId": "turn",
+                "requireRetainedWorkspaceAttempt": "workspace",
+                "chat": {"provider": "codex"},
+            }),
+            path.clone(),
+        );
+        let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(stream);
+        control.attach(channel, "generation".into()).await.unwrap();
+        let ready = Instant::now() - Duration::from_secs(184);
+        control.state.lock().await.provider_ready_at = Some(("turn".into(), ready));
+        control
+            .begin_observed("turn", 23, ready + Duration::from_secs(183))
+            .await
+            .unwrap();
+        control.finished("attempt", "turn", 1, 31).await.unwrap();
+        assert_eq!(
+            control
+                .read_turn_receipt("turn")
+                .await
+                .unwrap()
+                .unwrap()
+                .code,
+            1
+        );
+        assert!(
+            stopped_turn_receipt(&path, "attempt", "turn")
+                .await
+                .is_none()
+        );
+
+        control
+            .fail("Fixture environment disconnected.".into())
+            .await;
+        assert!(
+            stopped_turn_receipt(&path, "attempt", "turn")
+                .await
+                .is_none()
+        );
+
+        tokio::fs::remove_dir(&path).await.unwrap();
+        control.fail("Fixture environment retired.".into()).await;
+        let record = read_stopped_turn(&path, "attempt", "turn")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.provider_elapsed_ms, Some(183_000));
+        let receipt = record.receipt;
+        assert_eq!(
+            (receipt.code, receipt.log_start, receipt.log_end),
+            (1, 23, 31)
+        );
     }
 
     #[tokio::test]

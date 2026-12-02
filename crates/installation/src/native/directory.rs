@@ -211,10 +211,7 @@ pub async fn mount(
     let marker = owner.directory.join("directory.json");
     if marker.exists() {
         let previous: Value = serde_json::from_slice(&tokio::fs::read(&marker).await?)?;
-        if ["backend", "storage", "os", "arch"]
-            .iter()
-            .any(|key| previous[*key] != runtime[*key])
-        {
+        if !same_format(&previous, &runtime) {
             return Err(Error::conflict("Native directory platform changed."));
         }
     }
@@ -273,6 +270,12 @@ pub(super) fn format(plan: &Value) -> Value {
         "arch": "x86_64",
         "runtimeId": plan["runtimeId"]
     })
+}
+
+pub(super) fn same_format(stored: &Value, expected: &Value) -> bool {
+    ["backend", "storage", "os", "arch"]
+        .into_iter()
+        .all(|key| stored[key] == expected[key])
 }
 
 /// Caller owns the environment lease, and data publication is already durable.
@@ -1094,7 +1097,11 @@ pub async fn status(state: &Path, run: &str) -> Result<Value> {
     )
 }
 
-pub async fn recover_completed(state: &Path, run: &str, attempt: &str) -> Result<()> {
+pub async fn recover_completed(
+    state: &Path,
+    run: &str,
+    attempt_to_record: Option<&str>,
+) -> Result<()> {
     if environment::directory(state, run)?
         .join("directory.json")
         .exists()
@@ -1110,11 +1117,13 @@ pub async fn recover_completed(state: &Path, run: &str, attempt: &str) -> Result
         // Recovery must settle the same temporary resources as normal close
         // before startup acknowledges this execution and removes its retry flag.
         retire_temporary(&workload, &root).await?;
-        atomic_write(&root.join("attempt"), attempt.as_bytes()).await?;
+        if let Some(attempt) = attempt_to_record {
+            atomic_write(&root.join("attempt"), attempt.as_bytes()).await?;
+        }
         tokio::fs::File::open(&root).await?.sync_all().await?;
         return Ok(());
     }
-    block::recover_completed(state, run, attempt).await
+    block::recover_completed(state, run, attempt_to_record).await
 }
 
 pub async fn action(state: &Path, run: &str, delete: bool) -> Result<Vec<String>> {
