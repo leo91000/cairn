@@ -369,16 +369,19 @@ pub async fn serve_gateway(
 }
 
 /// The local controller's health report, or `null` when it is unreachable.
-async fn local_health(client: &reqwest::Client, runner: &str) -> Value {
+async fn local_health(client: &reqwest::Client, runner: &str, native_capacity: bool) -> Value {
     if runner.is_empty() {
         return Value::Null;
     }
-    match client
-        .get(format!("{}/health", runner.trim_end_matches('/')))
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-    {
+    let path = if native_capacity {
+        "/health?nativeCapacity=1"
+    } else {
+        "/health"
+    };
+    let request = client
+        .get(format!("{}{path}", runner.trim_end_matches('/')))
+        .timeout(Duration::from_secs(3));
+    match request.send().await {
         Ok(r) => r.json::<Value>().await.unwrap_or_default(),
         Err(_) => Value::Null,
     }
@@ -441,7 +444,7 @@ async fn heartbeat(
     loop {
         let started = super::boot_ms();
         let runner = std::env::var("RUNNER_URL").unwrap_or_default();
-        let health = local_health(&controller, &runner).await;
+        let health = local_health(&controller, &runner, send_native_capacity).await;
         let health_ms = super::boot_ms().saturating_sub(started);
         if (health["runtimeId"].is_string() && health["runtimeId"] != super::component_runtime())
             || (!health["nodeProtocol"].is_null() && health["nodeProtocol"] != NODE_PROTOCOL)

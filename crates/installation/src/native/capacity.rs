@@ -7,11 +7,12 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
@@ -32,6 +33,7 @@ pub(super) struct Capacity {
     pub attempts: HashMap<String, Allowance>,
     max_task_bytes: u64,
     measure_reclaimable: bool,
+    reclamation_runs: Arc<[String]>,
     reclamation: Arc<Mutex<ReclamationScan>>,
     reclamation_stop: CancellationToken,
 }
@@ -45,6 +47,7 @@ impl Default for Capacity {
             reclamation_stop: CancellationToken::new(),
             max_task_bytes: u64::from(cairn_contracts::DEFAULT_TASK_DISK_GIB) * 1024 * MIB,
             measure_reclaimable: false,
+            reclamation_runs: Arc::default(),
         }
     }
 }
@@ -53,6 +56,17 @@ impl Default for Capacity {
 struct ReclamationScan {
     measuring: bool,
     footprints: HashMap<String, MeasuredFootprint>,
+    pending: VecDeque<(String, String, PathBuf)>,
+    in_flight: Option<InFlightMeasurement>,
+    attempted: HashMap<String, String>,
+    prioritized: bool,
+    report_ready: Arc<Notify>,
+}
+
+struct InFlightMeasurement {
+    run: String,
+    attempt: String,
+    cancel: CancellationToken,
 }
 
 struct MeasuredFootprint {
@@ -60,14 +74,37 @@ struct MeasuredFootprint {
     proof: ReclaimableFootprint,
 }
 
+pub(super) const NATIVE_CAPACITY_SAMPLE_PERIOD: Duration = Duration::from_secs(3);
 const FOOTPRINT_AGE: Duration = Duration::from_millis(RECLAIMABLE_FRESH_MS as u64);
 
+const FOCUSED_REFRESH_AGE: Duration =
+    FOOTPRINT_AGE.saturating_sub(NATIVE_CAPACITY_SAMPLE_PERIOD.saturating_mul(2));
+
+impl MeasuredFootprint {
+    fn nearing_expiry(&self) -> bool {
+        (FOCUSED_REFRESH_AGE..FOOTPRINT_AGE).contains(&self.started.elapsed())
+    }
+}
+
 type Targets = HashMap<String, (String, PathBuf, u64)>;
+
+fn reattest_captured_footprints(
+    captured: &mut HashMap<String, ReclaimableFootprint>,
+    targets: &Targets,
+) {
+    captured.retain(|run, proof| {
+        targets
+            .get(run)
+            .is_some_and(|(attempt, _, _)| proof.attempt_id == *attempt)
+    });
+}
 
 impl ReclamationScan {
     fn sample(
         state: &Arc<Mutex<Self>>,
-        targets: Targets,
+        targets: Option<Targets>,
+        requested: &[String],
+        captured: Option<HashMap<String, ReclaimableFootprint>>,
         stop: &CancellationToken,
     ) -> (HashMap<String, ReclaimableFootprint>, bool) {
         if stop.is_cancelled() {
@@ -76,22 +113,126 @@ impl ReclamationScan {
         let Ok(mut scan) = state.lock() else {
             return (HashMap::new(), false);
         };
+        // A busy inventory cannot re-attest proofs or prove a target disappeared.
+        let Some(mut targets) = targets else {
+            if !requested.is_empty() {
+                let order: HashMap<_, _> = requested
+                    .iter()
+                    .enumerate()
+                    .map(|(index, run)| (run.as_str(), index))
+                    .collect();
+                if let Some(active) = &scan.in_flight
+                    && !order.contains_key(active.run.as_str())
+                {
+                    active.cancel.cancel();
+                }
+                let Self {
+                    attempted, pending, ..
+                } = &mut *scan;
+                pending.retain(|(run, _, _)| order.contains_key(run.as_str()));
+                pending
+                    .make_contiguous()
+                    .sort_by_key(|(run, _, _)| (attempted.contains_key(run), order[run.as_str()]));
+            }
+            return (HashMap::new(), scan.measuring);
+        };
+        let observed_at = Instant::now();
         scan.footprints.retain(|run, measured| {
-            measured.started.elapsed() < FOOTPRINT_AGE
+            observed_at.saturating_duration_since(measured.started) < FOOTPRINT_AGE
                 && targets
                     .get(run)
                     .is_some_and(|(attempt, _, _)| measured.proof.attempt_id == *attempt)
         });
-        let current: HashMap<_, _> = scan
+        scan.attempted.retain(|run, attempt| {
+            targets
+                .get(run)
+                .is_some_and(|(current, _, _)| current == attempt)
+        });
+        // A report must describe one actual set of simultaneously fresh
+        // proofs. Newer results schedule the next scan independently.
+        let current = scan
             .footprints
             .iter()
             .map(|(run, measured)| (run.clone(), measured.proof.clone()))
-            .collect();
-        if !scan.measuring && current.len() < targets.len() {
-            let pending: Vec<_> = targets
+            .collect::<HashMap<_, _>>();
+        let current = if let Some(mut captured) = captured {
+            reattest_captured_footprints(&mut captured, &targets);
+            let missing_earlier = captured.keys().any(|run| !current.contains_key(run));
+            let revised_earlier = captured.iter().any(|(run, earlier)| {
+                current
+                    .get(run)
+                    .is_some_and(|later| later.bytes != earlier.bytes)
+            });
+            // Preserve a fresh earlier overlap if a proof aged during the
+            // metadata reads. Prefer a later complete set or a changed proof.
+            if missing_earlier && !revised_earlier {
+                captured
+            } else {
+                current
+            }
+        } else {
+            current
+        };
+        if let Some(in_flight) = &scan.in_flight
+            && (!targets
+                .get(&in_flight.run)
+                .is_some_and(|(attempt, _, _)| attempt == &in_flight.attempt)
+                || !requested.is_empty() && !requested.contains(&in_flight.run))
+        {
+            in_flight.cancel.cancel();
+        }
+        let in_flight = scan.in_flight.as_ref();
+        let prioritized = !requested.is_empty();
+        let needs_measurement = |run: &str, attempt: &str| {
+            // Focused proofs can expire before an in-flight neighbor is ready.
+            // Queue an early refresh behind the current work. The original
+            // proof remains valid only until its ordinary age limit.
+            scan.footprints
+                .get(run)
+                .is_none_or(|measured| prioritized && measured.nearing_expiry())
+                && !in_flight.is_some_and(|active| {
+                    active.run == run && active.attempt == attempt && !active.cancel.is_cancelled()
+                })
+        };
+        let mut pending: VecDeque<_> = if !prioritized {
+            targets
                 .into_iter()
-                .filter(|(run, _)| !current.contains_key(run))
-                .collect();
+                .filter(|(run, (attempt, _, _))| needs_measurement(run, attempt))
+                .map(|(run, (attempt, path, _))| (run, attempt, path))
+                .collect()
+        } else {
+            requested
+                .iter()
+                .filter_map(|run| {
+                    let (attempt, path, _) = targets.remove(run)?;
+                    needs_measurement(run, &attempt).then(|| (run.clone(), attempt, path))
+                })
+                .collect()
+        };
+        let previous_order: HashMap<_, _> = scan
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|_| prioritized == scan.prioritized)
+            .map(|(index, (run, attempt, _))| ((run.as_str(), attempt.as_str()), index))
+            .collect();
+        // First measurements follow the manager's latest order. A refresh or
+        // retry joins the end so it cannot starve the rest of the scan.
+        pending.make_contiguous().sort_by_key(|(run, attempt, _)| {
+            let previous_rank = || {
+                previous_order
+                    .get(&(run.as_str(), attempt.as_str()))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            };
+            match (prioritized, scan.attempted.contains_key(run)) {
+                (true, false) => (false, 0),
+                (_, retried) => (retried, previous_rank()),
+            }
+        });
+        scan.prioritized = prioritized;
+        scan.pending = pending;
+        if !scan.measuring && !scan.pending.is_empty() {
             scan.measuring = true;
             let state = state.clone();
             let stop = stop.clone();
@@ -99,46 +240,72 @@ impl ReclamationScan {
             // alive after shutdown. This worker owns no write or cleanup handles.
             let worker = std::thread::Builder::new()
                 .name("native-reclamation".into())
-                .spawn(move || {
-                    for (run, (attempt_id, path, _)) in pending {
-                        if stop.is_cancelled() {
-                            break;
-                        }
-                        let started = Instant::now();
-                        let check = || {
-                            if stop.is_cancelled() || started.elapsed() >= FOOTPRINT_AGE {
-                                return Err(Error::timeout(
-                                    "Native reclamation measurement stopped.",
-                                ));
-                            }
-                            Ok(())
-                        };
-                        // Publish independently, then let the next health report
-                        // attest that the measured generation is still retained.
-                        if let Ok(bytes) =
-                            super::workspace::reclaimable_workload_bytes(&path, check)
-                            && let Ok(mut scan) = state.lock()
-                            && check().is_ok()
-                        {
-                            scan.footprints.insert(
-                                run,
-                                MeasuredFootprint {
-                                    started,
-                                    proof: ReclaimableFootprint { bytes, attempt_id },
-                                },
-                            );
-                        }
-                    }
-                    if let Ok(mut scan) = state.lock() {
-                        scan.measuring = false;
-                    }
-                });
+                .spawn(move || Self::measure(&state, &stop));
             if let Err(error) = worker {
                 scan.measuring = false;
                 tracing::warn!(%error, "Could not start native reclamation measurement");
             }
         }
         (current, scan.measuring)
+    }
+
+    fn measure(state: &Mutex<Self>, stop: &CancellationToken) {
+        while let Ok(mut scan) = state.lock() {
+            let Some((run, attempt_id, path)) =
+                scan.pending.pop_front().filter(|_| !stop.is_cancelled())
+            else {
+                scan.measuring = false;
+                break;
+            };
+            let cancel = stop.child_token();
+            scan.in_flight = Some(InFlightMeasurement {
+                run: run.clone(),
+                attempt: attempt_id.clone(),
+                cancel: cancel.clone(),
+            });
+            drop(scan);
+
+            let started = Instant::now();
+            let check = || {
+                if cancel.is_cancelled() || started.elapsed() >= FOOTPRINT_AGE {
+                    return Err(Error::timeout("Native reclamation measurement stopped."));
+                }
+                Ok(())
+            };
+            let result = super::workspace::reclaimable_workload_bytes(&path, check);
+            let Ok(mut scan) = state.lock() else { break };
+            scan.in_flight = None;
+            if !cancel.is_cancelled() {
+                scan.attempted.insert(run.clone(), attempt_id.clone());
+            }
+            // The next health report attests that the measured generation is still retained.
+            if let Ok(bytes) = result
+                && check().is_ok()
+            {
+                scan.record_footprint(
+                    run,
+                    MeasuredFootprint {
+                        started,
+                        proof: ReclaimableFootprint { bytes, attempt_id },
+                    },
+                );
+            }
+        }
+    }
+
+    fn record_footprint(&mut self, run: String, footprint: MeasuredFootprint) {
+        self.footprints.insert(run, footprint);
+        // Send a coalesced wake before a brief overlap disappears, even when
+        // this plan includes refreshes or work from another admission.
+        if self.prioritized
+            && (self.pending.is_empty()
+                || self
+                    .footprints
+                    .values()
+                    .any(MeasuredFootprint::nearing_expiry))
+        {
+            self.report_ready.notify_one();
+        }
     }
 }
 
@@ -148,6 +315,42 @@ impl Capacity {
             reclamation_stop: stop,
             ..Self::default()
         }
+    }
+
+    /// Wake native telemetry when a focused scan has new proofs to collect.
+    pub(super) fn reclamation_report_ready(&self) -> Arc<Notify> {
+        self.reclamation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .report_ready
+            .clone()
+    }
+
+    /// Snapshot focused proofs at the start of the capacity observation. The
+    /// report later checks their generation against its retained inventory.
+    pub(super) fn capture_reclamation_footprints(
+        &self,
+    ) -> Option<HashMap<String, ReclaimableFootprint>> {
+        if self.reclamation_runs.is_empty() {
+            return None;
+        }
+        if self.reclamation_stop.is_cancelled() {
+            return Some(HashMap::new());
+        }
+        let Ok(scan) = self.reclamation.lock() else {
+            return Some(HashMap::new());
+        };
+        let captured_at = Instant::now();
+        Some(
+            self.reclamation_runs
+                .iter()
+                .filter_map(|run| {
+                    let measured = scan.footprints.get(run)?;
+                    (captured_at.saturating_duration_since(measured.started) < FOOTPRINT_AGE)
+                        .then(|| (run.clone(), measured.proof.clone()))
+                })
+                .collect(),
+        )
     }
 
     pub(super) fn promised_bytes(&self) -> u64 {
@@ -183,6 +386,14 @@ impl Capacity {
         }
         self.negotiated = true;
         self.measure_reclaimable = reply["measureReclaimable"] == true;
+        self.reclamation_runs = reply["reclaimableMeasurementRuns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(4096)
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         if let Some(mib) = reply["maxTaskDiskMiB"].as_u64()
             && (u64::from(cairn_contracts::MIN_TASK_DISK_GIB) * 1024
                 ..=u64::from(cairn_contracts::MAX_TASK_DISK_GIB) * 1024)
@@ -314,6 +525,7 @@ impl Capacity {
         &self,
         state: &Path,
         budget_bytes: u64,
+        captured: Option<HashMap<String, ReclaimableFootprint>>,
         measure_usage: impl FnOnce() -> Result<super::disk::Usage> + Send + 'static,
     ) -> Result<Observation> {
         let (state, attempts) = (state.to_owned(), self.attempts.clone());
@@ -321,6 +533,7 @@ impl Capacity {
         let reclamation_stop = self.reclamation_stop.clone();
         let max_task_bytes = self.max_task_bytes;
         let measure_reclaimable = self.measure_reclaimable;
+        let reclamation_runs = self.reclamation_runs.clone();
         let active_allowances = self.promised_bytes();
         tokio::task::spawn_blocking(move || {
             let active_only = super::disk::active_allowances_only(&state);
@@ -421,12 +634,19 @@ impl Capacity {
                         < max_task_bytes
                             .max(max_retained)
                             .saturating_add(active_allowances));
-            let can_measure_reclaimable = active_only && !scan_now && !targets.is_empty();
+            let target_count = targets.len();
             if !scan_now {
                 targets.clear();
             }
-            let (mut reclaimable, measuring_reclaimable) =
-                ReclamationScan::sample(&reclamation, targets, &reclamation_stop);
+            let (mut reclaimable, measuring_reclaimable) = ReclamationScan::sample(
+                &reclamation,
+                (!retained_inventory_busy).then_some(targets),
+                &reclamation_runs,
+                captured,
+                &reclamation_stop,
+            );
+            // A completed requested prefix does not attest to unrelated retained work.
+            let can_measure_reclaimable = active_only && reclaimable.len() < target_count;
             reclaimable.extend(unavailable);
             Ok(Observation {
                 protocol: 1,
@@ -669,6 +889,78 @@ fn retained_credits(
 mod tests {
     use super::*;
 
+    #[test]
+    fn queued_reclamation_measures_the_requested_prefix_before_unrelated_workspaces() {
+        let root = tempfile::tempdir().unwrap();
+        let targets = (0..61)
+            .map(|index| {
+                (
+                    format!("run-{index}"),
+                    (format!("attempt-{index}"), root.path().into(), MIB),
+                )
+            })
+            .collect::<Targets>();
+        let stop = CancellationToken::new();
+        let unrelated = stop.child_token();
+        let scan = Arc::new(Mutex::new(ReclamationScan {
+            measuring: true,
+            pending: [16, 1, 59]
+                .into_iter()
+                .map(|index| {
+                    (
+                        format!("run-{index}"),
+                        format!("attempt-{index}"),
+                        root.path().into(),
+                    )
+                })
+                .collect(),
+            in_flight: Some(InFlightMeasurement {
+                run: "run-0".into(),
+                attempt: "attempt-0".into(),
+                cancel: unrelated.clone(),
+            }),
+            ..Default::default()
+        }));
+        let requested = ["run-59".into(), "run-16".into()];
+
+        let (proofs, busy) = ReclamationScan::sample(&scan, None, &[], None, &stop);
+        assert!(proofs.is_empty());
+        assert!(busy);
+        assert!(!unrelated.is_cancelled());
+        let (proofs, busy) = ReclamationScan::sample(&scan, None, &requested, None, &stop);
+        assert!(proofs.is_empty());
+        assert!(busy);
+        assert!(unrelated.is_cancelled());
+        assert_eq!(
+            scan.lock()
+                .unwrap()
+                .pending
+                .iter()
+                .map(|(run, _, _)| run.clone())
+                .collect::<Vec<_>>(),
+            requested,
+        );
+        ReclamationScan::sample(&scan, Some(targets.clone()), &requested, None, &stop);
+        {
+            let mut active = scan.lock().unwrap();
+            let actual: Vec<_> = active
+                .pending
+                .iter()
+                .map(|(run, _, _)| run.as_str())
+                .collect();
+            assert_eq!(actual, ["run-59", "run-16"]);
+            active.in_flight = None;
+        }
+        ReclamationScan::measure(&scan, &stop);
+
+        let (proofs, measuring) =
+            ReclamationScan::sample(&scan, Some(targets), &requested, None, &stop);
+        assert!(!measuring);
+        assert_eq!(proofs.len(), 2);
+        assert_eq!(proofs["run-59"].attempt_id, "attempt-59");
+        assert_eq!(proofs["run-16"].attempt_id, "attempt-16");
+    }
+
     #[tokio::test]
     async fn reclamation_measurements_expire_individually_during_a_scan() {
         let temp = tempfile::tempdir().unwrap();
@@ -701,12 +993,207 @@ mod tests {
                     },
                 ),
             ]),
+            ..Default::default()
         }));
         let (proofs, measuring) =
-            ReclamationScan::sample(&scan, targets, &CancellationToken::new());
+            ReclamationScan::sample(&scan, Some(targets), &[], None, &CancellationToken::new());
         assert!(measuring);
         assert!(!proofs.contains_key("older"));
         assert_eq!(proofs["newer"].bytes, 64);
+    }
+
+    #[test]
+    fn new_first_measurements_follow_the_manager_order_before_refreshing_proofs() {
+        let root = tempfile::tempdir().unwrap();
+        let targets = HashMap::from([
+            ("expired".into(), ("old".into(), root.path().into(), MIB)),
+            (
+                "new-priority".into(),
+                ("priority".into(), root.path().into(), MIB),
+            ),
+            ("queued".into(), ("new".into(), root.path().into(), MIB)),
+        ]);
+        let scan = Arc::new(Mutex::new(ReclamationScan {
+            measuring: true,
+            prioritized: true,
+            pending: [("queued".into(), "new".into(), root.path().into())].into(),
+            attempted: HashMap::from([("expired".into(), "old".into())]),
+            footprints: HashMap::from([(
+                "expired".into(),
+                MeasuredFootprint {
+                    started: Instant::now() - FOOTPRINT_AGE,
+                    proof: ReclaimableFootprint {
+                        bytes: MIB,
+                        attempt_id: "old".into(),
+                    },
+                },
+            )]),
+            ..Default::default()
+        }));
+        let requested = ["expired".into(), "new-priority".into(), "queued".into()];
+        ReclamationScan::sample(
+            &scan,
+            Some(targets),
+            &requested,
+            None,
+            &CancellationToken::new(),
+        );
+        let state = scan.lock().unwrap();
+        let actual: Vec<_> = state
+            .pending
+            .iter()
+            .map(|(run, _, _)| run.as_str())
+            .collect();
+        assert_eq!(actual, ["new-priority", "queued", "expired"]);
+    }
+
+    #[tokio::test]
+    async fn focused_scans_refresh_aging_proofs_and_wake_the_sampler() {
+        let root = tempfile::tempdir().unwrap();
+        let stop = CancellationToken::new();
+        let targets = HashMap::from([
+            ("older".into(), ("first".into(), root.path().into(), MIB)),
+            ("newer".into(), ("last".into(), root.path().into(), MIB)),
+            (
+                "other".into(),
+                ("unmeasured".into(), root.path().into(), MIB),
+            ),
+        ]);
+        let started = Instant::now() - FOCUSED_REFRESH_AGE;
+        let scan = Arc::new(Mutex::new(ReclamationScan {
+            measuring: true,
+            prioritized: true,
+            attempted: HashMap::from([("older".into(), "first".into())]),
+            footprints: HashMap::from([(
+                "older".into(),
+                MeasuredFootprint {
+                    started,
+                    proof: ReclaimableFootprint {
+                        bytes: MIB,
+                        attempt_id: "first".into(),
+                    },
+                },
+            )]),
+            in_flight: Some(InFlightMeasurement {
+                run: "newer".into(),
+                attempt: "last".into(),
+                cancel: stop.child_token(),
+            }),
+            ..Default::default()
+        }));
+        let requested = ["older".into(), "newer".into(), "other".into()];
+        let (proofs, measuring) =
+            ReclamationScan::sample(&scan, Some(targets.clone()), &requested, None, &stop);
+        assert!(measuring);
+        assert_eq!(proofs["older"].bytes, MIB);
+        let report_ready = {
+            let mut active = scan.lock().unwrap();
+            assert_eq!(active.pending.len(), 2);
+            assert_eq!(active.pending.front().unwrap().0, "other");
+            assert_eq!(active.pending.back().unwrap().0, "older");
+            // Finish the slow measurement without another periodic sample.
+            active.in_flight = None;
+            active.record_footprint(
+                "newer".into(),
+                MeasuredFootprint {
+                    started: Instant::now() - Duration::from_secs(8),
+                    proof: ReclaimableFootprint {
+                        bytes: MIB,
+                        attempt_id: "last".into(),
+                    },
+                },
+            );
+            active.report_ready.clone()
+        };
+        tokio::time::timeout(Duration::from_millis(100), report_ready.notified())
+            .await
+            .unwrap();
+        let (overlapping, _) =
+            ReclamationScan::sample(&scan, Some(targets.clone()), &requested, None, &stop);
+        assert_eq!(overlapping.len(), 2);
+        assert!(overlapping.contains_key("older"));
+        assert!(overlapping.contains_key("newer"));
+        ReclamationScan::measure(&scan, &stop);
+        assert!(scan.lock().unwrap().footprints["older"].started > started);
+        let (proofs, _) = ReclamationScan::sample(&scan, Some(targets), &requested, None, &stop);
+        assert_eq!(proofs.len(), 3);
+    }
+
+    #[test]
+    fn capture_keeps_narrow_overlap_only_for_generations_in_the_report_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let mut capacity = Capacity::default();
+        capacity.apply(
+            &json!({
+                "protocol": 1,
+                "measureReclaimable": true,
+                "reclaimableMeasurementRuns": ["oldest", "newer", "already-expired"],
+            }),
+            u64::MAX,
+        );
+        let start = Instant::now();
+        {
+            let mut scan = capacity.reclamation.lock().unwrap();
+            for (run, attempt, age) in [
+                ("oldest", "first", FOOTPRINT_AGE - Duration::from_secs(2)),
+                ("newer", "second", Duration::from_secs(7)),
+                ("already-expired", "third", FOOTPRINT_AGE),
+            ] {
+                scan.footprints.insert(
+                    run.into(),
+                    MeasuredFootprint {
+                        started: start - age,
+                        proof: ReclaimableFootprint {
+                            bytes: MIB,
+                            attempt_id: attempt.into(),
+                        },
+                    },
+                );
+            }
+        }
+        let captured = capacity.capture_reclamation_footprints().unwrap();
+        assert_eq!(captured.len(), 2);
+        // Metadata work outlasts the first proof. Another generation is
+        // measured before the inventory is ready, with no overlap in time.
+        {
+            let mut scan = capacity.reclamation.lock().unwrap();
+            scan.measuring = true;
+            scan.footprints.get_mut("oldest").unwrap().started = start - FOOTPRINT_AGE;
+            scan.footprints.insert(
+                "newer".into(),
+                MeasuredFootprint {
+                    started: Instant::now(),
+                    proof: ReclaimableFootprint {
+                        bytes: 2 * MIB,
+                        attempt_id: "replacement".into(),
+                    },
+                },
+            );
+        }
+        let targets = HashMap::from([
+            ("oldest".into(), ("first".into(), root.path().into(), MIB)),
+            (
+                "newer".into(),
+                ("replacement".into(), root.path().into(), MIB),
+            ),
+        ]);
+        let stop = CancellationToken::new();
+        let (proofs, _) = ReclamationScan::sample(
+            &capacity.reclamation,
+            Some(targets.clone()),
+            &[],
+            Some(captured.clone()),
+            &stop,
+        );
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs["oldest"].attempt_id, "first");
+        let (later, _) =
+            ReclamationScan::sample(&capacity.reclamation, Some(targets), &[], None, &stop);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later["newer"].attempt_id, "replacement");
+        let (busy, _) =
+            ReclamationScan::sample(&capacity.reclamation, None, &[], Some(captured), &stop);
+        assert!(busy.is_empty());
     }
 
     #[test]
@@ -721,7 +1208,16 @@ mod tests {
             ("newest".into(), ("other".into(), empty, 1024)),
         ]);
         let scan = Arc::new(Mutex::new(ReclamationScan::default()));
-        assert!(ReclamationScan::sample(&scan, targets.clone(), &CancellationToken::new()).1);
+        assert!(
+            ReclamationScan::sample(
+                &scan,
+                Some(targets.clone()),
+                &[],
+                None,
+                &CancellationToken::new()
+            )
+            .1
+        );
         // Pressure scanning must work independently of the daemon's Tokio runtime.
         let deadline = Instant::now() + Duration::from_secs(2);
         while scan.lock().unwrap().measuring {
@@ -732,7 +1228,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let (proofs, measuring) =
-            ReclamationScan::sample(&scan, targets, &CancellationToken::new());
+            ReclamationScan::sample(&scan, Some(targets), &[], None, &CancellationToken::new());
         assert!(measuring);
         assert!(!proofs.contains_key("oldest"));
         assert_eq!(proofs["newest"].bytes, 0);
@@ -760,11 +1256,12 @@ mod tests {
                     },
                 },
             )]),
+            ..Default::default()
         }));
         let stop = CancellationToken::new();
         stop.cancel();
 
-        let (proofs, measuring) = ReclamationScan::sample(&state, targets, &stop);
+        let (proofs, measuring) = ReclamationScan::sample(&state, Some(targets), &[], None, &stop);
         assert!(proofs.is_empty());
         assert!(!measuring);
         assert!(!state.lock().unwrap().measuring);
@@ -807,7 +1304,7 @@ mod tests {
             .await
             .unwrap();
         let sample = Capacity::default()
-            .report(state.path(), u64::MAX, || Ok((4 * MIB).into()))
+            .report(state.path(), u64::MAX, None, || Ok((4 * MIB).into()))
             .await
             .unwrap();
         assert!(sample.retained_bytes[&run] > 0);
@@ -818,7 +1315,7 @@ mod tests {
         .unwrap();
         let busy_sample = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            Capacity::default().report(state.path(), u64::MAX, || Ok((4 * MIB).into())),
+            Capacity::default().report(state.path(), u64::MAX, None, || Ok((4 * MIB).into())),
         )
         .await
         .expect("busy storage must not delay fresh telemetry")
@@ -831,7 +1328,7 @@ mod tests {
             .await
             .unwrap();
         let negotiated = Capacity::default()
-            .report(state.path(), u64::MAX, || Ok((4 * MIB).into()))
+            .report(state.path(), u64::MAX, None, || Ok((4 * MIB).into()))
             .await
             .unwrap();
         assert!(!negotiated.retained_bytes.contains_key(&run));
@@ -864,7 +1361,7 @@ mod tests {
         .await
         .unwrap();
         let legacy = capacity
-            .report(state.path(), u64::MAX, || Ok((0).into()))
+            .report(state.path(), u64::MAX, None, || Ok((0).into()))
             .await
             .unwrap();
         let legacy_wire = serde_json::to_value(&legacy).unwrap();
@@ -878,7 +1375,7 @@ mod tests {
             .unwrap();
         let progress = reservation.progress().unwrap();
         let negotiated = capacity
-            .report(state.path(), u64::MAX, move || {
+            .report(state.path(), u64::MAX, None, move || {
                 progress.credit(512 * MIB)?;
                 Ok((512 * MIB).into())
             })
@@ -886,7 +1383,7 @@ mod tests {
             .unwrap();
         drop(reservation);
         let released = capacity
-            .report(state.path(), u64::MAX, || Ok((0).into()))
+            .report(state.path(), u64::MAX, None, || Ok((0).into()))
             .await
             .unwrap();
         assert_eq!(negotiated.preparation_bytes[&attempt], 1024 * MIB);
@@ -927,14 +1424,14 @@ mod tests {
             .observe(&attempt, 20 * MIB, 16 * MIB, 64 * MIB)
             .unwrap();
         let sample = capacity
-            .report(state.path(), u64::MAX, || Ok((40 * MIB).into()))
+            .report(state.path(), u64::MAX, None, || Ok((40 * MIB).into()))
             .await
             .unwrap();
         assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
         std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
         std::fs::write(directory.join("cache").join("obsolete-hash"), &payload).unwrap();
         let sample = capacity
-            .report(state.path(), u64::MAX, || Ok((48 * MIB).into()))
+            .report(state.path(), u64::MAX, None, || Ok((48 * MIB).into()))
             .await
             .unwrap();
         assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
@@ -945,7 +1442,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             capacity
-                .report(state.path(), u64::MAX, || Ok((48 * MIB).into()))
+                .report(state.path(), u64::MAX, None, || Ok((48 * MIB).into()))
                 .await
                 .unwrap()
                 .owned_bytes[&attempt],

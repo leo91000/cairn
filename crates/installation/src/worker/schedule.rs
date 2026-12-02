@@ -431,10 +431,15 @@ async fn report_account_wait(
     provider: Provider,
     error: &Error,
 ) -> Result<()> {
+    let run_id = run.id.clone();
     if run.account_wait_reason.as_deref() == Some(error.message.as_str()) {
-        return Ok(());
+        return s
+            .store
+            .transaction(move |db| {
+                crate::nodes::disk_capacity::pause_reclamation_measurement_for_account(db, &run_id)
+            })
+            .await;
     }
-    let run_id = &run.id;
     // Clients offer Connections when the wait needs the user.
     let required = s
         .accounts
@@ -446,9 +451,10 @@ async fn report_account_wait(
         account_required: Some(serde_json::from_value(serde_json::json!(required))?),
         ..Default::default()
     };
-    let (run_id, message) = (run_id.to_owned(), error.message.clone());
+    let message = error.message.clone();
     s.store
         .transaction(move |db| {
+            crate::nodes::disk_capacity::pause_reclamation_measurement_for_account(db, &run_id)?;
             db.change_run(&run_id, patch)?;
             db.event(&run_id, &EventKind::Status, &message, None)
         })
