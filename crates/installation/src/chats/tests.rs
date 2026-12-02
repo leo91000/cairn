@@ -1071,6 +1071,11 @@ async fn retained_steering_fixture(
     service
 }
 
+async fn wait_for_retained_steering_cleanup(service: &Service) {
+    let preparation = service.worker.run_preparation_lock("run").await;
+    drop(preparation.lock().await);
+}
+
 #[tokio::test]
 async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
     for sqlite_already_settled in [false, true] {
@@ -1136,6 +1141,7 @@ async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
         tokio::fs::create_dir(&inbox).await.unwrap();
         let active = std::collections::HashSet::new();
         service.chat_tick(&active).await.unwrap();
+        wait_for_retained_steering_cleanup(&service).await;
         service
             .store
             .read(move |db| {
@@ -1155,6 +1161,7 @@ async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
         tokio::fs::remove_dir(&inbox).await.unwrap();
         tokio::fs::rename(backup, &inbox).await.unwrap();
         service.chat_tick(&active).await.unwrap();
+        wait_for_retained_steering_cleanup(&service).await;
         assert_eq!(tokio::fs::read(inbox).await.unwrap(), b"[]");
         service
             .store
@@ -1171,6 +1178,100 @@ async fn explicit_resume_clears_settled_native_steering_before_dispatch() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn retained_inbox_cleanup_stall_leaves_other_chats_schedulable() {
+    use std::{collections::HashSet, time::Duration};
+    use tokio::io::AsyncWriteExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let service = retained_steering_fixture(root.path(), true).await;
+    tokio::fs::create_dir_all(&service.config.home)
+        .await
+        .unwrap();
+    service.chat_pause("chat", false).await.unwrap();
+    let inbox = service.config.data_dir.join("runs/run/chat-input");
+    tokio::fs::create_dir_all(&inbox).await.unwrap();
+    let messages = inbox.join("messages.json");
+    let previous = br#"[{"id":"steering","text":"old steering"}]"#;
+    tokio::fs::write(&messages, previous).await.unwrap();
+    let listener = tokio::net::UnixListener::bind(inbox.join("fixture-cleanup.sock")).unwrap();
+
+    let independent = service.chat_create(json!({})).await.unwrap();
+    let independent = text(&independent, "id").to_owned();
+    service
+        .chat_send(
+            &independent,
+            json!({"id": crate::config::id(), "text": "Independent queued work"}),
+        )
+        .await
+        .unwrap();
+    service
+        .store
+        .transaction({
+            let independent = independent.clone();
+            move |db| {
+                db.0.execute(
+                    "UPDATE conversations SET persisted_at=1 WHERE id=?",
+                    [&independent],
+                )?;
+                assert_eq!(db.conversations()?[0].id, "chat");
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let scheduler = tokio::spawn({
+        let service = service.clone();
+        async move { service.chat_tick(&HashSet::new()).await }
+    });
+    let (mut stalled_cleanup, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("retained inbox write reached its I/O gate")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), scheduler)
+        .await
+        .expect("the scheduler must finish while the retained inbox write is still blocked")
+        .unwrap()
+        .unwrap();
+    service
+        .store
+        .read(move |db| {
+            let run = db.run("run")?.unwrap();
+            assert!(retained_inbox_cleanup_pending(db, &run)?);
+            let admitted = conversation(db, &independent)?.run_id.unwrap();
+            assert_eq!(db.run_state(&admitted)?.unwrap().status, RunStatus::Queued);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(tokio::fs::read(&messages).await.unwrap(), previous);
+    service.chat_tick(&HashSet::new()).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+
+    stalled_cleanup.write_u8(1).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pending = service
+                .store
+                .read(|db| retained_inbox_cleanup_pending(db, &db.run("run")?.unwrap()))
+                .await
+                .unwrap();
+            if !pending {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("exact cleanup marker is cleared after the durable write");
+    assert_eq!(tokio::fs::read(&messages).await.unwrap(), b"[]");
 }
 
 #[tokio::test]
@@ -1196,6 +1297,7 @@ async fn retained_scheduler_persists_inbox_cleanup_after_write_failure() {
     let active = std::collections::HashSet::new();
     for _ in 0..3 {
         service.chat_tick(&active).await.unwrap();
+        wait_for_retained_steering_cleanup(&service).await;
     }
     let mut entries = tokio::fs::read_dir(inbox.parent().unwrap()).await.unwrap();
     assert_eq!(entries.next_entry().await.unwrap().unwrap().path(), inbox);
@@ -1228,6 +1330,7 @@ async fn retained_scheduler_persists_inbox_cleanup_after_write_failure() {
         .await
         .unwrap();
     service.chat_tick(&active).await.unwrap();
+    wait_for_retained_steering_cleanup(&service).await;
     assert_eq!(tokio::fs::read(inbox).await.unwrap(), b"[]");
     service
         .store
@@ -1251,6 +1354,7 @@ async fn repeated_native_resume_preserves_verified_inbox_cleanup() {
         .chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
+    wait_for_retained_steering_cleanup(&service).await;
     let assert_cleared = || {
         service.store.read(|db| {
             let run = db.run("run")?.unwrap();
@@ -1299,6 +1403,7 @@ async fn legacy_retained_settlement_cleans_the_inbox_before_dispatch() {
         .chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
+    wait_for_retained_steering_cleanup(&service).await;
     assert_eq!(tokio::fs::read(inbox).await.unwrap(), b"[]");
     service
         .store

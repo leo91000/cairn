@@ -455,6 +455,15 @@ pub(super) fn retained_inbox_cleanup_pending(db: &Db<'_>, run: &Value) -> Result
         && RunCheckpoint::retained_codex_replay_refused_in(db, run)?)
 }
 
+pub(super) fn retained_inbox_cleanup_matches(db: &Db<'_>, expected: &Value) -> Result<bool> {
+    let Some(current) = db.run(text(expected, "id"))? else {
+        return Ok(false);
+    };
+    Ok(same_turn(expected, &current)
+        && current["finishedAt"] == expected["finishedAt"]
+        && retained_inbox_cleanup_pending(db, &current)?)
+}
+
 pub(super) fn finish_retained_inbox_cleanup(db: &Db<'_>, run: &Value) -> Result<()> {
     if retained_inbox_cleanup_pending(db, run)? {
         record_retained_inbox_cleanup(db, run, true)?;

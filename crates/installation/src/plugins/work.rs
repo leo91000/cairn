@@ -1757,6 +1757,8 @@ mod tests {
                 service.chat_pause(&chat, true).await.unwrap();
             }
             service.chat_tick(&active).await.unwrap();
+            let inbox_cleanup = service.worker.run_preparation_lock(&run).await;
+            drop(inbox_cleanup.lock().await);
             if scheduler_resume {
                 let key = format!("plugin-retained-inventory:{chat}");
                 service

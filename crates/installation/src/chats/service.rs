@@ -1,4 +1,5 @@
 use super::*;
+use std::path::PathBuf;
 
 impl Service {
     pub async fn chat_list(&self) -> Result<Vec<Value>> {
@@ -199,7 +200,7 @@ impl Service {
                     .read(move |db| retained_inbox_cleanup_pending(db, &ended))
                     .await?;
                 if pending {
-                    self.reconcile_retained_turn_inbox(run).await?;
+                    self.schedule_retained_inbox_cleanup(run).await;
                     continue;
                 }
             }
@@ -224,9 +225,10 @@ impl Service {
                     // No turn runs now: steering returned to its author must not wait in the
                     // inbox for the next turn's process.
                     if inbox_cleanup_pending {
-                        self.reconcile_retained_turn_inbox(run).await?;
+                        self.schedule_retained_inbox_cleanup(run).await;
                     } else {
-                        self.clear_settled_turn_inbox(run).await?;
+                        let directory = self.turn_inbox_directory(text(run, "id"));
+                        Self::clear_settled_turn_inbox(directory).await?;
                     }
                     continue;
                 }
@@ -283,33 +285,78 @@ impl Service {
         Ok(())
     }
 
-    async fn reconcile_retained_turn_inbox(&self, run: &Value) -> Result<()> {
-        if let Err(error) = self.clear_settled_turn_inbox(run).await {
-            tracing::warn!(
-                run_id = text(run, "id"),
-                status = error.status,
-                "Retained inbox cleanup will be retried",
-            );
-            // Keep the cleanup record and allow other conversations to proceed.
-            return Ok(());
-        }
+    async fn schedule_retained_inbox_cleanup(&self, run: &Value) {
+        let run_id = text(run, "id").to_owned();
+        let preparation = self.worker.run_preparation_lock(&run_id).await;
+        let Ok(guard) = preparation.try_lock_owned() else {
+            return;
+        };
+        let directory = self.turn_inbox_directory(&run_id);
+        let store = self.store.clone();
+        let worker = self.worker.clone();
+        let shutdown = self.shutdown.clone();
         let ended = run.clone();
-        self.store
-            .transaction(move |db| finish_retained_inbox_cleanup(db, &ended))
+        self.worker.spawn_recovery(async move {
+            if shutdown.is_cancelled() || worker.active.lock().await.contains_key(&run_id) {
+                return;
+            }
+            let result = Self::reconcile_retained_turn_inbox(&store, directory, ended).await;
+            drop(guard);
+            match result {
+                Ok(true) => worker.notify(),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    run_id,
+                    status = error.status,
+                    "Retained inbox cleanup will be retried",
+                ),
+            }
+        });
+    }
+
+    async fn reconcile_retained_turn_inbox(
+        store: &crate::store::Store,
+        directory: PathBuf,
+        ended: Value,
+    ) -> Result<bool> {
+        let expected = ended.clone();
+        if !store
+            .read(move |db| retained_inbox_cleanup_matches(db, &expected))
+            .await?
+        {
+            return Ok(false);
+        }
+        Self::clear_settled_turn_inbox(directory).await?;
+        store
+            .transaction(move |db| {
+                if !retained_inbox_cleanup_matches(db, &ended)? {
+                    return Ok(false);
+                }
+                finish_retained_inbox_cleanup(db, &ended)?;
+                Ok(true)
+            })
             .await
     }
 
-    /// Remove old steering before another turn can read the inbox.
-    async fn clear_settled_turn_inbox(&self, run: &Value) -> Result<()> {
-        let run_id = text(run, "id");
-        let directory = self
-            .config
+    fn turn_inbox_directory(&self, run_id: &str) -> PathBuf {
+        self.config
             .data_dir
             .join("runs")
             .join(run_id)
-            .join("chat-input");
+            .join("chat-input")
+    }
+
+    /// Remove old steering before another turn can read the inbox.
+    async fn clear_settled_turn_inbox(directory: PathBuf) -> Result<()> {
         if tokio::fs::try_exists(&directory).await? {
             crate::skills::private_dir(&directory).await?;
+            #[cfg(test)]
+            if let Ok(mut gate) =
+                tokio::net::UnixStream::connect(directory.join("fixture-cleanup.sock")).await
+            {
+                use tokio::io::AsyncReadExt;
+                gate.read_u8().await?;
+            }
             // A failed replacement must drop its temporary file before retrying.
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                 use std::io::Write;
