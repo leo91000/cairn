@@ -161,12 +161,20 @@ impl Controller {
     }
 
     pub(super) async fn retained_start_fence_pending(&self, id: &str) -> bool {
-        // Cold recovery fences systemd before it removes this marker. For a
-        // guarded start, a stop alone cannot settle which generation survived.
-        !matches!(self.file(id, "active").try_exists(), Ok(false))
-            && read_native_plan(&self.data, id)
-                .await
-                .is_ok_and(|plan| plan["requireRetainedWorkspaceAttempt"].is_string())
+        if matches!(self.file(id, "active").try_exists(), Ok(false)) {
+            return false;
+        }
+        let Ok(plan) = read_native_plan(&self.data, id).await else {
+            return false;
+        };
+        if !plan["requireRetainedWorkspaceAttempt"].is_string() {
+            return false;
+        }
+
+        // Cold recovery can stop a guarded candidate before it records its
+        // generation. If it did record the generation, report cleanup normally.
+        !workspace::directory(&self.state, text(&plan, "runId"))
+            .is_ok_and(|root| workspace::attempt_marker(&root, "attempt").as_deref() == Some(id))
     }
 
     pub(super) async fn stopped_result(&self, id: &str) -> Value {

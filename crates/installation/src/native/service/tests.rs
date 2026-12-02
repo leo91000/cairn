@@ -3480,6 +3480,52 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
 }
 
 #[tokio::test]
+async fn guarded_start_reports_cleanup_failure_after_its_generation_was_recorded() {
+    let (_fixture, controller) = fixture().await;
+    let run = crate::config::id();
+    let attempt = crate::config::id();
+    let retained = crate::config::id();
+    let root = workspace::directory(&controller.state, &run).unwrap();
+    let plans = controller.data.join("runner-plans");
+    private_dir(&root).await.unwrap();
+    private_dir(&plans).await.unwrap();
+    let plan = json!({
+        "id": attempt, "runId": run, "requireRetainedWorkspaceAttempt": retained,
+    });
+    atomic_write(
+        &plans.join(format!("{attempt}.json")),
+        plan.to_string().as_bytes(),
+    )
+    .await
+    .unwrap();
+    atomic_write(&controller.file(&attempt, "active"), run.as_bytes())
+        .await
+        .unwrap();
+    workspace::record_attempt(&root, &attempt, Some(&retained))
+        .await
+        .unwrap();
+    controller
+        .record_cleanup_pending(&attempt, "Fixture disk cleanup is delayed.")
+        .await
+        .unwrap();
+
+    let stopped = controller.stopped_result(&attempt).await;
+    assert_eq!(stopped["FinalizationFailed"], true);
+    assert_eq!(stopped["NativeCleanup"]["attemptId"], attempt);
+    assert!(stopped["NativeStartFencePending"].is_null());
+    let response = controller.wait(&attempt, false);
+    let waited = tokio::time::timeout(
+        Duration::from_secs(2),
+        axum::body::to_bytes(response.into_body(), 4096),
+    )
+    .await
+    .expect("Wait should return the stored cleanup receipt")
+    .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&waited).unwrap(), stopped);
+    assert!(controller.file(&attempt, "active").exists());
+}
+
+#[tokio::test]
 async fn pending_disk_retirement_refuses_startup_before_activation() {
     let (_fixture, controller) = fixture().await;
     let (run, attempt, _) = busy_disk_fixture(&controller).await;
