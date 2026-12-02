@@ -648,11 +648,11 @@ onBeforeUnmount(() => {
     </RouterLink>
     <header class="mb-8 flex items-start gap-4">
       <ProviderMark :provider="provider" :size="52" />
-      <div class="min-w-0">
+      <div class="min-w-0 [overflow-wrap:anywhere]">
         <p class="mb-1 text-2xs font-semibold uppercase tracking-widest text-muted">
           {{ agentId ? current?.agentName || 'Agent configuration' : 'Installation defaults' }}
         </p>
-        <h1 class="text-2xl font-heading [overflow-wrap:anywhere]">
+        <h1 class="text-2xl font-heading">
           {{ providers[provider]?.label }} configuration
         </h1>
         <p class="mt-2 max-w-2xl text-sm leading-relaxed text-muted">

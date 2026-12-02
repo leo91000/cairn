@@ -813,24 +813,32 @@ test('a focused setting stays visible when a detached action row wraps', async (
 })
 
 test('narrow settings and managed fields fit the editor width', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 240, height: 640 })
   await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  await page.getByLabel('Context window', { exact: true }).fill('1000000')
+  const agent = await workspace.api('/api/agents', 'POST', {
+    name: 'UnbrokenAgentName'.repeat(6).slice(0, 100),
+    provider: 'codex',
+    model: '',
+    reasoning: '',
+  })
   const button = page.getByRole('button', { name: 'Save configuration', exact: true })
-  await expect(button).toBeEnabled()
-  await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
   const managed = page.getByText('Managed by Cairn', { exact: true })
-  const scroller = page.getByRole('main').locator('.page')
-  const overflow = () => scroller.evaluate(element => element.scrollWidth - element.clientWidth)
+  const scrollport = page.getByRole('main').locator('.page')
 
-  for (const width of [240, 200]) {
-    await page.setViewportSize({ width, height: 640 })
-    await expect.poll(overflow).toBe(0)
-    await managed.click()
-    await expect.poll(overflow).toBe(0)
-    await expectUncovered(button)
-    await managed.click()
+  for (const route of ['/settings/coding-agents/codex', `/agents/${agent.id}/configuration/codex`]) {
+    await page.setViewportSize({ width: 240, height: 640 })
+    await page.goto(workspacePath(route))
+    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    await expect(button).toBeEnabled()
+    await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
+
+    for (const width of [240, 200]) {
+      await page.setViewportSize({ width, height: 640 })
+      await expect.poll(() => scrollport.evaluate(element => element.scrollWidth - element.clientWidth)).toBe(0)
+      await managed.click()
+      await expect.poll(() => scrollport.evaluate(element => element.scrollWidth - element.clientWidth)).toBe(0)
+      await expectUncovered(button)
+      await managed.click()
+    }
   }
 })
 
