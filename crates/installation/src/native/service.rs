@@ -332,7 +332,7 @@ async fn preserve_interrupted_exit(
             None,
             Some(attempt),
         );
-        return atomic_write(&exit, record.as_bytes()).await;
+        return cleanup::publish_exit(&exit, record.into_bytes(), None).await;
     }
     match tokio::fs::read(&exit).await {
         Ok(_) => Ok(()),

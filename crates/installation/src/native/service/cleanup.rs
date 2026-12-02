@@ -139,17 +139,62 @@ impl super::super::cleanup::Work for CloseWork {
 }
 
 pub(super) async fn start_fence_recorded(path: &Path, id: &str) -> bool {
-    tokio::fs::read(path).await.is_ok_and(|bytes| {
-        serde_json::from_slice::<Value>(&bytes)
-            .is_ok_and(|value| value["NativeStartFenced"]["attemptId"] == id)
+    tokio::fs::read(path)
+        .await
+        .is_ok_and(|bytes| has_start_fence(&bytes, id))
+}
+
+fn has_start_fence(bytes: &[u8], id: &str) -> bool {
+    serde_json::from_slice::<Value>(bytes)
+        .is_ok_and(|value| value["NativeStartFenced"]["attemptId"] == id)
+}
+
+pub(super) async fn publish_exit(
+    path: &Path,
+    bytes: Vec<u8>,
+    provisional_attempt: Option<&str>,
+) -> Result<()> {
+    use std::io::Write;
+
+    let lock = path.with_extension("exit-lock");
+    let owner = loop {
+        match crate::file_lock::exclusive(&lock, "Native cleanup result is being written.") {
+            Err(error) if error.is_conflict() => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            result => break result?,
+        }
+    };
+    let path = path.to_owned();
+    let provisional_attempt = provisional_attempt.map(str::to_owned);
+    // The blocking writer owns the lock until the durable publication ends,
+    // even if its observer times out while the underlying rename is in flight.
+    tokio::task::spawn_blocking(move || {
+        let _owner = owner;
+        if let Some(attempt) = provisional_attempt {
+            match std::fs::read(&path) {
+                Ok(previous) if has_start_fence(&previous, &attempt) => return Ok(()),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| Error::bad("Native cleanup result needs a parent directory."))?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        std::fs::rename(file.path(), &path)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
     })
+    .await
+    .map_err(Error::internal)?
 }
 
 async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
     let path = state.join(format!("{id}.exit"));
-    if start_fence_recorded(&path, id).await {
-        return Ok(());
-    }
     let diagnostic: String = message
         .chars()
         .filter(|c| !c.is_control())
@@ -161,7 +206,7 @@ async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
         "NativeCleanup": { "attemptId": id, "workloadFenced": true, "message": diagnostic },
     });
     let bytes = serde_json::to_vec(&result).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), atomic_write(&path, &bytes))
+    tokio::time::timeout(Duration::from_secs(2), publish_exit(&path, bytes, Some(id)))
         .await
         .map_err(|_| Error::unavailable("Persisting native cleanup result timed out."))??;
     Ok(())
@@ -882,6 +927,31 @@ mod tests {
             .await
             .unwrap();
         root
+    }
+
+    #[tokio::test]
+    async fn cleanup_publication_waits_for_the_previous_writer_then_preserves_the_fence() {
+        let root = tempfile::tempdir().unwrap();
+        let attempt = crate::config::id();
+        let active = root.path().join(format!("{attempt}.active"));
+        let exit = active.with_extension("exit");
+        let in_flight =
+            crate::file_lock::exclusive(&exit.with_extension("exit-lock"), "busy").unwrap();
+        let fenced = preserve_interrupted_exit(&active, Some(&attempt));
+        tokio::pin!(fenced);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut fenced)
+                .await
+                .is_err()
+        );
+        assert!(!exit.exists());
+        drop(in_flight);
+        fenced.await.unwrap();
+
+        record_pending(root.path(), &attempt, "late cleanup pending")
+            .await
+            .unwrap();
+        assert!(start_fence_recorded(&exit, &attempt).await);
     }
 
     #[tokio::test]
