@@ -524,14 +524,16 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                     admit(db, &expected, &event)?;
                     crate::native::policy::authorize_run_in(db, &resumed, &origin)?;
                     let current_chat = require_plugin_replay(db, &replay_chat)?;
-                    let current = db.run(&resumed)?;
+                    let Some(current) = db.run(&resumed)? else {
+                        return Err(replay_unavailable());
+                    };
                     if current_chat["runId"] != resumed
-                        || current.is_none_or(|current| {
-                            current["status"] != run["status"]
-                                || current["finishedAt"] != run["finishedAt"]
-                                || current["chatExecution"]["messageId"]
-                                    != run["chatExecution"]["messageId"]
-                        })
+                        || current["status"] != run["status"]
+                        || current["finishedAt"] != run["finishedAt"]
+                        || current["chatExecution"]["messageId"]
+                            != run["chatExecution"]["messageId"]
+                        || !crate::chats::turn_held(db, &replay_chat, &current)?
+                        || crate::chats::turn_returned(db, &resumed)?
                     {
                         return Err(replay_unavailable());
                     }
