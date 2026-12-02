@@ -382,8 +382,8 @@ impl Db<'_> {
     }
 
     /// Conversation cards need lifecycle/display fields, never the frozen prompt,
-    /// skill sources or other execution inputs in the snapshot. The turn's plan
-    /// boundary stays, so plan decisions read the same values as the full run.
+    /// skill sources or other execution inputs in the snapshot. Keep the plan and
+    /// agent settings used to decide whether pending steering fits the turn.
     pub(crate) fn conversation_run(&self, id: &str) -> Result<Option<Value>> {
         let mut run = self.json_rows(
             "SELECT json_object(
@@ -391,7 +391,12 @@ impl Db<'_> {
                 'sessionId',session_id, 'workspaceCleanedAt',workspace_cleaned_at,
                 'recoveryPending',json(CASE WHEN recovery_pending THEN 'true' ELSE 'false' END),
                 'accountWaitReason',account_wait_reason, 'accountRequired',account_required,
-                'snapshot',json_object('agent',json_object('provider',provider)),
+                'snapshot',json_object('agent',json_object(
+                    'provider',provider,
+                    'model',json_extract(snapshot,'$.agent.model'),
+                    'reasoning',json_extract(snapshot,'$.agent.reasoning'),
+                    'speed',json_extract(snapshot,'$.agent.speed')
+                )),
                 'contextUsage',json(boundary -> '$.contextUsage'),
                 'outcome',json(boundary -> '$.outcome'),
                 'environmentState',json(boundary -> '$.environmentState'),

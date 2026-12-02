@@ -1588,7 +1588,9 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                             "attachments": [],
                         },
                         "storage": { "mode": "native", "storage": "local-directory-v1" },
-                        "snapshot": { "agent": { "provider": "codex" } },
+                        "snapshot": { "agent": {
+                            "provider": "codex", "model": "gpt-5.4", "reasoning": "high", "speed": "fast",
+                        } },
                     }),
                     None,
                 )?;
@@ -1671,6 +1673,26 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 assert!(conversation_view(db, conversation(db, "chat")?)?.can_request_new_session);
                 assert!(crate::conversation_lifecycle::request_new_session(db, "chat").is_ok());
                 db.0.execute_batch("ROLLBACK TO stale_settlement; RELEASE stale_settlement")?;
+
+                db.0.execute_batch("SAVEPOINT legacy_steering")?;
+                db.put_message(&json!({
+                    "id": "legacy-steering", "chatId": "chat", "text": "Possibly delivered",
+                    "status": "queued", "mode": "steer", "createdAt": 1,
+                    "provider": "codex", "model": "gpt-5.4", "reasoning": "high", "speed": "fast",
+                }))?;
+                crate::conversation_writers::record_message(
+                    db,
+                    "chat",
+                    "legacy-steering",
+                    &crate::conversation_writers::EntryWriter::Person("alice".into()),
+                )?;
+                db.set(&settled_key(&run), &run["finishedAt"], None)?;
+                assert!(crate::conversation_lifecycle::request_new_session(db, "chat")
+                    .unwrap_err().is_conflict());
+                assert_eq!(list(db)?[0]["canRequestNewSession"], false);
+                settle_turn(db, "chat", &run)?;
+                assert_eq!(list(db)?[0]["canRequestNewSession"], true);
+                db.0.execute_batch("ROLLBACK TO legacy_steering; RELEASE legacy_steering")?;
 
                 db.put_message(&json!({
                     "id": "earlier", "chatId": "chat", "text": "Earlier conversation input",
