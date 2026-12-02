@@ -225,13 +225,28 @@ impl Controller {
         if !matches!(self.file(id, "active").try_exists(), Ok(false)) {
             return false;
         }
-        let Ok(plan) = self.plan(id).await else {
+        // The stored plan binds this attempt and workspace. Its staged
+        // imports can disappear after a failed launch without changing
+        // whether this attempt published a generation.
+        let Ok(plan) = read_native_plan(&self.data, id).await else {
             return false;
         };
         let Some(required) = plan["requireRetainedWorkspaceAttempt"].as_str() else {
             return false;
         };
         let run = text(&plan, "runId");
+        if plan["id"] != id
+            || plan["backend"] != "native"
+            || plan["nodeLeaseRequired"] != true
+            || plan["resumeWorkspace"] != true
+            || plan.get("command").is_some()
+            || uuid(run).is_err()
+            || uuid(required).is_err()
+            || required == id
+        {
+            return false;
+        }
+
         match tokio::fs::read_to_string(self.file(id, "run")).await {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Ok(owner) if owner == run => {

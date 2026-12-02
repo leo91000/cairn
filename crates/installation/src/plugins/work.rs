@@ -911,10 +911,16 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             .transpose()?
             .flatten()
             .is_some();
-        let awaiting_turn = (chat["paused"] != true || recorded_inventory_wait)
-            && run
-                .as_ref()
-                .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
+        // A follow-up already admitted before the failure has no inventory
+        // record. It still has its own reply deadline while the queue is paused.
+        let unresolved_native_session = run
+            .as_ref()
+            .is_some_and(crate::conversation_lifecycle::retained_codex_session_lookup_failed);
+        let awaiting_turn =
+            (chat["paused"] != true || recorded_inventory_wait || unresolved_native_session)
+                && run
+                    .as_ref()
+                    .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
         if (awaiting_turn || restart_holds_delivery(db, &chat, run.as_ref(), &delivery.id)?)
             && delivery_message_pending(db, delivery)?
         {
@@ -1560,6 +1566,12 @@ mod tests {
                     &run["finishedAt"],
                     None,
                 )?;
+                assert!(!crate::conversation_lifecycle::can_request_new_session(
+                    db,
+                    &chat,
+                    Some(&run)
+                )?);
+                crate::chats::settle_unconfirmed_retained_input(db, &chat.id, &run)?;
                 assert!(crate::conversation_lifecycle::can_request_new_session(
                     db,
                     &chat,
@@ -1598,6 +1610,11 @@ mod tests {
                 row["paused"] = true.into();
                 db.save_conversation_boundary(&row)?;
                 db.update_run_boundary(&run, &json!({"chatExecution": {"messageId": message}}))?;
+                // Model a subsequent guarded launch with queued input.
+                db.0.execute(
+                    "UPDATE chat_messages SET status='queued' WHERE chat_id=? AND id=?",
+                    rusqlite::params![chat, message],
+                )?;
                 crate::worker::checkpoint::RunCheckpoint {
                     launched: Some(true),
                     launched_turn: Some(message),
@@ -1886,6 +1903,24 @@ mod tests {
                         &message
                     )?);
                     assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                    // A follow-up admitted before the failed turn has no explicit inventory record.
+                    db.delete(&key)?;
+                    assert!(!restart_holds_delivery(
+                        db, &db.conversation_boundary(&queue_chat)?.unwrap(), Some(&run), &message,
+                    )?);
+                    assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+
+                    db.set(&key, &wait, None)?;
+                    let expiration = crate::environment_expiration::Expiration::new(
+                        cairn_contracts::EnvironmentExpirationCause::Inactivity,
+                    );
+                    assert!(crate::environment_expiration::request_in(db, &run_id, &expiration, true)?);
+                    let retired = db.run(&run_id)?.unwrap();
+                    let chat = db.conversation_boundary(&queue_chat)?.unwrap();
+                    assert_eq!(retired["retiredRestartPaused"], true);
+                    assert_eq!(chat["paused"], true);
+                    assert!(restart_holds_plugin_queue(db, &chat)?);
+                    assert!(crate::chats::next_queued(db, &queue_chat)?.is_none());
                     db.0.execute_batch("ROLLBACK TO legacy_inventory; RELEASE legacy_inventory")?;
 
                     db.0.execute_batch("SAVEPOINT verified_inventory")?;

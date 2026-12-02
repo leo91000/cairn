@@ -1007,6 +1007,84 @@ async fn resume_releases_later_input_without_replaying_an_unconfirmed_retained_c
 }
 
 #[tokio::test]
+async fn initial_native_codex_session_failure_settles_claimed_input_before_confirmation() {
+    use crate::conversation_writers::{EntryWriter, record_message};
+
+    for initial_status in ["sending", "delivered"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(move |db| {
+                let run = db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "failed",
+                        "finishedAt": 900, "executionBackend": "native", "nodeId": "native-node",
+                        "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
+                        "chatExecution": {"messageId": "initial"},
+                        "snapshot": {"agent": {"provider": "codex"}},
+                    }),
+                    None,
+                )?;
+                db.save_checkpoint_boundary(
+                    "run",
+                    &json!({"launched": true, "launchedTurn": "initial"}),
+                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run", "agentId": "agent", "paused": false,
+                }))?;
+                for (id, status, created_at) in [
+                    ("initial", initial_status, 50),
+                    ("steering", "sending", 60),
+                    ("unclaimed", "queued", 65),
+                ] {
+                    db.put_message(&json!({
+                        "id": id, "chatId": "chat", "text": id, "status": status,
+                        "createdAt": created_at,
+                    }))?;
+                    record_message(db, "chat", id, &EntryWriter::Person("alice".into()))?;
+                }
+                db.save_question(&serde_json::from_value(json!({
+                    "id": "question", "chatId": "chat", "runId": "run",
+                    "status": "answering", "blocking": true, "messageId": "answer",
+                    "fields": [{"id": "field", "title": "Test question"}],
+                }))?)?;
+                db.put_message(&json!({
+                    "id": "answer", "chatId": "chat", "questionId": "question",
+                    "text": "Claimed reply", "mode": "steer", "status": "sending", "createdAt": 70,
+                }))?;
+                if initial_status == "delivered" {
+                    // Startup uncertainty can be discovered after an earlier settlement.
+                    db.set(&settled_key(&run), &run["finishedAt"], None)?;
+                }
+                settle_turn(db, "chat", &run)?;
+                let status = |id| Ok::<_, Error>(find_message(db, "chat", id)?.unwrap().status);
+                assert_eq!(status("steering")?, MessageStatus::Cancelled);
+                assert_eq!(db.kv(&returned_key("steering"))?, Some(json!("alice")));
+                assert_eq!(status("answer")?, MessageStatus::Cancelled);
+                let question = find_question(db, "chat", "question")?.unwrap();
+                assert_eq!(question.status, QuestionStatus::Cancelled);
+                assert!(!question.blocking);
+                assert_eq!(
+                    status("initial")?,
+                    if initial_status == "sending" {
+                        MessageStatus::Cancelled
+                    } else {
+                        MessageStatus::Delivered
+                    },
+                );
+                assert_eq!(status("unclaimed")?, MessageStatus::Queued);
+                assert!(settled(db, &run)?);
+                assert!(conversation(db, "chat")?.paused);
+                assert!(next_queued(db, "chat")?.is_none());
+                assert!(!conversation(db, "chat")?.session_restart_requested);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn an_unknown_paid_retry_cannot_switch_engines_while_waiting_for_an_account() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
@@ -1612,11 +1690,16 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                     Some(&run)
                 )?);
                 settle_turn(db, "chat", &run)?;
-                assert_eq!(db.kv(&returned_key("unsent"))?, Some(json!("alice")));
+                assert!(db.kv(&returned_key("unsent"))?.is_none());
                 assert_eq!(
-                    find_message(db, "chat", "earlier")?.unwrap().status,
+                    find_message(db, "chat", "unsent")?.unwrap().status,
                     MessageStatus::Queued
                 );
+                assert_eq!(
+                    find_message(db, "chat", "earlier")?.unwrap().status,
+                    MessageStatus::Cancelled
+                );
+                assert_eq!(db.kv(&returned_key("earlier"))?, Some(json!("alice")));
                 let mut interrupted = run.clone();
                 interrupted["error"] = "The start connection was interrupted.".into();
                 assert!(!crate::conversation_lifecycle::can_request_new_session(

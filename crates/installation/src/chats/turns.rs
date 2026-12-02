@@ -299,17 +299,21 @@ pub(crate) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
     if db.kv(&settled_key(run))?.as_ref() != Some(&run["finishedAt"]) {
         return Ok(false);
     }
-    // A prior settlement may have held input whose guarded startup outcome
-    // is now unconfirmed. Return it before unpausing or selecting more work.
+    // Recheck the disposition if startup uncertainty was learned after
+    // settlement. Steering can still be sending after the turn's own input
+    // has been acknowledged.
     if RunCheckpoint::retained_codex_replay_refused_in(db, run)?
         && let Some(chat) = db.conversation_for_run(text(run, "id"))?
-        && let Some(message) = run["chatExecution"]["messageId"].as_str()
-        && find_message(db, &chat.id, message)?.is_some_and(|message| {
-            matches!(
-                message.status,
-                MessageStatus::Queued | MessageStatus::Sending
-            )
-        })
+        && db
+            .0
+            .prepare_cached(
+                "SELECT 1 FROM chat_messages WHERE chat_id=?1
+                 AND (status='sending' OR (id=?2 AND status='queued'))",
+            )?
+            .exists(rusqlite::params![
+                chat.id,
+                run["chatExecution"]["messageId"].as_str()
+            ])?
     {
         return Ok(false);
     }

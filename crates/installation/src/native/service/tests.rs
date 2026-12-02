@@ -3398,6 +3398,11 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
     );
 
     assert_eq!(controller.stopped_result(&attempt).await, json!({}));
+    assert!(controller.plan(&attempt).await.is_ok());
+    tokio::fs::remove_dir(&home).await.unwrap();
+    assert!(controller.plan(&attempt).await.is_err());
+    // The failed import no longer qualifies a launch. The durably stopped,
+    // unpublished attempt still has exact plan and workspace identities.
     atomic_write(&controller.file(&attempt, "stopped"), b"1")
         .await
         .unwrap();

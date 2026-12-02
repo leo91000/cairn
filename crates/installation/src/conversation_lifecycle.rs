@@ -806,6 +806,28 @@ pub(crate) fn queued_plugin_inventory_wait_open(
     }))
 }
 
+pub(crate) fn queued_plugin_inventory_pause(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+) -> Result<bool> {
+    let Some(wait) = pending_plugin_inventory(db, chat_id)?
+        .filter(|wait| wait.matches(run) && wait.deadline_at <= now())
+    else {
+        return Ok(false);
+    };
+    for id in wait.message_ids {
+        if db
+            .conversation_message(chat_id, &id)?
+            .as_ref()
+            .is_some_and(message_is_pending)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn clear_queued_plugin_inventory_wait(db: &Db<'_>, chat_id: &str) -> Result<()> {
     db.delete(&queued_plugin_inventory_key(chat_id))
 }
@@ -960,32 +982,38 @@ pub(crate) const UNCONFIRMED_RETAINED_INPUT: &str =
 
 const NATIVE_SESSION_UNCONFIRMED: &str = "Native controller interrupted execution. Working files were preserved, but no resumable agent session was confirmed.";
 
-fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {
-    if !matches!(
+fn retained_codex_workspace_candidate(run: &Value) -> bool {
+    matches!(
         RunStatus::of(run),
         Some(RunStatus::Failed | RunStatus::Interrupted)
-    ) || run["snapshot"]["agent"]["provider"] != "codex"
-        || !run["sessionId"].is_null()
-        || run["executionBackend"] != "native"
-        || crate::nodes::owner_node(run) == crate::nodes::LOCAL_NODE_ID
-        || !run["restoredAt"].is_null()
-        || !run["environmentState"].is_null()
-        || !run["workspaceCleanedAt"].is_null()
-    {
-        return Ok(false);
-    }
-    let error = run["error"].as_str();
-    if run["status"] == RunStatus::Failed
+    ) && run["snapshot"]["agent"]["provider"] == "codex"
+        && run["sessionId"].is_null()
+        && run["executionBackend"] == "native"
+        && crate::nodes::owner_node(run) != crate::nodes::LOCAL_NODE_ID
+        && run["restoredAt"].is_null()
+        && run["environmentState"].is_null()
+        && run["workspaceCleanedAt"].is_null()
+}
+
+pub(crate) fn retained_codex_session_lookup_failed(run: &Value) -> bool {
+    retained_codex_workspace_candidate(run)
+        && run["status"] == RunStatus::Failed
         && matches!(
-            error,
+            run["error"].as_str(),
             Some(
                 crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
                     | crate::coding_agent::SAVED_CODEX_SESSION_UNVERIFIED
                     | NATIVE_SESSION_UNCONFIRMED
             )
         )
-    {
+}
+
+fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {
+    if retained_codex_session_lookup_failed(run) {
         return Ok(true);
+    }
+    if !retained_codex_workspace_candidate(run) {
+        return Ok(false);
     }
     let saved = crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "id"))?;
     Ok(saved.is_some_and(|saved| {

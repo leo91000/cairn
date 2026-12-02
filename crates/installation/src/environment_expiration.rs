@@ -844,9 +844,15 @@ pub(crate) fn request_in(
                 .is_some_and(|checkpoint| checkpoint.required_native_workspace_node.is_some()));
     crate::chats::questions::close_open(db, run_id)?;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
-        if chat.paused && db.retained_plugin_offer_pause(&chat.id, &run)? == Some(true) {
+        if chat.paused
+            && (db.retained_plugin_offer_pause(&chat.id, &run)? == Some(true)
+                || crate::conversation_lifecycle::queued_plugin_inventory_pause(
+                    db, &chat.id, &run,
+                )?)
+        {
             retains_restart_pause = true;
             db.clear_retained_plugin_offer(&chat.id)?;
+            crate::conversation_lifecycle::clear_queued_plugin_inventory_wait(db, &chat.id)?;
         }
         chat.environment_state = Some(ConversationEnvironmentState::Expired);
         chat.environment_expired_at = Some(expired_at);

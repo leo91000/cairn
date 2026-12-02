@@ -644,7 +644,9 @@ impl RunCheckpoint {
         let guarded_workspace = self.required_native_workspace_node.is_some()
             && self.required_native_workspace_attempt.is_some();
         Self::is_stopped_retained_codex_run(run)
-            && (confirmed_workspace || guarded_workspace)
+            && (confirmed_workspace
+                || guarded_workspace
+                || crate::conversation_lifecycle::retained_codex_session_lookup_failed(run))
             && self.launched()
             && self.start_rejected != Some(true)
             && run["chatExecution"]["messageId"]
