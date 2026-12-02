@@ -778,6 +778,13 @@ fn delivery_message_pending(db: &Db<'_>, delivery: &Delivery) -> Result<bool> {
         .exists(rusqlite::params![delivery.chat_id, delivery.id])?)
 }
 
+fn delivery_can_restart(db: &Db<'_>, delivery: &Delivery, run: Option<&Value>) -> Result<bool> {
+    let Some(run) = run.filter(|run| run["chatExecution"]["messageId"] == delivery.id) else {
+        return Ok(false);
+    };
+    crate::conversation_lifecycle::retained_codex_restart_candidate(db, run)
+}
+
 /// How long an account wait lasts before a failed turn answers the person.
 const ACCOUNT_WAIT_REPLY_MS: i64 = 2 * 60_000;
 
@@ -804,7 +811,9 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         let awaiting_turn = run
             .as_ref()
             .is_none_or(|run| run["chatExecution"]["messageId"] != delivery.id);
-        if (awaiting_turn || restart_holds_plugin_queue(db, &chat)?)
+        if (awaiting_turn
+            || restart_holds_plugin_queue(db, &chat)?
+            || delivery_can_restart(db, delivery, run.as_ref())?)
             && delivery_message_pending(db, delivery)?
         {
             return Ok(Turn::Waiting);
@@ -1088,10 +1097,14 @@ pub(super) async fn finish_expired(s: &Service, id: &str, cutoff: i64) -> Result
             }
             if let Some(chat) = db.conversation_boundary(&delivery.chat_id)?
                 && crate::conversation_lifecycle::is_active(&chat)
-                && restart_holds_plugin_queue(db, &chat)?
                 && delivery_message_pending(db, &delivery)?
             {
-                return Ok(false);
+                let run = db.run(text(&chat, "runId"))?;
+                if restart_holds_plugin_queue(db, &chat)?
+                    || delivery_can_restart(db, &delivery, run.as_ref())?
+                {
+                    return Ok(false);
+                }
             }
             db.remove_plugin_delivery(&id)?;
             db.finish_plugin_activity(&id, cairn_contracts::PluginActivityStatus::Failed)?;
@@ -1182,6 +1195,8 @@ mod tests {
                 db.add_run_fixture(
                     &json!({
                         "id": run, "taskId": chat, "status": "failed", "trigger": "chat",
+                        "nodeId": id(), "executionBackend": "native",
+                        "snapshot": {"agent": {"provider": "codex"}},
                         "createdAt": 1, "finishedAt": 1,
                     }),
                     None,
@@ -1256,6 +1271,23 @@ mod tests {
                             turn(db, &connection, &delivery)?,
                             Turn::Stopped { failed: true }
                         ));
+                        db.change_run(
+                            &run,
+                            crate::runs::RunChanges {
+                                error: Some(Some(
+                                    crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE.to_owned(),
+                                )),
+                                ..Default::default()
+                            },
+                        )?;
+                        assert!(matches!(turn(db, &connection, &delivery)?, Turn::Waiting));
+                        db.change_run(
+                            &run,
+                            crate::runs::RunChanges {
+                                error: Some(None),
+                                ..Default::default()
+                            },
+                        )?;
                     }
                     Ok(())
                 })

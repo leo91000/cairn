@@ -1436,6 +1436,26 @@ async fn fresh_codex_session_keeps_the_retained_native_workspace_after_lookup_fa
                 )?);
                 settle_turn(db, "chat", &run)?;
                 assert_eq!(db.kv(&returned_key("unsent"))?, Some(json!("alice")));
+                let mut interrupted = run.clone();
+                interrupted["error"] = "The start connection was interrupted.".into();
+                assert!(!crate::conversation_lifecycle::can_request_new_session(
+                    db,
+                    &chat,
+                    Some(&interrupted)
+                )?);
+                let original = db.checkpoint_boundary("run")?.unwrap();
+                let mut rejected = original.clone();
+                rejected["requiredNativeWorkspaceNode"] = json!(node_id);
+                rejected["requiredNativeWorkspaceAttempt"] = json!(attempt);
+                rejected["startRejected"] = true.into();
+                rejected["retainedWorkspaceRefused"] = true.into();
+                db.save_checkpoint_boundary("run", &rejected)?;
+                assert!(crate::conversation_lifecycle::can_request_new_session(
+                    db,
+                    &chat,
+                    Some(&interrupted)
+                )?);
+                db.save_checkpoint_boundary("run", &original)?;
                 db.event(
                     "run",
                     &EventKind::ChatUser,

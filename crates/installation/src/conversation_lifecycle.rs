@@ -696,7 +696,7 @@ fn session_restart(
     {
         return Ok(Some(SessionRestart::Restored));
     }
-    if !missing_enrolled_codex_session(run)
+    if !retained_codex_restart_candidate(db, run)?
         || run["recoveryPending"] == true
         || (db.has_pending_messages(&chat.id)? && !crate::chats::settled(db, run)?)
     {
@@ -731,16 +731,32 @@ fn session_restart(
     }))
 }
 
-fn missing_enrolled_codex_session(run: &Value) -> bool {
-    run["status"] == RunStatus::Failed
-        && run["snapshot"]["agent"]["provider"] == "codex"
+pub(crate) fn retained_codex_restart_candidate(db: &Db<'_>, run: &Value) -> Result<bool> {
+    if !matches!(
+        RunStatus::of(run),
+        Some(RunStatus::Failed | RunStatus::Interrupted)
+    ) || run["snapshot"]["agent"]["provider"] != "codex"
+        || !run["sessionId"].is_null()
+        || run["executionBackend"] != "native"
+        || crate::nodes::owner_node(run) == crate::nodes::LOCAL_NODE_ID
+        || !run["restoredAt"].is_null()
+        || !run["environmentState"].is_null()
+        || !run["workspaceCleanedAt"].is_null()
+    {
+        return Ok(false);
+    }
+    if run["status"] == RunStatus::Failed
         && run["error"] == crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
-        && run["sessionId"].is_null()
-        && run["executionBackend"] == "native"
-        && crate::nodes::owner_node(run) != crate::nodes::LOCAL_NODE_ID
-        && run["restoredAt"].is_null()
-        && run["environmentState"].is_null()
-        && run["workspaceCleanedAt"].is_null()
+    {
+        return Ok(true);
+    }
+    let saved = crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "id"))?;
+    Ok(saved.is_some_and(|saved| {
+        saved.required_native_workspace_node.as_deref() == Some(crate::nodes::owner_node(run))
+            && saved.required_native_workspace_attempt.is_some()
+            && saved.start_rejected == Some(true)
+            && saved.retained_workspace_refused == Some(true)
+    }))
 }
 
 pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {

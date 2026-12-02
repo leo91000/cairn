@@ -663,7 +663,12 @@ impl Execution<'_> {
         if workspace.prepared["backend"] == "native"
             && (controller_turn.is_some() || retained_before_contact)
         {
-            relay_env.insert(crate::runner::MANAGED_NATIVE_RUN_ENV.into(), "1".into());
+            let mode = if retained_before_contact {
+                crate::runner::RETAINED_NATIVE_START_MODE
+            } else {
+                "1"
+            };
+            relay_env.insert(crate::runner::MANAGED_NATIVE_RUN_ENV.into(), mode.into());
         }
         if codex_turn.is_some() {
             relay_env.insert(crate::runner::MANAGED_CODEX_RUN_ENV.into(), self.id.clone());

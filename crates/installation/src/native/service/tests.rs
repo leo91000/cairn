@@ -3367,6 +3367,28 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
         tokio::fs::read(journal).await.unwrap(),
         b"unreadable journal"
     );
+
+    let path = format!("/runs/{attempt}");
+    for admitted in [false, true] {
+        if admitted {
+            atomic_write(&controller.file(&attempt, "run"), run.as_bytes())
+                .await
+                .unwrap();
+        }
+        let mut stop = request(&path, &Value::Null);
+        *stop.method_mut() = axum::http::Method::DELETE;
+        let result = handler(State(controller.clone()), stop).await.unwrap();
+        let result: Value = serde_json::from_slice(
+            &axum::body::to_bytes(result.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            result["NativeStartFenced"]["attemptId"].as_str(),
+            (!admitted).then_some(attempt.as_str())
+        );
+    }
 }
 
 #[tokio::test]

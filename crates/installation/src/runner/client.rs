@@ -40,6 +40,14 @@ pub(crate) const CODEX_CLOSE_WAIT_QUERY: &str = "observe=codex-close";
 pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
 pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
 pub(crate) const MANAGED_NATIVE_RUN_ENV: &str = "CAIRN_MANAGED_NATIVE_RUN";
+pub(crate) const RETAINED_NATIVE_START_MODE: &str = "retained";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupMode {
+    Ordinary,
+    Native,
+    RetainedNative,
+}
 
 struct Controller {
     http: reqwest::Client,
@@ -111,7 +119,7 @@ fn startup_rejection(
 impl Controller {
     async fn start(
         &self,
-        managed_native: bool,
+        mode: StartupMode,
         events: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> Result<()> {
         let mut response = self
@@ -146,9 +154,9 @@ impl Controller {
             let (message, capacity_rejection) = startup_rejection(status, reason, native_refusal);
             let message = run_output::redact(&message, std::slice::from_ref(&self.token));
 
-            // A relay can lose the response after the native controller accepted
-            // the start. Only a canonical native refusal can undo possible contact.
-            if !managed_native || native_refusal || retained_refusal {
+            // A relay can lose the response after the controller accepted the
+            // start. A retained launch needs definitive proof to undo contact.
+            if mode != StartupMode::RetainedNative || native_refusal || retained_refusal {
                 let event = json!({
                     "type": "runner.start_rejected",
                     "message": message,
@@ -197,11 +205,15 @@ impl Controller {
     }
 
     async fn run(&self) -> Result<i32> {
-        let managed_native = std::env::var(MANAGED_NATIVE_RUN_ENV).is_ok_and(|value| value == "1");
+        let mode = match std::env::var(MANAGED_NATIVE_RUN_ENV).as_deref() {
+            Ok("1") => StartupMode::Native,
+            Ok(RETAINED_NATIVE_START_MODE) => StartupMode::RetainedNative,
+            _ => StartupMode::Ordinary,
+        };
         if let Ok(turn) = std::env::var("CAIRN_PROVIDER_TURN") {
-            return self.run_turn(&turn, managed_native).await;
+            return self.run_turn(&turn, mode).await;
         }
-        self.start(managed_native, &mut tokio::io::stdout()).await?;
+        self.start(mode, &mut tokio::io::stdout()).await?;
         let output = self.output();
         let (output, status) = collect_completion(output, self.wait()).await;
         if let Err(error) = output {
@@ -236,11 +248,13 @@ impl Controller {
         }
     }
 
-    async fn run_turn(&self, turn: &str, native: bool) -> Result<i32> {
+    async fn run_turn(&self, turn: &str, mode: StartupMode) -> Result<i32> {
         uuid(turn)?;
-        self.start(native, &mut tokio::io::stdout()).await?;
+        self.start(mode, &mut tokio::io::stdout()).await?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
-        let offset = self.wait_for_turn_start(&start_url, native).await?;
+        let offset = self
+            .wait_for_turn_start(&start_url, mode != StartupMode::Ordinary)
+            .await?;
         // Keep collecting output while completion is pending. A provider can
         // remain active arbitrarily long; waiting for its receipt first would
         // hide tool activity and progress from the conversation.
@@ -1651,6 +1665,15 @@ mod physical_result_tests {
                 post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "VM controller unavailable") }),
             )
             .route(
+                "/exclusive",
+                post(|| async {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": "Exclusive execution is active." })),
+                    )
+                }),
+            )
+            .route(
                 "/capacity",
                 post(|| async {
                     (
@@ -1676,11 +1699,13 @@ mod physical_result_tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        for (path, native, expected) in [
-            ("uncertain", true, None),
-            ("uncertain", false, Some((false, false))),
-            ("capacity", true, Some((true, false))),
-            ("retained", true, Some((false, true))),
+        for (path, mode, expected) in [
+            ("uncertain", StartupMode::RetainedNative, None),
+            ("uncertain", StartupMode::Ordinary, Some((false, false))),
+            ("exclusive", StartupMode::Native, Some((false, false))),
+            ("exclusive", StartupMode::RetainedNative, None),
+            ("capacity", StartupMode::RetainedNative, Some((true, false))),
+            ("retained", StartupMode::RetainedNative, Some((false, true))),
         ] {
             let controller = Controller {
                 http: reqwest::Client::new(),
@@ -1690,7 +1715,7 @@ mod physical_result_tests {
             let mut events = Vec::new();
             assert!(
                 controller
-                    .start(native, &mut events)
+                    .start(mode, &mut events)
                     .await
                     .unwrap_err()
                     .is_unavailable()
@@ -1733,7 +1758,7 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
         let turn = crate::config::id();
-        let run = controller.run_turn(&turn, false);
+        let run = controller.run_turn(&turn, StartupMode::Ordinary);
         tokio::pin!(run);
         tokio::select! {
             () = request_received.notified() => {}
@@ -1823,7 +1848,7 @@ mod physical_result_tests {
         };
 
         controller
-            .start(false, &mut tokio::io::sink())
+            .start(StartupMode::Ordinary, &mut tokio::io::sink())
             .await
             .unwrap();
         let url = format!("{}/turn/{}/start", controller.url, crate::config::id());
@@ -2094,7 +2119,7 @@ mod physical_result_tests {
                 }
             }
         });
-        let run = controller.run_turn(&turn, true);
+        let run = controller.run_turn(&turn, StartupMode::Native);
         tokio::pin!(run);
         let result = loop {
             tokio::select! {
@@ -2295,8 +2320,11 @@ mod physical_result_tests {
                 });
             }
         });
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn, false)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            controller.run_turn(&turn, StartupMode::Ordinary),
+        )
+        .await;
         server.abort();
 
         assert_eq!(start_requests.load(Ordering::SeqCst), 1);
@@ -2691,8 +2719,11 @@ mod physical_result_tests {
             token: "fixture".into(),
         };
         let turn = crate::config::id();
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn, false)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            controller.run_turn(&turn, StartupMode::Ordinary),
+        )
+        .await;
         server.abort();
 
         assert!(result.unwrap().unwrap_err().is_unavailable());

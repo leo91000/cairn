@@ -344,6 +344,7 @@ async fn fence_attempt_authorized(
     let isolated =
         run["isolated"] == true || checkpoint.as_ref().is_some_and(RunCheckpoint::isolated);
     let mut confirmed_native_flush = false;
+    let mut confirmed_unstarted = false;
     if isolated {
         let attempt = expected
             .and_then(RunCheckpoint::runner_id)
@@ -403,7 +404,11 @@ async fn fence_attempt_authorized(
             }
         };
         confirmed_native_flush = may_defer && matches!(cleanup, FencedCleanup::FlushedNative);
-        if !matches!(cleanup, FencedCleanup::Clear | FencedCleanup::FlushedNative) {
+        confirmed_unstarted = matches!(cleanup, FencedCleanup::UnstartedNative);
+        if !matches!(
+            cleanup,
+            FencedCleanup::Clear | FencedCleanup::FlushedNative | FencedCleanup::UnstartedNative
+        ) {
             if matches!(cleanup, FencedCleanup::Deferred(_)) {
                 authorize.recheck().await?;
             }
@@ -431,7 +436,9 @@ async fn fence_attempt_authorized(
                         return Ok(None);
                     }
                     let cleanup = match cleanup {
-                        FencedCleanup::Clear | FencedCleanup::FlushedNative => return Ok(None),
+                        FencedCleanup::Clear
+                        | FencedCleanup::FlushedNative
+                        | FencedCleanup::UnstartedNative => return Ok(None),
                         FencedCleanup::Failed(result) => result,
                         FencedCleanup::Deferred(pending) => {
                             let state = db.run_state(&id)?;
@@ -529,6 +536,15 @@ async fn fence_attempt_authorized(
                 saved.process = None;
                 if confirmed_native_flush {
                     saved.native_flushed_attempt = expected.clone();
+                }
+                if confirmed_unstarted
+                    && saved.required_native_workspace_node.is_some()
+                    && saved.start_rejected != Some(true)
+                {
+                    saved.start_rejected = Some(true);
+                    saved.retained_workspace_refused = Some(true);
+                    saved.launched_turn = saved.launched_turn_before.take();
+                    saved.launched = Some(saved.launched_turn.is_some());
                 }
                 saved.store_in(db, &id)?;
             }
@@ -631,6 +647,7 @@ impl PendingNativeCleanup {
 enum FencedCleanup {
     Clear,
     FlushedNative,
+    UnstartedNative,
     Failed(crate::runner::ControllerResult),
     Deferred(PendingNativeCleanup),
 }
@@ -781,6 +798,9 @@ async fn fence_runner(
         Ok(response) if response.status().is_success() => {
             let mut status_protocol = None;
             if let Ok(value) = response.json::<Value>().await {
+                if value["NativeStartFenced"]["attemptId"].as_str() == Some(attempt) {
+                    return Ok(FencedCleanup::UnstartedNative);
+                }
                 cleanup = crate::runner::client_cleanup_result(&value, attempt);
                 if may_defer
                     && cleanup.is_none()
