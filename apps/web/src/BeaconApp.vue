@@ -887,7 +887,7 @@ onMounted(async () => {
           v-if="installationSubdomains && centralAccount"
           size="small"
           :disabled="busy || methodBusy || state.redirecting"
-          @click="openInstallation(installation)"
+          @click="accountReturnUrl ? navigateInstallation(installation, accountReturnUrl) : openInstallation(installation)"
         >
           Back to installation
         </UiButton>

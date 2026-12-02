@@ -40,6 +40,7 @@ import {
   Plus,
 } from '../icons'
 import { installationKey } from '../installation-context'
+import { pendingPhoneSectionFocus } from '../settings-paths'
 import { iconButton } from '../ui'
 
 const route = useRoute()
@@ -51,7 +52,21 @@ const section = computed(() => String(route.params.section || ''))
 const phoneQuery = window.matchMedia('(width <= 640px)')
 const phone = ref(phoneQuery.matches)
 const onPhone = () => phone.value = phoneQuery.matches
-onMounted(() => phoneQuery.addEventListener('change', onPhone))
+const sectionList = ref<HTMLElement>()
+onMounted(async () => {
+  phoneQuery.addEventListener('change', onPhone)
+  if (section.value)
+    return
+  const targetSection = pendingPhoneSectionFocus.get(router)
+  pendingPhoneSectionFocus.delete(router)
+  if (!phone.value || !targetSection)
+    return
+
+  await nextTick()
+  const link = sectionList.value?.querySelector<HTMLAnchorElement>(`nav[aria-label="Settings sections"] a[href$="/settings/${targetSection}"]`)
+  link?.focus({ preventScroll: true })
+  link?.scrollIntoView({ block: 'nearest' })
+})
 onBeforeUnmount(() => phoneQuery.removeEventListener('change', onPhone))
 // Once a panel has mounted (e.g., an active email sign-in challenge), keep it mounted across width resizes.
 const panelInitialized = ref(Boolean(section.value || !phone.value))
@@ -106,6 +121,7 @@ watch(installationSettingsAvailable, (available) => {
 
 // Return to the section list this screen was opened from; a deep link has no such entry.
 function backToSettings() {
+  pendingPhoneSectionFocus.set(router, section.value)
   if (router.options.history.state.back === '/settings')
     router.back()
   else
@@ -152,14 +168,16 @@ async function copy(value: string) {
 <template>
   <div class="page-heading flex items-center justify-between gap-5 mb-[27px] phone:gap-2.5 phone:flex-wrap phone:mb-[21px]">
     <div>
-      <h1>Settings</h1>
+      <h1 tabindex="-1" class="focus:outline-none">
+        Settings
+      </h1>
     </div>
   </div>
   <UiAlert v-if="error">
     {{ error }}
   </UiAlert>
   <!-- Wide screens list the sections in the settings sidebar; on phones bare /settings is that list. -->
-  <div class="grid min-w-0 grid-cols-1">
+  <div ref="sectionList" class="grid min-w-0 grid-cols-1">
     <SettingsNav v-if="!section && phone" variant="page" class="grid" />
     <section
       v-if="!section && phone"

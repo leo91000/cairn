@@ -83,3 +83,35 @@ it('restores a workspace return from history when session storage is full', asyn
   expect(reloaded.storedWorkspacePath('account', 'installation')).toBeUndefined()
   expect(history.state).toEqual({ position: 2 })
 })
+
+it('prefers the latest workspace return as session storage fills and recovers', async () => {
+  const current = 'https://quiet-cedar-1234abcd.cairn.test/'
+  const links = await location('https://cairn.test', current)
+  const history = {
+    state: { position: 2 },
+    replaceState(state: { position: number }) {
+      this.state = state
+    },
+  }
+  vi.stubGlobal('window', { location: new URL(current), history })
+  const storage = new Map<string, string>()
+  const setItem = vi.fn((key: string, value: string) => {
+    storage.set(key, value)
+  })
+  vi.stubGlobal('sessionStorage', { getItem: (key: string) => storage.get(key) ?? null, setItem })
+
+  expect(links.rememberWorkspacePath('/')).toBe(true)
+  setItem.mockImplementationOnce(() => {
+    throw new DOMException('Storage full', 'QuotaExceededError')
+  })
+  expect(links.rememberWorkspacePath('/rules')).toBe(false)
+  expect(history.state).toEqual({
+    position: 2,
+    cairnWorkspaceReturn: { accountId: 'local', installationId: 'local', path: '/rules' },
+  })
+  expect(links.storedWorkspacePath()).toBe('/rules')
+
+  expect(links.rememberWorkspacePath('/chats/1')).toBe(true)
+  expect(history.state).toEqual({ position: 2 })
+  expect(links.storedWorkspacePath()).toBe('/chats/1')
+})

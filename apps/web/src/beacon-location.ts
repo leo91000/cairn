@@ -57,6 +57,7 @@ export function rememberWorkspacePath(path: string, accountId?: string, installa
   lastWorkspacePath = safe
   try {
     sessionStorage.setItem(workspaceReturnStorageKey(accountId, installationId), safe)
+    clearWorkspaceReturnFallback()
     return true
   }
   catch {}
@@ -79,16 +80,14 @@ export function rememberWorkspacePath(path: string, accountId?: string, installa
 
 export function storedWorkspacePath(accountId?: string, installationId?: string): string | undefined {
   try {
-    const stored = sessionStorage.getItem(workspaceReturnStorageKey(accountId, installationId))
-    if (stored !== null)
-      return normalizeWorkspacePath(stored)
+    const entry = window.history.state?.cairnWorkspaceReturn
+    if (entry?.accountId === (accountId || 'local') && entry.installationId === (installationId || 'local') && typeof entry.path === 'string')
+      return normalizeWorkspacePath(entry.path)
   }
   catch {}
 
   try {
-    const entry = window.history.state?.cairnWorkspaceReturn
-    if (entry?.accountId === (accountId || 'local') && entry.installationId === (installationId || 'local') && typeof entry.path === 'string')
-      return normalizeWorkspacePath(entry.path)
+    return normalizeWorkspacePath(sessionStorage.getItem(workspaceReturnStorageKey(accountId, installationId)))
   }
   catch {}
 }
@@ -100,6 +99,10 @@ export function clearStoredWorkspacePath(accountId?: string, installationId?: st
   }
   catch {}
 
+  clearWorkspaceReturnFallback()
+}
+
+function clearWorkspaceReturnFallback() {
   try {
     const state = window.history.state
     if (state && typeof state === 'object' && 'cairnWorkspaceReturn' in state) {

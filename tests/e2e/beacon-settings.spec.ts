@@ -476,6 +476,32 @@ test('opening Account from scrolled phone Settings resets scroll and focuses Bac
   await expect.poll(() => main.evaluate(el => el.scrollTop)).toBe(0)
 })
 
+test('phone Settings keeps keyboard focus when opening the list and returning from Account', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 })
+  await page.goto(workspacePath('/'))
+  await signIn(page)
+
+  const dock = page.getByRole('navigation', { name: 'Quick navigation' })
+  const settings = dock.getByRole('link', { name: 'Settings', exact: true })
+  await settings.focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeFocused()
+
+  const sections = page.getByRole('navigation', { name: 'Settings sections' })
+  await page.keyboard.press('Tab')
+  await expect(sections.getByRole('link', { name: 'Runs', exact: true })).toBeFocused()
+
+  const account = sections.getByRole('link', { name: 'Account', exact: true })
+  await account.focus()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/settings\/account$/)
+  const back = page.getByRole('button', { name: 'Back to settings', exact: true })
+  await back.focus()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/settings$/)
+  await expect(account).toBeFocused()
+})
+
 test('resizing bare settings across 640 px keeps the account panel mounted', async ({ page }) => {
   await page.setViewportSize({ width: 920, height: 800 })
   await page.goto(workspacePath('/settings'))

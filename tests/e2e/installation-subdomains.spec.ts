@@ -196,6 +196,18 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await expect(composer).toHaveValue(accountDraft)
     await composer.fill('')
 
+    const desktopViewport = page.viewportSize()!
+    await page.setViewportSize({ width: 390, height: 844 })
+    const phoneConversationUrl = `${conversationUrl}?source=account#reply`
+    await page.goto(phoneConversationUrl)
+    await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+    await page.goto(`${hostedOrigin}/settings/account`)
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    expect(new URL(page.url()).origin).toBe(origin)
+    await page.getByRole('button', { name: 'Back to installation', exact: true }).click()
+    await expect(page).toHaveURL(phoneConversationUrl)
+    await page.setViewportSize(desktopViewport)
+
     if (browserName === 'webkit') {
       await signOutFromMenu(page)
       await expect(page).toHaveURL(`${origin}/`)
@@ -227,7 +239,7 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await page.getByRole('button', { name: 'Add Google', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Remove Google subdomain-owner@example.test', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Back to installation', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/`)
+    await expect(page).toHaveURL(phoneConversationUrl)
     await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
     // Opening Settings then Account from a conversation preserves the conversation as Back to Cairn across origins.

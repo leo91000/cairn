@@ -126,8 +126,13 @@ watch(settingsMode, async (entering, was) => {
     return
   settingsEntryFromKeyboard.value = false
   await nextTick()
-  if (sidebarBackLink.value?.getClientRects().length)
+  if (sidebarBackLink.value?.getClientRects().length) {
     sidebarBackLink.value.focus({ preventScroll: true })
+  }
+  else {
+    const heading = mainScroller.value?.querySelector<HTMLElement>('h1[tabindex="-1"]')
+    heading?.focus({ preventScroll: true })
+  }
 })
 
 function followNewConversation(event: MouseEvent) {
@@ -613,7 +618,12 @@ function submitSnooze() {
           :aria-disabled="navigationDisabled ? 'true' : undefined"
           :tabindex="navigationDisabled ? -1 : undefined"
           :aria-description="index === 0 && filBadge ? filBadgeLabel : undefined"
-          @click="(event) => navigationDisabled ? event.preventDefault() : navigate(event)"
+          @keydown.enter="() => { if (item.to === '/settings' && !navigationDisabled) settingsEntryFromKeyboard = true }"
+          @click="(event) => {
+            if (event.detail > 0) settingsEntryFromKeyboard = false;
+            if (navigationDisabled) event.preventDefault();
+            else navigate(event)
+          }"
         >
           <span class="relative flex flex-col items-center gap-0.5">
             <Icon :name="item.icon" :size="20" />
