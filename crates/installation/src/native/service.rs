@@ -698,8 +698,23 @@ impl Controller {
         result
     }
 
+    async fn unstarted_retained_plan(&self, id: &str) -> bool {
+        // The run marker precedes activation and survives a completed start.
+        // A duplicate or unreadable marker cannot prove that the disk is untouched.
+        matches!(self.file(id, "run").try_exists(), Ok(false))
+            && self
+                .plan(id)
+                .await
+                .is_ok_and(|plan| plan.get("requireRetainedWorkspaceAttempt").is_some())
+    }
+
     async fn start_observed(&self, id: &str, observation: &mut bootstrap::Scope) -> Result<()> {
-        self.allow_exclusive_admission(id).await?;
+        if let Err(error) = self.allow_exclusive_admission(id).await {
+            return Err(retained_preflight_error(
+                error,
+                self.unstarted_retained_plan(id).await,
+            ));
+        }
         if self.active.lock().await.contains_key(id) {
             observation.already_running();
             return Ok(());
@@ -708,13 +723,9 @@ impl Controller {
             return Err(Error::conflict("Attempt has already stopped."));
         }
         if !self.leased(id).await {
-            let requires_retained = self
-                .plan(id)
-                .await
-                .is_ok_and(|plan| plan.get("requireRetainedWorkspaceAttempt").is_some());
             return Err(retained_preflight_error(
                 Error::conflict("Native execution lease is missing or expired."),
-                requires_retained,
+                self.unstarted_retained_plan(id).await,
             ));
         }
         if self.active.lock().await.len() as u64

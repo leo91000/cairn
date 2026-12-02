@@ -3236,10 +3236,10 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
         assert!(!controller.file(&attempt, "active").exists());
     };
     let start = || {
-        handler(
+        Box::pin(handler(
             State(controller.clone()),
             request(&format!("/runs/{attempt}"), &Value::Null),
-        )
+        ))
     };
     assert_refused(start().await.unwrap_err());
     handler(
@@ -3251,6 +3251,66 @@ async fn missing_retained_workspace_refuses_startup_before_launch() {
     )
     .await
     .unwrap();
+    let owner = crate::config::id();
+    controller.active.lock().await.insert(
+        owner.clone(),
+        Attempt {
+            run: crate::config::id(),
+            expires: None,
+            stop: CancellationToken::new(),
+            started: true,
+            protection: None,
+            suspension: Arc::new(super::super::suspension::Suspension::new(
+                &controller.state,
+                &owner,
+            )),
+            live_access: Arc::default(),
+        },
+    );
+    controller
+        .leases
+        .lock()
+        .await
+        .insert(owner.clone(), crate::nodes::boot_ms() + 60_000);
+    let reservation = crate::config::id();
+    Box::pin(handler(
+        State(controller.clone()),
+        request(
+            "/exclusive/acquire",
+            &json!({
+                "id": reservation, "epoch": 1, "ownerAttemptId": owner,
+                "expiresAt": crate::config::now() + 60_000,
+                "reason": "Fixture exclusive reservation",
+            }),
+        ),
+    ))
+    .await
+    .unwrap();
+    let error = start().await.unwrap_err();
+    assert_eq!(
+        error.message,
+        "Node admission is reserved for another execution."
+    );
+    assert_refused(error);
+
+    let run_marker = controller.file(&attempt, "run");
+    atomic_write(&run_marker, run.as_bytes()).await.unwrap();
+    let error = start().await.unwrap_err();
+    assert_eq!(error.status, 409);
+    assert!(error.code.is_none());
+    tokio::fs::remove_file(run_marker).await.unwrap();
+
+    controller.active.lock().await.remove(&owner);
+    Box::pin(handler(
+        State(controller.clone()),
+        request(
+            "/exclusive/release",
+            &json!({ "id": reservation, "epoch": 1 }),
+        ),
+    ))
+    .await
+    .unwrap();
+
     controller.mode.lock().await["generation"] = json!(crate::config::id());
     assert_refused(start().await.unwrap_err());
     controller.mode.lock().await["generation"] = Value::Null;
