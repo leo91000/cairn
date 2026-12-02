@@ -258,6 +258,12 @@ test('the same focused save action stays reachable when a short window puts it i
   await button.focus()
   await expect(button).toBeFocused()
   expect(await button.evaluate(element => element.closest('.page') === null)).toBe(true)
+  const editor = mainContent.locator('.page')
+  const readingPosition = await editor.evaluate((element) => {
+    element.scrollTop = 500
+    return element.scrollTop
+  })
+  expect(readingPosition).toBeGreaterThan(0)
   await page.setViewportSize({ width: 360, height: 100 })
   await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
   await expect(button).toBeFocused()
@@ -266,6 +272,41 @@ test('the same focused save action stays reachable when a short window puts it i
   await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
   await expect(button).toBeFocused()
   await expectUncovered(button)
+  await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBe(readingPosition)
+
+  await page.setViewportSize({ width: 360, height: 100 })
+  await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
+  await expect(button).toBeFocused()
+  await expectUncovered(button)
+  const laterPosition = await editor.evaluate((element) => {
+    element.scrollTop = 800
+    return element.scrollTop
+  })
+  expect(laterPosition).toBeGreaterThan(readingPosition)
+  await page.setViewportSize({ width: 360, height: 640 })
+  await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
+  await expect(button).toBeFocused()
+  await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBe(laterPosition)
+
+  await page.setViewportSize({ width: 360, height: 100 })
+  await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
+  await expectUncovered(button)
+  const extraScroll = await editor.evaluate(async (element) => {
+    const remaining = element.scrollHeight - element.clientHeight - element.scrollTop
+    if (remaining < 1)
+      return 0
+    const scrolled = new Promise<void>((resolve) => {
+      element.addEventListener('scroll', () => resolve(), { once: true })
+    })
+    element.scrollTop = element.scrollHeight
+    await scrolled
+    return remaining
+  })
+  expect(extraScroll).toBeGreaterThan(0)
+  await page.setViewportSize({ width: 360, height: 640 })
+  await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
+  await expect(button).toBeFocused()
+  await expect.poll(() => editor.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThan(1)
 
   const actions = [button, mainContent.getByRole('button', { name: 'Discard', exact: true })]
   for (const width of [240, 200]) {
@@ -300,6 +341,35 @@ test('the same focused save action stays reachable when a short window puts it i
     await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
     await expect(button).toBeFocused()
   }
+})
+
+test('switching between compact save actions preserves the editor position on return', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  await page.getByLabel('Context window', { exact: true }).fill('1000000')
+  const editor = page.getByRole('main').locator('.page')
+  const saveButton = page.getByRole('button', { name: 'Save configuration', exact: true })
+  const discard = page.getByRole('button', { name: 'Discard', exact: true })
+  await expect(saveButton).toBeEnabled()
+  await saveButton.focus()
+  await expect(saveButton).toBeFocused()
+  await editor.evaluate((element) => {
+    element.scrollTop = 500
+  })
+
+  await page.setViewportSize({ width: 360, height: 100 })
+  await expect.poll(() => saveButton.evaluate(element => element.closest('.page') !== null)).toBe(true)
+  await expect(saveButton).toBeFocused()
+  await expectUncovered(saveButton)
+  await page.keyboard.press('Shift+Tab')
+  await expect(discard).toBeFocused()
+  await expectUncovered(discard)
+
+  await page.setViewportSize({ width: 360, height: 640 })
+  await expect.poll(() => discard.evaluate(element => element.closest('.page') === null)).toBe(true)
+  await expect(discard).toBeFocused()
+  await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBe(500)
 })
 
 test('pressing the exposed part of a setting reset at the scroll edge activates it', async ({ page, workspace }) => {

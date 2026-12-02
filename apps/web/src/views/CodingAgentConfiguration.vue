@@ -61,6 +61,12 @@ const actionsBesideScroll = ref(false)
 let enoughRoom: MediaQueryList | undefined
 let editorFrame: HTMLElement | null = null
 let layoutObserver: ResizeObserver | undefined
+let inlineFocusScroll: {
+  group: HTMLElement
+  before: number
+  after: number
+  observation: AbortController
+} | undefined
 let leave: ((value: boolean) => void) | undefined
 let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -292,24 +298,75 @@ onBeforeRouteLeave(confirmNavigation)
 onBeforeRouteUpdate(confirmNavigation)
 watch(() => [provider.value, agentId.value], load, { immediate: true })
 
-function updateActionsLayout() {
-  const bar = saveBar.value
+function actionsFit(group = saveBar.value) {
   const frame = editorFrame
+  if (!enoughRoom?.matches || !group || !frame)
+    return false
+
   // Keep the full height of a standard configuration input available above the actions.
-  const fieldHeight = frame ? 3 * Number.parseFloat(getComputedStyle(frame.ownerDocument.documentElement).fontSize) : 0
-  const beside = enoughRoom?.matches === true && !!bar && !!frame
-    && frame.getBoundingClientRect().height - bar.getBoundingClientRect().height >= fieldHeight
+  const fieldHeight = 3 * Number.parseFloat(getComputedStyle(frame.ownerDocument.documentElement).fontSize)
+  return frame.getBoundingClientRect().height - group.getBoundingClientRect().height >= fieldHeight
+}
+
+function takeInlineFocusScroll() {
+  const saved = inlineFocusScroll
+  inlineFocusScroll = undefined
+  saved?.observation.abort()
+  return saved
+}
+
+function atScrollPosition(scrollport: Element, position: number) {
+  // The viewport can clamp scrollTop before the action row changes sides.
+  return Math.abs(scrollport.scrollTop - Math.min(position, scrollport.scrollHeight - scrollport.clientHeight)) < 1
+}
+
+function updateActionsLayout() {
+  const group = saveBar.value
+  const beside = actionsFit(group)
   if (beside === actionsBesideScroll.value)
     return
 
-  const previouslyFocused = bar?.ownerDocument.activeElement
+  const previouslyFocused = group?.ownerDocument.activeElement
+  const scrollport = editor.value?.closest('.page')
+  const before = scrollport?.scrollTop
+  const inlineScroll = takeInlineFocusScroll()
   actionsBesideScroll.value = beside
-  if (previouslyFocused instanceof HTMLElement && saveBar.value?.contains(previouslyFocused)) {
-    void nextTick(() => {
-      if (saveBar.value?.contains(previouslyFocused) && previouslyFocused.ownerDocument.activeElement === previouslyFocused.ownerDocument.body)
-        previouslyFocused.focus()
-    })
-  }
+  if (!group || !(previouslyFocused instanceof HTMLElement) || !group.contains(previouslyFocused))
+    return
+
+  const restoreReadingPosition = beside && scrollport
+    && inlineScroll?.group === group && atScrollPosition(scrollport, inlineScroll.after)
+
+  void nextTick(() => {
+    if (actionsBesideScroll.value !== beside || !saveBar.value?.contains(previouslyFocused))
+      return
+    const { activeElement, body } = previouslyFocused.ownerDocument
+    if (activeElement !== body && activeElement !== previouslyFocused)
+      return
+
+    previouslyFocused.focus({ preventScroll: true })
+    if (!scrollport || before === undefined)
+      return
+    if (!beside) {
+      previouslyFocused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+      const after = scrollport.scrollTop
+      const observation = new AbortController()
+      inlineFocusScroll = {
+        group,
+        before,
+        after,
+        observation,
+      }
+      // Remember scrolling in the compact layout before an expansion can clamp it.
+      scrollport.addEventListener('scroll', () => {
+        if (!actionsFit() && !atScrollPosition(scrollport, after))
+          takeInlineFocusScroll()
+      }, { passive: true, signal: observation.signal })
+    }
+    else if (restoreReadingPosition) {
+      scrollport.scrollTop = inlineScroll.before
+    }
+  })
 }
 
 watch(saveBar, (bar, previous) => {
@@ -336,6 +393,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   ++generation
   clearTimeout(timer)
+  takeInlineFocusScroll()
   layoutObserver?.disconnect()
   enoughRoom?.removeEventListener('change', updateActionsLayout)
   window.removeEventListener('keydown', shortcut)
