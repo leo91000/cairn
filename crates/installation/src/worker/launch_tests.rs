@@ -1508,6 +1508,12 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
     retained_run["status"] = "running".into();
     retained_run["executionBackend"] = "native".into();
     retained_run["nodeId"] = crate::config::id().into();
+    retained_run["chatExecution"] = json!({
+        "messageId": "retained-turn",
+        "text": "Test input",
+        "attachments": [],
+        "recovery": false,
+    });
 
     // An empty manager-side home cannot establish anything about the node's copy.
     let error = saved_session(&s, &retained_run, root.path(), root.path(), true)
@@ -1581,6 +1587,77 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
         error.message,
         crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
     );
+
+    // Admission transfers the reservation and clears the old controller receipt.
+    // Only the startup failure confirmed for that paid attempt survives the transfer.
+    let retry_run = execution.id.clone();
+    let running_retry = checkpoint
+        .decide(move |saved, db| {
+            let attempt = crate::config::id();
+            let startup_error = Error::gateway_timeout("Codex initialize request timed out.");
+            let failure = crate::run_retry::startup_failure(&startup_error).unwrap();
+            let cause = crate::run_retry::Cause::classify(&failure["error"]).unwrap();
+            saved.prepared = Some(Some(json!({"backend": "native", "isolated": true})));
+            saved.runner_id = Some(Some(attempt.clone()));
+            saved.provider_failed = Some(true);
+            saved.provider_failure_attempt = Some(attempt);
+            saved.controller_turn_id = Some("provider-turn".into());
+            saved.turn_failure_confirmed = Some(true);
+            saved.terminal_code = Some(Some(0));
+            saved.retry_cause = Some(Some(cause.clone()));
+            assert_eq!(saved.confirmed_provider_failure(), Some(&cause));
+            let run = db.run_state(&retry_run)?.unwrap();
+            assert!(super::super::retry::schedule_in(
+                db, &retry_run, saved, &run, cause
+            )?);
+
+            let mut running = db.run_state(&retry_run)?.unwrap();
+            running.status = RunStatus::Running;
+            running.retry.as_mut().unwrap().next_attempt_at = None;
+            saved.provider_failed = None;
+            saved.bind_paid_admission("retry-attempt", &running);
+            Ok(running)
+        })
+        .await
+        .unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    checkpoint
+        .update(|saved| {
+            saved
+                .pending_paid_admission
+                .as_mut()
+                .unwrap()
+                .capacity_refused = true;
+            saved.provider_retry_reservation = Some("retry-attempt".into());
+            saved.bind_paid_admission("refunded-retry-attempt", &running_retry);
+        })
+        .await
+        .unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    checkpoint
+        .update(|saved| saved.launched_turn = Some("different-turn".into()))
+        .await
+        .unwrap();
+    assert!(
+        execution
+            .resume_session(&workspace)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+
     checkpoint
         .update(|saved| {
             saved.start_rejected = Some(true);

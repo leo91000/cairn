@@ -699,7 +699,12 @@ pub(crate) fn retained_session_verification_pending(
     let Some(node) = db.node_boundary(crate::nodes::owner_node(run))? else {
         return Ok(false);
     };
-    crate::nodes::disk_capacity::retained_inventory_pending(db, &node, run["finishedAt"].as_i64())
+    crate::nodes::disk_capacity::retained_inventory_pending(
+        db,
+        &node,
+        text(run, "id"),
+        run["finishedAt"].as_i64(),
+    )
 }
 
 fn queued_plugin_inventory_key(chat_id: &str) -> String {

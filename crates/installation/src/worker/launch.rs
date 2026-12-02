@@ -838,7 +838,11 @@ impl Execution<'_> {
                     .and_then(Option::as_ref)
                     .is_some_and(|cause| cause.startup);
                 let uncertain_retained_codex_start = self.provider == Provider::Codex
-                    && saved.required_native_workspace_node.is_some();
+                    && saved.required_native_workspace_node.is_some()
+                    && !(saved.has_confirmed_startup_retry()
+                        && self.run["chatExecution"]["messageId"]
+                            .as_str()
+                            .is_some_and(|turn| saved.launched_turn.as_deref() == Some(turn)));
                 (
                     pending_startup,
                     saved.antigravity_start_unconfirmed(),
@@ -847,7 +851,7 @@ impl Execution<'_> {
             })
             .await;
         // A retained launch may have contacted Codex without recording its session.
-        // A definitive pre-contact refusal rolls back the launch above.
+        // Require an attempt-confirmed startup retry when the prior launch is still recorded.
         let can_start_without_session =
             !unconfirmed_antigravity_start && !uncertain_retained_codex_start;
         if !self.run["sessionId"].is_string() && pending_startup && can_start_without_session {

@@ -334,6 +334,8 @@ impl Capacity {
                 credits: retained_bytes,
                 quotas: retained_quota,
                 workspace_attempts: retained_workspace_attempts,
+                unverified: unverified_retained_workspaces,
+                workspace_inventory_truncated: retained_workspace_inventory_truncated,
                 mut targets,
                 unavailable,
             } = retained.unwrap_or_default();
@@ -439,6 +441,8 @@ impl Capacity {
                 retained_bytes,
                 retained_quota,
                 retained_workspace_attempts,
+                unverified_retained_workspaces,
+                retained_workspace_inventory_truncated,
                 reclaimable,
                 measuring_reclaimable,
                 can_measure_reclaimable,
@@ -514,8 +518,22 @@ struct RetainedInventory {
     credits: HashMap<String, u64>,
     quotas: HashMap<String, RetainedQuota>,
     workspace_attempts: HashMap<String, String>,
+    unverified: HashSet<String>,
+    workspace_inventory_truncated: bool,
     targets: Targets,
     unavailable: HashMap<String, ReclaimableFootprint>,
+}
+
+const RETAINED_REPORT_LIMIT: usize = 4096;
+
+impl RetainedInventory {
+    fn mark_unverified(&mut self, run: String) {
+        if self.unverified.len() < RETAINED_REPORT_LIMIT {
+            self.unverified.insert(run);
+        } else {
+            self.workspace_inventory_truncated = true;
+        }
+    }
 }
 
 fn retained_credits(
@@ -550,37 +568,47 @@ fn retained_credits(
     for entry in entries {
         let entry = entry?;
         let run = entry.file_name().to_string_lossy().into_owned();
-        if inventory.credits.len() >= 4096 {
+        if inventory.credits.len() >= RETAINED_REPORT_LIMIT {
             // Directory order is arbitrary. A partial inventory can provide
             // ordinary reuse credits but must not justify a retirement.
             inventory.targets.clear();
             inventory.unavailable.clear();
+            inventory.workspace_inventory_truncated = true;
             break;
         }
-        if !entry.file_type()?.is_dir()
-            || active.contains(&run)
-            || crate::validation::uuid(&run).is_err()
-        {
+        if !entry.file_type()?.is_dir() || crate::validation::uuid(&run).is_err() {
+            continue;
+        }
+        if active.contains(&run) {
+            inventory.mark_unverified(run);
             continue;
         }
         let root = entry.path();
         let Ok(_owner) =
             crate::file_lock::exclusive(&root.join("owner.lock"), "Native workspace is active.")
         else {
+            inventory.mark_unverified(run);
             continue;
         };
         let environment = crate::storage::environment::directory(state, &run)?;
-        let direct = environment.join("directory.json").exists();
+        let Ok(direct) = environment.join("directory.json").try_exists() else {
+            inventory.mark_unverified(run);
+            continue;
+        };
         let attempt = std::fs::read_to_string(root.join("attempt")).unwrap_or_default();
-        if direct
-            && inventory.workspace_attempts.len() < 4096
-            && crate::validation::uuid(&attempt).is_ok()
-            && let Some(points) = mount_points.as_deref()
-            && super::bases::require_retained_workspace(state, &run, points).is_ok()
-        {
-            inventory
-                .workspace_attempts
-                .insert(run.clone(), attempt.clone());
+        if direct {
+            if inventory.workspace_attempts.len() == RETAINED_REPORT_LIMIT {
+                inventory.workspace_inventory_truncated = true;
+            } else if crate::validation::uuid(&attempt).is_ok()
+                && let Some(points) = mount_points.as_deref()
+                && super::bases::require_retained_workspace(state, &run, points).is_ok()
+            {
+                inventory
+                    .workspace_attempts
+                    .insert(run.clone(), attempt.clone());
+            } else {
+                inventory.mark_unverified(run.clone());
+            }
         }
         if active_only && !direct {
             continue;
@@ -840,6 +868,16 @@ mod tests {
         assert!(busy_sample.retained_inventory_busy);
         assert_eq!(busy_sample.protocol, 1);
         drop(storage);
+        let owner =
+            crate::file_lock::exclusive(&root.join("owner.lock"), "Workspace is active.").unwrap();
+        let owned_sample = Capacity::default()
+            .report(state.path(), u64::MAX, || Ok((4 * MIB).into()))
+            .await
+            .unwrap();
+        assert!(owned_sample.unverified_retained_workspaces.contains(&run));
+        assert!(!owned_sample.retained_inventory_busy);
+        assert!(!owned_sample.retained_workspace_inventory_truncated);
+        drop(owner);
         super::super::disk::use_active_allowances(state.path())
             .await
             .unwrap();
@@ -848,6 +886,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!negotiated.retained_bytes.contains_key(&run));
+        assert!(!negotiated.unverified_retained_workspaces.contains(&run));
         drop(disk);
         let original = directory.with_file_name("previous");
         std::fs::rename(&directory, &original).unwrap();

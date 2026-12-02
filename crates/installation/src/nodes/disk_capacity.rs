@@ -192,6 +192,11 @@ pub(crate) struct Observation {
     pub retained_quota: HashMap<String, RetainedQuota>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub retained_workspace_attempts: HashMap<String, String>,
+    /// Entries the controller could not inspect while it held the inventory lock.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub unverified_retained_workspaces: HashSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_workspace_inventory_truncated: bool,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -241,6 +246,8 @@ const NATIVE_REPORT_FIELDS: &[&str] = &[
     "observedFreeBytes",
     "retainedQuota",
     "retainedWorkspaceAttempts",
+    "unverifiedRetainedWorkspaces",
+    "retainedWorkspaceInventoryTruncated",
     "reclaimable",
     "measuringReclaimable",
     "canMeasureReclaimable",
@@ -316,6 +323,10 @@ pub(super) struct PressureSample {
     pub retained_quota: HashMap<String, RetainedQuota>,
     #[serde(default)]
     retained_workspace_attempts: HashMap<String, String>,
+    #[serde(default)]
+    unverified_retained_workspaces: HashSet<String>,
+    #[serde(default)]
+    retained_workspace_inventory_truncated: bool,
     pub reclaimable: HashMap<String, ReclaimableFootprint>,
     pub measuring_reclaimable: bool,
     pub can_measure_reclaimable: bool,
@@ -1024,6 +1035,8 @@ pub(super) fn save_observation(
                 "observedFreeBytes": sample.observed_free_bytes.take(),
                 "retainedQuota": std::mem::take(&mut sample.retained_quota),
                 "retainedWorkspaceAttempts": std::mem::take(&mut sample.retained_workspace_attempts),
+                "unverifiedRetainedWorkspaces": std::mem::take(&mut sample.unverified_retained_workspaces),
+                "retainedWorkspaceInventoryTruncated": std::mem::take(&mut sample.retained_workspace_inventory_truncated),
                 "reclaimable": std::mem::take(&mut sample.reclaimable),
                 "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
                 "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
@@ -1055,6 +1068,8 @@ pub(super) fn save_observation(
     sample.observed_free_bytes = None;
     sample.retained_quota.clear();
     sample.retained_workspace_attempts.clear();
+    sample.unverified_retained_workspaces.clear();
+    sample.retained_workspace_inventory_truncated = false;
     sample.measuring_reclaimable = false;
     sample.can_measure_reclaimable = false;
     sample.reflink_pool = false;
@@ -1079,10 +1094,13 @@ pub(super) fn observation(node: &Value) -> Option<Observation> {
     value.is_current().then_some(value)
 }
 
-/// Give the node the same bounded inventory window used during native admission.
+/// A recent failure can precede its final capacity observation. An older
+/// failure can also outlive a controller version or the first reconnect
+/// heartbeat, which does not include stamped inventory.
 pub(crate) fn retained_inventory_pending(
     db: &Db<'_>,
     node: &Value,
+    run: &str,
     finished_at: Option<i64>,
 ) -> Result<bool> {
     if node["revoked"] == true {
@@ -1091,11 +1109,20 @@ pub(crate) fn retained_inventory_pending(
     if finished_at.is_some_and(|at| now().saturating_sub(at) < 2 * super::HEARTBEAT_INTERVAL_MS) {
         return Ok(true);
     }
+    if node["runtimeId"] != super::component_runtime() {
+        return Ok(true);
+    }
     let Some(sample) = observation(node) else {
-        return Ok(false);
+        return Ok(true);
     };
-    Ok(pressure_sample(db, node, &sample)?
-        .is_some_and(|sample| sample.waiting_for_retained_inventory()))
+    if finished_at.is_some_and(|at| sample.captured_at < at) {
+        return Ok(true);
+    }
+    Ok(pressure_sample(db, node, &sample)?.is_none_or(|sample| {
+        sample.retained_busy_since.is_some()
+            || sample.retained_workspace_inventory_truncated
+            || sample.unverified_retained_workspaces.contains(run)
+    }))
 }
 
 /// Match a retained workspace observation to the released execution that owns it.
@@ -1602,6 +1629,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || sample.retained_bytes.len() > 4096
         || sample.retained_quota.len() > 4096
         || sample.retained_workspace_attempts.len() > 4096
+        || sample.unverified_retained_workspaces.len() > 4096
         || sample.reclaimable.len() > 4096
         || sample.preparation_bytes.len() > 4096
         || sample.staging_attempts.len() > 4096
@@ -2116,6 +2144,60 @@ mod tests {
             }
             Ok(())
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retained_workspace_can_be_unverified_in_an_otherwise_current_report() {
+        use crate::node_fixture::DbNodeFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let run = crate::config::id();
+                let unrelated = crate::config::id();
+                let finished_at = Some(now() - 60_000);
+                let mut node = json!({
+                    "id": crate::config::id(),
+                    "runtimeId": super::super::component_runtime(),
+                    "capabilities": { "backend": "native" },
+                });
+                db.put_node_fixture(&node)?;
+                for (stamp, unverified, truncated, expected_for_run, expected_for_other) in [
+                    (1, vec![&run], false, true, false),
+                    (2, Vec::new(), true, true, true),
+                    (3, Vec::new(), false, false, false),
+                ] {
+                    let (growth, details) = split_report(Observation {
+                        protocol: 1,
+                        captured_at: now(),
+                        free_bytes: 4096,
+                        stamp: Some(PoolStamp {
+                            boot_id: "fixture".into(),
+                            boot_ms: stamp,
+                        }),
+                        unverified_retained_workspaces: unverified.into_iter().cloned().collect(),
+                        retained_workspace_inventory_truncated: truncated,
+                        ..Default::default()
+                    })?;
+                    let body = json!({
+                        "diskGrowth": growth,
+                        "nativeDiskCapacity": details,
+                    });
+                    report(db, &mut node, &heartbeat_report(&body))?;
+                    assert_eq!(
+                        retained_inventory_pending(db, &node, &run, finished_at)?,
+                        expected_for_run
+                    );
+                    assert_eq!(
+                        retained_inventory_pending(db, &node, &unrelated, finished_at)?,
+                        expected_for_other
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]

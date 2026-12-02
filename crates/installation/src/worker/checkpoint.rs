@@ -205,6 +205,9 @@ pub struct RunCheckpoint {
     /// A provider retry already scheduled and charged to this attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_retry_reservation: Option<String>,
+    /// Attempt-bound proof that a retained provider retry has not submitted input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmed_startup_retry_attempt: Option<String>,
     /// Previously paid admission carried into an attempt until its start is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_paid_admission: Option<PaidAdmission>,
@@ -1092,6 +1095,14 @@ impl RunCheckpoint {
             } else {
                 None
             };
+            self.confirmed_startup_retry_attempt = provider_cause
+                .as_ref()
+                .filter(|cause| {
+                    cause.startup
+                        && self.confirmed_startup_retry_attempt.is_some()
+                        && self.confirmed_startup_retry_attempt.as_deref() == self.runner_id()
+                })
+                .map(|_| runner.to_owned());
             self.pending_paid_admission =
                 (controller || provider_cause.is_some()).then(|| PaidAdmission {
                     attempt: runner.to_owned(),
@@ -1123,6 +1134,20 @@ impl RunCheckpoint {
     pub fn has_provider_retry_reservation(&self) -> bool {
         self.runner_id()
             .is_some_and(|id| self.provider_retry_reservation.as_deref() == Some(id))
+    }
+
+    pub(super) fn has_confirmed_startup_retry(&self) -> bool {
+        let Some(attempt) = self.runner_id() else {
+            return false;
+        };
+        self.confirmed_startup_retry_attempt.as_deref() == Some(attempt)
+            && self.pending_paid_admission.as_ref().is_some_and(|paid| {
+                paid.attempt == attempt
+                    && paid.provider_cause.as_ref().is_some_and(|cause| {
+                        cause.startup
+                            && self.retry_cause.as_ref().and_then(Option::as_ref) == Some(cause)
+                    })
+            })
     }
 
     pub fn has_controller_recovery_reservation(&self) -> bool {

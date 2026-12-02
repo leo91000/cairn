@@ -599,6 +599,7 @@ pub(super) fn continue_run(
     checkpoint.acknowledge_finalization_observation();
     checkpoint.move_recovery_reservation = None;
     checkpoint.provider_retry_reservation = None;
+    checkpoint.confirmed_startup_retry_attempt = None;
     checkpoint.pending_paid_admission = None;
     checkpoint.controller_observation = None;
     // A new turn after one that did not succeed gives up the environment that turn retained,
