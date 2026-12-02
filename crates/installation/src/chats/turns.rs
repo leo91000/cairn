@@ -343,16 +343,16 @@ pub(crate) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
 /// Returns a person's unsent messages to them instead of replaying them, and holds the rest
 /// behind a pause, queued again. The run is read again here: a manual resume since the
 /// tick read it keeps its message.
-pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<bool> {
+pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<()> {
     let Some(run) = db.run(text(ended, "id"))? else {
-        return Ok(false);
+        return Ok(());
     };
     if run["status"] != ended["status"]
         || run["finishedAt"] != ended["finishedAt"]
         || run["chatExecution"]["messageId"] != ended["chatExecution"]["messageId"]
         || settled(db, &run)?
     {
-        return Ok(false);
+        return Ok(());
     }
     let turn = run["chatExecution"]["messageId"].as_str();
     let unsent = unsent(db, chat_id, &run)?;
@@ -404,7 +404,7 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<b
         message.status = MessageStatus::Cancelled;
         db.save_message(&message)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 fn retained_inbox_cleanup_key(run: &Value) -> String {
@@ -437,8 +437,9 @@ pub(crate) fn settle_unconfirmed_retained_input(
     chat_id: &str,
     run: &Value,
 ) -> Result<()> {
-    if RunCheckpoint::retained_codex_replay_refused_in(db, run)? && settle_turn(db, chat_id, run)? {
-        // Resume can settle SQLite before the scheduler clears the old inbox.
+    if RunCheckpoint::retained_codex_replay_refused_in(db, run)? {
+        settle_turn(db, chat_id, run)?;
+        // SQLite settlement alone does not prove that the old inbox was cleared.
         db.set(
             &retained_inbox_cleanup_key(run),
             &retained_inbox_cleanup_turn(run),
