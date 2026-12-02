@@ -62,7 +62,12 @@ let enoughRoom: MediaQueryList | undefined
 let editorFrame: HTMLElement | null = null
 let layoutObserver: ResizeObserver | undefined
 let editorFocusObserver: AbortController | undefined
-let editorViewport: { width: number, height: number, visibleFocus: HTMLElement | undefined } | undefined
+let editorViewport: {
+  width: number
+  height: number
+  scrollTop: number
+  visibleFocus: HTMLElement | undefined
+} | undefined
 let inlineFocusScroll: {
   group: HTMLElement
   before: number
@@ -326,6 +331,13 @@ function editorFocusVisible(scrollport: Element, control: HTMLElement, visibilit
   const top = scrollport.getBoundingClientRect().top + scrollport.clientTop
   const bottom = top + scrollport.clientHeight
   const bounds = control.getBoundingClientRect()
+  if (control instanceof HTMLTextAreaElement) {
+    // Multiline editors can be usable even when their midpoint is outside the scrollport.
+    const visibleHeight = Math.min(bounds.bottom, bottom) - Math.max(bounds.top, top)
+    const lineHeight = Number.parseFloat(getComputedStyle(control).lineHeight) || 1
+    return visibleHeight > 0 && visibleHeight >= Math.min(lineHeight, bounds.height, scrollport.clientHeight)
+  }
+
   if (visibility === 'whole' && bounds.height <= scrollport.clientHeight)
     return bounds.top >= top && bounds.bottom <= bottom
 
@@ -342,7 +354,12 @@ function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
 
   const active = scrollport.ownerDocument.activeElement
   const focused = active instanceof HTMLElement && scrollport.contains(active) ? active : undefined
-  if (resized && focused && editorViewport?.visibleFocus === focused && !editorFocusVisible(scrollport, focused, 'whole')) {
+  // A direct scroll can already have moved the control before its scroll event arrives.
+  if (
+    resized && focused && editorViewport?.visibleFocus === focused
+    && atScrollPosition(scrollport, editorViewport.scrollTop)
+    && !editorFocusVisible(scrollport, focused, 'whole')
+  ) {
     focused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
     if (inlineFocusScroll?.group.contains(focused))
       inlineFocusScroll.after = scrollport.scrollTop
@@ -351,6 +368,7 @@ function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
   editorViewport = {
     width,
     height,
+    scrollTop: scrollport.scrollTop,
     // A clipped edge can leave the focused control usable before the resize.
     visibleFocus: focused && editorFocusVisible(scrollport, focused, 'center') ? focused : undefined,
   }

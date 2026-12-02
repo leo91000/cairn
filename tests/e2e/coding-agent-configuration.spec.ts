@@ -453,6 +453,36 @@ test('a slightly clipped focused setting stays in view after resizing', async ({
   await expectUncovered(field)
 })
 
+test('a focused native editor stays accessible when the save actions wrap', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  await page.getByRole('button', { name: 'config.toml', exact: true }).click()
+  const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
+  await raw.evaluate(async (control) => {
+    const editor = control as HTMLTextAreaElement
+    const scrollport = editor.closest('.page')!
+    editor.focus({ preventScroll: true })
+    editor.setSelectionRange(0, 0)
+    const scrolled = new Promise<void>((resolve) => {
+      scrollport.addEventListener('scroll', () => resolve(), { once: true })
+    })
+    scrollport.scrollTop += editor.getBoundingClientRect().top - 360
+    await scrolled
+  })
+  const firstLineInView = () => raw.evaluate((control) => {
+    const bounds = control.getBoundingClientRect()
+    return control.contains(document.elementFromPoint(bounds.left + 40, bounds.top + 35))
+  })
+  await expect.poll(firstLineInView).toBe(true)
+
+  await page.setViewportSize({ width: 240, height: 640 })
+  await expect(raw).toBeFocused()
+  await expect.poll(firstLineInView).toBe(true)
+})
+
 test('a focused Save button stays visible when compact actions wrap', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 100 })
   await save(workspace, 'model_context_window = 200000\n')
