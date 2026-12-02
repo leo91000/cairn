@@ -191,6 +191,7 @@ async function copy(value: string) {
       v-show="section || !phone"
       ref="sectionPanel"
       class="min-w-0"
+      :data-responsive-nav-fallback="section ? undefined : '/settings/account'"
     >
       <UiButton
         v-if="section"
@@ -198,6 +199,7 @@ async function copy(value: string) {
         class="mb-5 hidden phone:inline-flex"
         :disabled="navigationDisabled"
         data-settings-back
+        :data-responsive-nav="`/settings/${section}`"
         @click="backToSettings"
       >
         Back to settings

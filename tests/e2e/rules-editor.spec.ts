@@ -468,6 +468,24 @@ test('formula conditions insert a variable at the caret and keep surrounding exp
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).definition.steps[0].condition.expression).toBe('payload.count > payload.count && true')
 })
 
+test('discarding a new Rule draft continues the keyboard navigation', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 844 })
+  await page.goto(workspacePath('/rules/new'))
+  await signIn(page)
+  await page.getByRole('textbox', { name: 'Rule name', exact: true }).fill('Unsaved rule')
+
+  await page.keyboard.press('Control+k')
+  const palette = page.getByRole('dialog', { name: 'Search and commands' })
+  await palette.getByRole('combobox').fill('rules')
+  await expect(palette.getByRole('option', { selected: true })).toContainText('Go to Rules')
+  await page.keyboard.press('Enter')
+
+  const discard = page.getByRole('dialog', { name: 'Discard your unsaved changes?' })
+  await discard.getByRole('button', { name: 'Discard changes', exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath('/rules'))
+  await expect(page.getByRole('heading', { name: 'Rules', level: 1, exact: true })).toBeFocused()
+})
+
 test('new rules keep the agent whose page requested them', async ({ page, workspace }) => {
   await rulesFixture(workspace)
   const agent = workspace.service.agent({ name: 'Requested assistant without plugin access' })

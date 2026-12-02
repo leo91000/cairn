@@ -1,4 +1,4 @@
-import type { Page, TestInfo } from '@playwright/test'
+import type { Locator, Page, TestInfo } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
 import {
@@ -338,6 +338,40 @@ isolatedWorkspaceTest('filtered Mark read acknowledges only visible matching unr
   await workspace.api(`/api/chats/${needsChatId}`, 'DELETE', { confirm: true })
   await expect(inbox.getByRole('region', { name: 'Needs you', exact: true })).toHaveCount(0)
   await expect(inbox.getByRole('region', { name: 'Recent', exact: true }).getByRole('button', { name: /^Recent / })).toBeFocused()
+})
+
+isolatedWorkspaceTest('Fil section and header actions keep focus at the 640 px breakpoint', async ({ page, workspace }) => {
+  await workspace.api('/api/chats')
+  const agent = workspace.service.agent({ name: 'Fil action fixture' })
+  const { run } = await startConversation(workspace, 'Unread focus fixture', 'Summarize the release.', agent.id)
+  await expect.poll(() => workspace.service.store.run(run.id)?.status, { timeout: 30000 }).toBe('succeeded')
+  const { run: working } = await startConversation(workspace, 'Working focus fixture', 'Follow the build. fixture:chat-hang', agent.id)
+  await expect.poll(() => workspace.service.store.run(working.id)?.status, { timeout: 30000 }).toBe('running')
+  await page.setViewportSize({ width: 641, height: 844 })
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+
+  const unread = filList(page).getByRole('region', { name: 'Unread', exact: true })
+  const filter = page.getByRole('button', { name: 'Filter the Fil', exact: true })
+
+  async function crossBreakpoint(control: Locator) {
+    await expect(control).toBeVisible()
+    await control.focus()
+    await expect(control).toBeFocused()
+    await page.setViewportSize({ width: 640, height: 844 })
+    await expect(control).toBeFocused()
+    await page.setViewportSize({ width: 641, height: 844 })
+    await expect(control).toBeFocused()
+  }
+
+  await crossBreakpoint(unread.getByRole('button', { name: 'Mark read', exact: true }))
+  await crossBreakpoint(unread.getByRole('button', { name: /^Unread / }))
+  await crossBreakpoint(page.getByRole('button', { name: 'Mark all as read', exact: true }))
+  await crossBreakpoint(page.getByTestId('fil-at-work'))
+  await crossBreakpoint(filter)
+  await filter.press('Enter')
+  await crossBreakpoint(page.getByRole('textbox', { name: 'Filter conversations', exact: true }))
+  await crossBreakpoint(page.getByRole('button', { name: 'Close the filter', exact: true }))
 })
 
 isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays disabled while reading on phones', async ({ page, workspace }) => {

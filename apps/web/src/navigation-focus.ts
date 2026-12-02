@@ -74,11 +74,15 @@ export function trackLayoutFocus(document: Document) {
 }
 
 export function focusResponsiveNav(document: Document, source: Element, fallback: () => void) {
-  const key = source.getAttribute('data-responsive-nav')
-  if (!key || source.getClientRects().length)
+  if (source.getClientRects().length)
     return
 
   if (document.activeElement !== source && !focusIsUnclaimed(document))
+    return
+
+  const key = source.getAttribute('data-responsive-nav')
+    ?? source.closest('[data-responsive-nav-fallback]')?.getAttribute('data-responsive-nav-fallback')
+  if (!key)
     return
 
   const matches = document.querySelectorAll<HTMLElement>(`[data-responsive-nav="${CSS.escape(key)}"]`)

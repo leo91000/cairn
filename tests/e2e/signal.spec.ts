@@ -564,6 +564,8 @@ isolatedWorkspaceTest('Back to Cairn reveals keyboard focus and preserves pointe
   const scroller = page.locator('[data-fil-scroller]')
   const settings = page.getByRole('link', { name: 'Settings', exact: true })
   const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+  // Live Fil updates keep the focused row in view. Move focus before simulating a pointer scroll away from it.
+  await settings.focus()
   const savedScroll = await scroller.evaluate(async (element) => {
     const scrolled = new Promise(resolve => element.addEventListener('scroll', resolve, { once: true }))
     element.scrollTop = element.scrollHeight

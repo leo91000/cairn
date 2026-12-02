@@ -125,11 +125,9 @@ export interface FilScrollAnchor {
   offset: number
 }
 
-export interface FilFocusedControl {
-  key?: string
-  control?: 'open' | 'read' | 'more'
-  section?: string
-}
+export type FilFocusedControl
+  = | { key: string, control: 'open' | 'read' | 'more' }
+    | { section: string, control: 'toggle' | 'read-section' }
 
 /** Shared Fil filter, scroll, row focus and snooze draft state so crossing the 640 px layout switch preserves them. */
 export const filFilter = ref('')

@@ -597,8 +597,9 @@ function onListFocusIn(event: FocusEvent) {
   }
 
   const section = target.closest<HTMLElement>('[data-fil-section]')
-  if (section?.dataset.filSection && target.matches('button[aria-expanded]')) {
-    filFocusedControl.value = { section: section.dataset.filSection }
+  const sectionControl = target.dataset.filSectionControl
+  if (section?.dataset.filSection && (sectionControl === 'toggle' || sectionControl === 'read-section')) {
+    filFocusedControl.value = { section: section.dataset.filSection, control: sectionControl }
     return
   }
 
@@ -669,19 +670,21 @@ onMounted(async () => {
       return
     }
 
-    if (list && savedFocus.key) {
+    if (list && 'key' in savedFocus) {
       const nextRow = list.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(savedFocus.key)}"]`)
       const selector = savedFocus.control === 'more'
         ? 'button[aria-haspopup="menu"]'
-        : `button[data-fil-control="${savedFocus.control ?? 'open'}"]`
+        : `button[data-fil-control="${savedFocus.control}"]`
       const target = nextRow?.querySelector<HTMLButtonElement>(selector)
         ?? nextRow?.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')
       if (focusFilElement(target))
         return
     }
-    else if (list && savedFocus.section) {
-      const toggle = list.querySelector<HTMLButtonElement>(`[data-fil-section="${CSS.escape(savedFocus.section)}"] button[aria-expanded]:not(:disabled)`)
-      if (focusFilElement(toggle))
+    else if (list && 'section' in savedFocus) {
+      const section = list.querySelector<HTMLElement>(`[data-fil-section="${CSS.escape(savedFocus.section)}"]`)
+      const control = section?.querySelector<HTMLButtonElement>(`button[data-fil-section-control="${savedFocus.control}"]:not(:disabled)`)
+      const toggle = section?.querySelector<HTMLButtonElement>('button[aria-expanded]:not(:disabled)')
+      if (focusFilElement(control ?? toggle))
         return
     }
 
@@ -826,6 +829,7 @@ onBeforeUnmount(() => {
         <div class="flex items-center gap-2 pl-1.5 pr-2 pt-3 pb-1">
           <button
             type="button"
+            data-fil-section-control="toggle"
             class="flex items-center gap-1.5 rounded-md text-[12px] font-semibold transition-colors disabled:cursor-default"
             :class="section.key === 'needs' ? 'text-danger' : section.key === 'running' ? 'text-accent' : 'text-muted hover:text-ink'"
             :aria-label="`${section.label} ${section.count}`"
@@ -841,6 +845,7 @@ onBeforeUnmount(() => {
           <button
             v-if="section.key === 'unread' && !section.collapsed"
             type="button"
+            data-fil-section-control="read-section"
             class="ml-auto rounded-md px-1 text-[11px] font-medium text-muted hover:text-ink"
             @click="readAll(section.items)"
           >

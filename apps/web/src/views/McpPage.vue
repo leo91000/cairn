@@ -42,6 +42,7 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSegments from '../components/UiSegments.vue'
 import UiSwitch from '../components/UiSwitch.vue'
+import { useDiscardNavigation } from '../discard-navigation'
 import {
   Activity,
   ArrowLeft,
@@ -143,7 +144,7 @@ const busy = ref('')
 const draft = ref<Draft>(blank())
 const removing = ref<'delete' | 'credentials' | null>(null)
 const removalError = ref('')
-const pendingLeave = ref<((discard: boolean) => void) | null>(null)
+const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
 const leaving = ref(false)
 const toolQuery = ref('')
 const toolFilter = ref<'all' | 'on' | 'off'>('all')
@@ -629,25 +630,18 @@ function open(target?: Section, showOAuthSettings = false) {
   void router.push({ query })
 }
 
-function confirmLeave() {
+function confirmNavigation() {
   // Deleting sets `leaving`; any other navigation with unsaved edits asks, even during an action.
-  if (leaving.value || !dirty.value)
-    return true
-  return new Promise<boolean>((resolve) => {
-    pendingLeave.value?.(false)
-    pendingLeave.value = resolve
-  })
+  return leaving.value || !dirty.value ? true : confirmLeave()
 }
 
-onBeforeRouteLeave(confirmLeave)
-onBeforeRouteUpdate((to, from) => to.params.id !== from.params.id ? confirmLeave() : true)
+onBeforeRouteLeave(confirmNavigation)
+onBeforeRouteUpdate((to, from) => to.params.id !== from.params.id ? confirmNavigation() : true)
 
-function resolveLeave(discard: boolean) {
-  const resolve = pendingLeave.value
-  pendingLeave.value = null
+function answerLeave(discard: boolean) {
   if (discard)
     reset()
-  resolve?.(discard)
+  resolveLeave(discard)
 }
 
 function beforeUnload(event: BeforeUnloadEvent) {
@@ -960,7 +954,7 @@ const accountState = computed(() => {
             Overview
           </button>
           <template v-for="group in sections" :key="group.group">
-            <p class="mt-4 mb-1 px-3.5 text-3xs font-semibold uppercase tracking-[.12em] text-subtle @max-[660px]:mt-5 @max-[660px]:px-1">
+            <p class="mt-4 mb-1 px-3.5 text-3xs font-semibold uppercase tracking-[.12em] text-muted @max-[660px]:mt-5 @max-[660px]:px-1">
               {{ group.group }}
             </p>
             <button
@@ -1424,17 +1418,17 @@ const accountState = computed(() => {
         </UiButton>
       </footer>
     </Modal>
-    <Modal v-if="pendingLeave" title="Discard unsaved changes?" @close="resolveLeave(false)">
+    <Modal v-if="pendingLeave" title="Discard unsaved changes?" @close="answerLeave(false)">
       <div class="px-6.5 py-6 phone:p-5">
         <p class="text-sm">
           {{ changed.length }} unsaved {{ changed.length === 1 ? 'change' : 'changes' }} to this MCP will be lost.
         </p>
       </div>
       <footer class="modal-actions sticky bottom-0 flex justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
-        <UiButton @click="resolveLeave(false)">
+        <UiButton @click="answerLeave(false)">
           Keep editing
         </UiButton>
-        <UiButton variant="danger" @click="resolveLeave(true)">
+        <UiButton variant="danger" @click="answerLeave(true)">
           Discard changes
         </UiButton>
       </footer>

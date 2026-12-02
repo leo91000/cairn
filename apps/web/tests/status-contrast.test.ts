@@ -32,3 +32,8 @@ it.each(['light', 'dark'] as const)('keeps status and timestamp colors readable 
   for (const [label, surface] of pairs)
     expect(textContrast(color(`color-${label}`, scheme), color(`color-${surface}`, scheme)), `${label} on ${surface}`).toBeGreaterThanOrEqual(4.5)
 })
+
+it.each(['light', 'dark'] as const)('keeps editor and Settings section heading tokens readable in %s mode', (scheme) => {
+  for (const [label, surface] of [['muted', 'canvas'], ['muted', 'sidebar'], ['danger', 'canvas']] as const)
+    expect(textContrast(color(`color-${label}`, scheme), color(`color-${surface}`, scheme)), `${label} on ${surface}`).toBeGreaterThanOrEqual(4.5)
+})

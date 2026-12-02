@@ -30,6 +30,7 @@ function focusTarget(visible = true, disabled = false) {
     getClientRects,
     matches: (selector: string) => selector === ':disabled' && disabled,
     getAttribute: vi.fn(),
+    closest: vi.fn(),
     setAttribute: vi.fn(),
   } as unknown as HTMLElement)
   return {
@@ -229,6 +230,28 @@ it.each(['/projects', 'workspace-search', 'fil-filter'])('transfers %s focus aft
   expect(querySelectorAll).toHaveBeenCalledWith(`[data-responsive-nav="${key}"]`)
   expect(counterpart.focus).toHaveBeenCalledOnce()
   expect(fallback).not.toHaveBeenCalled()
+})
+
+it('moves focus from any hidden Settings panel control to its section link or the fallback', () => {
+  vi.stubGlobal('CSS', { escape: (value: string) => value })
+  const control = focusTarget(false)
+  const panel = focusTarget(false)
+  const link = focusTarget()
+  const { element: body } = focusTarget()
+  vi.mocked(control.element.closest).mockReturnValue(panel.element)
+  vi.mocked(panel.element.getAttribute).mockReturnValue('/settings/account')
+  const querySelectorAll = vi.fn(() => [link.element])
+  const document = { body, activeElement: body, querySelectorAll } as unknown as Document
+  const fallback = vi.fn()
+
+  focusResponsiveNav(document, control.element, fallback)
+  expect(control.element.closest).toHaveBeenCalledWith('[data-responsive-nav-fallback]')
+  expect(querySelectorAll).toHaveBeenCalledWith('[data-responsive-nav="/settings/account"]')
+  expect(link.focus).toHaveBeenCalledOnce()
+
+  link.getClientRects.mockReturnValue([])
+  focusResponsiveNav(document, control.element, fallback)
+  expect(fallback).toHaveBeenCalledOnce()
 })
 
 it('focuses the matching section when an editor Overview card hides and the matching card when a compact-only control hides', async () => {

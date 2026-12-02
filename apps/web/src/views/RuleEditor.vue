@@ -31,6 +31,7 @@ import RuleFlow from '../components/RuleFlow.vue'
 import RuleStepEditor from '../components/RuleStepEditor.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import { useDiscardNavigation } from '../discard-navigation'
 import {
   catalogHook,
   describeTrigger,
@@ -87,7 +88,7 @@ const validated = ref(false)
 const validationError = ref('')
 let disposed = false
 let leavingAfterSave = false
-const pendingLeave = ref<string | null>(null)
+const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
 const conflict = ref<HookRule | null>(null)
 const comparingConflict = ref(false)
 const removingId = ref<string | null>(null)
@@ -615,20 +616,11 @@ onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
   void load()
 })
-onBeforeRouteLeave((to) => {
+onBeforeRouteLeave(() => {
   if (leavingAfterSave || !definition.value || JSON.stringify(definition.value) === loadedDefinition.value)
     return true
-  pendingLeave.value = to.fullPath
-  return false
+  return confirmLeave()
 })
-
-function confirmLeave() {
-  const target = pendingLeave.value
-  pendingLeave.value = null
-  leavingAfterSave = true
-  if (target)
-    void router.push(target)
-}
 
 function beforeUnload(event: BeforeUnloadEvent) {
   if (!leavingAfterSave && definition.value && JSON.stringify(definition.value) !== loadedDefinition.value)
@@ -856,15 +848,15 @@ onBeforeUnmount(() => {
         </UiButton>
       </footer>
     </Modal>
-    <Modal v-if="pendingLeave" title="Discard your unsaved changes?" @close="pendingLeave = null">
+    <Modal v-if="pendingLeave" title="Discard your unsaved changes?" @close="resolveLeave(false)">
       <div class="px-6 py-5 text-sm text-muted">
         Your rule has changes that have not been saved yet.
       </div>
       <footer class="flex justify-end gap-2 border-t border-line px-6 py-4">
-        <UiButton @click="pendingLeave = null">
+        <UiButton @click="resolveLeave(false)">
           Keep editing
         </UiButton>
-        <UiButton variant="danger" @click="confirmLeave">
+        <UiButton variant="danger" @click="resolveLeave(true)">
           Discard changes
         </UiButton>
       </footer>

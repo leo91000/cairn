@@ -188,6 +188,9 @@ provide(focusSettingsDestinationKey, () => focusDestination(route.path))
 
 async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLElement | null) {
   const destination = router.resolve(to)
+  // Let the palette close before a route guard opens its discard dialog.
+  if (keyboard)
+    await nextTick()
   const failure = await router.push(to)
   await nextTick()
   if (!keyboard)

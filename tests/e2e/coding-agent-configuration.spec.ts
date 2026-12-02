@@ -13,8 +13,8 @@ import {
 import { openSettings } from './navigation'
 
 const read = (workspace: Workspace, provider = 'codex', agentId: string | null = null) => workspace.api('/api/settings/coding-agents/read', 'POST', { provider, agentId })
-test.beforeEach(async ({ page, workspace }) => {
-  await page.goto(workspace.url)
+test.beforeEach(async ({ page }) => {
+  await page.goto(workspacePath('/'))
   await signIn(page)
 })
 
@@ -38,6 +38,34 @@ test('configuration labels and inputs fit beside the sidebar at 641 px', async (
   expect(placement.labelWidth).toBeGreaterThan(0)
   expect(placement.stacked).toBe(true)
   expect(placement.overflow).toBeLessThanOrEqual(1)
+})
+
+test('a height-only resize keeps the focused coding-agent field above the sticky save bar', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 920 })
+  await openSettings(page, 'Installation')
+  await page.getByRole('link', { name: 'Codex config.toml', exact: true }).click()
+  const context = page.getByLabel('Context window', { exact: true })
+  const saveBar = page.locator('footer').filter({ has: page.getByRole('button', { name: 'Save configuration', exact: true }) })
+  await expect(context).toBeVisible()
+  await page.evaluate(() => document.fonts.ready)
+  await context.focus()
+  await context.evaluate((field) => {
+    const scroller = field.closest('main')!
+    scroller.scrollTop += field.getBoundingClientRect().top - 437
+  })
+  await expect(context).toBeFocused()
+  expect(Math.abs((await context.boundingBox())!.y - 437)).toBeLessThan(2)
+  await expectUncovered(context)
+
+  await page.setViewportSize({ width: 1024, height: 500 })
+  await expect(context).toBeFocused()
+  await expect(context).toBeInViewport({ ratio: 1 })
+  await expectUncovered(context)
+  await expect.poll(async () => {
+    const field = await context.boundingBox()
+    const bar = await saveBar.boundingBox()
+    return field && bar ? field.y + field.height - bar.y : Infinity
+  }).toBeLessThanOrEqual(0)
 })
 
 test('new agents inherit installation preferences saved after the catalog was loaded', async ({ page, workspace }) => {

@@ -20,6 +20,42 @@ import { withSettledRoutes } from './route-lifecycle'
 
 const MAIN_AGENT_ID = '00000000-0000-4000-8000-000000000001'
 
+isolatedWorkspaceTest('keyboard palette navigation restores or hands off focus after an Agent discard prompt', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 844 })
+  await page.goto(workspacePath('/agents/new'))
+  await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved agent name')
+
+  const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+
+  async function goToRules() {
+    await page.keyboard.press('Control+k')
+    const palette = page.getByRole('dialog', { name: 'Search and commands' })
+    await palette.getByRole('combobox').fill('rules')
+    await expect(palette.getByRole('option', { selected: true })).toContainText('Go to Rules')
+    await page.keyboard.press('Enter')
+    await expect(discard).toBeVisible()
+  }
+
+  await goToRules()
+  await page.keyboard.press('Escape')
+  await expect(discard).toBeHidden()
+  await expect(page).toHaveURL(workspacePath('/agents/new?section=identity'))
+  await expect(name).toHaveValue('Unsaved agent name')
+  await expect(name).toBeFocused()
+
+  await goToRules()
+  await discard.getByRole('button', { name: 'Keep editing', exact: true }).press('Enter')
+  await expect(name).toHaveValue('Unsaved agent name')
+  await expect(name).toBeFocused()
+
+  await goToRules()
+  await discard.getByRole('button', { name: 'Discard changes', exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath('/rules'))
+  await expect(page.getByRole('heading', { name: 'Rules', level: 1, exact: true })).toBeFocused()
+})
+
 isolatedWorkspaceTest('All settings returns keyboard focus to the compact Agent section control', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 768, height: 440 })
   const agent = workspace.service.agent({ name: 'Keyboard focus agent' })

@@ -93,6 +93,7 @@ import Modal from '../components/Modal.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSwitch from '../components/UiSwitch.vue'
+import { useDiscardNavigation } from '../discard-navigation'
 import {
   ArrowLeft,
   ChevronRight,
@@ -167,7 +168,7 @@ const fieldErrors = ref<Partial<Record<SectionId, string>>>({})
 const review = ref<{ lines: ReviewLine[], delegations: DelegationEffect[], nativeNodes: string[] } | null>(null)
 const reviewError = ref('')
 const leaving = ref(false)
-const pendingLeave = ref<string | null>(null)
+const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
 const deleting = ref(false)
 // Account access applies immediately and never joins the unsaved profile draft.
 const people = useAgentPeople(computed(() => isNew.value || notFound.value ? null : id.value))
@@ -1040,20 +1041,11 @@ function open(target?: SectionId) {
   void router.push({ query: target ? { section: target } : {} })
 }
 
-onBeforeRouteLeave((to) => {
+onBeforeRouteLeave(() => {
   if (leaving.value || !dirty.value || busy.value)
     return true
-  pendingLeave.value = to.fullPath
-  return false
+  return confirmLeave()
 })
-
-function confirmLeave() {
-  const target = pendingLeave.value
-  pendingLeave.value = null
-  leaving.value = true
-  if (target)
-    void router.push(target)
-}
 
 function beforeUnload(event: BeforeUnloadEvent) {
   if (dirty.value && !leaving.value)
@@ -1160,7 +1152,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             Overview
           </RouterLink>
           <template v-for="group in navGroups" :key="group.title">
-            <p class="mt-4 mb-1 px-3.5 text-3xs font-semibold uppercase tracking-[.12em] text-subtle @max-[660px]:mt-5 @max-[660px]:px-1">
+            <p class="mt-4 mb-1 px-3.5 text-3xs font-semibold uppercase tracking-[.12em] text-muted @max-[660px]:mt-5 @max-[660px]:px-1">
               {{ group.title }}
             </p>
             <RouterLink
@@ -1657,17 +1649,17 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
       @close="review = null"
       @confirm="commit"
     />
-    <Modal v-if="pendingLeave" title="Discard unsaved changes?" @close="pendingLeave = null">
+    <Modal v-if="pendingLeave" title="Discard unsaved changes?" @close="resolveLeave(false)">
       <div class="px-6.5 py-6 phone:p-5">
         <p class="text-sm">
           {{ changed.length }} unsaved {{ changed.length === 1 ? 'change' : 'changes' }} to this agent will be lost.
         </p>
       </div>
       <footer class="modal-actions sticky bottom-0 flex justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
-        <UiButton @click="pendingLeave = null">
+        <UiButton @click="resolveLeave(false)">
           Keep editing
         </UiButton>
-        <UiButton variant="danger" @click="confirmLeave">
+        <UiButton variant="danger" @click="resolveLeave(true)">
           Discard changes
         </UiButton>
       </footer>

@@ -1,3 +1,5 @@
+import type { Locator } from '@playwright/test'
+
 function luminance([red, green, blue]: readonly number[]) {
   const linear = (channel: number) => {
     const srgb = channel / 255
@@ -11,4 +13,27 @@ export function textContrast(foreground: readonly number[], background: readonly
   const a = luminance(foreground)
   const b = luminance(background)
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+}
+
+export async function renderedTextContrast(label: Locator) {
+  const { background, foreground } = await label.evaluate((element) => {
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 1
+    const pixel = canvas.getContext('2d')!
+    const colors: string[] = []
+    for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement)
+      colors.unshift(getComputedStyle(ancestor).backgroundColor)
+
+    const paint = (color: string) => {
+      pixel.fillStyle = color
+      pixel.fillRect(0, 0, 1, 1)
+    }
+
+    colors.forEach(paint)
+    const background = Array.from(pixel.getImageData(0, 0, 1, 1).data)
+    paint(getComputedStyle(element).color)
+    const foreground = Array.from(pixel.getImageData(0, 0, 1, 1).data)
+    return { background, foreground }
+  })
+  return textContrast(foreground, background)
 }

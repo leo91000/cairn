@@ -1,11 +1,17 @@
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { expect, it, vi } from 'vitest'
+import {
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest'
 import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import * as agentAccess from '../src/agent-access'
 import * as agentUse from '../src/agent-use'
+import * as discardNavigation from '../src/discard-navigation'
 import * as navigationFocus from '../src/navigation-focus'
 import * as pluginGrants from '../src/plugin-grants'
 import * as stickySaveBar from '../src/sticky-save-bar'
@@ -45,6 +51,7 @@ function pageSetup() {
     '../agent-access': agentAccess,
     '../plugin-grants': pluginGrants,
     '../agent-use': agentUse,
+    '../discard-navigation': discardNavigation,
     '../navigation-focus': navigationFocus,
     '../sticky-save-bar': stickySaveBar,
     // The owner's member list is not part of these save paths.
@@ -99,7 +106,9 @@ function pageSetup() {
       return {}
     },
   })
-  const page = exports.default.setup({}, { expose() {} })
+  const scope = vue.effectScope()
+  onTestFinished(() => scope.stop())
+  const page = scope.run(() => exports.default.setup({}, { expose() {} }))
   page.agent.value = original
   page.saved.value = agentAccess.draftOf(original as any)
   page.draft.value = agentAccess.draftOf(original as any)

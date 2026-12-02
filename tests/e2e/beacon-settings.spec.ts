@@ -84,6 +84,35 @@ test('workspace controls preserve focus across the phone breakpoint', async ({ p
   await expect(dock.getByRole('link', { name: 'Settings', exact: true })).toBeFocused()
 })
 
+test('widening from phone Account moves focus from Back to settings to the active Account link', async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 844 })
+  await page.goto(workspacePath('/settings/account'))
+  await signIn(page)
+  const back = page.getByRole('button', { name: 'Back to settings', exact: true })
+  await expect(back).toBeEnabled()
+  await back.focus()
+  await expect(back).toBeFocused()
+
+  await page.setViewportSize({ width: 641, height: 844 })
+  const account = sidebar(page).getByRole('link', { name: 'Account', exact: true })
+  await expect(account).toHaveAttribute('aria-current', 'page')
+  await expect(account).toBeFocused()
+})
+
+test('shrinking bare Settings moves focus from the Account panel to the phone Account link', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await page.goto(workspacePath('/settings'))
+  await signIn(page)
+  const report = page.getByText('Inspect local report', { exact: true })
+  await report.focus()
+  await expect(report).toBeFocused()
+
+  await page.setViewportSize({ width: 640, height: 844 })
+  const account = page.getByRole('main').getByRole('link', { name: 'Account', exact: true })
+  await expect(account).toBeFocused()
+  await expect(page).toHaveURL(workspacePath('/settings'))
+})
+
 test('phone Settings transfers Projects focus on the first widen', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(workspacePath('/settings'))

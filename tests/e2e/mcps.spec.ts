@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test'
 import { mcpProvider } from '../fixtures/mcp-provider'
-import { textContrast } from '../fixtures/text-contrast'
+import { renderedTextContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
   createAgent,
@@ -86,6 +86,27 @@ test('compact MCP Overview controls precede the section list in Tab order', asyn
   }
 })
 
+test('MCP Overview section headings meet AA contrast in both themes', async ({ page, workspace }) => {
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'MCP section contrast',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+  const sections = page.getByRole('navigation', { name: 'MCP sections' })
+
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    for (const name of ['Connection', 'Access', 'Advanced']) {
+      const label = sections.getByText(name, { exact: true })
+      await expect(label).toBeVisible()
+      await expect.poll(() => renderedTextContrast(label), { message: `${name} in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+    }
+  }
+})
+
 test('compact MCP health and last-checked labels meet AA contrast in both themes', async ({ page, workspace }) => {
   const provider = await mcpProvider()
   try {
@@ -121,28 +142,7 @@ test('compact MCP health and last-checked labels meet AA contrast in both themes
 
         for (const label of labels) {
           await expect(label).toBeVisible()
-          await expect.poll(async () => {
-            const { background, foreground } = await label.evaluate((element) => {
-              const canvas = document.createElement('canvas')
-              canvas.width = canvas.height = 1
-              const pixel = canvas.getContext('2d')!
-              const colors: string[] = []
-              for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement)
-                colors.unshift(getComputedStyle(ancestor).backgroundColor)
-
-              const paint = (color: string) => {
-                pixel.fillStyle = color
-                pixel.fillRect(0, 0, 1, 1)
-              }
-
-              colors.forEach(paint)
-              const background = Array.from(pixel.getImageData(0, 0, 1, 1).data)
-              paint(getComputedStyle(element).color)
-              const foreground = Array.from(pixel.getImageData(0, 0, 1, 1).data)
-              return { background, foreground }
-            })
-            return textContrast(foreground, background)
-          }, { message: `${colorScheme} contrast${hover ? ' on hover' : ''}` }).toBeGreaterThanOrEqual(4.5)
+          await expect.poll(() => renderedTextContrast(label), { message: `${colorScheme} contrast${hover ? ' on hover' : ''}` }).toBeGreaterThanOrEqual(4.5)
         }
       }
     }

@@ -26,6 +26,7 @@ import ProviderMark from '../components/ProviderMark.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSegments from '../components/UiSegments.vue'
+import { useDiscardNavigation } from '../discard-navigation'
 import {
   ArrowLeft,
   Check,
@@ -55,8 +56,7 @@ const pending = new Map<string, string>()
 const inheritedResets = ref(new Set<string>())
 const conflict = ref(false)
 const search = ref('')
-const leaving = ref(false)
-let leave: ((value: boolean) => void) | undefined
+const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
 let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let replacing = false
@@ -268,19 +268,8 @@ function beforeUnload(event: BeforeUnloadEvent) {
   }
 }
 
-function answerLeave(value: boolean) {
-  leaving.value = false
-  leave?.(value)
-  leave = undefined
-}
-
 function confirmNavigation() {
-  if (!dirty.value)
-    return true
-  leaving.value = true
-  return new Promise<boolean>((resolve) => {
-    leave = resolve
-  })
+  return dirty.value ? confirmLeave() : true
 }
 
 onBeforeRouteLeave(confirmNavigation)
@@ -489,13 +478,13 @@ onBeforeUnmount(() => {
         </footer>
       </template>
     </template>
-    <Modal v-if="leaving" title="Discard configuration changes?" @close="answerLeave(false)">
+    <Modal v-if="pendingLeave" title="Discard configuration changes?" @close="resolveLeave(false)">
       <p class="mb-5 text-sm text-muted">
         Your changes have not been saved.
       </p><div class="flex justify-end gap-2">
-        <UiButton @click="answerLeave(false)">
+        <UiButton @click="resolveLeave(false)">
           Keep editing
-        </UiButton><UiButton variant="primary" @click="answerLeave(true)">
+        </UiButton><UiButton variant="primary" @click="resolveLeave(true)">
           Discard changes
         </UiButton>
       </div>
