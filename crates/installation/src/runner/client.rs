@@ -50,6 +50,7 @@ pub(crate) const RETAINED_ANTIGRAVITY_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAV
 // Stay inside the supervisor's two-second child grace period.
 pub(crate) const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
 const ANTIGRAVITY_STOP_POLL: Duration = Duration::from_millis(50);
+const ANTIGRAVITY_STOP_READ_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StartupMode {
@@ -449,7 +450,23 @@ impl Controller {
                         None => tokio::time::sleep(delay).await,
                     }
                 }
-                self.observe_turn_start(url, phase, native).await
+                let observation = self.observe_turn_start(url, phase, native);
+                match drain {
+                    Some(stop) if stop.is_cancelled() => {
+                        tokio::time::timeout(ANTIGRAVITY_STOP_READ_TIMEOUT, observation)
+                            .await
+                            .unwrap_or(Ok(TurnStart::Unavailable))
+                    }
+                    Some(stop) => {
+                        // Stop can publish a receipt while the current response body is stalled.
+                        tokio::select! {
+                            biased;
+                            () = stop.cancelled() => Ok(TurnStart::Unavailable),
+                            result = observation => result,
+                        }
+                    }
+                    None => observation.await,
+                }
             })
             .await?
             .ok_or_else(timed_out)?;
@@ -2194,7 +2211,12 @@ mod physical_result_tests {
 
     #[tokio::test]
     async fn native_antigravity_drain_observes_a_delayed_unstarted_receipt() {
-        use axum::{Json, Router, response::IntoResponse, routing::get, routing::post};
+        native_antigravity_drain_with_pending_body(false).await;
+        native_antigravity_drain_with_pending_body(true).await;
+    }
+
+    async fn native_antigravity_drain_with_pending_body(stalled_body: bool) {
+        use axum::{Json, Router, body::Body, response::IntoResponse, routing::get, routing::post};
         use std::sync::{Arc, Mutex};
         use tokio::sync::Notify;
 
@@ -2229,6 +2251,12 @@ mod physical_result_tests {
                                 .into_response();
                         }
                         pending.notify_one();
+                        if stalled_body {
+                            let body = Body::from_stream(futures_util::stream::pending::<
+                                std::result::Result<Vec<u8>, std::io::Error>,
+                            >());
+                            return (StatusCode::ACCEPTED, body).into_response();
+                        }
                         (
                             StatusCode::ACCEPTED,
                             Json(json!({ "pending": true, "nativePreparation": true })),
