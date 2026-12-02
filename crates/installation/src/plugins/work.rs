@@ -1307,6 +1307,7 @@ mod tests {
         SchedulerAfterSettlement,
         SchedulerExplicitlyPaused,
         SchedulerWithExpiredInventory,
+        SchedulerWithRequiredWorkspace,
     }
 
     #[tokio::test]
@@ -1375,6 +1376,11 @@ mod tests {
         assert_inventory_wait(InventoryTiming::SchedulerWithExpiredInventory).await;
     }
 
+    #[tokio::test]
+    async fn scheduler_holds_input_when_the_required_workspace_is_absent() {
+        assert_inventory_wait(InventoryTiming::SchedulerWithRequiredWorkspace).await;
+    }
+
     async fn assert_inventory_wait(timing: InventoryTiming) {
         let root = tempfile::tempdir().unwrap();
         let service = Service::new(crate::common::config(root.path()))
@@ -1387,9 +1393,11 @@ mod tests {
         let replay_after_timeout = timing == InventoryTiming::PluginReplayAfterMissedTimeout;
         let explicitly_paused = timing == InventoryTiming::SchedulerExplicitlyPaused;
         let scheduler_expired = timing == InventoryTiming::SchedulerWithExpiredInventory;
+        let required_workspace = timing == InventoryTiming::SchedulerWithRequiredWorkspace;
         let scheduler_settlement = timing == InventoryTiming::SchedulerAfterSettlement
             || explicitly_paused
-            || scheduler_expired;
+            || scheduler_expired
+            || required_workspace;
         let earlier = if timing == InventoryTiming::RetirementAfterMissedTimeout {
             context.event["payload"]["id"] = json!("before-the-turn-failed");
             let queued = submit(&service, &context, &args).await.unwrap();
@@ -1420,10 +1428,15 @@ mod tests {
                         None,
                     )?;
                     if scheduler_settlement {
-                        db.save_checkpoint_boundary(&run, &json!({
+                        let mut checkpoint = json!({
                             "launched": true, "launchedTurn": initial, "startRejected": false,
                             "workspaceInitialized": true,
-                        }))?;
+                        });
+                        if required_workspace {
+                            checkpoint["requiredNativeWorkspaceNode"] = json!(node);
+                            checkpoint["requiredNativeWorkspaceAttempt"] = json!(id());
+                        }
+                        db.save_checkpoint_boundary(&run, &checkpoint)?;
                     }
                     let mut row = db.conversation_boundary(&chat)?.unwrap();
                     row["runId"] = json!(run);
@@ -1466,6 +1479,7 @@ mod tests {
                 | InventoryTiming::SchedulerAfterSettlement
                 | InventoryTiming::SchedulerExplicitlyPaused
                 | InventoryTiming::SchedulerWithExpiredInventory
+                | InventoryTiming::SchedulerWithRequiredWorkspace
         );
         service
             .store
@@ -1656,9 +1670,21 @@ mod tests {
                 .store
                 .read(move |db| {
                     let run = db.run(&run)?.unwrap();
-                    if explicitly_paused || scheduler_expired {
+                    if explicitly_paused || scheduler_expired || required_workspace {
                         assert_eq!(run["status"], RunStatus::Failed);
                         assert!(db.conversation(&chat)?.unwrap().paused);
+                        if required_workspace {
+                            let checkpoint = crate::worker::checkpoint::RunCheckpoint::load_in(
+                                db,
+                                text(&run, "id"),
+                            )?
+                            .unwrap();
+                            assert_eq!(
+                                checkpoint.required_native_workspace_node.as_deref(),
+                                run["nodeId"].as_str()
+                            );
+                            assert!(checkpoint.required_native_workspace_attempt.is_some());
+                        }
                         return Ok(());
                     }
                     assert_eq!(run["status"], RunStatus::Queued);

@@ -1007,13 +1007,25 @@ pub(crate) fn queued_plugin_inventory_admission(
             });
             save_pending_plugin_inventory(db, &chat.id, &wait)?;
         }
-        if tracked
-            && matches!(
-                resolution,
-                Some(RetainedInventoryResolution::WorkspaceAbsent(_))
-            )
-        {
-            admission = WorkspaceAbsent;
+        if matches!(
+            resolution,
+            Some(RetainedInventoryResolution::WorkspaceAbsent(_))
+        ) {
+            let required_workspace = run["freshSessionWorkspaceNode"].is_string()
+                || run["freshSessionWorkspaceAttempt"].is_string()
+                || crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "id"))?
+                    .is_some_and(|checkpoint| {
+                        checkpoint.required_native_workspace_node.is_some()
+                            || checkpoint.required_native_workspace_attempt.is_some()
+                    });
+            if required_workspace {
+                // A verified absence cannot release an explicit requirement.
+                crate::chats::pause_in(db, &chat.id, true)?;
+                return Ok(Hold);
+            }
+            if tracked {
+                admission = WorkspaceAbsent;
+            }
         }
     }
     if starting_turn {
