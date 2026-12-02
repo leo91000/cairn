@@ -396,9 +396,19 @@ async fn fence_attempt_authorized(
                     &runner_url,
                     attempt,
                     &authorize,
-                    settled_status,
-                    may_defer,
-                    may_wait_for_reuse,
+                    StopReceiptPolicy {
+                        settled_status,
+                        may_defer,
+                        may_wait_for_reuse,
+                        require_native_disposition: run["status"] == RunStatus::Queued
+                            && run["recoveryPending"] == true
+                            && run["cancelRequestedAt"].is_null()
+                            && run["sessionId"].is_null()
+                            && checkpoint.as_ref().is_some_and(|saved| {
+                                saved.required_native_workspace_node.is_some()
+                                    && saved.start_rejected == Some(false)
+                            }),
+                    },
                 )
                 .await?
             }
@@ -589,9 +599,7 @@ pub(crate) async fn fence_retired(
             &runner_url,
             attempt,
             &crate::authorization::Authorization::default(),
-            None,
-            false,
-            false,
+            StopReceiptPolicy::default(),
         )
         .await?;
     }
@@ -767,14 +775,20 @@ async fn observe_legacy_native_cleanup(
     )
 }
 
+#[derive(Default)]
+struct StopReceiptPolicy {
+    settled_status: Option<RunStatus>,
+    may_defer: bool,
+    may_wait_for_reuse: bool,
+    require_native_disposition: bool,
+}
+
 async fn fence_runner(
     s: &Service,
     runner_url: &str,
     attempt: &str,
     authorize: &crate::authorization::Authorization,
-    settled_status: Option<RunStatus>,
-    may_defer: bool,
-    may_wait_for_reuse: bool,
+    policy: StopReceiptPolicy,
 ) -> Result<FencedCleanup> {
     authorize.recheck().await?;
     if runner_url.is_empty() {
@@ -793,6 +807,7 @@ async fn fence_runner(
         .send()
         .await;
     let mut cleanup = None;
+    let mut native_disposition = false;
     let confirmed = match response {
         Ok(response) if response.status().is_success() => {
             let mut status_protocol = None;
@@ -806,10 +821,12 @@ async fn fence_runner(
                     return Ok(FencedCleanup::UnstartedNative);
                 }
                 cleanup = crate::runner::client_cleanup_result(&value, attempt);
-                if may_defer
+                let retired = value["NativeCleanupRetired"]["attemptId"].as_str() == Some(attempt);
+                native_disposition = retired || value.is_i64() || value["StatusCode"].is_i64();
+                if policy.may_defer
                     && cleanup.is_none()
                     && value["FinalizationFailed"] != true
-                    && value["NativeCleanupRetired"]["attemptId"].as_str() == Some(attempt)
+                    && retired
                 {
                     return Ok(FencedCleanup::FlushedNative);
                 }
@@ -823,9 +840,9 @@ async fn fence_runner(
                 .and_then(|result| result.native_cleanup.as_ref())
             {
                 if status_protocol == Some(crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL)
-                    && (may_defer || may_wait_for_reuse)
+                    && (policy.may_defer || policy.may_wait_for_reuse)
                 {
-                    let state = if may_wait_for_reuse {
+                    let state = if policy.may_wait_for_reuse {
                         // Older checkpoints lack the durable observation. The
                         // controller can now prove reuse for this exact fence.
                         DeferredCleanupState::AwaitingRetirement
@@ -839,12 +856,12 @@ async fn fence_runner(
                         message: message.clone(),
                     }));
                 }
-                if settled_status == Some(RunStatus::Succeeded)
+                if policy.settled_status == Some(RunStatus::Succeeded)
                     && confirm_late_native_cleanup(s, &url, attempt, &credential, authorize).await
                 {
                     return Ok(FencedCleanup::FlushedNative);
                 }
-            } else if cleanup.is_none() && settled_status.is_some() {
+            } else if cleanup.is_none() && policy.settled_status.is_some() {
                 // Both controllers expose explicit flush failures through the
                 // terminal result. DELETE may only acknowledge that they stopped.
                 authorize.recheck().await?;
@@ -862,6 +879,13 @@ async fn fence_runner(
         Ok(response) if response.status() == 404 => true,
         _ => false,
     };
+    if policy.require_native_disposition && !native_disposition && cleanup.is_none() {
+        // The lease only fences a workload. It cannot say which retained
+        // workspace generation the controller recorded before stopping.
+        return Err(Error::unavailable(
+            "Waiting for the previous native start receipt.",
+        ));
+    }
     if !confirmed && !node_lease_expired(s, attempt).await? {
         return Err(Error::unavailable(
             "Waiting for the previous VM execution lease to expire.",
@@ -956,26 +980,38 @@ pub async fn session(s: &Service, run: &Value, home: &Path, cwd: &Path) -> Resul
 mod tests {
     use super::*;
     use crate::{common::attempt_fixture::DbAttemptFixture, run_fixture::DbRunFixture};
-    use axum::{Json, Router, routing::delete};
+    use axum::{Json, Router, http::StatusCode, routing::delete};
     use serde_json::json;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     };
 
     #[tokio::test]
     async fn a_pending_native_stop_receipt_keeps_the_attempt_until_the_final_reply() {
         let attempt = crate::config::id();
-        let ready = Arc::new(AtomicBool::new(false));
+        let response_stage = Arc::new(AtomicU8::new(0));
         let app = Router::new().route(
             "/runs/{attempt}",
             delete({
-                let (attempt, ready) = (attempt.clone(), ready.clone());
+                let (attempt, response_stage) = (attempt.clone(), response_stage.clone());
                 move || async move {
-                    if ready.load(Ordering::Acquire) {
-                        Json(json!({ "NativeStartFenced": { "attemptId": attempt } }))
-                    } else {
-                        Json(json!({ "NativeStartFencePending": { "attemptId": attempt } }))
+                    match response_stage.load(Ordering::Acquire) {
+                        0 => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "NativeStartFencePending": { "attemptId": attempt },
+                            })),
+                        ),
+                        1 => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))),
+                        2 => (StatusCode::OK, Json(json!({}))),
+                        3 => (StatusCode::NOT_FOUND, Json(json!({}))),
+                        _ => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "NativeStartFenced": { "attemptId": attempt },
+                            })),
+                        ),
                     }
                 }
             }),
@@ -993,7 +1029,8 @@ mod tests {
                 let id = crate::config::id();
                 let node = crate::nodes::LOCAL_NODE_ID;
                 let run = db.add_run_fixture(&json!({
-                    "id": id, "taskId": id, "trigger": "chat", "status": "failed",
+                    "id": id, "taskId": id, "trigger": "chat", "status": "queued",
+                    "recoveryPending": true,
                     "executionBackend": "native", "nodeId": node,
                 }), None)?;
                 db.put_attempt_fixture(&json!({
@@ -1002,6 +1039,7 @@ mod tests {
                 }))?;
                 let saved = RunCheckpoint::from_value(json!({
                     "runnerId": attempt, "nodeId": node, "launched": true,
+                    "startRejected": false,
                     "launchedTurn": "fixture", "prepared": { "backend": "native", "isolated": true },
                     "requiredNativeWorkspaceNode": node,
                     "requiredNativeWorkspaceAttempt": crate::config::id(),
@@ -1015,12 +1053,15 @@ mod tests {
             tokio::time::Instant::now() - Duration::from_secs(60),
         );
         assert!(node_lease_expired(&service, &attempt).await.unwrap());
-        let pending = fence_attempt(&service, &run, Some(&saved)).await;
-        assert!(matches!(pending, Err(error) if error.status == 503));
-        let retained = service.store.attempt(&attempt).await.unwrap().unwrap();
-        assert!(!retained.released && retained.disk_materialized);
+        for stage in 0..4 {
+            response_stage.store(stage, Ordering::Release);
+            let pending = fence_attempt(&service, &run, Some(&saved)).await;
+            assert!(matches!(pending, Err(error) if error.status == 503));
+            let retained = service.store.attempt(&attempt).await.unwrap().unwrap();
+            assert!(!retained.released && retained.disk_materialized);
+        }
 
-        ready.store(true, Ordering::Release);
+        response_stage.store(4, Ordering::Release);
         assert!(matches!(
             fence_attempt(&service, &run, Some(&saved)).await.unwrap(),
             FenceDisposition::Fenced
