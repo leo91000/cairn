@@ -1686,7 +1686,7 @@ async fn manual_acp_resume_sends_proven_unstarted_input_in_a_saved_session() {
     let original = "fixture:accept-acp-steer Handle a new input.";
     let mut input = plan(&root, "gemini-4-neon-high", original);
     input["sessionId"] = thread(&events).into();
-    input["execution"]["recovery"] = true.into();
+    input["execution"]["recovery"] = false.into();
     input["antigravityManualResume"] = true.into();
     input["antigravityInputNeverStarted"] = true.into();
     input["execution"]["attachments"] = json!([{

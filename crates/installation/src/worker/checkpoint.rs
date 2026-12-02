@@ -549,13 +549,32 @@ impl RunCheckpoint {
             .map_or(self.launched == Some(false), |turn| turn != message)
     }
 
-    pub(super) fn authorize_unstarted_antigravity_input(&self, plan: &mut Value) {
+    pub(super) fn authorize_antigravity_input(
+        &self,
+        plan: &mut Value,
+        has_saved_session: bool,
+    ) -> Result<()> {
         let execution = &plan["execution"];
-        if execution["recovery"] == true
-            && self.antigravity_turn_never_started(crate::validation::text(execution, "messageId"))
-        {
+        let message = execution["messageId"].as_str();
+        let manual_resume =
+            message.is_some_and(|message| self.manual_antigravity_resume_pending(message));
+        if manual_resume && !has_saved_session {
+            return Err(crate::error::Error::coded(
+                409,
+                crate::antigravity::SESSION_UNAVAILABLE_CODE,
+                "The saved Antigravity conversation is unavailable.",
+            ));
+        }
+
+        let input_never_started = (execution["recovery"] == true || manual_resume)
+            && message.is_some_and(|message| self.antigravity_turn_never_started(message));
+        if manual_resume {
+            plan["antigravityManualResume"] = true.into();
+        }
+        if input_never_started {
             plan["antigravityInputNeverStarted"] = true.into();
         }
+        Ok(())
     }
 
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
@@ -2288,6 +2307,47 @@ mod tests {
         checkpoint.account_pause("attempt", 30_000);
         assert_eq!(checkpoint.deadline(), None);
         assert!(!checkpoint.expired());
+    }
+
+    #[test]
+    fn manual_antigravity_resume_can_prove_input_unsent_before_recovery_is_recorded() {
+        let mut saved = RunCheckpoint {
+            launched: Some(true),
+            launched_turn: Some("previous".into()),
+            antigravity_manual_resume: Some(AntigravityManualResume {
+                message_id: "message".into(),
+                attempt_id: None,
+            }),
+            ..Default::default()
+        };
+        let plan = |message| serde_json::json!({ "execution": { "messageId": message, "recovery": false } });
+
+        let mut manual = plan("message");
+        saved
+            .authorize_antigravity_input(&mut manual, true)
+            .unwrap();
+        assert_eq!(manual["antigravityManualResume"], true);
+        assert_eq!(manual["antigravityInputNeverStarted"], true);
+        let error = saved
+            .authorize_antigravity_input(&mut plan("message"), false)
+            .unwrap_err();
+        assert_eq!(
+            error.code.as_deref(),
+            Some(crate::antigravity::SESSION_UNAVAILABLE_CODE)
+        );
+
+        let mut other = plan("other");
+        saved.authorize_antigravity_input(&mut other, true).unwrap();
+        assert!(other["antigravityManualResume"].is_null());
+        assert!(other["antigravityInputNeverStarted"].is_null());
+
+        saved.launched_turn = Some("message".into());
+        let mut started = plan("message");
+        saved
+            .authorize_antigravity_input(&mut started, true)
+            .unwrap();
+        assert_eq!(started["antigravityManualResume"], true);
+        assert!(started["antigravityInputNeverStarted"].is_null());
     }
 
     #[test]

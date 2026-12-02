@@ -389,7 +389,9 @@ async fn only_canonical_antigravity_start_rejection_can_restore_unsent_input() {
             assert_eq!(run["status"], "queued");
         }
         let mut next_plan = json!({ "execution": run["chatExecution"] });
-        durable.authorize_unstarted_antigravity_input(&mut next_plan);
+        durable
+            .authorize_antigravity_input(&mut next_plan, prior.is_some())
+            .unwrap();
         let can_send = next_plan["execution"]["recovery"] == false
             || next_plan["antigravityInputNeverStarted"] == true;
         assert_eq!(can_send, canonical && prior != Some(message));
