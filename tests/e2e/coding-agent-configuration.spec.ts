@@ -110,6 +110,36 @@ test('native form and text share comments and advanced options across save and r
   await page.keyboard.press('Tab')
   await context.fill('1000000')
   await expectUncovered(context)
+  await context.evaluate((field) => {
+    const scroller = field.closest('main')!
+    field.blur()
+    // Reproduce a browser leaving the field directly behind the sticky save bar.
+    scroller.scrollTop += field.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom
+    field.focus({ preventScroll: true })
+  })
+  await expect(context).toBeFocused()
+  await expectUncovered(context)
+  const resized = await context.evaluateHandle((field) => {
+    const scroller = field.closest('main')!
+    const previousHeight = scroller.clientHeight
+    const placed = new Promise<void>((resolve) => {
+      const observer = new ResizeObserver(() => {
+        if (scroller.clientHeight === previousHeight)
+          return
+        observer.disconnect()
+        // Replay the old scroll placement after the viewport changes with focus retained.
+        scroller.scrollTop += field.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom
+        resolve()
+      })
+      observer.observe(scroller)
+    })
+    return { placed }
+  })
+  await page.setViewportSize({ width: 360, height: 632 })
+  await resized.evaluate(({ placed }) => placed)
+  await resized.dispose()
+  await expect(context).toBeFocused()
+  await expectUncovered(context)
   if (viewport)
     await page.setViewportSize(viewport)
   await page.getByRole('button', { name: 'config.toml', exact: true }).click()

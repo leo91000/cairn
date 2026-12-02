@@ -54,10 +54,14 @@ const inheritedResets = ref(new Set<string>())
 const conflict = ref(false)
 const search = ref('')
 const leaving = ref(false)
+const editor = ref<HTMLElement>()
+const saveBar = ref<HTMLElement>()
 let leave: ((value: boolean) => void) | undefined
 let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let replacing = false
+let layoutObserver: ResizeObserver | undefined
+let revealFrame: number | undefined
 const dirty = computed(() => document.value !== saved.value || !!fieldError.value || Object.keys(fieldDrafts.value).length > 0 || inheritedResets.value.size > 0)
 const back = computed(() => agentId.value ? `/agents/${agentId.value}?section=model` : '/settings/installation')
 const backLabel = computed(() => agentId.value ? 'Back to agent' : 'Back to installation settings')
@@ -281,23 +285,63 @@ function confirmNavigation() {
   })
 }
 
+function revealFocusedControl() {
+  if (revealFrame !== undefined)
+    return
+  revealFrame = requestAnimationFrame(() => {
+    revealFrame = undefined
+    const panel = editor.value
+    const bar = saveBar.value
+    const scroller = panel?.closest('main')
+    const focused = panel?.ownerDocument.activeElement
+    if (!scroller || !panel || !bar || !focused || !panel.contains(focused) || bar.contains(focused))
+      return
+
+    const availableBottom = bar.getBoundingClientRect().top - 8
+    const availableHeight = availableBottom - scroller.getBoundingClientRect().top
+    if (availableHeight <= 0)
+      return
+
+    const bounds = focused.getBoundingClientRect()
+    const overflow = bounds.top + Math.min(bounds.height, availableHeight) - availableBottom
+    if (overflow > 0)
+      scroller.scrollTop += overflow
+  })
+}
+
 onBeforeRouteLeave(confirmNavigation)
 onBeforeRouteUpdate(confirmNavigation)
 watch(() => [provider.value, agentId.value], load, { immediate: true })
+watch(saveBar, (bar, previous) => {
+  if (previous)
+    layoutObserver?.unobserve(previous)
+  if (bar)
+    layoutObserver?.observe(bar)
+})
 onMounted(() => {
   window.addEventListener('keydown', shortcut)
   window.addEventListener('beforeunload', beforeUnload)
+  const scroller = editor.value?.closest('main')
+  if (scroller) {
+    layoutObserver = new ResizeObserver(revealFocusedControl)
+    layoutObserver.observe(scroller)
+    if (saveBar.value)
+      layoutObserver.observe(saveBar.value)
+  }
 })
 onBeforeUnmount(() => {
   ++generation
   clearTimeout(timer)
+  layoutObserver?.disconnect()
+  if (revealFrame !== undefined)
+    cancelAnimationFrame(revealFrame)
   window.removeEventListener('keydown', shortcut)
   window.removeEventListener('beforeunload', beforeUnload)
 })
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-5xl pb-24">
+  <div ref="editor" class="mx-auto w-full max-w-5xl pb-24" @focusin="revealFocusedControl">
     <RouterLink :to="back" class="mb-7 inline-flex min-h-11 items-center gap-2 text-sm text-muted hover:text-ink">
       <Icon :name="ArrowLeft" :size="16" />{{ backLabel }}
     </RouterLink>
@@ -475,7 +519,7 @@ onBeforeUnmount(() => {
             {{ notice }}
           </p>
         </div>
-        <footer class="sticky bottom-0 z-10 mt-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]">
+        <footer ref="saveBar" class="sticky bottom-0 z-10 mt-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]">
           <span class="inline-flex items-center gap-2 text-xs" :class="dirty ? 'text-accent' : 'text-muted'"><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
           <div class="flex items-center gap-2">
             <UiButton :disabled="busy || checking || !dirty" @click="load">
