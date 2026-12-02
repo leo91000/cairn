@@ -62,9 +62,13 @@ let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let replacing = false
 let layoutObserver: ResizeObserver | undefined
+let scrollContainer: HTMLElement | null = null
 let revealFrame: number | undefined
-let previousScrollport: DOMRect | undefined
+let previousLayout = ''
+let previousFocus: Element | null = null
+let focusWasVisible = false
 let focusMoved = false
+let layoutChanged = false
 const dirty = computed(() => document.value !== saved.value || !!fieldError.value || Object.keys(fieldDrafts.value).length > 0 || inheritedResets.value.size > 0)
 const back = computed(() => agentId.value ? `/agents/${agentId.value}?section=model` : '/settings/installation')
 const backLabel = computed(() => agentId.value ? 'Back to agent' : 'Back to installation settings')
@@ -291,47 +295,63 @@ function confirmNavigation() {
 function revealFocusedControl(event?: Event) {
   if (event?.type === 'focusin')
     focusMoved = true
+  if (event?.type !== 'scroll')
+    layoutChanged = true
   if (revealFrame !== undefined)
     return
   revealFrame = requestAnimationFrame(() => {
     revealFrame = undefined
     const newFocus = focusMoved
+    const updateLayout = layoutChanged
     focusMoved = false
+    layoutChanged = false
     const panel = editor.value
     const bar = saveBar.value
-    const scroller = panel?.closest('main')
+    const scroller = scrollContainer
     if (!scroller || !panel || !bar)
       return
 
     const scrollport = scroller.getBoundingClientRect()
-    const oldScrollport = previousScrollport ?? scrollport
-    previousScrollport = scrollport
     const barBounds = bar.getBoundingClientRect()
+    const viewport = window.visualViewport
+    const visibleTop = Math.max(scrollport.top, viewport?.offsetTop ?? scrollport.top)
+    const visibleBottom = viewport ? viewport.offsetTop + viewport.height : scrollport.bottom
+    const layout = [scrollport.top, scrollport.width, scrollport.height, panel.offsetHeight, barBounds.height, visibleTop, visibleBottom].join(',')
+    // A scroll event can arrive before ResizeObserver for the same layout change.
+    if (!updateLayout && layout !== previousLayout)
+      return
+    previousLayout = layout
+
     // Keep room for an input and its focus ring in very short windows.
     stickSaveBar.value = scrollport.height >= barBounds.height + 64
 
     const focused = panel.ownerDocument.activeElement
+    const reveal = newFocus || (updateLayout && focused === previousFocus && focusWasVisible)
+    previousFocus = focused
+    focusWasVisible = false
     if (!focused || !panel.contains(focused) || bar.contains(focused))
       return
 
-    const bounds = focused.getBoundingClientRect()
-    // Reclaim focus that fell below a shrinking scrollport, while preserving a scroll away.
-    const intersectsScrollport = bounds.top < Math.max(scrollport.bottom, oldScrollport.bottom) && bounds.bottom > Math.min(scrollport.top, oldScrollport.top)
-    if (!newFocus && !intersectsScrollport)
-      return
-
-    const viewport = window.visualViewport
-    const visibleTop = Math.max(scrollport.top, viewport?.offsetTop ?? scrollport.top)
-    const visibleBottom = viewport ? viewport.offsetTop + viewport.height : scrollport.bottom
     const barTop = Math.min(barBounds.top, scrollport.bottom - barBounds.height)
-    const availableBottom = Math.min(visibleBottom, stickSaveBar.value ? barTop : scrollport.bottom) - 8
-    const availableHeight = availableBottom - visibleTop
+    const visibleFieldBottom = Math.min(visibleBottom, stickSaveBar.value ? barTop : scrollport.bottom)
+    const fieldTopWithClearance = visibleTop + 8
+    const fieldBottomWithClearance = visibleFieldBottom - 8
+    const availableHeight = fieldBottomWithClearance - fieldTopWithClearance
     if (availableHeight <= 0)
       return
 
-    const overflow = bounds.top + Math.min(bounds.height, availableHeight) - availableBottom
-    if (overflow > 0)
-      scroller.scrollTop += overflow
+    if (reveal) {
+      const bounds = focused.getBoundingClientRect()
+      const fittingHeight = Math.min(bounds.height, availableHeight)
+      const desiredTop = Math.min(Math.max(fieldTopWithClearance, bounds.top), fieldBottomWithClearance - fittingHeight)
+      if (desiredTop !== bounds.top)
+        scroller.scrollTop += bounds.top - desiredTop
+    }
+
+    // An ordinary scroll records visibility without pulling the reader back.
+    const bounds = focused.getBoundingClientRect()
+    const focusPoint = bounds.top + Math.min(bounds.height, availableHeight) / 2
+    focusWasVisible = focusPoint >= visibleTop && focusPoint < visibleFieldBottom
   })
 }
 
@@ -343,10 +363,11 @@ onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
   window.visualViewport?.addEventListener('resize', revealFocusedControl)
   const panel = editor.value
-  const scroller = panel?.closest('main')
-  if (panel && scroller) {
+  scrollContainer = panel?.closest('main') ?? null
+  if (panel && scrollContainer) {
+    scrollContainer.addEventListener('scroll', revealFocusedControl, { passive: true })
     layoutObserver = new ResizeObserver(() => revealFocusedControl())
-    layoutObserver.observe(scroller)
+    layoutObserver.observe(scrollContainer)
     layoutObserver.observe(panel)
   }
 })
@@ -354,6 +375,7 @@ onBeforeUnmount(() => {
   ++generation
   clearTimeout(timer)
   layoutObserver?.disconnect()
+  scrollContainer?.removeEventListener('scroll', revealFocusedControl)
   if (revealFrame !== undefined)
     cancelAnimationFrame(revealFrame)
   window.visualViewport?.removeEventListener('resize', revealFocusedControl)

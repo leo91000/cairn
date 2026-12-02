@@ -24,13 +24,14 @@ async function expectFieldAboveSaveBar(field: Locator) {
     const bounds = element.getBoundingClientRect()
     const top = Math.max(scrollport.top, viewport?.offsetTop ?? scrollport.top)
     const bottom = Math.min(scrollport.bottom, footer.top, viewport ? viewport.offsetTop + viewport.height : scrollport.bottom)
-    return bounds.top >= top && bounds.bottom <= bottom
-  })).toBe(true)
+    return Math.min(bounds.top - top, bottom - bounds.bottom)
+  })).toBeGreaterThanOrEqual(0)
 }
 
 test.beforeEach(async ({ page, workspace }) => {
   await page.goto(workspace.url)
   await signIn(page)
+  await page.waitForURL(url => url.pathname === workspacePath('/'))
 })
 
 test('new agents inherit installation preferences saved after the catalog was loaded', async ({ page, workspace }) => {
@@ -211,7 +212,7 @@ test('a visual viewport resize reveals a focused form field', async ({ page, wor
   expect(await context.evaluate(field => field.closest('main')!.clientHeight)).toBe(layoutHeight)
 })
 
-test('resizing keeps the scroll position after scrolling away from a focused field', async ({ page, workspace }) => {
+test('resizing keeps the scroll position after scrolling a focused field behind the save bar', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 640 })
   await save(workspace, 'model_context_window = 200000\n')
   await page.goto(workspacePath('/settings/coding-agents/codex'))
@@ -220,16 +221,51 @@ test('resizing keeps the scroll position after scrolling away from a focused fie
   await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
   await expectFieldAboveSaveBar(context)
 
-  const outsideScrollport = await context.evaluate((field) => {
+  const { scrollTop, covered } = await context.evaluate(async (field) => {
     const scroller = field.closest('main')!
-    scroller.scrollTop = 0
-    return field.getBoundingClientRect().top >= scroller.getBoundingClientRect().bottom
+    const footer = scroller.querySelector('footer')!
+    scroller.scrollTop += field.getBoundingClientRect().top - footer.getBoundingClientRect().top - 4
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    return {
+      scrollTop: scroller.scrollTop,
+      covered: field.getBoundingClientRect().top >= footer.getBoundingClientRect().top,
+    }
   })
-  expect(outsideScrollport).toBe(true)
+  expect(covered).toBe(true)
   await page.setViewportSize({ width: 360, height: 632 })
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   await expect(context).toBeFocused()
-  expect(await context.evaluate(field => field.closest('main')!.scrollTop)).toBe(0)
+  expect(await context.evaluate(field => field.closest('main')!.scrollTop)).toBe(scrollTop)
+})
+
+test('a focused setting stays visible when the form reflows in either direction', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1040, height: 740 })
+  await save(workspace, 'tool_output_token_limit = 1000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const field = page.getByLabel('Tool output limit', { exact: true })
+  await field.fill('2000')
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+  await field.evaluate(async (element) => {
+    const scroller = element.closest('main')!
+    const footer = scroller.querySelector('footer')!
+    scroller.scrollTop += element.getBoundingClientRect().bottom - footer.getBoundingClientRect().top + 9
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
+  await expectFieldAboveSaveBar(field)
+
+  await page.setViewportSize({ width: 320, height: 410 })
+  await expect(field).toBeFocused()
+  await expectFieldAboveSaveBar(field)
+  await field.evaluate(async (element) => {
+    const scroller = element.closest('main')!
+    scroller.scrollTop += element.getBoundingClientRect().top - 100
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
+  await expectFieldAboveSaveBar(field)
+
+  await page.setViewportSize({ width: 1040, height: 740 })
+  await expect(field).toBeFocused()
+  await expectFieldAboveSaveBar(field)
 })
 
 test('agent customizations reset to live installation values without pinning unrelated settings', async ({ page, workspace }) => {
