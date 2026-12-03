@@ -535,10 +535,12 @@ test.describe('hover previews', () => {
     await expect(trigger).toBeFocused()
     await expect(trigger).toBeInViewport({ ratio: 1 })
     await expect(preview).toBeVisible()
-    await expect.poll(async () => (await preview.boundingBox())?.y).not.toBe(initialTip.y)
-    const tip = (await preview.boundingBox())!
-    const row = (await trigger.locator('xpath=..').boundingBox())!
-    expect(tip.y + tip.height <= row.y || tip.y >= row.y + row.height).toBe(true)
+    await expect.poll(() => trigger.evaluate((button, initialTop) => {
+      // Measure both boxes in the same frame while native keyboard scrolling settles.
+      const tip = document.querySelector('[role="tooltip"]')?.getBoundingClientRect()
+      const row = button.closest('[data-fil-key]')!.getBoundingClientRect()
+      return tip && tip.top !== initialTop && (tip.bottom <= row.top || tip.top >= row.bottom)
+    }, initialTip.y)).toBe(true)
 
     await list.evaluate(element => element.scrollTop = element.scrollHeight)
     await expect(preview).toBeHidden()
