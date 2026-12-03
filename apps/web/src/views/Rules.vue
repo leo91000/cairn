@@ -4,9 +4,11 @@ import type { HookRuleCatalog } from '../../../../packages/contracts/generated/t
 import type { HookRuleSummary } from '../../../../packages/contracts/generated/typescript/HookRuleSummary'
 import {
   computed,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
+  useTemplateRef,
   watch,
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -24,6 +26,8 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import { blockTitles, describeTrigger, relativeTime } from '../hook-rules'
 import { Plus, Search, Zap } from '../icons'
+import { focusAndReveal } from '../navigation-focus'
+import { captureRuleDetailFocus, findRuleDetailFocus } from '../rule-detail-focus'
 
 // Rules open beside the list on wide screens and in a sheet on phones.
 const route = useRoute()
@@ -40,7 +44,10 @@ const query = ref('')
 const filter = ref<'all' | 'mine' | 'blocked'>('all')
 const wideQuery = window.matchMedia('(width > 1180px)')
 const wide = ref(wideQuery.matches)
-const onWide = () => wide.value = wideQuery.matches
+const tab = ref<'flow' | 'history' | 'versions'>('flow')
+const inlineDetail = useTemplateRef<HTMLElement>('inlineDetail')
+const sheetDetail = useTemplateRef<HTMLElement>('sheetDetail')
+let sheetFocus: { ruleId: string, selector: string } | undefined
 let timer: ReturnType<typeof setInterval>
 let disposed = false
 let listRequest = 0
@@ -87,6 +94,31 @@ const summary = computed(() => {
   return `${active} active · ${scoped.value.length - active} stopped`
 })
 const agentName = (id: string) => state.agents.find(agent => agent.id === id)?.name ?? catalog.value?.agents.find(agent => agent.agentId === id)?.name ?? 'Agent'
+
+async function onWide() {
+  const next = wideQuery.matches
+  if (next === wide.value)
+    return
+
+  const ruleId = shownRule.value?.id
+  const detail = wide.value ? inlineDetail.value : sheetDetail.value
+  const selector = ruleId && chosenId.value === ruleId ? captureRuleDetailFocus(detail, document.activeElement) : undefined
+  sheetFocus = !next && ruleId && selector ? { ruleId, selector } : undefined
+  wide.value = next
+
+  if (next && selector) {
+    await nextTick()
+    if (wide.value && shownRule.value?.id === ruleId)
+      focusAndReveal(findRuleDetailFocus(inlineDetail.value, selector))
+  }
+}
+
+function initialSheetFocus() {
+  const focus = sheetFocus
+  sheetFocus = undefined
+  if (focus && shownRule.value?.id === focus.ruleId)
+    return findRuleDetailFocus(sheetDetail.value, focus.selector)
+}
 
 async function load() {
   const request = ++listRequest
@@ -178,6 +210,7 @@ watch(listScope, () => {
 }, { immediate: true, flush: 'sync' })
 
 watch([shownId, listScope], () => {
+  tab.value = 'flow'
   shownRule.value = null
   void loadShown()
 }, { immediate: true })
@@ -360,10 +393,16 @@ onBeforeUnmount(() => {
         </li>
       </ul>
     </section>
-    <section v-if="wide" class="min-h-0 min-w-0 flex-1 overflow-y-auto border-l border-line pl-6 [scrollbar-width:thin]" aria-label="Selected rule">
+    <section
+      v-if="wide"
+      ref="inlineDetail"
+      class="min-h-0 min-w-0 flex-1 overflow-y-auto border-l border-line pl-6 [scrollbar-width:thin]"
+      aria-label="Selected rule"
+    >
       <RuleDetail
         v-if="shownRule"
         :key="shownRule.id"
+        v-model:tab="tab"
         class="max-w-200"
         :rule="shownRule"
         :catalog="catalog"
@@ -376,13 +415,15 @@ onBeforeUnmount(() => {
   <Modal
     v-if="!wide && chosenId && shownRule"
     :title="shownRule.definition.name"
+    :initial-focus="initialSheetFocus"
     sheet
     headless
     @close="closeSheet"
   >
-    <div class="px-5 pt-5 pb-6">
+    <div ref="sheetDetail" class="px-5 pt-5 pb-6">
       <RuleDetail
         :key="shownRule.id"
+        v-model:tab="tab"
         :rule="shownRule"
         :catalog="catalog"
         :creator-name="creatorName(shownRule.creatorAccountId)"

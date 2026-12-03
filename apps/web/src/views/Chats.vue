@@ -723,9 +723,9 @@ watch(selectedChatId, (id, previous) => {
     const previousDraft = readWorkspaceDraft(previousKey)
     const text = previousDraft.text ?? draft.value
     if (text)
-      saveWorkspaceDraft(destinationKey, text, String(previousDraft.plan === 'true'), previousKey)
+      saveWorkspaceDraft(destinationKey, text, String(previousDraft.plan === 'true'), { previousKey })
     else if (previousDraft.plan !== null)
-      saveWorkspaceDraft(destinationKey, readWorkspaceDraft(destinationKey).text, previousDraft.plan, previousKey)
+      saveWorkspaceDraft(destinationKey, readWorkspaceDraft(destinationKey).text, previousDraft.plan, { previousKey })
   }
 
   loadDraft(!!createdChat && (id === createdChat.id || chatId.value === createdChat.slug))
@@ -936,8 +936,13 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     if (!currentComposition())
       return
 
-    if (draft.value === originalDraft)
+    if (draft.value === originalDraft) {
       draft.value = ''
+      // A manual clear keeps the Plan draft. A successful send retires its backup.
+      if (draftKey && planning.value)
+        saveWorkspaceDraft(draftKey, '', 'true', { sent: true })
+    }
+
     editing.value = null
     clearAttachments()
     submission = undefined

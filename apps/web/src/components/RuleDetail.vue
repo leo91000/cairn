@@ -53,7 +53,7 @@ const props = defineProps<{
 const emit = defineEmits<{ changed: [rule: HookRule | null], close: [] }>()
 const router = useRouter()
 
-const tab = ref<'flow' | 'history' | 'versions'>('flow')
+const tab = defineModel<'flow' | 'history' | 'versions'>('tab', { required: true })
 const latestTriggering = ref('')
 const busy = ref(false)
 const error = ref('')
@@ -210,6 +210,7 @@ const sources: Record<string, string> = {
       <UiButton
         v-if="block.kind === 'disabled' && rule.allowed.enable"
         size="small"
+        data-rule-detail-control="enable"
         :disabled="busy"
         @click="toggle"
       >
@@ -218,6 +219,7 @@ const sources: Record<string, string> = {
       <UiButton
         v-else-if="block.kind === 'emergencyPaused' && rule.allowed.emergencyPause"
         size="small"
+        data-rule-detail-control="resume"
         :disabled="busy"
         @click="pause(false)"
       >
@@ -226,12 +228,18 @@ const sources: Record<string, string> = {
       <UiButton
         v-else-if="block.kind === 'budgetExhausted' && rule.allowed.liftBudget"
         size="small"
+        data-rule-detail-control="lift-budget"
         :disabled="busy"
         @click="lift"
       >
         Resume
       </UiButton>
-      <UiButton v-else-if="block.kind === 'rightsLost' && rule.allowed.edit" size="small" @click="router.push(`/rules/${rule.id}/edit`)">
+      <UiButton
+        v-else-if="block.kind === 'rightsLost' && rule.allowed.edit"
+        size="small"
+        data-rule-detail-control="edit-access"
+        @click="router.push(`/rules/${rule.id}/edit`)"
+      >
         Edit
       </UiButton>
     </div>
@@ -246,23 +254,49 @@ const sources: Record<string, string> = {
     </p>
 
     <div class="flex flex-wrap gap-2">
-      <UiButton v-if="rule.allowed.runNow" :disabled="busy" @click="runNow">
+      <UiButton
+        v-if="rule.allowed.runNow"
+        data-rule-detail-control="run"
+        :disabled="busy"
+        @click="runNow"
+      >
         <Icon :name="Play" :size="15" />Run now
       </UiButton>
-      <UiButton v-if="rule.allowed.edit" variant="primary" @click="router.push(`/rules/${rule.id}/edit`)">
+      <UiButton
+        v-if="rule.allowed.edit"
+        variant="primary"
+        data-rule-detail-control="edit"
+        @click="router.push(`/rules/${rule.id}/edit`)"
+      >
         <Icon :name="Pencil" :size="15" />Edit
       </UiButton>
-      <UiButton v-if="rule.allowed.disable" :disabled="busy" @click="toggle">
+      <UiButton
+        v-if="rule.allowed.disable"
+        data-rule-detail-control="disable"
+        :disabled="busy"
+        @click="toggle"
+      >
         <Icon :name="CirclePause" :size="15" />Disable
       </UiButton>
-      <UiButton v-else-if="rule.allowed.enable && !rule.blocks.some(block => block.kind === 'disabled')" :disabled="busy" @click="toggle">
+      <UiButton
+        v-else-if="rule.allowed.enable && !rule.blocks.some(block => block.kind === 'disabled')"
+        data-rule-detail-control="enable"
+        :disabled="busy"
+        @click="toggle"
+      >
         <Icon :name="Play" :size="15" />Enable
       </UiButton>
-      <UiButton v-if="rule.allowed.duplicate" :disabled="busy" @click="duplicate">
+      <UiButton
+        v-if="rule.allowed.duplicate"
+        data-rule-detail-control="duplicate"
+        :disabled="busy"
+        @click="duplicate"
+      >
         <Icon :name="Copy" :size="15" />Duplicate
       </UiButton>
       <UiButton
         v-if="rule.allowed.emergencyPause && !rule.blocks.some(block => block.kind === 'emergencyPaused')"
+        data-rule-detail-control="pause"
         :disabled="busy"
         title="Stops it and its triggerings in progress; only you can resume it."
         @click="pause(true)"
@@ -272,6 +306,7 @@ const sources: Record<string, string> = {
       <UiButton
         v-if="rule.allowed.delete"
         variant="danger-outline"
+        data-rule-detail-control="delete"
         :disabled="busy"
         @click="deleting = true"
       >
@@ -284,6 +319,7 @@ const sources: Record<string, string> = {
 
     <UiSegments
       v-model="tab"
+      data-rule-detail-tabs
       label="Rule sections"
       :options="[{ value: 'history', label: 'History', icon: History }, { value: 'flow', label: 'Flow' }, { value: 'versions', label: 'Versions' }]"
     />

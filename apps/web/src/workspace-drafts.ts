@@ -30,7 +30,12 @@ export function readWorkspaceDraft(key: string): WorkspaceDraft & { accountFallb
   catch { return { text: null, plan: null } }
 }
 
-export function saveWorkspaceDraft(key: string, text: string | null, plan: string | null, previousKey?: string) {
+function hasDraftContent(draft: WorkspaceDraft) {
+  return !!draft.text || draft.plan === 'true'
+}
+
+export function saveWorkspaceDraft(key: string, text: string | null, plan: string | null, { previousKey, sent = false }: { previousKey?: string, sent?: boolean } = {}) {
+  const draft = { text, plan }
   let saved = false
   try {
     if (text !== null)
@@ -42,7 +47,15 @@ export function saveWorkspaceDraft(key: string, text: string | null, plan: strin
   }
   catch {
     // Keep edits available within this document even if both storage areas are unavailable.
-    pendingDrafts.set(key, { text, plan })
+    pendingDrafts.set(key, draft)
+    // A failed write of a default value must not leave a stale value for reload.
+    try {
+      if (text === '')
+        sessionStorage.removeItem(key)
+      if (plan === 'false')
+        sessionStorage.removeItem(`${key}:plan`)
+    }
+    catch {}
   }
 
   if (previousKey)
@@ -50,21 +63,13 @@ export function saveWorkspaceDraft(key: string, text: string | null, plan: strin
 
   const batch = activeAccountDrafts()
   const sameDraft = ([draftKey]: [string, WorkspaceDraft]) => draftKey === key || draftKey === previousKey
-  const fallback = batch?.entries.find(sameDraft)?.[1]
   let backedUp = false
-  if (activeReturn && batch && fallback) {
-    const cleared = text === '' && !!fallback.text
-    try {
-      if (cleared && !saved && sessionStorage.getItem(key))
-        sessionStorage.removeItem(key)
-    }
-    catch {}
-
+  if (activeReturn && batch?.entries.some(sameDraft)) {
     try {
       const storageKey = `${returnPrefix}${activeReturn.id}`
       batch.entries = batch.entries.filter(entry => !sameDraft(entry))
-      if (!saved && !cleared)
-        batch.entries.push([key, { text, plan }])
+      if (!saved && !sent && hasDraftContent(draft))
+        batch.entries.push([key, draft])
 
       if (batch.entries.length) {
         localStorage.setItem(storageKey, JSON.stringify(batch))
@@ -148,7 +153,7 @@ export function stashAccountDrafts(accountId: string, installationId: string) {
   const reuse = current?.accountId === accountId && current.installationId === installationId
   const entries = new Map(reuse ? current.entries : [])
   for (const [key, draft] of pendingDrafts) {
-    if (key.startsWith(`cairn-chat-draft:${installationId}:`) && (draft.text || draft.plan === 'true'))
+    if (key.startsWith(`cairn-chat-draft:${installationId}:`) && hasDraftContent(draft))
       entries.set(key, draft)
   }
 

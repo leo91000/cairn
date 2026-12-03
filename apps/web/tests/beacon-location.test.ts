@@ -332,6 +332,51 @@ it('keeps at most eight abandoned Account draft returns per installation origin'
   expect([...storage.keys()]).toEqual(ids.slice(1).map(id => `cairn-account-drafts:${id}`))
 })
 
+it.each(['', 'Draft for a Plan request'])('recovers Plan after returning from Account and clearing the draft text %j', async (text) => {
+  fullSessionStorage()
+  const storage = useLocalStorage()
+  const key = 'cairn-chat-draft:installation:new:agent:'
+  vi.resetModules()
+  const leaving = await import('../src/workspace-drafts')
+  leaving.saveWorkspaceDraft(key, text, 'true')
+  const id = leaving.stashAccountDrafts('account', 'installation')
+  expect(id).toBeDefined()
+
+  vi.resetModules()
+  const returning = await import('../src/workspace-drafts')
+  returning.restoreAccountDrafts(id, 'account', 'installation')
+  expect(returning.readWorkspaceDraft(key)).toEqual({ text, plan: 'true', accountFallback: true })
+  returning.saveWorkspaceDraft(key, '', 'true')
+
+  vi.resetModules()
+  const reloading = await import('../src/workspace-drafts')
+  reloading.restoreAccountDrafts(id, 'account', 'installation')
+  expect(reloading.readWorkspaceDraft(key)).toEqual({ text: '', plan: 'true', accountFallback: true })
+  reloading.saveWorkspaceDraft(key, '', 'false')
+  expect(storage.size).toBe(0)
+})
+
+it('drops a sent Plan draft fallback and clears stale session text when storage is full', async () => {
+  const storage = useLocalStorage()
+  const key = 'cairn-chat-draft:installation:new:agent:'
+  const session = new Map([[key, 'Older session draft']])
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => session.get(key) ?? null,
+    setItem() { throw new DOMException('Storage full', 'QuotaExceededError') },
+    removeItem: (key: string) => session.delete(key),
+  })
+  vi.resetModules()
+  const { readWorkspaceDraft, saveWorkspaceDraft, stashAccountDrafts } = await import('../src/workspace-drafts')
+  saveWorkspaceDraft(key, 'Plan draft to send', 'true')
+  const id = stashAccountDrafts('account', 'installation')
+  expect(storage.has(`cairn-account-drafts:${id}`)).toBe(true)
+
+  saveWorkspaceDraft(key, '', 'true', { sent: true })
+  expect(storage.size).toBe(0)
+  expect(session.has(key)).toBe(false)
+  expect(readWorkspaceDraft(key)).toEqual({ text: '', plan: 'true' })
+})
+
 it('clears the same Account draft after its conversation slug resolves to a UUID', async () => {
   fullSessionStorage()
   const storage = useLocalStorage()
@@ -343,7 +388,7 @@ it('clears the same Account draft after its conversation slug resolves to a UUID
   stashAccountDrafts('account', 'installation')
 
   const draft = readWorkspaceDraft(slugKey)
-  saveWorkspaceDraft(chatKey, draft.text, draft.plan, slugKey)
+  saveWorkspaceDraft(chatKey, draft.text, draft.plan, { previousKey: slugKey })
   expect(readWorkspaceDraft(slugKey).text).toBeNull()
   expect(readWorkspaceDraft(chatKey)).toMatchObject(draft)
   saveWorkspaceDraft(chatKey, '', 'false')

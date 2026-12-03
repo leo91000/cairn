@@ -8,6 +8,34 @@ import {
 } from './fixtures'
 import { rulesFixture } from './rules-fixture'
 
+test('the selected rule section keeps keyboard focus across both detail layouts', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const fixture = await rulesFixture(workspace)
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+  await page.goto(workspacePath('/rules'))
+  await signIn(page)
+  await page.getByRole('button', { name: `Open ${rule.definition.name}`, exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath(`/rules?rule=${rule.id}`))
+
+  const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
+  const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
+  const inlineVersions = inline.getByRole('button', { name: 'Versions', exact: true })
+  const sheetVersions = sheet.getByRole('button', { name: 'Versions', exact: true })
+  await inlineVersions.press('Enter')
+  await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
+  await expect(inlineVersions).toBeFocused()
+
+  await page.setViewportSize({ width: 1100, height: 900 })
+  await expect(sheet).toBeVisible()
+  await expect(sheetVersions).toHaveAttribute('aria-pressed', 'true')
+  await expect(sheetVersions).toBeFocused()
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await expect(sheet).toHaveCount(0)
+  await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
+  await expect(inlineVersions).toBeFocused()
+})
+
 test('rules show the actual saved tree, creator controls and real triggering history', async ({ page, workspace }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 1280 })
   const pageErrors: string[] = []

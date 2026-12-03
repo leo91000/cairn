@@ -24,6 +24,7 @@ const props = defineProps<{
   sheet?: boolean
   drawer?: boolean
   headless?: boolean
+  initialFocus?: () => HTMLElement | null | undefined
   returnFocus?: DialogReturnFocus
 }>()
 const emit = defineEmits<{ close: [] }>()
@@ -32,7 +33,14 @@ const titleId = useId()
 const previous = document.activeElement as HTMLElement | null
 onMounted(async () => {
   await nextTick()
+  // Give the native dialog its focus target before opening it.
+  const target = props.initialFocus?.()
+  const setAutofocus = target && !target.hasAttribute('autofocus')
+  if (setAutofocus)
+    target.setAttribute('autofocus', '')
   dialog.value?.showModal()
+  if (setAutofocus)
+    target.removeAttribute('autofocus')
 })
 onBeforeUnmount(() => {
   dialog.value?.close()
