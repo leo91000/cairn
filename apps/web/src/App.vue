@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { NavigationFailure } from 'vue-router'
 import type { IconName } from './icons'
+import type { FilConversationOrigin } from './navigation-focus'
 import type Chats from './views/Chats.vue'
 import {
   computed,
@@ -78,6 +79,7 @@ import {
   focusNavigationDestination,
   focusOpenFilRow,
   focusPageHeading,
+  focusPhoneFilOrigin,
   focusResponsiveNav,
   focusWorkspaceReturn,
   plainLinkActivation,
@@ -118,6 +120,8 @@ provide(workspaceActionsKey, {
     connectionOpener = opener
     connectionOpen.value = true
   },
+  openPhoneFilConversation,
+  returnToPhoneFil,
 })
 
 function connectionReturnFocus() {
@@ -189,6 +193,49 @@ const pendingFilReturn = shallowRef<{ path: string, fallback: Element }>()
 const phoneQuery = window.matchMedia('(width <= 640px)')
 const phone = ref(phoneQuery.matches)
 provide(phoneLayoutKey, phone)
+const phoneFil = ref<HTMLElement>()
+let phoneFilOrigin: FilConversationOrigin | undefined
+let phoneFilPointerReturn = false
+
+async function openPhoneFilConversation(to: string, origin: FilConversationOrigin, keyboard: boolean) {
+  const source = document.activeElement
+  const destination = router.resolve(to)
+  const failure = await router.push(to)
+  if (failure || route.fullPath !== destination.fullPath)
+    return
+
+  phoneFilOrigin = origin
+  await nextTick()
+  if (keyboard && phone.value && route.fullPath === destination.fullPath
+    && (document.activeElement === source || focusIsUnclaimed(document))) {
+    focusAndReveal(mainScroller.value?.querySelector<HTMLElement>(filConversationBack))
+  }
+}
+
+async function returnToPhoneFil(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {
+  phoneFilPointerReturn = plainLinkActivation(event) && event.detail > 0
+  try {
+    await navigate(event)
+  }
+  finally {
+    phoneFilPointerReturn = false
+  }
+}
+
+watch(() => route.path, async (path, previous) => {
+  if (path !== '/' || !previous.startsWith('/chats/'))
+    return
+
+  const origin = phoneFilOrigin
+  phoneFilOrigin = undefined
+  if (!origin || !phone.value || phoneFilPointerReturn)
+    return
+
+  // The Fil restores its scroll offset before revealing the returning keyboard focus.
+  await nextTick()
+  if (route.path === '/' && focusIsUnclaimed(document))
+    focusPhoneFilOrigin(phoneFil.value, origin)
+}, { flush: 'post' })
 
 watch(settingsMode, (entering) => {
   if (entering || !workspaceReturnFromKeyboard.value)
@@ -345,6 +392,7 @@ watch(() => [state.authenticated, state.accountId, state.installationId], ([auth
   if (!authenticated || (previousAccount && accountId !== previousAccount) || (previousInstallation && installationId !== previousInstallation)) {
     clearStoredWorkspacePath(String(previousAccount || ''), String(previousInstallation || ''))
     resetFilView()
+    phoneFilOrigin = undefined
     workspacePath.value = '/'
   }
   else if (authenticated && settingsPage(route.path)) {
@@ -841,7 +889,7 @@ function submitSnooze() {
   <div v-else class="shell relative flex min-h-0 overflow-hidden" :class="state.installationId ? 'flex-1' : 'h-dvh'">
     <a
       href="#main-content"
-      class="absolute top-3 left-3 z-50 rounded-lg bg-ink px-4 py-2 font-semibold text-canvas [&:not(:focus)]:sr-only"
+      class="absolute top-3 left-3 z-50 rounded-lg bg-ink px-4 py-2 font-semibold text-canvas focus-visible:inset-ring-2 focus-visible:inset-ring-canvas [&:not(:focus)]:sr-only"
       @click.prevent="focusMain"
     >
       Skip to main content
@@ -879,7 +927,7 @@ function submitSnooze() {
               <a
                 :href="href"
                 data-responsive-nav="/chats"
-                class="press mb-2 flex h-9.5 items-center gap-2 rounded-[10px] bg-accent px-3 text-[13.5px] font-semibold text-surface shadow-[0_8px_18px_-10px_var(--color-accent)]"
+                class="press mb-2 flex h-9.5 items-center gap-2 rounded-[10px] bg-accent px-3 text-[13.5px] font-semibold text-surface shadow-[0_8px_18px_-10px_var(--color-accent)] focus-visible:inset-ring-2 focus-visible:inset-ring-surface"
                 @click="followNewConversation"
               >
                 <Icon :name="Plus" :size="17" />New conversation<kbd aria-hidden="true" class="keycap ml-auto border-surface/30! bg-transparent! text-surface/80!">C</kbd>
@@ -1043,6 +1091,7 @@ function submitSnooze() {
         <!-- On phones the Fil is the home screen; it keeps its filter, scroll and selection while a conversation opens. -->
         <aside
           v-if="filWorkspace && phone"
+          ref="phoneFil"
           class="w-full shrink-0"
           :class="{ hidden: reading }"
           aria-label="Fil"
@@ -1072,7 +1121,7 @@ function submitSnooze() {
             :key="item.to"
             :to="item.to"
             class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors focus-visible:-outline-offset-3"
-            :class="item === integrationSection ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
+            :class="item === integrationSection ? 'bg-ink text-canvas focus-visible:outline-filled-tab-focus' : 'text-muted hover:bg-hover hover:text-ink'"
             :aria-current="item === integrationSection ? 'page' : undefined"
           >
             {{ item.label }}
@@ -1148,7 +1197,7 @@ function submitSnooze() {
       <RouterLink v-slot="{ href }" to="/chats" custom>
         <a
           :href="href"
-          class="press ml-1 grid size-13 place-items-center rounded-full bg-accent text-surface shadow-[0_8px_20px_-8px_var(--color-accent)]"
+          class="press ml-1 grid size-13 place-items-center rounded-full bg-accent text-surface shadow-[0_8px_20px_-8px_var(--color-accent)] focus-visible:inset-ring-2 focus-visible:inset-ring-surface"
           :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
           aria-label="New conversation"
           data-responsive-nav="/chats"

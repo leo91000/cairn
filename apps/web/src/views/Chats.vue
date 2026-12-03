@@ -157,10 +157,12 @@ import {
 import { delegatedChatsKey, openSubagentKey, subagentState } from '../subagents'
 import { iconButton } from '../ui'
 import { useLiveRun } from '../use-live-run'
+import { workspaceActionsKey } from '../workspace-actions'
 import { chatPath } from '../workspace-links'
 
 const router = useRouter()
 const route = useRoute()
+const workspaceActions = inject(workspaceActionsKey)
 const detail = ref<ChatDetail | null>(null)
 const recoverable = computed(() => detail.value?.lifecycle === 'trash' && (detail.value?.purgeAt ?? 0) > Date.now())
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
@@ -1581,12 +1583,19 @@ function key(event: KeyboardEvent) {
           {{ heading?.title || 'New conversation' }}
         </h1>
         <RouterLink
+          v-slot="{ href, navigate }"
           to="/"
-          class="hidden size-11 shrink-0 place-items-center rounded-full text-ink hover:bg-hover phone:grid"
-          aria-label="Back to the Fil"
-          data-responsive-nav="fil-conversation-back"
+          custom
         >
-          <Icon :name="ChevronLeft" :size="22" />
+          <a
+            :href="href"
+            class="hidden size-11 shrink-0 place-items-center rounded-full text-ink hover:bg-hover phone:grid"
+            aria-label="Back to the Fil"
+            data-responsive-nav="fil-conversation-back"
+            @click="workspaceActions ? workspaceActions.returnToPhoneFil($event, navigate) : navigate($event)"
+          >
+            <Icon :name="ChevronLeft" :size="22" />
+          </a>
         </RouterLink>
         <!-- On phones the trigger is the conversation itself: agent, title and where it runs. -->
         <button

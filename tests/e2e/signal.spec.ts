@@ -202,6 +202,31 @@ test('a focused desktop Fil row hands off to the conversation at the phone break
   await expect(page.getByRole('link', { name: 'Back to the Fil' })).toBeFocused()
 })
 
+isolatedWorkspaceTest('phone Fil hands keyboard focus to a running conversation and restores it on return', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const title = 'Running conversation opened from the phone Fil'
+  const { run } = await startConversation(workspace, title, 'Wait. fixture:chat-hang')
+  await expect.poll(() => workspace.service.store.run(run.id)?.status).toBe('running')
+  await signIn(page)
+
+  const running = filList(page).getByRole('region', { name: 'Running', exact: true })
+  const row = running.getByRole('button', { name: `Open “${title}”`, exact: true })
+  const back = page.getByRole('link', { name: 'Back to the Fil', exact: true })
+  await row.press('Enter')
+  await expect(back).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(workspacePath('/'))
+  await expect(row).toBeFocused()
+  await expect(row).toBeInViewport({ ratio: 1 })
+
+  await page.keyboard.press('Space')
+  await expect(back).toBeFocused()
+  await page.goBack()
+  await expect(page).toHaveURL(workspacePath('/'))
+  await expect(row).toBeFocused()
+  await expect(row).toBeInViewport({ ratio: 1 })
+})
+
 test('Back to the Fil hands focus to the open desktop row when widening from 640px to 641px', async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 844 })
   await signIn(page)
@@ -1140,6 +1165,30 @@ isolatedWorkspaceTest('Back to Cairn reveals keyboard focus and preserves pointe
     const bounds = element.closest('article')!.getBoundingClientRect()
     return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom
   })).toBe(true)
+})
+
+isolatedWorkspaceTest('pointer return from Settings keeps the short sidebar scrolled above the Fil list', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  for (let index = 0; index < 8; index++) {
+    const recent = await workspace.api('/api/chats', 'POST', {})
+    workspace.service.store.put('chats', { id: recent.id, title: `Recent conversation ${index}` })
+  }
+
+  await signIn(page)
+
+  const scroller = page.locator('[data-fil-scroller]')
+  await scroller.evaluate(async (element) => {
+    const scrolled = new Promise(resolve => element.addEventListener('scroll', resolve, { once: true }))
+    element.scrollTop = 120
+    await scrolled
+  })
+  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(120)
+  expect(await filList(page).evaluate(list => list.getBoundingClientRect().top - list.closest('[data-fil-scroller]')!.getBoundingClientRect().top)).toBeGreaterThan(0)
+
+  await sidebar(page).getByRole('link', { name: 'Settings', exact: true }).click()
+  await sidebar(page).getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+  await expect(page).toHaveURL(workspacePath('/'))
+  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(120)
 })
 
 isolatedWorkspaceTest('the Fil open button describes the provider account needed', async ({ page, workspace }) => {

@@ -15,8 +15,8 @@ export function textContrast(foreground: readonly number[], background: readonly
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
 }
 
-async function renderedContrast(target: Locator, property: 'color' | 'outlineColor' | 'placeholder') {
-  const { background, foreground } = await target.evaluate((element, property) => {
+async function renderedContrast(target: Locator, property: 'color' | 'outlineColor' | 'placeholder', surface?: 'fill' | 'adjacent') {
+  const { background, foreground } = await target.evaluate((element, { property, surface }) => {
     const canvas = document.createElement('canvas')
     canvas.width = canvas.height = 1
     const pixel = canvas.getContext('2d')!
@@ -35,7 +35,7 @@ async function renderedContrast(target: Locator, property: 'color' | 'outlineCol
       }
 
       const style = getComputedStyle(element)
-      const outside = property === 'outlineColor' && Number.parseFloat(style.outlineOffset) > 0
+      const outside = surface === 'adjacent' || (!surface && property === 'outlineColor' && Number.parseFloat(style.outlineOffset) > 0)
       for (let ancestor: Element | null = outside ? element.parentElement : element; ancestor; ancestor = ancestor.parentElement) {
         const style = getComputedStyle(ancestor)
         pixel.globalCompositeOperation = 'destination-over'
@@ -55,7 +55,7 @@ async function renderedContrast(target: Locator, property: 'color' | 'outlineCol
     const color = property === 'outlineColor' ? style.outlineColor : style.color
     const opacity = property === 'placeholder' ? Number(style.opacity) : 1
     return { background: renderedPixel(), foreground: renderedPixel(color, opacity) }
-  }, property)
+  }, { property, surface })
   return textContrast(foreground, background)
 }
 
@@ -63,8 +63,8 @@ export function renderedTextContrast(label: Locator) {
   return renderedContrast(label, 'color')
 }
 
-export function renderedOutlineContrast(control: Locator) {
-  return renderedContrast(control, 'outlineColor')
+export function renderedOutlineContrast(control: Locator, surface?: 'fill' | 'adjacent') {
+  return renderedContrast(control, 'outlineColor', surface)
 }
 
 export function renderedPlaceholderContrast(input: Locator) {

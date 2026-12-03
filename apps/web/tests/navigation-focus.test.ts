@@ -13,12 +13,14 @@ import {
 import {
   focusAndReveal,
   focusNavigationDestination,
+  focusPhoneFilOrigin,
   focusResponsiveControl,
   focusResponsiveNav,
   focusWorkspaceReturn,
   menuTrigger,
   plainLinkActivation,
   responsiveNavKey,
+  restoreDialogOpener,
   restoreUnclaimedFocus,
   revealClippedFocus,
   trackLayoutFocus,
@@ -179,6 +181,62 @@ it('restores the opener after a cancelled navigation only if focus was lost', ()
   opener.getClientRects.mockReturnValue([])
   expect(restoreUnclaimedFocus(document as unknown as Document, opener.element)).toBe(false)
   expect(opener.focus).toHaveBeenCalledOnce()
+})
+
+it('lets a navigating dialog hand off focus while retaining ordinary opener restoration', () => {
+  const previous = focusTarget()
+  const opener = focusTarget()
+
+  restoreDialogOpener(previous.element, () => false)
+  expect(previous.focus).not.toHaveBeenCalled()
+  expect(opener.focus).not.toHaveBeenCalled()
+
+  restoreDialogOpener(previous.element, () => opener.element)
+  restoreDialogOpener(previous.element, () => undefined)
+  expect(opener.focus).toHaveBeenCalledOnce()
+  expect(previous.focus).toHaveBeenCalledOnce()
+})
+
+it('reveals the phone Fil origin, then falls back to its section and filter controls', () => {
+  vi.stubGlobal('CSS', { escape: (value: string) => value })
+  const row = focusTarget()
+  const section = focusTarget()
+  const filter = focusTarget()
+  const origin = { key: 'chat:1', section: 'running' }
+  const targets = new Map([
+    ['[data-fil-key="chat:1"] [data-fil-control="open"]', row.element],
+    ['[data-fil-section="running"] [data-fil-section-control="toggle"]', section.element],
+    ['[data-responsive-nav="fil-filter"]', filter.element],
+  ])
+  const fil = { querySelector: (selector: string) => targets.get(selector) } as unknown as HTMLElement
+
+  expect(focusPhoneFilOrigin(fil, origin)).toBe(true)
+  expect(row.focus).toHaveBeenCalledOnce()
+  expect(row.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+  expect(section.focus).not.toHaveBeenCalled()
+  expect(filter.focus).not.toHaveBeenCalled()
+
+  targets.delete('[data-fil-key="chat:1"] [data-fil-control="open"]')
+  expect(focusPhoneFilOrigin(fil, origin)).toBe(true)
+  expect(section.focus).toHaveBeenCalledOnce()
+  expect(filter.focus).not.toHaveBeenCalled()
+
+  targets.delete('[data-fil-section="running"] [data-fil-section-control="toggle"]')
+  expect(focusPhoneFilOrigin(fil, origin)).toBe(true)
+  expect(filter.focus).toHaveBeenCalledOnce()
+})
+
+it('focuses the Installation panel heading when handing off navigation from Connection', () => {
+  const settings = focusTarget()
+  const installation = focusTarget()
+  const main = {
+    querySelectorAll: (selector: string) => selector === '[data-installation-panel] h2' ? [installation.element] : [settings.element],
+  } as unknown as HTMLElement
+
+  focusNavigationDestination(main, '/settings/installation')
+  expect(installation.element.setAttribute).toHaveBeenCalledWith('tabindex', '-1')
+  expect(installation.focus).toHaveBeenCalledOnce()
+  expect(settings.focus).not.toHaveBeenCalled()
 })
 
 it.each(['field', 'body', 'other control', 'missing section control'] as const)('handles compact section return with %s', async (scenario) => {

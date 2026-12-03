@@ -448,6 +448,22 @@ describe('fil-view', () => {
     expect(browser.store.get('cairn.fil.collapsed.recent')).toBe('0')
   })
 
+  it('restores a partial short-sidebar scroll before the Fil list without shifting the list on another layout', async () => {
+    installBrowserStub()
+    const { captureFilScrollOffset, restoredFilScrollTop } = await import('../src/fil-view')
+
+    const partial = captureFilScrollOffset(120, 78)
+    expect(partial).toEqual({ sidebarTop: 120 })
+    expect(restoredFilScrollTop(partial, 0, 198)).toBe(120)
+    expect(restoredFilScrollTop(partial, 0)).toBeUndefined()
+    expect(captureFilScrollOffset(0, 198)).toBeNull()
+
+    const intoList = captureFilScrollOffset(240, -42)
+    expect(restoredFilScrollTop(intoList, 0, 198)).toBe(240)
+    expect(restoredFilScrollTop(intoList, 0)).toBe(42)
+    expect(restoredFilScrollTop(captureFilScrollOffset(42), 0, 198)).toBe(240)
+  })
+
   it('resets shared filter, search toggle, focus/selection, scroll position and snooze draft', async () => {
     installBrowserStub()
     const mod = await import('../src/fil-view')
@@ -455,7 +471,7 @@ describe('fil-view', () => {
     mod.filSearchOpen.value = true
     mod.filSearchFocused.value = true
     mod.filSearchSelection.value = { start: 0, end: 4, direction: 'backward' }
-    mod.filScrollTop.value = 240
+    mod.filScrollOffset.value = { sidebarTop: 120 }
     mod.filScrollAnchor.value = { key: 'chat:1', offset: 12 }
     mod.filFocusedControl.value = { key: 'chat:1', control: 'open' }
     mod.filSnoozeDate.value = '2099-05-01T10:30'
@@ -466,7 +482,7 @@ describe('fil-view', () => {
     expect(mod.filSearchOpen.value).toBe(false)
     expect(mod.filSearchFocused.value).toBe(false)
     expect(mod.filSearchSelection.value).toBeNull()
-    expect(mod.filScrollTop.value).toBe(0)
+    expect(mod.filScrollOffset.value).toBeNull()
     expect(mod.filScrollAnchor.value).toBeNull()
     expect(mod.filFocusedControl.value).toBeNull()
     expect(mod.filSnoozing.value).toBeNull()

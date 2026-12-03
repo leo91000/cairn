@@ -1,4 +1,4 @@
-import { renderedOutlineContrast, renderedPlaceholderContrast } from '../fixtures/text-contrast'
+import { renderedOutlineContrast, renderedPlaceholderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import {
   expect,
   expectSingleScroll,
@@ -389,6 +389,46 @@ async function addInstallationOption(page: import('@playwright/test').Page) {
   await page.reload()
 }
 
+test('opening Installation settings from the desktop Connection sheet focuses the panel heading', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await addInstallationOption(page)
+
+  const opener = sidebar(page).getByRole('button', { name: /^Connection: / })
+  const sheet = page.getByRole('dialog', { name: 'Connection', exact: true })
+  await opener.press('Enter')
+  await expect(sheet.getByRole('button', { name: 'Close dialog', exact: true })).toBeFocused()
+  await opener.evaluate((element) => {
+    element.addEventListener('focus', () => document.documentElement.setAttribute('data-connection-opener-refocused', ''), { once: true })
+  })
+  await sheet.getByRole('button', { name: 'Installation settings', exact: true }).press('Enter')
+
+  await expect(page).toHaveURL(workspacePath('/settings/installation'))
+  await expect(sheet).toBeHidden()
+  await expect(page.getByRole('heading', { name: /^Installation(?: “.*”)?$/, level: 2 })).toBeFocused()
+  await expect(page.locator('[data-connection-opener-refocused]')).toHaveCount(0)
+})
+
+test('active and inactive installation option role labels meet AA contrast in both themes', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await addInstallationOption(page)
+  const picker = sidebar(page).getByRole('combobox', { name: 'Current installation', exact: true })
+  const list = page.getByRole('listbox', { name: 'Current installation', exact: true })
+  const selected = list.getByRole('option', { selected: true })
+  const other = list.getByRole('option', { name: 'Other installation', selected: false })
+  await picker.press('Enter')
+  await expect(selected).toHaveClass(/\bis-active\b/)
+  await expect(other).not.toHaveClass(/\bis-active\b/)
+
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    for (const [option, role] of [[selected, 'Owner'], [other, 'Member']] as const) {
+      const label = option.getByText(role, { exact: true })
+      await expect(label).toBeVisible()
+      await expect.poll(() => renderedTextContrast(label), { message: `${role} in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+    }
+  }
+})
+
 test('the installation search placeholder is readable in light and dark mode', async ({ page }) => {
   await page.setViewportSize({ width: 641, height: 844 })
   await addInstallationOption(page)
@@ -762,6 +802,28 @@ for (const width of [390, 1440]) {
     await expect(entry).toBeFocused()
   })
 }
+
+test('the active Integrations tab outline contrasts with its fill and adjacent surface in both themes', async ({ page }) => {
+  await page.goto(workspacePath('/settings'))
+  await signIn(page)
+
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Integrations', exact: true }).press('Enter')
+  const tab = page.getByRole('navigation', { name: 'Integrations', exact: true }).getByRole('link', { name: 'Connections', exact: true })
+  await expect(tab).toHaveAttribute('aria-current', 'page')
+  await expect(tab).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  await page.keyboard.press('Tab')
+  await expect(tab.and(page.locator(':focus-visible'))).toBeFocused()
+  await expect(tab).toHaveCSS('outline-style', 'solid')
+  await expect(tab).toHaveCSS('outline-width', '3px')
+
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    for (const surface of ['fill', 'adjacent'] as const) {
+      await expect.poll(() => renderedOutlineContrast(tab, surface), { message: `Active tab outline on ${surface} in ${colorScheme} mode` }).toBeGreaterThanOrEqual(3.5)
+    }
+  }
+})
 
 test('keyboard activation of an already open sidebar destination moves focus into the page', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 800 })

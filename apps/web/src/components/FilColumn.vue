@@ -3,6 +3,7 @@ import type { ChatView } from '../../../../packages/contracts/chats'
 import type { FilItem } from '../signal'
 import {
   computed,
+  inject,
   nextTick,
   onBeforeUnmount,
   onMounted,
@@ -16,6 +17,7 @@ import { waitLeft } from '../chat-wait'
 import { restoreConversation } from '../dismissals'
 import {
   canReadOpenConversation,
+  captureFilScrollOffset,
   collapsedFilSections,
   filFilter,
   filFocusedControl,
@@ -27,13 +29,14 @@ import {
   filRowDescription,
   filRowShortcut,
   filScrollAnchor,
-  filScrollTop,
+  filScrollOffset,
   filSearchFocused,
   filSearchOpen,
   filSearchSelection,
   keepFilFilterOpen,
   keepFilPreviewOnScroll,
   openFilSnooze,
+  restoredFilScrollTop,
   revealFocusedFilControl,
   setFilSectionCollapsed,
   toggleFilSection,
@@ -67,6 +70,7 @@ import {
   shortAge,
 } from '../signal'
 import { warmHistory } from '../use-live-run'
+import { workspaceActionsKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import HarnessMark from './HarnessMark.vue'
 import Icon from './Icon.vue'
@@ -83,6 +87,7 @@ const props = withDefaults(defineProps<{
   pointerOutsideConversation: boolean
 }>(), { selected: null, embedded: false, active: true })
 const router = useRouter()
+const workspaceActions = inject(workspaceActionsKey)
 const filter = filFilter
 const filterToggle = ref<HTMLButtonElement>()
 const filterInput = ref<HTMLInputElement>()
@@ -303,11 +308,17 @@ function unwarm() {
 
 onBeforeUnmount(unwarm)
 
-function open(item: FilItem) {
+function open(item: FilItem, keyboard: boolean) {
   unpeek()
   cursor.value = item.key
   // Only the synced detail acknowledges the work once it has actually been displayed.
-  void router.push(item.to)
+  if (!props.embedded && item.to.startsWith('/chats/') && workspaceActions) {
+    const section = sections.value.find(section => section.items.some(entry => entry.key === item.key))
+    void workspaceActions.openPhoneFilConversation(item.to, { key: item.key, section: section?.key }, keyboard)
+  }
+  else {
+    void router.push(item.to)
+  }
 }
 
 function read(item: FilItem) {
@@ -413,7 +424,7 @@ function key(event: KeyboardEvent) {
     const item = flat.value.find(item => item.key === cursor.value)
     if (item) {
       event.preventDefault()
-      open(item)
+      open(item, true)
     }
   }
 }
@@ -449,15 +460,10 @@ function restoreScroll() {
     }
   }
 
-  if (filScrollTop.value > 0) {
-    if (scroller !== list) {
-      const listOffset = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top
-      scroller.scrollTop = Math.max(0, scroller.scrollTop + listOffset + filScrollTop.value)
-    }
-    else {
-      scroller.scrollTop = filScrollTop.value
-    }
-  }
+  const listOffset = scroller !== list ? list.getBoundingClientRect().top - scroller.getBoundingClientRect().top : undefined
+  const scrollTop = restoredFilScrollTop(filScrollOffset.value, scroller.scrollTop, listOffset)
+  if (scrollTop !== undefined)
+    scroller.scrollTop = scrollTop
 }
 
 function revealCurrentFilFocus() {
@@ -516,22 +522,11 @@ function onScroll(event: Event) {
   }
 
   const top = scroller.getBoundingClientRect().top
-  if (scroller !== list) {
-    const listTop = list.getBoundingClientRect().top
-    if (listTop >= top) {
-      filScrollTop.value = 0
-      filScrollAnchor.value = null
-      return
-    }
-
-    filScrollTop.value = Math.max(0, Math.round(top - listTop))
-  }
-  else {
-    filScrollTop.value = scroller.scrollTop
-    if (scroller.scrollTop <= 0) {
-      filScrollAnchor.value = null
-      return
-    }
+  const listOffset = scroller !== list ? list.getBoundingClientRect().top - top : undefined
+  filScrollOffset.value = captureFilScrollOffset(scroller.scrollTop, listOffset)
+  if (listOffset === undefined ? scroller.scrollTop <= 0 : listOffset >= 0) {
+    filScrollAnchor.value = null
+    return
   }
 
   const rows = list.querySelectorAll<HTMLElement>('[data-fil-key]')
@@ -988,7 +983,7 @@ onBeforeUnmount(() => {
               :aria-label="`Open “${item.title}”`"
               :aria-current="opened(item) ? 'page' : undefined"
               :aria-describedby="filRowDescription(rowId, item, peeked?.item.key === item.key ? `${filId}-preview` : undefined)"
-              @click="open(item)"
+              @click="open(item, $event.detail === 0)"
               @mouseenter="peek(item, $event)"
               @mouseleave="leavePeek"
               @pointerenter="warm(item, 120)"

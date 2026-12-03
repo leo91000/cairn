@@ -4,10 +4,15 @@ import { textContrast } from '../../../tests/fixtures/text-contrast'
 
 const theme = readFileSync(new URL('../src/styles/theme.css', import.meta.url), 'utf8')
 const base = readFileSync(new URL('../src/styles/base.css', import.meta.url), 'utf8')
+const select = readFileSync(new URL('../src/styles/select.css', import.meta.url), 'utf8')
 const controlSurfaces = ['canvas', 'sidebar', 'surface', 'raised', 'inset', 'hover', 'soft', 'variant', 'danger-surface']
 
 function color(token: string, scheme: 'light' | 'dark'): number[] {
   const value = new RegExp(`--${token}: ([^;]+);`).exec(theme)![1]!
+  return colorValue(value, scheme)
+}
+
+function colorValue(value: string, scheme: 'light' | 'dark'): number[] {
   const pair = /^light-dark\((#[\da-f]+), (.+)\)$/.exec(value)
   const selected = pair ? pair[scheme === 'light' ? 1 : 2]! : value
   const variable = /^var\(--([\w-]+)\)$/.exec(selected)
@@ -18,6 +23,22 @@ function color(token: string, scheme: 'light' | 'dark'): number[] {
   const expanded = hex.length === 3 ? [...hex].map(digit => digit.repeat(2)).join('') : hex
   return Array.from(expanded.matchAll(/[\da-f]{2}/g), ([channel]) => Number.parseInt(channel, 16))
 }
+
+it.each(['light', 'dark'] as const)('contrasts the filled Integrations tab outline with its fill and adjacent canvas in %s mode', (scheme) => {
+  const ring = color('color-filled-tab-focus', scheme)
+  for (const surface of ['ink', 'canvas'])
+    expect(textContrast(ring, color(`color-${surface}`, scheme)), surface).toBeGreaterThanOrEqual(3.5)
+})
+
+it.each(['light', 'dark'] as const)('keeps picker option metadata readable on each option background in %s mode', (scheme) => {
+  const meta = /\.vs-option-copy > span\s*\{[^\n}]*\n\s*(?:[^\s}][^\n}]*\n\s*)*color: ([^;]+);/.exec(select)![1]!
+  const active = /\.vs-option\.is-active\s*\{\s*background-color: ([^;]+);/.exec(select)![1]!
+  const selectedActive = /\.vs-option\.is-selected\.is-active\s*\{\s*background-color: ([^;]+);/.exec(select)![1]!
+  const foreground = colorValue(meta, scheme)
+
+  for (const background of [color('color-raised', scheme), colorValue(active, scheme), colorValue(selectedActive, scheme)])
+    expect(textContrast(foreground, background)).toBeGreaterThanOrEqual(4.5)
+})
 
 it.each(['light', 'dark'] as const)('keeps status and timestamp colors readable in %s mode', (scheme) => {
   const pairs = [

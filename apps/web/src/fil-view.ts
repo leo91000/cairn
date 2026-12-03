@@ -264,6 +264,24 @@ export interface FilScrollAnchor {
   offset: number
 }
 
+type FilScrollOffset = { listTop: number } | { sidebarTop: number }
+
+export function captureFilScrollOffset(scrollTop: number, listOffset?: number): FilScrollOffset | null {
+  if (listOffset !== undefined && listOffset >= 0)
+    return scrollTop > 0 ? { sidebarTop: scrollTop } : null
+
+  const listTop = listOffset === undefined ? scrollTop : Math.round(-listOffset)
+  return listTop > 0 ? { listTop } : null
+}
+
+export function restoredFilScrollTop(offset: FilScrollOffset | null, scrollTop: number, listOffset?: number) {
+  if (!offset)
+    return undefined
+  if ('sidebarTop' in offset)
+    return listOffset === undefined ? undefined : offset.sidebarTop
+  return listOffset === undefined ? offset.listTop : Math.max(0, scrollTop + listOffset + offset.listTop)
+}
+
 export type FilFocusedControl
   = | { key: string, control: 'open' | 'read' | 'more' }
     | { section: string, control: 'toggle' | 'read-section' }
@@ -273,7 +291,7 @@ export const filFilter = ref('')
 export const filSearchOpen = ref(false)
 export const filSearchFocused = ref(false)
 export const filSearchSelection = ref<FilFilterSelection | null>(null)
-export const filScrollTop = ref(0)
+export const filScrollOffset = ref<FilScrollOffset | null>(null)
 export const filScrollAnchor = ref<FilScrollAnchor | null>(null)
 export const filFocusedControl = ref<FilFocusedControl | null>(null)
 export const filSnoozing = ref<FilItem | null>(null)
@@ -289,7 +307,7 @@ export function resetFilView() {
   filSearchOpen.value = false
   filSearchFocused.value = false
   filSearchSelection.value = null
-  filScrollTop.value = 0
+  filScrollOffset.value = null
   filScrollAnchor.value = null
   filFocusedControl.value = null
   filSnoozing.value = null

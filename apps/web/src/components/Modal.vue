@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { DialogReturnFocus } from '../navigation-focus'
 import { twMerge } from 'tailwind-merge'
 import {
   nextTick,
@@ -9,6 +10,7 @@ import {
 } from 'vue'
 import { state } from '../api'
 import { X } from '../icons'
+import { restoreDialogOpener } from '../navigation-focus'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 
@@ -22,7 +24,7 @@ const props = defineProps<{
   sheet?: boolean
   drawer?: boolean
   headless?: boolean
-  returnFocus?: HTMLElement | (() => HTMLElement | undefined)
+  returnFocus?: DialogReturnFocus
 }>()
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement>()
@@ -34,9 +36,7 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   dialog.value?.close()
-  const returnFocus = props.returnFocus
-  const target = (typeof returnFocus === 'function' ? returnFocus() : returnFocus) ?? previous
-  target?.focus()
+  restoreDialogOpener(previous, props.returnFocus)
 })
 </script>
 

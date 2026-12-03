@@ -9,6 +9,19 @@ import {
 export const filConversationBack = '[data-responsive-nav="fil-conversation-back"]'
 const workspaceSidebar = 'aside[aria-label="Sidebar"]'
 
+export interface FilConversationOrigin {
+  key: string
+  section?: string
+}
+
+export type DialogReturnFocus = HTMLElement | (() => HTMLElement | undefined | false)
+
+export function restoreDialogOpener(previous: HTMLElement | null, returnFocus?: DialogReturnFocus) {
+  const target = typeof returnFocus === 'function' ? returnFocus() : returnFocus
+  if (target !== false)
+    (target ?? previous)?.focus()
+}
+
 export function plainLinkActivation(event: MouseEvent) {
   return !event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
 }
@@ -63,7 +76,11 @@ export function restoreUnclaimedFocus(document: Document, target: HTMLElement | 
 }
 
 export function focusPageHeading(container: HTMLElement | undefined) {
-  const headings = container?.querySelectorAll<HTMLElement>('h1') ?? []
+  return focusHeading(container, 'h1')
+}
+
+function focusHeading(container: HTMLElement | undefined, selector: string) {
+  const headings = container?.querySelectorAll<HTMLElement>(selector) ?? []
   for (const heading of headings) {
     if (!heading.getClientRects().length)
       continue
@@ -72,6 +89,15 @@ export function focusPageHeading(container: HTMLElement | undefined) {
   }
 
   return false
+}
+
+export function focusPhoneFilOrigin(fil: HTMLElement | undefined, origin: FilConversationOrigin) {
+  const row = fil?.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(origin.key)}"] [data-fil-control="open"]`)
+  if (focusAndReveal(row))
+    return true
+
+  const section = origin.section && fil?.querySelector<HTMLElement>(`[data-fil-section="${CSS.escape(origin.section)}"] [data-fil-section-control="toggle"]`)
+  return (section && focusAndReveal(section)) || focusAndReveal(fil?.querySelector<HTMLElement>('[data-responsive-nav="fil-filter"]'))
 }
 
 export function focusOpenFilRow(document: Document) {
@@ -103,6 +129,8 @@ export function focusNavigationDestination(main: HTMLElement | undefined, path: 
     return
   }
 
+  if (path === '/settings/installation' && focusHeading(main, '[data-installation-panel] h2'))
+    return
   if (focusAndReveal(main?.querySelector<HTMLElement>('.integration-tabs [aria-current="page"]')))
     return
   if (path === '/chats' && focusAndReveal(main?.querySelector<HTMLTextAreaElement>('.chat-composer textarea')))

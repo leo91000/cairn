@@ -217,6 +217,7 @@ async function copy(value: string) {
       v-show="section || !phone"
       ref="sectionPanel"
       class="min-w-0"
+      :data-installation-panel="section === 'installation' ? '' : undefined"
       :data-responsive-nav-fallback="section ? undefined : '/settings/account'"
     >
       <UiButton

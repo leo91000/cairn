@@ -1,17 +1,23 @@
 <script setup lang="ts">
 import type { Run } from '../../../../packages/contracts/contracts'
-import { computed, inject, ref } from 'vue'
+import {
+  computed,
+  inject,
+  nextTick,
+  ref,
+} from 'vue'
 import { useRouter } from 'vue-router'
 import { state } from '../api'
 import { ChevronRight } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
+import { focusSettingsDestinationKey } from '../settings-paths'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import NodeExecution from './NodeExecution.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
 // Phones keep the installation, its route and the runner here instead of in permanent bars.
-defineProps<{
+const props = defineProps<{
   run?: Run | null
   agent?: string
   project?: string | null
@@ -19,11 +25,20 @@ defineProps<{
 }>()
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
+const focusDestination = inject(focusSettingsDestinationKey)
 const installation = inject(installationKey, null)
 const current = computed(() => installation?.current.value ?? null)
 const owner = computed(() => (current.value?.role ?? state.installationRole) === 'owner')
 // NodeExecution loads the placement itself and stays empty while only the master runner exists.
 const runnerRelevant = ref(false)
+let handingOffFocus = false
+
+function returnFocus() {
+  if (handingOffFocus)
+    return false
+  const opener = props.returnFocus
+  return typeof opener === 'function' ? opener() : opener
+}
 
 function select(id: string) {
   if (id !== current.value?.id)
@@ -35,9 +50,26 @@ function add() {
   installation?.add()
 }
 
-function openSettings() {
-  emit('close')
-  void router.push('/settings/installation')
+async function openSettings(event: MouseEvent) {
+  const keyboard = event.detail === 0
+  if (!keyboard)
+    emit('close')
+
+  handingOffFocus = keyboard
+  try {
+    const destination = '/settings/installation'
+    // Keep the keyboard action focused while route guards decide whether to leave.
+    const failure = await router.push(destination)
+    if (!failure && keyboard && router.currentRoute.value.path === destination) {
+      emit('close')
+      await nextTick()
+      if (router.currentRoute.value.path === destination)
+        focusDestination?.()
+    }
+  }
+  finally {
+    handingOffFocus = false
+  }
 }
 </script>
 

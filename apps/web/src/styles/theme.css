@@ -57,6 +57,7 @@
   --color-control: light-dark(#cfc9bb, var(--dark-control-border));
   --color-subtle: light-dark(#686473, var(--dark-subtle));
   --color-focus-ring: light-dark(#625b96, var(--dark-accent));
+  --color-filled-tab-focus: #786aa8;
   --color-brand: light-dark(#14365a, #8db8e8);
   --color-on-brand: light-dark(#ffffff, #0f0f14);
   --color-brand-hover: light-dark(#204b78, #a4c9ee);
