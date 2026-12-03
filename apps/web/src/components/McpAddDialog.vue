@@ -62,6 +62,7 @@ import {
   parseMcpInput,
   scopeWords,
 } from '../mcp-input'
+import { isSlackMcpEndpoint } from '../mcp-tools'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 import McpMark from './McpMark.vue'
@@ -81,6 +82,7 @@ const callbackUrl = computed(() => mcpCallbackUrl())
 const text = ref('')
 const parsed = computed(() => parseMcpInput(text.value))
 const single = computed(() => parsed.value.kind === 'url' || parsed.value.kind === 'command' ? parsed.value.draft : null)
+const slackEndpoint = computed(() => isSlackMcpEndpoint(single.value?.url ?? ''))
 const unresolvedSingle = computed(() => single.value !== null && hasEndpointPlaceholders(single.value))
 
 const name = ref('')
@@ -1330,12 +1332,13 @@ function endpoint(server: McpDraft) {
           </label>
           <details v-if="single.transport === 'http' && auth === 'oauth'" class="group rounded-xl border border-line px-3.5 py-2.5">
             <summary class="cursor-pointer text-[12.5px] font-semibold text-muted">
-              OAuth client and scopes <span class="font-normal text-subtle">· automatic</span>
+              OAuth client and scopes <span class="font-normal text-subtle">· {{ slackEndpoint ? 'Slack Client ID and scopes required' : 'automatic when supported' }}</span>
             </summary>
             <div class="mt-3 grid gap-4">
               <div class="grid gap-1">
-                <label>Client ID<input v-model="clientId" placeholder="Automatic when supported"></label>
-                <small class="text-2xs text-muted">If the provider refuses the automatic client, enter the client ID it issued.</small>
+                <label>Client ID<input v-model="clientId" :placeholder="slackEndpoint ? 'Registered Slack app Client ID' : 'Automatic when supported'"></label>
+                <small v-if="slackEndpoint" class="text-2xs text-muted">Use a Slack app with MCP and PKCE enabled.</small>
+                <small v-else class="text-2xs text-muted">If the provider refuses the automatic client, enter the client ID it issued.</small>
               </div>
               <label>Client secret<input
                 v-model="clientSecret"
@@ -1343,7 +1346,7 @@ function endpoint(server: McpDraft) {
                 autocomplete="new-password"
                 placeholder="Only if your provider requires it"
               ></label>
-              <label>Scopes<input v-model="scopes" placeholder="Optional, separated by spaces"></label>
+              <label>Scopes<input v-model="scopes" placeholder="Space-separated scopes approved for your app"></label>
               <label v-if="callbackUrl">Callback URL
                 <span class="copy-field flex items-center rounded-lg border border-line pr-1.25"><input readonly :value="callbackUrl"><button
                   type="button"

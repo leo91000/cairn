@@ -5,6 +5,7 @@ import build.cairn.contracts.McpReplacementInput
 import java.text.Collator
 import java.util.Locale
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 // How the MCP screens read a connection: its state, its tools and the agents that may call it.
 // The web follows the same rules (mcp-tools.ts).
@@ -145,15 +146,30 @@ enum class McpFix(val label: String, val section: McpSection = McpSection.SignIn
 private fun issuerChanged(connection: Mcp) =
     connection.error.startsWith("The OAuth issuer changed.")
 
+private fun slackScopesRequired(connection: Mcp) =
+    connection.error == "Enter the Slack user scopes approved for your app under OAuth settings."
+
+private fun slackClientRequired(connection: Mcp) =
+    connection.error == "Enter the Client ID from your Slack app under OAuth settings."
+
+fun isSlackMcpEndpoint(url: String) =
+    url.toHttpUrlOrNull()?.toString() == "https://mcp.slack.com/mcp"
+
 fun oauthSettingsRequired(connection: Mcp) =
     connection.auth == "oauth" &&
         (issuerChanged(connection) ||
+            slackScopesRequired(connection) ||
+            slackClientRequired(connection) ||
             connection.error.startsWith("The provider rejected Cairn's OAuth client metadata."))
 
 fun oauthSignInReason(connection: Mcp, fallback: String) =
     when {
         issuerChanged(connection) ->
             "L’émetteur OAuth a changé. Vérifiez le fournisseur, puis remplacez ou retirez les identifiants avant de vous reconnecter."
+        slackScopesRequired(connection) ->
+            "Saisissez les scopes utilisateur approuvés pour votre app Slack dans les réglages OAuth."
+        slackClientRequired(connection) ->
+            "Saisissez l’identifiant du client de votre app Slack dans les réglages OAuth."
         oauthSettingsRequired(connection) ->
             "Le fournisseur a refusé le client OAuth de Cairn. Saisissez un identifiant client enregistré dans les réglages OAuth."
         else -> connection.error.ifBlank { fallback }

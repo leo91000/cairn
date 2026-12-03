@@ -1529,21 +1529,29 @@ internal fun McpAddSheet(
                         if (auth == "bearer")
                             SecretField("Jeton d’API", token, enabled = editable) { token = it }
                         if (auth == "oauth") {
+                            val slackEndpoint = isSlackMcpEndpoint(single.url)
+                            val scopesHint =
+                                if (slackEndpoint) "identifiant et scopes Slack requis"
+                                else "automatiques si pris en charge"
                             TextButton(onClick = { oauthDetails = !oauthDetails }) {
                                 Text(
-                                    "Client OAuth et scopes · automatique ${if (oauthDetails) "▴" else "▾"}"
+                                    "Client OAuth et scopes · $scopesHint ${if (oauthDetails) "▴" else "▾"}"
                                 )
                             }
                             if (oauthDetails) {
                                 Field(
-                                    "Identifiant du client (facultatif)",
+                                    if (slackEndpoint) "Identifiant du client Slack (requis)"
+                                    else "Identifiant du client (facultatif)",
                                     clientId,
                                     { clientId = it },
                                     enabled = editable,
                                     keyboardOptions = InputKeyboards.Literal,
                                 )
                                 Text(
-                                    "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni.",
+                                    if (slackEndpoint)
+                                        "Utilisez une app Slack qui autorise le MCP et PKCE."
+                                    else
+                                        "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1564,7 +1572,7 @@ internal fun McpAddSheet(
                                         Text("Continuer sans secret")
                                     }
                                 Field(
-                                    "Scopes (facultatifs, séparés par des espaces)",
+                                    "Scopes approuvés, séparés par des espaces",
                                     scopes,
                                     { scopes = it },
                                     enabled = editable,

@@ -86,6 +86,7 @@ import {
   fixLabel,
   fixSection,
   groupTools,
+  isSlackMcpEndpoint,
   MAX_PICKED_TOOLS,
   oauthSettingsRequired,
   toolEffect,
@@ -142,6 +143,7 @@ const loadError = ref('')
 const error = ref('')
 const busy = ref('')
 const draft = ref<Draft>(blank())
+const slackEndpoint = computed(() => isSlackMcpEndpoint(draft.value.url))
 const removing = ref<'delete' | 'credentials' | null>(null)
 const removalError = ref('')
 const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
@@ -1163,12 +1165,13 @@ const accountState = computed(() => {
                   @toggle="oauthSettingsOpen = ($event.target as HTMLDetailsElement).open"
                 >
                   <summary class="cursor-pointer text-[13px] font-semibold text-muted">
-                    OAuth client and scopes <span class="font-normal text-muted">· automatic when empty</span>
+                    OAuth client and scopes <span class="font-normal text-muted">· {{ slackEndpoint ? 'Slack Client ID and scopes required' : 'automatic when supported' }}</span>
                   </summary>
                   <div class="mt-3 grid gap-4">
                     <div class="grid gap-1">
-                      <label>Client ID<input v-model="draft.clientId" placeholder="Automatic when supported"></label>
-                      <small class="text-2xs text-muted">If the provider refuses the automatic client, enter the client ID it issued.</small>
+                      <label>Client ID<input v-model="draft.clientId" :placeholder="slackEndpoint ? 'Registered Slack app Client ID' : 'Automatic when supported'"></label>
+                      <small v-if="slackEndpoint" class="text-2xs text-muted">Use a Slack app with MCP and PKCE enabled.</small>
+                      <small v-else class="text-2xs text-muted">If the provider refuses the automatic client, enter the client ID it issued.</small>
                     </div>
                     <label>Client secret<input
                       v-model="draft.clientSecret"
@@ -1176,7 +1179,7 @@ const accountState = computed(() => {
                       autocomplete="new-password"
                       :placeholder="connection.hasClientSecret && !endpointChanged ? 'Saved · leave blank to keep' : 'Only if your provider requires it'"
                     ></label>
-                    <label>Scopes<input v-model="draft.scopes" placeholder="Optional, separated by spaces"></label>
+                    <label>Scopes<input v-model="draft.scopes" placeholder="Space-separated scopes approved for your app"></label>
                     <label v-if="callbackUrl">Callback URL
                       <span class="copy-field flex items-center rounded-lg border border-line pr-1.25"><input readonly :value="callbackUrl"><button
                         type="button"

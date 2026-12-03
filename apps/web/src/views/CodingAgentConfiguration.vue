@@ -4,6 +4,7 @@ import type { CodingAgentConfiguration } from '../../../../packages/contracts/ge
 import type { CodingAgentSetting } from '../../../../packages/contracts/generated/typescript/CodingAgentSetting'
 import {
   computed,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -34,10 +35,8 @@ import {
   RotateCcw,
 } from '../icons'
 import { modelCatalogs } from '../models'
-import { useStickySaveBar } from '../sticky-save-bar'
 
 const route = useRoute()
-const saveBar = useStickySaveBar()
 const provider = computed(() => route.params.provider as Provider)
 const agentId = computed(() => typeof route.params.id === 'string' ? route.params.id : null)
 const current = ref<CodingAgentConfiguration>()
@@ -57,6 +56,42 @@ const inheritedResets = ref(new Set<string>())
 const conflict = ref(false)
 const search = ref('')
 const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
+const editor = ref<HTMLElement>()
+const saveBar = ref<HTMLElement>()
+const actionsBesideScroll = ref(false)
+let enoughRoom: MediaQueryList | undefined
+let editorFrame: HTMLElement | null = null
+let layoutObserver: ResizeObserver | undefined
+let editorFocusObserver: AbortController | undefined
+
+interface NativeEditorViewport {
+  control: HTMLTextAreaElement
+  top: number
+  height: number
+  width: number
+  paddingTop: number
+  lineHeight: number
+  scrollTop: number
+  scrollLeft: number
+  selection: number
+  contents: string
+  caret: { line: number, left?: number }
+}
+
+let editorViewport: {
+  width: number
+  height: number
+  contentHeight: number
+  scrollTop: number
+  visibleFocus: HTMLElement | undefined
+  nativeEditor?: NativeEditorViewport
+} | undefined
+let inlineFocusScroll: {
+  group: HTMLElement
+  before: number
+  after: number
+  observation: AbortController
+} | undefined
 let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let replacing = false
@@ -275,26 +310,340 @@ function confirmNavigation() {
 onBeforeRouteLeave(confirmNavigation)
 onBeforeRouteUpdate(confirmNavigation)
 watch(() => [provider.value, agentId.value], load, { immediate: true })
+
+function focusActionGroup(event: MouseEvent) {
+  // Keep the click's Tab origin when the group moves between scrollports.
+  if (event.target instanceof Element && !event.target.closest('button'))
+    saveBar.value?.focus({ preventScroll: true })
+}
+
+function actionsFit(group = saveBar.value) {
+  const frame = editorFrame
+  if (!enoughRoom?.matches || !group || !frame)
+    return false
+
+  // Keep the full height of a standard configuration input available above the actions.
+  const fieldHeight = 3 * Number.parseFloat(getComputedStyle(frame.ownerDocument.documentElement).fontSize)
+  return frame.getBoundingClientRect().height - group.getBoundingClientRect().height >= fieldHeight
+}
+
+function takeInlineFocusScroll() {
+  const saved = inlineFocusScroll
+  inlineFocusScroll = undefined
+  saved?.observation.abort()
+  return saved
+}
+
+function atScrollPosition(scrollport: Element, position: number) {
+  // The viewport can clamp scrollTop before the action row changes sides.
+  return Math.abs(scrollport.scrollTop - Math.min(position, scrollport.scrollHeight - scrollport.clientHeight)) < 1
+}
+
+function editorFocusVisible(scrollport: Element, control: HTMLElement, visibility: 'center' | 'whole') {
+  const top = scrollport.getBoundingClientRect().top + scrollport.clientTop
+  const bottom = top + scrollport.clientHeight
+  const bounds = control.getBoundingClientRect()
+  if (visibility === 'whole' && bounds.height <= scrollport.clientHeight)
+    return bounds.top >= top && bounds.bottom <= bottom
+
+  if (control instanceof HTMLTextAreaElement) {
+    // Multiline editors can be usable even when their midpoint is outside the scrollport.
+    const visibleHeight = Math.min(bounds.bottom, bottom) - Math.max(bounds.top, top)
+    const lineHeight = Number.parseFloat(getComputedStyle(control).lineHeight) || 1
+    return visibleHeight > 0 && visibleHeight >= Math.min(lineHeight, bounds.height, scrollport.clientHeight)
+  }
+
+  const center = bounds.top + bounds.height / 2
+  return center >= top && center < bottom
+}
+
+function nativeCaretLeft(control: HTMLTextAreaElement, style: CSSStyleDeclaration, start: number, selection: number) {
+  const contents = control.value
+  const end = contents.indexOf('\n', selection)
+  const line = contents.slice(start, end === -1 ? contents.length : end)
+  const padding = Number.parseFloat(style.paddingLeft)
+  if (!line)
+    return padding
+
+  // Measure the position in the unwrapped line with the editor's font and tabs.
+  const ownerDocument = control.ownerDocument
+  const ruler = ownerDocument.createElement('span')
+  Object.assign(ruler.style, {
+    position: 'fixed',
+    top: '0',
+    left: '0',
+    width: 'max-content',
+    visibility: 'hidden',
+    pointerEvents: 'none',
+    whiteSpace: 'pre',
+    font: style.font,
+    direction: style.direction,
+    unicodeBidi: style.unicodeBidi,
+    letterSpacing: style.letterSpacing,
+    wordSpacing: style.wordSpacing,
+    tabSize: style.tabSize,
+  })
+  const text = ownerDocument.createTextNode(line)
+  ruler.append(text)
+  ownerDocument.body.append(ruler)
+  try {
+    const range = ownerDocument.createRange()
+    range.setStart(text, selection - start)
+    range.collapse(true)
+    return padding + range.getBoundingClientRect().left - ruler.getBoundingClientRect().left
+  }
+  finally {
+    ruler.remove()
+  }
+}
+
+function nativeEditorViewport(scrollport: Element, control?: HTMLElement, previous?: NativeEditorViewport): NativeEditorViewport | undefined {
+  if (!(control instanceof HTMLTextAreaElement) || control.wrap !== 'off')
+    return
+
+  const style = getComputedStyle(control)
+  const lineHeight = Number.parseFloat(style.lineHeight)
+  if (!Number.isFinite(lineHeight))
+    return
+
+  const scrollportTop = scrollport.getBoundingClientRect().top + scrollport.clientTop
+  const controlTop = control.getBoundingClientRect().top + control.clientTop
+  const selection = control.selectionDirection === 'backward' ? control.selectionStart : control.selectionEnd
+  const contents = control.value
+  const horizontalOverflow = control.scrollWidth > control.clientWidth
+  let caret = previous?.control === control && previous.selection === selection && previous.contents === contents
+    ? previous.caret
+    : undefined
+  if (!caret || (horizontalOverflow && caret.left === undefined)) {
+    const precedingLines = contents.slice(0, selection).split('\n')
+    const line = precedingLines.length - 1
+    const start = selection - precedingLines[line]!.length
+    caret = {
+      line,
+      left: horizontalOverflow ? nativeCaretLeft(control, style, start, selection) : undefined,
+    }
+  }
+
+  return {
+    control,
+    top: controlTop - scrollportTop,
+    height: control.clientHeight,
+    width: control.clientWidth,
+    paddingTop: Number.parseFloat(style.paddingTop),
+    lineHeight,
+    scrollTop: control.scrollTop,
+    scrollLeft: control.scrollLeft,
+    selection,
+    contents,
+    caret,
+  }
+}
+
+function nativeEditorCaret(viewport: NativeEditorViewport, caret = viewport.caret) {
+  if (caret.left !== undefined) {
+    const left = caret.left - viewport.scrollLeft
+    if (left < 0 || left >= viewport.width)
+      return
+  }
+
+  const top = viewport.top + viewport.paddingTop + caret.line * viewport.lineHeight - viewport.scrollTop
+  const center = top + viewport.lineHeight / 2
+  if (center < viewport.top || center >= viewport.top + viewport.height)
+    return
+
+  return { top, center, bottom: top + viewport.lineHeight }
+}
+
+function nativeCaretInViewport(viewport: NativeEditorViewport, height: number, caret = viewport.caret) {
+  const position = nativeEditorCaret(viewport, caret)
+  return position !== undefined && position.center >= 0 && position.center < height
+}
+
+function keepNativeEditorCaretVisible(scrollport: Element, current: NativeEditorViewport) {
+  const caret = nativeEditorCaret(current)
+  if (!caret)
+    return
+
+  // The caret is already within the native textarea's own scroll area.
+  // Reveal it by moving only the surrounding page.
+  const height = scrollport.clientHeight
+  const offset = caret.top < 0 ? caret.top : Math.max(0, caret.bottom - height)
+  if (offset)
+    scrollport.scrollTop += offset
+}
+
+function trackEditorFocus(scrollport: Element, layoutObserved: boolean) {
+  const { clientWidth: width, clientHeight: height } = scrollport
+  const contentHeight = editor.value?.offsetHeight ?? 0
+  const previous = editorViewport
+  const layoutChanged = previous && (previous.width !== width || previous.height !== height || previous.contentHeight !== contentHeight)
+  // Focus and scroll notifications can arrive before ResizeObserver reports reflow.
+  if (layoutChanged && !layoutObserved)
+    return
+
+  const active = scrollport.ownerDocument.activeElement
+  const focused = active instanceof HTMLElement && active !== saveBar.value && scrollport.contains(active)
+    ? active
+    : undefined
+  let nativeEditor = nativeEditorViewport(scrollport, focused, previous?.nativeEditor)
+  const wasVisible = nativeEditor
+    ? previous?.nativeEditor?.control === nativeEditor.control
+    && nativeCaretInViewport(previous.nativeEditor, previous.height, nativeEditor.caret)
+    : previous?.visibleFocus === focused
+  // A direct scroll can already have moved the control before its scroll event arrives.
+  if (layoutChanged && focused && wasVisible && atScrollPosition(scrollport, previous.scrollTop)) {
+    const before = scrollport.scrollTop
+    const visibility = focused instanceof HTMLTextAreaElement ? 'center' : 'whole'
+    if (nativeEditor)
+      keepNativeEditorCaretVisible(scrollport, nativeEditor)
+    else if (!editorFocusVisible(scrollport, focused, visibility))
+      focused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+    if (inlineFocusScroll?.group.contains(focused))
+      inlineFocusScroll.after = scrollport.scrollTop
+    if (before !== scrollport.scrollTop)
+      nativeEditor = nativeEditorViewport(scrollport, focused, nativeEditor)
+  }
+
+  // A clipped edge can leave a control usable, but a raw editor can be visible
+  // while the reader has deliberately scrolled away from its active line.
+  const isVisible = focused && (nativeEditor
+    ? nativeCaretInViewport(nativeEditor, height)
+    : editorFocusVisible(scrollport, focused, 'center'))
+  scrollport.toggleAttribute('data-configuration-visible-focus', !!isVisible)
+  editorViewport = {
+    width,
+    height,
+    contentHeight,
+    scrollTop: scrollport.scrollTop,
+    visibleFocus: isVisible ? focused : undefined,
+    nativeEditor,
+  }
+}
+
+function updateActionsLayout() {
+  const group = saveBar.value
+  const scrollport = editor.value?.closest('.page')
+  if (scrollport)
+    trackEditorFocus(scrollport, true)
+  const beside = actionsFit(group)
+  if (beside === actionsBesideScroll.value)
+    return
+
+  const previouslyFocused = group?.ownerDocument.activeElement
+  const before = scrollport?.scrollTop
+  const inlineScroll = takeInlineFocusScroll()
+  actionsBesideScroll.value = beside
+  if (!group || !(previouslyFocused instanceof HTMLElement) || !group.contains(previouslyFocused))
+    return
+
+  const restoreReadingPosition = beside && scrollport
+    && inlineScroll?.group === group && atScrollPosition(scrollport, inlineScroll.after)
+
+  void nextTick(() => {
+    if (actionsBesideScroll.value !== beside || !saveBar.value?.contains(previouslyFocused))
+      return
+    const { activeElement, body } = previouslyFocused.ownerDocument
+    if (activeElement !== body && activeElement !== previouslyFocused)
+      return
+
+    previouslyFocused.focus({ preventScroll: true })
+    if (previouslyFocused === group || !scrollport || before === undefined)
+      return
+    if (!beside) {
+      previouslyFocused.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+      const observation = new AbortController()
+      const position = {
+        group,
+        before,
+        after: scrollport.scrollTop,
+        observation,
+      }
+      inlineFocusScroll = position
+      group.addEventListener('focusin', (event) => {
+        const action = event.target
+        if (!(action instanceof HTMLElement) || action === group)
+          return
+        // Wrapped actions may need to scroll into view during keyboard navigation.
+        // Measure the position immediately, including when native focus scrolls later.
+        action.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+        position.after = scrollport.scrollTop
+      }, { signal: observation.signal })
+      // Remember the reader's new position separately from later focus scrolling.
+      scrollport.addEventListener('scroll', () => {
+        if (!actionsFit() && !atScrollPosition(scrollport, position.after)) {
+          position.before = scrollport.scrollTop
+          position.after = scrollport.scrollTop
+        }
+      }, { passive: true, signal: observation.signal })
+    }
+    else if (restoreReadingPosition) {
+      scrollport.scrollTop = inlineScroll.before
+    }
+  })
+}
+
+watch(saveBar, (bar, previous) => {
+  if (previous)
+    layoutObserver?.unobserve(previous)
+  if (bar)
+    layoutObserver?.observe(bar)
+  updateActionsLayout()
+}, { flush: 'post' })
+
 onMounted(() => {
+  editorFrame = editor.value?.closest('main') ?? null
+  const scrollport = editor.value?.closest('.page')
+  enoughRoom = window.matchMedia('(min-height: 12rem)')
+  layoutObserver = new ResizeObserver(updateActionsLayout)
+  if (editor.value)
+    layoutObserver.observe(editor.value)
+  if (editorFrame)
+    layoutObserver.observe(editorFrame)
+  if (scrollport) {
+    layoutObserver.observe(scrollport)
+    editorFocusObserver = new AbortController()
+    const track = () => trackEditorFocus(scrollport, false)
+    const trackSelection = () => {
+      if (scrollport.ownerDocument.activeElement instanceof HTMLTextAreaElement)
+        track()
+    }
+
+    const { signal } = editorFocusObserver
+    scrollport.addEventListener('focusin', track, { signal })
+    scrollport.addEventListener('scroll', track, { capture: true, passive: true, signal })
+    scrollport.addEventListener('input', trackSelection, { signal })
+    scrollport.addEventListener('pointerup', trackSelection, { passive: true, signal })
+    scrollport.ownerDocument.addEventListener('selectionchange', trackSelection, { capture: true, signal })
+  }
+
+  if (saveBar.value)
+    layoutObserver.observe(saveBar.value)
+  updateActionsLayout()
+  enoughRoom.addEventListener('change', updateActionsLayout)
   window.addEventListener('keydown', shortcut)
   window.addEventListener('beforeunload', beforeUnload)
 })
 onBeforeUnmount(() => {
   ++generation
   clearTimeout(timer)
+  takeInlineFocusScroll()
+  editorFocusObserver?.abort()
+  editor.value?.closest('.page')?.removeAttribute('data-configuration-visible-focus')
+  layoutObserver?.disconnect()
+  enoughRoom?.removeEventListener('change', updateActionsLayout)
   window.removeEventListener('keydown', shortcut)
   window.removeEventListener('beforeunload', beforeUnload)
 })
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-5xl pb-24">
+  <div ref="editor" class="mx-auto w-full max-w-5xl pb-24">
     <RouterLink :to="back" class="mb-7 inline-flex min-h-11 items-center gap-2 text-sm text-muted hover:text-ink">
       <Icon :name="ArrowLeft" :size="16" />{{ backLabel }}
     </RouterLink>
     <header class="mb-8 flex items-start gap-4">
       <ProviderMark :provider="provider" :size="52" />
-      <div class="min-w-0">
+      <div class="min-w-0 [overflow-wrap:anywhere]">
         <p class="mb-1 text-2xs font-semibold uppercase tracking-widest text-muted">
           {{ agentId ? current?.agentName || 'Agent configuration' : 'Installation defaults' }}
         </p>
@@ -451,7 +800,7 @@ onBeforeUnmount(() => {
           <p class="mt-3 leading-relaxed text-muted">
             These settings remain controlled by Cairn. Credentials and temporary run tokens are never shown in this editor.
           </p>
-          <dl class="mt-4 grid gap-3">
+          <dl class="mt-4 grid grid-cols-1 gap-3 [overflow-wrap:anywhere]">
             <div v-for="item in current.managed" :key="item.path">
               <dt class="font-mono text-2xs">
                 {{ item.path }}
@@ -466,16 +815,30 @@ onBeforeUnmount(() => {
             {{ notice }}
           </p>
         </div>
-        <footer ref="saveBar" class="sticky bottom-0 z-10 mt-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]">
-          <span class="inline-flex items-center gap-2 text-xs" :class="dirty ? 'text-accent' : 'text-muted'"><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
-          <div class="flex items-center gap-2">
-            <UiButton :disabled="busy || checking || !dirty" @click="load">
-              Discard
-            </UiButton><UiButton variant="primary" :disabled="!dirty || busy || checking || !!validation || !!fieldError" @click="save">
-              {{ busy ? 'Saving…' : 'Save configuration' }}
-            </UiButton>
+        <Teleport defer to="#coding-configuration-actions" :disabled="!actionsBesideScroll">
+          <div
+            ref="saveBar"
+            role="group"
+            aria-label="Configuration actions"
+            tabindex="-1"
+            class="mx-auto w-full max-w-5xl flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]"
+            @click="focusActionGroup"
+          >
+            <span class="inline-flex items-center gap-2 text-xs" :class="dirty ? 'text-accent' : 'text-muted'"><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <UiButton class="max-w-full whitespace-normal" :disabled="busy || checking || !dirty" @click="load">
+                Discard
+              </UiButton><UiButton
+                class="max-w-full whitespace-normal"
+                variant="primary"
+                :disabled="!dirty || busy || checking || !!validation || !!fieldError"
+                @click="save"
+              >
+                {{ busy ? 'Saving…' : 'Save configuration' }}
+              </UiButton>
+            </div>
           </div>
-        </footer>
+        </Teleport>
       </template>
     </template>
     <Modal v-if="pendingLeave" title="Discard configuration changes?" @close="resolveLeave(false)">

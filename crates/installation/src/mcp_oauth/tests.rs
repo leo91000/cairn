@@ -6,6 +6,189 @@ use crate::common::{
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
+fn slack_oauth_fixture() -> (McpServer, OAuthDiscovery) {
+    let server = McpServer {
+        url: "https://mcp.slack.com/mcp".into(),
+        scopes: "search:read.public channels:history".into(),
+        ..McpServer::default()
+    };
+    let discovery = OAuthDiscovery {
+        authorization_server_url: "https://mcp.slack.com".into(),
+        resource_metadata_url: "https://mcp.slack.com/.well-known/oauth-protected-resource".into(),
+        resource_metadata: json!({
+            "resource": "https://mcp.slack.com",
+            "scopes_supported": ["search:read.private", "chat:write"],
+        }),
+        authorization_server_metadata: json!({
+            "issuer": "https://mcp.slack.com",
+            "authorization_endpoint": "https://slack.com/oauth/v2_user/authorize",
+            "token_endpoint": "https://slack.com/api/oauth.v2.user.access",
+        }),
+    };
+    (server, discovery)
+}
+
+#[test]
+fn slack_resource_alias_requires_the_official_endpoint_and_metadata_url() {
+    let (server, discovery) = slack_oauth_fixture();
+    assert_eq!(
+        advertised_resource_alias(&server.url, &discovery.resource_metadata_url),
+        Some(discovery.resource())
+    );
+    for (endpoint, metadata_url) in [
+        (
+            "https://mcp.slack.com/another-mcp",
+            discovery.resource_metadata_url.as_str(),
+        ),
+        (
+            "https://mcp.slack.com/mcp?tenant=other",
+            discovery.resource_metadata_url.as_str(),
+        ),
+        (
+            "https://elsewhere.example/mcp",
+            discovery.resource_metadata_url.as_str(),
+        ),
+        (
+            server.url.as_str(),
+            "https://mcp.slack.com/another-metadata",
+        ),
+        (server.url.as_str(), "https://elsewhere.example/metadata"),
+    ] {
+        assert_eq!(advertised_resource_alias(endpoint, metadata_url), None);
+    }
+}
+
+#[test]
+fn slack_oauth_uses_the_advertised_resource_and_slack_scope_format() {
+    let (server, discovery) = slack_oauth_fixture();
+    let client = OAuthClient::from_registration(&json!({ "client_id": "test-client" }));
+    let redirect = "https://cairn.example/mcps/callback";
+    let url =
+        authorization_url(&server, &discovery, &client, "verifier", "state", redirect).unwrap();
+    let query: HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(query["resource"], "https://mcp.slack.com");
+    assert_eq!(query["scope"], "search:read.public,channels:history");
+    assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(query["redirect_uri"], redirect);
+
+    let other_server = McpServer {
+        url: "https://elsewhere.example/mcp".into(),
+        ..server
+    };
+    let url = authorization_url(
+        &other_server,
+        &discovery,
+        &client,
+        "verifier",
+        "state",
+        redirect,
+    )
+    .unwrap();
+    let query: HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(query["scope"], "search:read.public channels:history");
+}
+
+#[tokio::test]
+async fn slack_setup_failures_remain_actionable_after_reading_the_saved_connection() {
+    let root = TempDir::new().unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
+    let (slack, discovery) = slack_oauth_fixture();
+    let redirect = "https://cairn.example/mcps/callback";
+    for (client_id, scopes, message) in [
+        ("test-client", "", SLACK_SCOPES_REQUIRED),
+        ("test-client", " , ", SLACK_SCOPES_REQUIRED),
+        ("", "search:read.public", SLACK_CLIENT_REQUIRED),
+    ] {
+        let item = s
+            .mcp_fixture(
+                json!({
+                    "name": "Slack",
+                    "url": slack.url,
+                    "auth": "oauth",
+                    "clientId": client_id,
+                    "scopes": scopes,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let id = item["id"].as_str().unwrap();
+        let server = s.mcps.server(&s, id).await.unwrap();
+        let client = client(
+            &s,
+            &server,
+            &discovery,
+            Authorization::new(&s, |_| Ok(())),
+            Some(redirect),
+        )
+        .await;
+        let error = match client {
+            Ok(client) => {
+                authorization_url(&server, &discovery, &client, "verifier", "state", redirect)
+                    .unwrap_err()
+            }
+            Err(error) => error,
+        };
+        assert_eq!(error.message, message);
+
+        s.mcps.failure(&s, server, &error).await.unwrap();
+        let saved = s.mcps.server(&s, id).await.unwrap();
+        assert_eq!(saved.state, ConnectionState::Error);
+        assert_eq!(saved.error, message);
+    }
+}
+
+#[test]
+fn slack_user_tokens_are_accepted_only_from_the_official_slack_flow() {
+    let (server, discovery) = slack_oauth_fixture();
+    let user = json!({ "ok": true, "access_token": "fixture-user", "token_type": "user" });
+    assert!(validate_tokens(&server, &discovery, &user).is_ok());
+
+    let mut invalid = user.clone();
+    invalid["ok"] = false.into();
+    assert!(validate_tokens(&server, &discovery, &invalid).is_err());
+    invalid["token_type"] = "Bearer".into();
+    assert!(validate_tokens(&server, &discovery, &invalid).is_err());
+    let bearer = json!({ "access_token": "fixture-bearer", "token_type": "Bearer" });
+    assert!(validate_tokens(&server, &discovery, &bearer).is_err());
+    let mut slack_bearer = bearer.clone();
+    slack_bearer["ok"] = "true".into();
+    assert!(validate_tokens(&server, &discovery, &slack_bearer).is_err());
+    slack_bearer["ok"] = true.into();
+    assert!(validate_tokens(&server, &discovery, &slack_bearer).is_ok());
+    invalid = user.clone();
+    invalid["expires_in"] = (-1).into();
+    assert!(validate_tokens(&server, &discovery, &invalid).is_err());
+
+    for (endpoint, issuer, token_endpoint) in [
+        (
+            "https://elsewhere.example/mcp",
+            "https://mcp.slack.com",
+            "https://slack.com/api/oauth.v2.user.access",
+        ),
+        (
+            "https://mcp.slack.com/mcp",
+            "https://elsewhere.example",
+            "https://slack.com/api/oauth.v2.user.access",
+        ),
+        (
+            "https://mcp.slack.com/mcp",
+            "https://mcp.slack.com",
+            "https://elsewhere.example/token",
+        ),
+    ] {
+        let server = McpServer {
+            url: endpoint.into(),
+            ..server.clone()
+        };
+        let mut discovery = discovery.clone();
+        discovery.authorization_server_url = issuer.into();
+        discovery.authorization_server_metadata["token_endpoint"] = token_endpoint.into();
+        assert!(validate_tokens(&server, &discovery, &user).is_err());
+        assert!(validate_tokens(&server, &discovery, &bearer).is_ok());
+    }
+}
+
 #[tokio::test]
 async fn advertised_private_metadata_requires_the_private_network_grant() {
     let root = TempDir::new().unwrap();

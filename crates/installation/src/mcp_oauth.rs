@@ -41,6 +41,18 @@ const EXPIRED: &str = "Authorization session expired. Start again from MCPs.";
 pub(crate) const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
 pub(crate) const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider, then replace its OAuth client credentials or remove the saved credentials before connecting again.";
 
+pub(crate) const SLACK_CLIENT_REQUIRED: &str =
+    "Enter the Client ID from your Slack app under OAuth settings.";
+
+pub(crate) const SLACK_SCOPES_REQUIRED: &str =
+    "Enter the Slack user scopes approved for your app under OAuth settings.";
+
+const SLACK_MCP_ENDPOINT: &str = "https://mcp.slack.com/mcp";
+const SLACK_OAUTH_ORIGIN: &str = "https://mcp.slack.com";
+const SLACK_RESOURCE_METADATA: &str = "https://mcp.slack.com/.well-known/oauth-protected-resource";
+const SLACK_AUTHORIZATION_ENDPOINT: &str = "https://slack.com/oauth/v2_user/authorize";
+const SLACK_TOKEN_ENDPOINT: &str = "https://slack.com/api/oauth.v2.user.access";
+
 static RESOURCE_METADATA: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
     // An absolute metadata URL requires quotes in an auth parameter. Read the
     // raw field and consume other quoted strings as a whole.
@@ -160,6 +172,13 @@ async fn resource_document(
     })
 }
 
+fn advertised_resource_alias(probe_url: &str, metadata_url: &str) -> Option<&'static str> {
+    // Slack uses its origin as the resource identifier for the official MCP endpoint.
+    // Only the known endpoint and metadata location can use this alias.
+    (probe_url == SLACK_MCP_ENDPOINT && metadata_url == SLACK_RESOURCE_METADATA)
+        .then_some(SLACK_OAUTH_ORIGIN)
+}
+
 /// Try advertised metadata first. Without an advertised URL, validate each
 /// well-known candidate before accepting it (RFC 9728 §3.3).
 async fn protected_resource(
@@ -170,7 +189,8 @@ async fn protected_resource(
     authorize: Authorization,
 ) -> Result<ProtectedResourceMetadata> {
     if let Some(url) = advertised {
-        return resource_document(server, &url, probe_url, None, authorize).await;
+        let alias = advertised_resource_alias(probe_url, &url);
+        return resource_document(server, &url, probe_url, alias, authorize).await;
     }
 
     let origin = &endpoint[..url::Position::BeforePath];
@@ -736,6 +756,9 @@ async fn client(
     }
     let endpoint = discovery.server("registration_endpoint");
     if endpoint.is_empty() {
+        if is_slack_oauth(server, discovery) {
+            return Err(Error::bad(SLACK_CLIENT_REQUIRED));
+        }
         return Err(Error::bad(
             "Enter an OAuth client ID registered with this provider.",
         ));
@@ -879,9 +902,22 @@ fn authenticate_client(
     ))
 }
 
-fn validate_tokens(tokens: &Value) -> Result<()> {
+fn is_slack_oauth(server: &McpServer, discovery: &OAuthDiscovery) -> bool {
+    discovery.authorization_server_url == SLACK_OAUTH_ORIGIN
+        && resource_endpoint(server).is_ok_and(|(_, url)| url == SLACK_MCP_ENDPOINT)
+}
+
+fn validate_tokens(server: &McpServer, discovery: &OAuthDiscovery, tokens: &Value) -> Result<()> {
+    let token_type = text(tokens, "token_type");
+    let slack_exchange = discovery.server("token_endpoint") == SLACK_TOKEN_ENDPOINT
+        && is_slack_oauth(server, discovery);
+    // Slack's user-token exchange labels a bearer credential with its user token class.
+    let slack_user_token = slack_exchange && token_type == "user";
+    // Slack's authorization-code and refresh responses carry a Boolean success flag.
+    let slack_failed = slack_exchange && tokens["ok"] != true;
     if text(tokens, "access_token").is_empty()
-        || !text(tokens, "token_type").eq_ignore_ascii_case("bearer")
+        || slack_failed
+        || !(token_type.eq_ignore_ascii_case("bearer") || slack_user_token)
     {
         return Err(Error::unauthorized("OAuth returned invalid credentials."));
     }
@@ -941,7 +977,7 @@ async fn exchange(
         return Err(Error::unauthorized("Sign in to connect this server."));
     }
     let mut tokens = response.json()?;
-    validate_tokens(&tokens)?;
+    validate_tokens(server, discovery, &tokens)?;
     // Servers may omit an unchanged refresh token from a refresh response.
     let refreshing = parameters
         .get("grant_type")
@@ -1012,7 +1048,20 @@ fn authorization_url(
         ("state", nonce),
         ("resource", discovery.resource()),
     ]);
-    let scope = if server.scopes.is_empty() {
+    let scope = if discovery.server("authorization_endpoint") == SLACK_AUTHORIZATION_ENDPOINT
+        && is_slack_oauth(server, discovery)
+    {
+        let scope = server
+            .scopes
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|scope| !scope.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if scope.is_empty() {
+            return Err(Error::bad(SLACK_SCOPES_REQUIRED));
+        }
+        scope
+    } else if server.scopes.is_empty() {
         discovery.resource_metadata["scopes_supported"]
             .as_array()
             .into_iter()

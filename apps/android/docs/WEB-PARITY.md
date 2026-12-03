@@ -202,7 +202,8 @@ On Android, if the process
 dies with no reply to a create on a credential-bearing endpoint, the sheet asks the person
 to check the list before submitting again. A failed sign-in start opens
 the created connection's page with the error, and an import acknowledges each successful
-stanza separately. The paste parser
+stanza separately. The official Slack endpoint requires a registered client ID and the
+app's approved user scopes on both clients. Setup errors offer the OAuth settings. The paste parser
 (`McpInput.kt`) and connection rules (`McpModel.kt`) mirror `mcp-input.ts` and `mcp-tools.ts`
 and are tested case for case, including the suggested names.
 
@@ -591,7 +592,8 @@ credentials or transport. Unsupported native plugins and OpenCode automatic
 compaction are refused before saving. Settings are frozen per message, including
 existing conversations, and retained across retries; native process restarts keep
 the saved session and workspace. Android uses native fields and French form labels;
-web offers keyboard save and a resizable native text editor.
+web offers keyboard save and a resizable native text editor. The web save actions
+occupy a row below the editor scroll area and scroll with the form in very short windows.
 
 Performance diagnostics: web now matches Android's default-on, account-bound,
 foreground-only upload, opt-out, local refresh/reset/copy and native sharing where
