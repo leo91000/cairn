@@ -81,7 +81,10 @@ it.each(['workspace-search', 'fil-row:chat:1:open', 'fil-section:unread:toggle',
   expect(phone.focus).toHaveBeenCalledOnce()
 })
 
-it('keeps the owning Account trigger key when the popup closes during resize', () => {
+it.each([
+  ['Account menu', 'account-menu'],
+  ['installation picker', 'installation-connection'],
+])('keeps the owning %s trigger key when the popup closes during resize', (label, responsiveKey) => {
   vi.stubGlobal('CSS', { escape: (value: string) => value })
   const menuItem = focusTarget()
   const desktop = focusTarget()
@@ -89,8 +92,8 @@ it('keeps the owning Account trigger key when the popup closes during resize', (
   const body = focusTarget()
   const popup = focusTarget()
   vi.mocked(menuItem.element.closest).mockReturnValue(popup.element)
-  vi.mocked(popup.element.getAttribute).mockReturnValue('desktop-account')
-  vi.mocked(desktop.element.getAttribute).mockReturnValue('account-menu')
+  vi.mocked(popup.element.getAttribute).mockReturnValue('desktop-trigger')
+  vi.mocked(desktop.element.getAttribute).mockReturnValue(responsiveKey)
   const document = Object.assign(new EventTarget(), {
     body: body.element,
     activeElement: menuItem.element,
@@ -103,7 +106,7 @@ it('keeps the owning Account trigger key when the popup closes during resize', (
   try {
     expect(menuTrigger(menuItem.element)).toBe(desktop.element)
     const key = responsiveNavKey(focus.current())
-    expect(key).toBe('account-menu')
+    expect(key).toBe(responsiveKey)
     desktop.getClientRects.mockReturnValue([])
     const blur = new Event('focusout')
     Object.defineProperty(blur, 'target', { value: menuItem.element })
@@ -111,7 +114,8 @@ it('keeps the owning Account trigger key when the popup closes during resize', (
     document.dispatchEvent(blur)
     expect(focus.current()).toBe(menuItem.element)
 
-    vi.mocked(menuItem.element.closest).mockReturnValue(null)
+    if (label === 'Account menu')
+      vi.mocked(menuItem.element.closest).mockReturnValue(null)
     menuItem.getClientRects.mockReturnValue([])
     const fallback = vi.fn()
     focusResponsiveNav(document as unknown as Document, menuItem.element, fallback, key)

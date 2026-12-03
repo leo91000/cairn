@@ -59,6 +59,20 @@ it('only restores account return links to accessible installations', async () =>
     expect(links.workspaceReturn(target, installations)).toBeUndefined()
 })
 
+it('uses the installation workspace when an Account bookmark has no usable return URL', async () => {
+  const slug = 'quiet-cedar-1234abcd'
+  const links = await location('https://cairn.test', `https://cairn.test/installations/${slug}/settings/account`)
+  const installation = { id: 'uuid', slug }
+  const installations = [installation]
+  const home = `https://${slug}.cairn.test/`
+  const rules = `${home}rules?source=account#rules`
+
+  expect(links.accountWorkspaceDestination(installation, installations, null, null)).toBe(home)
+  expect(links.accountWorkspaceDestination(installation, installations, 'https://unauthorized.cairn.test/rules', null)).toBe(home)
+  expect(links.accountWorkspaceDestination(installation, installations, rules, `${home}settings`)).toBe(rules)
+  expect(links.accountWorkspaceDestination(installation, installations, null, `${home}settings`)).toBe(`${home}settings`)
+})
+
 it('keeps account settings and confirmation on the central origin', async () => {
   const links = await location('https://cairn.test', 'https://quiet-cedar-1234abcd.cairn.test/settings/sensitive')
   const url = new URL(links.accountSettingsUrl('quiet-cedar-1234abcd', true))

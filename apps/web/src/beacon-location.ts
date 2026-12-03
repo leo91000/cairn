@@ -205,6 +205,17 @@ export function workspaceReturn(value: string | null, installations: Array<{ id:
   catch { return undefined }
 }
 
+export function accountWorkspaceDestination(
+  installation: { slug?: string } | null,
+  installations: Array<{ id: string, slug?: string }>,
+  workspace: string | null,
+  returnTo: string | null,
+) {
+  return workspaceReturn(workspace, installations)
+    ?? workspaceReturn(returnTo, installations)
+    ?? (installation?.slug ? installationUrl(installation.slug) : undefined)
+}
+
 export function sharedPreference(name: string) {
   const prefix = `${encodeURIComponent(name)}=`
   const value = document.cookie.split(';').map(part => part.trim()).find(part => part.startsWith(prefix))?.slice(prefix.length)

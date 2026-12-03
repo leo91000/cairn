@@ -1,3 +1,4 @@
+import { renderedOutlineContrast, renderedPlaceholderContrast } from '../fixtures/text-contrast'
 import {
   expect,
   expectSingleScroll,
@@ -337,6 +338,21 @@ test('the installation picker and Connection sheet preserve focus across 640 px'
   await page.setViewportSize({ width: 641, height: 844 })
   await expect(sidebarPicker).toBeFocused()
 
+  await sidebarPicker.press('ArrowDown')
+  const add = page.getByRole('button', { name: 'Add an installation', exact: true })
+  await expect(add).toBeVisible()
+  await page.keyboard.press('Tab')
+  await expect(add).toBeFocused()
+  await page.setViewportSize({ width: 640, height: 844 })
+  await expect(phoneConnection).toBeFocused()
+  await expect(page.locator('.installation-select :popover-open')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(phoneConnection).toBeFocused()
+  await page.setViewportSize({ width: 641, height: 844 })
+  await expect(sidebarPicker).toBeFocused()
+  await expect(sidebarPicker).toHaveAttribute('aria-expanded', 'false')
+  await expect(add).toBeHidden()
+
   await wideConnection.press('Enter')
   await expect(close).toBeFocused()
   await page.setViewportSize({ width: 640, height: 844 })
@@ -372,6 +388,35 @@ async function addInstallationOption(page: import('@playwright/test').Page) {
   })
   await page.reload()
 }
+
+test('the installation search placeholder is readable in light and dark mode', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await addInstallationOption(page)
+  const picker = sidebar(page).getByRole('combobox', { name: 'Current installation', exact: true })
+  await picker.press('ArrowDown')
+  const search = page.getByPlaceholder('Search current installation…', { exact: true })
+  await expect(search).toHaveValue('')
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect.poll(() => renderedPlaceholderContrast(search), { message: `Installation search placeholder in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+  }
+})
+
+test('Back to settings has a visible keyboard outline in light and dark mode', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 844 })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+
+  const back = page.getByRole('link', { name: 'Back to settings', exact: true })
+  await page.keyboard.press('Tab')
+  await back.focus()
+  await expect(back.and(page.locator(':focus-visible'))).toBeFocused()
+  await expect(back).toHaveCSS('outline-style', 'solid')
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect.poll(() => renderedOutlineContrast(back), { message: `Back to settings outline in ${colorScheme} mode` }).toBeGreaterThanOrEqual(3.5)
+  }
+})
 
 test('the installation picker offers adding an installation after the options, also from the keyboard', async ({ page }) => {
   await addInstallationOption(page)

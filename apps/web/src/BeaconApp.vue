@@ -21,6 +21,7 @@ import {
   accountKeyboardFocusParam,
   accountSettingsLocation,
   accountSettingsUrl,
+  accountWorkspaceDestination,
   beaconOrigin,
   centralAccount,
   forwardWorkspaceReturn,
@@ -721,8 +722,8 @@ function selectInstallation(id: string) {
 const accountReturnUrl = computed(() => {
   if (!installationSubdomains || !centralAccount || !accountPage || !session.value)
     return undefined
-  return workspaceReturn(accountWorkspaceReturn, session.value.installations)
-    ?? workspaceReturn(accountReturn, session.value.installations)
+
+  return accountWorkspaceDestination(installation.value, session.value.installations, accountWorkspaceReturn, accountReturn)
 })
 
 // Phones hide the installation bar: the Fil header and the Connection sheet carry it instead.

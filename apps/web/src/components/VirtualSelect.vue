@@ -68,6 +68,11 @@ let resize: ResizeObserver | undefined
 function positionPopup() {
   if (!open.value || !input.value)
     return
+  if (!input.value.getClientRects().length) {
+    close()
+    return
+  }
+
   const anchor = input.value.parentElement!.getBoundingClientRect()
   const visual = window.visualViewport
   const left = visual?.offsetLeft ?? 0
@@ -120,8 +125,11 @@ async function show(initialQuery = '') {
   await nextTick()
   if (!open.value || !popup.value?.isConnected)
     return
-  popup.value?.showPopover()
   positionPopup()
+  if (!open.value)
+    return
+
+  popup.value.showPopover()
   const index = layout.value.options.findIndex(option => option.value === model.value && !option.disabled)
   active.value = index >= 0 ? index : firstEnabled()
   await nextTick()
@@ -248,6 +256,8 @@ onMounted(() => {
   resize = new ResizeObserver(positionPopup)
   if (root.value)
     resize.observe(root.value)
+  if (input.value)
+    resize.observe(input.value)
 })
 onBeforeUnmount(() => {
   close()
@@ -340,6 +350,7 @@ onBeforeUnmount(() => {
     <div
       ref="popup"
       popover="manual"
+      :data-menu-trigger="responsiveNav ? `${id}-input` : undefined"
       class="vs-popup fixed inset-auto border border-line rounded-card bg-raised text-ink [box-shadow:0_16px_45px_light-dark(#26243c20,_#00000020),_0_3px_10px_light-dark(#26243c10,_#00000010)] overflow-hidden font-sans p-0 m-0"
       :style="position"
       @keydown.esc.prevent.stop="close(); input?.focus({ preventScroll: true })"

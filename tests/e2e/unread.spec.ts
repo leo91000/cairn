@@ -1,6 +1,7 @@
 import type { Locator, Page, TestInfo } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
+import { renderedOutlineContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -41,6 +42,27 @@ async function capture(page: Page, testInfo: TestInfo, name: string) {
 }
 
 const unreadOf = async (workspace: Workspace, id: string) => (await workspace.api('/api/chats')).find((chat: { id: string }) => chat.id === id)?.unread
+
+isolatedWorkspaceTest('Mark as read has a visible keyboard outline on an unread highlighted row', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 844 })
+  const { notes } = await seed(workspace)
+  await expect.poll(() => unreadOf(workspace, notes.id)).toBe(true)
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+
+  const row = filList(page).locator(`[data-fil-key="chat:${notes.id}"]`)
+  await expect(row).toHaveAttribute('data-unread', '')
+  await row.getByRole('button', { name: 'Open “Weekly release notes”', exact: true }).press('Tab')
+  await expect(row).toHaveClass(/\bbg-hover\b(?!\/)/)
+  const read = row.getByRole('button', { name: 'Mark “Weekly release notes” as read', exact: true })
+  await expect(read.and(page.locator(':focus-visible'))).toBeFocused()
+  await expect(read).toHaveCSS('outline-style', 'solid')
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect.poll(() => renderedOutlineContrast(read), { message: `Mark as read outline in ${colorScheme} mode` }).toBeGreaterThanOrEqual(3.5)
+  }
+})
 
 isolatedWorkspaceTest('E on the Rules link never acknowledges a previously focused Fil row', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 800 })

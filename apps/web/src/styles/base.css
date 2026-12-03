@@ -17,7 +17,7 @@ button:disabled {
 }
 button:focus-visible,
 a:focus-visible {
-  outline: 3px solid light-dark(#8d89bc, var(--dark-accent));
+  outline: 3px solid var(--color-focus-ring);
   outline-offset: 3px;
 }
 h1,
@@ -126,6 +126,7 @@ select:focus {
 input::placeholder,
 textarea::placeholder {
   color: var(--color-subtle);
+  opacity: 1;
 }
 input:disabled {
   background: light-dark(#f1f0f7, var(--dark-inset));
@@ -159,10 +160,6 @@ input:disabled {
   border-color: var(--color-accent);
   background: var(--color-surface);
   box-shadow: var(--shadow-focus);
-}
-.auth-stage input::placeholder,
-.auth-stage textarea::placeholder {
-  color: var(--color-subtle);
 }
 .auth-stage input:disabled {
   background: var(--color-variant);

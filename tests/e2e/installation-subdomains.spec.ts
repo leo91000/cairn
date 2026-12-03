@@ -438,6 +438,27 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await page.getByRole('button', { name: 'Detach installation', exact: true }).click()
     await page.getByRole('button', { name: 'Confirm detachment', exact: true }).click()
     await expect(page).toHaveURL(`${hostedOrigin}/`)
+
+    const accountBookmark = `${origin}/installations/${installation.slug}/settings/account`
+    for (const layout of ['desktop', 'phone'] as const) {
+      await test.step(`keyboard return from a bookmarked Account page on ${layout}`, async () => {
+        await page.setViewportSize(layout === 'phone' ? { width: 390, height: 844 } : desktopViewport)
+        await page.goto(accountBookmark)
+        await expect(page).toHaveURL(accountBookmark)
+        const back = layout === 'phone'
+          ? page.getByRole('button', { name: 'Back to installation', exact: true })
+          : page.getByRole('link', { name: 'Back to Cairn', exact: true })
+        await back.press('Enter')
+        await expect(page).toHaveURL(`${hostedOrigin}/`)
+        const heading = layout === 'phone' ? 'Fil' : 'Pick up where your agents are.'
+        await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
+        const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
+        expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
+      })
+    }
+
+    await page.setViewportSize(desktopViewport)
+
     await page.goto(`${hostedOrigin}/settings/sensitive`)
     await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
     await page.getByRole('button', { name: 'Confirm revocation', exact: true }).click()

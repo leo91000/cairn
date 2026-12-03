@@ -421,7 +421,7 @@ function cancel() {
         <input
           ref="input"
           v-model="query"
-          class="min-h-0! min-w-0 flex-1 border-0! bg-transparent! p-0! text-[16px] text-ink shadow-none! outline-none placeholder:text-subtle"
+          class="min-h-0! min-w-0 flex-1 border-0! bg-transparent! p-0! text-[16px] text-ink shadow-none! outline-none"
           placeholder="Search conversations or type a command…"
           aria-label="Search"
           role="combobox"

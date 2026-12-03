@@ -182,7 +182,7 @@ void router.isReady().then(async () => {
   }
 })
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
-const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
+const backToWorkspaceUrl = computed(() => installation?.current.value?.returnTo)
 const sidebarBackLink = ref<HTMLAnchorElement>()
 const workspaceReturnFromKeyboard = ref(false)
 const pendingFilReturn = shallowRef<{ path: string, fallback: Element }>()

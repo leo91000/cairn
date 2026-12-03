@@ -36,7 +36,6 @@
 }
 
 .vs-control > input::placeholder {
-  color: light-dark(#8684a2, var(--dark-subtle));
   font-weight: 400;
 }
 

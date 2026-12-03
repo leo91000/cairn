@@ -15,7 +15,7 @@ export function textContrast(foreground: readonly number[], background: readonly
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
 }
 
-async function renderedContrast(target: Locator, property: 'color' | 'outlineColor') {
+async function renderedContrast(target: Locator, property: 'color' | 'outlineColor' | 'placeholder') {
   const { background, foreground } = await target.evaluate((element, property) => {
     const canvas = document.createElement('canvas')
     canvas.width = canvas.height = 1
@@ -25,13 +25,18 @@ async function renderedContrast(target: Locator, property: 'color' | 'outlineCol
       pixel.fillRect(0, 0, 1, 1)
     }
 
-    function renderedPixel(text?: string) {
+    function renderedPixel(color?: string, opacity = 1) {
       pixel.clearRect(0, 0, 1, 1)
       pixel.globalCompositeOperation = 'source-over'
-      if (text)
-        paint(text)
+      if (color) {
+        pixel.globalAlpha = opacity
+        paint(color)
+        pixel.globalAlpha = 1
+      }
 
-      for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement) {
+      const style = getComputedStyle(element)
+      const outside = property === 'outlineColor' && Number.parseFloat(style.outlineOffset) > 0
+      for (let ancestor: Element | null = outside ? element.parentElement : element; ancestor; ancestor = ancestor.parentElement) {
         const style = getComputedStyle(ancestor)
         pixel.globalCompositeOperation = 'destination-over'
         paint(style.backgroundColor)
@@ -46,7 +51,10 @@ async function renderedContrast(target: Locator, property: 'color' | 'outlineCol
       return Array.from(pixel.getImageData(0, 0, 1, 1).data)
     }
 
-    return { background: renderedPixel(), foreground: renderedPixel(getComputedStyle(element)[property]) }
+    const style = getComputedStyle(element, property === 'placeholder' ? '::placeholder' : null)
+    const color = property === 'outlineColor' ? style.outlineColor : style.color
+    const opacity = property === 'placeholder' ? Number(style.opacity) : 1
+    return { background: renderedPixel(), foreground: renderedPixel(color, opacity) }
   }, property)
   return textContrast(foreground, background)
 }
@@ -57,4 +65,8 @@ export function renderedTextContrast(label: Locator) {
 
 export function renderedOutlineContrast(control: Locator) {
   return renderedContrast(control, 'outlineColor')
+}
+
+export function renderedPlaceholderContrast(input: Locator) {
+  return renderedContrast(input, 'placeholder')
 }
