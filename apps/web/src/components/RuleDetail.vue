@@ -148,7 +148,7 @@ const sources: Record<string, string> = {
     <header class="flex items-start gap-3">
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold" :class="active ? 'bg-success/12 text-success' : 'bg-coral/12 text-coral'">
+          <span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold" :class="active ? 'bg-success/12 text-success' : 'bg-danger-surface text-danger'">
             <span class="size-1.5 rounded-full" :class="active ? 'bg-success' : 'bg-coral'" />{{ active ? 'Active' : blockTitles[rule.blocks[0].kind] }}
           </span>
           <span class="text-xs text-muted">Version {{ rule.version }} · by {{ creator }} · {{ relativeTime(rule.updatedAt) }}</span>
@@ -313,7 +313,7 @@ const sources: Record<string, string> = {
         <Icon :name="Trash2" :size="15" />Delete
       </UiButton>
     </div>
-    <p v-if="error" class="m-0! text-sm text-coral" role="alert">
+    <p v-if="error" class="m-0! text-sm text-danger" role="alert">
       {{ error }}
     </p>
 

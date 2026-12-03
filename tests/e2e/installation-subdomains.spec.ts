@@ -19,11 +19,15 @@ test('Back to Cairn recovers Plan under quota and clearing only the text keeps P
   await runInstallationSubdomainJourney(page, browser, testInfo, 'plan-draft')
 })
 
+test('Back to Cairn recovers the first quota-limited draft after ten more Account visits', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'concurrent-drafts')
+})
+
 async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft',
+  scenario: 'account-access' | 'plan-draft' | 'concurrent-drafts',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -151,24 +155,24 @@ async function runInstallationSubdomainJourney(
     const csrf = { 'origin': hostedOrigin, 'x-csrf-token': session.csrf }
     const composer = page.getByLabel('Message', { exact: true })
 
-    const accountDraftBackups = () => page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')))
+    const accountDraftBackups = (tab = page) => tab.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')))
     const opaqueDraftId = 'cairn_account_drafts'
 
-    async function openAccountWithDraft(text: string, workspace: string) {
-      const navigation = page.waitForRequest((request) => {
+    async function openAccountWithDraft(text: string, workspace: string, tab = page) {
+      const navigation = tab.waitForRequest((request) => {
         const url = new URL(request.url())
         return request.isNavigationRequest() && url.origin === origin && url.pathname.endsWith('/settings/account')
       })
-      const sidebar = page.getByRole('complementary', { name: 'Sidebar' })
+      const sidebar = tab.getByRole('complementary', { name: 'Sidebar' })
       await sidebar.getByRole('button', { name: /^Account(?::|$)/ }).click()
-      await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+      await tab.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
       const request = await navigation
-      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(tab.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
       const accountUrl = new URL(request.url())
       expect(accountUrl.searchParams.get('workspace_return')).toBe(workspace)
       const id = accountUrl.searchParams.get(opaqueDraftId)
       expect(id).toBeTruthy()
-      for (const value of [...accountUrl.searchParams.values(), request.url(), await request.headerValue('referer'), await page.evaluate(() => document.referrer)]) {
+      for (const value of [...accountUrl.searchParams.values(), request.url(), await request.headerValue('referer'), await tab.evaluate(() => document.referrer)]) {
         const decoded = decodeURIComponent(value ?? '').replaceAll('+', ' ')
         if (text)
           expect(decoded).not.toContain(text)
@@ -176,8 +180,8 @@ async function runInstallationSubdomainJourney(
       }
 
       if (text)
-        expect(await page.evaluate(() => window.name)).not.toContain(text)
-      expect(await accountDraftBackups()).toEqual([])
+        expect(await tab.evaluate(() => window.name)).not.toContain(text)
+      expect(await accountDraftBackups(tab)).toEqual([])
       return id
     }
 
@@ -195,8 +199,8 @@ async function runInstallationSubdomainJourney(
       }
     }
 
-    async function fillSessionStorage() {
-      await page.evaluate(() => {
+    async function fillSessionStorage(tab = page) {
+      await tab.evaluate(() => {
         let length = 0
         for (let step = 1024 * 1024; step >= 1; step /= 2) {
           while (true) {
@@ -212,6 +216,38 @@ async function runInstallationSubdomainJourney(
           }
         }
       })
+    }
+
+    if (scenario === 'concurrent-drafts') {
+      const workspace = `${hostedOrigin}/chats`
+      const text = 'Keep the first unfinished draft'
+      await page.goto(workspace)
+      await expect(composer).toBeVisible()
+      await fillSessionStorage()
+      await composer.fill(text)
+      expect(await page.evaluate(draft => Object.values(sessionStorage).includes(draft), text)).toBe(false)
+      const firstId = await openAccountWithDraft(text, workspace)
+
+      for (let index = 1; index <= 10; index++) {
+        const tab = await page.context().newPage()
+        try {
+          const otherText = `Unfinished draft from tab ${index}`
+          const otherComposer = tab.getByLabel('Message', { exact: true })
+          await tab.goto(workspace)
+          await expect(otherComposer).toBeVisible()
+          await fillSessionStorage(tab)
+          await otherComposer.fill(otherText)
+          await openAccountWithDraft(otherText, workspace, tab)
+        }
+        finally {
+          await tab.close()
+        }
+      }
+
+      await followDraftReturnLink(text, firstId)
+      await expect(composer).toHaveValue(text)
+      expect(await accountDraftBackups()).toHaveLength(11)
+      return
     }
 
     if (scenario === 'plan-draft') {

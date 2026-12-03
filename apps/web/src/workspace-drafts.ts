@@ -13,7 +13,6 @@ interface AccountDraftReturn {
 const pendingDrafts = new Map<string, WorkspaceDraft>()
 const returnPrefix = 'cairn-account-drafts:'
 const lifetime = 7 * 24 * 60 * 60 * 1000
-const maxReturns = 8
 export const accountDraftReturnParam = 'cairn_account_drafts'
 let activeReturn: { id: string, accountId: string, installationId: string } | undefined
 
@@ -72,7 +71,7 @@ export function saveWorkspaceDraft(key: string, text: string | null, plan: strin
         batch.entries.push([key, draft])
 
       if (batch.entries.length) {
-        localStorage.setItem(storageKey, JSON.stringify(batch))
+        writeAccountDrafts(storageKey, batch)
       }
       else {
         localStorage.removeItem(storageKey)
@@ -103,36 +102,78 @@ export function validAccountDraftReturn(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value)
 }
 
-function storedAccountDrafts(key: string): AccountDraftReturn | undefined {
+function readAccountDraftBatch(key: string): Partial<AccountDraftReturn> | undefined {
   try {
-    const batch = JSON.parse(localStorage.getItem(key) || 'null')
-    if (typeof batch?.expiresAt !== 'number' || batch.expiresAt <= Date.now() || typeof batch.installationId !== 'string' || !Array.isArray(batch.entries))
-      return
-
-    const prefix = `cairn-chat-draft:${batch.installationId}:`
-    const entries: unknown[] = batch.entries
-    if (entries.every(entry => Array.isArray(entry) && typeof entry[0] === 'string' && entry[0].startsWith(prefix) && entry[1]))
-      return batch
+    return JSON.parse(localStorage.getItem(key) || 'null') ?? undefined
   }
   catch {}
 }
 
-function pruneAccountDrafts(keepId?: string) {
+function storedAccountDrafts(key: string): AccountDraftReturn | undefined {
+  const batch = readAccountDraftBatch(key)
+  if (typeof batch?.expiresAt !== 'number' || batch.expiresAt <= Date.now() || typeof batch.accountId !== 'string' || typeof batch.installationId !== 'string' || !Array.isArray(batch.entries))
+    return
+
+  const prefix = `cairn-chat-draft:${batch.installationId}:`
+  const entries: unknown[] = batch.entries
+  if (entries.every(entry => Array.isArray(entry) && typeof entry[0] === 'string' && entry[0].startsWith(prefix) && entry[1])) {
+    return {
+      accountId: batch.accountId,
+      installationId: batch.installationId,
+      expiresAt: batch.expiresAt,
+      entries: batch.entries,
+    }
+  }
+}
+
+function pruneAccountDrafts(keepKey?: string) {
+  const now = Date.now()
   const others: { key: string, expiresAt: number }[] = []
+  let removedExpired = false
   for (let index = localStorage.length - 1; index >= 0; index--) {
     const key = localStorage.key(index)
-    if (!key?.startsWith(returnPrefix) || key === `${returnPrefix}${keepId}`)
+    if (!key?.startsWith(returnPrefix) || key === keepKey)
       continue
-    const batch = storedAccountDrafts(key)
-    if (batch)
-      others.push({ key, expiresAt: batch.expiresAt })
-    else
+    const expiresAt = readAccountDraftBatch(key)?.expiresAt
+    if (typeof expiresAt !== 'number')
+      continue
+    if (expiresAt <= now) {
       localStorage.removeItem(key)
+      removedExpired = true
+    }
+    else {
+      others.push({ key, expiresAt })
+    }
   }
 
-  others.sort((a, b) => b.expiresAt - a.expiresAt)
-  for (const { key } of others.slice(keepId ? maxReturns - 1 : maxReturns))
-    localStorage.removeItem(key)
+  return { others, removedExpired }
+}
+
+function writeAccountDrafts(key: string, batch: AccountDraftReturn) {
+  const value = JSON.stringify(batch)
+  let others: ReturnType<typeof pruneAccountDrafts>['others'] | undefined
+  while (true) {
+    try {
+      localStorage.setItem(key, value)
+      return
+    }
+    catch (error) {
+      if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError')
+        throw error
+
+      if (!others) {
+        const remaining = pruneAccountDrafts(key)
+        others = remaining.others.sort((a, b) => b.expiresAt - a.expiresAt)
+        if (remaining.removedExpired)
+          continue
+      }
+
+      const oldest = others.pop()
+      if (!oldest)
+        throw error
+      localStorage.removeItem(oldest.key)
+    }
+  }
 }
 
 function activeAccountDrafts() {
@@ -160,16 +201,16 @@ export function stashAccountDrafts(accountId: string, installationId: string) {
   if (!entries.size)
     return
   try {
-    pruneAccountDrafts()
     const id = (reuse && activeReturn?.id) || crypto.randomUUID()
-    localStorage.setItem(`${returnPrefix}${id}`, JSON.stringify({
+    const key = `${returnPrefix}${id}`
+    pruneAccountDrafts(key)
+    writeAccountDrafts(key, {
       accountId,
       installationId,
       expiresAt: Date.now() + lifetime,
       entries: [...entries],
-    }))
+    })
     activeReturn = { id, accountId, installationId }
-    pruneAccountDrafts(id)
     return id
   }
   catch {}
@@ -178,13 +219,9 @@ export function stashAccountDrafts(accountId: string, installationId: string) {
 export function restoreAccountDrafts(id: string | undefined, accountId: string, installationId: string) {
   try {
     const batch = id && storedAccountDrafts(`${returnPrefix}${id}`)
-    if (batch && id && batch.accountId === accountId && batch.installationId === installationId) {
+    if (batch && id && batch.accountId === accountId && batch.installationId === installationId)
       activeReturn = { id, accountId, installationId }
-      pruneAccountDrafts(id)
-    }
-    else {
-      pruneAccountDrafts()
-    }
+    pruneAccountDrafts()
   }
   catch {}
 }

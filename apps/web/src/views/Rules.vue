@@ -2,6 +2,7 @@
 import type { HookRule } from '../../../../packages/contracts/generated/typescript/HookRule'
 import type { HookRuleCatalog } from '../../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleSummary } from '../../../../packages/contracts/generated/typescript/HookRuleSummary'
+import type { RuleDetailFocus } from '../rule-detail-focus'
 import {
   computed,
   nextTick,
@@ -47,7 +48,8 @@ const wide = ref(wideQuery.matches)
 const tab = ref<'flow' | 'history' | 'versions'>('flow')
 const inlineDetail = useTemplateRef<HTMLElement>('inlineDetail')
 const sheetDetail = useTemplateRef<HTMLElement>('sheetDetail')
-let sheetFocus: { ruleId: string, selector: string } | undefined
+const autoSheetId = ref<string | null>(null)
+let sheetFocus: RuleDetailFocus | undefined
 let timer: ReturnType<typeof setInterval>
 let disposed = false
 let listRequest = 0
@@ -88,7 +90,8 @@ async function scheduled(rule: HookRule) {
 
 const chosenId = computed(() => typeof route.query.rule === 'string' ? route.query.rule : null)
 const legacyMission = computed(() => typeof route.query.mission === 'string' ? route.query.mission : null)
-const shownId = computed(() => chosenId.value ?? (wide.value && !legacyMission.value ? visible.value[0]?.id : undefined))
+const selectedId = computed(() => chosenId.value ?? (!legacyMission.value ? visible.value[0]?.id : undefined))
+const shownId = computed(() => wide.value || chosenId.value || autoSheetId.value === selectedId.value ? selectedId.value : undefined)
 const summary = computed(() => {
   const active = scoped.value.filter(rule => !rule.blocks.length).length
   return `${active} active · ${scoped.value.length - active} stopped`
@@ -100,24 +103,23 @@ async function onWide() {
   if (next === wide.value)
     return
 
-  const ruleId = shownRule.value?.id
   const detail = wide.value ? inlineDetail.value : sheetDetail.value
-  const selector = ruleId && chosenId.value === ruleId ? captureRuleDetailFocus(detail, document.activeElement) : undefined
-  sheetFocus = !next && ruleId && selector ? { ruleId, selector } : undefined
+  const focus = captureRuleDetailFocus(detail, document.activeElement, shownRule.value?.id)
+  sheetFocus = next ? undefined : focus
+  autoSheetId.value = !next && !chosenId.value ? focus?.ruleId ?? null : null
   wide.value = next
 
-  if (next && selector) {
+  if (next && focus) {
     await nextTick()
-    if (wide.value && shownRule.value?.id === ruleId)
-      focusAndReveal(findRuleDetailFocus(inlineDetail.value, selector))
+    if (wide.value)
+      focusAndReveal(findRuleDetailFocus(inlineDetail.value, focus, shownRule.value?.id))
   }
 }
 
 function initialSheetFocus() {
   const focus = sheetFocus
   sheetFocus = undefined
-  if (focus && shownRule.value?.id === focus.ruleId)
-    return findRuleDetailFocus(sheetDetail.value, focus.selector)
+  return findRuleDetailFocus(sheetDetail.value, focus, shownRule.value?.id)
 }
 
 async function load() {
@@ -168,6 +170,10 @@ function select(rule: HookRuleSummary) {
 }
 
 function closeSheet() {
+  autoSheetId.value = null
+  if (!chosenId.value)
+    return
+
   const { rule: _rule, ...rest } = route.query
   void router.replace({ query: rest })
 }
@@ -209,8 +215,12 @@ watch(listScope, () => {
   void load()
 }, { immediate: true, flush: 'sync' })
 
-watch([shownId, listScope], () => {
+watch([selectedId, listScope], () => {
   tab.value = 'flow'
+  autoSheetId.value = null
+}, { immediate: true })
+
+watch([shownId, listScope], () => {
   shownRule.value = null
   void loadShown()
 }, { immediate: true })
@@ -375,7 +385,7 @@ onBeforeUnmount(() => {
               </p>
               <p class="m-0! mt-1! flex items-center gap-1.5 text-xs text-muted">
                 <span class="size-1.5 rounded-full" :class="rule.blocks.length ? 'bg-coral' : 'bg-success'" />
-                <span :class="rule.blocks.length ? 'font-semibold text-coral' : ''">{{ rule.blocks.length ? blockTitles[rule.blocks[0].kind] : 'Active' }}</span>
+                <span :class="rule.blocks.length ? 'font-semibold text-danger' : ''">{{ rule.blocks.length ? blockTitles[rule.blocks[0].kind] : 'Active' }}</span>
                 <span>· v{{ rule.version }} · {{ creatorName(rule.creatorAccountId) }} · {{ relativeTime(rule.updatedAt) }}</span>
               </p>
               <p v-if="rule.nextRun != null" class="m-0! mt-1! text-xs text-muted">
@@ -413,7 +423,7 @@ onBeforeUnmount(() => {
     </section>
   </div>
   <Modal
-    v-if="!wide && chosenId && shownRule"
+    v-if="!wide && shownRule && shownRule.id === shownId"
     :title="shownRule.definition.name"
     :initial-focus="initialSheetFocus"
     sheet

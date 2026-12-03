@@ -8,6 +8,8 @@ import { captureRuleDetailFocus, findRuleDetailFocus } from '../src/rule-detail-
 
 afterEach(() => vi.unstubAllGlobals())
 
+const ruleId = 'displayed-rule'
+
 it.each([
   ['tab', '[data-rule-detail-tabs] button[value="versions"]'],
   ['action', '[data-rule-detail-control="edit"]'],
@@ -23,9 +25,9 @@ it.each([
     querySelector: vi.fn(value => value === selector ? counterpart : null),
   } as unknown as HTMLElement
 
-  const captured = captureRuleDetailFocus(source, focused)
-  expect(captured).toBe(selector)
-  expect(findRuleDetailFocus(destination, captured!)).toBe(counterpart)
+  const captured = captureRuleDetailFocus(source, focused, ruleId)
+  expect(captured).toEqual({ ruleId, selector })
+  expect(findRuleDetailFocus(destination, captured, ruleId)).toBe(counterpart)
 })
 
 it('uses the selected tab when the sheet control is gone and ignores focus outside the detail', () => {
@@ -36,8 +38,9 @@ it('uses the selected tab when the sheet control is gone and ignores focus outsi
     querySelector: vi.fn(selector => selector === '[data-rule-detail-tabs] button[aria-pressed="true"]' ? selectedTab : null),
   } as unknown as HTMLElement
 
-  expect(captureRuleDetailFocus(source, focused)).toBeUndefined()
-  const captured = captureRuleDetailFocus(source, focused)
-  expect(captured).toBe('[data-rule-detail-tabs] button[aria-pressed="true"]')
-  expect(findRuleDetailFocus(destination, captured!)).toBe(selectedTab)
+  expect(captureRuleDetailFocus(source, focused, ruleId)).toBeUndefined()
+  const captured = captureRuleDetailFocus(source, focused, ruleId)
+  expect(captured).toEqual({ ruleId, selector: '[data-rule-detail-tabs] button[aria-pressed="true"]' })
+  expect(findRuleDetailFocus(destination, captured, ruleId)).toBe(selectedTab)
+  expect(findRuleDetailFocus(destination, captured, 'different-rule')).toBeUndefined()
 })

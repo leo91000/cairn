@@ -315,21 +315,72 @@ it.each(['link', 'history'])('returns a quota-limited draft from installation-on
   expect(reload.readWorkspaceDraft(key)).toEqual({ text: edited, plan: 'true' })
 })
 
-it('keeps at most eight abandoned Account draft returns per installation origin', async () => {
+const quotaDraftKey = 'cairn-chat-draft:installation:new:agent:'
+
+async function stashQuotaLimitedDraft(text: string) {
+  // A fresh tab shares local storage and starts with its own in-memory draft.
+  vi.resetModules()
+  const { saveWorkspaceDraft, stashAccountDrafts } = await import('../src/workspace-drafts')
+  saveWorkspaceDraft(quotaDraftKey, text, 'true')
+  return stashAccountDrafts('account', 'installation')
+}
+
+it('recovers the first quota-limited draft after eleven other outstanding Account visits', async () => {
   fullSessionStorage()
   const storage = useLocalStorage()
   let now = Date.now()
   vi.spyOn(Date, 'now').mockImplementation(() => now)
-  const ids = []
-  for (let index = 0; index < 9; index++) {
-    vi.resetModules()
-    const { saveWorkspaceDraft, stashAccountDrafts } = await import('../src/workspace-drafts')
-    saveWorkspaceDraft('cairn-chat-draft:installation:new:agent:', `Private draft ${index}`, 'false')
-    ids.push(stashAccountDrafts('account', 'installation'))
+  const first = await stashQuotaLimitedDraft('First unsent draft')
+  for (let index = 1; index < 12; index++) {
     now++
+    expect(await stashQuotaLimitedDraft(`Unsent draft ${index}`)).toBeDefined()
   }
 
-  expect([...storage.keys()]).toEqual(ids.slice(1).map(id => `cairn-account-drafts:${id}`))
+  vi.resetModules()
+  const { readWorkspaceDraft, restoreAccountDrafts } = await import('../src/workspace-drafts')
+  restoreAccountDrafts(first, 'account', 'installation')
+  expect(readWorkspaceDraft(quotaDraftKey)).toEqual({ text: 'First unsent draft', plan: 'true', accountFallback: true })
+  expect(storage.size).toBe(12)
+})
+
+it('evicts the oldest backups one at a time after a local storage quota error', async () => {
+  fullSessionStorage()
+  const storage = useLocalStorage()
+  const used = () => [...storage].reduce((size, [key, value]) => size + key.length + value.length, 0)
+  let now = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => now)
+  const first = await stashQuotaLimitedDraft('Draft one')
+  const firstSize = used()
+  now++
+  const second = await stashQuotaLimitedDraft('Draft two')
+  now++
+  const third = await stashQuotaLimitedDraft('Draft tri')
+  const capacity = used()
+  const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+    if (used() + key.length + value.length > capacity)
+      throw new DOMException('Storage full', 'QuotaExceededError')
+    storage.set(key, value)
+  })
+  now++
+  const fourth = await stashQuotaLimitedDraft('x'.repeat(firstSize))
+
+  expect(fourth).toBeDefined()
+  expect(setItem).toHaveBeenCalledTimes(3)
+  expect(storage.has(`cairn-account-drafts:${first}`)).toBe(false)
+  expect(storage.has(`cairn-account-drafts:${second}`)).toBe(false)
+  expect(storage.has(`cairn-account-drafts:${third}`)).toBe(true)
+})
+
+it('keeps existing Account backups if a write fails for a reason other than quota', async () => {
+  fullSessionStorage()
+  const storage = useLocalStorage()
+  const first = await stashQuotaLimitedDraft('Keep me')
+  vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => {
+    throw new DOMException('Storage denied', 'SecurityError')
+  })
+
+  expect(await stashQuotaLimitedDraft('Other draft')).toBeUndefined()
+  expect(storage.has(`cairn-account-drafts:${first}`)).toBe(true)
 })
 
 it.each(['', 'Draft for a Plan request'])('recovers Plan after returning from Account and clearing the draft text %j', async (text) => {

@@ -1,3 +1,4 @@
+import { renderedTextContrast } from '../fixtures/text-contrast'
 import {
   expect,
   expectSingleScroll,
@@ -8,32 +9,81 @@ import {
 } from './fixtures'
 import { rulesFixture } from './rules-fixture'
 
-test('the selected rule section keeps keyboard focus across both detail layouts', async ({ page, workspace }) => {
+for (const selection of ['manual', 'automatic'] as const) {
+  test(`the ${selection} rule selection keeps keyboard focus across both detail layouts`, async ({ page, workspace }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const fixture = await rulesFixture(workspace)
+    const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+    const rulesUrl = workspacePath('/rules')
+    await page.goto(rulesUrl)
+    await signIn(page)
+    if (selection === 'manual') {
+      await page.getByRole('button', { name: `Open ${rule.definition.name}`, exact: true }).press('Enter')
+      await expect(page).toHaveURL(workspacePath(`/rules?rule=${rule.id}`))
+    }
+    else {
+      await expect(page).toHaveURL(rulesUrl)
+    }
+
+    const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
+    const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
+    const inlineVersions = inline.getByRole('button', { name: 'Versions', exact: true })
+    const sheetVersions = sheet.getByRole('button', { name: 'Versions', exact: true })
+    await inlineVersions.press('Enter')
+    await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
+    await expect(inlineVersions).toBeFocused()
+
+    await page.setViewportSize({ width: 1180, height: 900 })
+    await expect(sheet).toBeVisible()
+    await expect(sheetVersions).toHaveAttribute('aria-pressed', 'true')
+    await expect(sheetVersions).toBeFocused()
+
+    await page.setViewportSize({ width: 1181, height: 900 })
+    await expect(sheet).toHaveCount(0)
+    await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
+    await expect(inlineVersions).toBeFocused()
+
+    if (selection === 'automatic') {
+      await expect(page).toHaveURL(rulesUrl)
+      await page.setViewportSize({ width: 1440, height: 900 })
+      const search = page.getByRole('textbox', { name: 'Search rules' })
+      await search.focus()
+      await page.setViewportSize({ width: 1180, height: 900 })
+      await expect(inline).toHaveCount(0)
+      await expect(sheet).toHaveCount(0)
+      await expect(search).toBeFocused()
+
+      await page.setViewportSize({ width: 1181, height: 900 })
+      await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
+      await expect(search).toBeFocused()
+    }
+  })
+}
+
+test('active and stopped rule labels meet AA contrast in both themes', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const fixture = await rulesFixture(workspace)
-  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
-  await page.goto(workspacePath('/rules'))
+  const active = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+  const disabled = await workspace.api('/api/hook-rules', 'POST', { definition: { ...fixture.definition, name: 'Disabled support rule' }, enabled: false })
+  await page.goto(workspacePath(`/rules?rule=${disabled.id}`))
   await signIn(page)
-  await page.getByRole('button', { name: `Open ${rule.definition.name}`, exact: true }).press('Enter')
-  await expect(page).toHaveURL(workspacePath(`/rules?rule=${rule.id}`))
+  const detail = page.getByRole('region', { name: 'Selected rule', exact: true }).locator('header')
+  const list = page.getByRole('region', { name: 'Rule list', exact: true })
 
-  const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
-  const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
-  const inlineVersions = inline.getByRole('button', { name: 'Versions', exact: true })
-  const sheetVersions = sheet.getByRole('button', { name: 'Versions', exact: true })
-  await inlineVersions.press('Enter')
-  await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
-  await expect(inlineVersions).toBeFocused()
+  for (const [rule, label] of [[disabled, 'Disabled'], [active, 'Active'], [active, 'Paused by the owner']] as const) {
+    await list.getByRole('button', { name: `Open ${rule.definition.name}`, exact: true }).press('Enter')
+    if (label === 'Paused by the owner')
+      await page.getByRole('button', { name: 'Emergency pause', exact: true }).press('Enter')
 
-  await page.setViewportSize({ width: 1100, height: 900 })
-  await expect(sheet).toBeVisible()
-  await expect(sheetVersions).toHaveAttribute('aria-pressed', 'true')
-  await expect(sheetVersions).toBeFocused()
-
-  await page.setViewportSize({ width: 1440, height: 900 })
-  await expect(sheet).toHaveCount(0)
-  await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
-  await expect(inlineVersions).toBeFocused()
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme })
+      for (const container of [detail, list]) {
+        const status = container.getByText(label, { exact: true })
+        await expect(status).toBeVisible()
+        await expect.poll(() => renderedTextContrast(status), { message: `${label} in ${colorScheme} appearance` }).toBeGreaterThanOrEqual(4.5)
+      }
+    }
+  }
 })
 
 test('rules show the actual saved tree, creator controls and real triggering history', async ({ page, workspace }, testInfo) => {
