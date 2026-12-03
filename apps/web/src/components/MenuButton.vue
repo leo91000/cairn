@@ -6,6 +6,7 @@ import {
   ref,
   useId,
 } from 'vue'
+import { trackMenuAnchor } from '../menu-anchor'
 
 // A trigger and a small action menu in the top layer, so it is never clipped by a scroller or a
 // rounded mosaic and still opens above modal dialogs. Arrow keys, Home/End, Escape and Tab follow
@@ -25,6 +26,8 @@ const props = withDefaults(defineProps<{
   describedby?: string
   /** Keep a menu at screen scale when its trigger lives in a zoomed graph. */
   teleport?: boolean
+  /** A visible focus target when the trigger has scrolled out of view. */
+  clippedTriggerFocus?: () => HTMLElement | null | undefined
 }>(), { placement: 'below', align: 'end', width: 224 })
 const emit = defineEmits<{ open: [], close: [] }>()
 const trigger = ref<HTMLButtonElement>()
@@ -32,11 +35,10 @@ const menu = ref<HTMLElement>()
 const open = ref(false)
 const position = ref<Record<string, string>>({})
 const id = useId()
-let frame = 0
+let stopTracking: (() => void) | undefined
 let contents: MutationObserver | undefined
 
-function place() {
-  const rect = trigger.value!.getBoundingClientRect()
+function place(rect: DOMRect) {
   // The natural height, not the height a previous placement capped.
   const box = menu.value
   const height = box ? box.scrollHeight + box.offsetHeight - box.clientHeight : 0
@@ -78,8 +80,13 @@ async function show(focus: 'first' | 'last' = 'first') {
   open.value = true
   emit('open')
   await nextTick()
+  const anchor = trigger.value
+  if (!open.value || !anchor)
+    return
+
   menu.value?.showPopover?.()
-  place()
+  const bounds = anchor.getBoundingClientRect()
+  place(bounds)
   // Focus once the height limit applies, so a scrolling menu shows the item it focuses.
   await nextTick()
   if (!open.value)
@@ -115,7 +122,7 @@ async function show(focus: 'first' | 'last' = 'first') {
   document.addEventListener('pointerdown', outside, true)
   document.addEventListener('focusin', dismissForPalette)
   window.addEventListener('resize', dismiss)
-  window.addEventListener('scroll', scrolled, true)
+  stopTracking = trackMenuAnchor(anchor, bounds, place, dismissClipped)
 }
 
 function hide(restore = true) {
@@ -127,9 +134,8 @@ function hide(restore = true) {
   document.removeEventListener('pointerdown', outside, true)
   document.removeEventListener('focusin', dismissForPalette)
   window.removeEventListener('resize', dismiss)
-  window.removeEventListener('scroll', scrolled, true)
-  cancelAnimationFrame(frame)
-  frame = 0
+  stopTracking?.()
+  stopTracking = undefined
   if (menu.value?.matches(':popover-open'))
     menu.value.hidePopover()
   if (restore)
@@ -137,19 +143,12 @@ function hide(restore = true) {
   emit('close')
 }
 
-// A streaming conversation scrolls on its own: the menu follows its trigger, and closes only once
-// the trigger is gone or out of sight.
-function scrolled(event: Event) {
-  if (menu.value?.contains(event.target as Node) || frame)
-    return
-  frame = requestAnimationFrame(() => {
-    frame = 0
-    const rect = trigger.value?.isConnected ? trigger.value.getBoundingClientRect() : undefined
-    if (!rect || rect.bottom < 0 || rect.top > innerHeight || !rect.width)
-      hide(false)
-    else if (open.value)
-      place()
-  })
+function dismissClipped() {
+  const hadFocus = menu.value?.contains(document.activeElement)
+  const fallback = props.clippedTriggerFocus?.()
+  hide(Boolean(hadFocus && !fallback && trigger.value?.isConnected && trigger.value.getClientRects().length))
+  if (hadFocus && fallback?.getClientRects().length)
+    fallback.focus({ preventScroll: true })
 }
 
 function outside(event: Event) {

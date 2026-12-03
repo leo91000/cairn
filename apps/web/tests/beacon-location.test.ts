@@ -94,6 +94,36 @@ it('marks a keyboard arrival in Beacon Account while preserving the installation
   expect(new URL(links.accountSettingsUrl('quiet-cedar-1234abcd')).searchParams.has(marker)).toBe(false)
 })
 
+it('keeps drafts and transient secrets out of Account return URLs and workspace storage', async () => {
+  const slug = 'quiet-cedar-1234abcd'
+  const origin = `https://${slug}.cairn.test`
+  const links = await location('https://cairn.test', `${origin}/chats?draft=private&access_token=secret&agent=agent-1`)
+  const setItem = vi.fn()
+  vi.stubGlobal('sessionStorage', { setItem })
+
+  expect(links.rememberWorkspacePath('/chats?agent=agent-1&draft=private&draft=second&code=secret&state=secret&cairn_draft_transfer=secret#reply')).toBe(true)
+  expect(setItem).toHaveBeenCalledWith('cairn-workspace-return:local:local', '/chats?agent=agent-1#reply')
+  const account = new URL(links.accountSettingsUrl(slug))
+  expect(account.searchParams.get('workspace_return')).toBe(`${origin}/chats?agent=agent-1#reply`)
+  expect(account.searchParams.get('return_to')).toBe(`${origin}/chats?agent=agent-1`)
+})
+
+it('sanitizes older workspace return paths before reading or forwarding them', async () => {
+  const slug = 'quiet-cedar-1234abcd'
+  const origin = `https://${slug}.cairn.test`
+  const unsafe = '/rules?rule=rule-1&draft=private&code=secret&return_to=%2Fchats%3Fdraft%3Dprivate#access_token=secret'
+  const marker = 'cairn_workspace_return'
+  const links = await location('https://cairn.test', `${origin}/settings?${marker}=${encodeURIComponent(unsafe)}`)
+  vi.stubGlobal('sessionStorage', { getItem: () => unsafe })
+  expect(links.storedWorkspacePath()).toBe('/rules?rule=rule-1')
+  expect(links.consumeWorkspaceReturnPath()).toBe('/rules?rule=rule-1')
+  expect(links.workspaceReturn(`${origin}${unsafe}`, [{ id: 'id', slug }])).toBe(`${origin}/rules?rule=rule-1`)
+  expect(links.workspaceReturn(`${origin}/chats/bright-otter?source=oauth&draft=private#reply`, [{ id: 'id', slug }])).toBe(`${origin}/chats/bright-otter?source=oauth#reply`)
+
+  vi.stubGlobal('window', { location: new URL(`https://cairn.test/settings/account?workspace_return=${encodeURIComponent(`${origin}${unsafe}`)}`) })
+  expect(links.forwardWorkspaceReturn(new URL(`${origin}/settings`), slug).searchParams.get(marker)).toBe('/rules?rule=rule-1')
+})
+
 it('restores a workspace return from history when session storage is full', async () => {
   const origin = 'https://quiet-cedar-1234abcd.cairn.test'
   const current = `${origin}/settings/account`

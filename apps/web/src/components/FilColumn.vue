@@ -236,6 +236,10 @@ const working = computed(() => [...new Map(views.value.all
 const searchOpen = filSearchOpen
 const searching = computed(() => searchOpen.value || !!filter.value)
 
+function filMenuReturnFocus() {
+  return searching.value ? filterInput.value : filterToggle.value
+}
+
 async function openSearch() {
   searchOpen.value = true
   await nextTick()
@@ -1042,6 +1046,7 @@ onBeforeUnmount(() => {
             <MenuButton
               :label="`More actions for “${item.title}”`"
               :responsive-nav="`fil-row:${item.key}:more`"
+              :clipped-trigger-focus="filMenuReturnFocus"
               trigger-class="absolute right-1 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink aria-expanded:opacity-100 phone:static phone:mr-1 phone:bg-transparent phone:opacity-100"
               :width="210"
             >

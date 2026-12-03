@@ -30,6 +30,7 @@ import {
   installationUrl,
   markWorkspaceKeyboardReturn,
   rememberPreference,
+  sanitizeWorkspaceReturnUrl,
   sharedPreference,
   workspaceReturn,
 } from './beacon-location'
@@ -175,7 +176,7 @@ watch(session, (value) => {
   if (!value?.authenticated) {
     if (installationHost && !state.signingOut) {
       const login = new URL('/', beaconOrigin)
-      login.searchParams.set('return_to', window.location.href)
+      login.searchParams.set('return_to', sanitizeWorkspaceReturnUrl(new URL(window.location.href)).href)
       redirect(login.href)
     }
 

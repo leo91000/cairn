@@ -1,3 +1,4 @@
+import type { FilSection } from '../src/signal'
 import {
   afterEach,
   expect,
@@ -11,6 +12,7 @@ import {
   ref,
 } from 'vue'
 import {
+  conversationFilOrigin,
   focusAndReveal,
   focusNavigationDestination,
   focusPhoneFilOrigin,
@@ -50,6 +52,14 @@ function focusTarget(visible = true, disabled = false) {
 }
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('derives a phone Fil return target and section from the departing conversation', () => {
+  const sections = [{ key: 'running', items: [{ key: 'chat:working', chatId: 'working' }] }] as FilSection[]
+
+  expect(conversationFilOrigin('working', sections)).toEqual({ key: 'chat:working', section: 'running' })
+  expect(conversationFilOrigin('missing', sections)).toEqual({ key: 'chat:missing', section: undefined })
+  expect(conversationFilOrigin(undefined, sections)).toBeUndefined()
+})
 
 it('reveals the focused workspace element with the nearest scroll alignment', () => {
   const target = focusTarget()

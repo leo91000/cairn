@@ -190,16 +190,39 @@ test('the Fil search toggle closes an empty focused search', async ({ page }) =>
   await expect(input).not.toBeFocused()
 })
 
-test('a focused desktop Fil row hands off to the conversation at the phone breakpoint', async ({ page }) => {
+isolatedWorkspaceTest('a focused desktop Fil row hands off to the conversation and back at the phone breakpoint', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 641, height: 844 })
+  const title = 'Running conversation opened at the desktop breakpoint'
+  const { run } = await startConversation(workspace, title, 'Wait. fixture:chat-hang')
+  await expect.poll(() => workspace.service.store.run(run.id)?.status).toBe('running')
   await signIn(page)
-  const row = filList(page).getByRole('button', { name: 'Open “fixture:hang”', exact: true })
+  const name = `Open “${title}”`
+  const row = sidebar(page).getByRole('button', { name, exact: true })
   await row.press('Enter')
   await expect(row).toHaveAttribute('aria-current', 'page')
   await expect(row).toBeFocused()
+  const conversationUrl = page.url()
 
   await page.setViewportSize({ width: 640, height: 844 })
   await expect(page.getByRole('link', { name: 'Back to the Fil' })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(workspacePath('/'))
+  const phoneRow = page.getByRole('complementary', { name: 'Fil', exact: true })
+    .getByRole('button', { name, exact: true })
+  await expect(phoneRow).toBeFocused()
+  await expect(phoneRow).toBeInViewport({ ratio: 1 })
+
+  await page.setViewportSize({ width: 641, height: 844 })
+  await row.press('Enter')
+  await expect(page).toHaveURL(conversationUrl)
+  await page.setViewportSize({ width: 640, height: 844 })
+  await expect(page.getByRole('link', { name: 'Back to the Fil' })).toBeFocused()
+  await page.goBack()
+  await expect(phoneRow).toBeFocused()
+
+  await page.goto(conversationUrl)
+  await page.getByRole('link', { name: 'Back to the Fil' }).press('Enter')
+  await expect(phoneRow).toBeFocused()
 })
 
 isolatedWorkspaceTest('phone Fil hands keyboard focus to a running conversation and restores it on return', async ({ page, workspace }) => {
@@ -983,6 +1006,79 @@ isolatedWorkspaceTest('a live Needs you update keeps the focused collapsed Recen
       const bounds = element.getBoundingClientRect()
       return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom
     })).toBe(true)
+  }
+  finally {
+    deliverUpdate.resolve()
+  }
+})
+
+isolatedWorkspaceTest('a live Needs you update moves the open Unread actions menu with its trigger', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1100, height: 844 })
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const now = Date.now()
+  const unread = {
+    ...chat,
+    title: 'Unread menu result',
+    status: 'succeeded',
+    unread: true,
+    finishedAt: now,
+    updatedAt: now,
+  }
+  const failed = {
+    ...unread,
+    id: randomUUID(),
+    title: 'Live failure above the menu',
+    status: 'failed',
+    runId: randomUUID(),
+  }
+  const deliverUpdate = Promise.withResolvers<void>()
+  let initial = true
+  await page.route('**/api/chats/stream?**', async (route) => {
+    const first = initial
+    initial = false
+    if (!first)
+      await deliverUpdate.promise
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: `id: ${first ? 1 : 2}\nevent: batch\ndata: ${JSON.stringify({
+        events: [],
+        state: {
+          run: null,
+          chat: null,
+          chats: first ? [unread] : [failed, unread],
+          artifacts: [],
+        },
+        reset: true,
+        more: false,
+      })}\n\n`,
+    })
+  })
+
+  try {
+    await signIn(page, false)
+    const label = 'More actions for “Unread menu result”'
+    const trigger = filList(page).getByRole('button', { name: label, exact: true })
+    const menu = page.getByRole('menu', { name: label, exact: true })
+    await trigger.press('Enter')
+    const action = menu.getByRole('menuitem', { name: 'Mark as read', exact: true })
+    await expect(action).toBeFocused()
+    const initialTrigger = (await trigger.boundingBox())!
+    const initialMenu = (await menu.boundingBox())!
+
+    deliverUpdate.resolve()
+    await expect(filList(page).getByRole('region', { name: 'Needs you', exact: true })
+      .getByRole('button', { name: 'Open “Live failure above the menu”', exact: true })).toBeVisible()
+    await expect.poll(async () => (await trigger.boundingBox())!.y - initialTrigger.y).toBeGreaterThan(30)
+    await expect.poll(async () => {
+      const triggerShift = (await trigger.boundingBox())!.y - initialTrigger.y
+      const menuShift = (await menu.boundingBox())!.y - initialMenu.y
+      return Math.abs(menuShift - triggerShift)
+    }).toBeLessThan(1)
+    await expect(action).toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(menu).toBeHidden()
+    await expect(trigger).toBeFocused()
   }
   finally {
     deliverUpdate.resolve()

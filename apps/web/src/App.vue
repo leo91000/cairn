@@ -73,6 +73,7 @@ import {
 } from './icons'
 import { installationKey } from './installation-context'
 import {
+  conversationFilOrigin,
   filConversationBack,
   focusAndReveal,
   focusIsUnclaimed,
@@ -99,7 +100,7 @@ import {
   settingsPage,
 } from './settings-paths'
 import { modifier, typingTarget } from './shortcuts'
-import { filOf, filViews } from './signal'
+import { filOf, filSections, filViews } from './signal'
 import { workspaceActionsKey } from './workspace-actions'
 
 useAgentPortraits()
@@ -194,7 +195,8 @@ const phoneQuery = window.matchMedia('(width <= 640px)')
 const phone = ref(phoneQuery.matches)
 provide(phoneLayoutKey, phone)
 const phoneFil = ref<HTMLElement>()
-let phoneFilOrigin: FilConversationOrigin | undefined
+let phoneFilOrigin: { path: string, origin: FilConversationOrigin } | undefined
+let pendingPhoneFilReturn: { id: string, fallback: Element | null } | undefined
 let phoneFilPointerReturn = false
 
 async function openPhoneFilConversation(to: string, origin: FilConversationOrigin, keyboard: boolean) {
@@ -204,7 +206,7 @@ async function openPhoneFilConversation(to: string, origin: FilConversationOrigi
   if (failure || route.fullPath !== destination.fullPath)
     return
 
-  phoneFilOrigin = origin
+  phoneFilOrigin = { path: destination.path, origin }
   await nextTick()
   if (keyboard && phone.value && route.fullPath === destination.fullPath
     && (document.activeElement === source || focusIsUnclaimed(document))) {
@@ -221,21 +223,6 @@ async function returnToPhoneFil(event: MouseEvent, navigate: (event: MouseEvent)
     phoneFilPointerReturn = false
   }
 }
-
-watch(() => route.path, async (path, previous) => {
-  if (path !== '/' || !previous.startsWith('/chats/'))
-    return
-
-  const origin = phoneFilOrigin
-  phoneFilOrigin = undefined
-  if (!origin || !phone.value || phoneFilPointerReturn)
-    return
-
-  // The Fil restores its scroll offset before revealing the returning keyboard focus.
-  await nextTick()
-  if (route.path === '/' && focusIsUnclaimed(document))
-    focusPhoneFilOrigin(phoneFil.value, origin)
-}, { flush: 'post' })
 
 watch(settingsMode, (entering) => {
   if (entering || !workspaceReturnFromKeyboard.value)
@@ -393,6 +380,7 @@ watch(() => [state.authenticated, state.accountId, state.installationId], ([auth
     clearStoredWorkspacePath(String(previousAccount || ''), String(previousInstallation || ''))
     resetFilView()
     phoneFilOrigin = undefined
+    pendingPhoneFilReturn = undefined
     workspacePath.value = '/'
   }
   else if (authenticated && settingsPage(route.path)) {
@@ -694,20 +682,64 @@ const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/ru
 // The agent and MCP pages keep their own save bar at the bottom.
 const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || /^\/runs\/./.test(route.path) || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/'))
 const chats = useChatList()
+const routeChatId = computed(() => route.path.startsWith('/chats/') && typeof route.params.id === 'string' ? route.params.id : undefined)
+
+function findConversation(id: string | undefined) {
+  return id ? chats.value.find(chat => chat.id === id || chat.slug === id) : undefined
+}
+
+const listedConversation = computed(() => findConversation(routeChatId.value))
+const selectedChatId = computed(() => listedConversation.value?.id ?? routeChatId.value)
+const fil = computed(() => filOf(chats.value, localReads, undefined, state.usableAgents))
+const selectedFilOrigin = computed(() => conversationFilOrigin(selectedChatId.value, filSections(fil.value)))
+
 // A return from Beacon starts a new document. The Fil can mount before its conversation list.
 watch([chats, () => route.path, phone], () => {
   const pending = pendingFilReturn.value
   if (pending && (pending.path !== route.path || phone.value || document.activeElement !== pending.fallback || focusOpenFilRow(document)))
     pendingFilReturn.value = undefined
+
+  const phoneReturn = pendingPhoneFilReturn
+  if (!phoneReturn)
+    return
+  if (route.path !== '/' || !phone.value || document.activeElement !== phoneReturn.fallback) {
+    pendingPhoneFilReturn = undefined
+    return
+  }
+
+  const conversation = findConversation(phoneReturn.id)
+  if (conversation) {
+    pendingPhoneFilReturn = undefined
+    const origin = conversationFilOrigin(conversation.id, filSections(fil.value))!
+    focusPhoneFilOrigin(phoneFil.value, origin)
+  }
 }, { flush: 'post' })
 
-const selectedChatId = computed(() => {
-  if (!route.path.startsWith('/chats/'))
-    return undefined
-  const id = route.params.id as string
-  return chats.value.find(chat => chat.id === id || chat.slug === id)?.id ?? id
-})
-const fil = computed(() => filOf(chats.value, localReads, undefined, state.usableAgents))
+watch([() => route.path, routeChatId, selectedFilOrigin, listedConversation], async ([path], [previous, id, departingOrigin, wasListed]) => {
+  if (path === previous)
+    return
+
+  const explicitOrigin = phoneFilOrigin?.path === previous ? phoneFilOrigin.origin : undefined
+  phoneFilOrigin = undefined
+  if (path !== '/' || !id || !phone.value || phoneFilPointerReturn)
+    return
+
+  // The Fil restores its scroll offset before revealing the returning keyboard focus.
+  await nextTick()
+  if (route.path !== '/' || !phone.value || !focusIsUnclaimed(document))
+    return
+
+  const conversation = findConversation(id)
+  const currentOrigin = conversationFilOrigin(conversation?.id, filSections(fil.value))
+  const origin = explicitOrigin ?? currentOrigin ?? departingOrigin
+  if (origin)
+    focusPhoneFilOrigin(phoneFil.value, origin)
+
+  // A direct link can open before the list resolves its slug to the Fil row's ID.
+  if (!explicitOrigin && !conversation && !wasListed)
+    pendingPhoneFilReturn = { id, fallback: document.activeElement }
+}, { flush: 'post' })
+
 const toRead = computed(() => filViews(fil.value).unread.length)
 const needsYou = computed(() => 0)
 // The Fil's badge: coral when something needs the user, the accent when work only waits to be read.

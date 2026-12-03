@@ -700,10 +700,19 @@ function loadDraft(keepPlanning = false) {
   restoringDraft = true
   try {
     draftKey = `cairn-chat-draft:${draftScope}${selectedChatId.value || `new:${agentId.value}:${projectId.value}`}`
-    draft.value = sessionStorage.getItem(draftKey) ?? (typeof route.query.draft === 'string' ? route.query.draft : '')
+    const savedText = sessionStorage.getItem(draftKey)
+    const incomingText = typeof route.query.draft === 'string' ? route.query.draft : undefined
+    draft.value = savedText ?? incomingText ?? ''
     const savedPlan = sessionStorage.getItem(`${draftKey}:plan`)
     if (savedPlan !== null || !keepPlanning)
       planning.value = savedPlan === 'true'
+    // Account returns keep the route but omit the draft. Keep its text in this origin's tab storage.
+    if (savedText === null && incomingText) {
+      try {
+        sessionStorage.setItem(draftKey, incomingText)
+      }
+      catch {}
+    }
   }
   finally {
     restoringDraft = false

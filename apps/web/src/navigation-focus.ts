@@ -1,4 +1,5 @@
 import type { Ref } from 'vue'
+import type { FilSection } from './signal'
 import {
   nextTick,
   ref,
@@ -12,6 +13,14 @@ const workspaceSidebar = 'aside[aria-label="Sidebar"]'
 export interface FilConversationOrigin {
   key: string
   section?: string
+}
+
+export function conversationFilOrigin(chatId: string | undefined, sections: FilSection[]): FilConversationOrigin | undefined {
+  if (!chatId)
+    return undefined
+
+  const section = sections.find(section => section.items.some(item => item.chatId === chatId))
+  return { key: `chat:${chatId}`, section: section?.key }
 }
 
 export type DialogReturnFocus = HTMLElement | (() => HTMLElement | undefined | false)

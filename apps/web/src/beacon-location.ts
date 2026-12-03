@@ -55,14 +55,37 @@ function workspaceReturnStorageKey(accountId?: string, installationId?: string) 
   return `${workspaceReturnStoragePrefix}${accountId || 'local'}:${installationId || 'local'}`
 }
 
+const workspaceSelectors = new Set(['agent', 'bookmark', 'instance', 'mission', 'project', 'question', 'rule', 'section', 'source', 'task'])
+
+/** Return links can cross origins and appear in request logs. Keep only navigation state. */
+export function sanitizeWorkspaceReturnUrl(url: URL) {
+  const safe = new URL(url)
+  for (const [key, value] of url.searchParams) {
+    const selector = workspaceSelectors.has(key) && /^[\w-]+$/.test(value)
+    const flag = (key === 'schedule' || key === 'oauthSettings') && value === '1'
+    if (!selector && !flag)
+      safe.searchParams.delete(key, value)
+  }
+
+  if (!/^#[\w-]+$/.test(safe.hash))
+    safe.hash = ''
+  return safe
+}
+
+function sanitizedPath(url: URL) {
+  const safe = sanitizeWorkspaceReturnUrl(url)
+  return `${safe.pathname}${safe.search}${safe.hash}`
+}
+
 function normalizeWorkspacePath(path: string | null | undefined): string | undefined {
   if (!path || !path.startsWith('/') || path.startsWith('//'))
     return undefined
   try {
-    const parsed = new URL(path, typeof window !== 'undefined' ? window.location.origin : 'https://cairn.invalid')
-    if (parsed.username || parsed.password || settingsPage(parsed.pathname))
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://cairn.invalid'
+    const parsed = new URL(path, origin)
+    if (parsed.origin !== origin || parsed.username || parsed.password || settingsPage(parsed.pathname))
       return undefined
-    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+    return sanitizedPath(parsed)
   }
   catch {
     return undefined
@@ -139,9 +162,9 @@ export function consumeWorkspaceReturnPath(): string | undefined {
     return undefined
   try {
     const parsed = new URL(raw, window.location.origin)
-    if (parsed.origin !== window.location.origin || parsed.username || parsed.password)
+    if (parsed.origin !== window.location.origin || parsed.username || parsed.password || settingsPage(parsed.pathname))
       return undefined
-    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+    return sanitizedPath(parsed)
   }
   catch {
     return undefined
@@ -156,7 +179,7 @@ export function installationReturnPath(slug: string, candidate: string | null): 
     const parsed = new URL(candidate, beaconOrigin)
     if (parsed.origin !== expectedOrigin || parsed.username || parsed.password)
       return undefined
-    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+    return sanitizedPath(parsed)
   }
   catch {
     return undefined
@@ -168,6 +191,8 @@ export function forwardWorkspaceReturn(destination: URL, slug: string): URL {
     return destination
   const params = new URL(window.location.href).searchParams
   const returnPath = installationReturnPath(slug, params.get('workspace_return') ?? params.get('return_to'))
+    ?? normalizeWorkspacePath(destination.searchParams.get(workspaceReturnParam))
+  destination.searchParams.delete(workspaceReturnParam)
   if (returnPath && !settingsPage(new URL(returnPath, destination.origin).pathname))
     destination.searchParams.set(workspaceReturnParam, returnPath)
   return destination
@@ -175,7 +200,8 @@ export function forwardWorkspaceReturn(destination: URL, slug: string): URL {
 
 export function accountSettingsUrl(slug: string, confirm = false, accountId?: string, installationId?: string, keyboard = false) {
   const url = new URL(`/installations/${encodeURIComponent(slug)}/settings/account`, beaconOrigin)
-  url.searchParams.set('return_to', window.location.pathname === '/settings/account' ? installationUrl(slug, '/settings') : window.location.href)
+  const current = new URL(window.location.href)
+  url.searchParams.set('return_to', current.pathname === '/settings/account' ? installationUrl(slug, '/settings') : sanitizeWorkspaceReturnUrl(current).href)
   const returnTarget = lastWorkspacePath !== '/' ? lastWorkspacePath : (storedWorkspacePath(accountId, installationId) ?? '/')
   url.searchParams.set('workspace_return', installationUrl(slug, returnTarget))
   if (confirm)
@@ -195,11 +221,11 @@ export function workspaceReturn(value: string | null, installations: Array<{ id:
     const central = new URL(beaconOrigin)
     if (url.origin === central.origin) {
       const key = /^\/installations\/([\w-]+)(?:\/|$)/.exec(url.pathname)?.[1]
-      return key && installations.some(item => item.id === key || item.slug === key) ? url.href : undefined
+      return key && installations.some(item => item.id === key || item.slug === key) ? sanitizeWorkspaceReturnUrl(url).href : undefined
     }
 
     return installationSubdomains && installations.some(item => item.slug && new URL(installationUrl(item.slug)).origin === url.origin)
-      ? url.href
+      ? sanitizeWorkspaceReturnUrl(url).href
       : undefined
   }
   catch { return undefined }

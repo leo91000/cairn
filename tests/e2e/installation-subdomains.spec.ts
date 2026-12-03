@@ -200,6 +200,33 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await expect(composer).toHaveValue(accountDraft)
     await composer.fill('')
 
+    await page.goto(`${hostedOrigin}/`)
+    await page.getByRole('button', { name: 'Search workspace', exact: true }).click()
+    const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
+    const unsent = 'Pineapples report to the midnight observatory'
+    await palette.getByRole('combobox', { name: 'Search', exact: true }).fill(unsent)
+    await palette.getByRole('option', { name: /^Start a conversation:/ }).click()
+    await expect(composer).toHaveValue(unsent)
+
+    await page.getByRole('link', { name: 'Settings', exact: true }).press('Enter')
+    const beaconNavigation = page.waitForRequest((request) => {
+      const url = new URL(request.url())
+      return request.isNavigationRequest() && url.origin === origin && url.pathname.endsWith('/settings/account')
+    })
+    await page.getByRole('button', { name: 'Open account settings', exact: true }).press('Enter')
+    const requestedAccount = new URL((await beaconNavigation).url())
+    expect(requestedAccount.searchParams.get('workspace_return')).toBe(`${hostedOrigin}/chats`)
+    for (const value of requestedAccount.searchParams.values()) {
+      expect(decodeURIComponent(value).replaceAll('+', ' ')).not.toContain(unsent)
+      expect(decodeURIComponent(value)).not.toContain('draft=')
+    }
+
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).press('Enter')
+    await expect(page).toHaveURL(`${hostedOrigin}/chats`)
+    await expect(composer).toHaveValue(unsent)
+    await composer.fill('')
+
     await page.addInitScript((workspaceOrigin) => {
       if (location.origin !== workspaceOrigin || location.pathname !== '/rules')
         return
