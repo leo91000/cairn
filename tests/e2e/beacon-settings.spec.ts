@@ -3,6 +3,7 @@ import {
   expect,
   expectSingleScroll,
   expectUncovered,
+  isolatedWorkspaceTest,
   signIn,
   test,
   useRelayForHttpMocks,
@@ -389,7 +390,7 @@ async function addInstallationOption(page: import('@playwright/test').Page) {
   await page.reload()
 }
 
-test('opening Installation settings from the desktop Connection sheet focuses the panel heading', async ({ page }) => {
+isolatedWorkspaceTest('opening Installation settings from the desktop Connection sheet focuses the panel heading', async ({ page }) => {
   await page.setViewportSize({ width: 641, height: 844 })
   await addInstallationOption(page)
 
@@ -408,7 +409,7 @@ test('opening Installation settings from the desktop Connection sheet focuses th
   await expect(page.locator('[data-connection-opener-refocused]')).toHaveCount(0)
 })
 
-test('active and inactive installation option role labels meet AA contrast in both themes', async ({ page }) => {
+isolatedWorkspaceTest('active and inactive installation option role labels meet AA contrast in both themes', async ({ page }) => {
   await page.setViewportSize({ width: 641, height: 844 })
   await addInstallationOption(page)
   const picker = sidebar(page).getByRole('combobox', { name: 'Current installation', exact: true })
@@ -803,7 +804,7 @@ for (const width of [390, 1440]) {
   })
 }
 
-test('the active Integrations tab outline contrasts with its fill and adjacent surface in both themes', async ({ page }) => {
+isolatedWorkspaceTest('the active Integrations tab outline contrasts with its fill and adjacent surface in both themes', async ({ page }) => {
   await page.goto(workspacePath('/settings'))
   await signIn(page)
 
